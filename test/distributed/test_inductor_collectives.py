@@ -81,6 +81,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
+    skipIfXpu,
     TEST_XPU,
     xfailIf,
 )
@@ -92,7 +93,7 @@ from torch.utils._triton import has_triton
 # Opaque custom op so torch.compile traces the coalescing manager into the graph
 # (Dynamo otherwise graph-breaks on it) and reduce-overhead captures the
 # coalesced collective into a cudagraph. Used by
-# TestCollectivesMultiProc.test_coalescing_manager_reduce_overhead.
+# TestCollectivesMultiProcAccelerator.test_coalescing_manager_reduce_overhead.
 @torch.library.custom_op(
     "test_inductor_collectives::coalesced_all_gather", mutates_args=()
 )
@@ -1741,6 +1742,44 @@ class TestCollectivesMultiProcAccelerator(_CollectivesMultiProcBase):
                 self.assertEqual(w_shard.grad, w_shard_ref.grad)
             self.assertEqual(cnt.frame_count, 1)
 
+    @requires_triton()
+    @skip_if_lt_x_gpu(2)
+    def test_coalescing_manager_reduce_overhead(self, device):
+        # An async coalescing manager around a fast-path collective used to
+        # stash the gathered tensors on the discarded per-call Work, so
+        # cm.wait() never freed them and reduce-overhead cudagraph capture
+        # failed its "not tracked as outputs" pool check. The gathered buffer is
+        # an intermediate here (consumed by + 1), so the leak is not masked by
+        # being a graph output.
+        device = torch.device(torch.device(device).type, self.rank)
+        with _dynamo_dist_per_rank_init(
+            self.rank, self.world_size, rdvz_file=self.file_name
+        ):
+            group_name = (
+                torch.distributed.distributed_c10d._get_default_group().group_name
+            )
+
+            def f(inp):
+                gathered = torch.ops.test_inductor_collectives.coalesced_all_gather(
+                    inp, self.world_size, group_name
+                )
+                return gathered + 1
+
+            compiled = torch.compile(f, mode="reduce-overhead")
+            inp = torch.full((16,), self.rank + 1.0, device=device)
+            expected = (
+                torch.cat(
+                    [
+                        torch.full((16,), r + 1.0, device=device)
+                        for r in range(self.world_size)
+                    ]
+                )
+                + 1
+            )
+            for _ in range(3):  # warmup iters before cudagraph capture kicks in
+                self.assertEqual(compiled(inp), expected)
+            torch.accelerator.synchronize()
+
 
 @requires_accelerator_dist_backend(["nccl", "xccl"])
 class TestCollectivesMultiProcCUDA(_CollectivesMultiProcBase):
@@ -1748,6 +1787,9 @@ class TestCollectivesMultiProcCUDA(_CollectivesMultiProcBase):
 
     @requires_triton()
     @skip_if_lt_x_gpu(2)
+    @skipIfXpu(
+        msg="inductor cudagraphs is CUDA-only: https://github.com/intel/torch-xpu-ops/issues/5338"
+    )
     def test_allreduce_inductor_cudagraph_trees(self):
         """
         Tests whether cudagraph trees support all_reduce from nccl
@@ -1789,43 +1831,6 @@ class TestCollectivesMultiProcCUDA(_CollectivesMultiProcBase):
                 for _ in range(3):
                     compiled_out = compiled_func(x)
                     self.assertEqual(golden_out, compiled_out)
-
-    @requires_triton()
-    @skip_if_lt_x_gpu(2)
-    def test_coalescing_manager_reduce_overhead(self):
-        # An async coalescing manager around a fast-path collective used to
-        # stash the gathered tensors on the discarded per-call Work, so
-        # cm.wait() never freed them and reduce-overhead cudagraph capture
-        # failed its "not tracked as outputs" pool check. The gathered buffer is
-        # an intermediate here (consumed by + 1), so the leak is not masked by
-        # being a graph output.
-        with _dynamo_dist_per_rank_init(
-            self.rank, self.world_size, rdvz_file=self.file_name
-        ):
-            group_name = (
-                torch.distributed.distributed_c10d._get_default_group().group_name
-            )
-
-            def f(inp):
-                gathered = torch.ops.test_inductor_collectives.coalesced_all_gather(
-                    inp, self.world_size, group_name
-                )
-                return gathered + 1
-
-            compiled = torch.compile(f, mode="reduce-overhead")
-            inp = torch.full((16,), self.rank + 1.0, device=self.device)
-            expected = (
-                torch.cat(
-                    [
-                        torch.full((16,), r + 1.0, device=self.device)
-                        for r in range(self.world_size)
-                    ]
-                )
-                + 1
-            )
-            for _ in range(3):  # warmup iters before cudagraph capture kicks in
-                self.assertEqual(compiled(inp), expected)
-            torch.cuda.synchronize(device=self.device)
 
 
 instantiate_parametrized_tests(TestCollectivesMultiProcGeneric)
@@ -3435,16 +3440,9 @@ class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
 
 
 instantiate_parametrized_tests(TestCollectivesInductorGeneric)
-# Device discovery must not initialize the distributed fixture at import time.
-with mock.patch.object(
-    TestCollectivesInductorAccelerator, "setUpClass", classmethod(lambda cls: None)
-):
-    instantiate_device_type_tests(
-        TestCollectivesInductorAccelerator,
-        globals(),
-        except_for=("cpu",),
-        allow_xpu=True,
-    )
+instantiate_device_type_tests(
+    TestCollectivesInductorAccelerator, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 
 class _SyncDecisionCrossRanksBase(MultiProcessTestCase):
@@ -3459,11 +3457,6 @@ class _SyncDecisionCrossRanksBase(MultiProcessTestCase):
     @property
     def ranks(self) -> list[int]:
         return list(range(self.world_size))
-
-    @property
-    def device(self) -> torch.device:
-        device_type = torch.accelerator.current_accelerator().type
-        return torch.device(f"{device_type}:{self.rank}")
 
     def _init_process_group(self, device) -> None:
         device = torch.device(torch.device(device).type, self.rank)
@@ -3624,7 +3617,7 @@ class TestSyncDecisionCrossRanksAccelerator(_SyncDecisionCrossRanksBase):
         group.temp_grouping = False
         group.override_estimated_runtime = 99.0
 
-        self._init_process_group()
+        self._init_process_group(device)
         with comms.config.patch(estimate_op_runtime="default"):
             self.assertTrue(
                 comms.align_runtime_estimations_across_all_distributed_ranks(
@@ -3638,17 +3631,14 @@ class TestSyncDecisionCrossRanksAccelerator(_SyncDecisionCrossRanksBase):
             self.assertEqual(comms.estimate_op_runtime(nested_group), 0.375)
             self.assertEqual(comms.estimate_op_runtime(group), 0.5)
 
-
-@requires_accelerator_dist_backend(["nccl", "xccl"])
-class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
-    hw_classification = HardwareClassification.CUDA
-
     @skip_if_lt_x_gpu(2)
-    def test_all_gather_comm_analysis(self):
+    def test_all_gather_comm_analysis(self, device):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
+        backend = c10d.get_default_backend_for_device(device.type)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3669,7 +3659,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
             return ag_1_wait
 
         # test for static shape input estimation
-        gm = make_fx(func)(torch.ones(4, 4, device=self.device), group_size, group_name)
+        gm = make_fx(func)(torch.ones(4, 4, device=device), group_size, group_name)
         g = gm.graph
         for n in g.nodes:
             if is_all_gather_into_tensor(n):
@@ -3706,8 +3696,8 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                 y = torch.empty(u, 4, device=x.device)
                 return func(y, self.group_size, self.group_name)
 
-        inp = torch.tensor(1, device=self.device)
-        model = TestModule(group_size, group_name).to(self.device)
+        inp = torch.tensor(1, device=device)
+        model = TestModule(group_size, group_name).to(device)
         exported_program = torch.export.export(
             model,
             (inp,),
@@ -3737,7 +3727,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                     raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
 
         # test for backed dynamic shape input estimation
-        inp = torch.ones(4, 4, device=self.device)
+        inp = torch.ones(4, 4, device=device)
         torch._dynamo.mark_dynamic(inp, 0, min=1, max=100)
         gm = make_fx(func, tracing_mode="symbolic")(inp, group_size, group_name)
         g = gm.graph
@@ -3768,11 +3758,13 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                     raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
 
     @skip_if_lt_x_gpu(2)
-    def test_reduce_scatter_comm_analysis(self):
+    def test_reduce_scatter_comm_analysis(self, device):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
+        backend = c10d.get_default_backend_for_device(device.type)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3793,7 +3785,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
             return rs_1_wait
 
         # test for static shape input estimation
-        gm = make_fx(func)(torch.ones(4, 4, device=self.device), group_size, group_name)
+        gm = make_fx(func)(torch.ones(4, 4, device=device), group_size, group_name)
         g = gm.graph
         for n in g.nodes:
             if is_reduce_scatter_tensor(n):
@@ -3830,8 +3822,8 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                 y = torch.empty(u, 4, device=x.device)
                 return func(y, self.group_size, self.group_name)
 
-        inp = torch.tensor(1, device=self.device)
-        model = TestModule(group_size, group_name).to(self.device)
+        inp = torch.tensor(1, device=device)
+        model = TestModule(group_size, group_name).to(device)
         exported_program = torch.export.export(
             model,
             (inp,),
@@ -3861,7 +3853,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                     raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
 
         # test for backed dynamic shape input estimation
-        inp = torch.ones(4, 4, device=self.device)
+        inp = torch.ones(4, 4, device=device)
         torch._dynamo.mark_dynamic(inp, 0, min=1, max=100)
         gm = make_fx(func, tracing_mode="symbolic")(inp, group_size, group_name)
         g = gm.graph
@@ -3891,11 +3883,13 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                     raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
 
     @skip_if_lt_x_gpu(2)
-    def test_all_reduce_comm_analysis(self):
+    def test_all_reduce_comm_analysis(self, device):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
+        backend = c10d.get_default_backend_for_device(device.type)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -3914,7 +3908,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
             return ar_1_wait
 
         # test for static shape input estimation
-        gm = make_fx(func)(torch.ones(4, 4, device=self.device), group_size, group_name)
+        gm = make_fx(func)(torch.ones(4, 4, device=device), group_size, group_name)
         g = gm.graph
         for n in g.nodes:
             if is_all_reduce_tensor(n):
@@ -3951,8 +3945,8 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                 y = torch.empty(u, 4, device=x.device)
                 return func(y, self.group_size, self.group_name)
 
-        inp = torch.tensor(1, device=self.device)
-        model = TestModule(group_size, group_name).to(self.device)
+        inp = torch.tensor(1, device=device)
+        model = TestModule(group_size, group_name).to(device)
         exported_program = torch.export.export(
             model,
             (inp,),
@@ -3982,7 +3976,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                     raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
 
         # test for backed dynamic shape input estimation
-        inp = torch.ones(4, 4, device=self.device)
+        inp = torch.ones(4, 4, device=device)
         torch._dynamo.mark_dynamic(inp, 0, min=1, max=100)
         gm = make_fx(func, tracing_mode="symbolic")(inp, group_size, group_name)
         g = gm.graph
@@ -4009,11 +4003,13 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                     raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
 
     @skip_if_lt_x_gpu(2)
-    def test_all_to_all_comm_analysis(self):
+    def test_all_to_all_comm_analysis(self, device):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
+        backend = c10d.get_default_backend_for_device(device.type)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -4043,7 +4039,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
 
         # test for static shape input estimation
         gm = make_fx(func)(
-            torch.ones(group_size * 4, 1, device=self.device), group_size, group_name
+            torch.ones(group_size * 4, 1, device=device), group_size, group_name
         )
         g = gm.graph
         for n in g.nodes:
@@ -4081,8 +4077,8 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                 y = torch.empty(u, 4, device=x.device)
                 return func(y, self.group_size, self.group_name)
 
-        inp = torch.tensor(1, device=self.device)
-        model = TestModule(group_size, group_name).to(self.device)
+        inp = torch.tensor(1, device=device)
+        model = TestModule(group_size, group_name).to(device)
         exported_program = torch.export.export(
             model,
             (inp,),
@@ -4113,7 +4109,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                 # assert est_ms_nccl > 0
 
         # test for backed dynamic shape input estimation
-        inp = torch.ones(4, 4, device=self.device)
+        inp = torch.ones(4, 4, device=device)
         torch._dynamo.mark_dynamic(inp, 0, min=1, max=100)
         gm = make_fx(func, tracing_mode="symbolic")(inp, group_size, group_name)
         g = gm.graph
@@ -4135,59 +4131,15 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                     raise AssertionError(f"Expected est_ms > 0, got {est_ms}")
 
     @skip_if_lt_x_gpu(2)
-    @requires_gloo()
-    def test_regression_use_nccl_estimate_with_gloo(self):
-        # Test checks that using nccl estimator option does not hard fail
-        # with backends that does not support runtime estimations, e.g. gloo
-        store = c10d.FileStore(self.file_name, self.world_size)
-        c10d.init_process_group(
-            backend="gloo", store=store, rank=self.rank, world_size=self.world_size
-        )
-        group = c10d.distributed_c10d._get_default_group()
-        group_name = "default"
-        torch._C._distributed_c10d._register_process_group(
-            group_name, torch.distributed.group.WORLD
-        )
-        group_size = group.size()
-
-        def func(inp, group_size, group_name):
-            ag_0_out = torch.ops._c10d_functional.all_gather_into_tensor(
-                inp, group_size, group_name
-            )
-            ag_0_wait = torch.ops.c10d_functional.wait_tensor(ag_0_out)
-            ag_1_out = torch.ops._c10d_functional.all_gather_into_tensor(
-                ag_0_wait, group_size, group_name
-            )
-            ag_1_wait = torch.ops.c10d_functional.wait_tensor(ag_1_out)
-            return ag_1_wait
-
-        gm = make_fx(func)(torch.ones(4, 4), group_size, group_name)
-        g = gm.graph
-        for n in g.nodes:
-            if is_all_gather_into_tensor(n):
-                from torch._inductor.comm_analysis import (
-                    estimate_nccl_collective_runtime_from_fx_node,
-                )
-
-                est_ms = estimate_nccl_collective_runtime_from_fx_node(
-                    n, use_nccl_estimator=False
-                )
-                if not (est_ms > 0):
-                    raise AssertionError(f"Expected est_ms > 0, got {est_ms}")
-                est_ms_nccl = estimate_nccl_collective_runtime_from_fx_node(
-                    n, use_nccl_estimator=True
-                )
-                if not (est_ms_nccl > 0):
-                    raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
-
-    @skip_if_lt_x_gpu(2)
     @requires_triton()
-    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16, "bfloat16")
-    def test_schedule_overlap_benchmark(self):
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
+    def test_schedule_overlap_benchmark(self, device):
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
+        backend = c10d.get_default_backend_for_device(device.type)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -4268,12 +4220,12 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                 rs_3_out,
             )
 
-        x = torch.ones(4, 384, device=self.device, dtype=torch.float32)
-        w = torch.ones(384, 512, device=self.device, dtype=torch.float32)
-        ag_0 = torch.ones(1024, 512, device=self.device, dtype=torch.float32)
-        ag_1 = torch.ones(512, 1024, device=self.device, dtype=torch.float32)
-        ag_2 = torch.ones(1024, 512, device=self.device, dtype=torch.float32)
-        ag_3 = torch.ones(512, 1024, device=self.device, dtype=torch.float32)
+        x = torch.ones(4, 384, device=device, dtype=torch.float32)
+        w = torch.ones(384, 512, device=device, dtype=torch.float32)
+        ag_0 = torch.ones(1024, 512, device=device, dtype=torch.float32)
+        ag_1 = torch.ones(512, 1024, device=device, dtype=torch.float32)
+        ag_2 = torch.ones(1024, 512, device=device, dtype=torch.float32)
+        ag_3 = torch.ones(512, 1024, device=device, dtype=torch.float32)
         inputs = [x, w, ag_0, ag_1, ag_2, ag_3]
         from torch._inductor.fx_passes.overlap_scheduling import (
             schedule_overlap_bucketing,
@@ -4298,7 +4250,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
 
     @skip_if_lt_x_gpu(2)
     @requires_triton()
-    def test_overlap_scheduling_device_put_sync(self):
+    def test_overlap_scheduling_device_put_sync(self, device):
         """
         Test that overlap scheduling handles async device_put correctly.
 
@@ -4319,9 +4271,11 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
         correctly with overlap scheduling.
         """
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
+        backend = c10d.get_default_backend_for_device(device.type)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -4423,7 +4377,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
 
         # Random router scores for each token per expert
         tokens_expert_scores = torch.randn(
-            num_tokens, num_experts, device=self.device, dtype=torch.float32
+            num_tokens, num_experts, device=device, dtype=torch.float32
         )
 
         # Precompute num_tokens_per_expert from topk selection (outside compiled fn)
@@ -4437,7 +4391,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
         # Total routed tokens = sum of tokens per expert
         total_routed_tokens = int(num_tokens_per_expert.sum().item())
         routed_input = torch.randn(
-            total_routed_tokens, hidden_dim, device=self.device, dtype=torch.float32
+            total_routed_tokens, hidden_dim, device=device, dtype=torch.float32
         )
 
         torch._inductor.config.post_grad_custom_post_pass = overlap_pass
@@ -4456,7 +4410,7 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
 
     @skip_if_lt_x_gpu(2)
     @requires_triton()
-    def test_benchmark_collective_with_symint_args(self):
+    def test_benchmark_collective_with_symint_args(self, device):
         """
         Test that collective benchmarking handles SymInt non-tensor arguments.
 
@@ -4465,9 +4419,11 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
         before calling the collective.
         """
         store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
+        device = torch.device(torch.device(device).type, self.rank)
+        torch.accelerator.set_device_index(device)
+        backend = c10d.get_default_backend_for_device(device.type)
         c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
+            backend=backend, store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
@@ -4502,11 +4458,11 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
 
         torch._inductor.config.post_grad_custom_post_pass = _pass
 
-        w = torch.randn(HIDDEN, HIDDEN, device=self.device)
+        w = torch.randn(HIDDEN, HIDDEN, device=device)
         compiled = torch.compile(func, backend="inductor", fullgraph=True, dynamic=True)
 
         for n in (7, 11):
-            x = torch.randn(n, HIDDEN, device=self.device)
+            x = torch.randn(n, HIDDEN, device=device)
             compiled(x, w, group_size, group_name)
 
 
@@ -4576,6 +4532,51 @@ class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
             store=store,
             timeout=timeout,
         )
+
+    @requires_gloo()
+    def test_regression_use_nccl_estimate_with_gloo(self):
+        # Test checks that using nccl estimator option does not hard fail
+        # with backends that does not support runtime estimations, e.g. gloo
+        store = c10d.FileStore(self.file_name, self.world_size)
+        c10d.init_process_group(
+            backend="gloo", store=store, rank=self.rank, world_size=self.world_size
+        )
+        group = c10d.distributed_c10d._get_default_group()
+        group_name = "default"
+        torch._C._distributed_c10d._register_process_group(
+            group_name, torch.distributed.group.WORLD
+        )
+        group_size = group.size()
+
+        def func(inp, group_size, group_name):
+            ag_0_out = torch.ops._c10d_functional.all_gather_into_tensor(
+                inp, group_size, group_name
+            )
+            ag_0_wait = torch.ops.c10d_functional.wait_tensor(ag_0_out)
+            ag_1_out = torch.ops._c10d_functional.all_gather_into_tensor(
+                ag_0_wait, group_size, group_name
+            )
+            ag_1_wait = torch.ops.c10d_functional.wait_tensor(ag_1_out)
+            return ag_1_wait
+
+        gm = make_fx(func)(torch.ones(4, 4), group_size, group_name)
+        g = gm.graph
+        for n in g.nodes:
+            if is_all_gather_into_tensor(n):
+                from torch._inductor.comm_analysis import (
+                    estimate_nccl_collective_runtime_from_fx_node,
+                )
+
+                est_ms = estimate_nccl_collective_runtime_from_fx_node(
+                    n, use_nccl_estimator=False
+                )
+                if not (est_ms > 0):
+                    raise AssertionError(f"Expected est_ms > 0, got {est_ms}")
+                est_ms_nccl = estimate_nccl_collective_runtime_from_fx_node(
+                    n, use_nccl_estimator=True
+                )
+                if not (est_ms_nccl > 0):
+                    raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
 
     def test_sync_cache_decision_cross_ranks(self):
         # A cache hit on one rank and a miss on another leaves only the missing rank
@@ -4699,7 +4700,7 @@ class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
         device = torch.device(c10d.distributed_c10d._get_object_coll_device(pg))
         self.assertEqual(pg._get_backend(device).options._timeout, timeout)
 
-    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
     def test_sync_decision_cross_ranks(self):
         from torch._functorch.partitioners import _sync_decision_cross_ranks
 
@@ -4734,7 +4735,7 @@ class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
         saved_values = _sync_decision_cross_ranks(test_graph, saved_values)
         self.assertEqual(saved_values, [wt1])
 
-    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
     def test_sync_decision_cross_ranks_different_inputs_skips_sync(self):
         # When ranks have structurally different graphs, has_same_nodes returns
         # False and the cross-rank sync is skipped, so each rank keeps its own
@@ -4769,7 +4770,7 @@ class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
         saved_values = _sync_decision_cross_ranks(test_graph, [extra])
         self.assertEqual(saved_values, [extra])
 
-    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
     def test_sync_decision_cross_ranks_invalid_node_error(self):
         # Reproduces the "Node X was invalid, but is output" assertion error.
         #
