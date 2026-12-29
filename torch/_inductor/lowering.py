@@ -4438,6 +4438,9 @@ make_fallback(aten._efficient_attention_backward.default, sdpa_constraint)
 make_fallback(aten.index_reduce)
 make_fallback(aten.repeat_interleave.Tensor, override_decomp=True)
 
+# Reached when the Inductor fill_tensor decomposition defers to checked scalar fill.
+make_fallback(aten.fill.Tensor, override_decomp=True)
+
 make_fallback(aten._weight_norm_interface_backward.default, require_contiguous)
 
 
@@ -4766,8 +4769,9 @@ def tensor(data, *, dtype=None, device=None, layout=None, pin_memory=False):
             return result
 
     elif isinstance(data, (float, int)):
-        if _truncate_fp and isinstance(data, float):
-            data = cast(float, round_scalar_to_dtype(data, dtype))
+        if _truncate_fp:
+            # Integers too: bf16 can't hold 257.
+            data = cast(float, round_scalar_to_dtype(float(data), dtype))
 
         def inner_fn(index):
             return ops.constant(data, dtype)

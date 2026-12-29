@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import copyreg
 import dataclasses
+import enum
 import functools
 import hashlib
 import importlib
@@ -741,13 +742,22 @@ def _get_stable_obj_key(obj: object) -> str | None:
     Used by FxGraphCachePickler.reducer_override as a fallback for objects
     whose types don't support default pickling (e.g. pybind11 enums).
 
-    The key is derived from the object's fully-qualified type name plus
-    values obtained via known accessor patterns (pybind11 enum, Python enum,
-    etc.).  Returns ``None`` if no accessor succeeds, letting the caller
-    decide how to handle the failure.
+    For symbolic opaque objects, use the values Dynamo reads at trace time
+    (see Note [Opaque Objects] in torch/_library/opaque_object.py). Return
+    `None` if we cannot capture all the state the graph may depend on.
     """
     t = type(obj)
     type_id = f"{t.__module__}.{t.__qualname__}"
+
+    # Enums are registered constants. Keep their name/value keys. For other
+    # registered types, never fall back to probing e.g. ProcessGroup.name,
+    # whose bound method repr includes the object's address.
+    if opaque_object.is_custom_class(t) and not isinstance(obj, enum.Enum):
+        members = opaque_object.get_opaque_obj_cache_key_members(obj)
+        if members is None:
+            return None
+        return f"{type_id}:{repr(members)}"
+
     parts = []
     for accessor in (
         lambda o: o.type.name,  # pybind11 enum pattern
@@ -3295,12 +3305,12 @@ ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
                 const_cpp += (
                     f"unsigned char _binary_constants_bin_start[{consts_size}] = {{\t\n"
                 )
-                count_bytes = 0
-                for c in consts:
-                    const_cpp += f"{c}, "
-                    count_bytes = count_bytes + 1
-                    if count_bytes % 16 == 0:
-                        const_cpp += "\t\n"
+                const_cpp += "\t\n".join(
+                    ", ".join(map(str, consts[start : start + 16])) + ", "
+                    for start in range(0, consts_size, 16)
+                )
+                if consts_size and consts_size % 16 == 0:
+                    const_cpp += "\t\n"
                 const_cpp += "};\t\n"
                 const_cpp += f"alignas({align_bytes}) extern unsigned char * _binary_constants_bin_end;\t\n"
                 return const_cpp, "weights.cpp"
@@ -4695,7 +4705,7 @@ class CppPythonBindingsCodeCache(CppCodeCache):
         #include <cstdlib>
         #include <cerrno>
 
-        // This is defined in guards.cpp so we don't need to import PyTorch headers that are slooow.
+        // This is defined in inductor_runtime_helpers.cpp so we don't need to import PyTorch headers that are slooow.
         // We manually link it below to workaround issues with fbcode build.
         static void* (*_torchinductor_pyobject_tensor_data_ptr)(PyObject* obj);
 

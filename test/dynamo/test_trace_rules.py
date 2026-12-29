@@ -29,6 +29,7 @@ from torch._dynamo.variables import (
     TorchInGraphFunctionVariable,
     UserFunctionVariable,
 )
+from torch._dynamo.variables._torch_handlers_registry import TorchHandlerRegistry
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -501,6 +502,24 @@ class TraceRuleTests(torch._dynamo.test_case.TestCase):
                 torch._dynamo.trace_rules.SKIP_DIRS = skip_dirs_backup
                 torch._dynamo.trace_rules.SKIP_DIRS_RE = skip_dirs_re_backup
 
+    def test_add_updates_skipped_files(self):
+        import wave
+
+        from torch._dynamo import trace_rules
+
+        self.assertFalse(trace_rules.check_file(wave.__file__).skipped)
+        with (
+            unittest.mock.patch.object(
+                trace_rules, "SKIP_DIRS", [*trace_rules.SKIP_DIRS]
+            ),
+            unittest.mock.patch.object(
+                trace_rules, "SKIP_DIRS_RE", trace_rules.SKIP_DIRS_RE
+            ),
+        ):
+            trace_rules.add(wave)
+            self.assertTrue(trace_rules.check_file(wave.__file__).skipped)
+        self.assertFalse(trace_rules.check_file(wave.__file__).skipped)
+
     def test_no_special_handlers_for_torch_non_c_bindings(self):
         handlers = TorchInGraphFunctionVariable._get_handlers()
         # These handlers are manually audited to be safe
@@ -539,6 +558,17 @@ class TraceRuleTests(torch._dynamo.test_case.TestCase):
                     "Otherwise, add it to `manual_torch_name_rule_map` instead."
                 ),
             )
+
+    def test_torch_handler_registry_rejects_second_handler(self):
+        first, second = TorchHandlerRegistry(), TorchHandlerRegistry()
+        handler = first.register(math.sin, math.cos)(lambda *args: None)
+        self.assertEqual(first.handlers, {math.sin: handler, math.cos: handler})
+        second.register(math.cos)(lambda *args: None)
+
+        with self.assertRaisesRegex(AssertionError, "Handler already registered"):
+            first.register(math.sin)(handler)
+        with self.assertRaisesRegex(AssertionError, "Handler already registered"):
+            first.update(second)
 
     def test_almost_impossible_missing_name(self):
         class weird:
