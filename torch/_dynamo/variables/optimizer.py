@@ -31,7 +31,7 @@ from torch._guards import Source
 from torch._logging import getArtifactLogger
 from torch.utils._pytree import tree_map_only
 
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     ConstDictKeySource,
@@ -337,7 +337,18 @@ class OptimizerVariable(UserDefinedObjectVariable):
                         all_static = False
                         non_static_grads.append(grad_source)
                 else:
-                    install_guard(grad_source.make_guard(GuardBuilder.CONSTANT_MATCH))
+                    install_guard(
+                        grad_source.make_guard(GuardBuilder.CONSTANT_MATCH),
+                        recompile_hint=(
+                            "Dynamo traced this optimizer step while "
+                            f"{strip_local_scope(grad_source.name)!r} was None, so the "
+                            "compiled step treats that parameter as having no gradient. "
+                            "A later step where it has a gradient recompiles. This "
+                            "usually means step() ran before backward(), the traced "
+                            "iteration did not use this parameter, or it had "
+                            "requires_grad=False."
+                        ),
+                    )
 
             # Note: to avoid spam logs only warn if perf hint artifact is enabled
             # (NB: artifacts are only enabled at the debug or warning level)
