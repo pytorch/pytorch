@@ -208,17 +208,11 @@ class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
         self.assertIn("reported key: unknown_test_arch", logs.output[0])
         self.assertIn("returning None", logs.output[0])
 
-    def _stub_triton_testing_if_missing(self):
-        if triton_utils.has_triton_package():
-            return
-        testing = types.SimpleNamespace(get_dram_gbps=None)
-        triton = types.SimpleNamespace(testing=testing)
-        self.enterContext(
-            mock.patch.dict(sys.modules, {"triton": triton, "triton.testing": testing})
-        )
-
+    @unittest.skipIf(
+        not triton_utils.has_triton_package(),
+        "requires Triton",
+    )
     def test_get_device_dram_gbps_triton_fallback_uses_device_index(self):
-        self._stub_triton_testing_if_missing()
         with mock.patch(
             "torch._inductor.utils._get_device_info_key",
             return_value=None,
@@ -253,9 +247,12 @@ class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
 
         datasheet_dram_bw_gbs.assert_called_once_with()
 
+    @unittest.skipIf(
+        not triton_utils.has_triton_package(),
+        "requires Triton",
+    )
     def test_get_gpu_dram_gbps_preserves_triton_fallback(self):
         """Use Triton's active-device bandwidth query when no datasheet value exists."""
-        self._stub_triton_testing_if_missing()
         with (
             mock.patch(
                 "torch._inductor.utils.datasheet_dram_bw_gbs",
