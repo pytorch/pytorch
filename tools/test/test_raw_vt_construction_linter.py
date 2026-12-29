@@ -484,6 +484,15 @@ class TestRawVTConstructionLinter(unittest.TestCase):
         self.assertEqual(self.check(source, "torch/_dynamo/variables/builder.py"), [])
         self.assertEqual(len(self.check(source, "torch/_dynamo/builder.py")), 1)
 
+    def test_parts_of_builder_are_exempt(self) -> None:
+        source = "from torch._dynamo.variables import ValueVariable\nValueVariable(1)\n"
+        part = "_builder_sourceless.py"
+        self.assertEqual(self.check(source, f"torch/_dynamo/variables/{part}"), [])
+        self.assertEqual(len(self.check(source, f"torch/_dynamo/{part}")), 1)
+        self.assertEqual(
+            len(self.check(source, "torch/_dynamo/variables/_other.py")), 1
+        )
+
     def test_syntax_error_is_a_lint_message(self) -> None:
         messages = self.check("if:\n")
         self.assertEqual(len(messages), 1)
