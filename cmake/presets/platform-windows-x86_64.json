@@ -36,19 +36,21 @@
       ],
       "cacheVariables": {
         "TORCH_CUDA_ARCH_LIST": "7.5;8.0;8.6;9.0;10.0;12.0",
+        "TORCH_BUNDLE_CUDA_DLLS": "OFF",
         "USE_MAGMA": "OFF"
       }
     },
     {
       "name": "ci-cuda",
       "hidden": true,
-      "$comment": "Windows CI builds without WERROR.",
+      "$comment": "Windows CI builds without WERROR. Not from CD: TORCH_BUNDLE_CUDA_DLLS.",
       "inherits": [
         "ci",
         "cd-cuda"
       ],
       "cacheVariables": {
         "TORCH_CUDA_ARCH_LIST": "8.6",
+        "TORCH_BUNDLE_CUDA_DLLS": null,
         "WERROR": "OFF"
       }
     },
