@@ -1249,7 +1249,6 @@ class TestFlattenOptimNestedState(TestCase):
         new_optim.step()
 
 
-
 class TestIgnoreFrozenParams(TestCase):
     class _TiedModel(nn.Module):
         def __init__(self) -> None:
@@ -1287,6 +1286,20 @@ class TestIgnoreFrozenParams(TestCase):
             ),
         )
         self.assertEqual(set(state_dict.keys()), {"weight", "bias"})
+
+    def test_ignore_frozen_tied_params_alias_already_removed(self) -> None:
+        model = self._TiedModel()
+        model.embed.weight.requires_grad_(False)
+
+        def drop_tied_alias(module, state_dict, prefix, local_metadata):
+            state_dict.pop(prefix + "lm_head.weight", None)
+
+        model._register_state_dict_hook(drop_tied_alias)
+        state_dict = get_model_state_dict(
+            model, options=StateDictOptions(ignore_frozen_params=True)
+        )
+        self.assertEqual(set(state_dict.keys()), {"proj.weight", "proj.bias"})
+
 
 if __name__ == "__main__":
     run_tests()

@@ -541,7 +541,7 @@ def _get_model_state_dict(
                 continue
             fqns = _get_fqns(model, key)
             for fqn in fqns:
-                state_dict.pop(fqn)
+                state_dict.pop(fqn, None)
 
     if info.submodule_prefixes:
         new_state_dict: dict[str, ValueType] = {}
