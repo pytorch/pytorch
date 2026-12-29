@@ -32,7 +32,7 @@ from torch._library.opaque_object import is_opaque_constant_type
 from torch.utils import _pytree as pytree
 
 
-# The messages of the pickler were logged by guards.py before it moved here.
+# People filter for the messages of the pickler under the logger of guards.py.
 log = logging.getLogger("torch._dynamo.guards")
 
 
