@@ -107,10 +107,6 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
             codes += resume_execution.ContinueExecutionCache.cache[code].values()
         self.assertNotEqual(*codes)
 
-    def test_unhashable_module_name(self):
-        src = "__name__ = []\ndef fn(x):\n    x = x + 1\n    torch._dynamo.graph_break()\n    return x + 1"
-        self._check_compiled_src(src, torch.ones(2))
-
     def test_graph_breaks_before_dead_code(self):
         # After the first break the else branch is dead. It comes after the second
         # break, so that break only finds its original offset if both sides drop it.

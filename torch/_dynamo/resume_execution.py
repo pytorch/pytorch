@@ -34,6 +34,7 @@ from .bytecode_transformation import (
     Instruction,
     instruction_size,
     overwrite_instruction,
+    propagate_inst_exn_table_entries,
     transform_code_object,
     unique_id,
 )
@@ -617,6 +618,7 @@ class ContinueExecutionCache:
                         ]
 
             # Keep only the code that can still run after the graph break.
+            propagate_inst_exn_table_entries(prefix)
             live = remove_dead_code(prefix + instructions)
             live_set = set(live)
             # generate_based_on_original_code_object matches these with the end of
