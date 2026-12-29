@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 import copy
+import itertools
 import operator
 import random
 import re
@@ -2234,6 +2235,38 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         self.assertEqual(out, f(const, torch.zeros(4)))
         self.assertEqual(const_after, const)
         self.assertEqual(counter.frame_count, 2)
+
+    def test_synthetic_base_from_storage_dynamic_shapes(self):
+        # The inputs share a storage but have no ._base, so the synthetic base
+        # is made from the storage, whose size is symbolic here. The storage may
+        # extend past the end of the inputs.
+        def f(x, y):
+            x.add_(1)
+            y.mul_(2)
+            return x * 2
+
+        def make_inputs(size, offset, tail):
+            storage = torch.arange(float(size + offset + tail)).untyped_storage()
+            return [torch.empty(0).set_(storage, o, (size,), (1,)) for o in (0, offset)]
+
+        for backend, layouts in itertools.product(
+            ("aot_eager", "inductor"),
+            (
+                [(10, 0, 0), (6, 0, 0)],
+                [(10, 0, 4), (6, 0, 0), (8, 0, 9)],
+                [(10, 2, 4), (6, 5, 0), (8, 4, 9)],
+            ),
+        ):
+            with self.subTest(backend=backend, layouts=layouts):
+                torch._dynamo.reset()
+                cnt = CompileCounterWithBackend(backend)
+                opt_f = torch.compile(f, backend=cnt, fullgraph=True, dynamic=True)
+                for layout in layouts:
+                    inputs = make_inputs(*layout)
+                    inputs_ref = make_inputs(*layout)
+                    self.assertEqual(opt_f(*inputs), f(*inputs_ref))
+                    self.assertEqual(inputs, inputs_ref)
+                self.assertEqual(cnt.frame_count, 1)
 
     def test_synthetic_base_storage_offset_guard(self):
         def f(x, y, c):
