@@ -3217,6 +3217,8 @@ def compile(
     Optimizes given model/function using TorchDynamo and specified backend.
     If you are compiling an :class:`torch.nn.Module`, you can also use :meth:`torch.nn.Module.compile`
     to compile the module inplace without changing its structure.
+    To compile ahead of time and load the result in another process, see
+    :ref:`torch.precompile <torch.compiler_precompile>`.
 
     Concretely, for every frame executed within the compiled region, we will attempt
     to compile it and cache the compiled result on the code object for future
@@ -3490,6 +3492,13 @@ if "TORCH_CUDA_SANITIZER" in os.environ:
 # Populate magic methods on SymInt and SymFloat
 import torch.fx.experimental.sym_node
 from torch import compiler as compiler, fx as fx
+
+# torch.precompile is torch.compiler.precompile under a shorter name. The
+# sys.modules entry makes "import torch.precompile" resolve to it as well.
+from torch.compiler import precompile as precompile
+
+
+sys.modules["torch.precompile"] = precompile
 
 
 class _TritonLibrary:
