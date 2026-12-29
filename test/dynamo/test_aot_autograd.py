@@ -53,6 +53,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
+    scoped_load_inline,
 )
 from torch.utils._sympy.symbol import make_symbol, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
@@ -2364,6 +2365,72 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             )
             self.assertEqual(b2_after_hit, b2_after_hit_ref)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+
+    def _check_leaf_and_view_reuse_raises(self, make_view):
+        def f(x, v):
+            y = v * 3
+            with torch.no_grad():
+                v.mul_(2)
+            return y + x
+
+        counter = CompileCounterWithBackend("aot_eager")
+        f_compiled = torch.compile(f, backend=counter, fullgraph=True)
+        results = []
+        for fn in (f, f_compiled):
+            x = torch.arange(4.0, requires_grad=True)
+            out = fn(x, x.view(-1))
+            out.sum().backward()
+            results.append((out, x, x.grad))
+        self.assertEqual(results[0], results[1])
+
+        # Dynamo doesn't guard on where a view came from, so it reuses the graph.
+        x = torch.arange(4.0, requires_grad=True)
+        with self.assertRaisesRegex(RuntimeError, "gradient does not flow straight"):
+            f_compiled(x, make_view(x))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_leaf_and_view_reuse_with_custom_function(self):
+        class ScaledView(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.view(-1)
+
+            @staticmethod
+            def backward(ctx, g):
+                return g * 7
+
+        self._check_leaf_and_view_reuse_raises(ScaledView.apply)
+
+    @scoped_load_inline
+    def test_leaf_and_view_reuse_with_cpp_custom_function(self, load_inline):
+        cpp_source = """
+struct ScaledView : public torch::autograd::Function<ScaledView> {
+  static torch::Tensor forward(
+      torch::autograd::AutogradContext* ctx,
+      const torch::Tensor& x) {
+    return x.view({-1});
+  }
+
+  static torch::autograd::variable_list backward(
+      torch::autograd::AutogradContext* ctx,
+      torch::autograd::variable_list grad_output) {
+    return {grad_output[0] * 7};
+  }
+};
+
+torch::Tensor scaled_view(torch::Tensor x) {
+  return ScaledView::apply(x);
+}
+        """
+        module = load_inline(
+            name="test_leaf_and_view_reuse_cpp",
+            cpp_sources=cpp_source,
+            functions="scaled_view",
+        )
+        self._check_leaf_and_view_reuse_raises(module.scaled_view)
+        self._check_leaf_and_view_reuse_raises(
+            lambda x: module.scaled_view(x).split(4)[0]
+        )
 
     def test_inputs_overlapping_with_mutation_stress(self):
         # Stress test for the StorageOverlapPartition guard.

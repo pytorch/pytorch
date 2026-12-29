@@ -6845,6 +6845,8 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
             elif kind == "custom_function_split":
                 v = ScaledView.apply(x).split(4)[0]
             elif kind in ("no_grad", "detached_view"):
+                # For detached_view, the base is the detached copy, so x is the
+                # input whose gradient doesn't flow to it.
                 v.requires_grad_()
             elif kind == "hook":
                 v.register_hook(lambda g: g * 7)
@@ -6869,19 +6871,39 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
                 v.mul_(2)
             return y + x
 
+        def chained_view(leaf):
+            return leaf, leaf.view(2, 2).view(-1)
+
+        def nonleaf_base(leaf):
+            base = leaf * 5
+            return base, base.view(2, 2).view(-1)
+
+        def split_view(leaf):
+            return leaf, leaf.split(4)[0]
+
+        def no_grad_inputs(leaf):
+            x = leaf.detach().clone()
+            return x, x.view(-1)
+
+        # The first case compiles the graph, and the others reuse it.
         f_compiled = aot_function(f, nop)
-        x = torch.ones(4, device=device, requires_grad=True)
-        f_compiled(x, x.view(2, 2).view(-1)).sum().backward()
-        self.assertEqual(x.grad, torch.full_like(x, 4))
+        for make_inputs in (chained_view, nonleaf_base, split_view, no_grad_inputs):
+            results = []
+            for fn in (f, f_compiled):
+                leaf = torch.arange(4.0, device=device, requires_grad=True)
+                x, v = make_inputs(leaf)
+                out = fn(x, v)
+                if out.requires_grad:
+                    out.sum().backward()
+                results.append((out, x, leaf.grad))
+            self.assertEqual(results[0], results[1])
 
+        # Hooks and retain_grad() don't matter when no gradient is needed.
         x = torch.ones(4, device=device, requires_grad=True)
-        base = x * 5
-        f_compiled(base, base.view(2, 2).view(-1)).sum().backward()
-        self.assertEqual(x.grad, torch.full_like(x, 20))
-
-        x = torch.ones(4, device=device, requires_grad=True)
-        f_compiled(x, x.split(4)[0]).sum().backward()
-        self.assertEqual(x.grad, torch.full_like(x, 4))
+        v = x.view(-1)
+        v.retain_grad()
+        with torch.no_grad():
+            self.assertEqual(f_compiled(x, v), torch.full_like(x, 5))
 
     @onlyAccelerator
     def test_synthetic_base_base_attribute_is_none(self, device):

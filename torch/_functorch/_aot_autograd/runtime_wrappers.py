@@ -1884,17 +1884,24 @@ def _check_synthetic_base_gradients(base: Tensor, aliases: list[Tensor]) -> None
     # already flow straight to base. Only the real tensors can tell: fake tensors
     # lose earlier autograd history, and Dynamo doesn't guard on any of this.
     # Hooks on grad_fn or on a view between alias and base can't be seen from here.
+    if not torch.is_grad_enabled():
+        return
+    if not base.requires_grad and not any(a.requires_grad for a in aliases):
+        return
+
     AccumulateGrad = torch._C._functions.AccumulateGrad
     base_edge = (base.grad_fn, base.output_nr)
     for alias in aliases:
         if alias is base:
             continue
-        # Walk back through the view ops between alias and base.
+        # Walk back through the view ops between alias and base. Stop at custom
+        # Functions, both Python (_FunctionBase) and C++ (CppFunction).
         node, output_nr = alias.grad_fn, alias.output_nr
         while (
             node is not None
             and (node, output_nr) != base_edge
             and not isinstance(node, torch._C._FunctionBase)
+            and type(node).__name__ != "CppFunction"
             and len(node.next_functions) == 1
         ):
             node, output_nr = node.next_functions[0]
@@ -1903,7 +1910,8 @@ def _check_synthetic_base_gradients(base: Tensor, aliases: list[Tensor]) -> None
             flows_to_base = isinstance(node, AccumulateGrad) and node.variable is base
         else:
             flows_to_base = (node, output_nr) == base_edge
-        if not flows_to_base or alias._backward_hooks or alias.retains_grad:
+        is_plain_view = alias._base is base and flows_to_base
+        if not is_plain_view or alias._backward_hooks or alias.retains_grad:
             raise RuntimeError(
                 "aot_autograd() does not yet handle input mutations on views whose gradient does not flow straight to "
                 "their base. The base was detached after the view was created, or the view was created under no_grad, "
@@ -2040,6 +2048,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         (
             fw_metadata_updated,
             aliased_arg_idx_with_metadata_mutations,
+            self.leaf_and_view_bases,
         ) = create_synthetic_base_metadata(
             fw_metadata,
             synthetic_base_info,
@@ -2066,10 +2075,6 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 self.base_groups[base_idx].append(orig_idx)
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
-        for base_idx, group in self.base_groups.items():
-            leafness = {fw_metadata.input_info[i].is_leaf for i in group}
-            if len(leafness) > 1:
-                self.leaf_and_view_bases.append(base_idx)
 
         self.concrete_storage_offset_source_indices = []
         for group in self.base_groups.values():
@@ -2195,7 +2200,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         )
         buf.bind(torch=torch, _compiled_fn_=compiled_fn)
         if self.trace_joint and self.leaf_and_view_bases:
-            buf.bind(_check_gradients=_check_synthetic_base_gradients)
+            buf.bind(_check_gradients_=_check_synthetic_base_gradients)
 
         with buf.indent():
             buf.writeline(f"_bases = [None] * {num_bases}")
@@ -2223,7 +2228,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     buf.writeline(f"_bases[{base_idx}] = _b")
                 if self.trace_joint and base_idx in self.leaf_and_view_bases:
                     aliases = ", ".join(f"args[{i}]" for i in group)
-                    buf.writeline(f"_check_gradients(_bases[{base_idx}], [{aliases}])")
+                    buf.writeline(f"_check_gradients_(_bases[{base_idx}], [{aliases}])")
 
             other_items = ", ".join(f"args[{orig}]" for orig in other_indices)
             buf.writeline(f"_new_args = _bases + [{other_items}]")

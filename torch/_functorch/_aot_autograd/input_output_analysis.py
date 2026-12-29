@@ -209,7 +209,8 @@ def remove_dupe_metadata(
 # and compare it to this output for sanity.
 #
 # In addition to the updated metadata, also return the list of input indices
-# that will need to be updated in the synthetic base epilogue
+# that will need to be updated in the synthetic base epilogue, and the indices
+# of the bases that are passed as a leaf together with non-leaf views of it
 def create_synthetic_base_metadata(
     m: ViewAndMutationMeta,
     # Maps each outer argument idx to its inner idx (or, if this outer arg is generated from a
@@ -218,7 +219,7 @@ def create_synthetic_base_metadata(
     outer_args: list[Any],
     inner_args: list[Any],
     inner_args_desc: list[AOTInput],
-) -> tuple[ViewAndMutationMeta, list[int]]:
+) -> tuple[ViewAndMutationMeta, list[int], list[int]]:
     # maps inner arg indices to outer arg indices
     synthetic_base_to_indices: dict[int, list[int]] = {}
     for inner_idx in range(len(inner_args)):
@@ -237,6 +238,7 @@ def create_synthetic_base_metadata(
     # generate the requires_grad info on those same mutated inputs, but after constructing synthetic bases.
     # pyrefly: ignore [implicit-any]
     input_infos = []
+    leaf_and_view_bases: list[int] = []
     for inner_idx, outer_indices in synthetic_base_to_indices.items():
         any_leaf = any(m.input_info[x].is_leaf for x in outer_indices)
         all_leaf = all(m.input_info[x].is_leaf for x in outer_indices)
@@ -259,6 +261,7 @@ def create_synthetic_base_metadata(
                     "single-output view ops (so not split() or a custom autograd.Function), "
                     f"got leaves={leaves}, non_leaves={non_leaves}"
                 )
+            leaf_and_view_bases.append(inner_idx)
 
         # Inputs mutated only in the backward are not mutated in the forward, so
         # a base made only of those must take the backward-mutation path.
@@ -463,6 +466,7 @@ def create_synthetic_base_metadata(
             subclass_tangent_meta=subclass_tangent_meta,
         ),
         outer_aliased_arg_idx_with_metadata_mutations,
+        leaf_and_view_bases,
     )
 
 
