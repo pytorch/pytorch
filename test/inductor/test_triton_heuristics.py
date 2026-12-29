@@ -167,7 +167,11 @@ def _get_cos_kernel_caching_autotuner_args(device):
             "xnumel": "i32",
             "XBLOCK": "constexpr",
         },
-        "device": DeviceProperties.create(torch.device(device)),
+        "device": (
+            TestTritonHeuristics._fake_cuda_device_properties()
+            if device is None
+            else DeviceProperties.create(torch.device(device))
+        ),
         "constants": {},
         "configs": [AttrsDescriptorWrapper(divisible_by_16=(0, 1, 2), equal_to_1=())],
     }
@@ -562,27 +566,6 @@ class TestTritonHeuristics(TestCase):
 
         self.assertEqual(result, configs)
 
-    def test_tma_pointwise_config_uses_wide_two_warp_block(self):
-        device = DeviceProperties(
-            type="cuda",
-            index=0,
-            multi_processor_count=1,
-            cc=90,
-            major=9,
-            max_threads_per_block=1024,
-            warp_size=32,
-        )
-        configs = pointwise(
-            {"x": 1024 * 1024},
-            triton_meta={"device": device},
-            inductor_meta={"tma_variant": True},
-            return_configs=True,
-        )
-
-        self.assertEqual(len(configs), 1)
-        self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
-        self.assertEqual(configs[0].num_warps, 2)
-
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(
             type="cuda",
@@ -670,150 +653,6 @@ class TestTritonHeuristics(TestCase):
 
         with self.assertRaisesRegex(AssertionError, "exceeds Triton maximum"):
             make_matmul_triton_config({"x": 256, "y": 128, "r": 64}, 8, 1)
-
-    @parametrize(
-        "xnumel,rnumel,reduction_hint,rsplit_size,expected_max_configs",
-        [
-            (2048, 128, ReductionHint.INNER, None, [(1, 2), (8, 2), (32, 2)]),
-            (2048, 128, ReductionHint.OUTER, None, [(32, 8), (1, 2), (8, 8)]),
-            (
-                2048,
-                128,
-                ReductionHint.OUTER_TINY,
-                None,
-                [(4, 4), (1, 2), (8, 8), (32, 8)],
-            ),
-            (512, 256, ReductionHint.INNER, None, [(1, 2), (8, 2)]),
-            (1024, 256, ReductionHint.INNER, None, [(4, 1), (1, 2), (8, 2)]),
-            (2048, 256, ReductionHint.DEFAULT, None, [(1, 2), (8, 8)]),
-            (2048, 256, ReductionHint.INNER, None, [(4, 1), (1, 2), (8, 2)]),
-            (2048, 256, ReductionHint.INNER, 128, [(1, 2), (8, 2)]),
-            (2048, 256, ReductionHint.OUTER, None, [(8, 8), (1, 2)]),
-            (
-                2048,
-                256,
-                ReductionHint.OUTER_TINY,
-                None,
-                [(2, 4), (1, 2), (8, 8)],
-            ),
-            (2048, 512, ReductionHint.INNER, None, [(2, 1), (1, 4), (8, 4)]),
-            (2048, 512, ReductionHint.INNER, 128, [(1, 4), (8, 4)]),
-            (2048, 512, ReductionHint.OUTER, None, [(8, 8), (1, 4)]),
-            (2048, 512, ReductionHint.OUTER_TINY, None, [(1, 4), (8, 8)]),
-            (2048, 1024, ReductionHint.INNER, None, [(1, 1), (1, 8)]),
-            (2048, 1024, ReductionHint.INNER, 128, [(1, 8)]),
-            (2048, 1024, ReductionHint.OUTER, None, [(1, 8)]),
-            (2048, 1024, ReductionHint.OUTER_TINY, None, [(1, 8)]),
-            (2048, 2048, ReductionHint.INNER, None, [(1, 8)]),
-        ],
-    )
-    @parametrize(
-        "max_autotune_flag",
-        ["max_autotune", "max_autotune_pointwise", "max_autotune_reduction"],
-    )
-    def test_persistent_max_autotune_includes_default_config(
-        self,
-        xnumel,
-        rnumel,
-        reduction_hint,
-        rsplit_size,
-        expected_max_configs,
-        max_autotune_flag,
-    ):
-        size_hints = {"x": xnumel, "r0_": rnumel}
-        inductor_meta = {} if rsplit_size is None else {"RSPLIT_SIZE": rsplit_size}
-        triton_meta = {"device": self._fake_cuda_device_properties()}
-
-        default_configs = _persistent_reduction_configs(
-            size_hints=size_hints,
-            reduction_hint=reduction_hint,
-            inductor_meta=inductor_meta,
-            triton_meta=triton_meta,
-        )
-        max_autotune_configs = _persistent_reduction_configs(
-            size_hints=size_hints,
-            reduction_hint=reduction_hint,
-            inductor_meta={**inductor_meta, max_autotune_flag: True},
-            triton_meta=triton_meta,
-        )
-
-        default_keys = [triton_config_to_hashable(c) for c in default_configs]
-        max_autotune_keys = [triton_config_to_hashable(c) for c in max_autotune_configs]
-        self.assertEqual(max_autotune_keys[: len(default_keys)], default_keys)
-        self.assertEqual(len(max_autotune_keys), len(set(max_autotune_keys)))
-        self.assertEqual(
-            [(c.kwargs["XBLOCK"], c.num_warps) for c in max_autotune_configs],
-            expected_max_configs,
-        )
-
-    def test_pointwise_atomic_add_offers_four_elements_per_thread(self):
-        from torch._inductor.runtime import triton_heuristics
-
-        triton_meta = {"device": self._fake_cuda_device_properties()}
-
-        def configs(meta):
-            return [
-                (c.kwargs["XBLOCK"], c.num_warps)
-                for c in triton_heuristics.pointwise(
-                    {"x": 1 << 30},
-                    triton_meta,
-                    inductor_meta=meta,
-                    return_configs=True,
-                )
-            ]
-
-        plain = configs({})
-        atomic = configs({"atomic_add_found": True})
-        # 512 elements over 4 warps = 4 contiguous elements per thread.
-        self.assertNotIn((512, 4), plain)
-        self.assertEqual(atomic, plain + [(512, 4)])
-
-    @parametrize(
-        "xnumel,rnumel,reduction_hint,expected_wide",
-        [
-            (2**24, 8, ReductionHint.DEFAULT, [(64, 2), (128, 2), (256, 2), (512, 4)]),
-            (2**24, 8, ReductionHint.OUTER, [(64, 2), (128, 2), (256, 2), (512, 4)]),
-            (2**22, 64, ReductionHint.DEFAULT, [(64, 4)]),
-            (2**22, 128, ReductionHint.DEFAULT, []),
-            (2**24, 8, ReductionHint.INNER, []),
-            (256, 8, ReductionHint.DEFAULT, [(64, 2), (128, 2), (256, 2)]),
-        ],
-    )
-    def test_persistent_max_autotune_wide_x_configs_for_short_reductions(
-        self, xnumel, rnumel, reduction_hint, expected_wide
-    ):
-        if torch.version.hip is not None:
-            self.skipTest("wide-x persistent candidates are CUDA-only")
-        size_hints = {"x": xnumel, "r0_": rnumel}
-        triton_meta = {"device": self._fake_cuda_device_properties()}
-
-        def xblock_warps(meta):
-            return [
-                (c.kwargs["XBLOCK"], c.num_warps)
-                for c in _persistent_reduction_configs(
-                    size_hints=size_hints,
-                    reduction_hint=reduction_hint,
-                    inductor_meta=meta,
-                    triton_meta=triton_meta,
-                )
-            ]
-
-        from torch._inductor.heuristics.triton_codegen.reduction import (
-            ReductionHeuristic,
-        )
-
-        default = xblock_warps({})
-        max_autotune = xblock_warps({"max_autotune": True})
-        with patch.object(
-            ReductionHeuristic, "_persistent_wide_x_configs", return_value=[]
-        ):
-            without_wide = xblock_warps({"max_autotune": True})
-        wide = [c for c in max_autotune if c not in without_wide]
-        self.assertEqual(wide, expected_wide)
-        self.assertEqual(max_autotune[: len(without_wide)], without_wide)
-        for cfg in expected_wide:
-            self.assertNotIn(cfg, default)
-        self.assertEqual(len(max_autotune), len(set(max_autotune)))
 
     def test_max_autotune_reduction_false_keeps_default_reduction_configs(self):
         from torch._inductor.runtime import triton_heuristics
@@ -1020,30 +859,6 @@ class TestTritonHeuristics(TestCase):
         self.assertIn(
             "max_autotune_foreach", _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS
         )
-
-    def test_rocm_persistent_tiled_max_autotune_configs_remain_tiled(self):
-        size_hints = {"x": 2048, "y": 16, "r0_": 512}
-        triton_meta = {"device": self._fake_rocm_device_properties()}
-        heuristic = ROCmReductionHeuristic()
-
-        default_configs = heuristic.get_persistent_configs(
-            size_hints=size_hints,
-            reduction_hint=ReductionHint.INNER,
-            inductor_meta={},
-            triton_meta=triton_meta,
-        )
-        max_autotune_configs = heuristic.get_persistent_configs(
-            size_hints=size_hints,
-            reduction_hint=ReductionHint.INNER,
-            inductor_meta={"max_autotune": True},
-            triton_meta=triton_meta,
-        )
-
-        default_keys = [triton_config_to_hashable(c) for c in default_configs]
-        max_autotune_keys = [triton_config_to_hashable(c) for c in max_autotune_configs]
-        self.assertTrue(max_autotune_configs)
-        self.assertEqual(max_autotune_keys, default_keys)
-        self.assertTrue(all("YBLOCK" in c.kwargs for c in max_autotune_configs))
 
     def test_native_matmul_min_xblock_is_power_of_two(self):
         cfgs = _enforce_native_matmul_config_min_xblock(
@@ -1528,6 +1343,440 @@ class TestTritonHeuristics(TestCase):
         )
         self.assertNotIn("inner_tree", irs[1])
 
+    def test_reduction_min_block_preserves_tile_product(self):
+        cfg = _enforce_reduction_config_block_minimums(
+            [triton.Config({"XBLOCK": 64, "R0_BLOCK": 1024})],
+            {"x": 4096, "r0_": 4096},
+            {"min_xblock": 128},
+        )[0]
+        self.assertEqual(cfg.kwargs["XBLOCK"], 128)
+        self.assertEqual(cfg.kwargs["R0_BLOCK"], 512)
+
+        cfg = _enforce_reduction_config_block_minimums(
+            [triton.Config({"XBLOCK": 1024, "R0_BLOCK": 64})],
+            {"x": 4096, "r0_": 4096},
+            {"min_rblock": 128},
+        )[0]
+        self.assertEqual(cfg.kwargs["XBLOCK"], 512)
+        self.assertEqual(cfg.kwargs["R0_BLOCK"], 128)
+
+    def test_reduction_min_block_rejects_yblock(self):
+        with self.assertRaisesRegex(AssertionError, "do not support YBLOCK"):
+            _enforce_reduction_config_block_minimums(
+                [triton.Config({"YBLOCK": 32, "XBLOCK": 8, "R0_BLOCK": 1024})],
+                {"x": 256, "y": 256, "r0_": 4096},
+                {"min_xblock": 16},
+            )
+
+    def test_cached_autotune_enforces_reduction_min_block(self):
+        def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
+            pass
+
+        class FakeJitFunction:
+            def __init__(self):
+                self.fn = triton_fn
+
+        class CaptureAutotuner:
+            def __init__(self, *args, configs, **kwargs):
+                self.configs = configs
+
+        autotuner = cached_autotune(
+            {"x": 4096, "r0_": 4096},
+            [triton.Config({"XBLOCK": 64, "R0_BLOCK": 1024})],
+            triton_meta={},
+            heuristic_type=HeuristicType.REDUCTION,
+            inductor_meta={"min_xblock": 128},
+            caching_autotuner_cls=CaptureAutotuner,
+        )(FakeJitFunction())
+
+        cfg = autotuner.configs[0]
+        self.assertEqual(cfg.kwargs["XBLOCK"], 128)
+        self.assertEqual(cfg.kwargs["R0_BLOCK"], 512)
+
+    @staticmethod
+    def _fake_cuda_device_properties():
+        return DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=1,
+            cc=80,
+            major=8,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+
+    @staticmethod
+    def _run_single_dsr_reduction_cached_autotune(configs, fake_cache):
+        def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
+            pass
+
+        class FakeJitFunction:
+            def __init__(self):
+                self.fn = triton_fn
+
+        class CaptureAutotuner:
+            def __init__(
+                self, *args, configs, save_cache_hook, autotune_cache_info, **kwargs
+            ):
+                self.configs = configs
+                self.save_cache_hook = save_cache_hook
+                self.autotune_cache_info = autotune_cache_info
+
+        with patch(
+            "torch._inductor.runtime.triton_heuristics.AutotuneCache.create",
+            return_value=fake_cache,
+        ) as create:
+            autotuner = cached_autotune(
+                {"x": 4096, "r0_": 4096},
+                configs,
+                triton_meta={
+                    "device": TestTritonHeuristics._fake_cuda_device_properties()
+                },
+                heuristic_type=HeuristicType.REDUCTION,
+                filename="/tmp/kernel.py",
+                inductor_meta={},
+                caching_autotuner_cls=CaptureAutotuner,
+            )(FakeJitFunction())
+
+        return autotuner, create
+
+    def test_cached_autotune_uses_cache_for_single_dsr_reduction_config(self):
+        cfg = triton.Config({"XBLOCK": 1, "R0_BLOCK": 2048}, num_warps=16)
+        fake_cache = MagicMock()
+        fake_cache.read_best.return_value = None
+
+        autotuner, create = self._run_single_dsr_reduction_cached_autotune(
+            [cfg], fake_cache
+        )
+
+        create.assert_called_once()
+        self.assertIs(autotuner.save_cache_hook, fake_cache.save)
+        self.assertEqual(autotuner.autotune_cache_info["autotune_cache_state"], "miss")
+        self.assertEqual(autotuner.autotune_cache_info["num_configs"], 1)
+
+    def test_cached_autotune_loads_single_dsr_reduction_cache_hit(self):
+        original_cfg = triton.Config({"XBLOCK": 1, "R0_BLOCK": 2048}, num_warps=16)
+        dynamic_cfg = triton.Config({"XBLOCK": 1, "R0_BLOCK": 1024}, num_warps=16)
+
+        fake_cache = MagicMock()
+        fake_cache.read_best.return_value = dynamic_cfg
+
+        autotuner, _ = self._run_single_dsr_reduction_cached_autotune(
+            [original_cfg], fake_cache
+        )
+
+        self.assertEqual(autotuner.configs, [dynamic_cfg])
+        self.assertEqual(autotuner.autotune_cache_info["autotune_cache_state"], "hit")
+
+    def test_check_autotune_cache_skips_single_config_without_dsr(self):
+        cfg = triton.Config({"XBLOCK": 1, "R0_BLOCK": 2048}, num_warps=16)
+
+        with patch(
+            "torch._inductor.runtime.triton_heuristics.AutotuneCache.create"
+        ) as create:
+            configs, autotune_cache, autotune_cache_info = check_autotune_cache(
+                [cfg],
+                "/tmp/kernel.py",
+                {},
+                dynamic_scale_rblock_eligible=False,
+            )
+
+        create.assert_not_called()
+        self.assertEqual(configs, [cfg])
+        self.assertIsNone(autotune_cache)
+        self.assertEqual(autotune_cache_info["autotune_cache_state"], "only 1 config")
+
+    @unittest.skipIf(not HAS_WARP_SPEC, "FBCODE Triton is required for this test")
+    def test_template_function_ws(self):
+        triton_meta = {"device": MagicMock()}
+        num_stages = 2
+        num_warps = 4
+        num_consumer_groups = 3
+        num_buffers_warp_spec = 5
+
+        with patch(
+            "torch._inductor.runtime.triton_heuristics.cached_autotune"
+        ) as mock_cached_autotune:
+            template(
+                num_stages=num_stages,
+                num_warps=num_warps,
+                triton_meta=triton_meta,
+                num_consumer_groups=num_consumer_groups,
+                num_buffers_warp_spec=num_buffers_warp_spec,
+            )
+            mock_cached_autotune.assert_called_once()
+            configs = mock_cached_autotune.call_args[0][1]
+            self.assertEqual(configs[0].num_consumer_groups, num_consumer_groups)
+            self.assertEqual(configs[0].num_buffers_warp_spec, num_buffers_warp_spec)
+
+    def test_pre_hook_assert(self):
+        # assert if any of the configs passed to the CachingAutotuner have pre-hooks
+        args = _get_cos_kernel_caching_autotuner_args(device=None)
+
+        def pre_hook(kwargs):
+            if "in_ptr0" in kwargs:
+                kwargs["in_ptr0"].zero_()
+
+        for cfg in args["configs"]:
+            cfg.pre_hook = pre_hook
+
+        with self.assertRaisesRegex(AssertionError, "pre_hook"):
+            CachingAutotuner(**args)
+
+    def test_autotune_hints_to_configs(self):
+        device_props = self._fake_cuda_device_properties()._replace(warp_size=8)
+
+        hints = {AutotuneHint.ONE_ELEMENT_PER_THREAD}
+        size_hints = (1024,)
+        block_size = 256
+
+        seen_num_elements_per_warp = set()
+
+        def mock_triton_config(
+            size_hints,
+            x,
+            y=None,
+            z=None,
+            num_stages=None,
+            num_elements_per_warp=None,
+            min_elem_per_thread=None,
+            *,
+            warp_size=32,
+        ):
+            seen_num_elements_per_warp.add(num_elements_per_warp)
+            return None
+
+        with unittest.mock.patch(
+            "torch._inductor.runtime.triton_heuristics.triton_config",
+            mock_triton_config,
+        ):
+            _ = autotune_hints_to_configs(hints, size_hints, block_size, device_props)
+
+        self.assertTrue(8 in seen_num_elements_per_warp)
+        self.assertEqual(
+            autotune_hints_to_configs(
+                {AutotuneHint.SCALAR_ACCUMULATORS},
+                size_hints,
+                block_size,
+                device_props,
+            ),
+            [],
+        )
+
+
+@instantiate_parametrized_tests
+class TestCUDATritonHeuristics(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    _fake_cuda_device_properties = staticmethod(
+        TestTritonHeuristics._fake_cuda_device_properties
+    )
+
+    @staticmethod
+    def _fake_rocm_device_properties():
+        return DeviceProperties(
+            type="hip",
+            index=0,
+            multi_processor_count=1,
+            cc=80,
+            major=8,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=64,
+        )
+
+    def test_tma_pointwise_config_uses_wide_two_warp_block(self):
+        device = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=1,
+            cc=90,
+            major=9,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        configs = pointwise(
+            {"x": 1024 * 1024},
+            triton_meta={"device": device},
+            inductor_meta={"tma_variant": True},
+            return_configs=True,
+        )
+
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
+        self.assertEqual(configs[0].num_warps, 2)
+
+    @parametrize(
+        "xnumel,rnumel,reduction_hint,rsplit_size,expected_max_configs",
+        [
+            (2048, 128, ReductionHint.INNER, None, [(1, 2), (8, 2), (32, 2)]),
+            (2048, 128, ReductionHint.OUTER, None, [(32, 8), (1, 2), (8, 8)]),
+            (
+                2048,
+                128,
+                ReductionHint.OUTER_TINY,
+                None,
+                [(4, 4), (1, 2), (8, 8), (32, 8)],
+            ),
+            (512, 256, ReductionHint.INNER, None, [(1, 2), (8, 2)]),
+            (1024, 256, ReductionHint.INNER, None, [(4, 1), (1, 2), (8, 2)]),
+            (2048, 256, ReductionHint.DEFAULT, None, [(1, 2), (8, 8)]),
+            (2048, 256, ReductionHint.INNER, None, [(4, 1), (1, 2), (8, 2)]),
+            (2048, 256, ReductionHint.INNER, 128, [(1, 2), (8, 2)]),
+            (2048, 256, ReductionHint.OUTER, None, [(8, 8), (1, 2)]),
+            (
+                2048,
+                256,
+                ReductionHint.OUTER_TINY,
+                None,
+                [(2, 4), (1, 2), (8, 8)],
+            ),
+            (2048, 512, ReductionHint.INNER, None, [(2, 1), (1, 4), (8, 4)]),
+            (2048, 512, ReductionHint.INNER, 128, [(1, 4), (8, 4)]),
+            (2048, 512, ReductionHint.OUTER, None, [(8, 8), (1, 4)]),
+            (2048, 512, ReductionHint.OUTER_TINY, None, [(1, 4), (8, 8)]),
+            (2048, 1024, ReductionHint.INNER, None, [(1, 1), (1, 8)]),
+            (2048, 1024, ReductionHint.INNER, 128, [(1, 8)]),
+            (2048, 1024, ReductionHint.OUTER, None, [(1, 8)]),
+            (2048, 1024, ReductionHint.OUTER_TINY, None, [(1, 8)]),
+            (2048, 2048, ReductionHint.INNER, None, [(1, 8)]),
+        ],
+    )
+    @parametrize(
+        "max_autotune_flag",
+        ["max_autotune", "max_autotune_pointwise", "max_autotune_reduction"],
+    )
+    def test_persistent_max_autotune_includes_default_config(
+        self,
+        xnumel,
+        rnumel,
+        reduction_hint,
+        rsplit_size,
+        expected_max_configs,
+        max_autotune_flag,
+    ):
+        size_hints = {"x": xnumel, "r0_": rnumel}
+        inductor_meta = {} if rsplit_size is None else {"RSPLIT_SIZE": rsplit_size}
+        triton_meta = {"device": self._fake_cuda_device_properties()}
+
+        default_configs = _persistent_reduction_configs(
+            size_hints=size_hints,
+            reduction_hint=reduction_hint,
+            inductor_meta=inductor_meta,
+            triton_meta=triton_meta,
+        )
+        max_autotune_configs = _persistent_reduction_configs(
+            size_hints=size_hints,
+            reduction_hint=reduction_hint,
+            inductor_meta={**inductor_meta, max_autotune_flag: True},
+            triton_meta=triton_meta,
+        )
+
+        default_keys = [triton_config_to_hashable(c) for c in default_configs]
+        max_autotune_keys = [triton_config_to_hashable(c) for c in max_autotune_configs]
+        self.assertEqual(max_autotune_keys[: len(default_keys)], default_keys)
+        self.assertEqual(len(max_autotune_keys), len(set(max_autotune_keys)))
+        self.assertEqual(
+            [(c.kwargs["XBLOCK"], c.num_warps) for c in max_autotune_configs],
+            expected_max_configs,
+        )
+
+    def test_pointwise_atomic_add_offers_four_elements_per_thread(self):
+        from torch._inductor.runtime import triton_heuristics
+
+        triton_meta = {"device": self._fake_cuda_device_properties()}
+
+        def configs(meta):
+            return [
+                (c.kwargs["XBLOCK"], c.num_warps)
+                for c in triton_heuristics.pointwise(
+                    {"x": 1 << 30},
+                    triton_meta,
+                    inductor_meta=meta,
+                    return_configs=True,
+                )
+            ]
+
+        plain = configs({})
+        atomic = configs({"atomic_add_found": True})
+        # 512 elements over 4 warps = 4 contiguous elements per thread.
+        self.assertNotIn((512, 4), plain)
+        self.assertEqual(atomic, plain + [(512, 4)])
+
+    @parametrize(
+        "xnumel,rnumel,reduction_hint,expected_wide",
+        [
+            (2**24, 8, ReductionHint.DEFAULT, [(64, 2), (128, 2), (256, 2), (512, 4)]),
+            (2**24, 8, ReductionHint.OUTER, [(64, 2), (128, 2), (256, 2), (512, 4)]),
+            (2**22, 64, ReductionHint.DEFAULT, [(64, 4)]),
+            (2**22, 128, ReductionHint.DEFAULT, []),
+            (2**24, 8, ReductionHint.INNER, []),
+            (256, 8, ReductionHint.DEFAULT, [(64, 2), (128, 2), (256, 2)]),
+        ],
+    )
+    def test_persistent_max_autotune_wide_x_configs_for_short_reductions(
+        self, xnumel, rnumel, reduction_hint, expected_wide
+    ):
+        if torch.version.hip is not None:
+            self.skipTest("wide-x persistent candidates are CUDA-only")
+        size_hints = {"x": xnumel, "r0_": rnumel}
+        triton_meta = {"device": self._fake_cuda_device_properties()}
+
+        def xblock_warps(meta):
+            return [
+                (c.kwargs["XBLOCK"], c.num_warps)
+                for c in _persistent_reduction_configs(
+                    size_hints=size_hints,
+                    reduction_hint=reduction_hint,
+                    inductor_meta=meta,
+                    triton_meta=triton_meta,
+                )
+            ]
+
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ReductionHeuristic,
+        )
+
+        default = xblock_warps({})
+        max_autotune = xblock_warps({"max_autotune": True})
+        with patch.object(
+            ReductionHeuristic, "_persistent_wide_x_configs", return_value=[]
+        ):
+            without_wide = xblock_warps({"max_autotune": True})
+        wide = [c for c in max_autotune if c not in without_wide]
+        self.assertEqual(wide, expected_wide)
+        self.assertEqual(max_autotune[: len(without_wide)], without_wide)
+        for cfg in expected_wide:
+            self.assertNotIn(cfg, default)
+        self.assertEqual(len(max_autotune), len(set(max_autotune)))
+
+    def test_rocm_persistent_tiled_max_autotune_configs_remain_tiled(self):
+        size_hints = {"x": 2048, "y": 16, "r0_": 512}
+        triton_meta = {"device": self._fake_rocm_device_properties()}
+        heuristic = ROCmReductionHeuristic()
+
+        default_configs = heuristic.get_persistent_configs(
+            size_hints=size_hints,
+            reduction_hint=ReductionHint.INNER,
+            inductor_meta={},
+            triton_meta=triton_meta,
+        )
+        max_autotune_configs = heuristic.get_persistent_configs(
+            size_hints=size_hints,
+            reduction_hint=ReductionHint.INNER,
+            inductor_meta={"max_autotune": True},
+            triton_meta=triton_meta,
+        )
+
+        default_keys = [triton_config_to_hashable(c) for c in default_configs]
+        max_autotune_keys = [triton_config_to_hashable(c) for c in max_autotune_configs]
+        self.assertTrue(max_autotune_configs)
+        self.assertEqual(max_autotune_keys, default_keys)
+        self.assertTrue(all("YBLOCK" in c.kwargs for c in max_autotune_configs))
+
     @skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
     def test_per_kernel_reduction_order_compile_matches_eager(self):
         from torch._inductor.runtime import triton_heuristics
@@ -1653,31 +1902,6 @@ class TestTritonHeuristics(TestCase):
             self.assertEqual(actual_sm, expected_sm)
             self.assertEqual(actual_any, expected_any)
         self.assertGreater(len(strict_calls), 0)
-
-    def test_reduction_min_block_preserves_tile_product(self):
-        cfg = _enforce_reduction_config_block_minimums(
-            [triton.Config({"XBLOCK": 64, "R0_BLOCK": 1024})],
-            {"x": 4096, "r0_": 4096},
-            {"min_xblock": 128},
-        )[0]
-        self.assertEqual(cfg.kwargs["XBLOCK"], 128)
-        self.assertEqual(cfg.kwargs["R0_BLOCK"], 512)
-
-        cfg = _enforce_reduction_config_block_minimums(
-            [triton.Config({"XBLOCK": 1024, "R0_BLOCK": 64})],
-            {"x": 4096, "r0_": 4096},
-            {"min_rblock": 128},
-        )[0]
-        self.assertEqual(cfg.kwargs["XBLOCK"], 512)
-        self.assertEqual(cfg.kwargs["R0_BLOCK"], 128)
-
-    def test_reduction_min_block_rejects_yblock(self):
-        with self.assertRaisesRegex(AssertionError, "do not support YBLOCK"):
-            _enforce_reduction_config_block_minimums(
-                [triton.Config({"YBLOCK": 32, "XBLOCK": 8, "R0_BLOCK": 1024})],
-                {"x": 256, "y": 256, "r0_": 4096},
-                {"min_xblock": 16},
-            )
 
     @parametrize(
         "knob,num_load,expected",
@@ -2479,163 +2703,6 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(native_mm_filtered[0].kwargs, {"XBLOCK": 64, "YBLOCK": 32})
         self.assertEqual(native_mm_filtered[0].num_warps, 4)
 
-    def test_cached_autotune_enforces_reduction_min_block(self):
-        def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
-            pass
-
-        class FakeJitFunction:
-            def __init__(self):
-                self.fn = triton_fn
-
-        class CaptureAutotuner:
-            def __init__(self, *args, configs, **kwargs):
-                self.configs = configs
-
-        autotuner = cached_autotune(
-            {"x": 4096, "r0_": 4096},
-            [triton.Config({"XBLOCK": 64, "R0_BLOCK": 1024})],
-            triton_meta={},
-            heuristic_type=HeuristicType.REDUCTION,
-            inductor_meta={"min_xblock": 128},
-            caching_autotuner_cls=CaptureAutotuner,
-        )(FakeJitFunction())
-
-        cfg = autotuner.configs[0]
-        self.assertEqual(cfg.kwargs["XBLOCK"], 128)
-        self.assertEqual(cfg.kwargs["R0_BLOCK"], 512)
-
-    @staticmethod
-    def _fake_cuda_device_properties():
-        return DeviceProperties(
-            type="cuda",
-            index=0,
-            multi_processor_count=1,
-            cc=80,
-            major=8,
-            regs_per_multiprocessor=65536,
-            max_threads_per_multi_processor=2048,
-            max_threads_per_block=1024,
-            warp_size=32,
-        )
-
-    @staticmethod
-    def _fake_rocm_device_properties():
-        return DeviceProperties(
-            type="hip",
-            index=0,
-            multi_processor_count=1,
-            cc=80,
-            major=8,
-            regs_per_multiprocessor=65536,
-            max_threads_per_multi_processor=2048,
-            max_threads_per_block=1024,
-            warp_size=64,
-        )
-
-    @staticmethod
-    def _run_single_dsr_reduction_cached_autotune(configs, fake_cache):
-        def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
-            pass
-
-        class FakeJitFunction:
-            def __init__(self):
-                self.fn = triton_fn
-
-        class CaptureAutotuner:
-            def __init__(
-                self, *args, configs, save_cache_hook, autotune_cache_info, **kwargs
-            ):
-                self.configs = configs
-                self.save_cache_hook = save_cache_hook
-                self.autotune_cache_info = autotune_cache_info
-
-        with patch(
-            "torch._inductor.runtime.triton_heuristics.AutotuneCache.create",
-            return_value=fake_cache,
-        ) as create:
-            autotuner = cached_autotune(
-                {"x": 4096, "r0_": 4096},
-                configs,
-                triton_meta={
-                    "device": TestTritonHeuristics._fake_cuda_device_properties()
-                },
-                heuristic_type=HeuristicType.REDUCTION,
-                filename="/tmp/kernel.py",
-                inductor_meta={},
-                caching_autotuner_cls=CaptureAutotuner,
-            )(FakeJitFunction())
-
-        return autotuner, create
-
-    def test_cached_autotune_uses_cache_for_single_dsr_reduction_config(self):
-        cfg = triton.Config({"XBLOCK": 1, "R0_BLOCK": 2048}, num_warps=16)
-        fake_cache = MagicMock()
-        fake_cache.read_best.return_value = None
-
-        autotuner, create = self._run_single_dsr_reduction_cached_autotune(
-            [cfg], fake_cache
-        )
-
-        create.assert_called_once()
-        self.assertIs(autotuner.save_cache_hook, fake_cache.save)
-        self.assertEqual(autotuner.autotune_cache_info["autotune_cache_state"], "miss")
-        self.assertEqual(autotuner.autotune_cache_info["num_configs"], 1)
-
-    def test_cached_autotune_loads_single_dsr_reduction_cache_hit(self):
-        original_cfg = triton.Config({"XBLOCK": 1, "R0_BLOCK": 2048}, num_warps=16)
-        dynamic_cfg = triton.Config({"XBLOCK": 1, "R0_BLOCK": 1024}, num_warps=16)
-
-        fake_cache = MagicMock()
-        fake_cache.read_best.return_value = dynamic_cfg
-
-        autotuner, _ = self._run_single_dsr_reduction_cached_autotune(
-            [original_cfg], fake_cache
-        )
-
-        self.assertEqual(autotuner.configs, [dynamic_cfg])
-        self.assertEqual(autotuner.autotune_cache_info["autotune_cache_state"], "hit")
-
-    def test_check_autotune_cache_skips_single_config_without_dsr(self):
-        cfg = triton.Config({"XBLOCK": 1, "R0_BLOCK": 2048}, num_warps=16)
-
-        with patch(
-            "torch._inductor.runtime.triton_heuristics.AutotuneCache.create"
-        ) as create:
-            configs, autotune_cache, autotune_cache_info = check_autotune_cache(
-                [cfg],
-                "/tmp/kernel.py",
-                {},
-                dynamic_scale_rblock_eligible=False,
-            )
-
-        create.assert_not_called()
-        self.assertEqual(configs, [cfg])
-        self.assertIsNone(autotune_cache)
-        self.assertEqual(autotune_cache_info["autotune_cache_state"], "only 1 config")
-
-    @unittest.skipIf(not HAS_WARP_SPEC, "FBCODE Triton is required for this test")
-    def test_template_function_ws(self):
-        triton_meta = {"device": MagicMock()}
-        num_stages = 2
-        num_warps = 4
-        num_consumer_groups = 3
-        num_buffers_warp_spec = 5
-
-        with patch(
-            "torch._inductor.runtime.triton_heuristics.cached_autotune"
-        ) as mock_cached_autotune:
-            template(
-                num_stages=num_stages,
-                num_warps=num_warps,
-                triton_meta=triton_meta,
-                num_consumer_groups=num_consumer_groups,
-                num_buffers_warp_spec=num_buffers_warp_spec,
-            )
-            mock_cached_autotune.assert_called_once()
-            configs = mock_cached_autotune.call_args[0][1]
-            self.assertEqual(configs[0].num_consumer_groups, num_consumer_groups)
-            self.assertEqual(configs[0].num_buffers_warp_spec, num_buffers_warp_spec)
-
     @parametrize(
         "hip_version, tlx_options, waves_per_eu, expected_kwargs",
         [
@@ -2710,6 +2777,30 @@ class TestTritonHeuristics(TestCase):
             )
 
         self.assertEqual(configs[0].kwargs, expected_kwargs)
+
+    def test_warp_size_or_default(self):
+        none_props = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=None
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "cuda device properties must report warp_size"
+        ):
+            none_props.warp_size_or_default
+
+        cpu_props = DeviceProperties(
+            type="cpu", index=0, multi_processor_count=80, cc=80, warp_size=None
+        )
+        self.assertEqual(cpu_props.warp_size_or_default, 32)
+
+        w32 = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
+        )
+        self.assertEqual(w32.warp_size_or_default, 32)
+
+        w64 = DeviceProperties(
+            type="hip", index=0, multi_processor_count=80, cc=80, warp_size=64
+        )
+        self.assertEqual(w64.warp_size_or_default, 64)
 
 
 @requires_triton()
@@ -2795,63 +2886,6 @@ class TestTritonHeuristicsRuntime(TestCase):
     @config.patch("cpp_wrapper", True)
     def test_artificial_grid_cpp_wrapper(self, device):
         self._test_artificial_zgrid(device)
-
-    @onlyAccelerator
-    def test_pre_hook_assert(self, device):
-        # assert if any of the configs passed to the CachingAutotuner have pre-hooks
-        args = _get_cos_kernel_caching_autotuner_args(device)
-
-        def pre_hook(kwargs):
-            if "in_ptr0" in kwargs:
-                kwargs["in_ptr0"].zero_()
-
-        for cfg in args["configs"]:
-            cfg.pre_hook = pre_hook
-
-        with self.assertRaisesRegex(AssertionError, "pre_hook"):
-            CachingAutotuner(**args)
-
-    @onlyAccelerator
-    def test_autotune_hints_to_configs(self, device):
-        device_props = DeviceProperties.create(torch.device(device))
-        device_props = device_props._replace(warp_size=8)
-
-        hints = {AutotuneHint.ONE_ELEMENT_PER_THREAD}
-        size_hints = (1024,)
-        block_size = 256
-
-        seen_num_elements_per_warp = set()
-
-        def mock_triton_config(
-            size_hints,
-            x,
-            y=None,
-            z=None,
-            num_stages=None,
-            num_elements_per_warp=None,
-            min_elem_per_thread=None,
-            *,
-            warp_size=32,
-        ):
-            seen_num_elements_per_warp.add(num_elements_per_warp)
-            return None
-
-        with unittest.mock.patch(
-            "torch._inductor.runtime.triton_heuristics.triton_config",
-            mock_triton_config,
-        ):
-            _ = autotune_hints_to_configs(hints, size_hints, block_size, device_props)
-
-        self.assertTrue(8 in seen_num_elements_per_warp)
-        self.assertEqual(
-            autotune_hints_to_configs(
-                {AutotuneHint.SCALAR_ACCUMULATORS},
-                size_hints,
-                block_size,
-                device_props,
-            ),
-            [],
-        )
 
     @onlyAccelerator
     def test_compile_time_autotune_not_repeated_at_runtime(self, device):
@@ -3502,7 +3536,7 @@ class TestDebugAutotuner(_DebugAutotunerBase):
 
 
 @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
-class TestDebugAutotunerCUDA(_DebugAutotunerBase):
+class TestDebugAutotunerCUDAGraphs(_DebugAutotunerBase):
     hw_classification = HardwareClassification.CUDA
 
     @skipUnless(GPU_TYPE == "cuda", "requires CUDA graphs")
@@ -3658,8 +3692,13 @@ class TestCachingAutotunerPlugin(TestCase):
         self.assertEqual(seen, ["pre_dispatch"])
         self.assertEqual(len(autotuner.launchers), 1)
 
-    @onlyAccelerator
-    def test_pre_compile_defer_runs_default_precompile_flow(self, device):
+
+class TestCachingAutotunerPluginHooks(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    _make_autotuner = TestCachingAutotunerPlugin._make_autotuner
+
+    def test_pre_compile_defer_runs_default_precompile_flow(self):
         """``DEFER`` from pre_compile lets the standard precompile flow
         run (``_precompile_worker`` → ``_make_launchers`` →
         ``_dynamic_scale_rblock``)."""
@@ -3668,9 +3707,9 @@ class TestCachingAutotunerPlugin(TestCase):
             def pre_compile(self, autotuner):
                 return DEFER
 
-        full_args = _get_cos_kernel_caching_autotuner_args(device)
+        full_args = _get_cos_kernel_caching_autotuner_args(device=None)
         autotuner = self._make_autotuner(
-            [_Plugin()], device, configs=full_args["configs"][:1]
+            [_Plugin()], device=None, configs=full_args["configs"][:1]
         )
         with (
             patch.object(autotuner, "_precompile_worker") as mock_pcw,
@@ -3682,8 +3721,7 @@ class TestCachingAutotunerPlugin(TestCase):
         mock_mkl.assert_called_once()
         mock_dsr.assert_called_once()
 
-    @onlyAccelerator
-    def test_pre_compile_non_defer_short_circuits_precompile(self, device):
+    def test_pre_compile_non_defer_short_circuits_precompile(self):
         """A non-``DEFER`` return from pre_compile means the plugin
         owns the entire compile pipeline; ``precompile`` returns early
         without running ``_precompile_worker`` / ``_make_launchers`` /
@@ -3693,9 +3731,9 @@ class TestCachingAutotunerPlugin(TestCase):
             def pre_compile(self, autotuner):
                 return object()  # any non-DEFER value
 
-        full_args = _get_cos_kernel_caching_autotuner_args(device)
+        full_args = _get_cos_kernel_caching_autotuner_args(device=None)
         autotuner = self._make_autotuner(
-            [_Plugin()], device, configs=full_args["configs"][:1]
+            [_Plugin()], device=None, configs=full_args["configs"][:1]
         )
         with (
             patch.object(autotuner, "_precompile_worker") as mock_pcw,
@@ -3707,8 +3745,7 @@ class TestCachingAutotunerPlugin(TestCase):
         mock_mkl.assert_not_called()
         mock_dsr.assert_not_called()
 
-    @onlyAccelerator
-    def test_getstate_clears_plugins_setstate_invokes_factory(self, device):
+    def test_getstate_clears_plugins_setstate_invokes_factory(self):
         """``__getstate__`` drops the live plugin instances so they
         don't pickle into workers; ``__setstate__`` re-runs
         ``get_caching_autotuner_plugins`` so the revived autotuner
@@ -3721,7 +3758,7 @@ class TestCachingAutotunerPlugin(TestCase):
         class _PluginB(CachingAutotunerPlugin):
             pass
 
-        autotuner = self._make_autotuner([_PluginA(), _PluginB()], device)
+        autotuner = self._make_autotuner([_PluginA(), _PluginB()], device=None)
         self.assertEqual(len(autotuner._plugins), 2)
 
         # State excludes the live plugin instances.
@@ -4095,30 +4132,27 @@ class TestStaticRecheckAutotuneCache(TestCase):
         return result
 
 
-@requires_triton()
-@instantiate_parametrized_tests
 class TestRecheckAutotuneCache(TestCase):
     """Tests for CachingAutotuner.recheck_autotune_cache"""
 
-    hw_classification = HardwareClassification.ACCELERATOR
+    hw_classification = HardwareClassification.GENERIC
 
     _make_compile_result = staticmethod(
         TestStaticRecheckAutotuneCache._make_compile_result
     )
 
-    def _make_autotuner_with_results(self, configs, compile_results, device):
+    def _make_autotuner_with_results(self, configs, compile_results):
         """
         Create a CachingAutotuner and inject compile_results directly,
         bypassing actual Triton compilation.
         """
-        args = _get_cos_kernel_caching_autotuner_args(device)
+        args = _get_cos_kernel_caching_autotuner_args(device=None)
         args["configs"] = configs
         autotuner = CachingAutotuner(**args)
         autotuner.compile_results = compile_results
         return autotuner
 
-    @onlyAccelerator
-    def test_recheck_single_config_enters_cache_hit_block(self, device):
+    def test_recheck_single_config_enters_cache_hit_block(self):
         """
         When there is exactly 1 config and the autotune cache returns a hit,
         recheck_autotune_cache should narrow compile_results to that single
@@ -4128,7 +4162,7 @@ class TestRecheckAutotuneCache(TestCase):
         cfg.found_by_coordesc = False
         compile_result = self._make_compile_result(cfg)
 
-        autotuner = self._make_autotuner_with_results([cfg], [compile_result], device)
+        autotuner = self._make_autotuner_with_results([cfg], [compile_result])
 
         # Cache returns the same config as the best
         cached_cfg = triton_config({"x": 16}, 64)
@@ -4146,8 +4180,7 @@ class TestRecheckAutotuneCache(TestCase):
         # And found_by_coordesc must be propagated
         self.assertTrue(autotuner.compile_results[0].config.found_by_coordesc)
 
-    @onlyAccelerator
-    def test_recheck_propagates_found_by_coordesc_true(self, device):
+    def test_recheck_propagates_found_by_coordesc_true(self):
         """
         When the cached best config has found_by_coordesc=True,
         it must be propagated to the compile result's config.
@@ -4160,7 +4193,7 @@ class TestRecheckAutotuneCache(TestCase):
         result_b = self._make_compile_result(cfg_b)
 
         autotuner = self._make_autotuner_with_results(
-            [cfg_a, cfg_b], [result_a, result_b], device
+            [cfg_a, cfg_b], [result_a, result_b]
         )
 
         # Cache says cfg_b is the best, found via coordesc
@@ -4178,8 +4211,7 @@ class TestRecheckAutotuneCache(TestCase):
         # The flag must be propagated from the cached config
         self.assertTrue(autotuner.compile_results[0].config.found_by_coordesc)
 
-    @onlyAccelerator
-    def test_recheck_propagates_found_by_coordesc_false(self, device):
+    def test_recheck_propagates_found_by_coordesc_false(self):
         """
         When the cached best config has found_by_coordesc=False, it must be
         propagated so that coordinate descent can still run if enabled.
@@ -4188,7 +4220,7 @@ class TestRecheckAutotuneCache(TestCase):
         cfg.found_by_coordesc = True
         compile_result = self._make_compile_result(cfg)
 
-        autotuner = self._make_autotuner_with_results([cfg], [compile_result], device)
+        autotuner = self._make_autotuner_with_results([cfg], [compile_result])
 
         cached_cfg = triton_config({"x": 16}, 64)
         cached_cfg.found_by_coordesc = False
@@ -4202,8 +4234,7 @@ class TestRecheckAutotuneCache(TestCase):
         self.assertEqual(len(autotuner.compile_results), 1)
         self.assertFalse(autotuner.compile_results[0].config.found_by_coordesc)
 
-    @onlyAccelerator
-    def test_recheck_no_cache_hit_leaves_results_unchanged(self, device):
+    def test_recheck_no_cache_hit_leaves_results_unchanged(self):
         """
         When there's no autotune cache hit, compile_results should not change.
         """
@@ -4214,7 +4245,7 @@ class TestRecheckAutotuneCache(TestCase):
         result_b = self._make_compile_result(cfg_b)
 
         autotuner = self._make_autotuner_with_results(
-            [cfg_a, cfg_b], [result_a, result_b], device
+            [cfg_a, cfg_b], [result_a, result_b]
         )
 
         # A real miss returns the configs it was given.
@@ -4232,8 +4263,7 @@ class TestRecheckAutotuneCache(TestCase):
         self.assertEqual(autotuner.compile_results, [result_a, result_b])
         self.assertTrue(result_a.config.found_by_coordesc)
 
-    @onlyAccelerator
-    def test_dynamic_scale_rblock_skips_only_cached_coordesc_winner(self, device):
+    def test_dynamic_scale_rblock_skips_only_cached_coordesc_winner(self):
         """
         A static autotuner that holds only a cached coordesc winner records a
         recheck miss. Its halved-rblock copies would be unmarked, so it must
@@ -4244,9 +4274,7 @@ class TestRecheckAutotuneCache(TestCase):
                 cfg = triton_config({"x": 16}, 64)
                 cfg.found_by_coordesc = found_by_coordesc
                 compile_result = self._make_compile_result(cfg)
-                autotuner = self._make_autotuner_with_results(
-                    [cfg], [compile_result], device
-                )
+                autotuner = self._make_autotuner_with_results([cfg], [compile_result])
                 autotuner.configs = None
                 autotuner.autotune_cache_info = {"autotune_cache_state": "miss"}
                 autotuner.__dict__["_could_rblock_scale"] = True
@@ -4988,7 +5016,6 @@ class TestGrid2DWithYZOverflowZeroYnumel(TestCase):
         self.assertGreaterEqual(y * z, 131070)
 
 
-@requires_triton()
 class TestDynamicScaleRblockCacheInteraction(TestCase):
     """Tests for _dynamic_scale_rblock + autotune cache interaction.
 
@@ -4998,7 +5025,7 @@ class TestDynamicScaleRblockCacheInteraction(TestCase):
     and skip re-autotuning.
     """
 
-    hw_classification = HardwareClassification.ACCELERATOR
+    hw_classification = HardwareClassification.GENERIC
 
     def _make_compile_result(self, cfg):
         from torch._inductor.runtime.triton_heuristics import StaticTritonCompileResult
@@ -5007,22 +5034,21 @@ class TestDynamicScaleRblockCacheInteraction(TestCase):
         result.config = cfg
         return result
 
-    def _make_autotuner_with_results(self, configs, compile_results, device):
-        args = _get_cos_kernel_caching_autotuner_args(device)
+    def _make_autotuner_with_results(self, configs, compile_results):
+        args = _get_cos_kernel_caching_autotuner_args(device=None)
         args["configs"] = configs
         autotuner = CachingAutotuner(**args)
         autotuner.compile_results = compile_results
         return autotuner
 
-    @onlyAccelerator
-    def test_dynamic_scale_rblock_skipped_on_cache_hit(self, device):
+    def test_dynamic_scale_rblock_skipped_on_cache_hit(self):
         """
         _dynamic_scale_rblock must be a no-op when the autotune cache
         already determined the best config (cache_state == 'hit').
         """
         cfg = triton_config({"x": 16}, 64)
         result = self._make_compile_result(cfg)
-        autotuner = self._make_autotuner_with_results([cfg], [result], device)
+        autotuner = self._make_autotuner_with_results([cfg], [result])
         autotuner.autotune_cache_info = {"autotune_cache_state": "hit"}
 
         n_before = len(autotuner.compile_results)
@@ -5031,34 +5057,31 @@ class TestDynamicScaleRblockCacheInteraction(TestCase):
 
         self.assertEqual(n_before, n_after)
 
-    @onlyAccelerator
-    def test_dynamic_scale_rblock_runs_on_cache_miss(self, device):
+    def test_dynamic_scale_rblock_runs_on_cache_miss(self):
         """
         _dynamic_scale_rblock should not be skipped when the autotune
         cache missed — this is a cold-start scenario.
         """
         cfg = triton_config({"x": 16}, 64)
         result = self._make_compile_result(cfg)
-        autotuner = self._make_autotuner_with_results([cfg], [result], device)
+        autotuner = self._make_autotuner_with_results([cfg], [result])
         autotuner.autotune_cache_info = {"autotune_cache_state": "miss"}
 
         autotuner._dynamic_scale_rblock()
 
-    @onlyAccelerator
-    def test_dynamic_scale_rblock_runs_when_cache_info_none(self, device):
+    def test_dynamic_scale_rblock_runs_when_cache_info_none(self):
         """
         _dynamic_scale_rblock should not be skipped when
         autotune_cache_info is None (e.g. loaded from old pickle).
         """
         cfg = triton_config({"x": 16}, 64)
         result = self._make_compile_result(cfg)
-        autotuner = self._make_autotuner_with_results([cfg], [result], device)
+        autotuner = self._make_autotuner_with_results([cfg], [result])
         autotuner.autotune_cache_info = None
 
         autotuner._dynamic_scale_rblock()
 
-    @onlyAccelerator
-    def test_recheck_autotune_cache_compiles_dynamic_config(self, device):
+    def test_recheck_autotune_cache_compiles_dynamic_config(self):
         """
         When the cached best config was added by _dynamic_scale_rblock
         and isn't in compile_results, recheck_autotune_cache must compile
@@ -5072,7 +5095,7 @@ class TestDynamicScaleRblockCacheInteraction(TestCase):
         result_b = self._make_compile_result(cfg_b)
 
         autotuner = self._make_autotuner_with_results(
-            [cfg_a, cfg_b], [result_a, result_b], device
+            [cfg_a, cfg_b], [result_a, result_b]
         )
 
         dynamic_cfg = Config(
@@ -5216,21 +5239,14 @@ class TestDynamicScaleRblockCacheLoading(TestCase):
         self.assertIsNone(result)
 
 
-@requires_triton()
 class TestCheckLauncherCallArgs(TestCase):
-    """Unit tests for CachingAutotuner._check_launcher_call_args.
+    """Unit tests for CachingAutotuner._check_launcher_call_args."""
 
-    These exercise the arg-mismatch error path without Triton compilation,
-    but the shared cos-kernel fixture still builds a CachingAutotuner (which
-    resolves DeviceProperties for the injected device), so they require an
-    accelerator with a Triton backend.
-    """
+    hw_classification = HardwareClassification.GENERIC
 
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    def _make_autotuner(self, device):
+    def _make_autotuner(self):
         """Return a CachingAutotuner configured with the cos kernel fixture."""
-        args = _get_cos_kernel_caching_autotuner_args(device)
+        args = _get_cos_kernel_caching_autotuner_args(device=None)
         return CachingAutotuner(**args)
 
     def _make_launcher(self, n_positional: int):
@@ -5246,18 +5262,16 @@ class TestCheckLauncherCallArgs(TestCase):
         launcher._expected_positional_count = n_positional
         return launcher
 
-    @onlyAccelerator
-    def test_correct_arg_count_passes_silently(self, device):
+    def test_correct_arg_count_passes_silently(self):
         """No exception when args exactly matches _expected_positional_count."""
-        autotuner = self._make_autotuner(device)
+        autotuner = self._make_autotuner()
         launcher = self._make_launcher(n_positional=3)
         # Pass exactly 3 positional args - should be a no-op.
         autotuner._check_launcher_call_args(launcher, (1, 2, 3))
 
-    @onlyAccelerator
-    def test_too_many_args_raises_type_error(self, device):
+    def test_too_many_args_raises_type_error(self):
         """TypeError with a helpful message when too many positional args are passed."""
-        autotuner = self._make_autotuner(device)
+        autotuner = self._make_autotuner()
         launcher = self._make_launcher(n_positional=3)
         # Simulate the 'stream' being passed positionally (4 args, expected 3).
         with self.assertRaises(TypeError) as cm:
@@ -5265,10 +5279,9 @@ class TestCheckLauncherCallArgs(TestCase):
         self.assertIn("stream", str(cm.exception).lower())
         self.assertIn("keyword", str(cm.exception).lower())
 
-    @onlyAccelerator
-    def test_error_message_includes_kernel_name(self, device):
+    def test_error_message_includes_kernel_name(self):
         """The TypeError message should include the kernel name from inductor_meta."""
-        args = _get_cos_kernel_caching_autotuner_args(device)
+        args = _get_cos_kernel_caching_autotuner_args(device=None)
         args["inductor_meta"] = {
             "kernel_name": "my_custom_kernel",
             "grid_type": "Grid1D",
@@ -5279,15 +5292,14 @@ class TestCheckLauncherCallArgs(TestCase):
             autotuner._check_launcher_call_args(launcher, (1, 2, 3))
         self.assertIn("my_custom_kernel", str(cm.exception))
 
-    @onlyAccelerator
-    def test_launcher_without_expected_count_is_skipped(self, device):
+    def test_launcher_without_expected_count_is_skipped(self):
         """Launchers without the generated metadata are skipped gracefully."""
 
         def raw_launcher(*args, stream=None):
             pass
 
         # No _expected_positional_count attribute set.
-        autotuner = self._make_autotuner(device)
+        autotuner = self._make_autotuner()
         # Should not raise, even with many args.
         autotuner._check_launcher_call_args(raw_launcher, (1, 2, 3, 4, 5))
 
@@ -5296,30 +5308,6 @@ class TestWarpSizeUnification(TestCase):
     """Tests for the unified warp_size threading through config helpers."""
 
     hw_classification = HardwareClassification.GENERIC
-
-    def test_warp_size_or_default(self):
-        none_props = DeviceProperties(
-            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=None
-        )
-        with self.assertRaisesRegex(
-            RuntimeError, "cuda device properties must report warp_size"
-        ):
-            none_props.warp_size_or_default
-
-        cpu_props = DeviceProperties(
-            type="cpu", index=0, multi_processor_count=80, cc=80, warp_size=None
-        )
-        self.assertEqual(cpu_props.warp_size_or_default, 32)
-
-        w32 = DeviceProperties(
-            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
-        )
-        self.assertEqual(w32.warp_size_or_default, 32)
-
-        w64 = DeviceProperties(
-            type="hip", index=0, multi_processor_count=80, cc=80, warp_size=64
-        )
-        self.assertEqual(w64.warp_size_or_default, 64)
 
     def test_num_warps_halves_on_wave64(self):
         # wave64 (AMD CDNA/gfx9) halves the range so total threads match wave32.
@@ -5708,7 +5696,6 @@ class TestROCmReductionHeuristic(TestCase):
                 torch.testing.assert_close(fn(x, y), ref, rtol=1e-3, atol=1e-2)
 
 
-# Collection initializes device bases, but must not enter Dynamo class fixtures.
 @requires_triton()
 class TestPrecomputedGridAutotunedKernel(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -5772,45 +5759,33 @@ class TestPrecomputedGridAutotunedKernel(TestCase):
         self.assertEqual(actual, x + y)
 
 
-with patch.object(TestCase, "setUpClass", classmethod(lambda cls: None)):
-    instantiate_device_type_tests(
-        TestDebugAutotuner, globals(), except_for=("cpu",), allow_xpu=True
-    )
-    instantiate_device_type_tests(
-        TestPrecomputedGridAutotunedKernel,
-        globals(),
-        except_for=("cpu",),
-        allow_xpu=True,
-    )
-    instantiate_device_type_tests(
-        TestTritonHeuristicsRuntime, globals(), allow_xpu=True
-    )
-    instantiate_device_type_tests(
-        TestTritonHeuristicsBackendConfig,
-        globals(),
-        except_for=("cpu",),
-        allow_xpu=True,
-    )
-    instantiate_device_type_tests(
-        TestArgumentCloneAndRestore, globals(), allow_xpu=True
-    )
-    instantiate_device_type_tests(
-        TestCachingAutotunerPrecompileDriverSetup,
-        globals(),
-        allow_xpu=True,
-    )
-    instantiate_device_type_tests(TestCachingAutotunerPlugin, globals(), allow_xpu=True)
-    instantiate_device_type_tests(TestDumpLaunchTensors, globals(), allow_xpu=True)
-    instantiate_device_type_tests(TestRecheckAutotuneCache, globals(), allow_xpu=True)
-    instantiate_device_type_tests(
-        TestDynamicScaleRblockCacheInteraction,
-        globals(),
-        allow_xpu=True,
-    )
-    instantiate_device_type_tests(TestCheckLauncherCallArgs, globals(), allow_xpu=True)
-    instantiate_device_type_tests(
-        TestCoordescCacheHitAcrossPickle, globals(), allow_xpu=True
-    )
+instantiate_device_type_tests(
+    TestDebugAutotuner, globals(), except_for=("cpu",), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestPrecomputedGridAutotunedKernel,
+    globals(),
+    except_for=("cpu",),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(TestTritonHeuristicsRuntime, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestTritonHeuristicsBackendConfig,
+    globals(),
+    except_for=("cpu",),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(TestArgumentCloneAndRestore, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestCachingAutotunerPrecompileDriverSetup,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(TestCachingAutotunerPlugin, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestDumpLaunchTensors, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestCoordescCacheHitAcrossPickle, globals(), allow_xpu=True
+)
 
 
 if __name__ == "__main__":
