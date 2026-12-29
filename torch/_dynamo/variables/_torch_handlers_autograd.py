@@ -22,8 +22,9 @@ from ._autograd_grad_args import (
 from ._torch_handlers_registry import TorchHandlerRegistry
 from .base import VariableTracker
 from .builder import wrap_fx_proxy
-from .lists import TupleVariable
+from .lists import ListVariable
 from .torch import _create_internal_torch_function
+from .tuples import TupleVariable
 
 
 if TYPE_CHECKING:
@@ -167,7 +168,6 @@ def handle_autograd_grad(self, tx: "InstructionTranslatorBase", *args, **kwargs)
     from .builder import wrap_fx_proxy
     from .constant import ConstantVariable
     from .dicts import ConstDictVariable, OrderedDictVariable
-    from .lists import BaseListVariable
     from .tensor import _contains_graph_intermediate, TensorVariable
 
     if not config.trace_autograd_ops:
@@ -407,7 +407,7 @@ def handle_autograd_grad(self, tx: "InstructionTranslatorBase", *args, **kwargs)
     result = wrap_fx_proxy(tx=tx, proxy=proxy)
 
     if inputs_mapping_keys is not None:
-        if not isinstance(result, (BaseListVariable, TupleVariable)):
+        if not isinstance(result, (ListVariable, TupleVariable)):
             raise AssertionError(
                 f"Expected a list or tuple variable from autograd.grad with dict inputs, "
                 f"got {type(result)}"

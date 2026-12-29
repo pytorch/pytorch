@@ -13,9 +13,10 @@ from ..utils import check_positional, check_unspec_or_constant_args, no_keywords
 from . import UserDefinedObjectVariable
 from ._torch_handlers_registry import TorchHandlerRegistry
 from .base import VariableTracker
-from .lists import ListVariable, TupleVariable
+from .lists import ListVariable
 from .object_protocol import pynumber_index
 from .torch import _create_internal_torch_function
+from .tuples import TupleVariable
 
 
 if TYPE_CHECKING:
