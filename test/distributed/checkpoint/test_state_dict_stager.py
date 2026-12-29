@@ -1,10 +1,13 @@
 # Owner(s): ["oncall: distributed"]
 
 import dataclasses
+import gc
 import os
 import tempfile
+import threading
 import unittest
 from datetime import timedelta
+from unittest.mock import patch
 
 import psutil
 
@@ -998,6 +1001,36 @@ class TestDTensorStateDictStager(DTensorTestBase):
                 lambda msg: f"{msg}\nMemory grew {growth:.0f}MB over {num_saves} saves (baseline={baseline:.0f}MB). "
                 f"This indicates a memory leak. Max allowed: {max_allowed:.0f}MB",
             )
+
+    @unittest.skipIf(not HAS_ACCELERATOR, "No accelerator")
+    def test_async_save_closes_owned_stager_on_caller_thread(self):
+        # Closing the internally-owned DefaultStager frees staged CPU buffers
+        # allocated on the caller thread. Running close() on the upload worker
+        # thread causes cross-thread frees that mimalloc (default on aarch64)
+        # defers on the owner heap's delayed-free list.
+        caller_thread_id = threading.get_ident()
+        close_thread_ids: list[int] = []
+        orig_close = DefaultStager.close
+
+        def record_close(stager_self):
+            close_thread_ids.append(threading.get_ident())
+            return orig_close(stager_self)
+
+        state_dict = {"weights": torch.randn(16, 16, device=device_type)}
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(DefaultStager, "close", record_close),
+        ):
+            f = async_save(
+                state_dict,
+                checkpoint_id=os.path.join(temp_dir, "step_0"),
+                no_dist=True,
+            )
+            f.result()
+            del f
+            gc.collect()
+
+        self.assertEqual(close_thread_ids, [caller_thread_id])
 
 
 @unittest.skipIf(torch.accelerator.device_count() < 4, "Requires at least 4 devices")

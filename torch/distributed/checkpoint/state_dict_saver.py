@@ -4,6 +4,7 @@ import contextlib
 import inspect
 import os
 import warnings
+import weakref
 from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum
@@ -357,9 +358,24 @@ def async_save(
         )
 
         if owned_async_stager is not None:
-            upload_future.add_done_callback(lambda _: maybe_close_owned_async_stager())
-            # in the success path transfer cleanup ownership to the upload future
+            # In the success path, transfer cleanup ownership to the returned
+            # handle so staged CPU buffers are freed on the caller (allocating)
+            # thread rather than the upload worker thread. Under mimalloc
+            # (default on aarch64), cross-thread frees are deferred on the
+            # owner heap's delayed-free list and may not be reclaimed.
             stack.pop_all()
+
+    def _bind_owned_stager_cleanup(handle):
+        if owned_async_stager is None:
+            return handle
+
+        staged = staging_future_or_state_dict
+
+        def _cleanup(_staged=staged) -> None:
+            maybe_close_owned_async_stager()
+
+        weakref.finalize(handle, _cleanup)
+        return handle
 
     if isinstance(staging_future_or_state_dict, Future):
         staging_future = staging_future_or_state_dict
@@ -381,8 +397,11 @@ def async_save(
             return_staging_future.set_result(None)
 
         # return new AsyncSaveResponse for users using new ZOC implementation
-        return AsyncSaveResponse(
-            staging_completion=return_staging_future, upload_completion=upload_future
+        return _bind_owned_stager_cleanup(
+            AsyncSaveResponse(
+                staging_completion=return_staging_future,
+                upload_completion=upload_future,
+            )
         )
     else:
 
@@ -392,7 +411,7 @@ def async_save(
                 async_stager.synchronize_staging()
 
         maybe_synchronize_staging()
-        return upload_future
+        return _bind_owned_stager_cleanup(upload_future)
 
 
 @_dcp_method_logger(log_exceptions=True)
