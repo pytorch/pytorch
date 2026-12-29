@@ -1631,6 +1631,7 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
                     self.assertEqual(grad, input.grad, atol=0, rtol=0)
                 input.grad = None
 
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_interpolate_bicubic(self, device):
         device_type = torch.device(device).type
         input = torch.randn(1, 2, 4, 4, device=device, requires_grad=True)
