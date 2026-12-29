@@ -42,7 +42,12 @@ from ...select_algorithm import (
     SymbolicGridFn,
     TritonTemplate,
 )
-from ...utils import _rocm_native_device_arch_name, can_use_tma, use_flex_tdm_descriptor
+from ...utils import (
+    _rocm_native_device_arch_name,
+    can_use_tma,
+    is_rocm,
+    use_flex_tdm_descriptor,
+)
 from .common import (
     _flex_kernel_options_example,
     _flex_kernel_tuning_options,
@@ -588,20 +593,20 @@ def flex_attention(
         query.get_device().type,
         V.graph.sizevars.guard_int(v_head_dim),
     )
-    # Resolved once: options, then descriptor use, then the QK chunk widths. On ROCm
-    # descriptor use depends on the config, so it is decided in the loop below.
+    # Resolved once: options, then descriptor use, then the QK chunk widths.
+    # CUDA and XPU decide descriptor use from the inputs alone. ROCm also needs
+    # the tile sizes, so it decides per config in the loop below.
     fwd_kernel_options = resolve_fwd_kernel_options(kernel_options)
     # ROCm reports device type "cuda", so route it exclusively. The generic
     # probe excludes HIP only in its CUDA arm, so it can read true on a ROCm
     # host and would then enable descriptors under NVIDIA's rules, skipping
     # the ROCm floor, the gfx1250 probe and the operand policy.
-    is_rocm = torch.version.hip is not None and query.get_device().type == "cuda"
+    tma_per_config = is_rocm() and query.get_device().type == "cuda"
     use_tma: bool | None = None
-    if not is_rocm:
-        # Intel GPU enables TMA by default
-        use_tma = bool(
-            fwd_kernel_options.get("USE_TMA", torch.xpu.is_available())
-        ) and can_use_tma(query, key, value)
+    if not tma_per_config:
+        # On by default only for XPU; CUDA has to request it.
+        requested = fwd_kernel_options.get("USE_TMA", query.get_device().type == "xpu")
+        use_tma = bool(requested) and can_use_tma(query, key, value)
         fwd_kernel_options["USE_TMA"] = use_tma
     set_qk_head_dim_chunks(
         fwd_kernel_options,
@@ -709,7 +714,7 @@ def flex_attention(
 
         # ROCm descriptor selection runs after the tile rejection above so a config
         # that is about to be discarded cannot install descriptor range bounds.
-        if is_rocm:
+        if tma_per_config:
             # A default of True means "absent": omission keeps automatic selection,
             # while any explicit falsy value (False, 0, None) forces pointer loads.
             tdm_requested = bool(cur_kernel_options.get("USE_TMA", True))
