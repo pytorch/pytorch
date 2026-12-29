@@ -1692,6 +1692,52 @@ class TensorVariable(VariableTracker):
             )
         return None
 
+    def _convert_item(
+        self, tx: "InstructionTranslatorBase", fn: Callable[[Any], Any], c_type: str
+    ) -> VariableTracker:
+        if self.dtype is not None and self.dtype.is_complex:
+            raise_observed_exception(
+                RuntimeError,
+                tx,
+                args=[f"value cannot be converted to type {c_type} without overflow"],
+            )
+        # For known non-complex dtypes and unknown dtype (None), emit the
+        # proxy and let it fail at runtime if the dtype is unsupported.
+        item = self.call_method(tx, "item", [], {})
+        from .builder import wrap_fx_proxy
+
+        return wrap_fx_proxy(
+            tx=tx,
+            proxy=tx.output.create_proxy("call_function", fn, (item.as_proxy(),), {}),
+        )
+
+    def _unary_op(
+        self, tx: "InstructionTranslatorBase", op: Callable[[Any], Any]
+    ) -> VariableTracker:
+        from .builder import wrap_fx_proxy
+
+        return wrap_fx_proxy(
+            tx,
+            tx.output.create_proxy("call_function", op, (self.as_proxy(),), {}),
+        )
+
+    def _binary_op(
+        self,
+        tx: "InstructionTranslatorBase",
+        op: Callable[[Any, Any], Any],
+        other: VariableTracker,
+        reverse: bool,
+    ) -> VariableTracker:
+        from .builder import wrap_fx_proxy
+
+        lhs, rhs = (other, self) if reverse else (self, other)
+        return wrap_fx_proxy(
+            tx,
+            tx.output.create_proxy(
+                "call_function", op, *proxy_args_kwargs([lhs, rhs], {})
+            ),
+        )
+
     def nb_index_impl(
         self,
         tx: "InstructionTranslatorBase",
@@ -1702,18 +1748,7 @@ class TensorVariable(VariableTracker):
         if self.dtype is not None and (
             not self.dtype.is_floating_point and not self.dtype.is_complex
         ):
-            item = self.call_method(tx, "item", [], {})
-            from .builder import wrap_fx_proxy
-
-            return wrap_fx_proxy(
-                tx=tx,
-                proxy=tx.output.create_proxy(
-                    "call_function",
-                    sym_int,
-                    (item.as_proxy(),),
-                    {},
-                ),
-            )
+            return self._convert_item(tx, sym_int, "int64_t")
         raise_type_error(
             tx, "only integer tensors of a single element can be converted to an index"
         )
@@ -1725,26 +1760,7 @@ class TensorVariable(VariableTracker):
         # CPython: THPVariable_integral_scalar handles both integer and float
         # tensors (floats are truncated to int). Complex tensors raise
         # RuntimeError at runtime.
-        if self.dtype is not None and self.dtype.is_complex:
-            raise_observed_exception(
-                RuntimeError,
-                tx,
-                args=["value cannot be converted to type int64_t without overflow"],
-            )
-        # For known non-complex dtypes and unknown dtype (None), emit the
-        # proxy and let it fail at runtime if the dtype is unsupported.
-        item = self.call_method(tx, "item", [], {})
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx=tx,
-            proxy=tx.output.create_proxy(
-                "call_function",
-                sym_int,
-                (item.as_proxy(),),
-                {},
-            ),
-        )
+        return self._convert_item(tx, sym_int, "int64_t")
 
     def method___int__(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.nb_int_impl(tx)
@@ -1755,24 +1771,7 @@ class TensorVariable(VariableTracker):
     ) -> VariableTracker:
         # CPython: THPVariable_float_scalar dispatches to double.
         # Complex tensors raise RuntimeError at runtime.
-        if self.dtype is not None and self.dtype.is_complex:
-            raise_observed_exception(
-                RuntimeError,
-                tx,
-                args=["value cannot be converted to type double without overflow"],
-            )
-        item = self.call_method(tx, "item", [], {})
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx=tx,
-            proxy=tx.output.create_proxy(
-                "call_function",
-                sym_float,
-                (item.as_proxy(),),
-                {},
-            ),
-        )
+        return self._convert_item(tx, sym_float, "double")
 
     def method___float__(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.nb_float_impl(tx)
@@ -1781,17 +1780,7 @@ class TensorVariable(VariableTracker):
         self,
         tx: "InstructionTranslatorBase",
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function",
-                operator.neg,
-                (self.as_proxy(),),
-                {},
-            ),
-        )
+        return self._unary_op(tx, operator.neg)
 
     def method___neg__(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.nb_negative_impl(tx)
@@ -1800,17 +1789,7 @@ class TensorVariable(VariableTracker):
         self,
         tx: "InstructionTranslatorBase",
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function",
-                operator.pos,
-                (self.as_proxy(),),
-                {},
-            ),
-        )
+        return self._unary_op(tx, operator.pos)
 
     def method___pos__(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.nb_positive_impl(tx)
@@ -1819,17 +1798,7 @@ class TensorVariable(VariableTracker):
         self,
         tx: "InstructionTranslatorBase",
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function",
-                operator.abs,
-                (self.as_proxy(),),
-                {},
-            ),
-        )
+        return self._unary_op(tx, operator.abs)
 
     def method___abs__(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.nb_absolute_impl(tx)
@@ -1838,17 +1807,7 @@ class TensorVariable(VariableTracker):
         self,
         tx: "InstructionTranslatorBase",
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function",
-                operator.invert,
-                (self.as_proxy(),),
-                {},
-            ),
-        )
+        return self._unary_op(tx, operator.invert)
 
     def method___invert__(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.nb_invert_impl(tx)
@@ -2423,17 +2382,11 @@ class TensorVariable(VariableTracker):
         reverse: bool = False,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1139 (PyNumber_Add)
-        from .builder import wrap_fx_proxy
-
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
-        args = [other, self] if reverse else [self, other]
-        proxy = tx.output.create_proxy(
-            "call_function", operator.add, *proxy_args_kwargs(args, {})
-        )
         # Tensor dominates: any of Tensor+Tensor, Tensor+SymNode, Tensor+scalar
         # produces a Tensor.
-        return wrap_fx_proxy(tx=tx, proxy=proxy)
+        return self._binary_op(tx, operator.add, other, reverse)
 
     def nb_lshift_impl(
         self,
@@ -2441,17 +2394,9 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.lshift, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.lshift, other, reverse)
 
     def nb_rshift_impl(
         self,
@@ -2459,17 +2404,9 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.rshift, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.rshift, other, reverse)
 
     def nb_or_impl(
         self,
@@ -2477,17 +2414,9 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.or_, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.or_, other, reverse)
 
     def nb_and_impl(
         self,
@@ -2495,17 +2424,9 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.and_, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.and_, other, reverse)
 
     def nb_xor_impl(
         self,
@@ -2513,17 +2434,9 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.xor, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.xor, other, reverse)
 
     def nb_multiply_impl(
         self,
@@ -2534,15 +2447,7 @@ class TensorVariable(VariableTracker):
         # Reaches here only via direct ``tensor.__mul__(x)`` calls — the
         # ``operator.mul`` path goes through ``_handle_insert_op_in_graph``
         # in ``BuiltinVariable``.  Build the same FX proxy.
-        from .builder import wrap_fx_proxy
-
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.mul, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.mul, other, reverse)
 
     def nb_matrix_multiply_impl(
         self,
@@ -2551,15 +2456,7 @@ class TensorVariable(VariableTracker):
         reverse: bool = False,
     ) -> VariableTracker:
         # Reaches here only via direct ``tensor.__matmul__(x)`` calls.
-        from .builder import wrap_fx_proxy
-
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.matmul, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.matmul, other, reverse)
 
     def nb_floor_divide_impl(
         self,
@@ -2572,15 +2469,7 @@ class TensorVariable(VariableTracker):
         # in ``BuiltinVariable``.  Build the same FX proxy.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
-        from .builder import wrap_fx_proxy
-
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.floordiv, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.floordiv, other, reverse)
 
     def nb_true_divide_impl(
         self,
@@ -2593,15 +2482,7 @@ class TensorVariable(VariableTracker):
         # in ``BuiltinVariable``.  Build the same FX proxy.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
-        from .builder import wrap_fx_proxy
-
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.truediv, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.truediv, other, reverse)
 
     def nb_remainder_impl(
         self,
@@ -2614,15 +2495,7 @@ class TensorVariable(VariableTracker):
         # in ``BuiltinVariable``.  Build the same FX proxy.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
-        from .builder import wrap_fx_proxy
-
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.mod, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.mod, other, reverse)
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # Tensor.__hash__ is `return id(self)`, so hash == id.
@@ -2661,15 +2534,7 @@ class TensorVariable(VariableTracker):
         # in ``BuiltinVariable``.  Build the same FX proxy.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)) or z:
             return VariableTracker.build(tx, NotImplemented)
-        from .builder import wrap_fx_proxy
-
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return wrap_fx_proxy(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.pow, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-        )
+        return self._binary_op(tx, operator.pow, other, reverse)
 
 
 def _symnode_proxy(name: str) -> Method:
