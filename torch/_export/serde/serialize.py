@@ -2457,7 +2457,9 @@ class GraphModuleDeserializer(metaclass=Final):
                 ):
                     self.shape_env.add_backed_var_to_val(sym, hint)  # type: ignore[arg-type]
                 # ValueRanges
-                if vr := self.symbol_name_to_range.get(expr_str):
+                if isinstance(sym, sympy.Symbol) and (
+                    vr := self.symbol_name_to_range.get(expr_str)
+                ):
                     self.shape_env.constrain_symbol_range(
                         sym,
                         compiler_min=vr.lower,  # type: ignore[arg-type]

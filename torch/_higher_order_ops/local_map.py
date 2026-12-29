@@ -493,7 +493,7 @@ class LocalMapAutogradOp(torch.autograd.Function):
     def backward(
         ctx: Any, *_grads: tuple[torch.Tensor]
     ) -> tuple[torch.Tensor | None, ...]:
-        from torch._functorch._aot_autograd.runtime_wrappers import (
+        from torch._functorch._aot_autograd._runtime_tangents import (
             coerce_to_expected_memory_format,
         )
 
