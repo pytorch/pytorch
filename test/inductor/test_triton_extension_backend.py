@@ -195,14 +195,6 @@ class TritonHeuristicsTestBase(TestCase):
                 "Not possible to fix until CppWrapperCpu supports triton for CPU"
             )
         common.init_backend_registration()
-        for registry in (
-            common.device_codegens,
-            common.custom_backend_passes,
-            common.custom_backend_codegen_configs,
-        ):
-            backend_patch = unittest.mock.patch.dict(registry)
-            backend_patch.start()
-            cls.addClassCleanup(backend_patch.stop)
 
     def _register_custom_backend_with_heuristics(self, device):
         path_to_ext_heuristics = str(
