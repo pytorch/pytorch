@@ -858,7 +858,7 @@ static PyObject* fast_launcher_vectorcall(
     size_t nargsf,
     PyObject* kwnames);
 
-static PyObject* FastCudaLauncher_new(
+PyObject* FastCudaLauncher_new(
     PyTypeObject* type,
     PyObject* args,
     PyObject* kwds) {
@@ -946,15 +946,12 @@ static PyObject* FastCudaLauncher_new(
   END_HANDLE_TH_ERRORS
 }
 
-static int FastCudaLauncher_traverse(
-    PyObject* self,
-    visitproc visit,
-    void* arg) {
+int FastCudaLauncher_traverse(PyObject* self, visitproc visit, void* arg) {
   Py_VISIT(reinterpret_cast<FastCudaLauncherObject*>(self)->fallback);
   return 0;
 }
 
-static void FastCudaLauncher_dealloc(PyObject* self) {
+void FastCudaLauncher_dealloc(PyObject* self) {
   PyObject_GC_UnTrack(self);
   Py_XDECREF(reinterpret_cast<FastCudaLauncherObject*>(self)->fallback);
   Py_TYPE(self)->tp_free(self);
@@ -962,7 +959,7 @@ static void FastCudaLauncher_dealloc(PyObject* self) {
 
 // The hot path — called every kernel launch via vectorcall.
 // args layout: [grid_x, grid_y, grid_z, stream, kernel_arg0, ...]
-static PyObject* fast_launcher_vectorcall(
+PyObject* fast_launcher_vectorcall(
     PyObject* callable,
     PyObject* const* args,
     size_t nargsf,
