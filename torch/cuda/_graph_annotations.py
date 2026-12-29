@@ -428,21 +428,29 @@ def _get_root_nodes(graph: Any) -> list[Any]:
     return list(roots[:num_roots])
 
 
-def _get_dependent_nodes(node: Any) -> list[Any]:
-    """Return the direct dependents of a graph node."""
-    _, _, num_dependents = _check_cuda_bindings(
-        _cuda_runtime.cudaGraphNodeGetDependentNodes(  # pyrefly: ignore[missing-attribute]
-            node
-        )
-    )
-    if num_dependents == 0:
-        return []
-    dependents, _edge_data, num_dependents = _check_cuda_bindings(
-        _cuda_runtime.cudaGraphNodeGetDependentNodes(  # pyrefly: ignore[missing-attribute]
-            node, pNumDependentNodes=num_dependents
-        )
-    )
-    return list(dependents[:num_dependents])
+_DEPENDENT_NODE_PROBE = 4
+
+
+def _get_dependent_nodes(node: Any) -> tuple[list[Any], list[Any]]:
+    """Return ``(dependents, edge_data)`` for the direct dependents of a graph node.
+
+    Queries via the driver API (``cuGraphNodeGetDependentNodes``) so returned
+    ``CUgraphEdgeData`` entries can be passed directly to driver graph-rewrite
+    APIs as well as read for ``from_port`` / ``to_port`` / ``type``. Probes with
+    a small fixed buffer first so low-fanout nodes complete in a single call.
+    """
+    drv: Any = _cuda_driver
+    get_deps = drv.cuGraphNodeGetDependentNodes
+    deps, edges, deg = _check_cuda_bindings(get_deps(node, _DEPENDENT_NODE_PROBE))
+    if deg == _DEPENDENT_NODE_PROBE:
+        _, _, deg = _check_cuda_bindings(get_deps(node, 0))
+        if deg > _DEPENDENT_NODE_PROBE:
+            deps, edges, deg = _check_cuda_bindings(get_deps(node, deg))
+    if deg == 0:
+        return [], []
+    del deps[deg:]
+    del edges[deg:]
+    return deps, edges
 
 
 def _get_node_type(node: Any) -> Any:
@@ -482,7 +490,7 @@ def _collect_descendants(
     while stack:
         node = stack.pop()
         old_dependents = existing_direct_dependents.get(int(node), set())
-        for dependent in _get_dependent_nodes(node):
+        for dependent in _get_dependent_nodes(node)[0]:
             dependent_key = int(dependent)
             if dependent_key in old_dependents or dependent_key in seen:
                 continue
@@ -765,7 +773,8 @@ def _begin_kernel_scope() -> _KernelScope | None:
 
     entry_root_keys: set[int] | None = None
     entry_direct_dependents = {
-        int(node): {int(dep) for dep in _get_dependent_nodes(node)} for node in frontier
+        int(node): {int(dep) for dep in _get_dependent_nodes(node)[0]}
+        for node in frontier
     }
     if not frontier:
         entry_root_keys = {int(node) for node in _get_root_nodes(graph)}
