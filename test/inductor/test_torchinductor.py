@@ -423,16 +423,7 @@ class TestCase(InductorTestCase):
     def setUpClass(cls):
         super().setUpClass()
         cls._stack = contextlib.ExitStack()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._stack.close()
-        super().tearDownClass()
-
-    def setUp(self):
-        self._config_stack = contextlib.ExitStack()
-        self.addCleanup(self._config_stack.close)
-        self._config_stack.enter_context(
+        cls._stack.enter_context(
             config.patch(
                 {
                     "debug": True,
@@ -446,21 +437,25 @@ class TestCase(InductorTestCase):
                 }
             )
         )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stack.close()
+        super().tearDownClass()
+
+    def setUp(self):
         torch._dynamo.reset()
         torch._inductor.metrics.reset()
         super().setUp()
         self._start = time.perf_counter()
 
     def tearDown(self):
-        try:
-            super().tearDown()
-            torch._dynamo.reset()
-            if os.environ.get("ERROR_ON_SLOW") == "1":
-                elapsed = time.perf_counter() - self._start
-                if elapsed >= 120:
-                    raise AssertionError(f"Test took too long: {elapsed:.1f}s >= 120s")
-        finally:
-            self._config_stack.close()
+        super().tearDown()
+        torch._dynamo.reset()
+        if os.environ.get("ERROR_ON_SLOW") == "1":
+            elapsed = time.perf_counter() - self._start
+            if elapsed >= 120:
+                raise AssertionError(f"Test took too long: {elapsed:.1f}s >= 120s")
 
 
 class ToTuple(torch.nn.Module):
@@ -23086,13 +23081,8 @@ def _wrap_template_test(test):
     source_params = inspect.signature(test).parameters
 
     @functools.wraps(test)
-    def wrapped(self, *args, device=None, devices=None, **kwargs):
-        if devices is not None:
-            self.devices = devices
-            self.device = torch.device(devices[0]).type
-            if "devices" in source_params:
-                kwargs["devices"] = devices
-        elif device is not None:
+    def wrapped(self, *args, device=None, **kwargs):
+        if device is not None:
             self.device = torch.device(device).type
             if "device" in source_params:
                 kwargs["device"] = device
@@ -23130,8 +23120,6 @@ def _template_parametrize_fn(
     source_parametrize_fn,
     test_decorator,
     test_metadata_decorators,
-    test_failure,
-    has_xfail_prop,
 ):
     def parametrize_fn(test, generic_cls, device_cls):
         if source_parametrize_fn is None:
@@ -23141,21 +23129,9 @@ def _template_parametrize_fn(
                 test, generic_cls=generic_cls, device_cls=device_cls
             )
 
-        suffix = device_cls.device_type
-        if suffix == "privateuse1":
-            suffix = torch._C._get_privateuse1_backend_name()
-
         decorators = list(test_metadata_decorators)
         if test_decorator is not None:
             decorators.append(test_decorator)
-        if has_xfail_prop:
-            decorators.append(unittest.expectedFailure)
-        if test_failure is not None and suffix in test_failure.suffixes:
-            decorators.append(
-                unittest.skip("Skipped!")
-                if test_failure.is_skip
-                else unittest.expectedFailure
-            )
 
         def preserve_source_name(test_case):
             test_case._template_source_name = test._template_source_name
@@ -23233,8 +23209,6 @@ def instantiate_device_type_tests_from_templates(
     scope: dict[str, object],
     *,
     templates: Sequence[type],
-    test_failures: Mapping[str, TestFailure] | None = None,
-    xfail_prop: str | None = None,
     test_decorator: Callable | None = None,
     class_name_overrides: Mapping[str, str] | None = None,
     only_for=None,
@@ -23286,24 +23260,12 @@ def instantiate_device_type_tests_from_templates(
         )
         new_test.__dict__.pop("parametrize_fn", None)
         decorator = None if is_host else test_decorator
-        tf = None if is_host else test_failures and test_failures.get(name)
-        has_xfail_prop = (
-            not is_host and xfail_prop is not None and hasattr(value, xfail_prop)
-        )
         test_metadata_decorators = _unittest_metadata_decorators(value)
-        if (
-            source_parametrize_fn
-            or decorator
-            or test_metadata_decorators
-            or tf
-            or has_xfail_prop
-        ):
+        if source_parametrize_fn or decorator or test_metadata_decorators:
             new_test.parametrize_fn = _template_parametrize_fn(
                 source_parametrize_fn,
                 decorator,
                 test_metadata_decorators,
-                tf,
-                has_xfail_prop,
             )
         setattr(bridge_cls, name, new_test)
 
@@ -23637,8 +23599,9 @@ if RUN_CPU:
 
         test_addcmul_fma_bitwise_equal._expected_failure_halide = True
 
+    copy_tests(CommonTemplate, CpuTests, "cpu")
 
-if HAS_TRITON or HAS_MPS:
+if RUN_GPU or HAS_MPS:
 
     class SweepInputsGPUTest(SweepInputs2, TestCase):
         hw_classification = HardwareClassification.ACCELERATOR
@@ -24164,7 +24127,7 @@ if HAS_CPU:
         PinMemoryTests, globals(), except_for="cpu", allow_xpu=True
     )
 
-if HAS_TRITON:
+if RUN_GPU:
 
     @instantiate_parametrized_tests
     class TritonCodeGenTests(TestCase):
@@ -24520,68 +24483,6 @@ if HAS_TRITON:
                     restore_fqn=False,
                 )
                 torch._inductor.aot_compile(traced, inputs)
-
-        @skipCUDAIf(not has_grouped_mm_triton_support(), "Requires sm90")
-        @skip_if_accelerator_not_cuda
-        @config.patch(implicit_fallbacks=True)
-        @parametrize("backend", ["cublaslt", "cutlass"])
-        def test_grouped_mm(self, backend):
-            if backend == "cublaslt":
-                if _get_torch_cuda_version() < (13, 3):
-                    self.skipTest("cublaslt grouped gemm requires CUDA Toolkit >= 13.3")
-                sm_major = torch.cuda.get_device_capability()[0]
-                if sm_major < 9 or sm_major >= 12:
-                    self.skipTest("cublaslt grouped gemm requires SM 9.0-11.0")
-            prev = torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
-            torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = (
-                backend == "cublaslt"
-            )
-            self.addCleanup(
-                setattr,
-                torch.backends.cuda.matmul,
-                "prefer_cublaslt_grouped_gemm",
-                prev,
-            )
-
-            @torch.compile(fullgraph=True)
-            def f(a, b, offs, out_dtype):
-                return F.grouped_mm(
-                    a, b.transpose(-2, -1), offs=offs, out_dtype=out_dtype
-                )
-
-            device = "cuda"
-            dtype = torch.bfloat16
-
-            m, n, k, n_groups = 16, 32, 16, 4
-            a_ref = torch.randn(m * n_groups, k, device=device, dtype=dtype)[:, :k]
-
-            b_ref = torch.randn(
-                n_groups,
-                n,
-                k,
-                device=device,
-                dtype=dtype,
-            )[::1, :, :k]
-
-            offs = torch.arange(
-                m, n_groups * m + 1, m, device=device, dtype=torch.int32
-            )
-
-            a_ref.requires_grad_(True)
-            b_ref.requires_grad_(True)
-
-            a_test = a_ref.clone().detach().requires_grad_()
-            b_test = b_ref.clone().detach().requires_grad_()
-
-            out_ref = f(a_ref, b_ref, offs, out_dtype=torch.bfloat16)
-            out_ref.sum().backward()
-
-            out_test = f(a_test, b_test, offs=offs, out_dtype=torch.bfloat16)
-            out_test.sum().backward()
-
-            self.assertEqual(out_ref, out_test)
-            self.assertEqual(a_ref.grad, a_test.grad)
-            self.assertEqual(b_ref.grad, b_test.grad)
 
         def test_optimize_indexing_assert(self):
             def has_indirect(code, tl_fn: str):
@@ -26508,6 +26409,75 @@ if HAS_TRITON:
             for a, e in zip(actual, expected):
                 torch.testing.assert_close(a, e)
 
+    @instantiate_parametrized_tests
+    class CudaTritonCodeGenTests(TestCase):
+        hw_classification = HardwareClassification.CUDA
+        device_type = GPU_TYPE
+        device = GPU_TYPE
+        _device_at_collection = GPU_TYPE
+
+        @skipCUDAIf(not has_grouped_mm_triton_support(), "Requires sm90")
+        @skip_if_accelerator_not_cuda
+        @config.patch(implicit_fallbacks=True)
+        @parametrize("backend", ["cublaslt", "cutlass"])
+        def test_grouped_mm(self, backend):
+            if backend == "cublaslt":
+                if _get_torch_cuda_version() < (13, 3):
+                    self.skipTest("cublaslt grouped gemm requires CUDA Toolkit >= 13.3")
+                sm_major = torch.cuda.get_device_capability()[0]
+                if sm_major < 9 or sm_major >= 12:
+                    self.skipTest("cublaslt grouped gemm requires SM 9.0-11.0")
+            prev = torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
+            torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = (
+                backend == "cublaslt"
+            )
+            self.addCleanup(
+                setattr,
+                torch.backends.cuda.matmul,
+                "prefer_cublaslt_grouped_gemm",
+                prev,
+            )
+
+            @torch.compile(fullgraph=True)
+            def f(a, b, offs, out_dtype):
+                return F.grouped_mm(
+                    a, b.transpose(-2, -1), offs=offs, out_dtype=out_dtype
+                )
+
+            device = "cuda"
+            dtype = torch.bfloat16
+
+            m, n, k, n_groups = 16, 32, 16, 4
+            a_ref = torch.randn(m * n_groups, k, device=device, dtype=dtype)[:, :k]
+
+            b_ref = torch.randn(
+                n_groups,
+                n,
+                k,
+                device=device,
+                dtype=dtype,
+            )[::1, :, :k]
+
+            offs = torch.arange(
+                m, n_groups * m + 1, m, device=device, dtype=torch.int32
+            )
+
+            a_ref.requires_grad_(True)
+            b_ref.requires_grad_(True)
+
+            a_test = a_ref.clone().detach().requires_grad_()
+            b_test = b_ref.clone().detach().requires_grad_()
+
+            out_ref = f(a_ref, b_ref, offs, out_dtype=torch.bfloat16)
+            out_ref.sum().backward()
+
+            out_test = f(a_test, b_test, offs=offs, out_dtype=torch.bfloat16)
+            out_test.sum().backward()
+
+            self.assertEqual(out_ref, out_test)
+            self.assertEqual(a_ref.grad, a_test.grad)
+            self.assertEqual(b_ref.grad, b_test.grad)
+
         # ROCm ran this test before SM90OrLater became NVIDIA-only; keep it running.
         @unittest.skipIf(not SM90OrLater and not TEST_WITH_ROCM, "TMA requires SM90+")
         @config.patch(
@@ -26761,15 +26731,6 @@ class TestSkipIfDevice(TestCase):
             self.assertEqual(Example().run(), "ran")
 
 
-if RUN_CPU:
-    instantiate_device_type_tests_from_templates(
-        CpuTests,
-        globals(),
-        templates=(CommonTemplate,),
-        class_name_overrides={"cpu": "CpuTests"},
-        only_for="cpu",
-    )
-
 if HAS_TRITON or HAS_MPS:
     instantiate_device_type_tests_from_templates(
         GPUTests,
@@ -26811,6 +26772,8 @@ def _run_and_get_stripped_kernels(
 
 
 class ConvBackwardATenWrapperTest(TorchTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @parametrize("groups", (1, 2))
     @parametrize("stride", (1, 2))
     @parametrize("padding", (0, 1))
