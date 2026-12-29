@@ -1403,7 +1403,8 @@ test_perf_for_dashboard() {
     for target in "${targets[@]}"; do
       local target_flag=("--${target}")
       if [[ "$target" == "performance" ]]; then
-        target_flag+=( --cold-start-latency)
+        # Report the peak memory of a warm run, not of compilation and autotuning.
+        target_flag+=( --cold-start-latency --use-warm-peak-memory)
       elif [[ "$target" == "accuracy" ]]; then
         target_flag+=( --no-translation-validation)
       fi
