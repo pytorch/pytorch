@@ -494,6 +494,9 @@ and by isolating the lintrunner environment from the general development
 environment using uv.
 You can pass additional arguments to lintrunner by adding them after a
 separating double dash (`--`), for example `spin quicklint -- --take CLANGTIDY`.
+On Windows, use `spin quicklint -- --take RUFF,PYFMT` to run Python checks
+without downloading native tools that are unavailable on Windows.
+Use `spin quickfix -- --take RUFF,PYFMT` to apply their fixes.
 
 |command||
 |-|-|
@@ -967,9 +970,9 @@ plain `build/` layout.
 The variant also selects the configure preset of the same name in
 `CMakePresets.json`. A preset pins which accelerator backend is built
 (`USE_CUDA`, `USE_ROCM`, `USE_XPU`, and for `xpu` its companion options), so a
-`cpu` build stays a CPU build on a machine with a GPU toolkit installed. It
-does not locate a toolkit: the CUDA or ROCm version named by the variant must
-be the one CMake finds.
+`cpu` build stays a CPU build even on a machine with a GPU toolkit installed.
+It does not locate a toolkit: the CUDA or ROCm version named by the variant
+must be the one CMake finds.
 
 An exported build variable such as `USE_FBGEMM=0` or a
 `-C cmake.define.NAME=VALUE` still overrides a preset's value. The backend
