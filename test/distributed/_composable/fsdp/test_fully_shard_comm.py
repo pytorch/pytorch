@@ -81,7 +81,6 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     largeTensorTest,
-    onlyAccelerator,
     onlyCUDA,
 )
 from torch.testing._internal.common_distributed import (
@@ -531,7 +530,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
         ]
 
     def _init_params(
-        self, device: str, param_sizes: list[torch.Size]
+        self, device: torch.device, param_sizes: list[torch.Size]
     ) -> list[nn.Parameter]:
         torch.manual_seed(42)
         orig_params = [
@@ -545,7 +544,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
 
     def _init_fsdp_param_group(
         self,
-        device: str,
+        device: torch.device,
         params: list[nn.Parameter],
         reshard_after_forward: bool | int,
     ):
@@ -568,10 +567,9 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
         fsdp_param_group.lazy_init()
         return fsdp_param_group
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     @skipCUDANonDefaultStreamIf(True)
     def test_all_gather_fp32(self, device):
+        device = torch.device(torch.device(device).type, 0)
         device_module = torch.get_device_module(device)
         param_sizes = self._get_param_sizes()
         default_stream = device_module.current_stream()
@@ -602,7 +600,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
 
     def _test_all_gather(
         self,
-        device: str,
+        device: torch.device,
         param_sizes: list[torch.Size],
         reshard_after_forward: bool | int,
         async_op: bool,
@@ -671,10 +669,9 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
         )
         check_all_gathered_params(orig_params, module)
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     @skipCUDANonDefaultStreamIf(True)
     def test_reduce_scatter_fp32(self, device):
+        device = torch.device(torch.device(device).type, 0)
         device_module = torch.get_device_module(device)
         param_sizes = self._get_param_sizes()
         default_stream = device_module.current_stream()
@@ -687,10 +684,9 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
                 reduce_scatter_dtype=torch.float32,
             )
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     @skipCUDANonDefaultStreamIf(True)
     def test_reduce_scatter_fp16(self, device):
+        device = torch.device(torch.device(device).type, 0)
         device_module = torch.get_device_module(device)
         param_sizes = self._get_param_sizes()
         default_stream = device_module.current_stream()
@@ -705,7 +701,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
 
     def _test_reduce_scatter(
         self,
-        device: str,
+        device: torch.device,
         param_sizes: list[torch.Size],
         reduce_scatter_stream,
         reduce_scatter_dtype: torch.dtype,
@@ -780,7 +776,9 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
             self.assertEqual(sharded_grad.full_tensor(), reduced_grad)
 
 
-instantiate_device_type_tests(TestFullyShardCollectiveOps, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestFullyShardCollectiveOps, globals(), except_for=["cpu"], allow_xpu=True
+)
 
 
 class TestFullyShardChunkCatMixedDtype(TestCase):
@@ -1122,8 +1120,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
     def _mesh(self, device: str) -> DeviceMesh:
         return init_device_mesh(torch.device(device).type, (self.world_size,))
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_single_rank_copy(self, device):
         # A size-1 shard mesh copies each sharded parameter into its output
         device_type = torch.device(device).type
@@ -1155,8 +1151,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
             for _ in range(2):
                 self.assertEqual(model(inp), ref_model(inp))
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_single_rank_unshard_casts_once(self, device):
         # Unsharding casts the shards straight into the unsharded parameters
         device_type = torch.device(device).type
@@ -1190,8 +1184,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
                 rtol=0,
             )
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_copy_fns(self, device):
         # Records what FSDP passes its copy functions, which delegate to the defaults
         model = nn.Sequential(
@@ -1265,8 +1257,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
         with self.assertRaisesRegex(TypeError, "positional"):
             _default_all_gather_output_fn(torch.empty(0), [], [], [], 1)
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_post_forward_shard_dim1_parity(self, device):
         # Post-forward shards are flat, and an empty one needs no divisible dim 0
         model = nn.Sequential(
@@ -1297,8 +1287,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
             ref_param.grad.div_(self.world_size)
             self.assertEqual(param.grad.full_tensor(), ref_param.grad)
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_post_forward_shard_dim1_needs_divisible_dim0(self, device):
         # Post-forward shards chunk dim 0, which 2 ranks cannot split into 3 rows
         def init_model():
@@ -1328,8 +1316,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
         model.set_reshard_after_forward(True)
         model(inp).sum().backward()
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_output_fn_skipped_when_empty(self, device):
         # See Note [All-gather output fn]
         model = nn.Linear(0, 4, bias=False, device=device)
@@ -1342,8 +1328,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
                 model(torch.randn((2, 0), device=device))
         self.assertEqual(calls, [])
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_post_forward_shards_keep_their_mesh(self, device):
         # Post-forward shards are all-gathered over the mesh they were resharded to
         inp = torch.randn((2, 8), device=device)
@@ -1360,8 +1344,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
             self.assertEqual(group._all_gather_process_group.size(), 2)
             self.assertEqual(model(inp), ref_model(inp))
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_post_forward_reshard_dtensor(self, device):
         # A size-1 TP dim keeps the post-forward mesh the same on every rank
         device_type = torch.device(device).type
@@ -1377,8 +1359,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
         with self.assertRaisesRegex(NotImplementedError, "not supported for DTensor"):
             fsdp_param.to_sharded_post_forward()
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_reduce_scatter_input_fn_setter(self, device):
         # The native copy-in passes num_leading_dims and the default one does not
         num_leading_dims: list[list[int] | None] = []
@@ -1418,7 +1398,9 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
         self.assertEqual(record_copy_ins(), [None, None])
 
 
-instantiate_device_type_tests(TestFullyShardCollectiveCopies, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestFullyShardCollectiveCopies, globals(), except_for=["cpu"], allow_xpu=True
+)
 
 
 class _RecordFuncs(TorchDispatchMode):
@@ -1540,8 +1522,6 @@ class TestFullyShardSingleRank(FSDPTestMultiThread):
         for param, ref_param in zip(model.parameters(), ref_model.parameters()):
             self.assertEqual(param.to_local(), ref_param.to_local(), atol=0, rtol=0)
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_single_rank_matches_reduce_scatter_path(self, device):
         self.run_subtests(
             {
@@ -1582,8 +1562,6 @@ class TestFullyShardSingleRank(FSDPTestMultiThread):
                 submodule.set_force_sum_reduction_for_comms(force_sum)
         self._check_parity(device, model, ref_model, param_dtype or orig_dtype)
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_single_rank_mixed_grad_dtypes(self, device):
         # A bf16 bias gradient next to fp32 gradients in one group, zero gradients
         # for an unused parameter, and gradients accumulated without sync
@@ -1610,8 +1588,6 @@ class TestFullyShardSingleRank(FSDPTestMultiThread):
             device, model, ref_model, torch.bfloat16, num_sync_microbatches
         )
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_single_rank_grads_do_not_alias(self, device):
         # Without casts or divisions, new sharded gradients copy the unsharded ones
         model, ref_model = self._init_models(device, mesh=self._shard_mesh(device))
@@ -1632,8 +1608,6 @@ class TestFullyShardSingleRank(FSDPTestMultiThread):
             if ref_param.grad is not None:
                 self.assertEqual(param.grad.to_local(), ref_param.grad.to_local())
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_single_rank_hook_reads_grad_before_free(self, device):
         # A hook that reads the gradient late on the reduce-scatter stream and
         # then drops it, as an optimizer step in backward does, reads the same
@@ -1676,8 +1650,6 @@ class TestFullyShardSingleRank(FSDPTestMultiThread):
         self.assertEqual(len(hook_grads[0]), 2)
         self.assertEqual(hook_grads[0], hook_grads[1], atol=0, rtol=0)
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_single_rank_zero_numel_params(self, device):
         # The weight of nn.Linear(0, 3) is (3, 0), with sharded size (0, 0) on
         # Shard(0). There is no reference model: the buffered path fails on
@@ -1694,8 +1666,6 @@ class TestFullyShardSingleRank(FSDPTestMultiThread):
             self.assertEqual(grad.shape, fsdp_param.sharded_size)
             self.assertEqual(grad.stride(), fsdp_param.contiguous_sharded_stride)
 
-    @onlyAccelerator
-    @skip_if_lt_x_gpu(1)
     def test_single_rank_reduce_fallbacks(self, device):
         # Returns how many reduce-scatter copy-ins one backward runs
         device_type = torch.device(device).type
@@ -1741,7 +1711,9 @@ class TestFullyShardSingleRank(FSDPTestMultiThread):
         self.assertEqual(num_copy_ins(init_model(mesh=mesh)), 1)
 
 
-instantiate_device_type_tests(TestFullyShardSingleRank, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestFullyShardSingleRank, globals(), except_for=["cpu"], allow_xpu=True
+)
 
 
 class TestFullyShardCustomAllocation(FSDPTestMultiThread):
