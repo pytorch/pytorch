@@ -276,7 +276,8 @@ Python job.
 ## Migrating from `aot_compile`
 
 `torch.precompile` replaces the
-{ref}`torch.compile(...).aot_compile() <torch.compiler_aot_compile>` API.
+{ref}`torch.compile(...).aot_compile() <torch.compiler_aot_compile>` API, which is
+deprecated since PyTorch 2.17 and will be removed in 2.19.
 
 | With `aot_compile` | With `torch.precompile` |
 |---|---|
