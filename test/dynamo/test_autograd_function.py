@@ -3662,6 +3662,34 @@ class GraphModule(torch.nn.Module):
         res.backward()
         self.assertEqual(x.grad, grad_ref)
 
+    def test_apply_setup_context_forward_defaults(self):
+        class Scale(torch.autograd.Function):
+            @staticmethod
+            def forward(x, factor=2, bias=1):
+                return x * factor + bias
+
+            @staticmethod
+            def setup_context(ctx, inputs, output):
+                _, ctx.factor, _ = inputs
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad * ctx.factor, None, None
+
+        def fn(x):
+            return Scale.apply(x), Scale.apply(x, bias=4)
+
+        x = torch.tensor([3.0], requires_grad=True)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with torch.no_grad():
+            self.assertEqual(opt_fn(x), fn(x))
+        actual = opt_fn(x)
+        expected = fn(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            torch.autograd.grad(sum(actual), x), torch.autograd.grad(sum(expected), x)
+        )
+
     def test_apply_kwargs_all_kwargs(self):
         class Add(torch.autograd.Function):
             @staticmethod
