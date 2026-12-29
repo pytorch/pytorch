@@ -19,13 +19,14 @@ restoring state changes.
 """
 
 import contextlib
+import functools
 import inspect
 import logging
 import types
 import warnings
 from collections.abc import Callable, Sequence, Sized
 from contextlib import AbstractContextManager, ExitStack
-from typing import Any, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING
 
 import torch._C
 from torch._dynamo import config
@@ -35,14 +36,22 @@ from torch._logging import warning_once
 from .. import graph_break_hints, variables
 from ..bytecode_transformation import create_call_function
 from ..exc import unimplemented
-from ..guards import GuardBuilder, install_guard
-from ..source import AttrSource, GlobalStateSource
+from ..guards import get_verbose_code_parts, GuardBuilder, install_guard
+from ..source import (
+    AttrSource,
+    AutocastDtypeSource,
+    ConstantSource,
+    get_global_source_name,
+    get_local_source_name,
+    GlobalSource,
+    GlobalStateSource,
+)
 from ..utils import (
     _get_error_on_graph_break,
     _set_error_on_graph_break,
     is_safe_constant,
 )
-from .base import Method, VariableTracker
+from .base import is_side_effect_safe, load_pending_mutation, Method, VariableTracker
 from .descriptors import MethodDescriptorVariable
 from .functions import (
     NestedUserFunctionVariable,
@@ -1158,6 +1167,69 @@ class DisabledSavedTensorsHooksVariable(ContextWrappingVariable):
 
 
 class AutocastModeVariable(ContextWrappingVariable):
+    _saved_fields = ("prev_cache_enabled", "prev", "prev_fastdtype")
+    target_fields = ("device", "fast_dtype", "_enabled", "_cache_enabled")
+
+    @staticmethod
+    def guard_source(source: Source) -> Source:
+        # Constants reconstruct as globals but need G[...] in guards.
+        return source.clone(
+            lambda src: GlobalSource(src.source_name)
+            if isinstance(src, ConstantSource)
+            else src
+        )
+
+    def store_saved_state(
+        self, tx: "InstructionTranslatorBase", prev: tuple[Any, ...]
+    ) -> None:
+        se = tx.output.side_effects
+        if (
+            self.source is not None
+            and self.mutation_type is not None
+            and not is_side_effect_safe(self.mutation_type)
+            and not se.should_allow_side_effects_in_hop()
+            and not se.should_allow_externally_visible_side_effects_in_subtracer()
+        ):
+            source = self.guard_source(self.source)
+            ctx = tx.output.resolve_source_value(source)
+            fresh = not any(hasattr(ctx, f) for f in self._saved_fields)
+            for name, value in zip(self._saved_fields, prev):
+                key = (id(self), name)
+                pending = se.has_pending_mutation_of_attr(self, name)
+                if pending or key in se.deferred_attr_mutations:
+                    continue
+                if fresh:
+                    # Only __enter__ may initialize a previously absent saved field.
+                    absent = functools.partial(GuardBuilder.HASATTR, attr=name)
+                    install_guard(source.make_guard(absent))
+                    original = value
+                else:
+                    original = getattr(ctx, name, None)
+                    if type(original) is not type(value):
+                        se.check_allowed_side_effect(self)
+                    install_guard(
+                        AttrSource(source, name).make_guard(GuardBuilder.EQUALS_MATCH)
+                    )
+                se.deferred_attr_mutations[key] = (original, value)
+            tracer = tx.output.current_tracer
+            hops = torch.ops.higher_order
+            propagate = fresh
+            while tracer is not None:
+                # Don't reuse the region without checking a sibling's saved state.
+                if tracer.side_effect_stack is None:
+                    tracer.side_effect_stack = (
+                        torch._guards.TracingContext.extract_stack()
+                    )
+                # Checkpoint runs once, but a loop body may never execute.
+                if propagate and tracer.source_target in (hops.cond, hops.switch):
+                    tracer.autocast_initializations[source] = prev
+                propagate = (
+                    propagate and tracer.source_target is hops.tag_activation_checkpoint
+                )
+                tracer = tracer.parent
+        for name, value in zip(self._saved_fields, prev):
+            se.store_attr(self, name, variables.ConstantVariable.create(value))
+
     @staticmethod
     def create(
         func: torch.amp.autocast_mode.autocast,
@@ -1200,11 +1272,15 @@ class AutocastModeVariable(ContextWrappingVariable):
         self,
         target_values: Sequence[Any],
         initial_values: Any | None = None,
+        value_type: type = torch.amp.autocast_mode.autocast,
         **kwargs: Any,
     ) -> None:
         super().__init__(
             target_values=target_values, initial_values=initial_values, **kwargs
         )
+        self.value_type = value_type
+        self.target_changed = False
+        self.cleanup_fn: Callable[..., Any] | None = None
 
     def exit(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker
@@ -1215,13 +1291,143 @@ class AutocastModeVariable(ContextWrappingVariable):
         )
         return variables.ConstantVariable.create(None)
 
+    @staticmethod
+    def _guard_distinct_contexts(
+        builder: GuardBuilder, guard: Guard, other: Source
+    ) -> None:
+        if builder.save_guards:
+            for source in (guard.originating_source, other):
+                if name := get_local_source_name(source):
+                    builder.check_fn_manager.additional_used_local_vars.add(name)
+                if name := get_global_source_name(source):
+                    builder.check_fn_manager.additional_used_global_vars.add(name)
+        code = [f"{builder.arg_ref(guard)} is not {builder.arg_ref(other.name)}"]
+        guard.set_export_info("_guard_distinct_contexts", None, code, None)
+        builder.add_python_lambda_leaf_guard_to_root(
+            code, get_verbose_code_parts(code, guard)
+        )
+
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        ctx = torch.amp._enter_autocast(*self.target_values)
+        # Branch speculation rolls back pending writes, not tracker attributes.
+        targets = list(self.target_values)
+        if self.source is not None:
+            if self.cleanup_fn is not None:
+                unimplemented(
+                    gb_type="Reentrant sourced autocast",
+                    context=self.source.name,
+                    explanation="Reentering an active sourced autocast object "
+                    "cannot preserve its original exit state.",
+                    hints=["Use separate autocast objects for nested contexts."],
+                    skip_frame=True,
+                    preserve_skip_frame_after_inline=True,
+                    apply_to_code=False,
+                )
+
+            for other in tx.output.side_effects.id_to_variable.values():
+                if (
+                    type.__instancecheck__(AutocastModeVariable, other)
+                    and other.source is not None
+                    and cast(AutocastModeVariable, other).cleanup_fn is not None
+                ):
+                    install_guard(
+                        self.guard_source(self.source).make_guard(
+                            functools.partial(
+                                self._guard_distinct_contexts,
+                                other=self.guard_source(other.source),
+                            )
+                        )
+                    )
+            for index, field in enumerate(self.target_fields):
+                pending = load_pending_mutation(tx, self, field)
+                if pending is not None:
+                    if not pending.is_python_constant():
+                        unimplemented(
+                            gb_type="Nonconstant sourced autocast target",
+                            context=field,
+                            explanation="A mutated autocast target must be a Python constant.",
+                            hints=["Use a constant autocast setting."],
+                            skip_frame=True,
+                            preserve_skip_frame_after_inline=True,
+                            apply_to_code=False,
+                        )
+                    targets[index] = pending.as_python_constant()
+            install_guard(
+                AutocastDtypeSource(targets[0]).make_guard(GuardBuilder.EQUALS_MATCH)
+            )
+            prev = (
+                torch.is_autocast_cache_enabled(),
+                torch.is_autocast_enabled(targets[0]),
+                torch.get_autocast_dtype(targets[0]),
+            )
+            self.initial_values = (*prev, targets[0])
+            self.target_changed = False
+            self.store_saved_state(tx, prev)
+        ctx = torch.amp._enter_autocast(*targets)
         self.set_cleanup_hook(tx, lambda: torch.amp._exit_autocast(ctx))
         self.proxy = tx.output.create_node(
-            "call_function", torch.amp._enter_autocast, (*self.target_values,), {}
+            "call_function", torch.amp._enter_autocast, tuple(targets), {}
         )
-        return variables.ConstantVariable.create(None)
+        if self.source is not None:
+            self.proxy.meta["sourced_autocast"] = True
+        return (
+            self if self.source is not None else variables.ConstantVariable.create(None)
+        )
+
+    def check_saved_state_mutation(
+        self, tx: "InstructionTranslatorBase", name: str, value: VariableTracker
+    ) -> None:
+        fields = (*self._saved_fields, "device")
+        if self.source is None:
+            return
+        if self.cleanup_fn is not None and name in self.target_fields[1:]:
+            self.target_changed = True
+        if name not in fields:
+            return
+        if tx.f_code is torch.amp.autocast_mode.autocast.__enter__.__code__:
+            return
+        if self.cleanup_fn is None and not any(
+            type.__instancecheck__(AutocastModeVariable, ctx)
+            and cast(AutocastModeVariable, ctx).cleanup_fn is not None
+            for ctx in tx.output.side_effects.id_to_variable.values()
+        ):
+            return
+        if (
+            self.cleanup_fn is not None
+            and self.initial_values is not None
+            and value.is_python_constant()
+        ):
+            constant = value.as_python_constant()
+            initial = self.initial_values[fields.index(name)]
+            if constant is initial or (
+                name == "device" and type(constant) is str and constant == initial
+            ):
+                return
+        unimplemented(
+            gb_type="Autocast saved-state mutation inside with",
+            context=name,
+            explanation="Changing saved autocast state inside a compiled with block "
+            "is unsupported.",
+            hints=["Do not modify saved autocast state inside the block."],
+            skip_frame=True,
+            preserve_skip_frame_after_inline=True,
+            apply_to_code=False,
+        )
+
+    def lookup_instance_dict(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker | None:
+        if self.source is not None:
+            pending = load_pending_mutation(tx, self, name)
+            if pending is not None:
+                return pending
+            if name in self.target_fields:
+                return VariableTracker.build(
+                    tx,
+                    self.target_values[self.target_fields.index(name)],
+                    source=AttrSource(self.source, name),
+                    realize=True,
+                )
+        return None
 
     def module_name(self) -> str:
         return "torch.amp.autocast_mode"
@@ -1230,7 +1436,7 @@ class AutocastModeVariable(ContextWrappingVariable):
         return "autocast"
 
     def python_type(self) -> type:
-        return torch.amp.autocast_mode.autocast
+        return self.value_type
 
 
 class NullContextVariable(ContextWrappingVariable):
@@ -1990,4 +2196,7 @@ class WithExitFunctionVariable(VariableTracker):
         # Note here we reconstruct the context manager rather than the
         # exit function.  The handler generated by BlockStackEntry
         # will re-enter the context in the resume function.
-        self.ctx.reconstruct_type(codegen)  # type: ignore[union-attr]
+        if isinstance(self.ctx, AutocastModeVariable) and self.ctx.source is not None:
+            codegen(self.ctx)
+        else:
+            self.ctx.reconstruct_type(codegen)  # type: ignore[union-attr]

@@ -1992,13 +1992,17 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         def pick():
             return _user_op
 
+        # Use act before the break: carrying a lazy local alone no longer
+        # installs the global guard that this test compares with the resume slot.
         def flat(x):
             act = pick()
+            x = act(x)
             torch._dynamo.graph_break()
             return act(x * 2)
 
         def callee(y):
             act = pick()
+            y = act(y)
             torch._dynamo.graph_break()
             return act(y)
 
