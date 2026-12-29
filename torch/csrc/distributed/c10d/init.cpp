@@ -1689,6 +1689,8 @@ instead.)")
           "global_ranks_in_group",
           &::c10d::DistributedBackendOptions::global_ranks_in_group)
       .def_readwrite(
+          "device_types", &::c10d::DistributedBackendOptions::device_types)
+      .def_readwrite(
           "process_group", &::c10d::DistributedBackendOptions::process_group)
       .def_readwrite(
           "split_from", &::c10d::DistributedBackendOptions::split_from)
@@ -4178,6 +4180,11 @@ Args:
               "_set_group_uid",
               &::c10d::Backend::setGroupUid,
               py::arg("pg_uid"),
+              py::call_guard<py::gil_scoped_release>())
+          .def(
+              "_set_group_desc",
+              &::c10d::Backend::setGroupDesc,
+              py::arg("desc"),
               py::call_guard<py::gil_scoped_release>())
           .def_property(
               "bound_device_id",

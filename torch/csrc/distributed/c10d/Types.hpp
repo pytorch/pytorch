@@ -202,6 +202,8 @@ struct DistributedBackendOptions {
   std::string group_id;
   std::string group_desc;
   std::vector<int64_t> global_ranks_in_group;
+  // Device types this backend is created for.
+  std::vector<std::string> device_types;
   c10::intrusive_ptr<ProcessGroup> process_group;
   c10::intrusive_ptr<Backend> split_from;
   bool enable_reconfigure = false;
