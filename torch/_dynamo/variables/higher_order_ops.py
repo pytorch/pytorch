@@ -2886,104 +2886,47 @@ class DynamoBypassingWrapperHigherOrderVariable(WrapHigherOrderVariable):
         )
 
 
+def _call_hop_with_proxied_args(
+    self: TorchHigherOrderOperatorVariable,
+    tx: "InstructionTranslatorBase",
+    args: list[VariableTracker],
+    kwargs: dict[str, VariableTracker],
+) -> VariableTracker:
+    from .builder import wrap_fx_proxy
+
+    p_args = tuple(arg.as_proxy() for arg in args)
+    p_kwargs = {key: arg.as_proxy() for key, arg in kwargs.items()}
+    return wrap_fx_proxy(
+        tx=tx,
+        proxy=tx.output.create_proxy(
+            "call_function",
+            self.value,
+            args=p_args,
+            kwargs=p_kwargs,
+        ),
+        example_value=None,
+    )
+
+
 class ExportTracepointHigherOrderVariable(TorchHigherOrderOperatorVariable):
     _HOP_NAME = "torch.ops.higher_order._export_tracepoint"
-
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
-        p_args = tuple(arg.as_proxy() for arg in args)
-        p_kwargs = {key: arg.as_proxy() for key, arg in kwargs.items()}
-        return wrap_fx_proxy(
-            tx=tx,
-            proxy=tx.output.create_proxy(
-                "call_function",
-                self.value,
-                args=p_args,
-                kwargs=p_kwargs,
-            ),
-            example_value=None,
-        )
+    # Overrides call_function itself, which skips the __torch_function__ check.
+    call_function = _call_hop_with_proxied_args
 
 
 class RunWithRNGStateHigherOrderVariable(TorchHigherOrderOperatorVariable):
     _HOP_NAME = "torch.ops.higher_order.run_with_rng_state"
-
-    def _call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
-        p_args = tuple(arg.as_proxy() for arg in args)
-        p_kwargs = {key: arg.as_proxy() for key, arg in kwargs.items()}
-        return wrap_fx_proxy(
-            tx=tx,
-            proxy=tx.output.create_proxy(
-                "call_function",
-                self.value,
-                args=p_args,
-                kwargs=p_kwargs,
-            ),
-            example_value=None,
-        )
+    _call_function = _call_hop_with_proxied_args
 
 
 class InlineAsmElementwiseHigherOrderVariable(TorchHigherOrderOperatorVariable):
     _HOP_NAME = "inline_asm_elementwise"
-
-    def _call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
-        p_args = tuple(arg.as_proxy() for arg in args)
-        p_kwargs = {key: arg.as_proxy() for key, arg in kwargs.items()}
-        return wrap_fx_proxy(
-            tx=tx,
-            proxy=tx.output.create_proxy(
-                "call_function",
-                self.value,
-                args=p_args,
-                kwargs=p_kwargs,
-            ),
-            example_value=None,
-        )
+    _call_function = _call_hop_with_proxied_args
 
 
 class AutoFunctionalizeHigherOrderVariable(TorchHigherOrderOperatorVariable):
     _HOP_NAME = "torch.ops.higher_order.auto_functionalized"
-
-    def _call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        from .builder import wrap_fx_proxy
-
-        p_args = tuple(arg.as_proxy() for arg in args)
-        p_kwargs = {key: arg.as_proxy() for key, arg in kwargs.items()}
-        return wrap_fx_proxy(
-            tx=tx,
-            proxy=tx.output.create_proxy(
-                "call_function",
-                self.value,
-                args=p_args,
-                kwargs=p_kwargs,
-            ),
-            example_value=None,
-        )
+    _call_function = _call_hop_with_proxied_args
 
 
 class TraceWrappedHigherOrderOperatorVariable(TorchHigherOrderOperatorVariable):
