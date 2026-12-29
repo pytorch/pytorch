@@ -21,6 +21,7 @@ from torch._decomp.decompositions import (
     _grid_sampler_2d as decomp_grid_sampler_2d,
     _index_add,
     adaptive_max_pool3d as decomp_adaptive_max_pool3d,
+    compute_only_pw_cast_for_opmath,
     embedding_dense_backward as decomp_embedding_dense_backward,
     fill_tensor as decomp_fill_tensor,
     pw_cast_for_opmath,
@@ -1463,7 +1464,7 @@ def put_(
 
 
 @register_decomposition(aten._softmax_backward_data.default)
-@pw_cast_for_opmath
+@compute_only_pw_cast_for_opmath
 def _softmax_backward_data(
     grad_output: torch.Tensor,
     output: torch.Tensor,
