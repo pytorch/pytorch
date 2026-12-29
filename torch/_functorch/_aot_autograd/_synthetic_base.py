@@ -255,7 +255,7 @@ def merge_view_inputs(
         error = _synthetic_base_error(aliased_input_indices, non_none_bases)
         if not any(mutated_input_info[i].mutates_data for i in aliased_input_indices):
             # Mutated only in the backward. If there can't be a synthetic base
-            # (create_synthetic_base_metadata also requires uniform leaf-ness,
+            # (create_synthetic_base_metadata also restricts mixed leaf-ness,
             # and views regenerated from a base that doesn't require grad lose
             # it), keep the inputs separate, which is only wrong if an alias is
             # read after the mutation.
