@@ -62,6 +62,13 @@ class DTensorInitOpsTest(DTensorContinuousTestBase):
 class DTensorConstructorTest(DTensorContinuousTestBase):
     world_size = 4
 
+    @maybe_run_for_local_tensor
+    def _check_local_storage(self, local_tensor):
+        self.assertEqual(
+            local_tensor.untyped_storage().nbytes(),
+            local_tensor.numel() * local_tensor.element_size(),
+        )
+
     def _run_init_op(self, init_op, dist_init_op, eq_op, *args, **kwargs):
         # 1d mesh test
         device_mesh = self.build_device_mesh()
@@ -212,13 +219,6 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
                     placements=placements,
                 )
 
-        @maybe_run_for_local_tensor
-        def check_storage(local_tensor):
-            self.assertEqual(
-                local_tensor.untyped_storage().nbytes(),
-                local_tensor.numel() * local_tensor.element_size(),
-            )
-
         for s, e, n, dt in [
             (-5, 7, 11, torch.int64),
             (-1, 9, 31, torch.int64),
@@ -238,8 +238,7 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
             )
             self.assertEqual(replicated.full_tensor(), expected)
             self.assertEqual(sharded.full_tensor(), expected)
-            self.assertEqual(sharded.full_tensor(), replicated.full_tensor())
-            check_storage(sharded.to_local())
+            self._check_local_storage(sharded.to_local())
 
     @with_comms
     def test_logspace(self):
@@ -303,13 +302,6 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
                     placements=placements,
                 )
 
-        @maybe_run_for_local_tensor
-        def check_storage(local_tensor):
-            self.assertEqual(
-                local_tensor.untyped_storage().nbytes(),
-                local_tensor.numel() * local_tensor.element_size(),
-            )
-
         for s, e, n, base, dt in [
             (0, 5, 9, 2.0, torch.int64),
             (-1, 9, 31, 10.0, torch.int64),
@@ -342,8 +334,7 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
             )
             self.assertEqual(replicated.full_tensor(), expected)
             self.assertEqual(sharded.full_tensor(), expected)
-            self.assertEqual(sharded.full_tensor(), replicated.full_tensor())
-            check_storage(sharded.to_local())
+            self._check_local_storage(sharded.to_local())
 
     @with_comms
     def test_zeros(self):

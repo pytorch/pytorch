@@ -1411,6 +1411,7 @@ def distribute_module(
 # and placements to create a proper DTensor.
 
 
+@maybe_run_for_local_tensor
 def _range_space_local_tensor(
     init_op, start, end, total_steps, local_steps, offset, **kwargs
 ):
@@ -1444,24 +1445,6 @@ def _range_space_local_tensor(
     elif local_steps > 0 and total_steps <= 1:
         local_end = start
     return init_op(local_start, local_end, steps=local_steps, **kwargs)
-
-
-@maybe_run_for_local_tensor
-def _linspace_local_tensor(
-    init_op, start, end, total_steps, local_steps, offset, **kwargs
-):
-    return _range_space_local_tensor(
-        init_op, start, end, total_steps, local_steps, offset, **kwargs
-    )
-
-
-@maybe_run_for_local_tensor
-def _logspace_local_tensor(
-    init_op, start, end, base, total_steps, local_steps, offset, **kwargs
-):
-    return _range_space_local_tensor(
-        init_op, start, end, total_steps, local_steps, offset, base=base, **kwargs
-    )
 
 
 def _dtensor_init_helper(  # type: ignore[no-untyped-def]
@@ -1498,27 +1481,13 @@ def _dtensor_init_helper(  # type: ignore[no-untyped-def]
     if init_op is torch.full:
         fill_value = kwargs.pop("fill_value")
         local_tensor = init_op(local_shape, fill_value, **kwargs)
-    elif init_op is torch.linspace:
+    elif init_op in (torch.linspace, torch.logspace):
         start = kwargs.pop("start")
         end = kwargs.pop("end")
-        local_tensor = _linspace_local_tensor(
+        local_tensor = _range_space_local_tensor(
             init_op,
             start,
             end,
-            size[0],
-            local_shape[0],
-            global_offset[0],
-            **kwargs,
-        )
-    elif init_op is torch.logspace:
-        start = kwargs.pop("start")
-        end = kwargs.pop("end")
-        base = kwargs.pop("base")
-        local_tensor = _logspace_local_tensor(
-            init_op,
-            start,
-            end,
-            base,
             size[0],
             local_shape[0],
             global_offset[0],
@@ -1730,6 +1699,12 @@ def linspace(
 
     Returns:
         A :class:`DTensor` object on each rank
+
+    Note:
+        For sharded non-floating/non-complex dtypes with ``steps > 1``, each rank
+        temporarily computes the full ``steps`` tensor and clones its slice (peak
+        memory ``steps + local_steps`` elements per rank) to match the backend's
+        unsharded arithmetic and error checks.
     """
     if placements is not None and any(isinstance(p, _StridedShard) for p in placements):
         raise AssertionError("linspace does not support _StridedShard placements")
@@ -1802,6 +1777,12 @@ def logspace(
 
     Returns:
         A :class:`DTensor` object on each rank
+
+    Note:
+        For sharded non-floating/non-complex dtypes with ``steps > 1``, each rank
+        temporarily computes the full ``steps`` tensor and clones its slice (peak
+        memory ``steps + local_steps`` elements per rank) to match the backend's
+        unsharded arithmetic and error checks.
     """
     if placements is not None and any(isinstance(p, _StridedShard) for p in placements):
         raise AssertionError("logspace does not support _StridedShard placements")
