@@ -30,12 +30,7 @@ METAL_FUNC void backward_mask_scores(
       if (q >= qL || k >= kL || (DO_CAUSAL && k > q)) {
         s = -INFINITY;
       } else if IF_CONSTEXPR (HAS_MASK) {
-        const auto m = mask[q * mask_q_stride + k];
-        if IF_CONSTEXPR (is_same_v<MaskType, bool>) {
-          s = m ? s : -INFINITY;
-        } else {
-          s += mask_log2e(float(m));
-        }
+        s += mask_log2e(float(mask[q * mask_q_stride + k]));
       }
       S.frag_at(0, j)[jj] = s;
     }
@@ -63,7 +58,7 @@ sdpa_backward_dq(
   using AccumType = c10::metal::accum_t<T>;
   using Frag = BaseMMAFrag<AccumType, 8, 8>;
   constexpr int kThreads = kBackwardSimdgroups * c10::metal::simdgroup_size;
-  constexpr int BQ = kBackwardSimdgroups * 8;
+  constexpr int BQ = kBackwardBlock;
   constexpr int BK = backward_staged_rows(BD, sizeof(T));
   constexpr int TD = BD / 8;
   constexpr int TK = BK / 8;
@@ -115,9 +110,10 @@ sdpa_backward_dq(
   dQt.clear();
   PKt.clear();
 
-  // An infinite lse zeroes the weights of padding rows.
+  // An infinite lse zeroes the weights of padding rows. The lse of a row masked
+  // with finfo.min saturates like the mask does, or P would be infinite.
   const int row = q0 + tm + sm;
-  const float lse2 = row < qL ? lse[row_base + row] * M_LOG2E_F : INFINITY;
+  const float lse2 = row < qL ? mask_log2e(lse[row_base + row]) : INFINITY;
   float row_delta = 0.0f;
   const AccumType scale2 = params->scale * M_LOG2E_F;
 
@@ -252,7 +248,7 @@ sdpa_backward_dkdv(
   using AccumType = c10::metal::accum_t<T>;
   using Frag = BaseMMAFrag<AccumType, 8, 8>;
   constexpr int kThreads = kBackwardSimdgroups * c10::metal::simdgroup_size;
-  constexpr int BK = kBackwardSimdgroups * 8;
+  constexpr int BK = kBackwardBlock;
   constexpr int BQ = backward_staged_rows(BD, sizeof(T));
   constexpr int TD = BD / 8;
   constexpr int TQ = BQ / 8;
@@ -337,7 +333,7 @@ sdpa_backward_dkdv(
       loader_do.load(short2(BD, q_rows));
       if (thread_idx < BQ) {
         const int r = q0 + thread_idx;
-        lse2s[thread_idx] = r < qL ? lse[row_base + r] * M_LOG2E_F : INFINITY;
+        lse2s[thread_idx] = r < qL ? mask_log2e(lse[row_base + r]) : INFINITY;
         deltas[thread_idx] = r < qL ? delta[row_base + r] : 0.0f;
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -459,22 +455,31 @@ sdpa_backward_dkdv(
       dc,                                                                      \
       mtype)
 
+// Keep the tiles in sync with kBackwardTiles in Attention.h and with the head
+// dims use_fused_backward in Attention.mm accepts.
 #define instantiate_attn_backward_tiles(dtype, hm, dc, mtype) \
   instantiate_attn_backward(dtype, 32, hm, dc, mtype);        \
   instantiate_attn_backward(dtype, 64, hm, dc, mtype);        \
   instantiate_attn_backward(dtype, 72, hm, dc, mtype);        \
-  instantiate_attn_backward(dtype, 80, hm, dc, mtype);        \
-  instantiate_attn_backward(dtype, 96, hm, dc, mtype);        \
-  instantiate_attn_backward(dtype, 128, hm, dc, mtype)
+  instantiate_attn_backward(dtype, 80, hm, dc, mtype)
 
-#define instantiate_attn_backward_masks(dtype)         \
-  instantiate_attn_backward_tiles(dtype, 0, 0, dtype); \
+#define instantiate_attn_backward_causal(dtype)        \
   instantiate_attn_backward_tiles(dtype, 0, 1, dtype); \
-  instantiate_attn_backward_tiles(dtype, 1, 0, dtype); \
-  instantiate_attn_backward_tiles(dtype, 1, 0, bool)
+  instantiate_attn_backward(dtype, 96, 0, 1, dtype);   \
+  instantiate_attn_backward(dtype, 128, 0, 1, dtype)
 
-instantiate_attn_backward_masks(half);
-instantiate_attn_backward_masks(bfloat);
-instantiate_attn_backward_masks(float);
-instantiate_attn_backward_tiles(half, 1, 0, float);
-instantiate_attn_backward_tiles(bfloat, 1, 0, float);
+#define instantiate_attn_backward_half(dtype)          \
+  instantiate_attn_backward_tiles(dtype, 0, 0, dtype); \
+  instantiate_attn_backward_tiles(dtype, 1, 0, dtype); \
+  instantiate_attn_backward_tiles(dtype, 1, 0, float); \
+  instantiate_attn_backward(dtype, 96, 0, 0, dtype);   \
+  instantiate_attn_backward(dtype, 96, 1, 0, dtype);   \
+  instantiate_attn_backward(dtype, 96, 1, 0, float)
+
+instantiate_attn_backward_causal(half);
+instantiate_attn_backward_causal(bfloat);
+instantiate_attn_backward_causal(float);
+instantiate_attn_backward_half(half);
+instantiate_attn_backward_half(bfloat);
+instantiate_attn_backward_tiles(float, 0, 0, float);
+instantiate_attn_backward_tiles(float, 1, 0, float);

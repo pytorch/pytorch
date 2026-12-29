@@ -91,6 +91,7 @@ struct PrefillAttnMaskParams {
 C10_METAL_CONSTEXPR ::c10::metal::array<int, 6> kBackwardTiles =
     {32, 64, 72, 80, 96, 128};
 C10_METAL_CONSTEXPR int kBackwardSimdgroups = 4;
+C10_METAL_CONSTEXPR int kBackwardBlock = kBackwardSimdgroups * 8;
 // Two staged blocks must fit in 32 KB of threadgroup memory.
 constexpr int backward_staged_rows(int bd, int elem_size) {
   return elem_size == 4 && bd >= 128 ? 16 : 32;

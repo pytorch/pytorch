@@ -342,6 +342,32 @@ static void sdpa_prefill_mps(const Tensor& q,
   }
 }
 
+static SymDimVector infer_batch_shape(const Tensor& query, const Tensor& key, const Tensor& value) {
+  auto batch_dims = [](const Tensor& t) { return t.sym_sizes().slice(0, t.dim() - 3); };
+  const auto batch_shape = at::infer_size_symdimvector(batch_dims(query), batch_dims(key));
+  return at::infer_size_symdimvector(batch_shape, batch_dims(value));
+}
+
+// Broadcasts the batch dims and flattens them into one. Kernels load head-dim
+// elements linearly, so stride(-1) == 1 is the only layout requirement.
+static Tensor expand_batch(const Tensor& t, SymDimVector shape) {
+  const auto batch_numel = c10::multiply_integers(shape);
+  shape.append(t.sym_sizes().end() - 3, t.sym_sizes().end());
+  const auto t4d = t.expand_symint(shape).reshape_symint({batch_numel, t.sym_size(-3), t.sym_size(-2), t.sym_size(-1)});
+  return t4d.stride(-1) == 1 ? t4d : t4d.contiguous();
+}
+
+// An additive mask is added in fp32 like the CPU math path, so an fp32 mask
+// stays fp32 for any query dtype (to() is then a no-op). Cast before
+// expanding so a broadcast mask stays a view.
+static Tensor expand_mask(const Tensor& mask, const Tensor& query, const Tensor& key, SymDimVector shape) {
+  const auto dtype = mask.scalar_type();
+  const auto m = dtype == kBool || dtype == query.scalar_type() ? mask : mask.to(kFloat);
+  const auto batch_numel = c10::multiply_integers(shape);
+  shape.append({query.sym_size(-3), query.sym_size(-2), key.sym_size(-2)});
+  return m.expand_symint(shape).reshape_symint({batch_numel, query.sym_size(-3), query.sym_size(-2), key.sym_size(-2)});
+}
+
 // Returns the output and, if compute_lse, the fp32 softmax logsumexp, shaped
 // like the output without its last dim.
 static std::tuple<Tensor, Tensor> sdpa_mps(const Tensor& query,
@@ -375,10 +401,7 @@ static std::tuple<Tensor, Tensor> sdpa_mps(const Tensor& query,
                     k_heads,
                     ").");
 
-  auto batch_dims = [](const Tensor& t) { return t.sym_sizes().slice(0, t.dim() - 3); };
-  auto batch_shape = at::infer_size_symdimvector(batch_dims(query), batch_dims(key_));
-  batch_shape = at::infer_size_symdimvector(batch_shape, batch_dims(value_));
-  const auto batch_numel = c10::multiply_integers(batch_shape);
+  const auto batch_shape = infer_batch_shape(query, key_, value_);
   // A zero QK head dim makes every score zero, so attention is uniform over the
   // unmasked keys as the CPU math path computes it; the kernels get a single
   // zero column instead (which also keeps the default scale finite).
@@ -388,34 +411,17 @@ static std::tuple<Tensor, Tensor> sdpa_mps(const Tensor& query,
     return t.new_zeros_symint(shape);
   };
   const bool zero_head_dim = query.size(-1) == 0;
-  // Broadcasts the batch dims and flattens them into one. Kernels load head-dim
-  // elements linearly, so stride(-1) == 1 is the only layout requirement.
-  auto expand_batch = [&](const Tensor& t) {
-    auto shape = batch_shape;
-    shape.append(t.sym_sizes().end() - 3, t.sym_sizes().end());
-    const auto t4d =
-        t.expand_symint(shape).reshape_symint({batch_numel, t.sym_size(-3), t.sym_size(-2), t.sym_size(-1)});
-    return t4d.stride(-1) == 1 ? t4d : t4d.contiguous();
-  };
-  const auto q_ = expand_batch(zero_head_dim ? zero_column(query) : query);
-  const auto k_ = expand_batch(zero_head_dim ? zero_column(key_) : key_);
+  const auto q_ = expand_batch(zero_head_dim ? zero_column(query) : query, batch_shape);
+  const auto k_ = expand_batch(zero_head_dim ? zero_column(key_) : key_, batch_shape);
   // Likewise a zero V head dim still has a logsumexp, which the kernels only
   // compute along with some output.
-  const auto v_ = expand_batch(value_.size(-1) == 0 && compute_lse ? zero_column(value_) : value_);
+  const auto v_ = expand_batch(value_.size(-1) == 0 && compute_lse ? zero_column(value_) : value_, batch_shape);
 
   auto out_shape = batch_shape;
   out_shape.append({query.sym_size(-3), query.sym_size(-2), value_.sym_size(-1)});
   std::optional<Tensor> mask;
   if (attn_mask) {
-    // An additive mask is added in fp32 like the CPU math path, so an fp32 mask
-    // stays fp32 for any query dtype (to() is then a no-op). Cast before
-    // expanding so a broadcast mask stays a view.
-    const auto m =
-        attn_mask->scalar_type() == kBool || attn_mask->scalar_type() == dtype ? *attn_mask : attn_mask->to(kFloat);
-    auto mask_shape = out_shape;
-    mask_shape.back() = key_.sym_size(-2);
-    mask = m.expand_symint(mask_shape)
-               .reshape_symint({batch_numel, query.sym_size(-3), query.sym_size(-2), key_.sym_size(-2)});
+    mask = expand_mask(*attn_mask, query, key_, batch_shape);
   }
 
   const int64_t q_len = q_.size(2), d = q_.size(3), dv = v_.size(3);
@@ -500,29 +506,17 @@ static std::tuple<Tensor, Tensor, Tensor> sdpa_backward_fused_mps(const Tensor& 
                                                                   bool is_causal,
                                                                   float scale) {
   using namespace mps;
-  auto batch_dims = [](const Tensor& t) { return t.sizes().slice(0, t.dim() - 3); };
-  auto batch_shape = at::infer_size_dimvector(batch_dims(query), batch_dims(key));
-  batch_shape = at::infer_size_dimvector(batch_shape, batch_dims(value));
-  const auto batch_numel = c10::multiply_integers(batch_shape);
-  auto expand_batch = [&](const Tensor& t) {
-    auto shape = batch_shape;
-    shape.append(t.sizes().end() - 3, t.sizes().end());
-    const auto t4d = t.expand(shape).reshape({batch_numel, t.size(-3), t.size(-2), t.size(-1)});
-    return t4d.stride(-1) == 1 ? t4d : t4d.contiguous();
-  };
-  const auto q = expand_batch(query), k = expand_batch(key), v = expand_batch(value), grad = expand_batch(grad_out);
+  const auto batch_shape = infer_batch_shape(query, key, value);
+  const auto q = expand_batch(query, batch_shape), k = expand_batch(key, batch_shape),
+             v = expand_batch(value, batch_shape), grad = expand_batch(grad_out, batch_shape);
+  const int64_t batch_numel = q.size(0);
   const int64_t heads = q.size(1), q_len = q.size(2), kv_heads = k.size(1), kv_len = k.size(2), d = q.size(3);
   const auto lse = logsumexp.reshape({batch_numel, heads, q_len}).contiguous();
 
   std::optional<Tensor> mask;
   PrefillAttnMaskParams mask_params{};
   if (attn_mask.defined()) {
-    const auto m = attn_mask.scalar_type() == kBool || attn_mask.scalar_type() == q.scalar_type()
-        ? attn_mask
-        : attn_mask.to(kFloat);
-    auto mask_shape = batch_shape;
-    mask_shape.append({heads, q_len, kv_len});
-    mask = m.expand(mask_shape).reshape({batch_numel, heads, q_len, kv_len});
+    mask = expand_mask(attn_mask, query, key, batch_shape);
     if (mask->stride(-1) != 1) {
       mask = mask->contiguous();
     }
@@ -550,7 +544,6 @@ static std::tuple<Tensor, Tensor, Tensor> sdpa_backward_fused_mps(const Tensor& 
   const auto suffix = fmt::format("{}_bd{}_hm{:d}_dc{:d}_mask{}", dtype, d, mask.has_value(), is_causal, mask_dtype);
   const auto dq_pso = lib.getPipelineStateForFunc("sdpa_backward_dq_" + suffix);
   const auto dkdv_pso = lib.getPipelineStateForFunc("sdpa_backward_dkdv_" + suffix);
-  constexpr int64_t block = kBackwardSimdgroups * 8;
   const MTLSize threadgroup = MTLSizeMake(c10::metal::simdgroup_size, kBackwardSimdgroups, 1);
   MPSStream* mpsStream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(mpsStream->queue(), ^{
@@ -562,7 +555,7 @@ static std::tuple<Tensor, Tensor, Tensor> sdpa_backward_fused_mps(const Tensor& 
       if (mask) {
         mtl_setArgs<9>(computeEncoder, *mask);
       }
-      [computeEncoder dispatchThreadgroups:MTLSizeMake(at::ceil_div(q_len, block), heads, batch_numel)
+      [computeEncoder dispatchThreadgroups:MTLSizeMake(at::ceil_div<int64_t>(q_len, kBackwardBlock), heads, batch_numel)
                      threadsPerThreadgroup:threadgroup];
       [computeEncoder setComputePipelineState:dkdv_pso];
       mtl_setArgs(computeEncoder, q, k, v, grad, lse, delta, grad_k, grad_v, params, mask_params);
@@ -570,19 +563,42 @@ static std::tuple<Tensor, Tensor, Tensor> sdpa_backward_fused_mps(const Tensor& 
       if (mask) {
         mtl_setArgs<10>(computeEncoder, *mask);
       }
-      [computeEncoder dispatchThreadgroups:MTLSizeMake(at::ceil_div(kv_len, block), kv_heads, batch_numel)
-                     threadsPerThreadgroup:threadgroup];
+      [computeEncoder
+           dispatchThreadgroups:MTLSizeMake(at::ceil_div<int64_t>(kv_len, kBackwardBlock), kv_heads, batch_numel)
+          threadsPerThreadgroup:threadgroup];
     }
   });
   auto unbatch = [&](const Tensor& g, const Tensor& t) {
     auto shape = batch_shape;
-    shape.append(g.sizes().end() - 3, g.sizes().end());
-    return at::sum_to(g.view(shape), t.sizes());
+    shape.append(g.sym_sizes().end() - 3, g.sym_sizes().end());
+    return at::sum_to(g.view_symint(shape), t.sym_sizes());
   };
   return {unbatch(grad_q, query), unbatch(grad_k, key), unbatch(grad_v, value)};
 }
 
-// Rebuilds the attention weights with ATen ops from the scores and the forward's logsumexp.
+// Whether the fused kernels can run these inputs, and faster than the ATen path
+// below: with no causal half to skip, the widest heads are slower on M5.
+static bool use_fused_backward(const Tensor& grad_out,
+                               const Tensor& query,
+                               const Tensor& key,
+                               const Tensor& value,
+                               const Tensor& attn_mask,
+                               const Tensor& logsumexp,
+                               bool is_causal) {
+  const auto dtype = query.scalar_type();
+  const auto heads = query.size(-3), kv_heads = key.size(-3), d = query.size(-1);
+  const int64_t max_dim = is_causal ? kBackwardTiles.back() : dtype == kFloat ? 80 : 96;
+  return (dtype == kFloat || dtype == kHalf || dtype == kBFloat16) && key.scalar_type() == dtype &&
+      value.scalar_type() == dtype && grad_out.scalar_type() == dtype && logsumexp.scalar_type() == kFloat &&
+      query.numel() > 0 && key.numel() > 0 && value.numel() > 0 && d <= max_dim &&
+      std::binary_search(kBackwardTiles.begin(), kBackwardTiles.end(), d) && key.size(-1) == d && value.size(-1) == d &&
+      value.size(-2) == key.size(-2) && value.size(-3) == kv_heads && heads % kv_heads == 0 &&
+      grad_out.sizes().slice(grad_out.dim() - 3) == IntArrayRef({heads, query.size(-2), d}) &&
+      (!attn_mask.defined() || (!is_causal && attn_mask.scalar_type() != kBool));
+}
+
+// Runs the fused kernels where use_fused_backward allows, and otherwise rebuilds the
+// attention weights with ATen ops from the scores and the forward's logsumexp.
 std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attention_backward_mps(
     const Tensor& grad_out,
     const Tensor& query,
@@ -604,10 +620,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
   TORCH_CHECK_VALUE(logsumexp.dim() == grad_out.dim() - 1 && logsumexp.sym_size(-1) == grad_out.sym_size(-2),
                     "scaled_dot_product_attention backward for MPS needs the logsumexp of a forward run with "
                     "compute_log_sumexp=True");
-  const auto d = query.size(-1);
-  const auto dtype = query.scalar_type();
-  if (!grad_input_mask[3] && (dtype == kFloat || dtype == kHalf || dtype == kBFloat16) && d == value.size(-1) &&
-      std::binary_search(kBackwardTiles.begin(), kBackwardTiles.end(), d) && query.numel() > 0 && key.numel() > 0) {
+  if (!grad_input_mask[3] && use_fused_backward(grad_out, query, key, value, attn_mask, logsumexp, is_causal)) {
     const auto scale_factor = sdp::calculate_scale(query, scale).expect_float();
     auto [grad_q, grad_k, grad_v] =
         sdpa_backward_fused_mps(grad_out, query, key, value, attn_mask, logsumexp, is_causal, scale_factor);
@@ -617,9 +630,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
             Tensor()};
   }
   const auto opmath = at::toOpMathType(query.scalar_type());
-  auto batch_dims = [](const Tensor& t) { return t.sym_sizes().slice(0, t.dim() - 3); };
-  auto batch_shape = at::infer_size_symdimvector(batch_dims(query), batch_dims(key));
-  batch_shape = at::infer_size_symdimvector(batch_shape, batch_dims(value));
+  const auto batch_shape = infer_batch_shape(query, key, value);
   // Like the forward kernels, K/V heads are shared by groups of query heads whether or not enable_gqa is set.
   const auto groups = query.sym_size(-3) / key.sym_size(-3);
   auto expand = [&](const Tensor& t, const c10::SymInt& reps) {
