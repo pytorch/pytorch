@@ -595,6 +595,35 @@ class TestFakeDistributedP2PSubgroup(DynamoTestCase):
             fn(torch.ones(10), torch.zeros(10))
 
 
+    @torch._dynamo.config.patch(enable_p2p_compilation=True)
+    def test_compiled_batch_isend_irecv_mixed_groups_both_orders(self):
+        # Mixed groups must be rejected regardless of which op's group
+        # comes first.
+        other_group = dist.new_group([0, 1])
+        for first, second in [
+            (other_group, self.subgroup),
+            (self.subgroup, other_group),
+        ]:
+
+            @torch.compile(fullgraph=True, backend="eager")
+            def fn(send_tensor, recv_tensor, first, second):
+                ops = [
+                    dist.P2POp(
+                        dist.isend, send_tensor, group_peer=1, group=first
+                    ),
+                    dist.P2POp(
+                        dist.irecv, recv_tensor, group_peer=1, group=second
+                    ),
+                ]
+                for w in dist.batch_isend_irecv(ops):
+                    w.wait()
+
+            with self.assertRaisesRegex(
+                Exception, "All ops need to use the same group"
+            ):
+                fn(torch.ones(10), torch.zeros(10), first, second)
+
+
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
 
