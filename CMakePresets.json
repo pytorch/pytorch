@@ -2,7 +2,8 @@
   "version": 10,
   "$comment": [
     "One configure preset per build variant, named like the value of PYTORCH_VARIANT.",
-    "Schema 10 is the first with $comment fields and needs CMake 3.31. CMake reads this file only when a build names a preset.",
+    "Schema 10 is the first with $comment fields and needs CMake 3.31. The cmake command line reads this file only when a build names a preset; IDEs may load it on their own.",
+    "tools/test/test_build_config_settings.py keeps the presets in step with the variants declared in pyproject.toml.",
     "The include takes the settings of a pipeline from cmake/presets/profile-<profile>.json, named by PYTORCH_BUILD_PROFILE, which reads cmake/presets/platform-<platform>.json, named by PYTORCH_TARGET_PLATFORM. With the profile unset it is profile-.json, which adds nothing. See cmake/presets/README.md."
   ],
   "include": [
@@ -34,7 +35,7 @@
     {
       "name": "cpu",
       "displayName": "CPU only",
-      "description": "No accelerator backend, also on a machine that has a GPU toolkit installed.",
+      "description": "No CUDA, ROCm or XPU backend, even on a machine that has a GPU toolkit installed.",
       "inherits": [
         "profile-cpu"
       ],
@@ -75,7 +76,7 @@
     {
       "name": "rocm10.1",
       "displayName": "ROCm 10.1",
-      "description": "ROCm backend. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; ROCm 10.1 must be the one CMake finds.",
+      "description": "Requests the ROCm backend; if ROCm is not found, the build continues without it. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; ROCm 10.1 must be the one CMake finds.",
       "inherits": [
         "rocm",
         "profile-rocm"
@@ -84,7 +85,7 @@
     {
       "name": "rocm10.2",
       "displayName": "ROCm 10.2",
-      "description": "ROCm backend. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; ROCm 10.2 must be the one CMake finds.",
+      "description": "Requests the ROCm backend; if ROCm is not found, the build continues without it. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; ROCm 10.2 must be the one CMake finds.",
       "inherits": [
         "rocm",
         "profile-rocm"
@@ -93,7 +94,7 @@
     {
       "name": "rocmpreview",
       "displayName": "ROCm preview",
-      "description": "ROCm backend. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; the ROCm preview release pinned in .ci/docker/ci_commit_pins/rocm-preview.txt must be the one CMake finds.",
+      "description": "Requests the ROCm backend; if ROCm is not found, the build continues without it. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; the ROCm preview release pinned in .ci/docker/ci_commit_pins/rocm-preview.txt must be the one CMake finds.",
       "inherits": [
         "rocm",
         "profile-rocm"
@@ -102,7 +103,7 @@
     {
       "name": "xpu",
       "displayName": "Intel XPU",
-      "description": "XPU backend with XCCL and static MKL, without MPI. Needs the oneAPI environment (vars.sh) in the shell.",
+      "description": "XPU backend without MPI; on Linux with XCCL and static MKL. Needs the oneAPI environment (vars.sh) in the shell.",
       "inherits": [
         "profile-xpu"
       ],
