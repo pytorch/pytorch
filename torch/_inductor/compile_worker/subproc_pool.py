@@ -99,6 +99,9 @@ _SIDECAR_HEALTH_POLL_SECONDS = 2.0
 # C/GIL section won't honor SIGTERM, and an unbounded wait for it would stall the
 # whole shutdown.
 _WORKER_TERMINATE_GRACE_SECONDS = 10.0
+# How long _start_pool waits for a quiesced pool to drain before forking anyway
+# (see SubprocMain._shutdown_pool).
+_QUIESCED_POOL_JOIN_TIMEOUT_SECONDS = 10.0
 
 _BROKEN_POOL_MAX_SUBMIT_ATTEMPTS = 3
 
@@ -653,6 +656,9 @@ class SubprocMain:
         self.nprocs = nprocs
         self.pool: ProcessPoolExecutor | None = None
         self.pool_finalizer: Any | None = None
+        # Manager threads of quiesced pools. _start_pool joins them (at most
+        # _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS in all) before it forks, then drops them.
+        self._quiesced_manager_threads: list[threading.Thread] = []
         self.running = True
         # job_id -> monotonic submit time; scanned by the watchdog thread.
         self._inflight: dict[int, float] = {}
@@ -708,12 +714,23 @@ class SubprocMain:
             # interpreter finalization wait for running compiler workers.
             _terminate_process_pool(pool)
         else:
+            # shutdown() forgets the pool's executor manager thread, so keep it
+            # for _start_pool to join before it forks. On CPython 3.10, 3.11,
+            # 3.12.0-3.12.7 and 3.13.0 (fixed by python/cpython#125451), a worker
+            # forked while that thread holds the pool's _shutdown_lock inherits
+            # the lock held and hangs on it, so its job never returns. See
+            # https://github.com/pytorch/pytorch/issues/200848. The join runs on
+            # every version: it is bounded and usually finds the thread done.
+            if (thread := getattr(pool, "_executor_manager_thread", None)) is not None:
+                self._quiesced_manager_threads.append(thread)
             pool.shutdown(wait=False)
 
     def submit(self, job_id: int, data: bytes) -> None:
         # Clock starts before _start_pool/_warm_process_pool, so the first job's
-        # reported elapsed intentionally includes cold pool creation and the fork
-        # of the workers -- that wait is real and worth surfacing.
+        # reported elapsed intentionally includes cold pool creation, the fork
+        # of the workers and, after a quiesce, the bounded wait for the old pool
+        # to drain -- that wait is real and worth surfacing. A watchdog report in
+        # that wait (fork pools only) shows the job as queued.
         with self._inflight_lock:
             self._inflight[job_id] = time.monotonic()
         for _ in range(_BROKEN_POOL_MAX_SUBMIT_ATTEMPTS):
@@ -841,6 +858,27 @@ class SubprocMain:
     def _start_pool(self) -> None:
         if self.pool is not None:
             return
+
+        # Do not fork while a quiesced pool's manager thread runs (see
+        # _shutdown_pool). The thread exits once the old pool's last job is done
+        # and its workers have exited. If it is still alive at the timeout, fork
+        # anyway rather than stop reading commands. Either a job is still running
+        # (e.g. a wedged worker): the thread then waits for results and holds the
+        # lock only briefly. Or a drained pool's worker is slow to exit: the thread
+        # holds the lock while it joins the workers, so the new workers can hang.
+        deadline = time.monotonic() + _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS
+        while self._quiesced_manager_threads:
+            thread = self._quiesced_manager_threads.pop()
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                busy = bool(getattr(thread, "pending_work_items", None))
+                log.warning(
+                    "A quiesced compile worker pool is still %s after %.0fs; "
+                    "starting the new pool anyway%s",
+                    "running jobs" if busy else "joining its workers",
+                    _QUIESCED_POOL_JOIN_TIMEOUT_SECONDS,
+                    "" if busy else " (the new workers may hang, see #200848)",
+                )
 
         # Recycle heartbeat slots before the new worker generation forks.
         watchdog.reset()

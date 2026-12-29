@@ -101,8 +101,10 @@ std::ostream& operator<<(
   return oss;
 }
 
-GenericActivityProfiler::GenericActivityProfiler(bool cpuOnly)
-    : flushOverhead_{0, 0}, setupOverhead_{0, 0}, cpuOnly_{cpuOnly} {}
+GenericActivityProfiler::GenericActivityProfiler(bool hasDeviceToTrace)
+    : flushOverhead_{0, 0},
+      setupOverhead_{0, 0},
+      deviceTracingLibraryUsable_{hasDeviceToTrace} {}
 GenericActivityProfiler::~GenericActivityProfiler() = default;
 
 void GenericActivityProfiler::transferCpuTrace(
@@ -479,8 +481,22 @@ void GenericActivityProfiler::configure(
 
   config_ = config.clone();
 
+  // If a trace that was never reset still holds the library, that carries
+  // over.
+  bool gpuTracingBusy = false;
+  if (!gpuTracingAcquired_ && wantsGpuTracing()) {
+    gpuTracingAcquired_ = acquireGpuTracing();
+    gpuTracingBusy = !gpuTracingAcquired_;
+  }
+
   // Ensure we're starting in a clean state
   resetTraceData();
+
+  if (gpuTracingBusy) {
+    LOG(WARNING) << "GPU tracing library is in use; this trace skips the "
+                    "profiler's own GPU tracing. Child profilers still run.";
+    addMetadata("gpu_tracing_busy", "1");
+  }
 
   derivedConfig_.reset();
   derivedConfig_ = std::make_unique<ConfigDerivedState>(*config_);
@@ -489,7 +505,6 @@ void GenericActivityProfiler::configure(
     config_->printActivityProfilerConfig(LIBKINETO_DBG_STREAM);
   }
   if (shouldTraceGpu() && !libkineto::api().client()) {
-    gpuOnly_ = true;
     if (derivedConfig_->isProfilingByIteration()) {
       LOG(INFO) << "GPU-only tracing for " << config_->activitiesRunIterations()
                 << " iterations";
@@ -668,6 +683,12 @@ void GenericActivityProfiler::stopTraceInternal(
 void GenericActivityProfiler::resetInternal() {
   acceptCpuTraces_ = false;
   resetTraceData();
+  // Not shouldTraceGpu(): deviceTracingLibraryUsable_ and config_ can change
+  // after the acquire, and a trace can be reset more than once.
+  if (gpuTracingAcquired_) {
+    gpuTracingAcquired_ = false;
+    releaseGpuTracing();
+  }
 }
 
 void GenericActivityProfiler::finalizeTrace(

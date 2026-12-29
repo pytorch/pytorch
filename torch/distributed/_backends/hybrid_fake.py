@@ -1,9 +1,11 @@
 # mypy: allow-untyped-defs
 
+import contextlib
 import copy
 import itertools
 import math
 import os
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -21,7 +23,6 @@ from torch._C._distributed_c10d import (
     ReduceScatterOptions,
     ScatterOptions,
 )
-from torch._prims_common import suggest_memory_format
 from torch.distributed._backends.fake import (
     _ALLGATHER_OPTS,
     _ALLREDUCE_COALESCED_OPTS,
@@ -34,7 +35,6 @@ from torch.distributed._backends.fake import (
     _check_alltoall_args,
     _check_gather_args,
     _check_scatter_args,
-    _fill_by_tiling,
     _flat_view,
     _GATHER_OPTS,
     _invalid_argument,
@@ -58,6 +58,17 @@ _DONOR_POLICIES = ("round_robin", "first")
 # thresholds are tuned for CUDA; on CPU either choice is fast.
 _COPY_ROW_BYTES = 1 << 20
 _COPY_MAX_ROWS = 16
+# Units per pass of _gather_tiled, which holds three index buffers this long.
+_GATHER_CHUNK = 1 << 22
+# A pass of _gather_tiled into views of the output also holds its gathered
+# units, at most this many bytes of them (or one unit).
+_GATHER_BYTES = 64 << 20
+# _copy_and_gather fills the slots of an uneven all-to-all when the index work
+# it saves beats its extra host time, both in units of index work (one unit
+# gathered by _gather_tiled), fitted to A100 timings.
+_FILL_SLOT_UNITS = 8000  # host time of _copy_and_gather per slot
+_FILL_ODD_UNITS = 1_500_000  # host time of its gather of the odd slots
+_FILL_NO_GATHER_UNITS = 1_000_000  # host time it saves with no odd slots
 
 
 def _retarget(opts, cls, **fields):
@@ -85,18 +96,186 @@ def _copy_rows(dsts, srcs) -> None:
         torch._foreach_copy_(dsts, srcs)
 
 
+def _tile_prefixes(pending) -> None:
+    # For each (dst, n) in pending, fill the 1-D dst by repeating its first n
+    # elements, doubling the filled prefix in each batched round.
+    while pending:
+        dsts, srcs, rest = [], [], []
+        for dst, have in pending:
+            m = min(have, dst.numel() - have)
+            dsts.append(dst.narrow(0, have, m))
+            srcs.append(dst.narrow(0, 0, m))
+            if have + m < dst.numel():
+                rest.append((dst, have + m))
+        _copy_rows(dsts, srcs)
+        pending = rest
+
+
 def _copy_or_tile(pairs) -> None:
-    # Copy each (dst, src) pair of equal size with one _foreach_copy_; tile,
-    # truncate or zero the others.
-    dsts, srcs = [], []
+    # Fill each 1-D dst from its src, tiling or truncating src to dst's size,
+    # or zeroing dst when src is empty: copy all first tiles in one batch, then
+    # double the filled prefixes until each dst is full.
+    heads, srcs, pending, empty = [], [], [], []
     for dst, src in pairs:
-        if dst.numel() != src.numel():
-            _fill_by_tiling(dst, src)
-        elif dst.numel():
-            dsts.append(dst)
-            srcs.append(src)
-    if dsts:
-        torch._foreach_copy_(dsts, srcs)
+        n, s = dst.numel(), src.numel()
+        if n and not s:
+            empty.append(dst)
+        elif n:
+            heads.append(dst if s >= n else dst.narrow(0, 0, s))
+            srcs.append(src if s <= n else src.narrow(0, 0, n))
+            if s < n:
+                pending.append((dst, s))
+    if heads:
+        _copy_rows(heads, srcs)
+    _tile_prefixes(pending)
+    if empty:
+        # Through byte views: CUDA has no float8 kernel for _foreach_zero_.
+        torch._foreach_zero_([t.view(torch.uint8) for t in empty])
+
+
+def _upload(values: list[int], dt: torch.dtype, device: torch.device) -> torch.Tensor:
+    host = torch.tensor(values, dtype=dt, pin_memory=device.type == "cuda")
+    return host.to(device, non_blocking=True)
+
+
+def _pass_units(unit_bytes: int) -> int:
+    # Units per pass of _gather_tiled into views of the output.
+    return max(1, min(_GATHER_CHUNK, _GATHER_BYTES // unit_bytes))
+
+
+def _gather_tiled(
+    out_units: torch.Tensor,
+    src_units: torch.Tensor,
+    out_counts: torch.Tensor,
+    src_counts: torch.Tensor,
+    donor: torch.Tensor,
+    any_empty: bool,
+    slots: list[torch.Tensor] | None = None,
+) -> None:
+    # Fill unit i of slot v (out_counts[v] units) with unit i % n of the n-unit
+    # segment of src_units sent by donor[v] (n is src_counts[donor[v]]), tiling
+    # or truncating the segment to the slot. Slots of an empty segment are
+    # zeroed; any_empty must be set if there is one. The slots cover out_units
+    # in order, or are the given views of out_units. The counts are device
+    # tensors of the index dtype, so nothing here waits for the device.
+    dt = out_counts.dtype
+    slot_end = out_counts.cumsum(0, dtype=dt)
+    slot_start = slot_end - out_counts
+    seg_off = src_counts.cumsum(0, dtype=dt).sub_(src_counts).index_select(0, donor)
+    seg_len = src_counts.index_select(0, donor)
+    dead = None
+    if any_empty:
+        dead = seg_len == 0
+        seg_off.masked_fill_(dead, 0)
+        seg_len.clamp_(min=1)
+    sizes = [s.size(0) for s in slots or ()]
+    if slots is None:
+        total = out_units.size(0)
+        c = min(_GATHER_CHUNK, total)
+    else:
+        total = sum(sizes)
+        c = min(total, _pass_units(out_units.size(1) * out_units.element_size()))
+    bufs = torch.empty(3, c, dtype=dt, device=out_units.device)
+    v = done = 0
+    for c0 in range(0, total, c):
+        n = min(c, total - c0)
+        idx, slot, tmp = bufs[:, :n]
+        torch.arange(c0, c0 + n, out=idx)
+        torch.searchsorted(
+            slot_end, idx, right=True, out_int32=dt == torch.int32, out=slot
+        )
+        torch.index_select(slot_start, 0, slot, out=tmp)
+        idx.sub_(tmp)
+        torch.index_select(seg_len, 0, slot, out=tmp)
+        idx.remainder_(tmp)
+        torch.index_select(seg_off, 0, slot, out=tmp)
+        idx.add_(tmp)
+        if slots is None:
+            got = out_units.narrow(0, c0, n)
+            torch.index_select(src_units, 0, idx, out=got)
+        else:
+            got = src_units.index_select(0, idx)
+        if dead is not None:
+            mask = tmp.view(torch.bool)[:n]
+            torch.index_select(dead, 0, slot, out=mask)
+            # Through a byte view: masked_fill_ has no float8 kernels.
+            got.view(torch.uint8).masked_fill_(mask.unsqueeze(1), 0)
+        if slots is None:
+            continue
+        # The pass covers the rest of slot v from unit `done` on, then whole
+        # slots, then maybe a head of the last one.
+        dsts, lens = [], []
+        while n:
+            m = min(n, sizes[v] - done)
+            dsts.append(slots[v] if m == sizes[v] else slots[v].narrow(0, done, m))
+            lens.append(m)
+            n -= m
+            done += m
+            if done == sizes[v]:
+                v, done = v + 1, 0
+        _copy_rows(dsts, got.split(lens))
+        # Freed before the next pass allocates its own.
+        del got
+
+
+def _slot_kinds(
+    out_counts: list[int], seg_counts: list[int]
+) -> tuple[list[int], list[int], list[int]]:
+    # The nonempty slots as long as their donor segment, those of an empty
+    # segment, and the others, given each slot's donor segment length.
+    same, empty, odd = [], [], []
+    for v, (n, s) in enumerate(zip(out_counts, seg_counts)):
+        if n:
+            (same if n == s else odd if s else empty).append(v)
+    return same, empty, odd
+
+
+def _copy_and_gather_plan(
+    out_counts: list[int], src_counts: list[int], donor: list[int], unit_bytes: int
+) -> tuple[list[int], list[int], list[int]] | None:
+    # The _slot_kinds for _copy_and_gather if, by the rule above, it fills the
+    # slots faster than _gather_tiled over all of them; else None.
+    kinds = _slot_kinds(out_counts, [src_counts[k] for k in donor])
+    same, empty, odd = kinds
+    saved = sum(out_counts[v] for v in same + empty)
+    if 0 in src_counts:
+        # _gather_tiled masks every unit, a quarter of its indexing.
+        saved += sum(out_counts) // 4
+    odd_units = sum(out_counts[v] for v in odd)
+    # An odd unit is copied again, a byte costing 1/50 of a unit's indexing.
+    cost = _FILL_SLOT_UNITS * len(out_counts) + odd_units * unit_bytes // 50
+    cost += _FILL_ODD_UNITS if odd else -_FILL_NO_GATHER_UNITS
+    return kinds if saved > cost else None
+
+
+def _copy_and_gather(
+    out_units: torch.Tensor,
+    src_units: torch.Tensor,
+    out_counts: list[int],
+    src_counts: list[int],
+    donor: list[int],
+    dt: torch.dtype,
+    kinds: tuple[list[int], list[int], list[int]],
+) -> None:
+    # The fill of _gather_tiled from host counts and the _slot_kinds of the
+    # slots: slots as long as their donor segment are copied and slots of an
+    # empty segment zeroed, so only the others take an index per unit.
+    same, empty, odd = kinds
+    dsts = out_units.split(out_counts)
+    if same:
+        srcs = src_units.split(src_counts)
+        _copy_rows([dsts[v] for v in same], [srcs[donor[v]] for v in same])
+    if empty:
+        # Through byte views: CUDA has no float8 kernel for _foreach_zero_.
+        torch._foreach_zero_([dsts[v].view(torch.uint8) for v in empty])
+    if not odd:
+        return
+    k = len(odd)
+    values = [out_counts[v] for v in odd] + src_counts + [donor[v] for v in odd]
+    meta = _upload(values, dt, out_units.device)
+    counts, segs, donors = meta.split([k, len(src_counts), k])
+    slots = [dsts[v] for v in odd]
+    _gather_tiled(out_units, src_units, counts, segs, donors, False, slots)
 
 
 @dataclass
@@ -113,9 +292,9 @@ class _CoalescingState:
 class _DeferredWork(dist.Work):
     """
     Work for a collective whose output needs a local step after the inner
-    collective finishes. The step runs once, at ``wait()`` or when the future
-    completes, on the stream current at that point, as a real backend's output
-    becomes visible to that stream only after ``wait()``.
+    collective finishes. The step runs once, at ``wait()`` on the waiting
+    stream, or when the future completes on the future's stream. A later
+    ``wait()`` orders its stream after the step.
     """
 
     def __init__(self, works, post, temps, result) -> None:
@@ -124,19 +303,32 @@ class _DeferredWork(dist.Work):
         self._post = post
         self._temps = temps
         self._result = result
+        self._lock = threading.Lock()
+        # Recorded after a post-step that wrote CUDA outputs.
+        self._done = None
 
     def _finish(self) -> None:
-        post, self._post = self._post, None
-        if post is not None:
-            post()
-        # The temps were allocated on the issuing stream and are read by the
-        # post-step on the waiting stream. Making the issuing stream wait here
-        # would stall it behind work queued on the waiting stream (e.g. the
-        # next prefetched all-gather behind compute), so record instead.
-        for t in self._temps:
-            if t.is_cuda:
-                t.record_stream(torch.cuda.current_stream(t.device))
-        self._temps = []
+        # Callers on other threads (future callbacks, is_completed()) must
+        # return only after the post-step has written the output.
+        with self._lock:
+            post, self._post = self._post, None
+            if post is not None:
+                post()
+                device = next((t.device for t in self._result if t.is_cuda), None)
+                if device is not None:
+                    self._done = torch.cuda.Event()
+                    self._done.record(torch.cuda.current_stream(device))
+            elif self._done is not None:
+                torch.cuda.current_stream(self._done.device).wait_event(self._done)
+            # The temps were allocated on the issuing stream and are read by
+            # the post-step on the waiting stream. Making the issuing stream
+            # wait here would stall it behind work queued on the waiting
+            # stream (e.g. the next prefetched all-gather behind compute), so
+            # record instead.
+            for t in self._temps:
+                if t.is_cuda:
+                    t.record_stream(torch.cuda.current_stream(t.device))
+            self._temps = []
 
     def wait(self, timeout=timedelta(0)) -> bool:
         for work in self._works:
@@ -180,20 +372,33 @@ class _CoalescedWork(_DeferredWork):
         futures = [work.get_future() for work in self._works]
 
         def complete(_):
-            try:
-                # Legacy NCCL completes a coalesced work's future at once,
-                # without CUDA events; wait() orders the current stream after
-                # it. An eager work's completed future orders it, while its
-                # wait() could deadlock in the backend's callback thread.
-                for work in self._coalesced:
-                    work.wait()
-                for f in futures:
-                    f.wait()
-                self._finish()
-            except Exception as e:
-                fut.set_exception(e)
-                return
-            fut.set_result(self._result)
+            # This may run inline on the caller's thread. A side stream keeps
+            # the caller's stream from waiting for the collective, as with a
+            # real backend's future.
+            if devices:
+                side = torch.cuda.stream(torch.cuda.Stream(devices[0]))
+            else:
+                side = contextlib.nullcontext()
+            with side:
+                try:
+                    # Legacy NCCL completes a coalesced work's future at once,
+                    # without CUDA events; wait() orders the current stream
+                    # after it. An eager work's completed future orders it,
+                    # while its wait() could deadlock in the backend's
+                    # callback thread.
+                    for work in self._coalesced:
+                        work.wait()
+                    for f in futures:
+                        f.wait()
+                    self._finish()
+                except Exception as e:
+                    fut.set_exception(e)
+                    return
+                # The post-step may have written the outputs on this side stream.
+                for t in self._result:
+                    if t.is_cuda:
+                        t.record_stream(torch.cuda.current_stream(t.device))
+                fut.set_result(self._result)
 
         torch.futures.collect_all(futures).add_done_callback(complete)
         return fut
@@ -247,13 +452,14 @@ class HybridFakeProcessGroup(dist.BackendBase):
     The inner real backends (NCCL for CUDA tensors, Gloo for CPU tensors) span
     the group's real ranks. Communication cost is that of a collective over
     the real ranks, not over the virtual world. Bind the group to the devices
-    of the backend it replaces (``"cuda:hybrid_fake"`` in place of
-    ``"nccl"``): per bound device it wraps the same kind of real backend the
-    job would use, object collectives and barrier take the same device, and
-    no inner backend is created for an unbound device. NCCL is created on
-    first use. Gloo is created with the group when ``Options.device_types``
-    includes ``"cpu"`` and the group has more than one real rank, as
-    constructing it rendezvouses every real rank of the group.
+    of the backend it replaces by naming them in the backend string
+    (``"cuda:hybrid_fake"`` in place of ``"nccl"``): per bound device it
+    wraps the same kind of real backend the job would use, object collectives
+    and barrier take the same device, and no inner backend is created for an
+    unbound device. Each bound device's inner backend is created with the
+    group when the group has more than one real rank, as constructing it
+    (Gloo, and nccl2's communicator) rendezvouses every real rank of the
+    group. Set the current CUDA device before creating a cuda-bound group.
     """
 
     class Options(dist.BackendBase.Options):
@@ -264,22 +470,21 @@ class HybridFakeProcessGroup(dist.BackendBase):
         ``donor_policy``: ``"round_robin"`` (the default) spreads the
         simulated ranks of a group evenly over its real ranks; ``"first"``
         maps them all to the group's first real rank.
-        ``device_types``: the device types the group's backend string binds,
-        e.g. ``("cuda",)`` for ``"cuda:hybrid_fake"``; ``None`` if unknown.
 
         A field left ``None`` is inherited from the parent group in
         ``split()``, or from the default group by a new group.
         """
 
-        __slots__ = ("real_ranks", "donor_policy", "device_types")
+        __slots__ = ("real_ranks", "donor_policy")
 
         def __init__(self) -> None:
             super().__init__(_BACKEND_NAME)
             self.real_ranks = None
             self.donor_policy = None
-            self.device_types = None
 
     _options: "HybridFakeProcessGroup.Options"
+    # The bound device types; None if unknown.
+    _device_types: tuple[str, ...] | None
     _members: list[int]
     _store: dist.Store
     _timeout: timedelta
@@ -293,8 +498,12 @@ class HybridFakeProcessGroup(dist.BackendBase):
     _donor_inner: list[int]
     _weight: int
     _inners: dict[str, dist.BackendBase]
-    # Each index with the pinned host tensor its non-blocking upload reads.
-    _index_cache: dict[tuple[str, torch.device], tuple[torch.Tensor, torch.Tensor]]
+    # Each index with, until its upload is seen complete, the event recorded
+    # after it on _upload_streams.
+    _index_cache: dict[
+        tuple[str, torch.device], tuple[torch.Tensor, torch.cuda.Event | None]
+    ]
+    _upload_streams: dict[torch.device, torch.cuda.Stream]
     _coalescing: "_CoalescingState | None"
 
     def __init__(self, *args, **kwargs) -> None:
@@ -302,8 +511,8 @@ class HybridFakeProcessGroup(dist.BackendBase):
             "HybridFakeProcessGroup cannot be constructed directly. Use "
             "init_hybrid_fake_process_group(), or init_process_group() with "
             "backend='cuda:hybrid_fake' (one entry per bound device), "
-            "pg_options with real_ranks and matching device_types, and an "
-            "explicit store that spans the real processes."
+            "pg_options with real_ranks, and an explicit store that spans the "
+            "real processes."
         )
 
     @staticmethod
@@ -311,6 +520,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
         rank: int,
         members: list[int],
         options: "HybridFakeProcessGroup.Options",
+        device_types: tuple[str, ...] | None,
         store,
         timeout: timedelta,
         group_name: str,
@@ -318,15 +528,15 @@ class HybridFakeProcessGroup(dist.BackendBase):
     ) -> "HybridFakeProcessGroup":
         real_ranks = options.real_ranks
         if not real_ranks:
-            raise RuntimeError("HybridFakeProcessGroup: Options.real_ranks is empty")
+            raise ValueError("HybridFakeProcessGroup: Options.real_ranks is empty")
         if list(real_ranks) != sorted(set(real_ranks)):
-            raise RuntimeError(
+            raise ValueError(
                 "HybridFakeProcessGroup: Options.real_ranks must be sorted and "
                 f"unique, got {list(real_ranks)}"
             )
         policy = options.donor_policy or "round_robin"
         if policy not in _DONOR_POLICIES:
-            raise RuntimeError(
+            raise ValueError(
                 "HybridFakeProcessGroup: donor_policy must be one of "
                 f"{_DONOR_POLICIES}, got {policy!r}"
             )
@@ -337,7 +547,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
             )
         real_set = set(real_ranks)
         if members[rank] not in real_set:
-            raise RuntimeError(
+            raise ValueError(
                 f"HybridFakeProcessGroup: global rank {members[rank]} runs a "
                 f"process but is not in real_ranks {list(real_ranks)}"
             )
@@ -345,6 +555,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
         pg = HybridFakeProcessGroup.__new__(HybridFakeProcessGroup)
         dist.BackendBase.__init__(pg, rank, size)
         pg._options = options
+        pg._device_types = device_types
         pg._members = list(members)
         pg._store = store
         pg._timeout = timeout
@@ -365,10 +576,16 @@ class HybridFakeProcessGroup(dist.BackendBase):
         pg._weight = donor.count(rank)
         pg._inners = {}
         pg._index_cache = {}
+        pg._upload_streams = {}
         pg._coalescing = None
-        device_types = options.device_types
-        if device_types is not None and "cpu" in device_types and len(pg._real) > 1:
-            pg._inners["cpu"] = pg._create_inner(torch.device("cpu"))
+        if device_types is not None and len(pg._real) > 1:
+            if "cpu" in device_types:
+                pg._inners["cpu"] = pg._create_inner(torch.device("cpu"))
+            if "cuda" in device_types:
+                device = torch.device("cuda", torch.cuda.current_device())
+                pg._inners["cuda"] = pg._create_inner(device)
+                pg._cached_index("donor", pg._donor_inner, device)
+                pg._cached_index("real", pg._real, device)
         return pg
 
     @property
@@ -417,6 +634,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
             ranks.index(self.rank()),
             [self._members[r] for r in ranks],
             child_opts,
+            self._device_types,
             store,
             opts._timeout,
             opts.group_name,
@@ -444,7 +662,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
 
     def _create_inner(self, device: torch.device):
         device_type = device.type
-        bound = self._options.device_types
+        bound = self._device_types
         if bound is not None and device_type not in bound:
             raise RuntimeError(
                 f"HybridFakeProcessGroup: group is bound to {list(bound)}, "
@@ -460,13 +678,18 @@ class HybridFakeProcessGroup(dist.BackendBase):
             nccl_opts._timeout = self._timeout
             nccl_opts.global_ranks_in_group = self._real_process_ranks
             nccl_opts.group_name = name
-            if dist.distributed_c10d._NCCL_LEGACY_AVAILABLE:
+            nccl_opts.group_desc = self._group_desc
+            # Wrap whichever implementation "nccl" resolves to.
+            dist.Backend._ensure_backend_registered(dist.Backend.NCCL)
+            plugin = dist.Backend._plugins.get("NCCL")
+            c10d = dist.distributed_c10d
+            if plugin and plugin.creator_fn is c10d._create_nccl_process_group:
                 # Legacy NCCL creates a communicator per tensor device.
                 inner = dist.ProcessGroupNCCL(store, rank, size, nccl_opts)
             else:
                 # nccl2 binds one device, by default the one its global rank
                 # maps to rather than the caller's.
-                inner = dist.ProcessGroupNCCL(store, rank, size, nccl_opts, device)
+                inner = c10d.ProcessGroupNCCL2(store, rank, size, nccl_opts, device)
         elif device_type == "cpu":
             inner = dist.ProcessGroupGloo(store, rank, size, timeout=self._timeout)
             inner.options.global_ranks_in_group = self._real_process_ranks
@@ -475,20 +698,42 @@ class HybridFakeProcessGroup(dist.BackendBase):
             raise RuntimeError(
                 f"HybridFakeProcessGroup: no real backend for device type {device_type}"
             )
-        # The inner backend records the real collectives in traces and the
-        # flight recorder; c10d only labels backends registered with a group.
+        # c10d labels only backends registered with a group. The description
+        # labels legacy NCCL's profiler events and flight-recorder entries;
+        # nccl2 takes it from its options. c10d's flight-recorder hook records
+        # this group's collectives over all its ranks; legacy NCCL also records
+        # them itself, over the real ranks.
         inner._set_group_desc(self._group_desc)
         return inner
 
     def _cached_index(self, name: str, values, device: torch.device) -> torch.Tensor:
-        cached = self._index_cache.get((name, device))
+        key = (name, device)
+        cached = self._index_cache.get(key)
         if cached is None:
             host = torch.tensor(
                 values, dtype=torch.long, pin_memory=device.type == "cuda"
             )
-            cached = (host.to(device, non_blocking=True), host)
-            self._index_cache[(name, device)] = cached
-        return cached[0]
+            if device.type != "cuda":
+                cached = (host, None)
+            else:
+                # Upload on a side stream: the stream current at first use may
+                # not be the one a later post-step runs on.
+                side = self._upload_streams.get(device)
+                if side is None:
+                    side = self._upload_streams[device] = torch.cuda.Stream(device)
+                with torch.cuda.stream(side):
+                    index = host.to(device, non_blocking=True)
+                event = torch.cuda.Event()
+                event.record(side)
+                cached = (index, event)
+            self._index_cache[key] = cached
+        index, event = cached
+        if event is not None:
+            if event.query():
+                self._index_cache[key] = (index, None)
+            else:
+                torch.cuda.current_stream(device).wait_event(event)
+        return index
 
     def _issue(self, inner, works, post=None, temps=(), result=()):
         # With no inner backend the collective is local: run it now.
@@ -665,7 +910,7 @@ class HybridFakeProcessGroup(dist.BackendBase):
     def barrier(self, opts=_BARRIER_OPTS):
         device = opts.device
         if device is None:
-            bound = self._options.device_types
+            bound = self._device_types
             device = torch.device("cpu" if not bound or "cpu" in bound else bound[0])
         if device.type == "cuda" and device.index is None:
             # dist.barrier passes the accelerator without an index; legacy NCCL
@@ -996,64 +1241,48 @@ class HybridFakeProcessGroup(dist.BackendBase):
         if output.numel() == 0:
             return
         flat_out = _flat_view(output)
-        flat_src = _flat_view(src.contiguous(memory_format=suggest_memory_format(src)))
-        out_sizes = [r * output.shape[1:].numel() for r in out_rows]
-        src_sizes = [r * src.shape[1:].numel() for r in src_rows]
+        flat_src = _flat_view(src)
+        out_row, src_row = output.shape[1:].numel(), src.shape[1:].numel()
+        out_sizes = [r * out_row for r in out_rows]
+        src_sizes = [r * src_row for r in src_rows]
         if len(set(out_sizes + src_sizes)) == 1:
-            donor = self._cached_index("donor", self._donor_inner, output.device)
             out2d = flat_out.view(self.size(), -1)
-            torch.index_select(flat_src.view(len(src_sizes), -1), 0, donor, out=out2d)
+            src2d = flat_src.view(len(src_sizes), -1)
+            # Unlike copy_, index_select rejects a src of another dtype or device.
+            if (
+                src.dtype == output.dtype
+                and src.device == output.device
+                and self.size() <= _COPY_MAX_ROWS
+                and out_sizes[0] * src.element_size() >= _COPY_ROW_BYTES
+            ):
+                for v, k in enumerate(self._donor_inner):
+                    out2d[v].copy_(src2d[k])
+            else:
+                donor = self._cached_index("donor", self._donor_inner, output.device)
+                torch.index_select(src2d, 0, donor, out=out2d)
             return
         if flat_src.numel() == 0:
             flat_out.zero_()
             return
-        seg_sizes = [src_sizes[k] for k in self._donor_inner]
-        dsts = flat_out.split(out_sizes)
-        segs = flat_src.split(src_sizes)
-        same = [v for v, n in enumerate(out_sizes) if n and n == seg_sizes[v]]
-        if same:
-            torch._foreach_copy_(
-                [dsts[v] for v in same], [segs[self._donor_inner[v]] for v in same]
+        flat_src = flat_src.to(output.device, output.dtype)
+        unit = math.gcd(*out_sizes, *src_sizes)
+        most = max(flat_out.numel(), flat_src.numel()) // unit
+        dt = torch.int32 if most < 1 << 31 else torch.long
+        out_units, src_units = flat_out.view(-1, unit), flat_src.view(-1, unit)
+        out_counts = [n // unit for n in out_sizes]
+        src_counts = [n // unit for n in src_sizes]
+        donor = self._donor_inner
+        unit_bytes = unit * output.element_size()
+        kinds = _copy_and_gather_plan(out_counts, src_counts, donor, unit_bytes)
+        if kinds is not None:
+            _copy_and_gather(
+                out_units, src_units, out_counts, src_counts, donor, dt, kinds
             )
-        odd = [v for v, n in enumerate(out_sizes) if n and n != seg_sizes[v]]
-        if not odd:
             return
-        # One gather over the other slots in units of g elements, which divides
-        # every size and offset, so tiling units tiles elements.
-        g = math.gcd(*out_sizes, *src_sizes)
-        out_off = _offsets([n // g for n in out_sizes])
-        seg_off = _offsets([n // g for n in src_sizes])
-        lens = [out_sizes[v] // g for v in odd]
-        meta = torch.tensor(
-            [
-                list(itertools.accumulate(lens)),
-                _offsets(lens),
-                [out_off[v] for v in odd],
-                # Empty segments index unit 0; their slots are zeroed below.
-                [seg_off[self._donor_inner[v]] if seg_sizes[v] else 0 for v in odd],
-                [max(seg_sizes[v] // g, 1) for v in odd],
-            ],
-            dtype=torch.long,
-            pin_memory=output.is_cuda,
-        ).to(output.device, non_blocking=True)
-        ends, start, dst_start, src_start, src_len = meta
-        idx = torch.arange(sum(lens), device=output.device)
-        slot = torch.searchsorted(ends, idx, right=True)
-        idx.sub_(start.index_select(0, slot))
-        out_units = flat_out.view(-1, g)
-        dst = None
-        if len(idx) < len(out_units):
-            dst = idx + dst_start.index_select(0, slot)
-        idx.remainder_(src_len.index_select(0, slot))
-        idx.add_(src_start.index_select(0, slot))
-        src_units = flat_src.view(-1, g)
-        if dst is None:
-            torch.index_select(src_units, 0, idx, out=out_units)
-        else:
-            out_units.index_copy_(0, dst, src_units.index_select(0, idx))
-        empty = [dsts[v] for v in odd if not seg_sizes[v]]
-        if empty:
-            torch._foreach_zero_(empty)
+        counts = _upload(out_counts + src_counts, dt, output.device)
+        out_n, src_n = counts.split([len(out_counts), len(src_counts)])
+        donor = self._cached_index("donor", self._donor_inner, output.device)
+        _gather_tiled(out_units, src_units, out_n, src_n, donor, not all(src_sizes))
 
     def all_to_all_single(
         self,
@@ -1112,8 +1341,9 @@ class HybridFakeProcessGroup(dist.BackendBase):
 
             def post():
                 with torch._C._AutoDispatchBelowADInplaceOrView():
-                    for output in output_tensor:
-                        _fill_by_tiling(_flat_view(output), _flat_view(mine))
+                    _copy_or_tile(
+                        (_flat_view(o), _flat_view(mine)) for o in output_tensor
+                    )
 
             return self._issue(None, [], post, result=output_tensor)
         work = inner.alltoall(
@@ -1173,11 +1403,22 @@ def _inherit_options(opts, parent):
 
 def _create_hybrid_fake_pg(common_opts, backend_opts):
     """
-    Creates a HybridFakeProcessGroup. A group created without options (e.g.
-    by new_group), or with options that leave fields unset, inherits
-    ``real_ranks``, ``donor_policy`` and ``device_types`` from the default
-    group.
+    Creates a HybridFakeProcessGroup bound to the devices that c10d creates
+    it for, i.e. those its backend string maps to hybrid_fake. A group
+    created without options (e.g. by new_group), or with options that leave
+    fields unset, inherits ``real_ranks`` and ``donor_policy`` from the
+    default group.
     """
+    # c10d runs the init barrier and the DETAIL wrapper after this returns.
+    if (
+        dist.distributed_c10d._is_barrier_after_init() == 1
+        or dist.get_debug_level() == dist.DebugLevel.DETAIL
+    ):
+        raise ValueError(
+            "TORCH_DIST_INIT_BARRIER=1 and TORCH_DISTRIBUTED_DEBUG=DETAIL are "
+            "not supported: those c10d paths assume that every one of the "
+            f"group's {common_opts.group_size} ranks has a process"
+        )
     if backend_opts is not None and not isinstance(
         backend_opts, HybridFakeProcessGroup.Options
     ):
@@ -1195,9 +1436,9 @@ def _create_hybrid_fake_pg(common_opts, backend_opts):
                 break
     backend_opts = _inherit_options(backend_opts, inherited)
     if backend_opts.real_ranks is None:
-        raise RuntimeError(
+        raise ValueError(
             "HybridFakeProcessGroup requires HybridFakeProcessGroup.Options "
-            "with real_ranks, passed as pg_options to init_process_group."
+            "with real_ranks, passed as pg_options to init_process_group or new_group."
         )
     members = list(common_opts.global_ranks_in_group) or list(
         range(common_opts.group_size)
@@ -1211,6 +1452,7 @@ def _create_hybrid_fake_pg(common_opts, backend_opts):
         common_opts.group_rank,
         members,
         backend_opts,
+        tuple(common_opts.device_types) or None,
         common_opts.store,
         common_opts.timeout,
         common_opts.group_id,
@@ -1258,8 +1500,8 @@ def init_hybrid_fake_process_group(
     ``MASTER_ADDR:MASTER_PORT`` spans the real processes. ``rank`` (a virtual
     rank in ``real_ranks``) and ``store`` override them. As with
     ``init_process_group``, the caller sets the current accelerator device
-    before the first collective, barrier or object collective; a cuda-bound
-    group runs barrier and object collectives on the current device.
+    before this call (and before creating any cuda-bound subgroup); a
+    cuda-bound group runs barrier and object collectives on the current device.
 
     ``device_types`` are the devices of the backend this group replaces, e.g.
     ``("cuda",)`` for ``"nccl"``, ``("cpu",)`` for ``"gloo"``, ``("cpu",
@@ -1267,15 +1509,6 @@ def init_hybrid_fake_process_group(
     wraps the same kind of real backend the job would use, and it creates no
     CPU backend unless ``"cpu"`` is bound.
     """
-    if (
-        dist.distributed_c10d._is_barrier_after_init() == 1
-        or dist.get_debug_level() == dist.DebugLevel.DETAIL
-    ):
-        raise ValueError(
-            "TORCH_DIST_INIT_BARRIER=1 and TORCH_DISTRIBUTED_DEBUG=DETAIL are "
-            "not supported: those c10d paths assume that every one of the "
-            f"{world_size} ranks has a process"
-        )
     if donor_policy not in _DONOR_POLICIES:
         raise ValueError(
             f"donor_policy must be one of {_DONOR_POLICIES}, got {donor_policy!r}"
@@ -1307,20 +1540,20 @@ def init_hybrid_fake_process_group(
         raise ValueError(f"rank {rank} is not in real_ranks {real_ranks}")
     else:
         process_rank = real_ranks.index(rank)
+    backend = ",".join(f"{d}:{_BACKEND_NAME}" for d in device_types)
     if store is None:
         store = dist.TCPStore(
             _env("MASTER_ADDR", "store"),
             int(_env("MASTER_PORT", "store")),
             len(real_ranks),
             process_rank == 0,
-            timeout=timeout or dist.constants.default_pg_timeout,
+            timeout=timeout or dist.distributed_c10d._get_default_timeout(backend),
         )
     options = HybridFakeProcessGroup.Options()
     options.real_ranks = real_ranks
     options.donor_policy = donor_policy
-    options.device_types = device_types
     dist.init_process_group(
-        backend=",".join(f"{d}:{_BACKEND_NAME}" for d in device_types),
+        backend=backend,
         rank=rank,
         world_size=world_size,
         store=store,

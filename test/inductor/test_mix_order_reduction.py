@@ -27,6 +27,7 @@ from torch._inductor.codegen.triton import (
 from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import (
+    BaseSchedulerNode,
     BaseScheduling,
     FusedMixOrderReductions,
     MixOrderReduction,
@@ -123,7 +124,7 @@ class SkipPatternTest(TestBase):
 
     @inductor_config.patch(split_reductions=False)
     def test_workload_too_small(self):
-        """768x768 = 589824 elements, under `size_thres = 5 * 2**20` elements in `MixOrderReduction.can_fuse`."""
+        """768x768 = 589824 elements, under `MixOrderReduction.MIN_MIXED_ORDER_NUMEL`."""
 
         def f(x):
             out1 = x.sum(dim=1)
@@ -133,6 +134,43 @@ class SkipPatternTest(TestBase):
         x = torch.randn(768, 768, device=GPU_TYPE)
         torch.compile(f)(x)
         self.assertEqual(2, metrics.generated_kernel_count)
+
+    @inductor_config.patch(
+        {
+            "force_disable_caches": True,
+            "split_reductions": False,
+            "triton.mix_order_reduction": True,
+        }
+    )
+    def test_small_static_workload_is_rejected_early(self):
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        get_common_read = MixOrderReduction.get_common_read
+        for rows, large_enough in ((768, False), (8192, True)):
+            x = torch.randn(rows, 768, device=GPU_TYPE)
+            with (
+                self.subTest(rows=rows),
+                mock.patch.object(
+                    MixOrderReduction, "get_common_read", side_effect=get_common_read
+                ) as compared_reads,
+            ):
+                torch._dynamo.reset()
+                torch.compile(f)(x)
+                self.assertEqual(compared_reads.called, large_enough)
+
+    @inductor_config.patch({"triton.mix_order_reduction": True})
+    def test_only_reductions_are_checked_further(self):
+        reduction, pointwise = (
+            mock.create_autospec(BaseSchedulerNode, instance=True) for _ in range(2)
+        )
+        reduction.is_reduction.return_value = True
+        pointwise.is_reduction.return_value = False
+        for nodes in ((reduction, pointwise), (pointwise, reduction)):
+            self.assertFalse(MixOrderReduction.can_fuse(*nodes))
+        for node in (reduction, pointwise):
+            for call in node.mock_calls:
+                self.assertEqual(call, mock.call.is_reduction())
 
 
 # Cooperative reductions disable split reductions, which are necessary for mix order
@@ -1392,8 +1430,10 @@ class MixOrderReductionTest(TestBase):
         opt_f(torch.randn(4096, 1024, device=GPU_TYPE))
         opt_f(torch.randn(512, 1024, device=GPU_TYPE))
 
-        compile_metrics = torch._dynamo.utils._compilation_metrics
-        self.assertEqual(len(compile_metrics), 1, "Don't recompile")
+        # Runtime rows record Triton autotuning on a kernel's first call, not compiles.
+        compile_metrics = torch._dynamo.utils.get_compilation_metrics()
+        num_compiles = sum(not m.is_runtime for m in compile_metrics)
+        self.assertEqual(num_compiles, 1, "Don't recompile")
 
     @skipIfXpu(msg="https://github.com/intel/intel-xpu-backend-for-triton/issues/6398")
     def test_additive_rnumel(self):
