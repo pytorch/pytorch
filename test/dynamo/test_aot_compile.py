@@ -101,7 +101,6 @@ except ImportError:
         skipIfCPicklerOverflowCrashes,
     )
 
-
 MY_LAMBDA = lambda x: x + 1  # noqa: E731
 
 EPS = torch.tensor(1e-7)
@@ -7121,10 +7120,7 @@ from user code:
         with self.assertRaisesRegex(RuntimeError, "Missing required external ref"):
             compiled_fn = self.load_saved()
 
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(
-                f, f_globals=fn.__globals__
-            )
+        compiled_fn = self.load_saved(f_globals=fn.__globals__)
         actual = compiled_fn(*test_inputs)
         self.assertEqual(expected.x, actual.x)
 
@@ -7139,10 +7135,7 @@ from user code:
 
         # Save and reload without f_globals
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            loaded_fn = torch.compiler.load_compiled_function(
-                f, f_globals=fn.__globals__
-            )
+        loaded_fn = self.load_saved(f_globals=fn.__globals__)
 
         expected = fn(x)
         actual = loaded_fn(x)

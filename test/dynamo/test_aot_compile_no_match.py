@@ -122,11 +122,11 @@ CAVEAT_AFTER_A_RAISE = "which need not be the one that loaded them. Fix the rais
 
 
 class HitsThenRaises:
-    # Same collision, but the first `hits` compares answer: a dict lookup of
-    # "foo" hits that many times and raises on every later probe, so a guard tree
-    # that rejects the call cleanly in both dispatch passes still raises while the
-    # report re-checks it. The message names the compare so a test can pin which
-    # evaluation raised.
+    # Collides with "foo" as RaisesOnCompare in utils.py does, but the first `hits`
+    # compares answer: a dict lookup of "foo" hits that many times and raises on
+    # every later probe, so a guard tree that rejects the call cleanly in both
+    # dispatch passes still raises while the report re-checks it. The message names
+    # the compare so a test can pin which evaluation raised.
     def __init__(self, hits):
         self.hits = hits
         self.compares = 0
@@ -986,7 +986,7 @@ class TestAOTCompileNoMatch(AOTCompileTestCase):
                 ModelInput(args=(x, None), kwargs={}, contexts=[]),
             ]
         )
-        # As above: opting [1] out arms x * 5 for a call no artifact guards.
+        # Opting [1] out arms x * 5 for a call no artifact guards.
         model.forward.compiled_results[1].disable_guard_check()
         key = RaisesThenHits(raises=1)
         with self.assertRaises(RuntimeError) as ctx:
@@ -995,10 +995,10 @@ class TestAOTCompileNoMatch(AOTCompileTestCase):
         message = str(ctx.exception)
         # The scan raised, the second pass rejected the call, and the report
         # asked a third time; treating the raise as this entry's last word stops
-        # at two. A lower bound, as above -- and raises=1 rests the same way on
-        # one probe per evaluation: codegen that probed twice per check() would
-        # leave the raise inside dispatch pass 1 and fail the assertions below on
-        # a probe count rather than on report logic.
+        # at two. The count and raises=1 both rest on one probe per evaluation:
+        # codegen that probed twice per check() would leave the raise inside
+        # dispatch pass 1 and fail the assertions below on a probe count rather
+        # than on report logic.
         self.assertGreaterEqual(key.compares, 3)
         self.assertIn("[0] not ___dict_contains('foo', L['d'])", message)
         self.assertNotIn("[0] <guard check raised", message)
