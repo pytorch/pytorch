@@ -120,17 +120,21 @@ void CuptiActivityProfiler::releaseGpuTracing() {
 }
 
 void CuptiActivityProfiler::enableGpuTracing() {
+  if (cuptiAvailable_) {
+    configureCuptiTimestampSource(config().getTSCTimestampFlag());
+    // CUPTI can load and still not support the GPU. It says so only here.
+    if (!cupti_.enableCuptiActivities(
+            derivedConfig_->profileActivityTypes(),
+            derivedConfig_->isPerThreadBufferEnabled())) {
+      cuptiAvailable_ = false;
+    }
+  }
+
   if (!cuptiAvailable_) {
     deviceTracingLibraryUsable_ = false;
     toggleState_.store(false);
     VLOG(0) << "CUPTI unavailable; continuing with CPU-only profiling";
-    return;
   }
-
-  configureCuptiTimestampSource(config().getTSCTimestampFlag());
-  cupti_.enableCuptiActivities(
-      derivedConfig_->profileActivityTypes(),
-      derivedConfig_->isPerThreadBufferEnabled());
 }
 
 void CuptiActivityProfiler::disableGpuTracing() {

@@ -76,6 +76,8 @@ class CuptiActivityProfiler : public GenericActivityProfiler {
   // Defer the CUDA/CUPTI probe until tracing starts, after any worker fork.
   // Cache the result because an unavailable backend stays CPU-only.
   std::once_flag cuptiInitializationOnce_;
+  // False if CUPTI cannot trace. True only means that nothing has ruled it out
+  // yet: enableGpuTracing() clears it if CUPTI does not support the GPU.
   bool cuptiAvailable_{false};
 
   // Calls to CUPTI is encapsulated behind this interface

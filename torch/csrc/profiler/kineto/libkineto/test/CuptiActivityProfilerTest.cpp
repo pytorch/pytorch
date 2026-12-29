@@ -336,6 +336,13 @@ class MockCuptiActivities : public CuptiActivityApi {
     return available;
   }
 
+  bool enableCuptiActivities(
+      const std::set<ActivityType>& /*selected_activities*/,
+      bool /*enablePerThreadBuffers*/) override {
+    ++enableCalls;
+    return supportsGpu;
+  }
+
   const std::pair<int, size_t> processActivities(
       [[maybe_unused]] CuptiActivityBufferMap& bufferMap,
       const std::function<void(const CUpti_Activity*)>& handler) override {
@@ -355,6 +362,8 @@ class MockCuptiActivities : public CuptiActivityApi {
 
   std::unique_ptr<MockCuptiActivityBuffer> activityBuffer;
   bool available{true};
+  bool supportsGpu{true};
+  int enableCalls{0};
 };
 
 TEST(CudaEventCaptureConfigTest, DeviceTimestampVersions) {
@@ -606,6 +615,36 @@ TEST_F(CuptiActivityProfilerTest, UnavailableCuptiFallsBackToCpuOnly) {
   ActivityTrace trace(std::move(logger), loggerFactory);
   ASSERT_EQ(trace.activities()->size(), 1);
   EXPECT_EQ(trace.activities()->front()->name(), "cpu_op");
+}
+
+TEST_F(CuptiActivityProfilerTest, UnsupportedGpuFallsBackToCpuOnly) {
+  cuptiActivities_.supportsGpu = false;
+
+  // The second trace must not try CUPTI again.
+  for (int i = 0; i < 2; ++i) {
+    const auto startTime = std::chrono::system_clock::now();
+    const auto startTimeNs = libkineto::timeSinceEpoch(startTime);
+    profiler_->configure(*cfg_, startTime);
+    profiler_->startTrace(startTime);
+
+    auto cpuOps =
+        std::make_unique<MockCpuActivityBuffer>(startTimeNs, startTimeNs + 300);
+    cpuOps->addOp("cpu_op", startTimeNs + 20, startTimeNs + 50, 1);
+    profiler_->transferCpuTrace(std::move(cpuOps));
+    profiler_->stopTrace(timePointFromNs(startTimeNs + 300));
+
+    auto logger = std::make_unique<MemoryTraceLogger>(*cfg_);
+    profiler_->processTrace(*logger);
+    profiler_->reset();
+
+    ActivityTrace trace(std::move(logger), loggerFactory);
+    ASSERT_EQ(trace.activities()->size(), 1);
+    EXPECT_EQ(trace.activities()->front()->name(), "cpu_op");
+    EXPECT_EQ(cuptiActivities_.enableCalls, 1);
+    EXPECT_EQ(
+        cuptiActivities_.lifecycleState(),
+        CuptiActivityApi::LifecycleState::Idle);
+  }
 }
 
 TEST_F(CuptiActivityProfilerTest, SyncTrace) {
