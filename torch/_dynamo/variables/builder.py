@@ -1038,7 +1038,22 @@ class VariableBuilder:
                     self.source.make_guard(GuardBuilder.ID_MATCH),
                     result.source.make_guard(GuardBuilder.ID_MATCH),
                 )
-
+            elif result.source is not None and (
+                self.source.is_dict_key() != result.source.is_dict_key()
+            ):
+                # A dict-key source and a direct user source can alias the
+                # same object without make_dupe_guard relating them. Pin
+                # the user-facing source to its compile-time object so a
+                # later call with a different object recompiles instead of
+                # reusing this tracker. This applies whenever a tracked
+                # variable is reused across dict-key and non-dict-key
+                # sources, not just for one caller.
+                user_source = (
+                    result.source if self.source.is_dict_key() else self.source
+                )
+                if not is_constant_source(user_source):
+                    install_guard(user_source.make_guard(GuardBuilder.ID_MATCH))
+                
         if (
             isinstance(value, torch.nn.Module)
             and isinstance(result, UnspecializedNNModuleVariable)
