@@ -386,7 +386,16 @@ class CppPrinter(ExprPrinter):
         c, p, q = (
             self.parenthesize(arg, PRECEDENCE["Atom"] - 0.5) for arg in expr.args
         )
-        return f"{c} ? {p} : {q}"
+        return f"({c} ? {p} : {q})"
+
+    def _print_BitwiseFn_bitwise_and(self, expr: sympy.Expr) -> str:
+        return f"({super()._print_BitwiseFn_bitwise_and(expr)})"
+
+    def _print_BitwiseFn_bitwise_or(self, expr: sympy.Expr) -> str:
+        return f"({super()._print_BitwiseFn_bitwise_or(expr)})"
+
+    def _print_BitwiseFn_bitwise_xor(self, expr: sympy.Expr) -> str:
+        return f"({super()._print_BitwiseFn_bitwise_xor(expr)})"
 
     def _print_Or(self, expr: sympy.Expr) -> str:
         return self.stringify(expr.args, " || ", precedence(expr))
