@@ -18,8 +18,8 @@ performance metrics reported there: ``Geometric mean speedup``, ``Mean compilati
 Both ``Geometric mean speedup`` and ``Peak memory footprint compression ratio`` are compared against
 the PyTorch eager performance, and the larger the better. On CUDA and ROCm, the ``default``, ``cpp_wrapper`` and
 ``deterministic_perf`` settings measure peak memory over one call after warmup, so it leaves out compilation.
-The settings that run with cudagraphs, ``dynamic`` among them, measure it over compilation and warmup. The
-``aot_inductor`` number is the peak of compiling and loading the model and includes no inference call.
+On those devices the ``aot_inductor`` number is the peak of compiling and loading the model and includes no
+inference call, and the remaining settings, ``dynamic`` among them, measure peak memory over compilation and warmup.
 Each individual performance number on those tables can be clicked, which will bring you to a view with detailed
 numbers for all the tests in that specific benchmark suite.
 
@@ -30,8 +30,8 @@ All the dashboard tests are defined in this
 The exact test configurations are subject to change, but at the moment, we measure training performance with AMP
 precision and inference performance with bfloat16 precision (AMP on some CPU runners) on the three benchmark suites.
 We also measure different settings of TorchInductor, including ``default`` (without cudagraphs),
-``with_cudagraphs (default + cudagraphs)``, ``dynamic (with_cudagraphs + dynamic_shapes)``, ``cpp_wrapper``,
-``deterministic_perf``, and ``aot_inductor``.
+``with_cudagraphs (default + cudagraphs)``, ``dynamic`` (dynamic shapes, with cudagraphs where the device supports
+them), ``cpp_wrapper``, ``deterministic_perf``, and ``aot_inductor``.
 
 ## Can I check if my PR affects TorchInductor's performance on the dashboard before merging?
 

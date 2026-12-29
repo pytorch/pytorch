@@ -3899,8 +3899,9 @@ def parse_args(args=None):
         parser.error("--batch-invariant requires --accuracy")
     if parsed.dashboard and parsed.performance:
         # Dashboard memory should measure the warmed model, not compile/autotune
-        # transients. With cudagraphs or --export-aot-inductor the warm call does
-        # not allocate, so the number is too low.
+        # transients. With cudagraphs a replay does not allocate, and with
+        # --export-aot-inductor the warm pass never calls the model, so the number
+        # is too low.
         parsed.use_warm_peak_memory = True
     return parsed
 
