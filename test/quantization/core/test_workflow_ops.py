@@ -24,6 +24,7 @@ from torch.testing._internal.common_quantized import (
 import torch.nn as nn
 
 # Standard library
+from contextlib import nullcontext
 import io
 import itertools
 import unittest
@@ -37,6 +38,7 @@ hu.assert_deadline_disabled()
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     TestCase,
+    parametrize,
     skipIfTorchDynamo,
 )
 
@@ -404,6 +406,27 @@ class TestFakeQuantizeOpsPerTensor(TestCase):
         Y_prime.backward(dout)
         np.testing.assert_allclose(dX.cpu(), X.grad.cpu().detach().numpy(), rtol=tolerance, atol=tolerance)
 
+    @parametrize("use_amp", [False, True])
+    def test_qat_forward_backward_per_tensor(self, device, use_amp):
+        device_type = torch.device(device).type
+        net = nn.Sequential(nn.Conv2d(1, 1, 3))
+        net.qconfig = torch.ao.quantization.get_default_qat_qconfig('fbgemm')
+        if use_amp:
+            if not torch.amp.autocast_mode.is_autocast_available(device_type):
+                self.skipTest(f"Autocast is unavailable on {device_type}")
+            # The fused observer expects FP32 activations on CPU.
+            net.qconfig = torch.ao.quantization.QConfig(
+                activation=torch.ao.quantization.default_fake_quant, weight=net.qconfig.weight
+            )
+
+        net_prep = torch.ao.quantization.prepare_qat(net).to(device)
+        x = torch.randn(4, 1, 5, 5, device=device)
+        with torch.autocast(device_type) if use_amp else nullcontext():
+            out = net_prep(x)
+        self.assertEqual(out.dtype, torch.get_autocast_dtype(device_type) if use_amp else x.dtype)
+        out.sum().backward()
+        self.assertIsNotNone(net_prep[0].weight.grad)
+
     @skipIfTorchDynamo("Not a suitable test for TorchDynamo")
     @given(dtype=st.sampled_from([torch.float, torch.float64, torch.half, torch.bfloat16]))
     def test_fake_quantize_per_tensor_affine_inf(self, device, dtype) -> None:
@@ -432,17 +455,6 @@ class TestFakeQuantizeOps(_LearnableFakeQuantizeTestMixin, TestCase):
         zero_point_base = torch.normal(mean=0, std=128, size=(1,))
         self._test_learnable_backward_per_tensor(
             X, 'cpu', scale_base, zero_point_base)
-
-    def test_forward_backward_per_tensor_with_amp(self):
-        net = nn.Sequential(nn.Conv2d(1, 1, 3))
-        net.qconfig = torch.ao.quantization.get_default_qat_qconfig('fbgemm')
-        net_prep = torch.ao.quantization.prepare_qat(net)
-
-        with torch.amp.autocast("cuda", dtype=torch.float16, cache_enabled=True):
-            x = torch.randn(4, 1, 5, 5)
-            out = net_prep(x).sum()
-            out.backward()
-            self.assertTrue(net_prep[0].weight.grad is not None)
 
     def test_forward_per_tensor_half_precision_numerics(self):
         scale = .1
