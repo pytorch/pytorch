@@ -70,8 +70,11 @@ class CuptiActivityApi {
   // Enables the CUPTI activity kinds for a trace that holds CUPTI. Does
   // nothing, with a log line, if no trace holds it: call acquire() first.
   // It never acquires CUPTI or cancels a teardown itself. Safe to call
-  // concurrently with acquire() and release().
-  void enableCuptiActivities(
+  // concurrently with acquire() and release(). Returns false only if CUPTI
+  // does not support a GPU on this machine, which cannot change while the
+  // process runs; no activity kind is left enabled then. Other CUPTI errors
+  // may be temporary, so they are logged and return true.
+  virtual bool enableCuptiActivities(
       const std::set<ActivityType>& selected_activities,
       bool enablePerThreadBuffers = false);
   void disableCuptiActivities(
