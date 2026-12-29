@@ -61,7 +61,9 @@ void GeluBackwardCUDAKernelImpl(TensorIteratorBase& it, GeluType approximate) {
 
             auto tanh_derivative = opmath_t(1) - tanh_inner * tanh_inner;
             auto inner_derivative = kBeta * (opmath_t(1) + opmath_t(3) * kKappa * x_sq);
-            auto right_derivative = left * tanh_derivative * inner_derivative;
+            auto right_derivative = (tanh_derivative == opmath_t(0))
+                ? opmath_t(0)
+                : left * tanh_derivative * inner_derivative;
 
             return static_cast<opmath_t>(dy) * (left_derivative + right_derivative);
         });

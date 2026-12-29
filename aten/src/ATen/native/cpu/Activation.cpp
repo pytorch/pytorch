@@ -343,6 +343,7 @@ void GeluBackwardKernelImpl(TensorIteratorBase& it, GeluType approximate) {
       auto kOneVec = Vectorized<float>((float)(1));
       auto kThreeVec = Vectorized<float>((float)(3));
       auto kPointFiveVec = Vectorized<float>((float)(0.5));
+      auto kZeroVec = Vectorized<float>((float)(0));
       cpu_kernel_vec(
           it,
           [](scalar_t dy, scalar_t x) -> scalar_t {
@@ -361,7 +362,9 @@ void GeluBackwardKernelImpl(TensorIteratorBase& it, GeluType approximate) {
             float tanh_derivative = float(1) - tanh_inner * tanh_inner;
             float inner_derivative =
               kBeta * (float(1) + float(3) * kKappa * x_sq);
-            float right_derivative = left * tanh_derivative * inner_derivative;
+            float right_derivative = (tanh_derivative == float(0))
+                ? float(0)
+                : left * tanh_derivative * inner_derivative;
 
             return float(dy) * (left_derivative + right_derivative);
           },
@@ -389,8 +392,14 @@ void GeluBackwardKernelImpl(TensorIteratorBase& it, GeluType approximate) {
             auto tanh_derivative_vec1 = kOneVec - tanh_inner_vec1 * tanh_inner_vec1;
             auto inner_derivative_vec0 = kBetaVec * (kOneVec + kThreeVec * kKappaVec * x0_sq);
             auto inner_derivative_vec1 = kBetaVec * (kOneVec + kThreeVec * kKappaVec * x1_sq);
-            auto right_derivative_vec0 = left_vec0 * tanh_derivative_vec0 * inner_derivative_vec0;
-            auto right_derivative_vec1 = left_vec1 * tanh_derivative_vec1 * inner_derivative_vec1;
+            auto right_derivative_vec0 = Vectorized<float>::blendv(
+                left_vec0 * tanh_derivative_vec0 * inner_derivative_vec0,
+                kZeroVec,
+                tanh_derivative_vec0 == kZeroVec);
+            auto right_derivative_vec1 = Vectorized<float>::blendv(
+                left_vec1 * tanh_derivative_vec1 * inner_derivative_vec1,
+                kZeroVec,
+                tanh_derivative_vec1 == kZeroVec);
 
             auto res0 = dy0_vec * (left_derivative_vec0 + right_derivative_vec0);
             auto res1 = dy1_vec * (left_derivative_vec1 + right_derivative_vec1);
@@ -406,6 +415,7 @@ void GeluBackwardKernelImpl(TensorIteratorBase& it, GeluType approximate) {
         const Vec kOneVec(scalar_t(1));
         const Vec kThreeVec(scalar_t(3));
         const Vec kPointFiveVec(scalar_t(0.5));
+        const Vec kZeroVec(scalar_t(0));
         cpu_kernel_vec(
             it,
             [](scalar_t dy, scalar_t x) {
@@ -424,7 +434,9 @@ void GeluBackwardKernelImpl(TensorIteratorBase& it, GeluType approximate) {
               auto tanh_derivative = scalar_t(1) - tanh_inner * tanh_inner;
               auto inner_derivative =
                 kBeta * (scalar_t(1) + scalar_t(3) * kKappa * x_sq);
-              auto right_derivative = left * tanh_derivative * inner_derivative;
+              auto right_derivative = (tanh_derivative == scalar_t(0))
+                  ? scalar_t(0)
+                  : left * tanh_derivative * inner_derivative;
 
               return dy * (left_derivative + right_derivative);
             },
@@ -444,8 +456,10 @@ void GeluBackwardKernelImpl(TensorIteratorBase& it, GeluType approximate) {
                   kOneVec - tanh_inner_vec * tanh_inner_vec;
               auto inner_derivative_vec =
                   kBetaVec * (kOneVec + kThreeVec * kKappaVec * x_sq);
-              auto right_derivative_vec =
-                  left_vec * tanh_derivative_vec * inner_derivative_vec;
+              auto right_derivative_vec = Vec::blendv(
+                  left_vec * tanh_derivative_vec * inner_derivative_vec,
+                  kZeroVec,
+                  tanh_derivative_vec == kZeroVec);
 
               return dy_vec * (left_derivative_vec + right_derivative_vec);
             });
