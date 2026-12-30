@@ -37,10 +37,8 @@ import itertools
 import linecache
 import logging
 import operator
-import re
 import sys
 import threading
-import time
 import traceback
 import types
 import unittest
@@ -50,14 +48,20 @@ from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeAlias, TypeVar
 
 import torch
 import torch._logging
-from torch._dynamo.dynamo_profiler import DynamoProfilerState, FunctionTraceTiming
+from torch._dynamo.dynamo_profiler import profile_inline_call
 from torch._dynamo.exc import (
     FakeTensorObservedException,
     get_dynamo_observed_exception,
     ObservedException,
     TensorifyScalarRestartAnalysis,
 )
-from torch._guards import InlinedCodeCache, tracing, TracingContext
+from torch._guards import (
+    Guard,
+    InlinedCodeCache,
+    ReconstructionStatus,
+    tracing,
+    TracingContext,
+)
 from torch._logging.structured import dump_file
 from torch._utils import normalize_path_separator
 from torch.fx.experimental.symbolic_shapes import guard_bool
@@ -74,7 +78,9 @@ from . import (
 )
 from ._exception_stack import ExceptionStack, pygen_fetch_stopiteration_value, Segment
 from ._source_range_format import get_instruction_source_311
+from ._tensor_computation_trace import format_tensor_computation_trace
 from .bytecode_analysis import (
+    find_live_code,
     get_indexof,
     JUMP_OPNAMES,
     livevars_analysis,
@@ -151,6 +157,7 @@ from .utils import (
     _record_graph_break_op,
     _records_graph_break_ops,
     _tensor_device_types,
+    bytecode_tracing_timed,
     counters,
     FrameState,
     get_fake_value,
@@ -184,6 +191,7 @@ from .variables.ctx_manager import (
     WithEnterFunctionVariable,
     WithExitFunctionVariable,
 )
+from .variables.deques import DequeIteratorVariable, DequeReverseIteratorVariable
 from .variables.dicts import ConstDictVariable
 from .variables.exception import TracebackVariable
 from .variables.functions import (
@@ -201,15 +209,10 @@ from .variables.functions import (
 from .variables.iter import MAX_ITERATOR_LIMIT
 from .variables.lazy import LazyVariableTracker
 from .variables.lists import (
-    BaseListVariable,
-    DequeIteratorVariable,
-    DequeReverseIteratorVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
     SliceVariable,
-    TupleIteratorVariable,
-    TupleVariable,
 )
 from .variables.misc import CellVariable, NullVariable, UnknownVariable
 from .variables.nn_module import NNModuleVariable, UnspecializedNNModuleVariable
@@ -221,6 +224,7 @@ from .variables.object_protocol import (
     generic_getiter,
     generic_is_true,
     generic_setitem,
+    generic_size,
     mro_attr_source,
     mro_lookup,
     Py_TPFLAGS_MAPPING,
@@ -244,6 +248,7 @@ from .variables.torch_function import (
     SymbolicTorchFunctionState,
     TorchFunctionModeVariable,
 )
+from .variables.tuples import TupleIteratorVariable, TupleVariable
 from .variables.user_defined import (
     RemovableHandleVariable,
     UserDefinedClassVariable,
@@ -322,7 +327,7 @@ def _registered_module_for_globals(
     return None
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class SpeculationEntry:
     filename: str
     lineno: int
@@ -332,13 +337,15 @@ class SpeculationEntry:
     # TX error_on_graph_break setting at the time of failure
     error_on_graph_break: bool | None = None
     reason: GraphCompileReason | None = None
+    reconstruction_guards: frozenset[Guard] = frozenset()
 
-    def fail_and_restart_analysis(self, error_on_graph_break: bool) -> None:
+    def fail_and_restart_analysis(self, tx: InstructionTranslatorBase) -> None:
         """
         Start tracing of the current frame over again, and don't take this branch.
         """
         self._failed = True
-        self.error_on_graph_break = error_on_graph_break
+        self.error_on_graph_break = tx.error_on_graph_break
+        self.reconstruction_guards = tx.output.reconstruction_guards
         if self.reason is not None:
             restart_reason = self.reason.reason
         else:
@@ -352,6 +359,8 @@ class SpeculationEntry:
                     "expected self.error_on_graph_break is not None to be true"
                 )
             tx.error_on_graph_break = self.error_on_graph_break
+            if self.reconstruction_guards:
+                tx.output.reconstruction_guards |= self.reconstruction_guards
             return True
         return False
 
@@ -377,6 +386,8 @@ class SpeculationLog:
     # instead of tracing it. Set when we detect that such an intermediate
     # leaks as a graph output with requires_grad=True.
     graph_break_on_requires_grad_: bool = False
+    # An empty dict indicates recovery from a bytecode reconstruction failure.
+    reconstruction_inputs: dict[Source, exc.InputRealizationFailure] | None = None
 
     def restart(self) -> None:
         self.index = 0
@@ -384,6 +395,7 @@ class SpeculationLog:
     def clear(self) -> None:
         self.entries.clear()
         self.index = 0
+        self.reconstruction_inputs = None
 
     def next(
         self, filename: str, lineno: int, instruction_pointer: int, inst: Instruction
@@ -393,9 +405,12 @@ class SpeculationLog:
         RestartAnalysis calls.  Args are used only for debug checks.
         """
         if len(self.entries) == self.index:
-            self.entries.append(
-                SpeculationEntry(filename, lineno, instruction_pointer, inst)
-            )
+            entry = SpeculationEntry(filename, lineno, instruction_pointer, inst)
+            self.entries.append(entry)
+            # Preserve the equality check for str subclasses used as filenames.
+            if type(filename) is str:
+                self.index += 1
+                return entry
         entry = self.entries[self.index]
         if not (
             entry.instruction_pointer == instruction_pointer
@@ -522,7 +537,8 @@ class BlockStackEntry:
     with_context: ContextWrappingVariable | GenericContextWrappingVariable | None = None
 
     def can_restore(self) -> bool:
-        return self.with_context is not None
+        ctx = self.with_context
+        return ctx is not None and ctx.supports_graph_breaks()
 
     def resume_fn(self) -> ReenterWith:
         if self.stack_index is None:
@@ -678,92 +694,6 @@ explain = False
 #   2. log_graph_break should be called as soon as Unsupported is caught and we determined we want to partial compile.
 #      This always happens on the first compilation, NOT the restart handling this graph
 #   3. Any compile_subgraph call should be preceded immediately by a log in the form of "... triggered compile".
-
-
-def get_node_source_info(n: torch.fx.Node) -> str:
-    """Extract the innermost user source location from an FX node's stack trace."""
-    st = n.meta.get("stack_trace", "") or getattr(n, "stack_trace", "")
-    if not st:
-        return ""
-    trace_lines = st.strip().split("\n")
-    last_file_idx = -1
-    for i, line in enumerate(trace_lines):
-        if line.strip().startswith("File "):
-            last_file_idx = i
-    if last_file_idx < 0:
-        return ""
-    file_line = trace_lines[last_file_idx].strip()
-    code = ""
-    if last_file_idx + 1 < len(trace_lines):
-        code = trace_lines[last_file_idx + 1].strip()
-    return f"{file_line}" + (f", code: {code}" if code else "")
-
-
-def format_tensor_computation_trace(value: VariableTracker, max_lines: int = 20) -> str:
-    """Walk the FX graph backwards from a TensorVariable to show how it was
-    computed, with user source locations. Graph inputs (placeholders) are always
-    shown first, followed by operations in dataflow order ending at the branch
-    condition."""
-    if not isinstance(value, TensorVariable):
-        return ""
-    try:
-        node = value.proxy.node
-
-        # Collect operations and placeholders separately so placeholders (root
-        # cause) always appear first regardless of traversal order.
-        op_blocks: list[list[str]] = []
-        placeholder_blocks: list[list[str]] = []
-        visited: set[str] = set()
-
-        def fmt_arg(a: object) -> str:
-            return a.name if isinstance(a, torch.fx.Node) else repr(a)
-
-        def walk(n: torch.fx.Node) -> None:
-            if n.name in visited:
-                return
-            visited.add(n.name)
-            source = get_node_source_info(n)
-
-            if n.op == "placeholder":
-                block = []
-                if source:
-                    block.append(f"# {source}")
-                block.append(f"{n.name}: graph input ({n.target})")
-                placeholder_blocks.append(block)
-                return
-
-            if n.op == "call_function" and len(op_blocks) < max_lines:
-                target_name = getattr(n.target, "__name__", str(n.target))
-                args_str = ", ".join(fmt_arg(a) for a in n.args)
-                block = []
-                if source:
-                    block.append(f"# {source}")
-                block.append(f"{n.name} = {target_name}({args_str})")
-                op_blocks.append(block)
-
-                for a in n.args:
-                    if isinstance(a, torch.fx.Node):
-                        walk(a)
-
-        walk(node)
-
-        if not op_blocks and not placeholder_blocks:
-            return ""
-
-        # Placeholders first (root cause), then ops in dataflow order (reversed
-        # from the DFS collection order) ending at the branch condition.
-        all_lines: list[str] = []
-        for block in placeholder_blocks + list(reversed(op_blocks)):
-            all_lines.extend(block)
-            all_lines.append("")
-
-        return (
-            "\n\n  The branch condition involves a tensor computed as follows:\n"
-            + "\n".join(f"    {line}" for line in all_lines)
-        )
-    except Exception:
-        log.debug("format_tensor_computation_trace failed", exc_info=True)
-        return ""
 
 
 def generic_jump(
@@ -1171,6 +1101,8 @@ def break_graph_if_unsupported(
             prev_push = self.current_instruction_push
             self.current_instruction_push = push
             speculation = self.speculate()
+            if self.speculation_log.reconstruction_inputs is not None:
+                self.output.checkpoint_reconstruction(self, speculation)
             if speculation.failed(self):
                 # no need to restore current_instruction_push if speculation failed
                 if speculation.reason is None:
@@ -1228,6 +1160,11 @@ def break_graph_if_unsupported(
                 if self.maybe_has_backedge():
                     self.raise_loop_graph_break(self.f_code, excp)
 
+                if self.output.should_reject_reconstruction_checkpoint(
+                    self, speculation, excp
+                ):
+                    raise
+
                 self.log_graph_break(
                     self.code_options,
                     reason=f"{msg_prefix}:\n\n{str(excp)}",
@@ -1243,7 +1180,7 @@ def break_graph_if_unsupported(
                 )
             finally:
                 self.current_instruction_push = prev_push
-            speculation.fail_and_restart_analysis(self.error_on_graph_break)
+            speculation.fail_and_restart_analysis(self)
 
         def handle_graph_break(
             self: InstructionTranslatorBase,
@@ -1355,6 +1292,10 @@ class BytecodeDispatchTableMeta(type):
         cls.dispatch_table = [dispatch_table.get(i) for i in range(2**8)]
 
 
+def _return_true() -> bool:
+    return True
+
+
 class InstructionTranslatorBase(
     metaclass=BytecodeDispatchTableMeta,
 ):
@@ -1385,6 +1326,9 @@ class InstructionTranslatorBase(
     inline_depth: int
     inconsistent_side_effects: bool
     current_speculation: SpeculationEntry | None
+    reconstruction_checkpoints: dict[
+        int, tuple[SpeculationEntry, ReconstructionStatus, tuple[Guard, ...]]
+    ]
     dispatch_table: list[Any]
     exn_vt_stack: ExceptionStack
     exec_recorder: ExecutionRecorder | None
@@ -1396,6 +1340,9 @@ class InstructionTranslatorBase(
     # Does this tx currently have a child tx tracing?
     # Used to correctly implement should_compile_partial_graph
     is_child_tracer_active: bool
+    generated_items: list[VariableTracker] | None
+    generator_reconstruction_return_value: VariableTracker | None
+    is_inlining_dynamo_polyfill: bool
     debug_locals: list[tuple[VariableTracker, list[VariableTracker]]]
     package: CompilePackage | None
     latest_bytecode_queue: deque[str]
@@ -1419,6 +1366,8 @@ class InstructionTranslatorBase(
         # blockstacks (with or try...else) and allow for early returns. Consequently,
         # there can be multiple RETURN_VALUE instructions. Another heuristic is to
         # halt detection upon encountering the first RETURN_VALUE or RETURN_CONST.
+        # Python 3.12 also moved except blocks to the end of the function. They jump back
+        # to the code after their try block, so skip jumps that can no longer run.
 
         # These heuristics can result in both false positives and negatives, but
         # in either case, the Dynamo code remains valid. For false positives
@@ -1437,13 +1386,19 @@ class InstructionTranslatorBase(
                 raise AssertionError(
                     "expected cur_tx.instruction_pointer is not None to be true"
                 )
+            back_jumps = set()
             for inst in cur_tx.instructions[cur_tx.instruction_pointer :]:
                 if inst.opname in ("RETURN_VALUE", "RETURN_CONST"):
                     break
                 if inst.opname in JUMP_OPNAMES:
                     jump_offset = inst.argval
                     if jump_offset < cur_offset:
-                        return True
+                        back_jumps.add(cur_tx.indexof[inst])
+            if back_jumps:
+                cur_index = cur_tx.instruction_pointer - 1
+                live = find_live_code(cur_tx.instructions, cur_tx.indexof, cur_index)
+                if back_jumps & live:
+                    return True
             cur_tx = cur_tx.parent
         return False
 
@@ -1620,13 +1575,14 @@ class InstructionTranslatorBase(
             raise AssertionError(
                 "expected all( isinstance(x, VariableTracker) for x in itertools.chain(args, kwargs.values()) ) to be true"
             )
-        inner_fn = None
-        if hasattr(fn, "value"):
-            inner_fn = fn.value
-        if hasattr(fn, "fn"):
-            inner_fn = fn.fn
-        if inner_fn is not None and callable(inner_fn) and is_forbidden(inner_fn):
-            raise AssertionError(f"Attempt to trace forbidden callable {inner_fn}")
+        fn_vt = fn.realize()
+        if isinstance(fn_vt, BaseUserFunctionVariable):
+            forbidden = fn_vt.is_forbidden()
+        else:
+            inner_fn = getattr(fn_vt, "fn", getattr(fn_vt, "value", None))
+            forbidden = callable(inner_fn) and is_forbidden(inner_fn)
+        if forbidden:
+            raise AssertionError(f"Attempt to trace forbidden callable {fn_vt}")
         self.push(fn.call_function(self, args, kwargs))  # type: ignore[arg-type]
 
     def inline_generator_function(
@@ -1709,10 +1665,22 @@ class InstructionTranslatorBase(
 
         if (
             not self.stack
+            # Entry RESUME does no user work; defer only to an unprotected immediate successor.
+            # A protected successor cannot checkpoint, so retain this frame's entry checkpoint.
+            and not (
+                inst.opname == "RESUME"
+                and inst.arg == 0
+                and not self.block_stack
+                and inst.exn_tab_entry is None
+                and self.instruction_pointer < len(self.instructions)
+                and self.next_instruction.exn_tab_entry is None
+            )
             and self.should_compile_partial_graph()
             and self.is_non_empty_graph()
         ):
             self.current_speculation = self.speculate()
+            if self.speculation_log.reconstruction_inputs is not None:
+                self.output.checkpoint_reconstruction(self, self.current_speculation)
             if self.current_speculation.failed(self):
                 self.step_graph_break(inst)
                 return False
@@ -1795,6 +1763,10 @@ class InstructionTranslatorBase(
             # Nested fallback would retain a caller resume on each loop iteration.
             if self.parent is not None and self.parent.maybe_has_backedge():
                 self.raise_loop_graph_break(self.f_code, e)
+            if self.output.should_reject_reconstruction_checkpoint(
+                self, self.current_speculation, e
+            ):
+                raise
             reason = (
                 "Encountered graph break that we cannot resume from. "
                 "Compiling up to the previous resumable state, "
@@ -1807,7 +1779,7 @@ class InstructionTranslatorBase(
                 exc=e,
             )
 
-        self.current_speculation.fail_and_restart_analysis(self.error_on_graph_break)
+        self.current_speculation.fail_and_restart_analysis(self)
         return False
 
     def update_block_stack(self, inst: Instruction) -> None:
@@ -2159,8 +2131,7 @@ class InstructionTranslatorBase(
         self.stack.append(val)
 
     def _source_location_of(self, inst: Instruction) -> SourceLocation | None:
-        # Keyed by id because Instruction.__hash__ is a Python-level call; the
-        # entry keeps the instruction alive so the id cannot be reused.
+        # The entry keeps the instruction alive so the id cannot be reused.
         cache = self._source_location_cache
         entry = cache.get(id(inst))
         if entry is not None and entry[0] is inst:
@@ -2251,7 +2222,14 @@ class InstructionTranslatorBase(
             raise AssertionError(
                 "expected inst.argval in self.cell_and_freevars() to be true"
             )
-        cell = self._cellvar(inst.argval)
+        name = inst.argval
+        cell = self._cellvar(name)
+        if self.output.side_effects.is_deleted_cell(cell):
+            # _PyEval_FormatExcUnbound
+            if name not in self.freevars():
+                self._raise_unbound_local_error(name)
+            msg = f"cannot access free variable '{name}' where it is not associated with a value in enclosing scope"
+            raise_observed_exception(NameError, self, args=[msg])
         contents_var = self.output.side_effects.load_cell(cell)
         self.push(contents_var)
 
@@ -3152,6 +3130,7 @@ class InstructionTranslatorBase(
                 expected_exc_types,
             ]
 
+        # _PyEval_CheckExceptTypeValid checks every entry before matching.
         for expected_type in expected_types:
             if not isinstance(
                 expected_type,
@@ -3165,6 +3144,8 @@ class InstructionTranslatorBase(
                     self,
                     "catching classes that do not inherit from BaseException is not allowed",
                 )
+
+        for expected_type in expected_types:
             if pyexception_instance_check(exc_instance) and issubclass(
                 exc_instance.python_type(),
                 expected_type.fn,  # type: ignore[attr-defined]
@@ -3172,7 +3153,7 @@ class InstructionTranslatorBase(
                 return True
             elif isinstance(exc_instance, variables.BuiltinVariable) and issubclass(
                 exc_instance.fn,
-                # pyrefly: ignore [invalid-argument]
+                # pyrefly: ignore [invalid-argument, missing-attribute]
                 expected_type.fn,
             ):
                 return True
@@ -3253,10 +3234,7 @@ class InstructionTranslatorBase(
                     "expected isinstance(null, NullVariable) to be true"
                 )
 
-        if not isinstance(
-            argsvars,
-            BaseListVariable,
-        ):
+        if not isinstance(argsvars, (ListVariable, TupleVariable)):
             argsvars = TupleVariable(unpack_iterable(self, argsvars))
 
         # Unpack for cases like fn(**obj) where obj is a map
@@ -3264,7 +3242,7 @@ class InstructionTranslatorBase(
             kwargsvars = DictBuiltinVariable.call_custom_dict(self, dict, kwargsvars)  # type: ignore[arg-type]
 
         # pyrefly: ignore [unbound-name]
-        if not isinstance(argsvars, BaseListVariable) or not isinstance(
+        if not isinstance(argsvars, (ListVariable, TupleVariable)) or not isinstance(
             # pyrefly: ignore [unbound-name]
             kwargsvars,
             ConstDictVariable,
@@ -3391,7 +3369,8 @@ class InstructionTranslatorBase(
         # side effects. We intentionally avoid tp_getattro_impl here because it
         # can trigger __getattr__, add graph nodes, or cause graph breaks.
         if self.output.side_effects.has_pending_mutation_of_attr(obj, name):
-            attr_var = self.output.side_effects.load_attr(obj, name)
+            # A pending delete is left for delattr to report as AttributeError.
+            attr_var = self.output.side_effects.load_attr(obj, name, deleted_ok=True)
             if isinstance(attr_var, TensorVariable):
                 self._maybe_emit_sync_dealloc(attr_var)
 
@@ -3772,7 +3751,8 @@ class InstructionTranslatorBase(
             # Frame N is returning. Let frame k be the deepest non-returning frame.
             # Add frame N's TOS to frame k's stack.
             # pop frame N stack except TOS
-            cg.extend_output(create_swap(current_num_stack))
+            if current_num_stack > 1:
+                cg.extend_output(create_swap(current_num_stack))
             for _ in range(current_num_stack - 1):
                 cg.append_output(create_instruction("POP_TOP"))
             cg.append_output(create_instruction("BUILD_LIST", arg=1))
@@ -3978,7 +3958,7 @@ class InstructionTranslatorBase(
         # TOS: resume 1, [remaining resumes, frames, *(frame 1 stack + locals)]
         cg.extend_output(create_call_function_ex(False, True))
 
-    def should_compile_partial_graph(self) -> bool:
+    def _can_compile_partial_graph(self) -> bool:
         # Do not compile if current instruction's block is not the top with block
         entry = self.current_instruction.exn_tab_entry
         if entry and (
@@ -3993,7 +3973,12 @@ class InstructionTranslatorBase(
             and not self.is_tracing_resume_prologue
             and not self.active_generic_context_managers
             and not self.skip_one_hop_torch_function_depth
-            # Do not allow nested graph breaks in HOPs
+        )
+
+    def should_compile_partial_graph(self) -> bool:
+        # Do not allow graph breaks inside a higher-order operator's subgraph.
+        return (
+            self._can_compile_partial_graph()
             and self.output.current_tracer.parent is None
         )
 
@@ -4016,14 +4001,14 @@ class InstructionTranslatorBase(
     def _maybe_sync_dealloc_subscr(
         self, obj: VariableTracker, key: VariableTracker
     ) -> None:
+        from .variables.deques import DequeVariable
         from .variables.dicts import ConstDictVariable
-        from .variables.lists import BaseListVariable
 
         # TODO(dynamo-team): Refactor this to use sq_item / mp_ass_subscript
 
         item_var = None
         try:
-            if isinstance(obj, BaseListVariable):
+            if isinstance(obj, (ListVariable, TupleVariable, DequeVariable)):
                 item_var = obj.getitem_const(
                     self,  # pyrefly: ignore [bad-argument-type]
                     key,
@@ -4202,6 +4187,7 @@ class InstructionTranslatorBase(
                 kwdefaults,
                 closure,
                 ann,
+                is_dynamo_polyfill_function=self.is_inlining_dynamo_polyfill,
             )
         )
 
@@ -4436,7 +4422,7 @@ class InstructionTranslatorBase(
             if isinstance(v, ConstDictVariable):
                 # Match CALL_FUNCTION_EX's callable/NULL stack layout.
                 offset = 3 if sys.version_info >= (3, 13) else 2
-                fn = self.stack[-inst.arg - offset].realize()
+                callee = fn = self.stack[-inst.arg - offset].realize()
                 positional = self.stack[-inst.arg - 1].realize()
                 nargs = 0
                 while isinstance(fn, FunctoolsPartialVariable):
@@ -4520,6 +4506,9 @@ class InstructionTranslatorBase(
                 if type_is_immutable(v.python_type()) or (
                     mro_lookup(v.python_type(), "__iter__") is dict.__iter__
                 ):
+                    for key in v.items:
+                        if key in obj.items:
+                            self._raise_duplicate_keyword(callee, key.vt)
                     v = ConstDictVariable(v.items, mutation_type=ValueMutationNew())
                 else:
                     # PyDict_Merge uses the mapping protocol for a different iteration slot.
@@ -4531,15 +4520,7 @@ class InstructionTranslatorBase(
                         if pysequence_contains(
                             self, snapshot, key
                         ).as_python_constant():
-                            unimplemented(
-                                gb_type="Duplicate keyword mapping key",
-                                context="DICT_MERGE",
-                                explanation="Dynamo cannot trace duplicate keys while expanding a custom mapping.",
-                                hints=[
-                                    "Use unique keyword names or expand the mapping outside the compiled function."
-                                ],
-                                skip_frame=True,
-                            )
+                            self._raise_duplicate_keyword(callee, key)
                         value = generic_getitem(self, v, key)
                         generic_setitem(self, snapshot, key, value)
                     v = snapshot
@@ -4547,12 +4528,43 @@ class InstructionTranslatorBase(
 
     DICT_UPDATE = DICT_MERGE
 
+    def _raise_duplicate_keyword(
+        self, fn: VariableTracker, key: VariableTracker
+    ) -> NoReturn:
+        # format_kwargs_error names the callee with _PyObject_FunctionStr, which
+        # falls back to str(fn) (usually an address) when __qualname__ is missing.
+        names = []
+        for attr in ("__qualname__", "__module__"):
+            try:
+                has_attr = fn.call_obj_hasattr(self, attr)
+            except NotImplementedError:
+                break
+            if has_attr is None or not has_attr.as_python_constant():
+                break
+            value = generic_getattr(self, fn, attr)
+            if not value.is_python_constant():
+                break
+            names.append(value.as_python_constant())
+        if len(names) == 2 and key.is_python_constant():
+            qualname, module = names
+            prefix = "" if module in (None, "builtins") else f"{module}."
+            exc.raise_type_error(
+                self,
+                f"{prefix}{qualname}() got multiple values for keyword argument '{key.as_python_constant()}'",
+            )
+        unimplemented(
+            gb_type="Duplicate keyword mapping key",
+            context="DICT_MERGE",
+            explanation="Dynamo cannot trace duplicate keys while expanding a custom mapping.",
+            hints=[
+                "Use unique keyword names or expand the mapping outside the compiled function."
+            ],
+            skip_frame=True,
+        )
+
     def GET_LEN(self, inst: Instruction) -> None:
-        tos = self.stack[-1]
-        if tos.is_python_constant():
-            self.push(VariableTracker.build(self, len(tos.as_python_constant())))
-        else:
-            self.push(tos.call_method(self, "__len__", [], {}))
+        # https://github.com/python/cpython/blob/v3.13.0/Python/bytecodes.c (GET_LEN)
+        self.push(generic_size(self, self.stack[-1]))
 
     # CPython tests these tp_flags bits, not isinstance. A type inherits only
     # one of them, from the first base in its MRO that has one.
@@ -5145,10 +5157,32 @@ class InstructionTranslatorBase(
         self.push(VariableTracker.build(self, self._common_constants[inst.arg]))
 
     def is_non_empty_graph(self) -> bool:
-        if self.output.count_calls() > 1:
-            # perf optimization only
-            self.is_non_empty_graph = lambda: True  # type: ignore[method-assign]
-            return True
+        tracer = self.output.current_tracer
+        graph = tracer.graph
+        # A new translator can reuse these calls while both are live in its graph.
+        pair = tracer._non_empty_graph_calls
+        if pair is not None:
+            first, second = pair
+            if (
+                first.graph is graph
+                and second.graph is graph
+                and not first._erased
+                and not second._erased
+                and "call" in first.op
+                and "call" in second.op
+            ):
+                self.is_non_empty_graph = _return_true  # type: ignore[method-assign]
+                return True
+            tracer._non_empty_graph_calls = None
+
+        first: torch.fx.Node | None = None
+        for node in graph.nodes:
+            if "call" in node.op:
+                if first is not None:
+                    tracer._non_empty_graph_calls = (first, node)
+                    self.is_non_empty_graph = _return_true  # type: ignore[method-assign]
+                    return True
+                first = node
         return False
 
     def format_frame_summary(
@@ -5178,8 +5212,7 @@ class InstructionTranslatorBase(
 
     def is_co_filename_from_nn_modules(self) -> bool:
         filename = getattr(self.f_code, "co_filename", "<unknown>")
-        nn_modules_pattern = re.compile(r".*torch/nn/modules.*")
-        return nn_modules_pattern.match(normalize_path_separator(filename)) is not None
+        return "torch/nn/modules" in normalize_path_separator(filename)
 
     def store_global_weakref_by_id(self, prefix: str, value: object) -> str:
         global_name = self.output.install_global_by_id(prefix, weakref.ref(value))
@@ -5505,12 +5538,16 @@ class InstructionTranslatorBase(
         self.is_tracing_resume_prologue = False
 
         self.current_speculation = None
+        self.reconstruction_checkpoints = {}
 
         self.strict_checks_fn = None
 
         self.has_no_inlined_calls = True
         self.parent = None
         self.is_child_tracer_active = False
+        self.generated_items = None
+        self.generator_reconstruction_return_value = None
+        self.is_inlining_dynamo_polyfill = False
         self.debug_locals = []
 
         self.package = package
@@ -5824,13 +5861,27 @@ class InstructionTranslator(InstructionTranslatorBase):
             and (tos := self.stack[-1])
             and isinstance(tos, LocalGeneratorObjectVariable)
         ):
+            from torch._dynamo.side_effects import (
+                disallow_side_effects_in_generator,
+                GeneratorReconstructionMode,
+            )
+
+            mode = (
+                GeneratorReconstructionMode.TENSOR_ONLY
+                if tos.is_dynamo_polyfill()
+                else GeneratorReconstructionMode.STRICT
+            )
+            with disallow_side_effects_in_generator(self, mode=mode):
+                remaining_items = unpack_iterable(self, tos)
             self.stack[-1] = ListIteratorVariable(
-                unpack_iterable(self, tos),
+                remaining_items,
                 mutation_type=ValueMutationNew(),
             )
 
     def _return(self, inst: Instruction) -> None:
         self.replace_tos_if_return_is_generator()
+        if inst.opname == "RETURN_VALUE":
+            self.generator_reconstruction_return_value = self.stack[-1]
         if self.instruction_pointer is None:
             raise AssertionError(
                 "expected self.instruction_pointer is not None to be true"
@@ -5904,68 +5955,6 @@ _binary_op_lookup = [
 ]
 
 
-@contextlib.contextmanager
-def profile_inline_call(
-    output: OutputGraph,
-    code: types.CodeType,
-    get_inline_depth: Callable[[], int],
-) -> Generator[None, None, None]:
-    """
-    Context manager for profiling inline calls.
-
-    Args:
-        output: The OutputGraph containing profiler_state
-        code: The code object being inlined (for timing metadata)
-        get_inline_depth: Callable that returns inline_depth (called after work completes)
-
-    Yields:
-        None (profiling happens around the with block)
-    """
-    if not config.dynamo_profiler:
-        yield
-        return
-
-    if output.profiler_state is None:
-        output.profiler_state = DynamoProfilerState()
-
-    caller_info = output.profiler_state.get_current_caller()
-    call_stack = output.profiler_state.get_call_stack()
-
-    output.profiler_state.push(
-        code.co_name, code.co_filename, code.co_firstlineno, time.time_ns()
-    )
-
-    trace_success = False
-    try:
-        yield
-        trace_success = True
-    finally:
-        stack_entry = output.profiler_state.pop()
-        trace_end_ns = time.time_ns()
-
-        if trace_success and stack_entry is not None:
-            inline_depth = get_inline_depth()
-            cumtime_ns = trace_end_ns - stack_entry.start_time_ns
-            tottime_ns = cumtime_ns - stack_entry.child_time_ns
-
-            timing = FunctionTraceTiming(
-                func_name=stack_entry.func_name,
-                filename=stack_entry.filename,
-                firstlineno=stack_entry.firstlineno,
-                cumtime_ns=cumtime_ns,
-                tottime_ns=tottime_ns,
-                bytecode_count=len(code.co_code),
-                inline_depth=inline_depth,
-                caller_func_name=caller_info[0] if caller_info else None,
-                caller_filename=caller_info[1] if caller_info else None,
-                caller_firstlineno=caller_info[2] if caller_info else None,
-                is_primitive_call=stack_entry.is_primitive_call,
-                call_stack=call_stack,
-            )
-            output.profiler_state.record_timing(timing)
-            output.profiler_state.add_child_time(cumtime_ns)
-
-
 class InliningInstructionTranslator(InstructionTranslatorBase):
     """Trace and inline a called method"""
 
@@ -6008,11 +5997,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 hints=[],
             )
 
-        if isinstance(
-            func, (UserFunctionVariable, UserMethodVariable)
-        ) and inspect.getattr_static(
-            func.get_function(), "_torchdynamo_disable", False
-        ):
+        if func.is_compiler_disabled():
             msg = inspect.getattr_static(
                 func.get_function(), "_torchdynamo_disable_msg", None
             )
@@ -6033,7 +6018,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             # _origin marks this as coming from an internal dynamo known function that is safe to
             # trace through.
             if (
-                hasattr(func, "fn")
+                isinstance(func, UserFunctionVariable)
                 and hasattr(func.fn, "_origin")
                 and func.fn._origin is produce_trampoline_autograd_apply
             ):
@@ -6041,7 +6026,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 return trace_rules.SkipResult(
                     False, "allowlist in dynamo known function"
                 )
-            fn_qualname = func.fn.__qualname__ if hasattr(func, "fn") else ""
+            fn_qualname = func.get_qualname()
             hints = [
                 f"Avoid calling the function `{fn_qualname}`.",
             ]
@@ -6064,7 +6049,9 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
         return result
 
+    # Building the tracer, not running it; minus the timers that run inside.
     @staticmethod
+    @bytecode_tracing_timed("inline_tracer_setup", exclusive=True)
     def build_inline_tracer(
         parent: Any,
         func: BaseUserFunctionVariable,
@@ -6105,14 +6092,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             if not config.dont_skip_tracing and tracing_ctx:
                 tracing_ctx.previously_inlined_functions[code] = result
 
-        sub_locals = None
-        try:
-            sub_locals = func.bind_args(parent, args, kwargs)
-        except variables.functions.BindArgsTypeError as e:
-            exc.raise_type_error(parent, msg=e.args[0])
-
-        if sub_locals is None:
-            raise AssertionError("expected sub_locals is not None to be true")
+        sub_locals = func.bind_args(parent, args, kwargs)
 
         for v in itertools.chain(sub_locals.values()):
             if not isinstance(v, VariableTracker):
@@ -6343,6 +6323,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             indexof=indexof,
         )
         self.funcvar = funcvar
+        self.is_inlining_dynamo_polyfill = funcvar.is_dynamo_polyfill()
         self.parent = parent
         self.num_calls = parent.num_calls
         self.symbolic_result = None
@@ -6373,26 +6354,37 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         check for this frame; maybe_setup_comprehension_speculation does that check at
         the comprehension's first prefix instruction instead.
         """
-        if not config.nested_graph_breaks:
-            return False
-        if not self._allow_nested_graph_breaks:
-            return False
-        if not self.funcvar.should_allow_nested_graph_breaks():
-            return False
-        if not self.parent.should_compile_partial_graph():
-            return False
-        return True
+        return (
+            config.nested_graph_breaks
+            and self._allow_nested_graph_breaks
+            and self._function_allows_nested_graph_breaks
+            and self._can_compile_inline_stack(self.parent)
+            and self.output.current_tracer.parent is None
+        )
+
+    @functools.cached_property
+    def _function_allows_nested_graph_breaks(self) -> bool:
+        return self.funcvar.should_allow_nested_graph_breaks()
+
+    @staticmethod
+    def _can_compile_inline_stack(tx: InstructionTranslatorBase) -> bool:
+        while isinstance(tx, InliningInstructionTranslator):
+            if (
+                not tx._allow_nested_graph_breaks
+                or not tx._function_allows_nested_graph_breaks
+                or not tx._can_compile_partial_graph()
+            ):
+                return False
+            tx = tx.parent
+        return tx._can_compile_partial_graph()
 
     def should_compile_partial_graph(self) -> bool:
-        if config.nested_graph_breaks:
-            if not self._allow_nested_graph_breaks:
-                return False
-            if not self.funcvar.should_allow_nested_graph_breaks():
-                return False
-            if not self.parent.should_compile_partial_graph():
-                return False
-            return super().should_compile_partial_graph()
-        return False  # inlining functions is all-or-nothing
+        # Both the config and the output tracer apply to the full inline stack.
+        return (
+            config.nested_graph_breaks
+            and self.output.current_tracer.parent is None
+            and self._can_compile_inline_stack(self)
+        )
 
     def create_call_resume_at(
         self,
@@ -6545,6 +6537,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
 
 class InliningGeneratorInstructionTranslator(InliningInstructionTranslator):
+    # pyrefly: ignore [bad-override]
     generated_items: list[VariableTracker]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -6571,6 +6564,8 @@ class InliningGeneratorInstructionTranslator(InliningInstructionTranslator):
     def should_compile_partial_graph(self) -> bool:
         # resuming on graph break on inlined generator not supported
         return False
+
+    _can_compile_partial_graph = should_compile_partial_graph
 
     def YIELD_VALUE(self, inst: Instruction) -> None:
         top = self.pop()

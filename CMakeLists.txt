@@ -894,19 +894,6 @@ elseif(LINUX AND CPU_AARCH64)
 endif()
 
 if(USE_LLVM_BOLT)
-  # In addition to the flags below, BOLT also requires --emit-relocs for the
-  # linker. Since --emit-relocs increases the binary size, we limit the use to
-  # libraries that are actually optimized by BOLT instead of applying globally
-  # (see torch_optimize_layout_if_enabled)
-  list(APPEND _bolt_flags
-    "-fno-plt" # shows a perf boost in NVIDIA internal CI
-    "-fno-reorder-blocks-and-partition" # required by BOLT when using GCC>=8
-  )
-  foreach(_flag IN LISTS _bolt_flags)
-    append_c_flag_if_supported("${_flag}" CMAKE_C_FLAGS)
-    append_cxx_flag_if_supported("${_flag}" CMAKE_CXX_FLAGS)
-  endforeach()
-
   if(NOT LLVM_BOLT_PROFILES_DIR)
     # Extract the committed BOLT profiles for the build-time optimization
     # step (torch_optimize_layout_if_enabled in cmake/public/utils.cmake).
@@ -1248,16 +1235,29 @@ if(NOT MSVC)
     if(CMAKE_BUILD_TYPE MATCHES Debug)
       message(WARNING "Applying -Og optimization for aarch64 GCC debug build to workaround ICE")
     endif()
-    string(APPEND CMAKE_CXX_FLAGS_DEBUG " -fno-omit-frame-pointer -Og")
+    string(APPEND CMAKE_CXX_FLAGS_DEBUG " -Og")
   else()
-    string(APPEND CMAKE_CXX_FLAGS_DEBUG " -fno-omit-frame-pointer -O0")
+    string(APPEND CMAKE_CXX_FLAGS_DEBUG " -O0")
   endif()
   # aarch64 C++ stack unwinding uses frame-pointer chain walking, so frame
   # pointers must be present in all build types.  The cost is negligible on
   # aarch64 (31 GPRs vs x86-64's 16, so dedicating x29 rarely spills).
+  # Debug and RelWithDebInfo builds also keep them on other architectures, and
+  # in leaf functions, so external profilers can walk the stack.
+  macro(_append_frame_pointer_flag _flag _suffix)
+    append_c_flag_if_supported("${_flag}" CMAKE_C_FLAGS${_suffix})
+    append_cxx_flag_if_supported("${_flag}" CMAKE_CXX_FLAGS${_suffix})
+    if(USE_CUDA)
+      append_cuda_flag_if_supported("-Xcompiler=${_flag}" CMAKE_CUDA_FLAGS${_suffix})
+    endif()
+  endmacro()
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
-    append_cxx_flag_if_supported("-fno-omit-frame-pointer" CMAKE_CXX_FLAGS)
+    _append_frame_pointer_flag(-fno-omit-frame-pointer "")
   endif()
+  foreach(_suffix _DEBUG _RELWITHDEBINFO)
+    _append_frame_pointer_flag(-fno-omit-frame-pointer ${_suffix})
+    _append_frame_pointer_flag(-mno-omit-leaf-frame-pointer ${_suffix})
+  endforeach()
   append_cxx_flag_if_supported("-fno-math-errno" CMAKE_CXX_FLAGS)
   append_cxx_flag_if_supported("-fno-trapping-math" CMAKE_CXX_FLAGS)
   append_cxx_flag_if_supported("-Werror=format" CMAKE_CXX_FLAGS)

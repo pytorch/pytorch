@@ -6,6 +6,7 @@
 #include <ATen/WrapDimUtilsMulti.h>
 
 #include <c10/util/irange.h>
+#include <algorithm>
 #include <utility>
 namespace at::functionalization {
 
@@ -410,10 +411,10 @@ Tensor FunctionalInverses::unfold_inverse(const Tensor& base, const Tensor& muta
       return mutated_view.as_strided_symint(
           base.sym_sizes(), base.sym_strides(), base.sym_storage_offset());
     } else {
-      // I think autograd and the functionalization pass want the exact same thing here, but need to test to confirm.
-      // unfold_backward() is safe to use here because it is NOT a view op.
-      // (note: technically, we'll have an extra memory copy.
-      // We'd need to add an aliasing version of unfold_backward to fix that though).
+      // unfold_backward() is not a view op, so it is safe to use here (at the cost of an extra copy).
+      // On its own it matches the autograd formula: elements of base that no window covers come out
+      // as 0, and elements covered by several windows are summed. NeverView mode sums the overlaps;
+      // ViewOrScatterInverse mode rejects them below. Restore elements that no window covers.
       TORCH_CHECK(
         !(inverse_return_mode == InverseReturnMode::ViewOrScatterInverse && size > step),
         "While executing unfold, functionalization encountered a tensor being mutated that has internal overlap. \
@@ -421,7 +422,47 @@ When using torch.compile (or running functionalization directly), this is banned
 as the behavior is not well defined. Consider cloning the tensor before mutating it, \
 or removing the mutation from your model."
           );
-      return unfold_backward(mutated_view, base.sizes(), dimension, size, step);
+      if (size == 0 || base.sym_numel().maybe_as_int() == 0) {
+        // No element was written. Keep the empty update in the graph so its gradient is defined.
+        return at::where(
+            at::zeros({}, base.options().dtype(at::kBool)),
+            mutated_view.sum(base.scalar_type()),
+            base);
+      }
+      if (base.dim() > 0) {
+        const auto dim = at::maybe_wrap_dim(dimension, base.dim());
+        const auto num_windows = mutated_view.sym_size(dim);
+        const auto dim_size = base.sym_size(dim);
+        const auto num_covered = (num_windows - 1) * std::min(size, step) + size;
+        // Only skip the mask when coverage is known without specializing a symbolic dimension.
+        if (!TORCH_STATICALLY_KNOWN_TRUE(num_covered.sym_eq(dim_size))) {
+          if (!TORCH_STATICALLY_KNOWN_TRUE(base.sym_numel().sym_ne(0))) {
+            // numel may be zero while dim_size is large, and an arange over dim_size would then
+            // allocate memory for an empty base. Scattering ones with unfold_backward builds the
+            // mask from the view, so it is empty whenever the base is. Overlapping windows use a
+            // float mask because the MPS unfold_backward kernel has no bool version.
+            const auto mask_type = size > step ? at::kFloat : at::kBool;
+            const auto mask = at::unfold_backward_symint(
+                at::ones_like(mutated_view, mask_type), base.sym_sizes(), dimension, size, step);
+            const auto scattered = at::unfold_backward_symint(mutated_view, base.sym_sizes(), dimension, size, step);
+            return at::where(mask.to(at::kBool), scattered, base);
+          }
+          const auto idx = at::arange(dim_size, base.options().dtype(at::kLong));
+          auto covered = idx.lt((num_windows - 1) * step + size);
+          if (size < step) {
+            // Disjoint windows may also leave gaps before the last window ends.
+            covered = at::logical_and(idx.remainder(step).lt(size), covered);
+          }
+          std::vector<c10::SymInt> mask_shape(base.dim(), 1);
+          mask_shape[dim] = dim_size;
+          const auto scattered = at::unfold_backward_symint(mutated_view, base.sym_sizes(), dimension, size, step);
+          const auto mask = inverse_return_mode == InverseReturnMode::NeverView
+              ? at::view_copy_symint(covered, mask_shape)
+              : covered.view_symint(mask_shape);
+          return at::where(mask, scattered, base);
+        }
+      }
+      return at::unfold_backward_symint(mutated_view, base.sym_sizes(), dimension, size, step);
     }
 }
 

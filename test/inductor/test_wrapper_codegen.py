@@ -21,7 +21,12 @@ from torch._inductor.codegen.wrapper import (
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import _record_symbolic_input_source
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import AotOnlyBuffer, IndentedBuffer, make_codegen_buffer
+from torch._inductor.utils import (
+    AotOnlyBuffer,
+    IndentedBuffer,
+    make_codegen_buffer,
+    run_and_get_code,
+)
 from torch._inductor.virtualized import V
 from torch.fx.experimental._size_hinting import ConsistentHintState
 from torch.fx.experimental.symbolic_shapes import CallMethodKey, ShapeEnv
@@ -1162,6 +1167,28 @@ int64_t s1 = arg0_1.sizes()[0];
 int64_t s0 = s1;""",
         )
         self.assertEqual(list(bound_vars), [canonical, raw])
+
+    def test_output_names_are_collected_once_for_reuse(self):
+        def compile(n):
+            def fn(x):
+                y = x
+                for _ in range(n):
+                    y = y @ x
+                return y, y @ x
+
+            get_names = GraphLowering._get_output_names
+            with mock.patch.object(
+                GraphLowering, "_get_output_names", autospec=True, side_effect=get_names
+            ) as collected:
+                x = torch.eye(4)
+                result, (code,) = run_and_get_code(torch.compile(fn), x)
+            self.assertEqual(result, fn(x))
+            return collected.call_count, code
+
+        few, code = compile(4)
+        many, longer_code = compile(16)
+        self.assertGreater(longer_code.count("# reuse"), code.count("# reuse") + 8)
+        self.assertEqual(few, many)
 
     def _new_int_array_wrapper(self):
         wrapper = CppWrapperCpu.__new__(CppWrapperCpu)

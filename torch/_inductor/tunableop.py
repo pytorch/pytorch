@@ -16,7 +16,9 @@ from __future__ import annotations
 import atexit
 import copy
 import logging
+import math
 import os
+import sys
 import threading
 import time
 from typing import Any, Literal, NamedTuple, TYPE_CHECKING
@@ -92,7 +94,10 @@ def _warn_fault_once(status: WorkerStatus, detail: str) -> None:
     kind = f"{status}:{detail}"
     report = log.debug if kind in _warned_faults else log.warning
     _warned_faults.add(kind)
-    report("TunableOp benchmark %s: %s", status, detail, exc_info=True)
+    # Only when there is one to attach: callers outside an except block would
+    # otherwise have "NoneType: None" tacked onto every message.
+    in_handler = sys.exc_info()[0] is not None
+    report("TunableOp benchmark %s: %s", status, detail, exc_info=in_handler)
 
 
 def _warn_if_env_blocks(
@@ -111,24 +116,71 @@ def _warn_if_env_blocks(
         )
 
 
+def _warn_if_caching_enabled(consequence: str) -> None:
+    """Both passes work while lowering, so a cached graph is never tuned.
+
+    The mirror of _warn_if_env_blocks: that one warns about a variable set
+    that breaks the mode, this one about a variable unset that it needs. The
+    caches are left alone deliberately -- suppressing them from here costs
+    every graph its serialized form, since an entry is what standalone_compile
+    and precompile build their artifact from. So the pass does not enforce a
+    cold cache, it asks for one, once. Only from lowering or autotune: a run
+    where every graph is a cache hit never gets here and is not warned.
+    """
+    if torch.compiler.config.force_disable_caches:
+        return
+    kind = f"caching:{consequence}"
+    if kind not in _env_warned:
+        _env_warned.add(kind)
+        log.warning(
+            "TunableOp %s for any graph served from a compile cache: a cache "
+            "hit skips lowering, which is where the pass does its work. Set "
+            "TORCHINDUCTOR_FORCE_DISABLE_CACHES=1 for a tuning run, or for "
+            "aot_compile/precompile, which reject that, a fresh "
+            "TORCHINDUCTOR_CACHE_DIR with remote caches off.",
+            consequence,
+        )
+
+
 def is_tune_mode() -> bool:
     """True while building the results file: tune GEMMs and record solutions."""
     if _mode() != "tune" or not torch.cuda.is_available():
         return False
     _warn_if_env_blocks(_TUNE_BLOCKING_ENV, "tune mode will record nothing")
+    _warn_if_caching_enabled("tune mode will record nothing")
     return True
 
 
 def is_reuse_mode() -> bool:
-    """True while consuming the results file: borrow and validate, never tune."""
+    """True while reusing the results file: borrow, validate, record, never tune.
+
+    Reads the file for donors and appends its verdicts to the same one. Only
+    a routed ExternKernelCaller.benchmark borrows, so a compile that never
+    benchmarks an aten GEMM -- max-autotune off, a single-choice or
+    deterministic exit, an autotune cache hit -- reuses nothing.
+    """
     if _mode() != "reuse" or not torch.cuda.is_available():
         return False
     _warn_if_env_blocks(_REUSE_BLOCKING_ENV, "reuse mode will not borrow or record")
+    _warn_if_caching_enabled("reuse mode will not borrow or record")
     return True
 
 
 def is_enabled() -> bool:
     return is_tune_mode() or is_reuse_mode()
+
+
+def is_tunableop_gemm(choice_name: str) -> bool:
+    """Whether an extern choice may be routed to the TunableOp worker.
+
+    Routing is the wider of the two sets: it exists to contain a hipBLASLt
+    abort or hang in the worker rather than the compile, which is worth doing
+    for every GEMM TunableOp can tune. The ladder set is narrower -- see
+    _TUNABLEOP_LADDER_CHOICES -- because rebuilding metas is not safe for all
+    of them. Matched by choice name string so a double import of the kernel
+    modules cannot break the match.
+    """
+    return choice_name in _TUNABLEOP_ROUTING_CHOICES
 
 
 class BenchmarkJob:
@@ -145,7 +197,9 @@ class BenchmarkJob:
         bmreq: Any,
         tuning: bool,
         nearest_match: bool = False,
+        record_borrowed: bool = False,
         dyn_dims_mask: tuple[bool, bool, bool, bool] | None = None,
+        measure: bool = True,
     ) -> None:
         self.bmreq = bmreq
         self.tuning = tuning
@@ -154,6 +208,46 @@ class BenchmarkJob:
         # settings it cannot be snapshotted -- the caller passes it explicitly
         # and __call__ re-enters it around the benchmark.
         self.dyn_dims_mask = dyn_dims_mask
+        self.record_borrowed = record_borrowed
+        # False for tune-only jobs (the ladder): the caller discards the time
+        # and only needs the tuning side effect, so skip the second benchmark
+        # and halve the worker cost per bucket.
+        self.measure = measure
+
+    def _warm_then_measure(self) -> float:
+        """Warm, then measure.
+
+        The first call is where TunableOp does its compile-time-only work, and
+        timing it reports that work as the kernel's cost: on a 3072x1894x242432
+        addmm aten came back at 7.45 ms and lost to a 4.71 ms triton kernel,
+        while the solution just recorded ran in 2.9 ms. Observed, not derived:
+        how the cost survives the benchmarker's own warm-up is not traced.
+        """
+        try:
+            measured = self.bmreq.benchmark()
+        except Exception:
+            # Nothing was tuned or validated, so there is no time worth
+            # reporting: measuring anyway hands the caller a timing for a
+            # kernel that was never validated, and it would be filed as "ok".
+            # Re-raised instead -- the exception crosses the pipe, submit()
+            # files an error outcome and the caller times the candidate
+            # inline, and the worker restarts in case the failure left a
+            # sticky fault (e.g. an illegal address) behind.
+            log.warning("TunableOp warm-up failed", exc_info=True)
+            raise
+        if not self.measure:
+            # Tune-only job (the ladder discards times): the warm already
+            # performed the tuning side effect; skip the second benchmark.
+            return measured
+        # Neither flag reaches the measured call: tuning would re-run FindFastest
+        # and nearest match the donor search, both compile-time-only costs this
+        # split exists to keep out of the timing. Turning borrowing off cannot
+        # change which kernel is measured -- a borrow that happened was recorded,
+        # so this call is an exact hit, and with no donor the warm ran the
+        # default too: borrowing requires recording, so a borrow was written.
+        torch.cuda.tunable.tuning_enable(False)
+        torch.cuda.tunable._nearest_match_enable(False)
+        return self.bmreq.benchmark()
 
     def __call__(self, device: int, filename: str, settings: dict[str, Any]) -> float:
         tunable = torch.cuda.tunable
@@ -166,12 +260,16 @@ class BenchmarkJob:
         tunable.enable(True)
         tunable.tuning_enable(self.tuning)
         tunable._nearest_match_enable(self.nearest_match)
+        # The nearest-match getter reads this, so without it nothing is
+        # borrowed at all: master switch of the pair, not just the write.
+        tunable._record_borrowed_enable(self.record_borrowed)
         for name, value in settings.items():
             getattr(tunable, name)(value)
         # TunableOp cannot tune under CUDA-graph capture, and benchmark_run_fn
         # captures if either flag is set. Cleared where every job passes.
         self.bmreq.benchmark_with_cudagraphs = False
         self.bmreq.config_cudagraph_benchmarking = False
+
         # Thread-local in the setting process, so it does not cross the pipe.
         mask = self.dyn_dims_mask
         try:
@@ -179,8 +277,8 @@ class BenchmarkJob:
                 with tunable.dynamic_dims_mask(
                     M=mask[0], N=mask[1], K=mask[2], BATCH=mask[3]
                 ):
-                    return self.bmreq.benchmark()
-            return self.bmreq.benchmark()
+                    return self._warm_then_measure()
+            return self._warm_then_measure()
         finally:
             # The worker outlives this job, so without this it sits idle
             # holding what the benchmark allocated. The context stays either way.
@@ -492,7 +590,7 @@ def submit(job: BenchmarkJob, timeout: float | None = None) -> Outcome:
             worker = _get_worker_locked((device, filename))
             try:
                 worker.put(stamped)
-                return Outcome(worker.get(timeout=timeout), "ok")
+                value = worker.get(timeout=timeout)
             except (TimeoutError, EOFError) as e:
                 # running is cleared only by a real pipe fault; a job that
                 # itself raises TimeoutError leaves it set and must be filed as
@@ -525,6 +623,20 @@ def submit(job: BenchmarkJob, timeout: float | None = None) -> Outcome:
     except Exception:  # lock/restart machinery itself failed
         _warn_fault_once("error", "the worker machinery failed")
         return Outcome(None, "error")
+    # inf is what a benchmark returns when it declines to run the op, and
+    # select_algorithm drops an inf candidate silently rather than reporting it.
+    # bool is an int, and True would sail through as a 1 ms timing.
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        # Through the same helper as every other fault: a worker returning
+        # garbage does it for every GEMM, not once.
+        _warn_fault_once("error", f"benchmark returned {value!r}")
+        return Outcome(None, "error")
+    return Outcome(float(value), "ok")
 
 
 # Tuned ladder BUCKETS, keyed per bucket so a run that stops part-way leaves
@@ -547,6 +659,55 @@ _pretuned_gemms = clear_on_fresh_cache(_PretunedGemms())
 # fault; more lets a reproducible hang charge the budget once per layer.
 _TUNABLEOP_MAX_BUCKET_ATTEMPTS = 2
 
+# Consecutive routed-candidate faults before routing is given up. Each fault
+# costs a forced worker kill and a cold restart, and for a hang the whole
+# autotune_tunableop_timeout as well; a worker that keeps dying is not
+# containing anything. Giving up is safe because the inline fallback runs with
+# tuning off, and tuning is the part that aborts and hangs. The ladder keeps
+# its own per-bucket memo and is unaffected. One counter for the process,
+# shared by every device's worker.
+_TUNABLEOP_MAX_ROUTING_FAULTS = 3
+
+
+class _RoutingBreaker:
+    """Consecutive routing faults, cleared by a success or a fresh cache."""
+
+    def __init__(self) -> None:
+        self.faults = 0
+
+    def cache_clear(self) -> None:
+        self.faults = 0
+
+
+_routing_breaker = clear_on_fresh_cache(_RoutingBreaker())
+
+
+def routing_is_open() -> bool:
+    """Whether a routed aten candidate should still reach the worker."""
+    return _routing_breaker.faults < _TUNABLEOP_MAX_ROUTING_FAULTS
+
+
+def note_routing_outcome(status: WorkerStatus) -> None:
+    """Count consecutive routing faults. Any success clears the run.
+
+    Not counted inside submit(): the ladder submits too, and its faults are
+    already bounded per bucket. This is only about candidates the autotuner
+    routes, which is what routing_is_open() gates.
+    """
+    if status == "ok":
+        _routing_breaker.faults = 0
+        return
+    _routing_breaker.faults += 1
+    if _routing_breaker.faults == _TUNABLEOP_MAX_ROUTING_FAULTS:
+        log.warning(
+            "TunableOp routing disabled after %d consecutive worker faults; "
+            "aten GEMMs are timed inline with tuning off until the next "
+            "fresh cache, which is the rest of this process unless caches "
+            "are disabled.",
+            _routing_breaker.faults,
+        )
+
+
 # Least budget worth giving a bucket. Below this a timeout says more about the
 # deadline than the rung, and it would kill the worker and charge a fault.
 _TUNABLEOP_MIN_BUCKET_BUDGET = 60.0
@@ -554,7 +715,7 @@ _TUNABLEOP_MIN_BUCKET_BUDGET = 60.0
 # ExternKernelChoice names the ladder covers. bias_addmm rewrites its own bias
 # (inp[0]) first, so the rebuilt meta is not what aten gets; addmm_dtype is
 # ROCm-only, hard-erroring on the CUDA cublasLt path (cuda/Blas.cpp).
-_TUNABLEOP_GEMM_CHOICES = frozenset(
+_TUNABLEOP_LADDER_CHOICES = frozenset(
     [
         "mm",
         "mm_dtype",
@@ -567,6 +728,12 @@ _TUNABLEOP_GEMM_CHOICES = frozenset(
         *(["addmm_dtype"] if torch.version.hip is not None else []),
     ]
 )
+
+# Routing adds bias_addmm: the ladder cannot rebuild its meta, but running it
+# in the worker still keeps a hipBLASLt fault out of the compile. addmm_dtype
+# stays excluded off ROCm for the same reason it is above -- routing it would
+# run it with TunableOp enabled, which is what hard-errors there.
+_TUNABLEOP_ROUTING_CHOICES = _TUNABLEOP_LADDER_CHOICES | frozenset(["bias_addmm"])
 
 # Smallest dim worth its own tuning job. Applied to the dim, not to the symbol:
 # for an expression dim the smallest symbol values already yield substantial GEMMs.
@@ -718,11 +885,13 @@ def maybe_range_pretune(winner: ExternKernelCaller) -> None:
     entries are always recorded concrete -- the mask is deliberately not carried
     into the jobs.
     """
+    # Both are guards for direct callers, tests included: queue_range_pretune
+    # already filters on them, so nothing in production reaches here with the
+    # mode off or the ladder off. What is still covered without the ladder is
+    # described on autotune_tunableop_ladder in config.py.
     if not is_tune_mode():
         return
     if not config.cuda.autotune_tunableop_ladder:
-        # Nothing submitted, not even the traced shape: only max-autotune or a
-        # later run with PYTORCH_TUNABLEOP_ENABLED covers it (see the mode doc).
         return
     # is_tune_mode() proves the host has a GPU, not that this GEMM runs on one.
     # A CPU winner carries an ExternKernelCPUBenchmarkRequest, which the CUDA
@@ -730,14 +899,15 @@ def maybe_range_pretune(winner: ExternKernelCaller) -> None:
     if winner.layout.device.type != "cuda":
         return
     choice_name = winner.choice.name
-    if choice_name not in _TUNABLEOP_GEMM_CHOICES:
+    if choice_name not in _TUNABLEOP_LADDER_CHOICES:
         return
     if winner.bmreq is None:
         return
-    # The hooks fire while lowering, before finalize() decides layouts: a still
-    # flexible operand would be tuned at placeholder strides, and TunableOp keys
-    # on ld. A recorded constraint is not this case -- _meta_at reads the strides
-    # through it. #201769 defers the ladder past finalize() instead.
+    # Reached from run_queued_pretunes, so layouts are already decided. Still
+    # flexible here means finalize() left this operand undecided, and tuning it
+    # would record placeholder strides, which TunableOp keys on through ld. A
+    # recorded constraint is not this case -- _meta_at reads the strides
+    # through it.
     layouts = [_as_buffer(n).maybe_get_layout() for n in winner.input_nodes]
     if any(lay is None or isinstance(lay, ir.FlexibleLayout) for lay in layouts):
         return
@@ -1000,7 +1170,9 @@ def maybe_range_pretune(winner: ExternKernelCaller) -> None:
         # The whole remaining budget: a slot below the 15-40s cold-start cost
         # would make the restart cold, time out and be killed again. The floor
         # above keeps a truncated rung from being charged as a fault.
-        outcome = submit(BenchmarkJob(bmreq, tuning=True), timeout=remaining)
+        outcome = submit(
+            BenchmarkJob(bmreq, tuning=True, measure=False), timeout=remaining
+        )
         # The only record of what a bucket costs when it succeeds.
         log.debug(
             "TunableOp pre-tune bucket: op=%s dim=%s size=%d/%d wall=%.2fs status=%s",
@@ -1025,3 +1197,22 @@ def maybe_range_pretune(winner: ExternKernelCaller) -> None:
                 i + 1,
                 len(bmreqs),
             )
+
+
+def queue_range_pretune(winner: ExternKernelCaller) -> None:
+    """Hold an extern winner until the graph's layouts are decided.
+
+    The select_algorithm hooks fire while lowering, before finalize() runs, so
+    an operand that is still flexible would be read at placeholder strides.
+    """
+    if is_tune_mode() and config.cuda.autotune_tunableop_ladder:
+        V.graph.pending_tunableop_ladder.append(winner)
+
+
+def run_queued_pretunes(graph: Any) -> None:
+    """Ladder the graph's queued winners, now that layouts are final."""
+    pending, graph.pending_tunableop_ladder = graph.pending_tunableop_ladder, []
+    for winner in pending:
+        # An operand still flexible here means finalize() left it undecided;
+        # maybe_range_pretune turns that away rather than guess at its strides.
+        maybe_range_pretune(winner)

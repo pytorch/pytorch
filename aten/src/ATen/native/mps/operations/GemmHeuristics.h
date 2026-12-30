@@ -1,8 +1,10 @@
 #pragma once
 
+#include <ATen/native/mps/kernels/LinearAlgebra.h>
 #include <c10/core/ScalarType.h>
 
 #include <cstdint>
+#include <optional>
 
 namespace at::native::mps {
 
@@ -32,6 +34,10 @@ struct GemvTuning {
   int t2d_kq; // t2d k-sublane count
   int t2d_wide_kq; // same for wider outputs under one gemv_t block per core
   int t2d_wide_max_k; // those take t2d only below this K, 0 to disable
+  int t2d_rows_waves; // target simdgroups per core for multi-row t2d
+  int t2d_rows_small_n_per_core; // up to this many columns per core is narrow
+  int t2d_rows_min_k; // minimum K for narrow multi-row t2d
+  int t2d_rows_wide_min_k; // minimum K for wider outputs
   int scalar_cols_k; // K at or above this uses scalar columns, 0 to disable
   int scalar_cols_cores; // from this many cores up, outputs filling every core
                          // keep vec-wide loads
@@ -44,6 +50,7 @@ struct GemvTuning {
   int nt_sk_bytes_per_core; // so do matrices of at least this many bytes per
                             // core, 0 to disable
   int nt_sk_min_k; // below this K neither splits
+  int rows_sk_min_k; // gemv_rows splits K across simdgroups from this K up
 };
 
 // The built-in mps_tuning.json with PYTORCH_MPS_TUNING_FILE merged over it,
@@ -74,12 +81,17 @@ class GemvPolicy {
       int64_t outlen,
       int64_t K,
       int64_t align) const;
+  std::optional<GemvRowsTile> pick_rows(
+      c10::ScalarType dt,
+      int64_t outlen,
+      int64_t K,
+      bool transposed) const;
 
   // Halves vec until the matrix leading dim and storage offset are aligned.
   static GemvConfig clamp_vec(GemvConfig cfg, int64_t align);
 
  private:
-  uint32_t cores_; // scales the occupancy targets with device size
+  int64_t cores_; // scales the occupancy targets with device size
 };
 
 } // namespace at::native::mps

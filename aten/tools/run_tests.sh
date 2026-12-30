@@ -40,6 +40,11 @@ run_if_exists ivalue_test
 run_if_exists cudnn_test
 run_if_exists cuda_generator_test
 run_if_exists apply_test
+# ROCm builds rename hip_* test targets to cuda_* (caffe2/CMakeLists.txt); run
+# the ROCm ApplyTest here. NVIDIA selection is unchanged. Python runs unpiped,
+# so a failing probe stops the script; only the last line of its output counts.
+is_rocm=$(cd "${CPP_TESTS_DIR}" && python -c 'import torch; print(torch.version.hip is not None)')
+if [[ "${is_rocm##*$'\n'}" == "True" ]]; then run_if_exists cuda_apply_test; fi
 run_if_exists stream_test
 run_if_exists cuda_half_test
 run_if_exists cuda_vectorized_test
@@ -64,6 +69,9 @@ for t in cuda_tunable_nearest_test hip_tunable_nearest_test; do
   PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED=0 PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED=0 \
     "${CPP_TESTS_DIR}/$t" --gtest_filter='*EnvKillSwitch*'
 done
+run_if_exists tunableop_execution_test
+run_if_exists cuda_tunableop_test
+run_if_exists cuda_tunableop_legacy_test
 
 if [ "$VALGRIND" == "ON" ]; then
   # NB: As these tests are invoked by valgrind, let's leave them for now as it's

@@ -63,29 +63,36 @@ def get_indexof(insts: list["Instruction"]) -> dict["Instruction", int]:
     return indexof
 
 
-def remove_dead_code(instructions: list["Instruction"]) -> list["Instruction"]:
-    """Dead code elimination"""
-    indexof = get_indexof(instructions)
-    live_code = set()
-
-    def find_live_code(start: int) -> None:
-        for i in range(start, len(instructions)):
+def find_live_code(
+    instructions: list["Instruction"], indexof: dict["Instruction", int], start: int
+) -> set[int]:
+    """Get the indices of the instructions that can run from index `start` on"""
+    live_code: set[int] = set()
+    # Use a worklist, since recursion fails on functions with many branches.
+    worklist = [start]
+    while worklist:
+        for i in range(worklist.pop(), len(instructions)):
             if i in live_code:
-                return
+                break
             live_code.add(i)
             inst = instructions[i]
             if inst.exn_tab_entry:
-                find_live_code(indexof[inst.exn_tab_entry.target])
+                worklist.append(indexof[inst.exn_tab_entry.target])
             if inst.opcode in JUMP_OPCODES:
                 if inst.target is None:
                     raise AssertionError(
                         f"jump instruction {inst.opname} has no target"
                     )
-                find_live_code(indexof[inst.target])
+                worklist.append(indexof[inst.target])
             if inst.opcode in TERMINAL_OPCODES:
-                return
+                break
+    return live_code
 
-    find_live_code(0)
+
+def remove_dead_code(instructions: list["Instruction"]) -> list["Instruction"]:
+    """Dead code elimination"""
+    indexof = get_indexof(instructions)
+    live_code = find_live_code(instructions, indexof, 0)
 
     # change exception table entries if start/end instructions are dead
     # assumes that exception table entries have been propagated,
@@ -167,11 +174,11 @@ def livevars_analysis(
     # Nested walks are yielded to the loop below instead of recursing, so long
     # functions with many exception-table entries stay within the recursion limit.
     def walk(state: ReadsWrites, start: int) -> Iterator[tuple[ReadsWrites, int]]:
-        if start in state.visited:
-            return
-        state.visited.add(start)
-
         for i in range(start, len(instructions)):
+            # A second visit can't add reads: must.writes only grows.
+            if i in state.visited:
+                return
+            state.visited.add(i)
             inst = instructions[i]
             if inst.opcode in HASLOCAL or inst.opcode in HASFREE:
                 if "LOAD" in inst.opname or "DELETE" in inst.opname:
@@ -222,10 +229,13 @@ class StackSize:
         self.fixed_point.value = False
 
     def offset_of(self, other: "StackSize", n: int) -> None:
-        prior = (self.low, self.high)
-        self.low = min(self.low, other.low + n)
-        self.high = max(self.high, other.high + n)
-        if (self.low, self.high) != prior:
+        low = other.low + n
+        if low < self.low:
+            self.low = low
+            self.fixed_point.value = False
+        high = other.high + n
+        if high > self.high:
+            self.high = high
             self.fixed_point.value = False
 
     def exn_tab_jump(self, depth: int) -> None:

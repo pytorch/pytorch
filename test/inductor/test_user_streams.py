@@ -38,12 +38,14 @@ from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA
 from torch.testing._internal.common_utils import (
+    get_cycles_per_ms,
     instantiate_parametrized_tests,
     skipIfXpu,
     TEST_WITH_ROCM,
     TEST_XPU,
     xfailIfNoAcceleratorTriton,
 )
+from torch.testing._internal.common_xpu import Xe2_Or_Later
 from torch.testing._internal.inductor_utils import GPU_TYPE
 
 
@@ -222,7 +224,7 @@ class TestStreamCodegen(InductorTestCase):
                 CUDADeviceOpOverrides(),
                 """\
 with torch.cuda._DeviceGuard(0):
-    torch.cuda.set_device(0)
+    torch._C._cuda_setDevice(0)
     default_stream = torch.cuda.current_stream()
     stream1 = _get_stream_by_index(3)
     with stream1:
@@ -233,7 +235,7 @@ with torch.cuda._DeviceGuard(0):
                 XPUDeviceOpOverrides(),
                 """\
 with torch.xpu._DeviceGuard(0):
-    torch.xpu.set_device(0)
+    torch._C._xpu_setDevice(0)
     default_stream = torch.xpu.current_stream()
     stream1 = _get_stream_by_index(3)
     with stream1:
@@ -260,6 +262,41 @@ with torch.xpu._DeviceGuard(0):
                     EnterCudaStreamContextLine(stream_idx=1).codegen(code)
 
                 self.assertEqual(code.getvalue(), expected)
+
+    def test_device_exchange_codegen_uses_device_ops(self):
+        for device, device_ops in (
+            ("cuda", CUDADeviceOpOverrides()),
+            ("xpu", XPUDeviceOpOverrides()),
+        ):
+            with self.subTest(device=device):
+                graph = SimpleNamespace(
+                    cpp_wrapper=False, device_ops=device_ops, device_type=device
+                )
+                code = IndentedBuffer()
+                with V.set_graph_handler(graph):
+                    EnterDeviceContextManagerWithStreamInfoLine(
+                        device_idx=0,
+                        last_seen_device_guard_index=None,
+                        prev_device_var="_prev_device_0",
+                        num_streams=1,
+                    ).codegen(code)
+                    code.writeline("body()")
+                    ExitDeviceContextManagerWithStreamInfoLine(
+                        prev_device_var="_prev_device_0"
+                    ).codegen(code)
+
+                self.assertEqual(
+                    code.getvalue(),
+                    f"""\
+_prev_device_0 = _exchange_device(0)
+try:
+    torch._C._{device}_setDevice(0)
+    default_stream = torch.{device}.current_stream()
+    body()
+finally:
+    _maybe_exchange_device(_prev_device_0)
+""",
+                )
 
     def test_subgraph_raw_stream_uses_device_ops_stream_handle(self):
         cases = [
@@ -1320,6 +1357,39 @@ class TestUserStreamCompile(InductorTestCase):
         self.assertIn("record_event", wrapper)
         self.assertIn("wait_event", wrapper)
         self.assertNotIn("buf0; del buf0", wrapper)
+
+    @unittest.skipIf(TEST_XPU and not Xe2_Or_Later, "torch.xpu._sleep is not supported")
+    def test_no_buffer_reuse_across_streams_before_wait(self):
+        """A side-stream buffer written before a wait_event must not reuse
+        memory freed on the default stream, which may still be read there."""
+        from torch._inductor.utils import run_and_get_code
+
+        s1 = device_module.Stream()
+
+        def fn(x, w, t):
+            m = x.tanh() @ w
+            e1 = device_module.Event()
+            e1.record()
+            with device_module.stream(s1):
+                u = t * 0.5
+                s1.wait_event(e1)
+                r = m + u
+                e2 = device_module.Event()
+                e2.record()
+            device_module.current_stream().wait_event(e2)
+            return r
+
+        x, w, t = (torch.randn(64, 64, device=GPU_TYPE) for _ in range(3))
+        device_module.synchronize()
+        expected = fn(x, w, t)
+        compiled_fn = torch.compile(fn)
+        result, (code,) = run_and_get_code(compiled_fn, x, w, t)
+        self.assertEqual(result, expected)
+        # u must not take over buf0 (x.tanh()), which the default stream frees
+        self.assertNotIn("= buf0; del buf0", _extract_wrapper_body(code))
+        # Let s1 run ahead of the default stream so a shared buffer corrupts r.
+        device_module._sleep(int(100 * get_cycles_per_ms(GPU_TYPE)))
+        self.assertEqual(compiled_fn(x, w, t), expected)
 
     def test_stream_record_wait_event_not_dropped(self):
         """stream.record_event() and stream.wait_event() must survive compilation."""

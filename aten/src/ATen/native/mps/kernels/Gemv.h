@@ -1,8 +1,9 @@
-// Rank-1 GEMV kernels (M==1 xor N==1): gemv_t (output along matrix columns,
+// GEMV kernels. Rank-1 (M==1 xor N==1): gemv_t (output along matrix columns,
 // simdgroups split K), gemv_t2d (gemv_t with a 2D lane layout and 16-byte
 // loads), gemv_nt (one simdgroup per output row) and gemv_nt_sk (one output
 // row per threadgroup, simdgroups split K), each instantiated over the
-// MB_GEMV_* config matrix for float/half/bfloat.
+// MB_GEMV_* config matrix for float/half/bfloat. gemv_rows runs 2 to
+// kGemvRowsMax rows of x @ W.t(). gemv_t2d can share W across these rows for x @ W.
 #pragma once
 
 template <typename DT, int VEC, bool XC, typename IDX>
@@ -162,7 +163,7 @@ kernel void gemv_t(device const DT* B [[buffer(0)]],
 // lane loading a full 16-byte vector: up to 8x fewer/wider loads, which holds
 // up under reduced GPU clocks. Requires ld and offset VEC-aligned (host
 // checks).
-template <typename DT, int NSIMD, int KQ, GemmEpilogue EPI, typename IDX = int>
+template <typename DT, int NSIMD, int KQ, GemmEpilogue EPI, typename ACC_T, typename IDX = int>
 kernel void gemv_t2d(device const DT* B [[buffer(0)]],
                      device const DT* x [[buffer(1)]],
                      device DT* y [[buffer(2)]],
@@ -172,13 +173,25 @@ kernel void gemv_t2d(device const DT* B [[buffer(0)]],
                      uint3 tgid [[threadgroup_position_in_grid]],
                      uint sgid [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
-  using ACC_T = ::c10::metal::opmath_t<DT>;
-  constexpr int VEC = 16 / sizeof(DT);
-  constexpr int C = 32 / KQ;
+  // Accumulate one dot product per row from the same vector load of B.
+  constexpr int rows = sizeof(ACC_T) / sizeof(float);
+  // Three rows share the four-row kernel.
+  const int count = rows == kGemvRowsMax ? int(gP.rows) : rows;
+  const auto load = [&](IDX k) {
+    ACC_T values;
+    auto xk = reinterpret_cast<thread float*>(&values);
+#pragma unroll
+    for (int r = 0; r < rows; ++r) {
+      xk[r] = x[k * IDX(gP.xs) + min(r, count - 1) * IDX(gP.x_ld)];
+    }
+    return values;
+  };
+  constexpr int VEC = kGemvWideLoadBytes / sizeof(DT);
+  constexpr int C = ::c10::metal::simdgroup_size / KQ;
   constexpr int BLOCK_N = C * VEC;
   using Vec = ::c10::metal::aligned_vector<DT, VEC>;
   threadgroup ACC_T partials[NSIMD][BLOCK_N + 1];
-  const IDX gN = IDX(gP.n), gK = IDX(gP.K), gLdb = IDX(gP.ld), gXs = IDX(gP.xs);
+  const IDX gN = IDX(gP.n), gK = IDX(gP.K), gLdb = IDX(gP.ld);
   const IDX col0 = IDX(tgid.x) * BLOCK_N;
   const int kq = int(lane) / C;
   const int cl = int(lane) % C;
@@ -192,27 +205,10 @@ kernel void gemv_t2d(device const DT* B [[buffer(0)]],
     acc[i] = (ACC_T)0;
   }
   if ((n0 + VEC) <= gN) {
-    IDX k = k_start + kq;
-    for (; k + 3 * KQ < k_end; k += 4 * KQ) {
-      Vec b0 = *((const device Vec*)(&B[(k + 0 * KQ) * gLdb + n0]));
-      Vec b1 = *((const device Vec*)(&B[(k + 1 * KQ) * gLdb + n0]));
-      Vec b2 = *((const device Vec*)(&B[(k + 2 * KQ) * gLdb + n0]));
-      Vec b3 = *((const device Vec*)(&B[(k + 3 * KQ) * gLdb + n0]));
-      ACC_T x0 = (ACC_T)x[(k + 0 * KQ) * gXs];
-      ACC_T x1 = (ACC_T)x[(k + 1 * KQ) * gXs];
-      ACC_T x2 = (ACC_T)x[(k + 2 * KQ) * gXs];
-      ACC_T x3 = (ACC_T)x[(k + 3 * KQ) * gXs];
-#pragma unroll
-      for (int i = 0; i < VEC; ++i) {
-        acc[i] += (ACC_T)b0.v[i] * x0;
-        acc[i] += (ACC_T)b1.v[i] * x1;
-        acc[i] += (ACC_T)b2.v[i] * x2;
-        acc[i] += (ACC_T)b3.v[i] * x3;
-      }
-    }
-    for (; k < k_end; k += KQ) {
+#pragma unroll 4
+    for (IDX k = k_start + kq; k < k_end; k += KQ) {
       Vec bv = *((const device Vec*)(&B[k * gLdb + n0]));
-      ACC_T xk = (ACC_T)x[k * gXs];
+      ACC_T xk = load(k);
 #pragma unroll
       for (int i = 0; i < VEC; ++i) {
         acc[i] += (ACC_T)bv.v[i] * xk;
@@ -220,7 +216,7 @@ kernel void gemv_t2d(device const DT* B [[buffer(0)]],
     }
   } else {
     for (IDX k = k_start + kq; k < k_end; k += KQ) {
-      ACC_T xk = (ACC_T)x[k * gXs];
+      ACC_T xk = load(k);
 #pragma unroll
       for (int i = 0; i < VEC; ++i) {
         IDX n = n0 + i;
@@ -244,14 +240,20 @@ kernel void gemv_t2d(device const DT* B [[buffer(0)]],
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const ACC_T alpha = alpha_beta[0];
-  const ACC_T beta = alpha_beta[1];
+  const float alpha = alpha_beta[0], beta = alpha_beta[1];
   for (int cc = int(sgid); cc < BLOCK_N; cc += NSIMD) {
     ACC_T v = int(lane) < NSIMD ? partials[lane][cc] : (ACC_T)0;
     v = simd_sum(v);
     const IDX n = col0 + cc;
     if (lane == 0 && n < gN) {
-      y[n] = apply_epilogue<EPI, DT, ACC_T>(v, IDX(0), n, bias, IDX(gP.bias_r), IDX(gP.bias_c), alpha, beta);
+      const auto dots = reinterpret_cast<thread const float*>(&v);
+#pragma unroll
+      for (int r = 0; r < rows; ++r) {
+        if (r < count) {
+          y[r * gP.y_ld + n] =
+              apply_epilogue<EPI, DT>(dots[r], r, n, bias, IDX(gP.bias_r), IDX(gP.bias_c), alpha, beta);
+        }
+      }
     }
   }
 }
@@ -375,6 +377,107 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
   }
 }
 
+// y[t] = A @ x[t] for up to RN rows x[t]: A is (N, K) row-major, rows of A
+// and of x 16-byte aligned. Each threadgroup owns kGemvRowsCols rows of A,
+// split over K by NSIMD simdgroups.
+template <typename DT, int NSIMD, int RN, GemmEpilogue EPI>
+kernel void gemv_rows(device const DT* A [[buffer(0)]],
+                      device const DT* x [[buffer(1)]],
+                      device DT* y [[buffer(2)]],
+                      constant GemvDims& gP [[buffer(3)]],
+                      device const DT* bias [[buffer(4)]],
+                      constant ::c10::metal::array<float, 2>& alpha_beta [[buffer(5)]],
+                      uint3 tgid [[threadgroup_position_in_grid]],
+                      uint sgid [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+  using ACC_T = ::c10::metal::opmath_t<DT>;
+  constexpr int VEC = kGemvWideLoadBytes / sizeof(DT);
+  constexpr int cols = kGemvRowsCols;
+  constexpr int k_stride = int(::c10::metal::simdgroup_size) * VEC;
+  using Vec = ::c10::metal::aligned_vector<DT, VEC>;
+  const int gN = int(gP.n), gK = int(gP.K), gLda = int(gP.ld), gRows = int(gP.rows);
+  const int n0 = int(tgid.x) * cols;
+  const device DT* arow[cols];
+#pragma unroll
+  for (int c = 0; c < cols; ++c) {
+    arow[c] = A + min(n0 + c, gN - 1) * gLda;
+  }
+  const device DT* xrow[RN];
+#pragma unroll
+  for (int t = 0; t < RN; ++t) {
+    xrow[t] = x + min(t, gRows - 1) * int(gP.x_ld);
+  }
+  ACC_T acc[RN][cols];
+#pragma unroll
+  for (int t = 0; t < RN; ++t) {
+#pragma unroll
+    for (int c = 0; c < cols; ++c) {
+      acc[t][c] = (ACC_T)0;
+    }
+  }
+  const bool split = gK <= kGemvRowsSplitBytes / int(sizeof(DT));
+  const int k_per_simd = split ? ::c10::metal::ceil_div(gK / VEC, NSIMD) * VEC : k_stride;
+  const int k_lo = int(sgid) * k_per_simd, k_hi = split ? min(gK, k_lo + k_per_simd) : gK;
+  for (int k = k_lo + int(lane) * VEC; k + VEC <= k_hi; k += split ? k_stride : NSIMD * k_stride) {
+    Vec xv[RN];
+#pragma unroll
+    for (int t = 0; t < RN; ++t) {
+      xv[t] = load_x<DT, VEC, true>(xrow[t], k, 1);
+    }
+#pragma unroll
+    for (int c = 0; c < cols; ++c) {
+      const Vec av = load_matrix<DT, VEC, false>(arow[c], k, 1);
+#pragma unroll
+      for (int t = 0; t < RN; ++t) {
+#pragma unroll
+        for (int i = 0; i < VEC; ++i) {
+          acc[t][c] += (ACC_T)av.v[i] * (ACC_T)xv[t].v[i];
+        }
+      }
+    }
+  }
+  if (sgid == NSIMD - 1 && lane == 0) {
+    for (int k = (gK / VEC) * VEC; k < gK; ++k) {
+#pragma unroll
+      for (int c = 0; c < cols; ++c) {
+        const ACC_T av = (ACC_T)arow[c][k];
+#pragma unroll
+        for (int t = 0; t < RN; ++t) {
+          acc[t][c] += av * (ACC_T)xrow[t][k];
+        }
+      }
+    }
+  }
+  threadgroup ACC_T partials[NSIMD][RN][cols];
+#pragma unroll
+  for (int t = 0; t < RN; ++t) {
+#pragma unroll
+    for (int c = 0; c < cols; ++c) {
+      const ACC_T s = simd_sum(acc[t][c]);
+      if (lane == 0) {
+        partials[sgid][t][c] = s;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sgid != 0) {
+    return;
+  }
+  for (int idx = int(lane); idx < RN * cols; idx += int(::c10::metal::simdgroup_size)) {
+    const int t = idx / cols, c = idx % cols, n = n0 + c;
+    if (n >= gN || t >= gRows) {
+      continue;
+    }
+    ACC_T s = (ACC_T)0;
+#pragma unroll
+    for (int g = 0; g < NSIMD; ++g) {
+      s += partials[g][t][c];
+    }
+    y[t * int(gP.y_ld) + n] =
+        apply_epilogue<EPI, DT, ACC_T>(s, t, n, bias, int(gP.bias_r), int(gP.bias_c), alpha_beta[0], alpha_beta[1]);
+  }
+}
+
 // Explicit instantiations (host_name = dispatch key): exactly the configs the
 // GemvPolicy can emit, closed under clamp_vec (vec halved when the matrix is
 // not vec-aligned) and the T2D/NtSk->Standard misalignment fallbacks.
@@ -395,20 +498,20 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
   MB_GEMV_T(DT, NSIMD, VEC, none, None, "_strided", true) \
   MB_GEMV_T(DT, NSIMD, VEC, ab, Bias, "_strided", true)
 
-#define MB_GEMV_T2D(DT, NSIMD, KQ, EN, EV)                                                       \
-  template [[host_name("gemv_t2d_" #DT "_" #NSIMD "_" #KQ "_" #EN)]]                             \
-  kernel void gemv_t2d<DT, NSIMD, KQ, GemmEpilogue::EV>(device const DT*,                        \
-                                                        device const DT*,                        \
-                                                        device DT*,                              \
-                                                        constant GemvDims&,                      \
-                                                        device const DT*,                        \
-                                                        constant ::c10::metal::array<float, 2>&, \
-                                                        uint3,                                   \
-                                                        uint,                                    \
-                                                        uint);
-#define MB_GEMV_T2D_E(DT, NSIMD, KQ)     \
-  MB_GEMV_T2D(DT, NSIMD, KQ, none, None) \
-  MB_GEMV_T2D(DT, NSIMD, KQ, ab, Bias)
+#define MB_GEMV_T2D(DT, NSIMD, KQ, ACC, EN, EV, SUFFIX)                    \
+  template[[host_name("gemv_t2d_" #DT "_" #NSIMD "_" #KQ "_" #EN SUFFIX)]] \
+      [[kernel]] decltype(gemv_t2d<DT, NSIMD, KQ, GemmEpilogue::EV, ACC>)  \
+          gemv_t2d<DT, NSIMD, KQ, GemmEpilogue::EV, ACC>;
+#define MB_GEMV_T2D_ACC(DT, NSIMD, KQ, ACC, SUFFIX)   \
+  MB_GEMV_T2D(DT, NSIMD, KQ, ACC, none, None, SUFFIX) \
+  MB_GEMV_T2D(DT, NSIMD, KQ, ACC, ab, Bias, SUFFIX)
+#define MB_GEMV_T2D_E(DT, NSIMD, KQ) MB_GEMV_T2D_ACC(DT, NSIMD, KQ, float, "")
+#define MB_GEMV_T2D_ROWS(DT, I, NSIMD, KQ)                                                                        \
+  static_assert(kGemvT2dTiles[I].nsimd == NSIMD &&                                                                \
+                    kGemvT2dTiles[I].cols * KQ * sizeof(DT) == ::c10::metal::simdgroup_size * kGemvWideLoadBytes, \
+                "update the multi-row gemv_t2d instantiations");                                                  \
+  MB_GEMV_T2D_ACC(DT, NSIMD, KQ, float2, "_r2")                                                                   \
+  MB_GEMV_T2D_ACC(DT, NSIMD, KQ, float4, "_r4")
 
 #define MB_GEMV_NT(DT, NSIMD, VEC, EN, EV, XN, XV, SN, SV)                                   \
   template[[host_name("gemv_nt_" #DT "_" #NSIMD "_" #VEC "_" #EN "_" #XN SN)]] kernel void   \
@@ -492,6 +595,44 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
 MB_GEMV_FLOAT(float)
 MB_GEMV_LP(half)
 MB_GEMV_LP(bfloat)
+
+static_assert(sizeof(kGemvT2dTiles) / sizeof(kGemvT2dTiles[0]) == 3, "update the multi-row gemv_t2d tiles");
+#define MB_GEMV_T2D_ROWS_DT(DT, KQ0, KQ1, KQ2) \
+  MB_GEMV_T2D_ROWS(DT, 0, 16, KQ0)             \
+  MB_GEMV_T2D_ROWS(DT, 1, 16, KQ1)             \
+  MB_GEMV_T2D_ROWS(DT, 2, 8, KQ2)
+
+MB_GEMV_T2D_ROWS_DT(float, 4, 2, 1)
+MB_GEMV_T2D_ROWS_DT(half, 8, 4, 2)
+MB_GEMV_T2D_ROWS_DT(bfloat, 8, 4, 2)
+
+#define MB_GEMV_ROWS(DT, NSIMD, RN, EN, EV)                                           \
+  template [[host_name("gemv_rows_" #DT "_" #NSIMD "_" #RN "_" #EN)]] kernel void     \
+  gemv_rows<DT, NSIMD, RN, GemmEpilogue::EV>(device const DT*,                        \
+                                             device const DT*,                        \
+                                             device DT*,                              \
+                                             constant GemvDims&,                      \
+                                             device const DT*,                        \
+                                             constant ::c10::metal::array<float, 2>&, \
+                                             uint3,                                   \
+                                             uint,                                    \
+                                             uint);
+
+#define MB_GEMV_ROWS_E(DT, NSIMD, RN)     \
+  MB_GEMV_ROWS(DT, NSIMD, RN, none, None) \
+  MB_GEMV_ROWS(DT, NSIMD, RN, ab, Bias)
+// Row counts round up to a power of two, K whole or split across
+// kGemvRowsSimdgroups.
+#define MB_GEMV_ROWS_DT(DT) \
+  MB_GEMV_ROWS_E(DT, 1, 2)  \
+  MB_GEMV_ROWS_E(DT, 1, 4)  \
+  MB_GEMV_ROWS_E(DT, 4, 2)  \
+  MB_GEMV_ROWS_E(DT, 4, 4)
+static_assert(kGemvRowsMax == 4 && kGemvRowsSimdgroups == 4, "update the gemv_rows instantiations");
+
+MB_GEMV_ROWS_DT(float)
+MB_GEMV_ROWS_DT(half)
+MB_GEMV_ROWS_DT(bfloat)
 
 // 64-bit-index variants for operands whose element offsets overflow int32
 // (matrix numel > 2^31, or huge view strides). Such matrices are DRAM-bound,
