@@ -2559,6 +2559,9 @@ Tensor& index_select_out_cuda(
   TORCH_CHECK(
       at::cuda::check_device({out, self, index}),
       "Input, output and indices must be on the current device");
+  if (isPackedShellFloatType(self.scalar_type())) {
+    return index_select_out_as_bytes(self, dim, index, out);
+  }
   at::assert_no_internal_overlap(out);
   at::assert_no_overlap(out, self);
   at::assert_no_overlap(out, index);

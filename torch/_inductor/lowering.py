@@ -3171,6 +3171,10 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
         # dynamic reshapes) can still emit a copy kernel.
         return True
 
+    if t.dtype == torch.float4_e2m1fn_x2 and t.device.type == "cpu":
+        # Triton and MPS store fp4x2 as uint8 bytes; C++ has no fp4x2 type.
+        return True
+
     if t.dtype in (torch.float8_e8m0fnu, torch.float8_e5m3fnu):
         if not node:
             return True
