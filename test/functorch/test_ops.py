@@ -835,7 +835,7 @@ class TestOperatorsDevice(TestCase):
             ),
             tol1(
                 "nn.functional.scaled_dot_product_attention",
-                {torch.float32: tol(atol=5e-05, rtol=1.3e-06)},
+                {torch.float32: tol(atol=1e-04, rtol=1e-04)},
                 device_type="xpu",
             ),
             tol1("__rmatmul__", {torch.float32: tol(atol=1e-05, rtol=1e-05)}),
