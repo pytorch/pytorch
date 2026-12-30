@@ -455,6 +455,7 @@ class GraphLowering(torch.fx.Interpreter):
         self.const_module = const_module
         self.inputs_to_check = inputs_to_check
         self._defers_input_alignment = False
+        self.input_alignment_to_preserve = OrderedSet[str]()
 
         self.extra_traceback = False  # we do our own error wrapping
         if shape_env is None:
@@ -1028,6 +1029,56 @@ class GraphLowering(torch.fx.Interpreter):
         if self.name is not None:
             return f"{self.name}_{name}"
         return name
+
+    def preserve_input_alignment(
+        self,
+        storage_names: Iterable[str],
+        reason: str = "strict CUDA kernels require original input pointer alignment",
+    ) -> None:
+        storage_names = OrderedSet(storage_names)
+        input_names = OrderedSet[str]()
+        # Dtype-changing views can be aliasing fallback buffers.
+        pending = list(storage_names)
+        while pending:
+            name = pending.pop()
+            if name in self.graph_inputs:
+                input_names.add(name)
+            else:
+                buffer = self.get_buffer(name)
+                if isinstance(buffer, ir.Buffer):
+                    for alias in buffer.get_inputs_that_alias_output():
+                        if alias not in storage_names:
+                            storage_names.add(alias)
+                            pending.append(alias)
+        if input_names:
+            self.input_alignment_to_preserve.update(input_names)
+            # Neither codegen nor runtime may realign these backing input pointers.
+            self.unaligned_buffers.update(storage_names)
+            if self.inputs_to_check:
+                self.inputs_to_check = [
+                    idx
+                    for idx in self.inputs_to_check
+                    # Later placeholders may not have registered their names yet.
+                    if idx >= len(self.graph_input_names)
+                    or self.graph_input_names[idx] not in input_names
+                ]
+            # CUDA graph input copies would move these inputs to new storage.
+            self.disable_cudagraphs_reason = reason
+
+    def preserve_subgraph_input_alignment(
+        self, subgraph: GraphLowering, operands: Sequence[ir.IRNode]
+    ) -> OrderedSet[str]:
+        if not subgraph.input_alignment_to_preserve:
+            return OrderedSet()
+        placeholders = subgraph.graph.find_nodes(op="placeholder")
+        storage_names = OrderedSet(
+            operand.get_name()
+            for node, operand in zip(placeholders, operands)
+            if subgraph.qualify_name(node.target)
+            in subgraph.input_alignment_to_preserve
+        )
+        self.preserve_input_alignment(storage_names)
+        return storage_names
 
     def make_subgraph(
         self,
