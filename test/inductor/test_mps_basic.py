@@ -493,8 +493,9 @@ class MPSBasicTests(TestCase):
             divisor = (i / 8 + (2**31 - 8)).long()
             return (
                 x[indices // 10],
-                values // 10,
-                indices // (2**32 + 1),
+                values // 3,  # Only the indices are bounded.
+                indices // (2**32 + 1),  # Narrowing would turn the divisor into 1.
+                indices // -3,  # Unsigned division would round incorrectly.
                 indices[:8] // divisor,
             )
 
@@ -502,7 +503,9 @@ class MPSBasicTests(TestCase):
         with contextlib.nullcontext() if use_32bit else force_grid_stride():
             out, (code,) = run_and_get_code(torch.compile(fn, dynamic=True), x)
         self.assertEqual(out, fn(x))
-        self.assertEqual(code.count("floor_divide(int("), int(use_32bit))
+        self.assertEqual(code.count("long(uint("), int(use_32bit))
+        if use_32bit:
+            FileCheck().check(" = 10;").check_next(" = long(uint(").run(code)
 
     def test_sort_index_floordiv_cat(self):
         def fn(x):
@@ -510,7 +513,22 @@ class MPSBasicTests(TestCase):
             return torch.cat((indices // 10, values // 10))
 
         x = torch.arange(16, device=self.device) + 2**40
-        self.assertEqual(torch.compile(fn, fullgraph=True)(x), fn(x))
+        out, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        self.assertEqual(out, fn(x))
+        self.assertEqual(code.count("kernel void "), 1)
+        self.assertEqual(code.count("long(uint("), 1)
+
+    def test_sort_index_floordiv_mutated(self):
+        def fn(x, idx):
+            indices = x.sort().indices
+            indices[idx] = 2**40
+            return indices // 10
+
+        x = torch.arange(16, device=self.device)
+        idx = torch.tensor([0], device=self.device)
+        out, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x, idx)
+        self.assertEqual(out, fn(x, idx))
+        self.assertNotIn("long(uint(", code)
 
     def test_argmax_bf16(self):
         def fn(x):
@@ -697,6 +715,16 @@ class MPSBasicTests(TestCase):
 @instantiate_parametrized_tests
 class MPSBasicTestsAOTI(TestCase):
     hw_classification = HardwareClassification.MPS
+
+    def test_sort_index_floordiv_unbounded(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x.sort().indices[:8] // 10
+
+        x = torch.arange(64, 0, -1, device="mps")
+        shapes = ({0: torch.export.Dim("n", min=9)},)
+        _, code = run_and_get_cpp_code(self.check_model, M(), (x,), shapes)
+        self.assertIn(" = c10::metal::floor_divide(", code)
 
     @parametrize("over_cap", [False, True])
     def test_many_buffer_args(self, over_cap):

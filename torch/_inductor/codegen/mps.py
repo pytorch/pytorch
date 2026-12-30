@@ -228,6 +228,21 @@ class MetalExprPrinter(ExprPrinter_):
         return f"{c} ? {p} : {q}"
 
 
+# Note [MPS sort index division]
+# In JIT kernels, SIMDScheduling.can_use_32bit_indexing guards the full sort
+# output's storage size, even when we only read a slice. Unmodified sort
+# indices therefore fit in int32. AOTI can rely on unguarded size hints.
+# Track the load and literal on the values themselves. Masked branches reuse
+# temporary names, and inferred bounds can miss rounding in computed divisors.
+class MetalCSEVariable(CSEVariable):
+    is_bounded_sort_index: bool = False
+    int_literal: int | None = None
+
+    def update_on_args(self, name: str, args: Any, kwargs: Any) -> None:
+        if name == "constant" and isinstance(args[0], int):
+            self.int_literal = args[0]
+
+
 class MetalOverrides(OpOverrides):
     """Implements Metal-specific overrides for ops. Base class emits Python-friendly overrides."""
 
@@ -484,16 +499,15 @@ class MetalOverrides(OpOverrides):
         return f"metal::precise::acosh({x})"
 
     @staticmethod
-    def floordiv(a: CSEVariable, b: CSEVariable) -> str:
-        # Masked branches reuse temporary names, so compare CSE variables by identity.
-        # Require a literal divisor. Inferred bounds can miss rounding in computed values.
+    def floordiv(a: MetalCSEVariable, b: MetalCSEVariable) -> str:
+        # Both operands are integers. See Note [MPS sort index division].
+        divisor = b.int_literal
         if (
-            V.kernel.sort_indices.get(a.name) is a
-            and b.bounds.is_singleton()
-            and 0 < b.bounds.lower <= torch.iinfo(torch.int32).max
-            and V.kernel.cse.try_get(str(b.bounds.lower)) is b
+            a.is_bounded_sort_index
+            and divisor is not None
+            and 0 < divisor <= torch.iinfo(torch.int32).max
         ):
-            return f"long(c10::metal::floor_divide(int({a}), int({b})))"
+            return f"long(uint({a}) / uint({b}))"
         return f"c10::metal::floor_divide({a}, {b})"
 
     @staticmethod
@@ -677,7 +691,7 @@ MetalOverrides._initialize_pointwise_overrides("mps")
 MetalOverrides._initialize_special_ops()
 
 
-class MetalKernel(SIMDKernel):
+class MetalKernel(SIMDKernel[MetalCSEVariable]):
     """Implement Metal codegen based on the SIMDKernel abstraction"""
 
     overrides = MetalOverrides  # type: ignore[assignment]
@@ -712,7 +726,6 @@ class MetalKernel(SIMDKernel):
         super().__init__(tiling, **kwargs)
         self.headers = OrderedSet(["utils"])
         self.acc_var_ids = itertools.count()
-        self.sort_indices: dict[str, CSEVariable] = {}
         # Reductions shorter than a simdgroup run serially, in one thread per output
         rnumel = self.features.reduction_numel
         if isinstance(rnumel, sympy.Integer) and rnumel < self.simd_group_size:
@@ -720,6 +733,9 @@ class MetalKernel(SIMDKernel):
 
     def dtype_to_str(self, dtype: torch.dtype) -> str:
         return DTYPE_TO_METAL[dtype]
+
+    def create_cse_var(self, *args: Any, **kwargs: Any) -> MetalCSEVariable:
+        return MetalCSEVariable(*args, **kwargs)
 
     def load(self, name: str, index: sympy.Expr) -> CSEVariable:
         """Codegen a load from an InputBuffer"""
@@ -736,17 +752,16 @@ class MetalKernel(SIMDKernel):
             line = f"{cast}<float>({line})"
             dtype = torch.float32
         value = self.cse.generate(self.loads, line, dtype=dtype)
-        if dtype == torch.int64 and self.index_dtype == "int":
+        # See Note [MPS sort index division].
+        if dtype == torch.int64 and self.index_dtype == "int" and not V.aot_compilation:
             buf = V.graph.try_get_buffer(name)
-            if (
+            value.is_bounded_sort_index = (
                 isinstance(buf, ir.MultiOutput)
                 and buf.indices == [(tuple, 1)]
+                and name not in V.graph.mutated_buffers
                 and isinstance(buf.inputs[0], ir.FallbackKernel)
                 and buf.inputs[0].op_overload == torch.ops.aten.sort.stable
-                and name not in V.graph.mutated_buffers
-            ):
-                # Sort indices are bounded by the length of the guarded sort output.
-                self.sort_indices[value.name] = value
+            )
         return value
 
     def store(
@@ -852,7 +867,10 @@ class MetalKernel(SIMDKernel):
         def _unwrap_helper(res3: CSEVariable) -> tuple[CSEVariable, ...]:
             # Unwraps vec3 dtype into individual components
             return OpsWrapper._unwrap(
-                [CSEVariable(f"{res3}.{t}", res3.bounds, res3.dtype) for t in "xyz"]
+                [
+                    self.create_cse_var(f"{res3}.{t}", res3.bounds, res3.dtype)
+                    for t in "xyz"
+                ]
             )
 
         # Establish reduction buffer size and index expression
