@@ -8,8 +8,8 @@ modeled, and repeated imports in one scope are not flow-tracked. Calls to factor
 methods and dynamic callees are outside this rule's scope. An exact VT may also
 construct itself in its own static or class method named ``create``.
 
-Also check all Python files under torch if there are no filenames, or if one of
-them can change the inventory or this rule and so affect unchanged callers.
+With no filenames, check all Python files under torch so inventory changes also
+check unchanged callers.
 
 An exact class-definition ``# noqa: RVT001`` permits that class,
 without permitting subclasses. Individual calls may use the same directive on
@@ -176,8 +176,6 @@ def _canonical(name: str | None, aliases: dict[str, str]) -> str | None:
 
 def _noqa_comments(source: str) -> dict[int, tokenize.TokenInfo]:
     comments = {}
-    if NOQA_CODE not in source:
-        return comments
     for token in tokenize.generate_tokens(io.StringIO(source).readline):
         if token.type != tokenize.COMMENT:
             continue
@@ -217,13 +215,14 @@ def _discover_variable_tracker_classes(
         source = filename.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(filename))
         module = _module_name(filename, variables_dir)
-        nodes = list(ast.walk(tree))
         parents = {
-            child: node for node in nodes for child in ast.iter_child_nodes(node)
+            child: node
+            for node in ast.walk(tree)
+            for child in ast.iter_child_nodes(node)
         }
         scopes: dict[ast.AST, dict[str, str | None]] = {
             node: _imports(node, module, filename.stem == "__init__")
-            for node in nodes
+            for node in ast.walk(tree)
             if isinstance(node, _SCOPES)
         }
         for name, target in scopes[tree].items():
@@ -232,7 +231,7 @@ def _discover_variable_tracker_classes(
                 aliases[qualified] = target
         comments = _noqa_comments(source)
         lines = source.splitlines()
-        for node in nodes:
+        for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 bases = [
                     base.value if isinstance(base, ast.Subscript) else base
@@ -333,24 +332,25 @@ def check_file(
     except SyntaxError as error:
         return [_syntax_error(error)]
     module = _module_name(path, inventory.variables_dir)
-    nodes = list(ast.walk(tree))
-    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
     scopes: dict[ast.AST, dict[str, str | None]] = {
         node: _imports(node, module, path.stem == "__init__")
-        for node in nodes
+        for node in ast.walk(tree)
         if isinstance(node, _SCOPES)
     }
     comments = _noqa_comments(source)
     lines = source.splitlines()
     call_comments = comments.copy()
-    for node in nodes:
+    for node in ast.walk(tree):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             while (
                 line := _definition_noqa_line(node, call_comments, lines)
             ) is not None:
                 del call_comments[line]
     messages = []
-    for node in nodes:
+    for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         target = _canonical(_resolve(node.func, parents, scopes), inventory.aliases)
@@ -388,15 +388,11 @@ def main(argv: list[str] | None = None) -> None:
     except SyntaxError as error:
         print(json.dumps(_syntax_error(error)._asdict()), flush=True)
         return
-    filenames = args.filenames
-    if not filenames or any(
-        path == Path(__file__).resolve() or path.is_relative_to(inventory.variables_dir)
-        for path in (Path(filename).resolve() for filename in filenames)
-    ):
-        torch_files = inventory.variables_dir.parents[1].rglob("*.py")
-        filenames = sorted({*map(str, torch_files), *filenames})
+    filenames = args.filenames or sorted(
+        inventory.variables_dir.parents[1].rglob("*.py")
+    )
     for filename in filenames:
-        for message in check_file(filename, inventory):
+        for message in check_file(str(filename), inventory):
             print(json.dumps(message._asdict()), flush=True)
 
 

@@ -28,9 +28,6 @@ FORBIDDEN_WORDS = {
 
 MAX_FILE_SIZE: int = 1024 * 1024 * 1024  # 1GB in bytes
 
-# Loading codespell and its dictionaries takes far longer than checking a file.
-BATCH_SIZE: int = 100
-
 
 class LintSeverity(str, Enum):
     ERROR = "error"
@@ -76,7 +73,7 @@ def format_error_message(
     )
 
 
-def run_codespell(paths: list[Path]) -> str:
+def run_codespell(path: Path) -> str:
     try:
         return subprocess.check_output(
             [
@@ -85,7 +82,7 @@ def run_codespell(paths: list[Path]) -> str:
                 "codespell_lib",
                 "--ignore-words",
                 str(DICTIONARY),
-                *map(str, paths),
+                str(path),
             ],
             stderr=subprocess.STDOUT,
             text=True,
@@ -139,25 +136,10 @@ def check_file(filename: str) -> list[LintMessage]:
         ]
 
     try:
-        run_codespell([path])
+        run_codespell(path)
     except Exception as err:
         return [format_error_message(filename, err)]
     return []
-
-
-def check_files(filenames: list[str]) -> list[LintMessage]:
-    if len(filenames) == 1:
-        return check_file(filenames[0])
-    paths = [Path(filename).absolute() for filename in filenames]
-    try:
-        if all(os.path.getsize(path) <= MAX_FILE_SIZE for path in paths):
-            run_codespell(paths)
-            return []
-    except Exception as err:
-        logging.debug("Bisecting a batch: %s", err)
-    # Bisect to get one message per file.
-    middle = len(filenames) // 2
-    return check_files(filenames[:middle]) + check_files(filenames[middle:])
 
 
 def check_dictionary(filename: str) -> list[LintMessage]:
@@ -233,11 +215,7 @@ def main() -> None:
     with concurrent.futures.ProcessPoolExecutor(
         max_workers=num_workers,
     ) as executor:
-        batches = [
-            args.filenames[i : i + BATCH_SIZE]
-            for i in range(0, len(args.filenames), BATCH_SIZE)
-        ]
-        futures = {executor.submit(check_files, x): ", ".join(x) for x in batches}
+        futures = {executor.submit(check_file, x): x for x in args.filenames}
         futures[executor.submit(check_dictionary, str(DICTIONARY))] = str(DICTIONARY)
         for future in concurrent.futures.as_completed(futures):
             try:
