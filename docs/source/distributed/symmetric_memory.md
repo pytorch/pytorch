@@ -96,11 +96,13 @@ replicated row scales and uses the stock implementation. The reduce-scatter
 can still use FlyDSL. A fused operator in generated code alone does not
 identify the backend.
 
-On the first eligible scaled call per process group and device, ranks
+On the first eligible call per process group and device, ranks
 check the symmetric-memory backend and FlyDSL availability before allocating
 communication buffers. A mismatch raises rather than letting ranks enter
 different collectives. If FlyDSL is unavailable everywhere, the stock
-implementation runs. Keep the backend, device assignment and dependencies
+implementation runs. Otherwise the first call of each shape allocates and
+compiles, so make it before CUDA graph capture.
+Keep the backend, device assignment and dependencies
 fixed for the group's lifetime. Misaligned operands and scales are copied
 locally; their addresses do not affect dispatch. With rocSHMEM use WORLD
 only: its symmetric allocations involve all ranks.

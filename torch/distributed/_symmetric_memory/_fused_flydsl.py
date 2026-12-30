@@ -261,10 +261,12 @@ def ag_supported(
     group_name: c10d.GroupName,
 ) -> bool:
     """Whether all_gather_matmul takes this call, from this rank's arguments and environment (see the module doc)."""
-    if A_shard.device.type != "cuda" or not _available(A_shard.device.index):
+    if A_shard.device.type != "cuda":
         return False
-    world = c10d._resolve_process_group(group_name).size()
-    return _ag_meta(A_shard, Bs, gather_dim, world) is not None
+    group = c10d._resolve_process_group(group_name)
+    if _ag_meta(A_shard, Bs, gather_dim, group.size()) is None:
+        return False
+    return _group_capable(group, A_shard.device)
 
 
 def _rs_config(k, n, world):
@@ -348,28 +350,24 @@ def _scaled_meta(a, b, sa, sb, world, *, rowwise, ag):
     return n <= 16384 and k % 256 == 0 and _rs_fits(rows, k, n, world, 1)
 
 
-_scaled_devices: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_group_devices: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
-def _scaled_capable(group, device):
+def _group_capable(group, device):
     import torch.distributed._symmetric_memory as sm
 
-    devices = _scaled_devices.setdefault(group, {})
+    devices = _group_devices.setdefault(group, {})
     if device in devices:
         return devices[device]
-    with torch.cuda.device(device):
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Warm up FlyDSL scaled AsyncTP eagerly before capture")
-        backend = sm.get_backend(device)
-        available = _available(device.index)
-        # Even a rank missing FlyDSL must participate before taking the stock path.
-        check_group_agrees(
-            "scaled AsyncTP", group, f"backend {backend} FlyDSL {available}"
-        )
-        if backend == "NVSHMEM" and group is not c10d.group.WORLD:
-            raise RuntimeError("rocSHMEM scaled AsyncTP requires the WORLD group")
-        devices[device] = available
-        return available
+    # No device work here or in the agreement, so this may run under CUDA graph capture. Building a state may not.
+    backend = sm.get_backend(device)
+    available = _available(device.index)
+    # Even a rank missing FlyDSL must participate before taking the stock path.
+    check_group_agrees("AsyncTP", group, f"backend {backend} FlyDSL {available}")
+    if backend == "NVSHMEM" and group is not c10d.group.WORLD:
+        raise RuntimeError("rocSHMEM AsyncTP requires the WORLD group")
+    devices[device] = available
+    return available
 
 
 def scaled_supported(a, b, sa, sb, group_name, *, rowwise, ag):
@@ -378,7 +376,7 @@ def scaled_supported(a, b, sa, sb, group_name, *, rowwise, ag):
     group = c10d._resolve_process_group(group_name)
     return _scaled_meta(
         a, b, sa, sb, group.size(), rowwise=rowwise, ag=ag
-    ) and _scaled_capable(group, a.device)
+    ) and _group_capable(group, a.device)
 
 
 def _scales(a, b, sa, sb):
@@ -408,10 +406,12 @@ def rs_supported(
     group_name: c10d.GroupName,
 ) -> bool:
     """Whether matmul_reduce_scatter takes this call, from this rank's arguments and environment (see module doc)."""
-    if A.device.type != "cuda" or not _available(A.device.index):
+    if A.device.type != "cuda":
         return False
-    world = c10d._resolve_process_group(group_name).size()
-    return _rs_meta(A, B, reduce_op, scatter_dim, world) is not None
+    group = c10d._resolve_process_group(group_name)
+    if _rs_meta(A, B, reduce_op, scatter_dim, group.size()) is None:
+        return False
+    return _group_capable(group, A.device)
 
 
 def wait_ms() -> int:

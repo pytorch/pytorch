@@ -2738,11 +2738,41 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
                 ),
                 self.assertRaisesRegex(RuntimeError, "different states"),
             ):
-                _fused_flydsl._scaled_capable(group, device)
+                _fused_flydsl._group_capable(group, device)
             with mock.patch.object(_fused_flydsl, "_available", return_value=False):
-                self.assertFalse(_fused_flydsl._scaled_capable(group, device))
+                self.assertFalse(_fused_flydsl._group_capable(group, device))
         finally:
             dist.destroy_process_group(group)
+
+    @skip_if_lt_x_gpu(4)
+    @skip_if_no_flydsl
+    def test_fused_flydsl_bf16_agreement(self) -> None:
+        self._init_flydsl()
+        A_shard, B = self._fly_ag_inputs("k384_n768_col")
+        A, Br = self._fly_rs_inputs("col")
+        for supported, args in (
+            (_fused_flydsl.ag_supported, (A_shard, [B], 0)),
+            (_fused_flydsl.rs_supported, (A, Br, "sum", 0)),
+        ):
+            group = dist.new_group()
+            try:
+                with (
+                    mock.patch.object(
+                        _fused_flydsl, "_available", return_value=self.rank != 0
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "different states"),
+                ):
+                    supported(*args, group.group_name)
+                # Without FlyDSL the stock path runs, also when a graph captures the group's first call.
+                with (
+                    mock.patch.object(_fused_flydsl, "_available", return_value=False),
+                    mock.patch.object(
+                        torch.cuda, "is_current_stream_capturing", return_value=True
+                    ),
+                ):
+                    self.assertFalse(supported(*args, group.group_name))
+            finally:
+                dist.destroy_process_group(group)
 
     @skip_if_lt_x_gpu(4)
     @skip_if_no_flydsl
