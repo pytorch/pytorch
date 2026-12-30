@@ -80,8 +80,6 @@ def _collect_forbidden_unsupported_raises(
 
     for py_file in dynamo_dir.rglob("*.py"):
         source = py_file.read_text(encoding="utf-8")
-        if "Unsupported" not in source:
-            continue
         source_lines = source.splitlines()
         try:
             tree = ast.parse(source, filename=str(py_file))

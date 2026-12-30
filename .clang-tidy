@@ -88,6 +88,8 @@ modernize-*,
 -modernize-use-using,
 performance-*,
 -performance-enum-size,
+# -faster-string-find is a deprecated alias for -prefer-single-char-overloads,
+# and the performance-* enable means we get a warning about it without this.
 -performance-faster-string-find,
 -performance-string-view-conversions,
 -performance-use-std-move,

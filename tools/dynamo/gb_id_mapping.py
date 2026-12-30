@@ -249,9 +249,6 @@ def find_unimplemented_calls(
     for file_path in file_paths:
         with open(file_path) as f:
             source = f.read()
-            # Parsing dominates the runtime, and every match needs this name.
-            if "unimplemented" not in source:
-                continue
             try:
                 tree = ast.parse(source)
                 helper_calls = {
