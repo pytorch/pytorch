@@ -16,9 +16,11 @@ Python semantics and execution state.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import sys
 from typing import Any, cast, TYPE_CHECKING
 
+from .bytecode_analysis import remove_dead_code
 from .bytecode_transformation import (
     _cached_cleaned_instructions,
     add_push_null,
@@ -32,6 +34,7 @@ from .bytecode_transformation import (
     Instruction,
     instruction_size,
     overwrite_instruction,
+    propagate_inst_exn_table_entries,
     transform_code_object,
     unique_id,
 )
@@ -614,10 +617,32 @@ class ContinueExecutionCache:
                             inst.exn_tab_entry.target
                         ]
 
-            # TODO(jansel): add dead code elimination here
-            instructions[:] = prefix + instructions
+            # Keep only the code that can still run after the graph break.
+            propagate_inst_exn_table_entries(prefix)
+            live = remove_dead_code(prefix + instructions)
+            live_set = set(live)
+            # generate_based_on_original_code_object matches these with the end of
+            # the resume code, so drop the same instructions here.
+            meta.instructions = [
+                original
+                for original, inst in zip(meta.instructions, instructions, strict=True)
+                if inst in live_set
+            ]
+            instructions[:] = live
 
         new_code, _ = transform_code_object(code, update)
+        # Caches and compile packages compare code objects by value. Keep two resume
+        # functions different if only their dead code or their resume offset differs.
+        # new_code still has the names and constants of the original code.
+        tables = (code.co_code, code.co_linetable, code.co_exceptiontable)
+        origin = (
+            resume_offset,
+            code.co_varnames,
+            code.co_cellvars,
+            code.co_freevars,
+            *(hashlib.sha256(table).digest() for table in tables),
+        )
+        new_code = new_code.replace(co_consts=(*new_code.co_consts, origin))
         if nested_code_objs:
             from .pgo import _nested_resume_name
 
