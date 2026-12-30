@@ -8549,6 +8549,20 @@ for dtype, tol in {tols}.items():
                 x_mps.index_copy_(dim, torch.tensor(1, device="mps"), source.to("mps"))
             self.assertEqual(x_mps, x_cpu)
 
+    def test_index_copy_deterministic_duplicates_and_bounds(self):
+        index = torch.tensor([1, 1, 0, 1])
+        with DeterministicGuard(True):
+            for dim in (0, 1):
+                source = torch.randn(4, 4)
+                x_cpu, x_mps = torch.zeros(4, 4), torch.zeros(4, 4, device="mps")
+                x_cpu.index_copy_(dim, index, source.t())
+                x_mps.index_copy_(dim, index.to("mps"), source.to("mps").t())
+                self.assertEqual(x_mps, x_cpu)
+            for bad_index in ([4], [0, 4]):
+                x, source = torch.zeros(4, device="mps"), torch.ones(len(bad_index), device="mps")
+                with self.assertRaisesRegex(IndexError, "out of bounds"):
+                    x.index_copy_(0, torch.tensor(bad_index, device="mps"), source)
+
     def test_index_select_scalar(self):
         def helper(value, dim, index, idx_dtype=torch.int32):
             cpu_x = torch.tensor(value, device='cpu', dtype=torch.float, requires_grad=False)

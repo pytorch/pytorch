@@ -31,6 +31,7 @@
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/native/IndexKernel.h>
+#include <ATen/ops/aminmax.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/index.h>
 #include <ATen/ops/index_add_native.h>
@@ -46,6 +47,8 @@
 #include <ATen/ops/nonzero_static_native.h>
 #include <ATen/ops/ones_like.h>
 #include <ATen/ops/sort.h>
+#include <ATen/ops/stack.h>
+#include <ATen/ops/where.h>
 #endif
 
 namespace at::native {
@@ -279,32 +282,50 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
     result.copy_(self);
   }
 
-  const auto is_dense = source.is_contiguous() && result.is_contiguous() && index.is_contiguous();
-  const auto indices_numel = index.numel();
-  const auto slice_numel = source.numel() / indices_numel;
-  if (slice_numel == 0) {
+  if (source.numel() == 0) {
     return;
   }
+
+  const auto dim_size = result.size(dim);
+  Tensor index_ = index.reshape(-1);
+  Tensor source_ = source.dim() == 0 ? source.view(1) : source;
 
   // See Note [Enabling Deterministic Operations]
-  // Duplicate indices race in the copy kernel. Match CUDA/XPU: in deterministic
-  // mode, route through index_put_, whose serial path makes the last write win.
+  // Duplicate indices race in the parallel copy kernels. In deterministic mode,
+  // drop every write that a later one to the same slot would overwrite: after a
+  // stable sort, that keeps only the last entry in each run of equal indices.
   if (globalContext().deterministicAlgorithms()) {
-    torch::List<std::optional<Tensor>> indices;
-    indices.resize(dim + 1);
-    // index_put_ drops the indexed dim for a 0-dim index
-    indices.set(dim, index.reshape(-1));
-    result.index_put_(indices, source, /*accumulate=*/false);
-    return;
+    index_ = at::where(index_.lt(0), index_.add(dim_size), index_);
+    // The copy kernels do not check bounds
+    const auto [min_index, max_index] = at::aminmax(index_);
+    const auto bounds = at::stack({min_index, max_index}).cpu();
+    TORCH_CHECK_INDEX(bounds[0].item<int64_t>() >= 0 && bounds[1].item<int64_t>() < dim_size,
+                      "index_copy_(): index out of bounds for dimension ",
+                      dim,
+                      " with size ",
+                      dim_size);
+    if (index_.numel() > 1) {
+      const auto [sorted, order] = at::sort(index_, /*stable=*/true, /*dim=*/0, /*descending=*/false);
+      auto is_last = at::ones_like(sorted, kBool);
+      is_last.slice(0, 0, -1).copy_(sorted.slice(0, 1).ne(sorted.slice(0, 0, -1)));
+      const auto kept = is_last.nonzero().squeeze(1);
+      if (kept.numel() < index_.numel()) {
+        index_ = sorted.index_select(0, kept);
+        source_ = source_.index_select(dim, order.index_select(0, kept));
+      }
+    }
   }
 
-  const auto use_32 = canUse32BitIndexMath(result) && canUse32BitIndexMath(source) && canUse32BitIndexMath(index);
+  const auto is_dense = source_.is_contiguous() && result.is_contiguous() && index_.is_contiguous();
+  const auto indices_numel = index_.numel();
+  const auto slice_numel = source_.numel() / indices_numel;
+
+  const auto use_32 = canUse32BitIndexMath(result) && canUse32BitIndexMath(source_) && canUse32BitIndexMath(index_);
   auto dense_or_strided = is_dense ? "dense" : "strided";
   auto long_or_int = (index.scalar_type() == ScalarType::Long) ? "long" : "int";
   auto indexCopyPSO = lib.getPipelineStateForFunc(fmt::format(
       "index_copy_{}_{}_{}_{}", dense_or_strided, scalarToMetalTypeString(result), long_or_int, use_32 ? "32" : "64"));
 
-  const auto dim_size = result.size(dim);
   c10::SmallVector<int64_t> slice_sizes, slice_out_strides, slice_source_strides;
   if (!is_dense) {
     slice_sizes.reserve(result.dim() - 1);
@@ -314,7 +335,7 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
       if (d != dim) {
         slice_sizes.push_back(result.size(d));
         slice_out_strides.push_back(result.stride(d));
-        slice_source_strides.push_back(source.stride(d));
+        slice_source_strides.push_back(source_.stride(d));
       }
     }
   }
@@ -323,7 +344,7 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
     @autoreleasepool {
       auto computeEncoder = stream->commandEncoder();
       [computeEncoder setComputePipelineState:indexCopyPSO];
-      mtl_setArgs(computeEncoder, result, source, index);
+      mtl_setArgs(computeEncoder, result, source_, index_);
       if (is_dense) {
         const auto inner = c10::multiply_integers(result.sizes().slice(dim + 1));
         const auto outer = slice_numel / inner;
@@ -336,8 +357,8 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
                   threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
       } else {
         auto dim_out_stride = result.stride(dim);
-        auto dim_source_stride = source.stride(dim);
-        auto indices_stride = index.stride(0);
+        auto dim_source_stride = source_.stride(dim);
+        auto indices_stride = index_.stride(0);
         auto slice_ndim = static_cast<uint32_t>(result.dim() - 1);
         mtl_setArgs<3>(computeEncoder,
                        dim_size,
