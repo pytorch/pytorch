@@ -20,7 +20,7 @@ from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.testing import CompileCounterWithBackend, make_test_cls_with_patches
 from torch._dynamo.utils import counters
 from torch._functorch._aot_autograd.autograd_cache import AOTAutogradCache
-from torch._inductor import config, metrics
+from torch._inductor import config, ir, metrics
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.graph import GraphLowering
@@ -667,6 +667,66 @@ def _symbolic_operands_negative(x, t):
     u = t.item()
     n = x.shape[0]
     return x + ((-u) // 3 + u % -4 + u // -5 + (-n) // 3 + n % -4 + abs(u - n))
+
+
+def _assert_lowerings_add_no_guards():
+    run_node = GraphLowering.run_node
+
+    def num_asserts(shape_env):
+        return sum(map(len, shape_env.deferred_runtime_asserts.values()))
+
+    def checked_run_node(self, n):
+        num_guards = len(self._shape_env.guards)
+        asserts = num_asserts(self._shape_env)
+        out = run_node(self, n)
+        if added := [str(g.expr) for g in self._shape_env.guards[num_guards:]]:
+            raise AssertionError(f"lowering {n.target} added guards: {added}")
+        if num_asserts(self._shape_env) != asserts:
+            raise AssertionError(f"lowering {n.target} added runtime asserts")
+        return out
+
+    return unittest.mock.patch.object(GraphLowering, "run_node", checked_run_node)
+
+
+# use shape - 3 as it can be 1; a plain size is always >= 2 and hides guards
+_TENSOR_SCALAR_CASES = {
+    "add": lambda x, t: x + x.shape[0],
+    "add_alpha": lambda x, t: torch.add(x, 1, alpha=x.shape[0] - 3),
+    "add_alpha_unbacked": lambda x, t: torch.add(x, 1, alpha=t.item()),
+    "add_alpha_symfloat": lambda x, t: torch.add(x, 1, alpha=x.shape[0] / 4),
+    "add_bf16": lambda x, t: x.bfloat16() + x.shape[0] * 3,
+    "add_int": lambda x, t: (x * 10).to(torch.int32) + (x.shape[0] - 3),
+    "add_offset": lambda x, t: x + (x.shape[0] - 3),
+    "add_scalar_overload": lambda x, t: torch.ops.aten.add.Scalar(
+        x, x.shape[0], x.shape[0] - 3
+    ),
+    "add_unbacked": lambda x, t: x + t.item(),
+    "add_symfloat": lambda x, t: x + x.shape[0] / 3,
+    "add_symbool": lambda x, t: x + (t.item() == 10),
+    "sub": lambda x, t: x.shape[1] - x,
+    "sub_offset": lambda x, t: (x.shape[0] - 3) - x,
+    "sub_scalar_overload": lambda x, t: torch.ops.aten.sub.Scalar(
+        x, x.shape[0], x.shape[0] - 3
+    ),
+    "sub_alpha": lambda x, t: torch.sub(x, 1, alpha=x.shape[0] - 3),
+    "sub_alpha_unbacked": lambda x, t: torch.sub(x, 1, alpha=t.item()),
+    "sub_alpha_symfloat": lambda x, t: torch.sub(x, 1, alpha=x.shape[0] / 4),
+}
+
+
+_TENSOR_TENSOR_OPS = {
+    "add": torch.add,
+    "add_sliced": lambda a, b: a[2:] + b[:-2],
+    "add_alpha": lambda a, b: torch.add(a, b, alpha=a.shape[0] - 3),
+    "add_alpha_int": lambda a, b: torch.add(
+        (a * 10).int(), (b * 10).int(), alpha=a.shape[0] - 3
+    ),
+    "add_alpha_symfloat": lambda a, b: torch.add(a, b, alpha=a.shape[0] / 4),
+    "add_mixed_dtype": lambda a, b: a + (b * 100).to(torch.int32),
+    "sub": torch.sub,
+    "sub_sliced": lambda a, b: a[2:] - b[:-2],
+    "sub_alpha": lambda a, b: torch.sub(a, b, alpha=a.shape[0] - 3),
+}
 
 
 class TestInductorDynamic(DynamicShapesTestCase):
@@ -3309,6 +3369,75 @@ else:
         with config.patch(post_grad_custom_post_pass=drop_add_vals):
             with self.assertRaisesRegex(Exception, r"needs a SymType meta\['val'\]"):
                 cfn(x, t)
+
+    def _check_symint_lowering(self, fn, make_inputs):
+        lowering = torch._inductor.lowering
+        transform_args = lowering.transform_args
+        calls = []
+
+        def recording_transform_args(*args, **kwargs):
+            calls.append((V.graph.current_node.target, args))
+            return transform_args(*args, **kwargs)
+
+        init = ir.IndexingConstant.__init__
+
+        def checked_init(self_, *args, **kwargs):
+            init(self_, *args, **kwargs)
+            if lowering._contains_symtype(self_.index):
+                raise AssertionError(f"IndexingConstant got a SymType: {self_.index}")
+
+        pointwise_spy = unittest.mock.Mock(wraps=ir.Pointwise.create)
+        counter = CompileCounterWithBackend("inductor")
+        cfn = torch.compile(fn, backend=counter, dynamic=True, fullgraph=True)
+        with (
+            unittest.mock.patch.object(
+                lowering, "transform_args", recording_transform_args
+            ),
+            unittest.mock.patch.object(ir.Pointwise, "create", pointwise_spy),
+            unittest.mock.patch.object(ir.IndexingConstant, "__init__", checked_init),
+            _assert_lowerings_add_no_guards(),
+        ):
+            for n in (7, 4):
+                inputs = make_inputs(n)
+                self.assertEqual(cfn(*inputs), fn(*inputs))
+        self.assertEqual(counter.frame_count, 1)
+
+        for call in pointwise_spy.call_args_list:
+            for cell in call.kwargs["inner_fn"].__closure__ or ():
+                self.assertFalse(lowering._contains_symtype(cell.cell_contents))
+
+        return calls
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    @parametrize("case", list(_TENSOR_SCALAR_CASES))
+    def test_pointwise_lowering_receives_symints(self, device, case):
+        def make_inputs(n):
+            return torch.randn(n, 3, device=device), torch.tensor(10, device=device)
+
+        calls = self._check_symint_lowering(_TENSOR_SCALAR_CASES[case], make_inputs)
+        contains_symtype = torch._inductor.lowering._contains_symtype
+        aten = torch.ops.aten
+        if case.endswith("_scalar_overload"):
+            add_sub = (aten.add.Scalar, aten.sub.Scalar)
+        else:
+            add_sub = (aten.add.Tensor, aten.sub.Tensor)
+        self.assertTrue(
+            any(t in add_sub and contains_symtype(args[:2]) for t, args in calls)
+        )
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize("op", list(_TENSOR_TENSOR_OPS))
+    def test_pointwise_lowering_tensor_tensor(self, device, op):
+        def make_inputs(n):
+            return [torch.randn(n, 3, device=device) for _ in range(2)]
+
+        calls = self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
+        contains_symtype = torch._inductor.lowering._contains_symtype
+        add_sub = (torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor)
+        add_sub_kwargs = [args[1] for target, args in calls if target in add_sub]
+        self.assertGreater(len(add_sub_kwargs), 0)
+        self.assertEqual(any(map(contains_symtype, add_sub_kwargs)), "alpha" in op)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):

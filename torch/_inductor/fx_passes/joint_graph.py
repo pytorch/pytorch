@@ -56,13 +56,13 @@ PatternMatcherPass = functools.partial(
 
 log = logging.getLogger(__name__)
 early_patterns = PatternMatcherPass(pass_name="joint_graph_early")
-patterns = PatternMatcherPass(pass_name="joint_graph")
+patterns = PatternMatcherPass(pass_name="joint_graph_pass_pattern_0")
 aten = torch.ops.aten
 prims = torch.ops.prims
 
 pass_patterns = [
     patterns,
-    PatternMatcherPass(pass_name="joint_graph_pass_1"),
+    PatternMatcherPass(pass_name="joint_graph_pass_pattern_1"),
 ]
 
 

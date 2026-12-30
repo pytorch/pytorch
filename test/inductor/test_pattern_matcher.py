@@ -21,17 +21,22 @@ from torch._inductor.fx_utils import get_node_storage
 from torch._inductor.pattern_matcher import (
     Arg,
     CallFunction,
+    CallFunctionVarArgs,
     fwd_only,
     gen_pattern,
     gen_pattern_and_search_gm,
     GetAttr,
     is_mutation_op,
     KeywordArg,
+    ListOf,
     Match,
+    MultiOutputPattern,
+    MULTIPLE,
     PatternMatcherPass,
     PatternPrettyPrinter,
     register_graph_pattern,
     register_replacement,
+    RepeatedExpr,
     ReplacementPatternEntry,
     stable_topological_sort,
 )
@@ -52,6 +57,7 @@ from torch.testing._internal.common_device_type import skipCUDAIf
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    recover_orig_fp32_precision,
     subtest,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_BIG_GPU
@@ -4584,14 +4590,12 @@ class TestPatternMatcherMissTelemetry(TestCase):
         counters.clear()
         self.assertEqual(patterns.apply(self._add_graph()), 1)
 
-        self.assertEqual(counters["inductor"]["pattern_matcher_hit::hit_family"], 1)
-        self.assertNotIn(
-            "pattern_matcher_miss::hit_family|coarse_fail", counters["inductor"]
+        self.assertEqual(
+            counters["inductor_pattern_matcher_per_pattern"]["hit_family"], 1
         )
+        self.assertNotIn("inductor_pattern_matcher_coarse_fail", counters)
 
     def test_coarse_fail_counter(self):
-        # A literal in search_fn is a wildcard at the coarse level, so use a
-        # structurally different pattern to trigger a coarse mismatch.
         patterns = PatternMatcherPass(pass_name="tel_coarse")
         self._register(
             lambda x, y: torch.add(torch.add(x, y), y),
@@ -4604,12 +4608,12 @@ class TestPatternMatcherMissTelemetry(TestCase):
         self.assertEqual(patterns.apply(self._add_graph()), 0)
 
         self.assertEqual(
-            counters["inductor"]["pattern_matcher_miss::coarse_family|coarse_fail"], 1
+            counters["inductor_pattern_matcher_coarse_fail"]["coarse_family"], 1
         )
-        self.assertNotIn("pattern_matcher_hit::coarse_family", counters["inductor"])
+        self.assertNotIn("inductor_pattern_matcher_per_pattern", counters)
 
     def test_extra_check_reject_is_counted_and_explained(self):
-        patterns = PatternMatcherPass(pass_name="tel_reject")
+        patterns = PatternMatcherPass(pass_name="tel_reject", subsystem="tel_sub")
         self._register(
             lambda x: torch.add(x, x),
             lambda x: torch.sub(x, x),
@@ -4619,19 +4623,23 @@ class TestPatternMatcherMissTelemetry(TestCase):
         )
         counters.clear()
         with (
-            unittest.mock.patch.dict(
-                os.environ, {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "all"}
-            ),
+            inductor_config.patch("trace.pattern_matcher_misses", True),
             unittest.mock.patch.object(pattern_matcher, "trace_structured") as trace,
         ):
             self.assertEqual(patterns.apply(self._add_graph()), 0)
 
         self.assertEqual(
-            counters["inductor"]["pattern_matcher_miss::rejected_family|rejected"], 1
+            counters["inductor_pattern_matcher_rejected"]["rejected_family"], 1
         )
         trace.assert_called_once()
         self.assertEqual(
-            trace.call_args.kwargs["metadata_fn"]()["name"], "pattern_matcher_misses"
+            trace.call_args.kwargs["metadata_fn"](),
+            {
+                "name": "pattern_matcher_misses",
+                "encoding": "string",
+                "pass_name": "tel_reject",
+                "subsystem": "tel_sub",
+            },
         )
         self.assertIn(
             "\trejected\t\textra_check_reject", trace.call_args.kwargs["payload_fn"]()
@@ -4650,17 +4658,13 @@ class TestPatternMatcherMissTelemetry(TestCase):
         gm = make_fx(lambda x: torch.add(x, x).div(2.0))(torch.randn(4, 8))
         counters.clear()
         with (
-            unittest.mock.patch.dict(
-                os.environ, {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "all"}
-            ),
+            inductor_config.patch("trace.pattern_matcher_misses", True),
             unittest.mock.patch.object(pattern_matcher, "trace_structured") as trace,
         ):
             patterns.apply(gm)
 
-        # A re-trace failure shares the "rejected" bucket with an explicit
-        # predicate rejection, but the artifact keeps the two layers apart.
         self.assertEqual(
-            counters["inductor"]["pattern_matcher_miss::trace_family|rejected"], 1
+            counters["inductor_pattern_matcher_rejected"]["trace_family"], 1
         )
         self.assertIn(
             "\trejected\t\tspecific_trace_fail: trace_failure",
@@ -4677,16 +4681,11 @@ class TestPatternMatcherMissTelemetry(TestCase):
         self.assertEqual(patterns.apply(self._add_graph()), 1)
 
         self.assertEqual(counters["inductor"]["pattern_matcher_count"], 1)
-        self.assertFalse(
-            any(
-                key.startswith(("pattern_matcher_hit::", "pattern_matcher_miss::"))
-                for key in counters["inductor"]
-            )
-        )
+        self.assertNotIn("inductor_pattern_matcher_per_pattern", counters)
+        self.assertNotIn("inductor_pattern_matcher_coarse_fail", counters)
 
     def test_matched_depth_separates_near_miss_from_shallow_failure(self):
         patterns = PatternMatcherPass(pass_name="tel_depth")
-        # matches the add, the mul and both args before failing on the second arg
         self._register(
             lambda x, y: torch.add(torch.mul(x, y), torch.sub(x, y)),
             lambda x, y: x,
@@ -4694,7 +4693,13 @@ class TestPatternMatcherMissTelemetry(TestCase):
             example_inputs=[torch.randn(8), torch.randn(8)],
             pattern_name="deep_family",
         )
-        # matches only the add, then fails on its first argument
+        self._register(
+            lambda x, y: torch.add(torch.mul(torch.mul(x, y), y), torch.sub(x, y)),
+            lambda x, y: x,
+            patterns,
+            example_inputs=[torch.randn(8), torch.randn(8)],
+            pattern_name="deeper_family",
+        )
         self._register(
             lambda x, y: torch.add(torch.sub(x, y), torch.sub(x, y)),
             lambda x, y: x,
@@ -4704,12 +4709,10 @@ class TestPatternMatcherMissTelemetry(TestCase):
         )
         counters.clear()
         with (
-            unittest.mock.patch.dict(
-                os.environ, {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "all"}
-            ),
+            inductor_config.patch("trace.pattern_matcher_misses", True),
             unittest.mock.patch.object(pattern_matcher, "trace_structured") as trace,
         ):
-            gm = make_fx(lambda x, y: torch.add(torch.mul(x, y), y))(
+            gm = make_fx(lambda x, y: torch.add(torch.mul(torch.mul(x, y), y), y))(
                 torch.randn(8), torch.randn(8)
             )
             patterns.apply(gm)
@@ -4718,9 +4721,156 @@ class TestPatternMatcherMissTelemetry(TestCase):
             row.split("\t")
             for row in trace.call_args.kwargs["payload_fn"]().split("\n")[1:]
         ]
-        depth = {r[3]: int(r[5].split("/")[0]) for r in rows if r[3]}
-        self.assertGreater(depth["deep_family"], depth["shallow_family"])
-        self.assertEqual(depth["shallow_family"], 1)
+        fracs = {r[3]: r[5] for r in rows if r[3]}
+        self.assertEqual(fracs["deeper_family"], "5/6")
+        self.assertEqual(fracs["deep_family"], "4/5")
+        self.assertEqual(fracs["shallow_family"], "1/2")
+
+    def test_matched_depth_multi_output_and_varargs(self):
+        gm = make_fx(lambda x, y: (torch.add(x, y), torch.mul(x, y), torch.mul(y, x)))(
+            torch.randn(8), torch.randn(8)
+        )
+        add_node = next(
+            n for n in gm.graph.nodes if n.target is torch.ops.aten.add.Tensor
+        )
+
+        x_arg = KeywordArg("x")
+        y_arg = KeywordArg("y")
+        mop_no_anchor = MultiOutputPattern(
+            [
+                CallFunction(torch.ops.aten.add.Tensor, x_arg, y_arg),
+                CallFunction(torch.ops.aten.sub.Tensor, x_arg, y_arg),
+            ]
+        )
+        res = mop_no_anchor.match(add_node, track_depth=True)
+        self.assertEqual((res.matched, res.attempted), (3, 4))
+
+        mop_reverts = MultiOutputPattern(
+            [
+                CallFunction(torch.ops.aten.add.Tensor, x_arg, y_arg),
+                CallFunction(
+                    torch.ops.aten.mul.Tensor,
+                    CallFunction(torch.ops.aten.sub.Tensor, x_arg, y_arg),
+                    y_arg,
+                ),
+            ]
+        )
+        res_reverts = mop_reverts.match(add_node, track_depth=True)
+        self.assertEqual((res_reverts.matched, res_reverts.attempted), (4, 5))
+
+        res_default = mop_no_anchor.match(add_node)
+        self.assertEqual((res_default.matched, res_default.attempted), (0, 0))
+
+        varargs_parent = CallFunction(
+            torch.ops.aten.add.Tensor,
+            CallFunctionVarArgs(torch.ops.aten.mul.Tensor),
+            CallFunction(torch.ops.aten.sub.Tensor, Arg(), Arg()),
+        )
+        gm2 = make_fx(lambda x, y: torch.add(torch.mul(x, y), y))(
+            torch.randn(8), torch.randn(8)
+        )
+        add_node2 = next(
+            n for n in gm2.graph.nodes if n.target is torch.ops.aten.add.Tensor
+        )
+        res_varargs = varargs_parent.match(add_node2, track_depth=True)
+        self.assertEqual((res_varargs.matched, res_varargs.attempted), (2, 3))
+
+    def test_matched_depth_raised_failures_and_anchor_reason_consistency(self):
+        gm_list = make_fx(lambda x, y: torch.cat([torch.add(x, y)]))(
+            torch.randn(8), torch.randn(8)
+        )
+        cat_node = next(
+            n for n in gm_list.graph.nodes if n.target is torch.ops.aten.cat.default
+        )
+        pat_list = CallFunction(
+            torch.ops.aten.cat.default,
+            ListOf(
+                CallFunction(
+                    torch.ops.aten.add.Tensor, KeywordArg("a"), KeywordArg("a")
+                )
+            ),
+        )
+        res_list = pat_list.match(cat_node, track_depth=True)
+        self.assertEqual((res_list.matched, res_list.attempted), (4, 5))
+        self.assertIn("kwarg mismatch", str(res_list))
+
+        def rep_fn(x, y):
+            n = torch.neg(x)
+            return torch.add(n, x), torch.add(n, y)
+
+        gm_rep = make_fx(rep_fn)(torch.randn(8), torch.randn(8))
+        add_rep = next(
+            n for n in gm_rep.graph.nodes if n.target is torch.ops.aten.add.Tensor
+        )
+        shared_neg = CallFunction(
+            torch.ops.aten.neg.default, KeywordArg("k"), _users=MULTIPLE
+        )
+        pat_rep = RepeatedExpr(
+            CallFunction(torch.ops.aten.add.Tensor, shared_neg, KeywordArg("k"))
+        )
+        res_rep = pat_rep.match(add_rep, track_depth=True)
+        self.assertEqual((res_rep.matched, res_rep.attempted), (8, 9))
+        self.assertIn("kwarg mismatch", str(res_rep))
+
+        x_arg = KeywordArg("x")
+        y_arg = KeywordArg("y")
+        gm_reason = make_fx(
+            lambda x, y: (
+                torch.add(x, y),
+                torch.addcmul(x, torch.neg(x), y),
+                torch.addcmul(x, x, y),
+            )
+        )(torch.randn(8), torch.randn(8))
+        add_reason = next(
+            n for n in gm_reason.graph.nodes if n.target is torch.ops.aten.add.Tensor
+        )
+        mop_reason = MultiOutputPattern(
+            [
+                CallFunction(torch.ops.aten.add.Tensor, x_arg, y_arg),
+                CallFunction(
+                    torch.ops.aten.addcmul.default,
+                    x_arg,
+                    CallFunction(torch.ops.aten.neg.default, x_arg),
+                    CallFunction(torch.ops.aten.sub.Tensor, x_arg, y_arg),
+                ),
+            ]
+        )
+        res_reason = mop_reason.match(add_reason, track_depth=True)
+        self.assertEqual((res_reason.matched, res_reason.attempted), (5, 6))
+        self.assertIn("aten.sub.Tensor", str(res_reason))
+
+        gm_raise = make_fx(
+            lambda x, y: (
+                torch.add(x, y),
+                torch.addcmul(x, torch.add(x, x), torch.neg(torch.neg(y))),
+                torch.addcmul(x, torch.add(x, y), y),
+            )
+        )(torch.randn(8), torch.randn(8))
+        add_raise = next(
+            n for n in gm_raise.graph.nodes if n.target is torch.ops.aten.add.Tensor
+        )
+        mop_raise = MultiOutputPattern(
+            [
+                CallFunction(torch.ops.aten.add.Tensor, x_arg, y_arg),
+                CallFunction(
+                    torch.ops.aten.addcmul.default,
+                    x_arg,
+                    CallFunction(
+                        torch.ops.aten.add.Tensor, KeywordArg("k"), KeywordArg("k")
+                    ),
+                    CallFunction(
+                        torch.ops.aten.neg.default,
+                        CallFunction(
+                            torch.ops.aten.neg.default,
+                            CallFunction(torch.ops.aten.sub.Tensor, x_arg, y_arg),
+                        ),
+                    ),
+                ),
+            ]
+        )
+        res_raise = mop_raise.match(add_raise, track_depth=True)
+        self.assertEqual((res_raise.matched, res_raise.attempted), (9, 10))
+        self.assertIn("aten.sub.Tensor", str(res_raise))
 
     def test_discarded_bucket_on_stream_boundary(self):
         gm = make_fx(lambda x, y: torch.add(torch.mul(x, x), y))(
@@ -4743,46 +4893,100 @@ class TestPatternMatcherMissTelemetry(TestCase):
         self.assertEqual(patterns.apply(gm), 0)
 
         self.assertEqual(
-            counters["inductor"]["pattern_matcher_miss::discarded_family|discarded"],
+            counters["inductor_pattern_matcher_discarded"]["discarded_family"],
             1,
         )
-        self.assertNotIn("pattern_matcher_hit::discarded_family", counters["inductor"])
+        self.assertNotIn("inductor_pattern_matcher_per_pattern", counters)
 
     def test_debug_artifact_does_not_change_counters(self):
-        def build():
-            patterns = PatternMatcherPass(pass_name="tel_invariant")
+        def snapshot():
+            return {k: dict(v) for k, v in counters.items()}
+
+        def run_hit():
+            patterns = PatternMatcherPass(pass_name="tel_invariant_hit")
             self._register(
                 lambda x: torch.add(x, x),
                 lambda x: torch.sub(x, x),
                 patterns,
-                pattern_name="invariant_family",
+                pattern_name="invariant_hit",
             )
-            return patterns
+            patterns.apply(self._add_graph())
 
         counters.clear()
-        build().apply(self._add_graph())
-        plain = dict(counters["inductor"])
+        run_hit()
+        plain_hit = snapshot()
 
         counters.clear()
         with (
-            unittest.mock.patch.dict(
-                os.environ, {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "all"}
-            ),
+            inductor_config.patch("trace.pattern_matcher_misses", True),
             unittest.mock.patch.object(pattern_matcher, "trace_structured") as trace,
         ):
-            build().apply(self._add_graph())
+            run_hit()
 
-        # The artifact is additive: identical counters with debug on and off.
-        self.assertEqual(dict(counters["inductor"]), plain)
-        # A pass that ran and had nothing to report still emits a header-only
-        # artifact, so "no artifact" keeps meaning "the pass did not run".
+        self.assertEqual(snapshot(), plain_hit)
         trace.assert_called_once()
+        self.assertEqual(
+            trace.call_args.kwargs["metadata_fn"](),
+            {
+                "name": "pattern_matcher_misses",
+                "encoding": "string",
+                "pass_name": "tel_invariant_hit",
+            },
+        )
         self.assertEqual(
             trace.call_args.kwargs["payload_fn"](),
             "\t".join(
                 ("pass", "node", "target", "pattern", "bucket", "matched", "reason")
             ),
         )
+
+        def run_misses():
+            patterns = PatternMatcherPass(pass_name="tel_invariant_miss")
+            self._register(
+                lambda x, y: torch.add(torch.mul(x, y), y),
+                lambda x, y: x,
+                patterns,
+                example_inputs=[torch.randn(8), torch.randn(8)],
+                pattern_name="inv_coarse",
+            )
+            self._register(
+                lambda x: torch.add(x, 2.0),
+                lambda x: x,
+                patterns,
+                pattern_name="inv_specific",
+            )
+            self._register(
+                lambda x: torch.add(x, x),
+                lambda x: torch.sub(x, x),
+                patterns,
+                extra_check=lambda match: False,
+                pattern_name="inv_reject",
+            )
+            gm = make_fx(lambda x: torch.add(x, x))(torch.randn(8))
+            patterns.apply(gm)
+
+        counters.clear()
+        run_misses()
+        plain_miss = snapshot()
+
+        counters.clear()
+        with (
+            inductor_config.patch("trace.pattern_matcher_misses", True),
+            unittest.mock.patch.object(pattern_matcher, "trace_structured") as trace,
+        ):
+            run_misses()
+
+        self.assertEqual(snapshot(), plain_miss)
+        self.assertEqual(
+            plain_miss["inductor_pattern_matcher_coarse_fail"]["inv_coarse"], 1
+        )
+        self.assertEqual(
+            plain_miss["inductor_pattern_matcher_rejected"]["inv_specific"], 1
+        )
+        self.assertEqual(
+            plain_miss["inductor_pattern_matcher_rejected"]["inv_reject"], 1
+        )
+        trace.assert_called_once()
 
     @staticmethod
     def _attention(scale_form):
@@ -4802,39 +5006,34 @@ class TestPatternMatcherMissTelemetry(TestCase):
 
         return fn
 
-    @unittest.skipIf(not torch.cuda.is_available(), "requires cuda")
+    @unittest.skipIf(not HAS_GPU, "requires gpu")
+    @recover_orig_fp32_precision
     @inductor_config.patch(force_disable_caches=True)
     def test_sfdp_family_canary_195412(self):
-        def total(prefix):
+        def total(category, prefix):
             return sum(
                 value
-                for key, value in counters["inductor"].items()
+                for key, value in counters[category].items()
                 if key.startswith(prefix)
             )
 
         args = [torch.randn(4, 2, 16, 32, device=GPU_TYPE) for _ in range(3)]
-        prev = torch.backends.cuda.matmul.fp32_precision
-        torch.backends.cuda.matmul.fp32_precision = "tf32"
-        try:
-            seen = {}
-            for form in ("div", "mul"):
-                torch._dynamo.reset()
-                counters.clear()
-                torch.compile(self._attention(form), fullgraph=True)(*args)
-                seen[form] = (
-                    total("pattern_matcher_hit::_sfdp_pattern_14"),
-                    total("pattern_matcher_miss::_sfdp_pattern_14"),
-                )
-        finally:
-            torch.backends.cuda.matmul.fp32_precision = prev
+        if GPU_TYPE == "cuda":
+            torch.backends.cuda.matmul.fp32_precision = "tf32"
 
-        # div(3.0) is the form pattern 14 recognizes.
+        seen = {}
+        for form in ("div", "mul"):
+            torch._dynamo.reset()
+            counters.clear()
+            torch.compile(self._attention(form), fullgraph=True)(*args)
+            seen[form] = (
+                total("inductor_pattern_matcher_per_pattern", "_sfdp_pattern_14"),
+                total("inductor_pattern_matcher_coarse_fail", "_sfdp_pattern_14"),
+            )
+
         self.assertGreaterEqual(seen["div"][0], 1, seen)
-        # mul(1/3) is #195412: it never coarse-matches today. Once that issue
-        # is fixed the same graph fuses instead, so accept either outcome -
-        # this only guards that pattern 14 is still reached at all.
-        hit, miss = seen["mul"]
-        self.assertTrue(hit >= 1 or miss >= 1, seen)
+        self.assertEqual(seen["mul"][0], 0, seen)
+        self.assertGreaterEqual(seen["mul"][1], 1, seen)
 
 
 if __name__ == "__main__":

@@ -3878,6 +3878,12 @@ class trace:
         )
     )
 
+    # Emit a pattern_matcher_misses TSV trace_structured artifact (with
+    # near-miss depth and failure reasons) on each PatternMatcherPass.apply.
+    pattern_matcher_misses: bool = (
+        os.environ.get("TORCHINDUCTOR_TRACE_PATTERN_MATCHER_MISSES", "0") == "1"
+    )
+
 
 def effective_provenance_tracking_level() -> int:
     if trace.provenance_tracking_to_timeline:
