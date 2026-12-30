@@ -706,7 +706,7 @@ class B2BGEMMTest(TestCase):
     def test_b2b_gemm_precision(
         self, device, left_assoc, inner_dtype, outer_dtype, allow_tf32
     ):
-        if allow_tf32 and not torch.cuda.is_tf32_supported():
+        if allow_tf32 and GPU_TYPE == "cuda" and not torch.cuda.is_tf32_supported():
             self.skipTest("TF32 is not supported")
 
         def fn(a, b, c):
@@ -716,6 +716,15 @@ class B2BGEMMTest(TestCase):
 
         torch.manual_seed(314159)
         torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+        if GPU_TYPE == "xpu":
+            # Assigning the flag raises: common_utils froze the global flags.
+            self.enterContext(
+                torch.backends.mkldnn.flags(
+                    enabled=torch.backends.mkldnn.enabled,
+                    deterministic=torch.backends.mkldnn.deterministic,
+                    allow_tf32=allow_tf32,
+                )
+            )
         torch.set_float32_matmul_precision("high" if allow_tf32 else "highest")
         m, n, o, p = (256, 32, 256, 32) if left_assoc else (32, 256, 32, 256)
         a_dtype, c_dtype = (
@@ -744,7 +753,9 @@ class B2BGEMMTest(TestCase):
         self.assertIn(f"B2B_GEMM_{assoc.upper()}_TRITON_ENTRANCE", code)
         tf32_supported = GPU_TYPE != "cuda" or torch.cuda.is_tf32_supported()
         for role, dtype in (("INNER", inner_dtype), ("OUTER", outer_dtype)):
-            tf32 = dtype != torch.float32 and tf32_supported
+            tf32 = (
+                dtype != torch.float32 or (GPU_TYPE == "xpu" and allow_tf32)
+            ) and tf32_supported
             self.assertIn(f"ALLOW_TF32_{role} : tl.constexpr = {tf32}", code)
         for name in ("a", "b", "c"):
             load = f"{name} = tl.load({name}_ptrs, mask={name}_mask, other=0.0)"
