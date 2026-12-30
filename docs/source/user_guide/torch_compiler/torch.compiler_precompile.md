@@ -288,11 +288,13 @@ deprecated since PyTorch 2.17 and will be removed in 2.19.
 | One compiled graph per `aot_compile` call | One capture holds every variant that its calls compile. |
 | `fullgraph=True` is required | Graph breaks are captured too. |
 | `backend=`, `mode=`, `options=` on `torch.compile` | The same arguments on `capture`. |
+| A custom backend that returns a `SerializableCallable` | Pass the same backend to `capture`. |
 | `dynamic=` on `torch.compile` | `tracer=torch.precompile.DynamoTracer(dynamic=...)`, or calls with two sizes. |
 | `options={"guard_filter_fn": ...}` | `tracer=torch.precompile.DynamoTracer(guard_filter_fn=...)` |
-| `f_globals=` and `external_data=` when loading | Not needed. Models are arguments, and globals are read from the function's own module, which the artifact imports. |
+| `external_data=` when saving and loading, `f_globals=` when loading | Not needed. Globals are read from the function's own module, which the artifact imports. A value that a closure held becomes an argument of the function. |
 | `compiled_fn.disable_guard_check()` | There is no switch at call time. Drop the guards at capture with `DynamoTracer(guard_filter_fn=..., require_no_risky_drops=False)`; nothing checks them when the artifact runs. |
 | `compile_on_one_rank` set around `aot_compile` | Set `torch.compiler.config.compile_on_one_rank` around the capture block. |
+| Load the file if it exists, otherwise `aot_compile` and save in the same process | `load` if both files exist. Otherwise make the first calls in a `capture` block, which returns their results, then `load` the files it wrote. |
 
 Two differences need a change in how the code is organized. The function has to
 live in an importable module, so a closure or a function defined in a notebook
