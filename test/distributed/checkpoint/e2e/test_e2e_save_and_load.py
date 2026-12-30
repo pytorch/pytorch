@@ -500,11 +500,11 @@ class TestNoCPU(DTensorTestBase):
     @skip_if_lt_x_gpu(NUM_DEVICES)
     @with_comms
     def test_no_cpu(self, device):
+        tensor = torch.ones(1, device=_local_device(device, self.rank))
         with self.assertRaisesRegex(
             AssertionError, r"A CPU backend must be enabled for async save;.*?"
         ):
-            f = saver.async_save({})
-            f.result()
+            saver.async_save({"tensor": tensor}).result()
 
 
 class TestInitStateDict(DTensorTestBase):
@@ -604,7 +604,7 @@ class TestInitStateDict(DTensorTestBase):
 instantiate_device_type_tests(
     TestE2ESaveAndLoad,
     globals(),
-    except_for=["cpu"],
+    except_for=("cpu",),
     allow_xpu=True,
 )
 instantiate_device_type_tests(
