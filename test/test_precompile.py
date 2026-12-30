@@ -3005,8 +3005,9 @@ class TestPrecompile(TestCase):
         tree = ast.parse(stub.read_text())
         imports = [n for n in tree.body if isinstance(n, ast.ImportFrom)]
         self.assertEqual([n.module for n in imports], ["torch.compiler.precompile"])
-        names = {alias.asname for alias in imports[0].names}
-        self.assertEqual(names, {*torch.compiler.precompile.__all__, "PrecompileError"})
+        reexports = {(alias.name, alias.asname) for alias in imports[0].names}
+        names = (*torch.compiler.precompile.__all__, "PrecompileError")
+        self.assertEqual(reexports, {(name, name) for name in names})
 
     @parametrize("name", _PRECOMPILE_PUBLIC_MEMBERS)
     def test_precompile_public_members_resolve(self, name):
