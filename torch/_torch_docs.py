@@ -1646,13 +1646,15 @@ bincount(input, weights=None, minlength=0) -> Tensor
 
 Count the frequency of each value in an array of non-negative ints.
 
-The number of bins (size 1) is one larger than the largest value in
-:attr:`input` unless :attr:`input` is empty, in which case the result is a
-tensor of size 0. If :attr:`minlength` is specified, the number of bins is at least
-:attr:`minlength` and if :attr:`input` is empty, then the result is tensor of size
-:attr:`minlength` filled with zeros. If ``n`` is the value at position ``i``,
-``out[n] += weights[i]`` if :attr:`weights` is specified else
-``out[n] += 1``.
+Returns a 1-D tensor ``out`` where ``out[n]`` accumulates the count for
+value ``n``: if :attr:`weights` is specified, ``out[n] += weights[i]`` for
+each occurrence at index ``i``; otherwise, ``out[n] += 1``.
+
+By default, the output has ``max(input) + 1`` bins (covering ``0`` through
+``max(input)``). If :attr:`minlength` is specified, the output has at least
+``minlength`` bins, padded with zeros. If :attr:`input` is empty, the result
+is a tensor of length :attr:`minlength` filled with zeros (so size ``0`` when
+``minlength=0``).
 
 Note:
     {backward_reproducibility_note}
