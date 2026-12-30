@@ -1257,6 +1257,7 @@ ownership:
       - /torch/_precompile.py
       - /torch/_precompile_driver.py
       - /torch/csrc/inductor/
+      - /torch/precompile.pyi
       - /torch/utils/_indented_buffer.py
   - name: flex_attention_inductor
     labels: ["module: inductor", "module: flex attention"]
