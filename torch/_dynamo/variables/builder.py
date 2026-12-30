@@ -246,6 +246,7 @@ from .nn_module import (
     UnspecializedBuiltinNNModuleVariable,
     UnspecializedNNModuleVariable,
 )
+from .optimizer import OptimizerVariable
 from .script_object import CustomClassObjectVariable
 from .sets import OrderedSetVariable, SetVariable
 from .streams import EventVariable, StreamVariable
@@ -836,7 +837,13 @@ class VariableBuilder:
             return None
 
         if self.source != result.source:
-            dup_guard = make_dupe_guard(self.source, result.source)
+            # DUPLICATE_INPUT skips optimizer sources, so optimizers take the
+            # ID_MATCH fallback below.
+            dup_guard = (
+                None
+                if isinstance(result, OptimizerVariable)
+                else make_dupe_guard(self.source, result.source)
+            )
             if dup_guard is not None:
                 self.install_guards(
                     dup_guard,
@@ -850,7 +857,8 @@ class VariableBuilder:
                     ),
                 )
             elif (
-                is_from_attr_proxy_source(self.source)
+                isinstance(result, OptimizerVariable)
+                or is_from_attr_proxy_source(self.source)
                 or isinstance(self.source, MappingProxyMappingSource)
                 or (
                     result.source is not None
@@ -864,11 +872,15 @@ class VariableBuilder:
                     raise AssertionError("Tracked alias must have a source")
                 # make_dupe_guard cannot relate local and global sources. Reusing
                 # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
+                # object (an optimizer, a base module, or the mapping behind a
+                # mappingproxy), so pin each source to its compile-time object.
+                # A constant source cannot be guarded and needs no guard.
                 install_guard(
-                    self.source.make_guard(GuardBuilder.ID_MATCH),
-                    result.source.make_guard(GuardBuilder.ID_MATCH),
+                    *(
+                        source.make_guard(GuardBuilder.ID_MATCH)
+                        for source in (self.source, result.source)
+                        if not is_constant_source(source)
+                    ),
                     recompile_hint=(
                         f"Dynamo reused one tracked value for "
                         f"{strip_local_scope(self.source.name)!r} and "

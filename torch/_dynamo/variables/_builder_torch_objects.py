@@ -38,7 +38,7 @@ from ..source import (
     OptimizerSource,
 )
 from ..utils import set_example_value
-from .base import AttributeMutationExisting, VariableTracker
+from .base import VariableTracker
 from .builder import GraphArg, VariableBuilder
 from .ctx_manager import (
     AutocastModeVariable,
@@ -396,11 +396,8 @@ def wrap_optimizer(
         ),
     )
     builder.source = OptimizerSource(builder.source)
-    return OptimizerVariable(
-        value,
-        source=builder.source,
-        mutation_type=AttributeMutationExisting(),
-    )
+    result = OptimizerVariable(value, source=builder.source)
+    return builder.tx.output.side_effects.track_object_existing(value, result)
 
 
 def wrap_dispatch_key_set(

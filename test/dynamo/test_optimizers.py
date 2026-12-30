@@ -40,6 +40,83 @@ class MyOptimizer(torch.optim.Optimizer):
 class End2EndTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_tensor_attribute_set_on_optimizer_is_written_back(self):
+        # GradScaler sets optimizer.found_inf before a fused step. A tensor
+        # stored on the optimizer in the compiled region must reach the eager
+        # step after the graph break, and the optimizer after the frame returns.
+        param = torch.randn(4)
+        param.grad = torch.randn(4)
+        opt = torch.optim.SGD([param], lr=0.1, momentum=0.9, fused=True)
+        before = param.clone()
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt)
+        def step():
+            opt.found_inf = torch.ones(())
+            opt.step()
+
+        step()
+        self.assertGreaterEqual(cnt.frame_count, 1)
+        self.assertEqual(param, before)
+        self.assertEqual(opt.found_inf, torch.ones(()))
+
+    def test_tensor_attribute_set_on_optimizer_is_written_back_fullgraph(self):
+        opt = torch.optim.SGD([torch.randn(4)], lr=0.1)
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt, fullgraph=True)
+        def fn(x):
+            opt.found_inf = x + 1
+            return x * 2
+
+        x = torch.randn(())
+        self.assertEqual(fn(x), x * 2)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(opt.found_inf, x + 1)
+
+    def test_optimizer_aliased_by_global_and_argument_is_guarded(self):
+        global _global_opt
+        _global_opt = torch.optim.SGD([torch.randn(4)], lr=0.1)
+        self.addCleanup(globals().pop, "_global_opt", None)
+        other = torch.optim.SGD([torch.randn(4)], lr=0.1)
+
+        @torch.compile(backend="eager")
+        def fn(opt, x):
+            return x + 1, _global_opt is opt
+
+        x = torch.randn(4)
+        self.assertTrue(fn(_global_opt, x)[1])
+        self.assertFalse(fn(other, x)[1])
+
+    def test_optimizer_aliased_by_two_arguments_is_guarded(self):
+        opt = torch.optim.SGD([torch.randn(4)], lr=0.1)
+        other = torch.optim.SGD([torch.randn(4)], lr=0.1)
+
+        @torch.compile(backend="eager")
+        def fn(a, b, x):
+            return x + 1, a is b
+
+        x = torch.randn(4)
+        self.assertTrue(fn(opt, opt, x)[1])
+        self.assertFalse(fn(opt, other, x)[1])
+
+    def test_optimizer_aliased_by_argument_and_constant_result(self):
+        opt = torch.optim.SGD([torch.randn(4)], lr=0.1)
+
+        @torch._dynamo.assume_constant_result
+        def get_opt():
+            return opt
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(o, x):
+            lr = o.defaults["lr"]
+            return x * lr, get_opt() is o
+
+        x = torch.randn(4)
+        out, same = fn(opt, x)
+        self.assertEqual(out, x * 0.1)
+        self.assertTrue(same)
+
     # https://github.com/pytorch/torchdynamo/issues/1604
     def test_optimizing_over_tensor_with_requires_grad(self):
         class Net(torch.nn.Module):
