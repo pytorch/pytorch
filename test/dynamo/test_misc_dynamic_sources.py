@@ -2,7 +2,6 @@
 import torch
 import torch._inductor.test_case
 from torch._dynamo.testing import CompileCounter
-from torch._dynamo.variables import builder
 from torch._inductor.utils import fresh_cache
 from torch.testing._internal.common_utils import HardwareClassification
 
@@ -18,8 +17,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
     def test_dynamic_sources_force_parameter_static_shapes_and_property_static_shapes_override(
         self,
     ):
-        builder._DYNAMIC_SOURCES = None
-
         counter = CompileCounter()
 
         class Y(torch.nn.Module):
@@ -53,8 +50,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(dynamic_sources="L['self']._modules['inner'].x")
     def test_dynamic_sources_precedence_over_int_specialization(self):
-        builder._DYNAMIC_SOURCES = None
-
         counter = CompileCounter()
 
         class Model(torch.nn.Module):
@@ -106,7 +101,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(dynamic_values="1111")
     def test_dynamic_values_int(self):
-        builder._DYNAMIC_VALUES = None
         counter = CompileCounter()
 
         @torch.compile(backend=counter)
@@ -122,7 +116,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(dynamic_values="1111")
     def test_dynamic_values_tensor(self):
-        builder._DYNAMIC_VALUES = None
         counter = CompileCounter()
 
         @torch.compile(backend=counter)
@@ -139,7 +132,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
     @torch._dynamo.config.patch(assume_static_by_default=True)
     @torch.compiler.config.patch(dynamic_values="1111")
     def test_dynamic_values_no_match_specializes(self):
-        builder._DYNAMIC_VALUES = None
         counter = CompileCounter()
 
         @torch.compile(backend=counter)
@@ -156,7 +148,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
     def test_dynamic_values_graph_break(self):
         """Motivating use case: graph breaks drop dynamic-ness in eager code,
         but the sentinel value lets the second compiled region re-mark dynamic."""
-        builder._DYNAMIC_VALUES = None
         counter = CompileCounter()
 
         def foo(x):
@@ -177,7 +168,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(dynamic_values="1111, 2222")
     def test_dynamic_values_multiple(self):
-        builder._DYNAMIC_VALUES = None
         counter = CompileCounter()
 
         @torch.compile(backend=counter)
@@ -269,8 +259,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(dynamic_sources="L['x']:0")
     def test_dynamic_sources_per_dim_single(self):
-        builder._DYNAMIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(dynamic=False, backend=counter)
@@ -290,8 +278,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(dynamic_sources="L['x']:0, L['x']:2")
     def test_dynamic_sources_per_dim_multiple(self):
-        builder._DYNAMIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(dynamic=False, backend=counter)
@@ -312,8 +298,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
     @torch.compiler.config.patch(dynamic_sources="L['x']")
     def test_dynamic_sources_no_dim_suffix_marks_all_dims(self):
         # Backward-compat: an entry without ":N" still marks ALL dims dynamic.
-        builder._DYNAMIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(dynamic=False, backend=counter)
@@ -328,8 +312,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(static_sources="L['x']")
     def test_static_sources_tensor(self):
-        builder._STATIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(backend=counter)
@@ -346,8 +328,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(static_sources="L['x']")
     def test_static_sources_int(self):
-        builder._STATIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(backend=counter)
@@ -362,8 +342,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(static_sources="L['x']")
     def test_static_sources_dynamic_override(self):
-        builder._STATIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(dynamic=True, backend=counter)
@@ -378,8 +356,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(static_sources="L\\['x.*'\\]")
     def test_static_sources_regex(self):
-        builder._STATIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(dynamic=True, backend=counter)
@@ -393,8 +369,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(static_sources="L['x']:1")
     def test_static_sources_per_dim(self):
-        builder._STATIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(dynamic=True, backend=counter)
@@ -415,9 +389,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
         static_sources="L['x']",
     )
     def test_static_sources_beat_dynamic_values_tensor(self):
-        builder._DYNAMIC_VALUES = None
-        builder._STATIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(backend=counter)
@@ -438,9 +409,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
         static_sources="L['x']",
     )
     def test_static_sources_beat_dynamic_values_int(self):
-        builder._DYNAMIC_VALUES = None
-        builder._STATIC_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(backend=counter)
@@ -458,8 +426,6 @@ class DynamicSourcesTests(torch._inductor.test_case.TestCase):
 
     @torch.compiler.config.patch(unbacked_sources="L['x']:0")
     def test_unbacked_sources_per_dim(self):
-        builder._UNBACKED_SOURCES = None
-
         counter = CompileCounter()
 
         @torch.compile(dynamic=False, backend=counter)
