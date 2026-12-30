@@ -146,6 +146,41 @@ class TestGenPyi(unittest.TestCase):
 
 
 class TestCreateDerivative(unittest.TestCase):
+    def test_argument_shadows_gradient(self) -> None:
+        for name, formula in (
+            ("grad", "grad"),
+            ("grads", "grads[1]"),
+            ("grad_x", "grad_x"),
+        ):
+            with self.subTest(name=name):
+                schema = FunctionSchema.parse(
+                    f"func(Tensor {name}) -> (Tensor x, Tensor y)"
+                )
+                native_function = dataclasses.replace(
+                    DEFAULT_NATIVE_FUNCTION, func=schema
+                )
+                with self.assertRaisesRegex(RuntimeError, f"argument named {name} "):
+                    load_derivatives.create_derivative(
+                        native_function,
+                        formula=formula,
+                        var_names=(name,),
+                        available_named_gradients=["grad_x", "grad_y"],
+                    )
+
+    def test_unused_grad_argument(self) -> None:
+        schema = FunctionSchema.parse(
+            "func(Tensor grad, Tensor other) -> (Tensor x, Tensor y)"
+        )
+        native_function = dataclasses.replace(DEFAULT_NATIVE_FUNCTION, func=schema)
+        derivative = load_derivatives.create_derivative(
+            native_function,
+            formula="grad_x",
+            var_names=("other",),
+            available_named_gradients=["grad_x", "grad_y"],
+        )
+        self.assertEqual(derivative.saved_inputs, ())
+        self.assertEqual(derivative.named_gradients, {"grad_x"})
+
     def test_named_grads(self) -> None:
         schema = FunctionSchema.parse(
             "func(Tensor a, Tensor b) -> (Tensor x, Tensor y)"

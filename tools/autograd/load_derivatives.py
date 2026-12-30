@@ -198,6 +198,19 @@ def create_derivative(
     var_names: tuple[str, ...],
     available_named_gradients: Sequence[str],
 ) -> Derivative:
+    # A backward formula cannot distinguish an input from an output gradient
+    # with the same name. Existing schemas may have an unused input named grad.
+    gradient_names = {"grad", "grads", *available_named_gradients}
+    for arg in f.func.arguments.flat_all:
+        if arg.name in gradient_names and re.search(
+            IDENT_REGEX.format(arg.name), formula
+        ):
+            raise RuntimeError(
+                f"Schema for {f.func.name} has an argument named {arg.name} "
+                "that conflicts with an output gradient in derivatives.yaml. "
+                "Please use a different name in native_functions.yaml."
+            )
+
     original_formula = formula
     arguments: list[NamedCType] = [
         a.nctype.remove_const_ref() for a in cpp_arguments(f)
