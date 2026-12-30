@@ -75,7 +75,6 @@ from ..utils import (
     fqn,
     guard_if_dyn,
     hashable,
-    is_wrapper_or_member_descriptor,
     no_keywords,
     no_positional,
     proxy_args_kwargs,
@@ -347,10 +346,8 @@ class BaseTorchVariable(VariableTracker):
             or isinstance(value, (torch._ops.OpOverload, torch._ops.OpOverloadPacket))
         ):
             install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
-        elif is_wrapper_or_member_descriptor(value) or isinstance(
-            value, torch._dynamo.compiled_autograd.Op
-        ):
-            # Don't need to guard on wrappers
+        elif isinstance(value, torch._dynamo.compiled_autograd.Op):
+            # Don't need to guard on compiled_autograd Ops
             pass
         else:
             install_guard(source.make_guard(GuardBuilder.FUNCTION_MATCH))
