@@ -1320,6 +1320,7 @@ class InstructionTranslatorBase(
     block_stack: list[BlockStackEntry]
     lineno: int
     kw_names: ConstantVariable | None
+    literal_kwargs: dict[str, VariableTracker] | None = None
     accept_prefix_inst: bool
     prefix_insts: list[Instruction]
     inline_depth: int
@@ -3247,14 +3248,13 @@ class InstructionTranslatorBase(
             )
 
         # Map to a dictionary of str -> VariableTracker
-        kwargs = kwargsvars.keys_as_python_constant()
-        if not all(isinstance(k, str) for k in kwargs):
+        # pyrefly: ignore [bad-assignment, unbound-name]
+        kwargsvars = kwargsvars.keys_as_python_constant()
+        # pyrefly: ignore [not-iterable]
+        if not all(isinstance(k, str) for k in kwargsvars):
             exc.raise_type_error(self, "keywords must be strings")
-        if torch._has_frozendict and kwargs:
-            # Binding **kwargs creates fresh key trackers without sources.
-            self.output.untracked_keyword_ids.update(map(id, kwargs))
         # pyrefly: ignore [bad-argument-type, unbound-name]
-        self.call_function(fn, argsvars.items, kwargs)
+        self.call_function(fn, argsvars.items, kwargsvars)
 
     def LOAD_METHOD_SUPER(self, inst: Instruction) -> None:
         self.CALL_FUNCTION(dataclasses.replace(inst, argval=2))
@@ -4409,13 +4409,6 @@ class InstructionTranslatorBase(
             )
         if not obj.is_mutable():
             raise AssertionError("expected obj.is_mutable() to be true")
-        # Earlier ** expansions may have discarded the original key sources.
-        if torch._has_frozendict and (inst.opname == "DICT_MERGE" or obj.items):
-            mapping = v
-            while isinstance(mapping, variables.MappingProxyVariable):
-                mapping = mapping.dv_dict
-            if isinstance(mapping, variables.FrozenDictVariable):
-                variables.FrozenDictVariable.unsupported("expanding frozendict entries")
         if inst.opname == "DICT_MERGE":
             v = v.realize()
             if isinstance(v, ConstDictVariable):
@@ -4731,12 +4724,18 @@ class InstructionTranslatorBase(
             # pyrefly: ignore [implicit-any]
             kwargs = {}
 
+        if call_kw:
+            # Only CALL_KW supplies literal names. Expanded and partial keywords
+            # can have equal names but different key objects on the next call.
+            self.literal_kwargs = kwargs
         try:
             # if call_function fails, need to set kw_names to None, otherwise
             # a subsequent call may have self.kw_names set to an old value
             self.call_function(fn, args, kwargs)
         finally:
             self.kw_names = None
+            if call_kw:
+                self.literal_kwargs = None
 
     @break_graph_if_unsupported(
         push=True,
