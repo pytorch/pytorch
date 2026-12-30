@@ -37,7 +37,7 @@ PYTORCH_ROOT = scm_root()
 CHECK_SHARDS: list[list[str]] = [
     ["clang-analyzer-*"],
     ["bugprone-*"],
-    ["cppcoreguidelines-*", "hicpp-*", "misc-*"],
+    ["cppcoreguidelines-*", "misc-*"],
     ["modernize-*", "performance-*", "readability-*"],
 ]
 
@@ -334,8 +334,10 @@ def main() -> None:
         for future in concurrent.futures.as_completed(futures):
             try:
                 for lint_message in future.result():
-                    if lint_message not in seen:
-                        seen.add(lint_message)
+                    # Aliased checks in different shards differ only in name.
+                    key = lint_message._replace(name="")
+                    if key not in seen:
+                        seen.add(key)
                         print(json.dumps(lint_message._asdict()), flush=True)
             except Exception:
                 logging.critical('Failed at "%s".', futures[future])
