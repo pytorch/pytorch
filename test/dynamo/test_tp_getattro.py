@@ -2464,10 +2464,7 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
 
-    @unittest.expectedFailure
     def test_member_descriptor_get_explicit(self):
-        # The slot write performed by __init__ is not visible to
-        # MemberDescriptorVariable.tp_descr_get_impl, so the read raises.
         class MyClass:
             __slots__ = ("x",)
 
@@ -2478,6 +2475,29 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
             return MyClass.__dict__["x"].__get__(MyClass(), MyClass)
 
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
+
+    def test_member_descriptor_get_sees_pending_writes(self):
+        class MyClass:
+            __slots__ = ("x",)
+
+        descr = MyClass.__dict__["x"]
+
+        def fn(t, obj):
+            out = [descr.__get__(obj, MyClass)]
+            obj.x = t + 1
+            out.append(descr.__get__(obj, MyClass))
+            del obj.x
+            try:
+                descr.__get__(obj, MyClass)
+            except AttributeError as e:
+                out.append(str(e))
+            return out
+
+        eager_obj, compiled_obj = MyClass(), MyClass()
+        eager_obj.x = compiled_obj.x = 1
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt(torch.ones(1), compiled_obj), fn(torch.ones(1), eager_obj))
+        self.assertFalse(hasattr(compiled_obj, "x"))
 
     def test_getset_descriptor_set_explicit(self):
         # __cause__ is a getset modeled in tp_getset (ExceptionVariable), so
@@ -2770,6 +2790,50 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         expected = fn(x)
         actual = compiled_fn(x)
         self.assertEqual(actual, expected)
+
+    def test_class_property_on_user_class(self):
+        # A __class__ defined in the class body is found by _PyType_Lookup
+        # before object's getset, as proxy and mock classes rely on.
+        class Target:
+            pass
+
+        class Proxy:
+            def __init__(self, cls):
+                self.cls = cls
+
+            @property
+            def __class__(self):
+                return self.cls
+
+            @property
+            def prop(self):
+                return type(self).__name__
+
+            @classmethod
+            def owner(cls):
+                return cls
+
+        def fn(x, p):
+            local = Proxy(Target)
+            return (
+                x + 1,
+                p.__class__,
+                local.__class__,
+                object.__getattribute__(p, "__class__"),
+                type(p),
+                p.prop,
+                p.owner(),
+            )
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.ones(1)
+        # A descriptor's owner is type(p), not p.__class__, and a proxy
+        # claiming int is still built from its real type.
+        for p in (Proxy(Target), Proxy(int), Proxy(Target)):
+            self.assertEqual(opt_fn(x, p), fn(x, p))
+        # p.__class__ is guarded per proxied class; Proxy(Target) reuses the first entry.
+        self.assertEqual(cnt.frame_count, 2)
 
 
 instantiate_parametrized_tests(TpGetattroTests)

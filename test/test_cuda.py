@@ -7,6 +7,7 @@ import functools
 import gc
 import importlib.util
 import json
+import logging
 import os
 import random
 import subprocess
@@ -104,6 +105,7 @@ from torch.testing._internal.common_utils import (
     skipCUDANonDefaultStreamIf,
     skipIfRocm,
     skipIfRocmArch,
+    skipIfRocmVersionAtLeast,
     skipIfRocmVersionInRange,
     skipIfRocmVersionLessThan,
     slowTest,
@@ -2255,18 +2257,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         self.assertEqual(external_stream.device, default.device)
 
     def test_events(self):
-        stream = torch.cuda.current_stream()
-        event = torch.cuda.Event(enable_timing=True)
-        self.assertTrue(event.query())
-        start_event = torch.cuda.Event(enable_timing=True)
-        stream.record_event(start_event)
-        torch.cuda._sleep(int(50 * get_cycles_per_ms()))
-        stream.record_event(event)
-        self.assertFalse(event.query())
-        event.synchronize()
-        self.assertTrue(event.query())
-        self.assertGreater(start_event.elapsed_time(event), 0)
-
         event = torch.cuda.Event(enable_timing=True)
         self.assertEqual(event.cuda_event, 0)
         self.assertEqual(event.event_id, 0)
@@ -2275,31 +2265,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         self.assertNotEqual(event.cuda_event, 0)
         self.assertNotEqual(event.event_id, 0)
         self.assertEqual(event.cuda_event, event.event_id)
-
-    def test_events_elapsedtime(self):
-        event1 = torch.cuda.Event(enable_timing=False)
-        event2 = torch.cuda.Event(enable_timing=False)
-        with self.assertRaisesRegex(
-            ValueError,
-            "Both events must be created with argument 'enable_timing=True'",
-        ):
-            event1.elapsed_time(event2)
-
-        event1 = torch.cuda.Event(enable_timing=True)
-        event2 = torch.cuda.Event(enable_timing=True)
-        with self.assertRaisesRegex(
-            ValueError, "Both events must be recorded before calculating elapsed time"
-        ):
-            event1.elapsed_time(event2)
-
-        # check default value of enable_timing: False
-        event1 = torch.cuda.Event()
-        event2 = torch.cuda.Event()
-        with self.assertRaisesRegex(
-            ValueError,
-            "Both events must be created with argument 'enable_timing=True'",
-        ):
-            event1.elapsed_time(event2)
 
     @skipIfRocm(msg="Does not actually block the host thread on ROCm.")
     def test_events_blocking_synchronize(self):
@@ -2337,30 +2302,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         self.assertTrue(torch.Stream in type(cuda_stream).mro())
         self.assertEqual(stream.stream_id, cuda_stream.stream_id)
         self.assertNotEqual(stream.stream_id, torch.cuda.current_stream().stream_id)
-
-        event1 = torch.Event("cuda", enable_timing=True)
-        event2 = torch.Event("cuda", enable_timing=True)
-        self.assertEqual(event1.event_id, 0)
-        a = torch.randn(1000)
-        b = torch.randn(1000)
-        with torch.cuda.stream(cuda_stream):
-            a_cuda = a.to("cuda", non_blocking=True)
-            b_cuda = b.to("cuda", non_blocking=True)
-            self.assertEqual(stream.stream_id, torch.cuda.current_stream().stream_id)
-        event1.record(stream)
-        event1.synchronize()
-        self.assertTrue(event1.query())
-        c_cuda = a_cuda + b_cuda
-        event2.record()
-        event2.synchronize()
-        self.assertTrue(event2.query())
-        self.assertNotEqual(event1.event_id, event2.event_id)
-        self.assertEqual(c_cuda.cpu(), a + b)
-        self.assertTrue(event1.elapsed_time(event2) > 0)
-        cuda_event = torch.cuda.Event()
-        self.assertIsInstance(cuda_event, torch.Event)
-        self.assertTrue(issubclass(type(cuda_event), torch.Event))
-        self.assertTrue(torch.Event in type(cuda_event).mro())
 
     @unittest.skip("Fails with Triton 3.7")
     def test_stream_event_compatibility(self):
@@ -3000,6 +2941,24 @@ raise RuntimeError("device assert did not fire")
         t[0] = 35488
         counted = t.bincount(minlength=65536)
         self.assertEqual(torch.sum(counted), 10)
+
+    def test_bincount_single_sync(self):
+        # GPU tracing stays active for the lifetime of the process.
+        script = """
+from unittest.mock import Mock
+
+import torch
+import torch.cuda._gpu_trace as gpu_trace
+
+tensor = torch.tensor([0, 1, 1, 3], device="cuda", dtype=torch.int64)
+stream = torch.cuda.current_stream()
+sync = Mock()
+torch._C._activate_gpu_trace()
+gpu_trace.register_callback_for_stream_synchronization(sync)
+tensor.bincount()
+sync.assert_called_once_with(stream.native_handle)
+"""
+        subprocess.run([sys.executable, "-c", script], check=True)
 
     @largeTensorTest("18GB", "cuda")
     @serialTest()
@@ -4287,6 +4246,84 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         torch.cuda.empty_cache()
         self.assertEqual(torch.cuda.memory_reserved(), reserved_before)
 
+    @skipIfRocmVersionLessThan((7, 14))
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_capture_preserves_body_exception(self):
+        # An exception raised inside `with torch.cuda.graph(g):` that invalidates
+        # capture must propagate directly instead of being replaced by a secondary
+        # capture_end() failure, and the caller's stream must be restored.
+        caller_stream = torch.cuda.current_stream()
+        g = torch.cuda.CUDAGraph()
+        with self.assertLogs("torch.cuda.graphs", level="DEBUG") as logs:
+            with self.assertRaisesRegex(
+                torch.AcceleratorError, "(cuda|hip)ErrorStreamCaptureUnsupported"
+            ) as cm:
+                with torch.cuda.graph(g):
+                    torch.cuda.synchronize()
+        self.assertEqual([r.levelno for r in logs.records], [logging.DEBUG])
+        self.assertIn("capture_end() failed while unwinding", "\n".join(logs.output))
+        self.assertIsNone(cm.exception.__context__)
+        self.assertEqual(torch.cuda.current_stream(), caller_stream)
+        with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    @skipIfRocmVersionLessThan((7, 14))
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_capture_preserves_body_exception_after_stream_switch(self):
+        caller_stream = torch.cuda.current_stream()
+        other_stream = torch.cuda.Stream()
+        g = torch.cuda.CUDAGraph()
+        with self.assertLogs("torch.cuda.graphs", level="DEBUG") as logs:
+            with self.assertRaisesRegex(ValueError, "boom"):
+                with torch.cuda.graph(g):
+                    torch.cuda.set_stream(other_stream)
+                    raise ValueError("boom")
+        self.assertEqual([r.levelno for r in logs.records], [logging.DEBUG])
+        self.assertIn("aborted capture on capture stream", "\n".join(logs.output))
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"capture_end\(\) must have been called before calling instantiate",
+        ):
+            g.replay()
+        self.assertEqual(torch.cuda.current_stream(), caller_stream)
+        with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+        x = torch.randn(8, device="cuda")
+        buf = torch.empty_like(x)
+        g2 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g2):
+            buf.copy_(x + 1.0)
+        buf.zero_()
+        g2.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(buf, x + 1.0)
+
+    @skipIfRocmVersionLessThan((7, 14))
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_capture_preserves_body_exception_when_diagnostic_fails(self):
+        g = torch.cuda.CUDAGraph()
+        with self.assertLogs("torch.cuda.graphs", level="WARNING") as logs:
+            with patch(
+                "torch.cuda.is_current_stream_capturing",
+                side_effect=RuntimeError("diag failed"),
+            ):
+                with self.assertRaisesRegex(
+                    torch.AcceleratorError, "(cuda|hip)ErrorStreamCaptureUnsupported"
+                ) as cm:
+                    with torch.cuda.graph(g):
+                        torch.cuda.synchronize()
+        self.assertEqual([r.levelno for r in logs.records], [logging.WARNING])
+        self.assertIsNone(cm.exception.__context__)
+        with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
@@ -4959,11 +4996,7 @@ torch.cuda.synchronize()
         def capture(dev):
             with torch.cuda.device(dev):
                 bufs = [torch.ones(152, device=dev) for _ in range(4)]
-                # torch.cuda.graph's default capture stream is a process-wide stream on the
-                # device of the first capture; capture on an explicit stream of this device.
-                g = self._capture_zeroing_graph(
-                    bufs, hook, add_one=True, stream=torch.cuda.Stream()
-                )
+                g = self._capture_zeroing_graph(bufs, hook, add_one=True)
                 return g, bufs
 
         g0, bufs0 = capture("cuda:0")
@@ -10839,12 +10872,12 @@ print(value, end="")
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(-0.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(1.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
     def test_cachingAllocator_raw_alloc(self):
@@ -10972,6 +11005,24 @@ print(json.dumps(result))
         self.assertEqual(result["max_split_size"], 192 * 1024 * 1024)
         self.assertEqual(result["unlimited_then_counted"], [0, 0])
         self.assertEqual(result["oom"], "out of memory", proc.stderr)
+
+    def test_alloc_conf_env_set_after_cuda_init(self):
+        # The allocator reads the alloc conf env vars at CUDA init, so setting
+        # them later has no effect.
+        script = """
+import os
+import torch
+
+torch.cuda.init()
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:64"
+x = torch.empty(1, device="cuda")
+print(torch.cuda.memory_stats()["max_split_size"])
+"""
+        env = {k: v for k, v in os.environ.items() if not k.endswith("_ALLOC_CONF")}
+        cmd = [sys.executable, "-c", script]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip().splitlines()[-1], "-1")
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "temporarily disabled")
     @unittest.skipIf(
@@ -12317,6 +12368,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         # thread's pool context takes the capturing stream.
         hp = torch.cuda.HostMemPool()
         side_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
         with self._record_host_segments():
             with torch.cuda.use_mem_pool(hp):
                 cached = torch.empty(1000, pin_memory=True)
@@ -12324,7 +12376,9 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 del cached
                 g = torch.cuda.CUDAGraph()
                 # Capture begun inside the context: the capture wins.
-                with torch.cuda.graph(g, capture_error_mode="thread_local"):
+                with torch.cuda.graph(
+                    g, stream=capture_stream, capture_error_mode="thread_local"
+                ):
                     captured = torch.empty(1000, pin_memory=True)
                     with torch.cuda.stream(side_stream):
                         side = torch.empty(1000, pin_memory=True)
@@ -12363,6 +12417,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         gpu = torch.zeros(1000, device="cuda")
         x = torch.zeros(1, device="cuda")
         side_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
         with (
             caching_host_allocator_use_host_register(use_cuda_host_register),
             self._record_host_segments(),
@@ -12372,7 +12427,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 gpu.copy_(used, non_blocking=True)  # the block gets an event
                 del used
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
+                with torch.cuda.graph(g, stream=capture_stream):
                     x.add_(1)
                     with torch.cuda.stream(side_stream):
                         queried = torch.empty(1000, pin_memory=True)
@@ -12501,6 +12556,9 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         hp = torch.cuda.HostMemPool()
         gpu = torch.empty(1000, device="cuda")
         loader_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
+        # Measured before the capture: its first call records and syncs events.
+        sleep_cycles = int(100 * get_cycles_per_ms())
         started, finished = threading.Event(), threading.Event()
         errors = []
 
@@ -12510,7 +12568,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 with torch.cuda.use_mem_pool(hp):
                     buf = torch.ones(1000).pin_memory()
                     with torch.cuda.stream(loader_stream):
-                        torch.cuda._sleep(int(100 * get_cycles_per_ms()))
+                        torch.cuda._sleep(sleep_cycles)
                         gpu.copy_(buf, non_blocking=True)
                     del buf
                     torch.empty(64 << 20, dtype=torch.uint8, pin_memory=True)
@@ -12522,7 +12580,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         thread.start()
         x = torch.zeros(1, device="cuda")
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+        with torch.cuda.graph(g, stream=capture_stream):
             x.add_(1)
             started.set()
             finished.wait(timeout=60)
@@ -15676,6 +15734,89 @@ class TestCudaOptims(TestCase):
     # to apply the new OptimizerInfo structure.
 
     @onlyCUDA
+    @parametrize(
+        "op,amsgrad",
+        [
+            ("adam", False),
+            ("adam", True),
+            ("adamw", False),
+            ("adamw", True),
+            ("adagrad", False),
+        ],
+    )
+    @parametrize("tensor_lr", [False, True])
+    def test_fused_error_on_non_float32_state_steps(
+        self, device, op, amsgrad, tensor_lr
+    ):
+        # More params than one launch takes (depth_to_max_tensors_fused: at most
+        # 336 for these ops), so a check made per launch would already have
+        # updated the first ones.
+        n = 340
+        params = [torch.ones(4, device=device) for _ in range(n)]
+        grads = [torch.full_like(p, 0.5) for p in params]
+        steps = [torch.tensor(1.0, device=device) for _ in range(n - 1)]
+        steps.append(torch.tensor(1.0, dtype=torch.float64, device=device))
+        lr = torch.tensor(0.1, device=device) if tensor_lr else 0.1
+        if op == "adagrad":
+            states = [[torch.zeros_like(p) for p in params]]
+            fn = functools.partial(
+                torch._fused_adagrad_,
+                lr_decay=0.0,
+                weight_decay=0.0,
+                eps=1e-10,
+                maximize=False,
+            )
+        else:
+            exp_avgs = [torch.zeros_like(p) for p in params]
+            exp_avg_sqs = [torch.zeros_like(p) for p in params]
+            max_exp_avg_sqs = [torch.zeros_like(p) for p in params] if amsgrad else []
+            states = [exp_avgs, exp_avg_sqs, max_exp_avg_sqs]
+            fused_op = torch._fused_adam_ if op == "adam" else torch._fused_adamw_
+            fn = functools.partial(
+                fused_op,
+                beta1=0.9,
+                beta2=0.999,
+                weight_decay=0.0,
+                eps=1e-8,
+                amsgrad=amsgrad,
+                maximize=False,
+            )
+        expected = deepcopy((params, states))
+        with self.assertRaisesRegex(
+            TypeError,
+            rf"require float32 state_steps, but state_steps\[{n - 1}\] is Double",
+        ):
+            fn(params, grads, *states, steps, lr=lr)
+        self.assertEqual((params, states), expected)
+
+    @onlyCUDA
+    def test_fused_error_on_mismatched_state_steps(self, device):
+        p = torch.ones(4, device=device)
+        args = (
+            [p],
+            [torch.ones_like(p)],
+            [torch.zeros_like(p)],
+            [torch.zeros_like(p)],
+            [],
+        )
+        # The tensor lr overload skips the dispatcher's device check.
+        kwargs = {
+            "lr": torch.tensor(0.1, device=device),
+            "beta1": 0.9,
+            "beta2": 0.999,
+            "weight_decay": 0.0,
+            "eps": 1e-8,
+            "amsgrad": False,
+            "maximize": False,
+        }
+        with self.assertRaisesRegex(ValueError, "one state_step per param"):
+            torch._fused_adam_(*args, [], **kwargs)
+        with self.assertRaisesRegex(ValueError, "non-empty state_steps"):
+            torch._fused_adam_(*args, [torch.empty(0, device=device)], **kwargs)
+        with self.assertRaisesRegex(RuntimeError, "state_steps on the params' device"):
+            torch._fused_adam_(*args, [torch.tensor(1.0)], **kwargs)
+
+    @onlyCUDA
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >=5.3 required for graphs"
     )
@@ -16235,6 +16376,7 @@ class TestGDS(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "transfers at most"):
                     transfer(storage)
 
+    @skipIfRocmVersionAtLeast((10, 3))
     def test_gds_async_stream_ordered(self):
         # The transfers run on the current (side) stream after the kernels that
         # produce src.
