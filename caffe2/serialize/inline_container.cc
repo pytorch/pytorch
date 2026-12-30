@@ -951,7 +951,6 @@ void PyTorchStreamWriter::writeSerializationId() {
   }
 }
 
-// NOLINTNEXTLINE(bugprone-exception-escape)
 PyTorchStreamWriter::~PyTorchStreamWriter() {
   if (!finalized_) {
     writeEndOfFile();

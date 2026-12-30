@@ -157,7 +157,7 @@ struct TORCH_API ForwardGrad : std::enable_shared_from_this<ForwardGrad> {
       // until we successfully unregister ourselves
       auto level = ForwardADLevel::try_get_by_idx(l_idx);
       if (level) {
-        level->erase(shared_from_this());
+        level->erase(weak_from_this().lock());
       }
     }
   }
@@ -177,7 +177,7 @@ struct TORCH_API ForwardGrad : std::enable_shared_from_this<ForwardGrad> {
   // This flag is most notably used by the ForwardADLevel destructor.
   void reset(uint64_t level, bool update_level = true) {
     if (update_level) {
-      ForwardADLevel::get_by_idx(level)->erase(shared_from_this());
+      ForwardADLevel::get_by_idx(level)->erase(weak_from_this().lock());
     }
 
     std::unique_lock<std::mutex> lock(mutex_);

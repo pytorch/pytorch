@@ -5,7 +5,6 @@
 namespace c10::cuda {
 
 // Explain common CUDA errors
-// NOLINTNEXTLINE(bugprone-exception-escape,-warnings-as-errors)
 std::string get_cuda_error_help(cudaError_t error) noexcept {
   std::string help_text;
   switch (error) {
@@ -83,12 +82,10 @@ const char* get_cuda_blocking_message() noexcept {
 
 } // namespace
 
-// NOLINTNEXTLINE(bugprone-exception-escape,-warnings-as-errors)
 const char* get_cuda_check_suffix() noexcept {
   return get_cuda_blocking_message();
 }
 
-// NOLINTNEXTLINE(bugprone-exception-escape,-warnings-as-errors)
 const char* get_cuda_async_error_suffix(cudaError_t error) noexcept {
   switch (error) {
     case cudaErrorLaunchFailure:

@@ -316,12 +316,12 @@ RangeEventList& ProfilerLegacyThreadLocalState::getEventList(
   }
   RangeEventList* list_ptr = nullptr;
   std::lock_guard<std::mutex> guard(state_mutex_);
-  auto it = event_lists_map_.find(thread_id.value());
+  auto it = event_lists_map_.find(*thread_id);
   if (it != event_lists_map_.end()) {
     list_ptr = it->second.get();
   } else {
     auto event_list = std::make_shared<RangeEventList>();
-    event_lists_map_[thread_id.value()] = event_list;
+    event_lists_map_[*thread_id] = event_list;
     list_ptr = event_list.get();
   }
   return *list_ptr;

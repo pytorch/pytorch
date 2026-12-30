@@ -350,7 +350,6 @@ struct TORCH_API AutogradMeta : public c10::AutogradMetaInterface {
         "requires_grad should be false if grad_fn is set");
   }
 
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~AutogradMeta() override {
     // If AutogradMeta is being destroyed, it means that there is no other
     // reference to its corresponding Tensor. It implies that no other thread
