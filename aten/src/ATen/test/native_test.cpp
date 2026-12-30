@@ -16,7 +16,6 @@
 #include <ATen/ops/avg_pool3d.h>
 #include <ATen/ops/quantize_per_tensor.h>
 #endif
-#include <c10/core/FakeTensorMode.h>
 #include <c10/core/impl/FakeTensorModeTLS.h>
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/core/InferenceMode.h>

@@ -97,15 +97,9 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
+from .deques import DequeVariable
 from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
-from .lists import (
-    BaseListVariable,
-    DequeVariable,
-    ListVariable,
-    RangeVariable,
-    TupleIteratorVariable,
-    TupleVariable,
-)
+from .lists import ListVariable
 from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
@@ -162,6 +156,7 @@ from .object_protocol import (
     type_is_immutable,
     vt_identity_compare,
 )
+from .ranges import RangeVariable
 from .sets import FrozensetVariable, SetVariable
 from .tensor import (
     FakeItemVariable,
@@ -170,6 +165,7 @@ from .tensor import (
     TensorVariable,
     UnspecializedPythonVariable,
 )
+from .tuples import TupleIteratorVariable, TupleVariable
 from .user_defined import (
     _CONSTANT_BASE_TYPES,
     is_data_descriptor,
@@ -1264,7 +1260,7 @@ class BuiltinVariable(TypeVariable):
                     TensorVariable,
                     SymNodeVariable,
                     NNModuleVariable,
-                    BaseListVariable,
+                    ListVariable,
                     TupleVariable,
                     DequeVariable,
                     RangeVariable,
