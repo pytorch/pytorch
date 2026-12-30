@@ -134,17 +134,22 @@ def autograd_not_implemented(op: OperatorBase, deferred_error: bool) -> Callable
 
 
 class _SubgraphInterpreter(torch.fx.Interpreter):
+    """Replay one unboxed call with Python's variadic argument types.
+
+    Keyword-only placeholders consume entries from BoundArguments.kwargs
+    before the **kwargs placeholder receives the remaining dictionary.
+    """
+
     def __init__(self, module, keywords):
         super().__init__(module)
         self.keywords = keywords
 
     def placeholder(self, target, args, kwargs):
-        # Let FX collect *args as a list. The **kwargs placeholder gets
-        # the dictionary left after consuming keyword-only parameters.
         if isinstance(target, str) and target.startswith("*"):
             if target.startswith("**"):
                 return self.keywords
-        elif target in self.keywords:
+            return tuple(self.args_iter)
+        if target in self.keywords:
             return self.keywords.pop(target)
         return super().placeholder(target, args, kwargs)
 
@@ -155,6 +160,13 @@ def _maybe_run_with_interpreter(fn):
         # Running graph with interpreter is needed for propagating the stack_trace
         def graph_with_interpreter(*args, **kwargs):
             with fx_traceback.preserve_node_meta():
+                if getattr(fn, "_boxed_call", False):
+                    # Like boxed forward, boxed_run accepts a single args_list.
+                    # Some HOP callers pass the operands positionally instead.
+                    already_boxed = len(args) == 1 and isinstance(args[0], list)
+                    if not kwargs and not already_boxed:
+                        args = (list(args),)
+                    return torch.fx.Interpreter(fn).boxed_run(*args, **kwargs)
                 if kwargs:
                     from torch.fx._lazy_graph_module import _LazyGraphModule
 
@@ -162,15 +174,7 @@ def _maybe_run_with_interpreter(fn):
                     bound = inspect.signature(fn.forward).bind(*args, **kwargs)
                     bound.apply_defaults()
                     args, kwargs = bound.args, bound.kwargs
-                interpreter = _SubgraphInterpreter(fn, kwargs)
-                if getattr(fn, "_boxed_call", False):
-                    boxed_args = (
-                        args[0]
-                        if len(args) == 1 and isinstance(args[0], list)
-                        else list(args)
-                    )
-                    return interpreter.boxed_run(boxed_args)
-                return interpreter.run(*args)
+                return _SubgraphInterpreter(fn, kwargs).run(*args)
 
         maybe_interpreted_fn = graph_with_interpreter
     return maybe_interpreted_fn

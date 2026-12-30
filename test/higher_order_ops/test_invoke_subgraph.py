@@ -3,6 +3,7 @@
 
 import contextlib
 import enum
+import operator
 import re
 import unittest
 import unittest.mock as mock
@@ -29,7 +30,10 @@ from torch._dynamo.testing import (
 )
 from torch._higher_order_ops.auto_functionalize import FunctionalCallableWithEpilogue
 from torch._higher_order_ops.schema import find_hop_schema
-from torch._higher_order_ops.utils import FunctionalizeCtxWrapper
+from torch._higher_order_ops.utils import (
+    FunctionalizeCtxWrapper,
+    SubgraphCallableWrapper,
+)
 from torch._inductor import config as inductor_config
 from torch._inductor.pattern_matcher import (
     CallFunctionVarArgs,
@@ -41,6 +45,7 @@ from torch._subclasses.functional_tensor import (
     PythonFunctionalizeAPI,
 )
 from torch.fx.graph import _BoxedCodeGen
+from torch.fx.traceback import annotate, preserve_node_meta
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -138,10 +143,8 @@ class TestInvokeSubgraph(TestCase):
         self.assertEqual(num_hops, 2)
 
     def test_subgraph_wrapper_kwargs_preserve_metadata(self):
-        from torch._higher_order_ops.utils import SubgraphCallableWrapper
         from torch.fx._lazy_graph_module import _LazyGraphModule
         from torch.fx.experimental.proxy_tensor import make_fx
-        from torch.fx.traceback import preserve_node_meta
 
         def body(x, scale=2, bias=0):
             return x.sin() * scale + bias
@@ -164,9 +167,6 @@ class TestInvokeSubgraph(TestCase):
         self.assertEqual(replayed.meta["custom"]["mempool_device"], 0)
 
     def test_subgraph_wrapper_variadic_kwargs(self):
-        from torch._higher_order_ops.utils import SubgraphCallableWrapper
-        from torch.fx.traceback import preserve_node_meta
-
         def body(x, **options):
             return x + options.get("bias", 0)
 
@@ -179,9 +179,6 @@ class TestInvokeSubgraph(TestCase):
             self.assertEqual(wrapped(x), body(x))
 
     def test_subgraph_wrapper_mixed_variadic_arguments(self):
-        from torch._higher_order_ops.utils import SubgraphCallableWrapper
-        from torch.fx.traceback import preserve_node_meta
-
         def body(x, *args, **options):
             return args, options
 
@@ -189,18 +186,44 @@ class TestInvokeSubgraph(TestCase):
         wrapped = SubgraphCallableWrapper(gm, gm)
         with preserve_node_meta():
             args, options = wrapped(1, 2, 3, bias=4)
-            # Match Interpreter.placeholder's list convention for *args.
-            self.assertIsInstance(args, list)
-            self.assertEqual(args, [2, 3])
+            self.assertIsInstance(args, tuple)
+            self.assertEqual(args, (2, 3))
             self.assertEqual(options, {"bias": 4})
-            self.assertEqual(wrapped(1, 2, 3), ([2, 3], {}))
-            self.assertEqual(wrapped(1, 2, **{"*args": 3}), ([2], {"*args": 3}))
+            self.assertEqual(wrapped(1, 2, 3), body(1, 2, 3))
+            self.assertEqual(wrapped(1, 2, **{"*args": 3}), ((2,), {"*args": 3}))
+
+    def test_subgraph_wrapper_keyword_only_after_varargs(self):
+        # symbolic_trace puts keyword-only placeholders before *rest.
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        rest = graph.placeholder("*rest")
+        scale = graph.placeholder("scale")
+        options = graph.placeholder("**options")
+        values = graph.call_function(operator.add, (rest, (x,)))
+        graph.output((values, scale, options))
+        gm = torch.fx.GraphModule({}, graph)
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        expected = gm(1, 2, 3, scale=4, bias=5)
+        with preserve_node_meta():
+            self.assertEqual(wrapped(1, 2, 3, scale=4, bias=5), expected)
+
+    def test_subgraph_wrapper_boxed_arguments(self):
+        gm = torch.fx.symbolic_trace(lambda x, y: x + y)
+        gm.graph.set_codegen(_BoxedCodeGen())
+        gm.recompile()
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        inputs = [1, 2]
+        with preserve_node_meta():
+            self.assertEqual(wrapped(args_list=inputs), 3)
+            self.assertEqual(inputs, [])
+            self.assertEqual(wrapped(1, 2), 3)
+            with self.assertRaises(TypeError):
+                wrapped(x=1, y=2)
 
     def test_mempool_annotations_in_reused_region(self):
         from torch._higher_order_ops.passes.inline_invoke_subgraph import (
             inline_invoke_subgraph,
         )
-        from torch.fx.traceback import annotate
 
         pool = {"mempool": 1, "mempool_device": 0}
 
@@ -230,7 +253,7 @@ class TestInvokeSubgraph(TestCase):
         self.assertEqual(pool_annotations(first), pool)
         self.assertEqual(pool_annotations(second), {})
         body = gm.get_submodule(first.args[0].target)
-        self.assertIsNone(body.meta["captured_mempool"])
+        self.assertIs(body.meta["traced_without_ambient_mempool"], True)
         (sin,) = body.graph.find_nodes(op="call_method", target="sin")
         (cos,) = body.graph.find_nodes(op="call_method", target="cos")
         self.assertEqual(pool_annotations(sin), {})
@@ -245,18 +268,37 @@ class TestInvokeSubgraph(TestCase):
         for node in gm.graph.find_nodes(op="call_method", target="cos"):
             self.assertEqual(pool_annotations(node), pool)
 
-    def test_captured_mempool_survives_wrapping_and_module_rebuild(self):
-        from torch._higher_order_ops.utils import SubgraphCallableWrapper
+    def test_unmarked_subgraph_keeps_ambient_mempool(self):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        body = torch.fx.symbolic_trace(lambda x: (x.sin(),))
+        hop = torch._higher_order_ops.invoke_subgraph
+
+        def fn(x):
+            return hop(body, "subgraph_0", x)
+
+        pool = {"mempool": 1, "mempool_device": 0}
+        with preserve_node_meta(), annotate(pool):
+            gm = make_fx(fn)(torch.randn(4))
+
+        (call,) = gm.graph.find_nodes(op="call_function", target=hop)
+        subgraph = gm.get_submodule(call.args[0].target)
+        self.assertFalse(subgraph.meta.get("traced_without_ambient_mempool"))
+        (sin,) = subgraph.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sin.default
+        )
+        self.assertEqual(sin.meta["custom"], pool)
+
+    def test_mempool_flag_survives_wrapping_and_module_rebuild(self):
         from torch._inductor.compile_fx import _propagate_invoke_subgraph_metadata
         from torch.fx.experimental.proxy_tensor import make_fx
-        from torch.fx.traceback import annotate, preserve_node_meta
 
         def body(x):
             return x.sin(), x.cos()
 
         x = torch.randn(4)
         original = make_fx(body)(x)
-        original.meta["captured_mempool"] = None
+        original.meta["traced_without_ambient_mempool"] = True
         (original_cos,) = original.graph.find_nodes(
             op="call_function", target=torch.ops.aten.cos.default
         )
@@ -273,11 +315,11 @@ class TestInvokeSubgraph(TestCase):
             gm = make_fx(fn)(x)
 
         (call,) = gm.graph.find_nodes(op="call_function", target=hop)
-        self.assertIsNone(call.meta["captured_mempool"])
+        self.assertIs(call.meta["traced_without_ambient_mempool"], True)
         self.assertEqual(call.meta["custom"]["mempool"], 1)
         name = call.args[0].target
         subgraph = gm.get_submodule(name)
-        self.assertIsNone(subgraph.meta["captured_mempool"])
+        self.assertIs(subgraph.meta["traced_without_ambient_mempool"], True)
         (sin,) = subgraph.graph.find_nodes(
             op="call_function", target=torch.ops.aten.sin.default
         )
@@ -290,7 +332,7 @@ class TestInvokeSubgraph(TestCase):
         rebuilt = torch.fx.GraphModule(subgraph, subgraph.graph)
         setattr(gm, name, rebuilt)
         _propagate_invoke_subgraph_metadata(gm)
-        self.assertIsNone(rebuilt.meta["captured_mempool"])
+        self.assertIs(rebuilt.meta["traced_without_ambient_mempool"], True)
         self.assertEqual(gm(x), body(x))
 
     def test_graph_module_pickle_roundtrip(self):

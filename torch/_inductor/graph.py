@@ -3447,34 +3447,26 @@ class SubgraphLowering(GraphLowering):
         self.parent = parent
         super().__init__(*args, **kwargs)
         # Note [CUDA MemPool inheritance in subgraphs]
-        # The caller wraps the HOP in its current pool. Lowering treats body
-        # nodes tagged with the captured ambient pool like untagged nodes so
-        # both inherit the caller's pool for allocation and optimization.
-        # Other pool annotations still select their own pools.
+        # The caller wraps the HOP in its current pool. For unmarked bodies,
+        # infer the ambient pool from the output node's annotation, falling
+        # back to the call site. Treat matching tags as untagged so those
+        # allocations inherit the current caller's pool.
         #
-        # The presence of GraphModule.meta["captured_mempool"] marks a
-        # nested_compile_region body traced without the caller's pool. Dynamo
-        # always sets the value to None. AOT clears the ambient pool again on
-        # retrace so an explicit use_mem_pool of the same pool stays distinct.
-        # Partitioning preserves this record. Each invoke_subgraph node mirrors
-        # the module's value so we can restore the record if FX rebuilds the module.
-        #
-        # A missing key means there is no capture record. Fall back to the
-        # output node's annotation and then the parent's call-site annotation.
+        # Dynamo traces nested_compile_region bodies without the ambient pool.
+        # AOT clears it again on retrace and propagates the flag through
+        # partitioning. The call site mirrors the flag in case FX rebuilds
+        # the module. All pool tags in these bodies are explicit, even when
+        # they match the first caller's pool.
         meta = cast(torch.fx.GraphModule, self.module).meta
         caller = parent.current_node
-        if "captured_mempool" in meta:
-            self.inherited_mempool = meta["captured_mempool"]
-        elif caller is not None and "captured_mempool" in caller.meta:
-            self.inherited_mempool = caller.meta["captured_mempool"]
-        else:
+        caller_meta = caller.meta if caller is not None else {}
+        if not (
+            meta.get("traced_without_ambient_mempool")
+            or caller_meta.get("traced_without_ambient_mempool")
+        ):
             self.inherited_mempool = torch.fx.traceback._get_mempool_annotation(
                 self.graph.output_node().meta
-            )
-            if self.inherited_mempool is None and caller is not None:
-                self.inherited_mempool = torch.fx.traceback._get_mempool_annotation(
-                    caller.meta
-                )
+            ) or torch.fx.traceback._get_mempool_annotation(caller_meta)
         # Donation indices use the parent graph's placeholder ordering, not ours.
         self.bw_donated_idxs = None
 

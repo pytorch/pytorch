@@ -348,9 +348,7 @@ def annotate(annotation_dict: dict[str, Any]) -> Iterator[None]:
     ``node.meta["custom"]``. Calling ``annotate({})`` preserves any outer
     annotations and leaves the ``"custom"`` key absent when there are none.
 
-    This context manager allows you to insert arbitrary metadata into the PT2
-    tracing system by updating the global `current_meta["custom"]` dictionary.
-    The annotations are automatically reverted after the context exits.
+    Exiting the context restores the previous annotations.
 
     Gradient accumulation nodes will not be annotated.
 
