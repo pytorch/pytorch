@@ -6273,6 +6273,8 @@ def max_pool2d_with_indices_backward(
           This adds slight overhead but ensures numerical stability.
         - Deterministic mode: Falls back to native implementation to ensure
           consistent results across runs
+        - MPS always, and XPU except for non-overlapping windows: Returns
+          NotImplemented and uses the Inductor lowering or the native kernel
 
     Args:
         grad_output: Gradient w.r.t. pooling output [B, C, H_out, W_out]
@@ -6343,6 +6345,8 @@ def max_pool2d_with_indices_backward(
     if torch.are_deterministic_algorithms_enabled():
         return NotImplemented
 
+    # XPU: scatter_add needs atomics, which were slower (#182619). Inductor uses its
+    # own gather lowering instead (see max_pool2d_with_indices_backward in lowering.py).
     if grad_output.is_xpu:
         return NotImplemented
 

@@ -6497,8 +6497,9 @@ def max_pool2d_with_indices_backward(
     else:
         x_stride = x.maybe_get_stride()
 
-    is_channels_last = (x_stride is not None and x_stride[1] == 1) or (
-        gO_stride is not None and gO_stride[1] == 1
+    is_channels_last = len(x.get_size()) == 4 and (
+        (x_stride is not None and x_stride[1] == 1)
+        or (gO_stride is not None and gO_stride[1] == 1)
     )
     if any(d != 1 for d in dilation):
         # dilation NYI
