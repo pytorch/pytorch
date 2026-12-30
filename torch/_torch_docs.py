@@ -1666,8 +1666,9 @@ Arguments:
     minlength (int): optional, minimum number of bins. Should be non-negative.
 
 Returns:
-    output (Tensor): a tensor of shape ``Size([max(input) + 1])`` if
-    :attr:`input` is non-empty, else ``Size(0)``
+    output (Tensor): 1-D tensor of shape
+    ``Size([max(max(input) + 1, minlength)])`` if :attr:`input` is
+    non-empty, else ``Size([minlength])``
 
 Example::
 
@@ -1675,7 +1676,7 @@ Example::
     >>> weights = torch.linspace(0, 1, steps=5)
     >>> input, weights
     (tensor([4, 3, 6, 3, 4]),
-     tensor([ 0.0000,  0.2500,  0.5000,  0.7500,  1.0000])
+     tensor([ 0.0000,  0.2500,  0.5000,  0.7500,  1.0000]))
 
     >>> torch.bincount(input)
     tensor([0, 0, 0, 2, 2, 0, 1])
