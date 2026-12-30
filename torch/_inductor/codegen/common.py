@@ -1464,9 +1464,6 @@ class OpDecompositions:
             ops.neg(magnitude),
             magnitude,
         )
-        if dtype == torch.float64:
-            # ATen's double Cephes expression also supplies its infinity NaNs.
-            return result
         return ops.where(ops.isinf(abs_x), ops.sub(x, x), result)
 
     @staticmethod
