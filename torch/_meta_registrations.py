@@ -50,6 +50,7 @@ from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
+    _validate_precalculated_scales,
 )
 
 
@@ -338,6 +339,38 @@ def logcumsumexp(self, dim):
     # Checks that dim is within bounds
     maybe_wrap_dim(dim, self.ndim)
     return torch.empty_like(self, memory_format=torch.contiguous_format)
+
+
+# Functional and inplace variants use SymInt-aware C++ Meta kernels in
+# ReduceOps.cpp (via cpp_meta_supports_symint_ops); torchgen forbids explicit
+# Meta dispatch overrides on structured .out functions, so keep a direct meta
+# here to avoid falling back to the quadratic _cumsumprod_common decomposition.
+@register_meta([aten.cumsum.out, aten.cumprod.out])
+def meta_cumsum_cumprod_out(
+    self: Tensor,
+    dim: int,
+    *,
+    dtype: torch.dtype | None = None,
+    out: Tensor,
+) -> Tensor:
+    maybe_wrap_dim(dim, self.ndim)
+    out_dtype = out.dtype if dtype is None else dtype
+    torch._check(
+        out_dtype == out.dtype,
+        lambda: (
+            f"Expected out tensor to have dtype {out_dtype}, "
+            f"but got {out.dtype} instead"
+        ),
+    )
+    torch._check(
+        out.device == self.device,
+        lambda: (
+            f"Expected out tensor to have device {self.device}, "
+            f"but got {out.device} instead"
+        ),
+    )
+    _maybe_resize_out(out, self.shape, torch.contiguous_format)
+    return out
 
 
 # Stride-related code from _exec_fft in aten/src/ATen/native/mkl/SpectralOps.cpp
@@ -7731,6 +7764,7 @@ def meta_quantize_tensor(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7751,6 +7785,8 @@ def meta_quantize_tensor(
     axes = _quantize_tensor_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(quant_format, input, axes, precalculated_scale)
+
     return infer_blockscaled_tma_outputs(
         input,
         axes,
@@ -7771,6 +7807,8 @@ def meta_quantize_tensor_dual(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[torch.Tensor] | None = None,
+    precalculated_scale_reverse: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7790,6 +7828,21 @@ def meta_quantize_tensor_dual(
     axes = _quantize_tensor_dual_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale,
+        name="precalculated_scale for the first output",
+    )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale_reverse,
+        name="precalculated_scale for the reverse output",
+    )
+
     return infer_blockscaled_tma_outputs(
         input,
         axes,
@@ -9831,6 +9884,10 @@ cpp_meta_supports_symint_ops = {
     aten.le.Scalar,
     aten.eq.Tensor,
     aten.ne.Scalar,
+    aten.cumsum.default,
+    aten.cumsum_.default,
+    aten.cumprod.default,
+    aten.cumprod_.default,
 }
 
 

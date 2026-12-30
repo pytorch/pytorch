@@ -1,6 +1,7 @@
 #define TORCH_ASSERT_NO_OPERATORS
 #include <ATen/native/BinaryOps.h>
 
+#include <cmath>
 #include <limits>
 
 #include <ATen/AccumulateType.h>
@@ -123,7 +124,8 @@ void tanh_backward_kernel_cuda(TensorIteratorBase& iter) {
       gpu_kernel(iter, [] GPU_LAMBDA(scalar_t a, scalar_t b) -> scalar_t {
         using opmath_t = at::opmath_type<scalar_t>;
         const auto b_ = static_cast<opmath_t>(b);
-        return static_cast<opmath_t>(a) * (opmath_t(1) - b_ * b_);
+        // Use explicit fma so vectorized and non-vectorized kernels match.
+        return static_cast<opmath_t>(a) * std::fma(-b_, b_, opmath_t(1));
       });
     });
   }

@@ -1209,17 +1209,13 @@ Tensor logcumsumexp_jvp(
 
   // NB: for simplicity, we recompute some values that can be reused from
   // forward
-  auto self_p_exp = [&self_p, dim]() {
-    // NOLINTNEXTLINE(bugprone-branch-clone)
-    if (!at::is_complex(self_p)) {
-      return (self_p - std::get<0>(at::max(self_p, dim, true)))
-          .exp(); // Use the exp-normalize trick
-    } else {
-      // at::max doesn't support complex128
-      return self_p.exp();
-    }
-  }();
-
+  const auto dtype = self_p.scalar_type();
+  const auto opmath_dtype = at::toOpMathType(dtype);
+  // Widen before exp so small prefix weights survive the normalization.
+  auto input = self_p.to(opmath_dtype);
+  auto self_p_exp = at::is_complex(input)
+      ? input.exp()
+      : (input - std::get<0>(at::max(input, dim, true))).exp();
   auto cumsumexp_p = self_p_exp.cumsum(dim);
 
   TORCH_INTERNAL_ASSERT(!self_t._is_zerotensor())
@@ -1227,14 +1223,13 @@ Tensor logcumsumexp_jvp(
   constexpr double eps = 1e-13;
 
   if (areAnyTensorSubclassLike({self_p, self_t})) {
-    auto result = (self_p_exp * self_t).cumsum(dim);
-    result /= cumsumexp_p.add_(eps);
-    return result;
+    self_p_exp = self_p_exp * self_t;
   } else {
     self_p_exp *= self_t;
-    auto cumsumexp_t = self_p_exp.cumsum(dim);
-    return cumsumexp_t /= cumsumexp_p.add_(eps);
   }
+  auto result = self_p_exp.cumsum(dim);
+  result /= cumsumexp_p.add_(eps);
+  return opmath_dtype != dtype ? result.to(dtype) : result;
 }
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
