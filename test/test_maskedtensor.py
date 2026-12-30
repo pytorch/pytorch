@@ -308,6 +308,13 @@ class TestBasicsDevice(TestCase):
             self.assertEqual(result.get_data(), expected)
             self.assertEqual(result.get_mask().dtype, torch.bool)
 
+        mt = masked_tensor(data, mask, requires_grad=True)
+        mt.to_dense(dtype=torch.float64).sum().backward()
+
+        self.assertIsNotNone(mt.grad)
+        self.assertEqual(mt.grad.get_data().dtype, torch.float32)
+        self.assertEqual(mt.grad.get_data().layout, torch.strided)
+
     def test_to_dense_and_sparse_coo(self, device):
         for sample in _generate_sample_data(device=device, layout=torch.strided):
             data = sample.input
