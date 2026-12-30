@@ -22,6 +22,7 @@ try:
         test_list,
         test_misc,
         test_misc_setattr,
+        test_misc_torch_check,
         test_modules,
         test_namedtuples,
         test_numpy,
@@ -43,6 +44,7 @@ except ImportError:
     import test_list
     import test_misc
     import test_misc_setattr
+    import test_misc_torch_check
 
     import test_modules
     import test_namedtuples
@@ -96,6 +98,7 @@ tests = [
     test_list.SequenceTracingTests,
     test_misc.MiscTests,
     test_misc_setattr.SetattrTests,
+    test_misc_torch_check.TorchCheckTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
