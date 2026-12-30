@@ -3499,8 +3499,16 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                             a, b, sa, sb, tp, rowwise=rowwise, ag=ag
                         )
                         self.assertEqual(got, want, f"TP {tp}: AG {ag} K {k} N {n}")
-        for t in (torch.rand(3, 5), torch.rand(5, 3).t()):
-            p = _fused_flydsl._pad(t, 4, 8)
+        # NaN for what _pad leaves uninitialized.
+        nans = mock.patch.object(
+            torch.Tensor, "new_empty", lambda _, *shape: torch.full(shape, math.nan)
+        )
+        for t, shape in itertools.product(
+            (torch.rand(3, 5), torch.rand(5, 3).t()), ((4, 8), (3, 8), (4, 5))
+        ):
+            with nans:
+                p = _fused_flydsl._pad(t, *shape)
+            self.assertEqual(p.shape, shape)
             self.assertEqual(p.stride(1) == 1, t.stride(1) == 1)
             self.assertEqual(p[:3, :5], t)
             self.assertEqual(p.sum(), t.sum())

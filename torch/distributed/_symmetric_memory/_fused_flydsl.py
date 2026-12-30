@@ -206,8 +206,14 @@ def _pad(t, rows, cols):
         return t
     if t.stride(1) != 1:
         return _pad(t.t(), cols, rows).t()
-    out = t.new_zeros(rows, cols)
-    out[: t.size(0), : t.size(1)] = t
+    m, n = t.shape
+    if m != rows:
+        out = t.new_zeros(rows, cols)
+        out[:m, :n] = t
+    else:  # A and the column scales: zero only the added columns
+        out = t.new_empty(rows, cols)
+        out[:, :n] = t
+        out[:, n:].zero_()
     return out
 
 
@@ -680,13 +686,15 @@ class _AGState:
 
 
 def _ag_2d(a, b, k, n, b_t, group, scales=None, return_a=True):
-    """The gathered A [M, K] (None without return_a) and A @ b [M, N] for a contiguous, aligned 2D shard a."""
+    """The gathered A [M, K] and A @ b [M, N] for a contiguous, aligned 2D shard a. Without return_a, the gathered A of a
+    padded call is a view of the padded one, which does for torch.mm."""
     world, lm = group.size(), a.shape[0]
     out_k, cols = k, n
     k, n = _padded(k, n, world, ag=True, fp8=scales is not None)
-    a, b = _pad(a, lm, k), _pad(b, k, n)
-    if scales is not None:
-        scales = scales[0], _pad(scales[1], 1, n)
+    if (k, n) != (out_k, cols):
+        a, b = _pad(a, lm, k), _pad(b, k, n)
+        if scales is not None:
+            scales = scales[0], _pad(scales[1], 1, n)
     tile = _ag_tile(lm, n, world)
     skey = (
         "ag",
@@ -716,7 +724,11 @@ def _ag_2d(a, b, k, n, b_t, group, scales=None, return_a=True):
         channel = _width_channel(st, "fused_all_gather_matmul", out_k)
         _order_streams(st)
         gat, c = st(a, b, scales, channel)
-    return (gat[:, :out_k].contiguous() if return_a else None), c
+    if out_k != k:
+        gat = gat[:, :out_k]
+        if return_a:
+            gat = gat.contiguous()
+    return gat, c
 
 
 def all_gather_matmul(
@@ -737,8 +749,7 @@ def all_gather_matmul(
         return t.view(*lead, -1).flatten(0, 1).movedim(0, gather_dim)
 
     a = _aligned(_flat(A_shard, gather_dim))
-    need_a = return_A or len(Bs) > 1
-    gat, c = _ag_2d(a, _aligned(Bs[i]), k, n, b_t, group, return_a=need_a)
+    gat, c = _ag_2d(a, _aligned(Bs[i]), k, n, b_t, group, return_a=return_A)
     outs = [c if j == i else torch.mm(gat, b) for j, b in enumerate(Bs)]
     return (unflatten(gat) if return_A else None), [unflatten(o) for o in outs]
 
@@ -853,11 +864,12 @@ class _RSState:
 def _rs_2d(a, b, k, n, b_t, group, scales=None):
     """This rank's chunk [M / TP, N] of the sum over ranks of a @ b, for a contiguous, aligned 2D a."""
     world, m = group.size(), a.shape[0]
-    cols = n
+    in_k, cols = k, n
     k, n = _padded(k, n, world, ag=False, fp8=scales is not None)
-    a, b = _pad(a, m, k), _pad(b, k, n)
-    if scales is not None:
-        scales = scales[0], _pad(scales[1], 1, n)
+    if (k, n) != (in_k, cols):
+        a, b = _pad(a, m, k), _pad(b, k, n)
+        if scales is not None:
+            scales = scales[0], _pad(scales[1], 1, n)
     g, c, r = _rs_config(k, n, world)
     skey = (
         "rs",
@@ -885,7 +897,7 @@ def _rs_2d(a, b, k, n, b_t, group, scales=None):
         channel = _width_channel(st, "fused_matmul_reduce_scatter", cols)
         _order_streams(st)
         out = st(a, b, scales, channel)
-    return out[:, :cols].contiguous()
+    return out if cols == n else out[:, :cols].contiguous()
 
 
 def matmul_reduce_scatter(
