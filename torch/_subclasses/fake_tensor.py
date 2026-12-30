@@ -140,14 +140,6 @@ _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS = frozenset(
 )
 
 
-# What SymNumberMemoDescriptor stores for all memos of a tensor when they are None.
-_EMPTY_MEMO_STATE = {
-    f"_{memo}_memo{suffix}": None
-    for memo in ("nonzero", "item", "unique", "unique_consecutive", "nested_int")
-    for suffix in ("", "_vc", "_epoch")
-}
-
-
 # Check if device type supports device index
 @functools.cache
 def _is_indexed_device_type(device_type: str) -> bool:
@@ -1980,6 +1972,9 @@ class FakeTensorConfig:
 # required for testing version counter and epoch validity.
 class SymNumberMemoDescriptor:
     _name: str
+    _memo_name: str
+    _memo_vc_name: str
+    _memo_epoch_name: str
 
     # By default, SymInts in this memo are invalidated across versions/epochs.
     # nested_ints however are preserved across epochs and across versions.
@@ -1991,21 +1986,26 @@ class SymNumberMemoDescriptor:
     def __init__(self, *, is_nested_int: bool = False) -> None:
         self._is_nested_int = is_nested_int
 
-    def __set_name__(self, owner: str, name: str) -> None:
+    def __set_name__(self, owner: type, name: str) -> None:
         self._name = name
+        self._memo_name = f"_{name}"
+        self._memo_vc_name = f"_{name}_vc"
+        self._memo_epoch_name = f"_{name}_epoch"
+        # An unset memo reads as None, so a new tensor doesn't need to store one.
+        setattr(owner, self._memo_name, None)
 
     def _memo(self, obj: FakeTensor) -> str:
-        return f"_{self._name}"
+        return self._memo_name
 
     def _memo_vc(self, obj: FakeTensor) -> str:
-        return f"_{self._name}_vc"
+        return self._memo_vc_name
 
     # When we retrace, we need to invalidate all the memos so that we can
     # accurately identify the first time unbacked SymInts are allocated.
     # This is only relevant for inputs; for intermediates, they will get fresh
     # fake tensors so you won't have a memo anyway
     def _memo_epoch(self, obj: FakeTensor) -> str:
-        return f"_{self._name}_epoch"
+        return self._memo_epoch_name
 
     def __get__(
         self, obj: FakeTensor, objtype: type[FakeTensor] | None = None
@@ -2280,7 +2280,7 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         else:
             torch._C._set_warn_deprecated_on_mutable_data_ptr(self)
 
-        if elem.device.type != "meta":
+        if not elem.is_meta:
             raise AssertionError(
                 f"elem.device.type must be 'meta', got {elem.device.type}"
             )
@@ -2304,8 +2304,6 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         if is_python_fake_tensor(real_tensor):
             raise AssertionError("real_tensor must not be a FakeTensor")
         self.real_tensor = real_tensor
-        # The same as setting every memo to None, but much cheaper.
-        self.__dict__.update(_EMPTY_MEMO_STATE)
 
         if _is_param:
             self._is_param = _is_param

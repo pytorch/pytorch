@@ -4385,6 +4385,7 @@ class OutputGradDtypeTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(2, device=device)
         # Dynamo only allows the eager backend inside a functorch transform.
+        # This checks for a tracing crash or graph break. Eager runs backward.
         compiled = torch.compile(mul, backend="eager", fullgraph=True)
         expected = torch.func.grad(lambda x: mul(self.Cast.apply(x, grad_dtype)))(x)
         actual = torch.func.grad(lambda x: compiled(self.Cast.apply(x, grad_dtype)))(x)

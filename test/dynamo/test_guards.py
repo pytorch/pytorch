@@ -45,15 +45,21 @@ class GuardTests(torch._inductor.test_case.TestCase):
         torch._dynamo.mark_static_address(param, guard=True)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(param, {key: None}), param + key)
-        (entry,) = torch._dynamo.eval_frame._debug_get_cache_entry_list(fn.__code__)
-        manager = entry.guard_manager
-        other = torch.nn.Parameter(torch.ones(2))
-        self.assertTrue(manager.check({"param": param, "state": {key: None}}))
-        self.assertFalse(manager.check({"param": other, "state": {key: None}}))
-        self.assertFalse(manager.check({"param": param, "state": {other: None}}))
-        guards = str(manager)
+        # Nested graph breaks can wrap fn and change the frame's local names.
+        (entry,) = torch._dynamo.eval_frame._debug_get_cache_entry_list(
+            compiled._torchdynamo_orig_callable
+        )
+        guards = str(entry.guard_manager)
         self.assertNotIn("TENSOR_MATCH", guards)
         self.assertNotIn("_get_output_grad_dtype", guards)
+
+        other = torch.nn.Parameter(torch.ones(2))
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled(param, {key: None}), param + key)
+            with self.assertRaisesRegex(RuntimeError, "Detected recompile"):
+                compiled(other, {key: None})
+            with self.assertRaisesRegex(RuntimeError, "Detected recompile"):
+                compiled(param, {other: None})
 
     def test_guard_failure_fn(self):
         def fn(x, y, k):

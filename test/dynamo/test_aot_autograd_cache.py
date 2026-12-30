@@ -1742,6 +1742,37 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_custom_op_effect_change_misses(self):
+        from torch._library.effects import EffectType
+
+        with torch.library._scoped_library(
+            "mylib_effect_change_aot", "FRAGMENT"
+        ) as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            lib.impl("f", lambda x: x.clone(), "CompositeExplicitAutograd")
+            lib._register_fake("f", lambda x: torch.empty_like(x))
+            op = torch.ops.mylib_effect_change_aot.f.default
+
+            def fn(x):
+                return op(x * 2) + 1
+
+            x = torch.randn(8)
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+            self._clear_dynamo_and_codecache()
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+            self._clear_dynamo_and_codecache()
+            lib._register_effectful_op("mylib_effect_change_aot::f", EffectType.ORDERED)
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch(
         {"enable_autograd_cache": True, "strict_autograd_cache": True}
     )

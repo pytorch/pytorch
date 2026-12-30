@@ -1007,14 +1007,13 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
     def test_new_fake_tensor_memo_state(self):
         with FakeTensorMode(shape_env=ShapeEnv()):
             x = torch.randint(0, 3, (10,))
-        state = dict(x.__dict__)
-        self.assertEqual(sum("_memo" in name for name in state), 15)
-        # Setting every memo to None is what the constructor is a shortcut for.
+        self.assertEqual(sum("_memo" in name for name in x.__dict__), 0)
         for memo in ("nonzero", "item", "unique", "unique_consecutive", "nested_int"):
             self.assertIsNone(getattr(x, f"{memo}_memo"))
             setattr(x, f"{memo}_memo", None)
-        self.assertEqual(list(x.__dict__), list(state))
-        self.assertTrue(all(x.__dict__[name] is state[name] for name in state))
+            self.assertIsNone(getattr(x, f"{memo}_memo"))
+        self.assertEqual(sum("_memo" in name for name in x.__dict__), 15)
+        self.assertTrue(all(v is None for k, v in x.__dict__.items() if "_memo" in k))
 
     @unittest.skipIf(not dist.is_available(), "requires distributed")
     def test_fsdp_flat_param(self):
@@ -7645,7 +7644,8 @@ class TestCppFakeTensorModeBindings(TestCase):
         for fake, expected in ((dst, keys), (src, torch._C._dispatch_keys(src))):
             buf = io.BytesIO()
             pickler = GuardsStatePickler({id(fake): fake}, {}, {}, {}, buf)
-            template, _, _, keys_raw, _ = pickler.reducer_override(fake)[1]
+            args = pickler.reducer_override(fake)[1]
+            template, keys_raw = args[0], args[3]
             self.assertIs(type(template), torch.Tensor)
             self.assertFalse(torch._C._is_fake_tensor(template))
             self.assertEqual(keys_raw, expected.raw_repr())
