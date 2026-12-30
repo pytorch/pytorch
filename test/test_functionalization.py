@@ -10,6 +10,7 @@ from torch._dispatch.python import (
     enable_crossref_functionalize,
     enable_python_dispatcher,
 )
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.functional_tensor import (
     dispatch_functionalize,
     FunctionalTensor,
@@ -2011,6 +2012,214 @@ def forward(self, arg0_1, arg1_1, arg2_1):
             x = torch.ones(1, 5)
             out = _functionalize(fn, reapply_views=True, crossref=False)(x)
 
+    def _assert_unfold_mutation(self, f, *inpts):
+        # unfold_copy has different strides from the eager view in crossref mode.
+        if not self.crossref:
+            self.assert_functionalization(f, *inpts, reapply_views=False)
+        self.assert_functionalization(f, *inpts, reapply_views=True)
+
+    def test_unfold_with_gaps_inplace_keeps_uncovered_elements(self):
+        def f(x):
+            v = x.unfold(1, 1, 5)
+            v.add_(v)
+            return x
+
+        self._assert_unfold_mutation(f, torch.arange(1, 25).reshape(4, 6))
+
+    def test_unfold_with_gaps_inplace_dims_and_steps(self):
+        def make_f(dim, size, step):
+            def f(x):
+                v = x.unfold(dim, size, step)
+                v.mul_(2)
+                return x
+
+            return f
+
+        x = torch.arange(1, 43).reshape(7, 6)
+        cases = [
+            # size == step, 7 is not a multiple of 2: the last row is uncovered
+            (0, 2, 2),
+            (-1, 2, 3),  # size < step
+            (0, 3, 4),
+            (1, 1, 6),  # a single window
+            (1, 2, 2),  # control: the windows tile the dim exactly, no gap
+            (-2, 1, 1),  # control: every element is its own window
+        ]
+        for dim, size, step in cases:
+            with self.subTest(dim=dim, size=size, step=step):
+                self._assert_unfold_mutation(make_f(dim, size, step), x)
+
+    def test_unfold_empty_windows(self):
+        def scalar(x):
+            x.unfold(0, 0, 1).add_(1)
+            return x
+
+        for reapply_views in (False, True):
+            self.assert_functionalization(
+                scalar, torch.tensor(5.0), reapply_views=reapply_views
+            )
+
+        def empty(x):
+            x.unfold(1, 1, 5).add_(1)
+            return x
+
+        # An empty base needs no mask, even if the unfolded dimension is large.
+        logs = self.get_logs(empty, torch.empty(0, 101), reapply_views=True)
+        self.assertNotIn("aten.arange", logs)
+        # The disjoint unfold_backward decomposition also allocates an arange.
+        self.assertNotIn("aten.unfold_backward", logs)
+
+    def test_unfold_with_gaps_inplace_1d_base(self):
+        def f(x):
+            v = x.unfold(0, 2, 3)
+            v.mul_(2)
+            return x
+
+        self._assert_unfold_mutation(f, torch.arange(1, 12))
+
+    def test_unfold_with_gaps_inplace_noncontiguous_base(self):
+        def f(x):
+            v = x.t().unfold(0, 2, 3)
+            v.mul_(2)
+            return x
+
+        self._assert_unfold_mutation(f, torch.arange(1, 31).reshape(5, 6))
+
+    def test_unfold_with_gaps_inplace_storage_offset(self):
+        def f(x):
+            v = x[1:].unfold(0, 2, 3)
+            v.mul_(2)
+            return x
+
+        self._assert_unfold_mutation(f, torch.arange(1, 12))
+
+    def test_unfold_inplace_graph_gap_vs_exact_tiling(self):
+        def make_f(size, step):
+            def f(x):
+                x.unfold(1, size, step).mul_(2)
+                return x
+
+            return f
+
+        x = torch.arange(1, 25).reshape(4, 6)
+        self.assertExpectedInline(
+            self.get_logs(make_f(2, 2), x, reapply_views=True),
+            """\
+
+
+
+def forward(self, arg0_1):
+    unfold = torch.ops.aten.unfold.default(arg0_1, 1, 2, 2)
+    mul = torch.ops.aten.mul.Tensor(unfold, 2);  unfold = None
+    unfold_backward = torch.ops.aten.unfold_backward.default(mul, [4, 6], 1, 2, 2);  mul = None
+    unfold_1 = torch.ops.aten.unfold.default(unfold_backward, 1, 2, 2);  unfold_1 = None
+    copy_ = torch.ops.aten.copy_.default(arg0_1, unfold_backward);  arg0_1 = copy_ = None
+    return unfold_backward
+    """,
+        )
+        self.assertExpectedInline(
+            self.get_logs(make_f(1, 5), x, reapply_views=True),
+            """\
+
+
+
+def forward(self, arg0_1):
+    unfold = torch.ops.aten.unfold.default(arg0_1, 1, 1, 5)
+    mul = torch.ops.aten.mul.Tensor(unfold, 2);  unfold = None
+    arange = torch.ops.aten.arange.default(6, dtype = torch.int64, layout = torch.strided, device = device(type='cpu'))
+    lt = torch.ops.aten.lt.Scalar(arange, 6)
+    remainder = torch.ops.aten.remainder.Scalar(arange, 5);  arange = None
+    lt_1 = torch.ops.aten.lt.Scalar(remainder, 1);  remainder = None
+    logical_and = torch.ops.aten.logical_and.default(lt_1, lt);  lt_1 = lt = None
+    unfold_backward = torch.ops.aten.unfold_backward.default(mul, [4, 6], 1, 1, 5);  mul = None
+    view = torch.ops.aten.view.default(logical_and, [1, 6]);  logical_and = None
+    where = torch.ops.aten.where.self(view, unfold_backward, arg0_1);  view = unfold_backward = None
+    unfold_1 = torch.ops.aten.unfold.default(where, 1, 1, 5);  unfold_1 = None
+    copy_ = torch.ops.aten.copy_.default(arg0_1, where);  arg0_1 = copy_ = None
+    return where
+    """,
+        )
+
+        self.assertExpectedInline(
+            self.get_logs(make_f(2, 2), x, reapply_views=False),
+            """\
+
+
+
+def forward(self, arg0_1):
+    unfold_copy = torch.ops.aten.unfold_copy.default(arg0_1, 1, 2, 2)
+    mul = torch.ops.aten.mul.Tensor(unfold_copy, 2);  unfold_copy = None
+    unfold_backward = torch.ops.aten.unfold_backward.default(mul, [4, 6], 1, 2, 2);  mul = None
+    unfold_copy_1 = torch.ops.aten.unfold_copy.default(unfold_backward, 1, 2, 2);  unfold_copy_1 = None
+    copy_ = torch.ops.aten.copy_.default(arg0_1, unfold_backward);  arg0_1 = copy_ = None
+    return unfold_backward
+    """,
+        )
+
+        if self.crossref:
+            # unfold_copy has different strides from the eager unfold view.
+            return
+
+        self.assertExpectedInline(
+            self.get_logs(make_f(1, 5), x, reapply_views=False),
+            """\
+
+
+
+def forward(self, arg0_1):
+    unfold_copy = torch.ops.aten.unfold_copy.default(arg0_1, 1, 1, 5)
+    mul = torch.ops.aten.mul.Tensor(unfold_copy, 2);  unfold_copy = None
+    arange = torch.ops.aten.arange.default(6, dtype = torch.int64, layout = torch.strided, device = device(type='cpu'))
+    lt = torch.ops.aten.lt.Scalar(arange, 6)
+    remainder = torch.ops.aten.remainder.Scalar(arange, 5);  arange = None
+    lt_1 = torch.ops.aten.lt.Scalar(remainder, 1);  remainder = None
+    logical_and = torch.ops.aten.logical_and.default(lt_1, lt);  lt_1 = lt = None
+    unfold_backward = torch.ops.aten.unfold_backward.default(mul, [4, 6], 1, 1, 5);  mul = None
+    view_copy = torch.ops.aten.view_copy.default(logical_and, [1, 6]);  logical_and = None
+    where = torch.ops.aten.where.self(view_copy, unfold_backward, arg0_1);  view_copy = unfold_backward = None
+    unfold_copy_1 = torch.ops.aten.unfold_copy.default(where, 1, 1, 5);  unfold_copy_1 = None
+    copy_ = torch.ops.aten.copy_.default(arg0_1, where);  arg0_1 = copy_ = None
+    return where
+    """,
+        )
+
+    def test_unfold_with_gaps_inplace_dtypes(self):
+        def f(x):
+            v = x.unfold(0, 2, 3)
+            v.copy_(v.flip(1))
+            v.zero_() if x.dtype == torch.bool else v.add_(1)
+            return x
+
+        for dtype in (torch.bool, torch.float16, torch.int64):
+            with self.subTest(dtype=dtype):
+                self._assert_unfold_mutation(f, torch.arange(1, 11).to(dtype))
+
+    def test_unfold_single_window_index_fill_keeps_rest(self):
+        def f(x, idx):
+            v = x.view(24).unfold(0, 8, 24)
+            v.index_fill_(1, idx, -1)
+            return x
+
+        for reapply_views in (False, True):
+            self.assert_functionalization(
+                f,
+                torch.arange(1, 25).reshape(4, 6),
+                torch.tensor([0, 3]),
+                reapply_views=reapply_views,
+            )
+
+    def test_unfold_with_gaps_inplace_vmap(self):
+        def f(x):
+            v = x.unfold(1, 1, 5)
+            v.mul_(2)
+            return x
+
+        x = torch.arange(1, 49).reshape(2, 4, 6)
+        expected = torch.func.vmap(f)(x.clone())
+        with enable_crossref_functionalize() if self.crossref else nullcontext():
+            out = torch.func.vmap(torch.func.functionalize(f))(x.clone())
+        self.assertEqual(out, expected)
+
     def test_batch_norm(self):
         def f(x, running_mean, running_var):
             with enable_python_dispatcher():
@@ -2327,6 +2536,8 @@ def forward(self, arg0_1):
         "test_split",
         "test_split_with_sizes",
         "test_unbind",
+        # unfold_backward always returns contiguous strides, not transposed strides.
+        "test_unfold_with_gaps_inplace_noncontiguous_base",
         "test_view_clone_view_inplace",
         "test_view_inplace",
     ]
@@ -2337,6 +2548,171 @@ def forward(self, arg0_1):
 class TestCrossRefFunctionalization(TestFunctionalization):
     hw_classification = HardwareClassification.GENERIC
     crossref = True
+
+
+@unittest.skipIf(
+    TEST_WITH_TORCHDYNAMO, "https://github.com/pytorch/pytorch/issues/81457"
+)
+class TestFunctionalizationUnfoldTransforms(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_unfold_overlapping_windows_keep_tail(self):
+        def f(x):
+            x.unfold(0, 3, 2).zero_()
+            return x
+
+        # The windows cover indices 0 to 6, so index 7 keeps its value.
+        expected = f(torch.arange(1, 9))
+        x = torch.arange(1, 9)
+        functional = torch.func.functionalize(f, remove="mutations_and_views")
+        self.assertEqual(functional(x), expected)
+        self.assertEqual(x, expected)
+
+        with self.assertRaisesRegex(RuntimeError, "internal overlap"):
+            torch.func.functionalize(f)(torch.arange(1, 9))
+
+    def test_unfold_with_gaps_unbacked_numel(self):
+        def f(row_mask):
+            x = torch.ones(row_mask.nonzero().size(0), 8)
+            x.unfold(1, 1, 5).zero_()
+            return x
+
+        traced = make_fx(torch.func.functionalize(f), tracing_mode="symbolic")(
+            torch.tensor([True, True])
+        )
+        # Even when the runtime row count is zero, the width is eight. Before
+        # decomposition, the inverse should scatter a mask without adding an arange.
+        (where,) = traced.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+        mask = where.args[0]
+        self.assertEqual(mask.target, torch.ops.aten.unfold_backward.default)
+        self.assertEqual(mask.args[0].target, torch.ops.aten.ones_like.default)
+        self.assertNotIn(
+            torch.ops.aten.arange.default, [node.target for node in traced.graph.nodes]
+        )
+        for row_mask in (torch.tensor([False, False]), torch.tensor([True, True])):
+            self.assertEqual(traced(row_mask), f(row_mask))
+
+    def test_unfold_overlapping_windows_unbacked_numel(self):
+        def f(row_mask):
+            x = torch.ones(row_mask.nonzero().size(0), 8)
+            x.unfold(1, 3, 2).zero_()
+            return x
+
+        functional = torch.func.functionalize(f, remove="mutations_and_views")
+        traced = make_fx(functional, tracing_mode="symbolic")(
+            torch.tensor([True, True])
+        )
+        # Overlapping windows scatter a float mask, which is cast to bool for where.
+        (where,) = traced.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.where.self
+        )
+        to_bool = where.args[0]
+        self.assertEqual(to_bool.target, torch.ops.aten._to_copy.default)
+        mask = to_bool.args[0]
+        self.assertEqual(mask.target, torch.ops.aten.unfold_backward.default)
+        self.assertEqual(mask.args[0].target, torch.ops.aten.ones_like.default)
+        self.assertEqual(mask.args[0].meta["val"].dtype, torch.float32)
+        self.assertNotIn(
+            torch.ops.aten.arange.default, [node.target for node in traced.graph.nodes]
+        )
+        # The windows cover columns 0 to 6, so column 7 keeps its ones.
+        for row_mask in (torch.tensor([False, False]), torch.tensor([True, True])):
+            self.assertEqual(traced(row_mask), f(row_mask))
+
+    def test_empty_unfold_update_grad(self):
+        def f(x, update):
+            result = x.clone()
+            result.unfold(0, 0, 1).add_(update)
+            return result
+
+        x = torch.tensor(5.0, requires_grad=True)
+        update = torch.empty(0, requires_grad=True)
+        expected = torch.autograd.grad(f(x, update), (x, update))
+        out = torch.func.functionalize(f)(x, update)
+        self.assertEqual(torch.autograd.grad(out, (x, update)), expected)
+
+    def test_unfold_inplace_grad(self):
+        # a gapped unfold on an offset base, a gapped unfold on a transposed
+        # non-leaf base, and an exactly tiling unfold on an offset base
+        def f_offset(x):
+            y = (x * 2)[1:]
+            y.unfold(0, 2, 3).mul_(3)
+            return y
+
+        def f_transposed(x):
+            y = (x * 1).t()
+            y.unfold(0, 2, 3).mul_(3)
+            return y
+
+        def f_tiling_offset(x):
+            y = (x * 2)[1:]
+            y.unfold(0, 2, 2).mul_(3)
+            return y
+
+        for f, shape in [
+            (f_offset, (11,)),
+            (f_transposed, (6, 4)),
+            (f_tiling_offset, (11,)),
+        ]:
+            with self.subTest(f=f.__name__):
+                x = torch.randn(shape)
+                w = torch.randn_like(f(x))
+                expected = torch.func.grad(lambda t: (f(t) * w).sum())(x)
+                out = torch.func.grad(
+                    lambda t: (torch.func.functionalize(f)(t) * w).sum()
+                )(x)
+                self.assertEqual(out, expected)
+
+    def test_unfold_with_gaps_inplace_compile(self):
+        def f(x):
+            v = x.unfold(-1, 1, 5)
+            v.add_(v)
+            return x
+
+        make_inputs = [
+            lambda: torch.arange(1, 25).reshape(4, 6),
+            lambda: torch.arange(1, 25).reshape(6, 4).t(),
+            lambda: torch.arange(1, 31)[6:].reshape(4, 6),
+        ]
+        for dynamic in (False, True):
+            compiled = torch.compile(f, backend="aot_eager", dynamic=dynamic)
+            for make_input in make_inputs:
+                x = make_input()
+                with self.subTest(
+                    dynamic=dynamic, stride=x.stride(), offset=x.storage_offset()
+                ):
+                    self.assertEqual(compiled(make_input()), f(make_input()))
+
+    def test_unfold_dynamic_exact_tiling_and_tail_no_recompile(self):
+        def f(x):
+            x.unfold(-1, 2, 2).mul_(2)
+            return x
+
+        backend = CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(f, backend=backend, fullgraph=True, dynamic=True)
+        for width in (6, 7):
+            x = torch.arange(1, width + 1)
+            expected = f(x.clone())
+            self.assertEqual(compiled(x), expected)
+            self.assertEqual(x, expected)
+        self.assertEqual(backend.frame_count, 1)
+
+    def test_unfold_with_gaps_inplace_dynamic_shapes_no_recompile(self):
+        def f(x):
+            v = x.unfold(-1, 1, 5)
+            v.add_(v)
+            return x
+
+        backend = CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(f, backend=backend, dynamic=True)
+        for shape in [(4, 6), (5, 8), (3, 11)]:
+            numel = shape[0] * shape[1]
+            expected = f(torch.arange(1, 1 + numel).reshape(shape))
+            out = compiled(torch.arange(1, 1 + numel).reshape(shape))
+            self.assertEqual(out, expected)
+        self.assertEqual(backend.frame_count, 1)
 
 
 class TestViewMetaSerialization(TestCase):

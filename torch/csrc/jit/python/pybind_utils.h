@@ -73,6 +73,9 @@ class TORCH_PYTHON_API ToIValueAllowNumbersAsTensors {
   ~ToIValueAllowNumbersAsTensors();
 };
 
+// What an op's Python entry point sets ToIValueAllowNumbersAsTensors to.
+TORCH_PYTHON_API bool opAllowsNumbersAsTensors(c10::Symbol symbol);
+
 // Wrap Python function to guard deref
 // NB: Need VISIBILITY_HIDDEN for silencing compiler error,
 // 'torch::jit::PythonFunctionGuard' declared with greater visibility than the
