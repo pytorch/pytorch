@@ -60,6 +60,7 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.fx.node import Node
 from torch.fx.passes.reinplace import _is_view_op
+from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.numbers import int_oo
@@ -101,17 +102,20 @@ from .ir import (
     TorchBindObject,
 )
 from .lowering import (
+    _sym_to_expr,
     constrain_to_fake_tensors,
     constrain_to_fx_strides,
     FALLBACK_ALLOW_LIST,
     fallback_handler,
     fallback_node_due_to_unsupported_type,
+    fetch_symint_args_kwargs,
     lowerings,
     make_fallback,
     maybe_layout_constraints,
     mutate_to,
     needs_realized_inputs,
     require_contiguous,
+    symint_lowerings,
     tag_to_layout_constraint,
     unsupported_output_tensor,
     user_lowerings,
@@ -143,6 +147,7 @@ if TYPE_CHECKING:
 
     from torch._higher_order_ops.effects import _EffectType
     from torch.fx import GraphModule
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.fx.graph import Graph
 
     from .codegen.wrapper import PythonWrapperCodegen
@@ -428,7 +433,7 @@ class GraphLowering(torch.fx.Interpreter):
         name: str | None = None,
         inputs_to_check: Sequence[int] | None = None,
         fx_wrapper: bool = False,
-        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] | None = None,
+        get_decomp_fn: Callable[..., _DecompositionTable] | None = None,
         partition_plan: GraphPartitionPlan | None = None,
     ) -> None:
         super().__init__(gm)
@@ -1636,8 +1641,14 @@ class GraphLowering(torch.fx.Interpreter):
                     # User-registered lowering takes priority, with recursion guard
                     V.active_user_lowering_ops.add(target)
                     try:
+                        if target in symint_lowerings:
+                            user_args, user_kwargs = pytree.tree_map(
+                                _sym_to_expr, (args, kwargs)
+                            )
+                        else:
+                            user_args, user_kwargs = args, kwargs
                         # pyrefly: ignore[bad-index]
-                        out = user_lowerings[target](*args, **kwargs)
+                        out = user_lowerings[target](*user_args, **user_kwargs)
                     finally:
                         V.active_user_lowering_ops.discard(target)
 
@@ -2054,6 +2065,13 @@ class GraphLowering(torch.fx.Interpreter):
             if isinstance(ir_value, ir.TensorBox):
                 ir_value.realize()
 
+    def fetch_args_kwargs_from_env(
+        self, n: torch.fx.Node
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        if n.target in symint_lowerings:
+            return fetch_symint_args_kwargs(self.env, n)
+        return super().fetch_args_kwargs_from_env(n)
+
     def run_node(self, n: torch.fx.Node) -> object:
         """Lower and execute a single FX node into Inductor IR."""
 
@@ -2105,7 +2123,14 @@ class GraphLowering(torch.fx.Interpreter):
             return None
         if is_call_function:
             args, kwargs = self.fetch_args_kwargs_from_env(n)
-            origins |= gather_origins(args, kwargs)
+            origin_args = args
+            if n.target is operator.getitem and isinstance(
+                args[0], (list, tuple, dict)
+            ):
+                # The other items don't matter. A foreach op has a getitem for each of
+                # its items, so gathering the origins of all of them is quadratic.
+                origin_args = (args[0][args[1]],)
+            origins |= gather_origins(origin_args, kwargs)
             self._realize_inputs_at_context_boundaries(n)
         node_mempool = self._get_node_mempool(n)
         if node_mempool is not None and self.disable_cudagraphs_reason is None:
@@ -3369,6 +3394,11 @@ class GraphLowering(torch.fx.Interpreter):
 
     def get_output_names(self) -> list[str]:
         return self._get_output_names(self.graph_outputs)
+
+    @functools.cached_property
+    def final_output_names(self) -> OrderedSet[str]:
+        """The output names for codegen, which looks up each buffer that it reuses."""
+        return OrderedSet(self.get_output_names())
 
     def is_zero_dim_cpu_buffer(self, name: str) -> bool:
         """Check CPU scalar eligibility, not whether codegen unwraps the buffer.

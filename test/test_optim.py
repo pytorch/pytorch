@@ -209,6 +209,40 @@ class TestOptimRenewed(TestCase):
         else:
             self.assertIsNone(optimizer.step())
 
+    @parametrize("shape", [(0,), (0, 3), (3, 0), (2, 0, 3)])
+    @parametrize("with_nonempty", [False, True])
+    @optims(optim_db, dtypes=[torch.float32])
+    def test_step_with_empty_params(
+        self, device, dtype, optim_info, shape, with_nonempty
+    ):
+        optim_cls = optim_info.optim_cls
+        if optim_cls.__name__ == "Muon" and len(shape) != 2:
+            self.skipTest("Muon only supports 2D parameters")
+
+        optim_kwargs = [
+            optim_input.kwargs
+            for optim_input in _get_optim_inputs_including_global_cliquey_kwargs(
+                device, dtype, optim_info, skip=("differentiable",)
+            )
+        ]
+        if (
+            _get_device_type(device) == "cpu"
+            and "foreach" in optim_info.supported_impls
+        ):
+            # The helper only includes devices with foreach kernels.
+            optim_kwargs.append({"foreach": True})
+        for kwargs in optim_kwargs:
+            params = [Parameter(torch.empty(shape, device=device, dtype=dtype))]
+            if with_nonempty:
+                params.append(Parameter(torch.ones(2, 3, device=device, dtype=dtype)))
+            for p in params:
+                grad = torch.zeros_like(p)
+                p.grad = (
+                    grad.to_sparse() if optim_info.only_supports_sparse_grads else grad
+                )
+            loss = torch.zeros((), device=device, dtype=dtype)
+            optim_cls(params, **kwargs).step(lambda: loss)
+
     @parametrize("contiguous", [True, False])
     @parametrize("with_lrsched", [True, False])
     @optims(optim_db, dtypes=[torch.float32])
