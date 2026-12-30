@@ -27,6 +27,7 @@ from torch._decomp.decompositions import (
     fill_tensor as decomp_fill_tensor,
     gelu_backward as decomp_gelu_backward,
     hardsigmoid as decomp_hardsigmoid,
+    hardsigmoid_backward as decomp_hardsigmoid_backward,
     hardswish as decomp_hardswish,
     hardswish_backward as decomp_hardswish_backward,
     mish_backward as decomp_mish_backward,
@@ -153,6 +154,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.hardswish_backward.default,
     aten.hardswish.default,
     aten.hardsigmoid.default,
+    aten.hardsigmoid_backward.default,
     aten.mish_backward.default,
     aten.logaddexp2.default,
     aten.sigmoid_backward.default,
@@ -804,6 +806,8 @@ def convolution_backward(
     return (grad_inp, grad_weight, grad_bias)
 
 
+# CUDA initializes one_sixth from 1.0f / 6.0f before converting to opmath,
+# including when opmath is float64.
 _CUDA_ONE_SIXTH = struct.unpack("f", struct.pack("f", 1.0 / 6.0))[0]
 
 
@@ -817,6 +821,12 @@ def hardswish(self: torch.Tensor) -> torch.Tensor:
 @_strict_pw_cast(decomp_hardsigmoid)
 def hardsigmoid(self: torch.Tensor) -> torch.Tensor:
     return torch.clamp(torch.clamp(self + 3, min=0), max=6) * _CUDA_ONE_SIXTH
+
+
+@register_decomposition(aten.hardsigmoid_backward.default)
+@_strict_pw_cast(decomp_hardsigmoid_backward)
+def hardsigmoid_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor:
+    return torch.where((self > -3) & (self < 3), grad_output * _CUDA_ONE_SIXTH, 0.0)
 
 
 @register_decomposition([aten.round.decimals])
