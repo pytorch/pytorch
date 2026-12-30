@@ -1,0 +1,9 @@
+{{def_kernel("X", "VECTOR")}}
+    row = tl.program_id(0) * 16 + tl.arange(0, 16)
+    cta = tl.program_id(1)
+    value = triton_helpers.cuda_native_mv_mma_value(X, VECTOR, cta, M, K, S0, S1, VS, K_SLICE)
+    {% if FINAL %}
+    {{store_output(("row",), "value", "row < M", val_shape=("16",))}}
+    {% else %}
+    {{store_output(("row", "cta"), "value", "row < M", val_shape=("16",))}}
+    {% endif %}
