@@ -44,7 +44,6 @@ from torch.testing._internal.common_utils import (
     run_tests,
     serialTest,
     skipIfTorchDynamo,
-    subtest,
     TEST_ACCELERATOR,
     TestCase,
     xfailIfTorchDynamo,
@@ -1268,7 +1267,7 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(out_gpu.cpu(), out_cpu)
 
     @onlyAccelerator
-    @parametrize("accumulate", [False, subtest(True, decorators=[expectedFailureMPS])])
+    @parametrize("accumulate", [False, True])
     def test_index_put_sorted_contiguous_size_one_stride(self, device, accumulate):
         # A size-1 dim may carry any stride and the tensor is still contiguous.
         # The sort-based kernel (used for accumulate=True and in deterministic
