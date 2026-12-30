@@ -7,8 +7,8 @@
 # can be found at https://github.com/llvm/llvm-project/issues/69369.
 # When that happens, we can disable it on the problematic code by NOLINT.
 # NOTE: performance-faster-string-find is a deprecated alias for
-# performance-prefer-single-char-overloads, and the performance-* enable means
-# we get a warning about it without explicitly disabling it.
+# performance-prefer-single-char-overloads, which performance-* enables. Only the
+# alias is disabled, because clang-tidy warns about using it.
 InheritParentConfig: true
 Checks: '
 clang-analyzer-*,
