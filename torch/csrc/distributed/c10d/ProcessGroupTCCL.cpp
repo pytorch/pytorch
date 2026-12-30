@@ -5,6 +5,7 @@
 #include <torch/csrc/distributed/c10d/TCCLUtils.hpp>
 #include <torch/csrc/distributed/c10d/Utils.hpp>
 
+#include <c10/core/Event.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/util/Exception.h>
 #include <c10/util/thread_name.h>
@@ -12,7 +13,6 @@
 #include <ATen/Context.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/core/jit_type.h>
-#include <ATen/detail/MPSHooksInterface.h>
 #include <ATen/mps/MPSAllocatorInterface.h>
 
 #include <fmt/format.h>
@@ -72,25 +72,24 @@ at::Tensor mpsSharedCpuView(const at::Tensor& mpsTensor) {
       at::TensorOptions().dtype(mpsTensor.dtype()).device(at::kCPU));
 }
 
-// Non-blocking: encode a signal via commitAndContinue, return an event id.
-// Does NOT drain the GPU or hold the serial queue beyond the encode.
-uint32_t mpsEventRecord() {
-  auto& hooks = at::detail::getMPSHooks();
-  uint32_t eid = hooks.acquireEvent(false);
+// Non-blocking: encode a signal via commitAndContinue. Does NOT drain the GPU
+// or hold the serial queue beyond the encode. The event goes back to the MPS
+// event pool when its last owner drops it, on every path.
+std::shared_ptr<c10::Event> mpsEventRecord() {
+  auto event = std::make_shared<c10::Event>(c10::DeviceType::MPS);
   // Main has several MPS streams; signal on the caller's current one, where
   // the work this collective waits for was encoded.
   const auto stream = c10::impl::getDeviceGuardImpl(c10::DeviceType::MPS)
                           ->getStream(c10::Device(c10::DeviceType::MPS, 0));
-  hooks.recordEvent(eid, stream.id());
-  return eid;
+  event->record(stream);
+  return event;
 }
 
 // Block the calling thread until the GPU reaches the recorded signal, then
 // release the event. Returns immediately if the GPU already passed it.
-void mpsEventWait(uint32_t eid) {
-  auto& hooks = at::detail::getMPSHooks();
-  hooks.synchronizeEvent(eid);
-  hooks.releaseEvent(eid);
+void mpsEventWait(std::shared_ptr<c10::Event>& event) {
+  event->synchronize();
+  event.reset();
 }
 
 // The dtypes TCCL reduces; isSupportedReduceDtype checks the same set.
@@ -128,6 +127,23 @@ void checkMpsTensor(const at::Tensor& t, const char* op) {
           op,
           t.is_contiguous() ? "contiguous" : "non-contiguous",
           t.device().str()));
+}
+
+// A tensor-list entry: a contiguous MPS tensor with the dtype and numel of
+// `like`.
+void checkMatches(const at::Tensor& t, const at::Tensor& like, const char* op) {
+  checkMpsTensor(t, op);
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      t.scalar_type() == like.scalar_type() && t.numel() == like.numel(),
+      fmt::format(
+          "TCCL {}: every list entry must have dtype {} and numel {}, got {} "
+          "and {}.",
+          op,
+          c10::toString(like.scalar_type()),
+          like.numel(),
+          c10::toString(t.scalar_type()),
+          t.numel()));
 }
 
 void checkReduce(const char* op, at::ScalarType st, const ReduceOp& reduceOp) {
@@ -191,6 +207,115 @@ void runMeshAllreduce(
   }
 }
 
+// Typed reduce-scatter core: in_chunks[p] is this rank's contribution for peer
+// p (count_per_rank elements). Applies the reduce functor and writes
+// count_per_rank elements to `out`.
+template <typename T>
+void runReduceScatterChunks(
+    TCCLEngine& mesh,
+    const std::vector<const T*>& in_chunks,
+    T* out,
+    std::size_t count_per_rank,
+    ReduceOp::RedOpType op,
+    int worldSize) {
+  switch (op) {
+    case ReduceOp::MIN:
+      mesh.reduce_scatter<T, TCCLMinOp<T>>(
+          in_chunks, out, count_per_rank, TCCLMinOp<T>{});
+      break;
+    case ReduceOp::MAX:
+      mesh.reduce_scatter<T, TCCLMaxOp<T>>(
+          in_chunks, out, count_per_rank, TCCLMaxOp<T>{});
+      break;
+    case ReduceOp::PRODUCT:
+      mesh.reduce_scatter<T, TCCLProdOp<T>>(
+          in_chunks, out, count_per_rank, TCCLProdOp<T>{});
+      break;
+    // SUM or AVG
+    default:
+      mesh.reduce_scatter<T, TCCLSumOp<T>>(
+          in_chunks, out, count_per_rank, TCCLSumOp<T>{});
+      break;
+  }
+  if (op == ReduceOp::AVG) {
+    const float inv = 1.0f / static_cast<float>(worldSize);
+    for (std::size_t k = 0; k < count_per_rank; ++k) {
+      out[k] = static_cast<T>(static_cast<float>(out[k]) * inv);
+    }
+  }
+}
+
+// Contiguous reduce-scatter: `inView` holds worldSize contiguous chunks of
+// count_per_rank elements (chunk p destined for peer p). Builds the per-rank
+// chunk pointers and runs the core.
+template <typename T>
+void runMeshReduceScatter(
+    TCCLEngine& mesh,
+    at::Tensor& inView,
+    at::Tensor& outView,
+    ReduceOp::RedOpType op,
+    int worldSize) {
+  const std::size_t count_per_rank = static_cast<std::size_t>(outView.numel());
+  const T* in = inView.data_ptr<T>();
+  std::vector<const T*> in_chunks(static_cast<std::size_t>(worldSize));
+  for (int r = 0; r < worldSize; ++r) {
+    in_chunks[r] = in + static_cast<std::size_t>(r) * count_per_rank;
+  }
+  runReduceScatterChunks<T>(
+      mesh, in_chunks, outView.data_ptr<T>(), count_per_rank, op, worldSize);
+}
+
+// List-form reduce-scatter: inChunkViews[p] is this rank's CPU view of the
+// contribution destined for peer p.
+template <typename T>
+void runMeshReduceScatterList(
+    TCCLEngine& mesh,
+    std::vector<at::Tensor>& inChunkViews,
+    at::Tensor& outView,
+    ReduceOp::RedOpType op,
+    int worldSize) {
+  const std::size_t count_per_rank = static_cast<std::size_t>(outView.numel());
+  std::vector<const T*> in_chunks(static_cast<std::size_t>(worldSize));
+  for (int r = 0; r < worldSize; ++r) {
+    in_chunks[r] = inChunkViews[r].data_ptr<T>();
+  }
+  runReduceScatterChunks<T>(
+      mesh, in_chunks, outView.data_ptr<T>(), count_per_rank, op, worldSize);
+}
+
+// Runtime-dtype dispatch for contiguous reduce-scatter
+void dispatchReduceScatter(
+    TCCLEngine& mesh,
+    at::Tensor& inView,
+    at::Tensor& outView,
+    ReduceOp::RedOpType op,
+    int worldSize) {
+  AT_DISPATCH_V2(
+      inView.scalar_type(),
+      "tccl_reduce_scatter",
+      AT_WRAP([&] {
+        runMeshReduceScatter<scalar_t>(mesh, inView, outView, op, worldSize);
+      }),
+      TCCL_REDUCE_DTYPES);
+}
+
+// Runtime-dtype dispatch for list-form reduce-scatter (worldSize separate input
+// views, one per destination rank).
+void dispatchReduceScatterList(
+    TCCLEngine& mesh,
+    std::vector<at::Tensor>& inChunkViews,
+    at::Tensor& outView,
+    ReduceOp::RedOpType op,
+    int worldSize) {
+  AT_DISPATCH_V2(
+      outView.scalar_type(),
+      "tccl_reduce_scatter_list",
+      AT_WRAP([&] {
+        runMeshReduceScatterList<scalar_t>(
+            mesh, inChunkViews, outView, op, worldSize);
+      }),
+      TCCL_REDUCE_DTYPES);
+}
 } // namespace
 
 // Options
@@ -485,22 +610,26 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueCollective(
         DistBackendError,
         "TCCL: a batch of sends and recvs cannot also run a collective; "
         "the batch is dropped."));
-    closeCoalescing(ep);
+    // Leave the batch open: the coalescing manager ends it on the way out.
+    for (auto& op : coalescedOps_) {
+      op.work->finishWork(ep);
+    }
+    coalescedOps_.clear();
     std::rethrow_exception(ep);
   }
   TORCH_CHECK_WITH(DistBackendError, !broken_.load(), refusedMessage());
-  const uint32_t mpsEventId = mpsEventRecord();
+  auto mpsEvent = mpsEventRecord();
   const uint64_t mySeq = ++seq_;
   auto work = c10::make_intrusive<TCCLWork>(opType, mySeq, std::move(outputs));
   {
     std::lock_guard<std::mutex> lock(workMutex_);
     workQueue_.push_back(Task{
-        [this, mpsEventId, fn = std::move(fn), work]() mutable {
+        [this, mpsEvent, fn = std::move(fn), work]() mutable {
           std::exception_ptr ep;
           try {
             // Block only this worker until the GPU flushes writes to the
             // inputs
-            mpsEventWait(mpsEventId);
+            mpsEventWait(mpsEvent);
             // The group may have broken while this work was queued.
             TORCH_CHECK_WITH(
                 DistBackendError, !broken_.load(), refusedMessage());
@@ -513,7 +642,7 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueCollective(
           work->finishWork(ep);
         },
         std::nullopt,
-        std::nullopt});
+        nullptr});
   }
   workCV_.notify_one();
   return work;
@@ -522,10 +651,10 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueCollective(
 c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueP2p(P2POp op) {
   TORCH_CHECK_WITH(DistBackendError, !broken_.load(), refusedMessage());
   auto work = op.work;
-  const uint32_t mpsEventId = mpsEventRecord();
+  auto mpsEvent = mpsEventRecord();
   {
     std::lock_guard<std::mutex> lock(workMutex_);
-    workQueue_.push_back(Task{nullptr, std::move(op), mpsEventId});
+    workQueue_.push_back(Task{nullptr, std::move(op), std::move(mpsEvent)});
   }
   workCV_.notify_one();
   return work;
@@ -567,13 +696,11 @@ void ProcessGroupTCCL::runP2p(Task first) {
       // of blocking them.
       while (!pending.empty()) {
         Task& task = pending.front();
-        if (task.mpsEventId) {
-          if (!streams.empty() &&
-              !at::detail::getMPSHooks().queryEvent(*task.mpsEventId)) {
+        if (task.mpsEvent) {
+          if (!streams.empty() && !task.mpsEvent->query()) {
             break;
           }
-          mpsEventWait(*task.mpsEventId);
-          task.mpsEventId.reset();
+          mpsEventWait(task.mpsEvent);
         }
         TORCH_CHECK_WITH(DistBackendError, !broken_.load(), refusedMessage());
         if (streams.empty()) {
@@ -630,9 +757,6 @@ void ProcessGroupTCCL::runP2p(Task first) {
       }
     }
     for (auto& task : pending) {
-      if (task.mpsEventId) {
-        at::detail::getMPSHooks().releaseEvent(*task.mpsEventId);
-      }
       finishP2p(*task.p2p, ep);
     }
   }
@@ -716,6 +840,352 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::reduce(
               runMeshAllreduce<scalar_t>(*engine_, cpuView, op, worldSize);
             }),
             TCCL_REDUCE_DTYPES);
+      });
+}
+
+// allgather (list form)
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::allgather(
+    std::vector<std::vector<at::Tensor>>& outputTensors,
+    std::vector<at::Tensor>& inputTensors,
+    const AllgatherOptions& /*opts*/) {
+  const auto invalid = invalidArgument("allgather");
+  assertSingleElementInput(invalid, inputTensors);
+  assertGatherOutputTensorList(invalid, outputTensors, size_);
+  auto& input = inputTensors[0];
+  auto& outList = outputTensors[0];
+  checkMpsTensor(input, "allgather");
+  for (const auto& o : outList) {
+    checkMatches(o, input, "allgather");
+  }
+  // Byte-copy collective - any dtype (DDP construction allgathers kLong
+  // param-size vectors).
+  return enqueueCollective(
+      OpType::ALLGATHER, outList, [this, input, outList]() mutable {
+        at::Tensor inView = mpsSharedCpuView(input);
+        const std::size_t per_rank_bytes =
+            static_cast<std::size_t>(inView.nbytes());
+
+        // Hold the per-slot CPU views alive for the duration of the gather;
+        // out_ptrs points into their (unified-memory) storage.
+        std::vector<at::Tensor> outViews;
+        std::vector<void*> outPtrs;
+        outViews.reserve(outList.size());
+        outPtrs.reserve(outList.size());
+        for (auto& o : outList) {
+          outViews.push_back(mpsSharedCpuView(o));
+          outPtrs.push_back(outViews.back().data_ptr());
+        }
+
+        engine_->all_gather(inView.data_ptr(), outPtrs, per_rank_bytes);
+      });
+}
+
+// all_gather_into_tensor, single and coalesced (TP all-gather)
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::all_gather_single(
+    at::Tensor& outputBuffer,
+    at::Tensor& inputBuffer,
+    const AllgatherOptions& /*opts*/) {
+  std::vector<at::Tensor> outputs{outputBuffer};
+  std::vector<at::Tensor> inputs{inputBuffer};
+  return allGatherIntoTensors(outputs, inputs, OpType::_ALLGATHER_BASE);
+}
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::all_gather_single_coalesced(
+    std::vector<at::Tensor>& outputs,
+    std::vector<at::Tensor>& inputs,
+    const AllgatherOptions& /*opts*/) {
+  return allGatherIntoTensors(outputs, inputs, OpType::ALLGATHER_COALESCED);
+}
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::allGatherIntoTensors(
+    std::vector<at::Tensor>& outputs,
+    std::vector<at::Tensor>& inputs,
+    OpType opType) {
+  constexpr const char* name = "all_gather_into_tensor";
+  assertInputOutputTensorListsSameSize(
+      invalidArgument(name), outputs.size(), inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    checkMpsTensor(inputs[i], name);
+    checkMpsTensor(outputs[i], name);
+    TORCH_CHECK_WITH(
+        DistBackendError,
+        outputs[i].scalar_type() == inputs[i].scalar_type() &&
+            outputs[i].numel() == inputs[i].numel() * size_,
+        fmt::format(
+            "TCCL all_gather_into_tensor: the output must have the input's "
+            "dtype {} and world_size ({}) times its numel {}, got {} and {}.",
+            c10::toString(inputs[i].scalar_type()),
+            size_,
+            inputs[i].numel(),
+            c10::toString(outputs[i].scalar_type()),
+            outputs[i].numel()));
+  }
+
+  // Byte-copy, any dtype. Each output is one contiguous rank-major buffer.
+  return enqueueCollective(opType, outputs, [this, inputs, outputs]() mutable {
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      at::Tensor inView = mpsSharedCpuView(inputs[i]);
+      at::Tensor outView = mpsSharedCpuView(outputs[i]);
+      const std::size_t per_rank_bytes =
+          static_cast<std::size_t>(inView.nbytes());
+
+      std::vector<void*> outPtrs(static_cast<std::size_t>(size_));
+      char* ob = reinterpret_cast<char*>(outView.data_ptr());
+      for (int r = 0; r < size_; ++r) {
+        outPtrs[r] = ob + static_cast<std::size_t>(r) * per_rank_bytes;
+      }
+
+      engine_->all_gather(inView.data_ptr(), outPtrs, per_rank_bytes);
+    }
+  });
+}
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::gather(
+    std::vector<std::vector<at::Tensor>>& outputTensors,
+    std::vector<at::Tensor>& inputTensors,
+    const GatherOptions& opts) {
+  const auto invalid = invalidArgument("gather");
+  assertSingleElementInput(invalid, inputTensors);
+  auto& input = inputTensors[0];
+  const int root = opts.rootRank;
+  assertRootRank(invalid, root, size_);
+  checkMpsTensor(input, "gather");
+  // Root needs a QP to every rank - mesh-only (ring has no non-neighbor link).
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      !engine_->ringTopology(),
+      "TCCL gather: not supported on a ring topology (the root needs a QP to "
+      "every rank); use a full-mesh cluster.");
+  const bool isRoot = (rank_ == root);
+  std::vector<at::Tensor> outList;
+  if (isRoot) {
+    assertGatherOutputTensorList(invalid, outputTensors, size_);
+    outList = outputTensors[0];
+    for (const auto& o : outList) {
+      checkMatches(o, input, "gather");
+    }
+  }
+  // Byte-copy - any dtype.
+  return enqueueCollective(
+      OpType::GATHER,
+      isRoot ? outList : std::vector<at::Tensor>{},
+      [this, input, outList, isRoot, root]() mutable {
+        at::Tensor inView = mpsSharedCpuView(input);
+        const std::size_t nbytes = static_cast<std::size_t>(inView.nbytes());
+        // Keep the CPU views alive - out_ptrs alias their memory (root only).
+        std::vector<at::Tensor> outViews;
+        std::vector<void*> outPtrs;
+        if (isRoot) {
+          outViews.reserve(outList.size());
+          outPtrs.reserve(outList.size());
+          for (auto& o : outList) {
+            outViews.push_back(mpsSharedCpuView(o));
+            outPtrs.push_back(outViews.back().data_ptr());
+          }
+        }
+        engine_->gather(inView.data_ptr(), outPtrs, nbytes, root);
+      });
+}
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::scatter(
+    std::vector<at::Tensor>& outputTensors,
+    std::vector<std::vector<at::Tensor>>& inputTensors,
+    const ScatterOptions& opts) {
+  const auto invalid = invalidArgument("scatter");
+  assertSingleElementOutput(invalid, outputTensors);
+  auto& output = outputTensors[0];
+  const int root = opts.rootRank;
+  assertRootRank(invalid, root, size_);
+  checkMpsTensor(output, "scatter");
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      !engine_->ringTopology(),
+      "TCCL scatter: not supported on a ring topology (the root needs a QP to "
+      "every rank); use a full-mesh cluster.");
+  const bool isRoot = (rank_ == root);
+  std::vector<at::Tensor> inList;
+  if (isRoot) {
+    assertScatterInputTensorList(invalid, inputTensors, size_);
+    inList = inputTensors[0];
+    for (const auto& in : inList) {
+      checkMatches(in, output, "scatter");
+    }
+  }
+  // Byte-copy - any dtype.
+  return enqueueCollective(
+      OpType::SCATTER,
+      std::vector<at::Tensor>{output},
+      [this, output, inList, isRoot, root]() mutable {
+        at::Tensor outView = mpsSharedCpuView(output);
+        const std::size_t nbytes = static_cast<std::size_t>(outView.nbytes());
+        // Keep the CPU views alive - in_ptrs alias their memory (root only).
+        std::vector<at::Tensor> inViews;
+        std::vector<const void*> inPtrs;
+        if (isRoot) {
+          inViews.reserve(inList.size());
+          inPtrs.reserve(inList.size());
+          for (auto& in : inList) {
+            inViews.push_back(mpsSharedCpuView(in));
+            inPtrs.push_back(inViews.back().data_ptr());
+          }
+        }
+        engine_->scatter(inPtrs, outView.data_ptr(), nbytes, root);
+      });
+}
+
+// reduce_scatter (list form)
+//
+// outputTensors[i] receives the element-wise reduction across ranks of
+// inputTensors[i][rank_]; inputTensors[i] is this rank's world_size
+// contributions (chunk p destined for peer p), fed to the engine directly as
+// per-rank chunk pointers - no pre-gather copy.
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::reduce_scatter(
+    std::vector<at::Tensor>& outputTensors,
+    std::vector<std::vector<at::Tensor>>& inputTensors,
+    const ReduceScatterOptions& opts) {
+  const auto invalid = invalidArgument("reduce_scatter");
+  assertInputOutputTensorListsSameSize(
+      invalid, outputTensors.size(), inputTensors.size());
+  for (size_t i = 0; i < outputTensors.size(); ++i) {
+    auto& out = outputTensors[i];
+    assertInputTensorListSizeEqualsWorldSize(
+        invalid, inputTensors[i].size(), size_);
+    checkMpsTensor(out, "reduce_scatter");
+    checkReduce("reduce_scatter", out.scalar_type(), opts.reduceOp);
+    for (const auto& chunk : inputTensors[i]) {
+      checkMatches(chunk, out, "reduce_scatter");
+    }
+  }
+  const ReduceOp::RedOpType op = opts.reduceOp;
+  const int worldSize = size_;
+  return enqueueCollective(
+      OpType::REDUCE_SCATTER,
+      outputTensors,
+      [this, inputTensors, outputTensors, op, worldSize]() mutable {
+        for (size_t i = 0; i < outputTensors.size(); ++i) {
+          at::Tensor outView = mpsSharedCpuView(outputTensors[i]);
+          // Hold the per-chunk CPU views alive for the duration of the call;
+          // dispatchReduceScatterList reads their (unified-memory) storage.
+          std::vector<at::Tensor> inChunkViews;
+          inChunkViews.reserve(inputTensors[i].size());
+          for (auto& chunk : inputTensors[i]) {
+            inChunkViews.push_back(mpsSharedCpuView(chunk));
+          }
+          dispatchReduceScatterList(
+              *engine_, inChunkViews, outView, op, worldSize);
+        }
+      });
+}
+
+// reduce_scatter_tensor, single and coalesced (FSDP, TP / sequence parallel)
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::reduce_scatter_single(
+    at::Tensor& outputBuffer,
+    at::Tensor& inputBuffer,
+    const ReduceScatterOptions& opts) {
+  std::vector<at::Tensor> outputs{outputBuffer};
+  std::vector<at::Tensor> inputs{inputBuffer};
+  return reduceScatterTensors(
+      outputs, inputs, opts, OpType::_REDUCE_SCATTER_BASE);
+}
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::reduce_scatter_single_coalesced(
+    std::vector<at::Tensor>& outputs,
+    std::vector<at::Tensor>& inputs,
+    const ReduceScatterOptions& opts) {
+  return reduceScatterTensors(
+      outputs, inputs, opts, OpType::REDUCE_SCATTER_TENSOR_COALESCED);
+}
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::reduceScatterTensors(
+    std::vector<at::Tensor>& outputs,
+    std::vector<at::Tensor>& inputs,
+    const ReduceScatterOptions& opts,
+    OpType opType) {
+  constexpr const char* name = "reduce_scatter_tensor";
+  assertInputOutputTensorListsSameSize(
+      invalidArgument(name), outputs.size(), inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    checkMpsTensor(inputs[i], name);
+    checkMpsTensor(outputs[i], name);
+    checkReduce(name, inputs[i].scalar_type(), opts.reduceOp);
+    TORCH_CHECK_WITH(
+        DistBackendError,
+        outputs[i].scalar_type() == inputs[i].scalar_type() &&
+            inputs[i].numel() == outputs[i].numel() * size_,
+        fmt::format(
+            "TCCL reduce_scatter_tensor: the input must have the output's "
+            "dtype {} and world_size ({}) times its numel {}, got {} and {}.",
+            c10::toString(outputs[i].scalar_type()),
+            size_,
+            outputs[i].numel(),
+            c10::toString(inputs[i].scalar_type()),
+            inputs[i].numel()));
+  }
+
+  const ReduceOp::RedOpType op = opts.reduceOp;
+  const int worldSize = size_;
+  return enqueueCollective(
+      opType, outputs, [this, inputs, outputs, op, worldSize]() mutable {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+          at::Tensor inView = mpsSharedCpuView(inputs[i]);
+          at::Tensor outView = mpsSharedCpuView(outputs[i]);
+          dispatchReduceScatter(*engine_, inView, outView, op, worldSize);
+        }
+      });
+}
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::all_to_all_single(
+    at::Tensor& outputBuffer,
+    at::Tensor& inputBuffer,
+    std::vector<int64_t>& outputSplitSizes,
+    std::vector<int64_t>& inputSplitSizes,
+    const AllToAllOptions& /*opts*/) {
+  checkMpsTensor(inputBuffer, "all_to_all_single");
+  checkMpsTensor(outputBuffer, "all_to_all_single");
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      inputBuffer.dim() >= 1 && outputBuffer.dim() >= 1 &&
+          outputBuffer.scalar_type() == inputBuffer.scalar_type(),
+      "TCCL all_to_all_single: input and output need dim >= 1 and one dtype.");
+  checkSplitSizes(inputSplitSizes, inputBuffer, size_);
+  checkSplitSizes(outputSplitSizes, outputBuffer, size_);
+
+  // Split along dim 0, in elements, then in bytes for the engine.
+  const int ws = size_;
+  std::vector<std::size_t> sOff(ws), sBytes(ws), rOff(ws), rBytes(ws);
+  computeLengthsAndOffsets(inputSplitSizes, inputBuffer, &sBytes, &sOff);
+  computeLengthsAndOffsets(outputSplitSizes, outputBuffer, &rBytes, &rOff);
+  const auto inElem = static_cast<std::size_t>(inputBuffer.element_size());
+  const auto outElem = static_cast<std::size_t>(outputBuffer.element_size());
+  for (int p = 0; p < ws; ++p) {
+    sOff[p] *= inElem;
+    sBytes[p] *= inElem;
+    rOff[p] *= outElem;
+    rBytes[p] *= outElem;
+  }
+  const bool equal = inputSplitSizes.empty() && outputSplitSizes.empty();
+
+  const bool ringTop = engine_->ringTopology();
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      !ringTop || (equal && sBytes[0] == rBytes[0]),
+      "TCCL all_to_all_single: ring topology supports only uniform (equal-split) "
+      "all-to-all; uneven splits require the full mesh (non-neighbor peers are "
+      "not connected on a ring).");
+
+  return enqueueCollective(
+      OpType::ALLTOALL_BASE,
+      std::vector<at::Tensor>{outputBuffer},
+      [this, inputBuffer, outputBuffer, sOff, sBytes, rOff, rBytes]() mutable {
+        at::Tensor inView = mpsSharedCpuView(inputBuffer);
+        at::Tensor outView = mpsSharedCpuView(outputBuffer);
+        const char* sb = reinterpret_cast<const char*>(inView.data_ptr());
+        char* rb = reinterpret_cast<char*>(outView.data_ptr());
+        engine_->all_to_all(sb, rb, sOff, sBytes, rOff, rBytes);
       });
 }
 
@@ -860,14 +1330,13 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::endCoalescing() {
   // waited for by the first op, covers the whole batch.
   auto work = c10::make_intrusive<TCCLWork>(OpType::COALESCED, ++seq_);
   auto batch = std::make_shared<P2pBatch>(P2pBatch{ops.size(), work});
-  const uint32_t mpsEventId = mpsEventRecord();
+  auto mpsEvent = mpsEventRecord();
   {
     std::lock_guard<std::mutex> lock(workMutex_);
-    std::optional<uint32_t> eid = mpsEventId;
     for (auto& op : ops) {
       op.batch = batch;
-      workQueue_.push_back(Task{nullptr, std::move(op), eid});
-      eid.reset();
+      // Moved into the first op's task; the later ones get none.
+      workQueue_.push_back(Task{nullptr, std::move(op), std::move(mpsEvent)});
     }
   }
   workCV_.notify_one();
