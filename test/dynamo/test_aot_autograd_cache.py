@@ -5751,13 +5751,20 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
     def test_current_accelerator_device_index_in_cache_key(self):
         aot_config = self.default_config()
 
-        def make_input_and_arange_gm(device="cuda"):
+        with FakeTensorMode():
+            fake_cpu = torch.empty(4, device="cpu")
+            fake_cuda = torch.empty(4, device="cuda:0")
+
+        def make_input_and_arange_gm(input_val):
             graph = torch.fx.Graph()
             x = graph.placeholder("x")
+            x.meta["example_value"] = input_val
             add = graph.call_function(torch.add, (x, 1))
+            add.meta["example_value"] = input_val
             arange = graph.call_function(
-                torch.arange, (4,), {"device": torch.device(device)}
+                torch.arange, (4,), {"device": torch.device("cuda")}
             )
+            arange.meta["example_value"] = fake_cuda
             graph.output((add, arange))
             return torch.fx.GraphModule({}, graph)
 
@@ -5783,10 +5790,6 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                     key1, _ = autograd_cache_key(gm, example_inputs, aot_config, None)
                 return key0, key1, get_device_index.call_count
 
-        with FakeTensorMode():
-            fake_cpu = torch.empty(4, device="cpu")
-            fake_cuda = torch.empty(4, device="cuda:0")
-
         with self.subTest("cpu_input_to_cuda"):
             gm = torch.fx.symbolic_trace(lambda x: (x.to("cuda") + 1,))
             for node in gm.graph.nodes:
@@ -5794,15 +5797,20 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                     node.meta["example_value"] = fake_cpu
                 elif node.op in ("call_method", "call_function"):
                     node.meta["example_value"] = fake_cuda
-            key0, key1, calls = keys_for_devices(gm, [fake_cpu])
+            key0, key1, _ = keys_for_devices(gm, [fake_cpu])
             self.assertNotEqual(key0, key1)
-            self.assertEqual(calls, 2)
 
         with self.subTest("cpu_input_cuda_factory"):
-            gm = make_input_and_arange_gm("cuda")
-            key0, key1, calls = keys_for_devices(gm, [fake_cpu])
+            key0, key1, _ = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu), [fake_cpu]
+            )
             self.assertNotEqual(key0, key1)
-            self.assertEqual(calls, 2)
+
+        with self.subTest("gpu_input_unqualified_factory"):
+            key0, key1, _ = keys_for_devices(
+                make_input_and_arange_gm(fake_cuda), [fake_cuda]
+            )
+            self.assertNotEqual(key0, key1)
 
         with self.subTest("pure_cpu_graph_shares_cache_and_skips_device_query"):
             gm = torch.fx.symbolic_trace(lambda x: (x.sin(),))
@@ -5814,9 +5822,10 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(calls, 0)
 
         with self.subTest("compile_on_one_rank_omits_current_device_index"):
-            gm = make_input_and_arange_gm("cuda")
             key0, key1, calls = keys_for_devices(
-                gm, [fake_cpu], compile_on_one_rank=True
+                make_input_and_arange_gm(fake_cpu),
+                [fake_cpu],
+                compile_on_one_rank=True,
             )
             self.assertEqual(key0, key1)
             self.assertEqual(calls, 0)

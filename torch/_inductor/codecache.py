@@ -1510,13 +1510,6 @@ class FxGraphHashDetails:
         torch.ops.aten.zeros_like,
     )
 
-    _DEVICE_KWARG_METHODS: frozenset[str] = frozenset(
-        ("to", "new_empty", "new_full", "new_ones", "new_tensor", "new_zeros")
-    )
-    _DEVICE_TRANSFER_METHODS: frozenset[str] = frozenset(
-        ("cpu", "cuda", "xpu", "mtia", "mps", "hpu")
-    )
-
     OUTPUT_METADATA_LEAF_TYPES: frozenset[type] = frozenset(
         (
             torch.SymInt,
@@ -1748,47 +1741,8 @@ class FxGraphHashDetails:
                 cls._collect_tensor_device_types(item, device_types)
 
     @classmethod
-    def _collect_node_device_types(
-        cls,
-        module: torch.fx.GraphModule,
-        node: torch.fx.Node,
-        device_types: OrderedSet[str],
-        extra_device_methods: frozenset[str] = frozenset(),
-    ) -> None:
-        cls._collect_tensor_device_types(cls._tensor_metadata(node), device_types)
-        factory_device = cls._factory_device_type(node)
-        if factory_device is not None:
-            device_types.add(factory_device)
-        if node.op in ("call_function", "call_method"):
-            for value in itertools.chain(node.args, node.kwargs.values()):
-                if isinstance(value, torch.device):
-                    device_types.add(value.type)
-        if node.op == "call_method":
-            if node.target in cls._DEVICE_KWARG_METHODS:
-                if (dev := cls._device_type(node.kwargs.get("device"))) is not None:
-                    device_types.add(dev)
-                if node.target == "to":
-                    for arg in node.args[1:]:
-                        if (dev := cls._device_type(arg)) is not None:
-                            device_types.add(dev)
-            elif isinstance(node.target, str) and (
-                node.target in cls._DEVICE_TRANSFER_METHODS
-                or node.target in extra_device_methods
-            ):
-                device_types.add(node.target)
-        elif node.op == "get_attr" and isinstance(node.target, str):
-            try:
-                attr = CacheabilityValidator._get_attr(module, node.target)
-            except AttributeError:
-                attr = None
-            cls._collect_tensor_device_types(attr, device_types)
-
-    @classmethod
     def _graph_device_types(
-        cls,
-        gm: torch.fx.GraphModule | None,
-        example_inputs: Sequence[InputType],
-        extra_device_methods: frozenset[str] = frozenset(),
+        cls, gm: torch.fx.GraphModule | None, example_inputs: Sequence[InputType]
     ) -> OrderedSet[str]:
         device_types: OrderedSet[str] = OrderedSet()
         cls._collect_tensor_device_types(example_inputs, device_types)
@@ -1798,9 +1752,12 @@ class FxGraphHashDetails:
             if not isinstance(module, torch.fx.GraphModule):
                 continue
             for node in module.graph.nodes:
-                cls._collect_node_device_types(
-                    module, node, device_types, extra_device_methods
+                cls._collect_tensor_device_types(
+                    cls._tensor_metadata(node), device_types
                 )
+                factory_device = cls._factory_device_type(node)
+                if factory_device is not None:
+                    device_types.add(factory_device)
         return device_types
 
     @staticmethod
@@ -2003,13 +1960,7 @@ class FxGraphHashDetails:
         # precision string is already in cuda_matmul_settings; this records the
         # resolved flag for every device in the graph so other backends
         # invalidate the FX graph cache when their flag changes.
-        acc = torch.accelerator.current_accelerator()
-        extra_device_methods: frozenset[str] = (
-            frozenset((acc.type,)) if acc is not None else frozenset()
-        )
-        device_types = self._graph_device_types(
-            gm, example_inputs, extra_device_methods=extra_device_methods
-        )
+        device_types = self._graph_device_types(gm, example_inputs)
         self.mm_template_allow_tf32 = self._template_allow_tf32(
             device_types, lambda iface: iface.allow_tf32()
         )
@@ -2044,12 +1995,16 @@ class FxGraphHashDetails:
 
         self.compile_on_one_rank = _coor_enabled()
 
-        # Graphs that touch the current accelerator (including graphs with only
-        # CPU inputs or mixed CPU/GPU inputs that allocate or move tensors onto
-        # an unqualified accelerator device) bake the ambient device index into
-        # compiled code unless compile_on_one_rank is enabled. Skip pure CPU
-        # graphs so they keep sharing cache entries across devices and do not
-        # lazily initialize the accelerator.
+        # Deliberately conservative: after fake-tensor propagation an
+        # unqualified accelerator device (e.g. "cuda") cannot be distinguished
+        # from an explicit indexed device (e.g. "cuda:0"), so any graph that
+        # touches the current accelerator keys on the current device index
+        # (including graphs with only explicit indexed accelerator tensors).
+        # The `gm is None` branch preserves #147405 behavior when no graph and
+        # no tensor inputs are present. Pure-CPU graphs are skipped to preserve
+        # cross-device CPU cache sharing and avoid lazy accelerator init, and
+        # compile_on_one_rank is skipped to preserve cross-rank cache reuse.
+        acc = torch.accelerator.current_accelerator()
         if (
             not self.compile_on_one_rank
             and acc is not None
