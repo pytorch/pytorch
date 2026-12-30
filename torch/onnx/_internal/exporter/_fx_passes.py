@@ -53,10 +53,11 @@ def fold_constant_dtype_views(
             signature.inputs_to_lifted_tensor_constants.items(),
         )
         # Constants of nested subgraphs are in the signature but not in constants.
-        # Fake tensors have no value yet.
+        # Fake and meta tensors have no value yet.
         if target in tensors
         and target not in mutated
         and not fake_tensor.is_fake(tensors[target])
+        and not tensors[target].is_meta
     }
 
     # New constants are placed before the user inputs, like in torch.export

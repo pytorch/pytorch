@@ -1153,7 +1153,7 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
             onnx_program(x)[0], torch.tensor([1, -2, 3], dtype=torch.int32)
         )
 
-    @common_utils.parametrize("kind", ["mutated", "fake"])
+    @common_utils.parametrize("kind", ["mutated", "fake", "meta"])
     def test_view_dtype_is_not_folded(self, kind: str):
         class CounterModel(torch.nn.Module):
             def __init__(self):
@@ -1166,8 +1166,11 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
                     self.counter.add_(1)
                 return y
 
+        device = "meta" if kind == "meta" else "cpu"
         with FakeTensorMode() if kind == "fake" else contextlib.nullcontext():
-            ep = torch.export.export(CounterModel(), (torch.randn(3),))
+            ep = torch.export.export(
+                CounterModel().to(device), (torch.randn(3, device=device),)
+            )
         ep = ep.run_decompositions()
         _fx_passes.fold_constant_dtype_views(
             ep, _registration.ONNXRegistry.from_torchlib()
