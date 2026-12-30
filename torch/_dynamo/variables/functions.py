@@ -1629,17 +1629,25 @@ class LocalGeneratorObjectVariable(VariableTracker):
 
     def gen_close_iter(
         self, tx: "InstructionTranslatorBase", yf: VariableTracker
-    ) -> None:
+    ) -> bool:
         # https://github.com/python/cpython/blob/3.13/Objects/genobject.c (gen_close_iter)
-        # Only call yf.close() if it exists; e.g. tuple_iterator has no close().
-        if isinstance(yf, LocalGeneratorObjectVariable):
-            yf.call_method(tx, "close", [], {})
-            return
-        from .object_protocol import generic_getattr
+        # Closes yf while this generator is marked as executing, like gen_close
+        # and gen_throw do in CPython. Returns True if closing yf raised; the
+        # exception is then the one currently raised in the generator frame.
+        with self.inline_tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
+            try:
+                # Only call yf.close() if it exists; e.g. tuple_iterator has no close().
+                if isinstance(yf, LocalGeneratorObjectVariable):
+                    yf.call_method(tx, "close", [], {})
+                    return False
+                from .object_protocol import generic_getattr
 
-        meth = generic_getattr(tx, yf, "close", default=None)
-        if meth is not None:
-            meth.call_function(tx, [], {})
+                meth = generic_getattr(tx, yf, "close", default=None)
+                if meth is not None:
+                    meth.call_function(tx, [], {})
+            except ObservedException:
+                return True
+        return False
 
     def gen_close(
         self,
@@ -1668,16 +1676,9 @@ class LocalGeneratorObjectVariable(VariableTracker):
         if self._frame_state_finished():
             return ConstantVariable.create(None)
 
-        err = False
         yf = self.pygen_yf()
-        if yf:
-            with tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
-                try:
-                    self.gen_close_iter(tx, yf)
-                except ObservedException:
-                    err = True
-
-        if err is False:
+        err = self.gen_close_iter(tx, yf) if yf else False
+        if not err:
             self._setup_exception(tx, VariableTracker.build(tx, GeneratorExit))
 
         try:
@@ -1741,11 +1742,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
         if yf:
             # CPython has an extra flag for handling async generators
             if pyerr_given_exception_match(arg, GeneratorExit):
-                try:
-                    with tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
-                        self.gen_close_iter(tx, yf)
-                except ObservedException:
-                    pass
+                self.gen_close_iter(tx, yf)
                 return throw_here()
 
             try:
