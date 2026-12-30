@@ -216,6 +216,246 @@ def _is_subclass_data_ptr_error_in_custom_op(
     )
 
 
+def _record_fake_op_graph_break(
+    tx: InstructionTranslatorBase,
+    node: torch.fx.Node,
+    args: Any,
+    kwargs: Any,
+    failed_op: object = None,
+) -> None:
+    # The op graph-breaks, then runs eagerly on its inputs' devices.
+    _record_graph_break_op(
+        tx,
+        lambda p: p.add_graph_break_op(
+            node.target, failed_op, _tensor_device_types((args, kwargs))
+        ),
+    )
+
+
+def _fake_nn_module_args(
+    node: torch.fx.Node,
+    tx: InstructionTranslatorBase,
+    args: Any,
+    fake_mode: FakeTensorMode | CppFakeTensorMode,
+) -> tuple[Any, Any]:
+    """The args of a call_method node and the module of a call_module node, copied to fake_mode."""
+    op = node.op
+    nnmodule = None
+    if op == "call_method" and len(args) > 0 and isinstance(args[0], torch.nn.Module):
+        # If the first argument is nn.Module, should copy to fake mode.
+        args = (deepcopy_to_fake_tensor(args[0], fake_mode),) + tuple(args[1:])
+
+    if op == "call_module":
+        nnmodule = tx.output.nn_modules[node.target]  # type: ignore[index]
+
+        if (
+            is_lazy_module(nnmodule)
+            and inspect.getattr_static(nnmodule, "_initialize_hook", None) is not None
+        ):
+            # In the case of a lazy module, we want to run
+            # the pre-hooks which initialize it.
+            # Afterwards, lazy module deletes its pre-hooks
+            # to avoid treating it as lazy on subsequent recompile.
+            nnmodule._infer_parameters(nnmodule, args)
+
+        # no matter it's lazy module or not, we should copy to fake mode.
+        nnmodule = deepcopy_to_fake_tensor(nnmodule, fake_mode)
+
+    return args, nnmodule
+
+
+def _raise_for_fake_runtime_error(
+    e: RuntimeError,
+    node: torch.fx.Node,
+    tx: InstructionTranslatorBase,
+    args: Any,
+    kwargs: Any,
+    fake_mode: FakeTensorMode | CppFakeTensorMode,
+) -> NoReturn:
+    """Turns a RuntimeError of running node on fake tensors into a graph break or a user error."""
+    from torch.utils._sympy.value_ranges import ValueRangeError
+
+    from . import graph_break_hints
+    from .exc import unimplemented, UserError, UserErrorType
+
+    op = node.op
+    cause: BaseException = e
+    if e.__cause__ is not None:
+        cause = e.__cause__
+
+    graph_break_causes = (
+        torch._subclasses.fake_tensor.DataDependentOutputException,
+        torch._subclasses.fake_tensor.DynamicOutputShapeException,
+        torch._subclasses.fake_tensor.UnsupportedOperatorException,
+    )
+    if isinstance(cause, graph_break_causes):
+        # These graph-break below; so do the TypeError and pending fake impl
+        # branches.
+        _record_fake_op_graph_break(tx, node, args, kwargs, cause.func)
+    if isinstance(cause, torch._subclasses.fake_tensor.DataDependentOutputException):
+        # capture_scalar_outputs only works for these ops right now
+        # see torch/_subclasses/fake_impls.py
+        if cause.func in (
+            torch.ops.aten.item.default,
+            torch.ops.aten._local_scalar_dense.default,
+        ):
+            # does this actually get triggered?
+            hints = [
+                "Enable tracing of data-dependent output operators with "
+                "`torch._dynamo.config.capture_scalar_outputs = True`",
+            ]
+        else:
+            hints = [
+                "Consider wrapping the operator into a PyTorch-understood custom operator "
+                "(see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html)",
+            ]
+        unimplemented(
+            gb_type="Data dependent operator",
+            context=str(cause.func),
+            explanation=f"Operator `{cause.func}` has a non-Tensor output "
+            "whose value is dependent on the data of Tensor inputs.",
+            hints=hints,
+            from_exc=cause,
+        )
+    elif isinstance(cause, torch._subclasses.fake_tensor.DynamicOutputShapeException):
+        if not torch._dynamo.config.capture_dynamic_output_shape_ops:
+            unimplemented(
+                gb_type="Dynamic shape operator",
+                context=str(cause.func),
+                explanation=f"Operator `{cause.func}`'s output shape depends on input Tensor data.",
+                hints=[
+                    "Enable tracing of dynamic shape operators with "
+                    "`torch._dynamo.config.capture_dynamic_output_shape_ops = True`",
+                ],
+                from_exc=cause,
+            )
+        else:
+            unimplemented(
+                gb_type="Dynamic shape operator (no meta kernel)",
+                context=str(cause.func),
+                explanation=f"Operator `{cause.func}` does not have a meta kernel that supports dynamic output shapes",
+                hints=[
+                    "Please report an issue to PyTorch",
+                ],
+                from_exc=cause,
+            )
+    elif isinstance(cause, torch._subclasses.fake_tensor.UnsupportedOperatorException):
+        op = cause.func  # type: ignore[assignment]
+        import_suggestion = ""
+        if isinstance(op, torch._ops.OpOverload):
+            maybe_pystub = torch._C._dispatch_pystub(
+                op._schema.name, op._schema.overload_name
+            )
+            if maybe_pystub is not None:
+                module, ctx = maybe_pystub
+                import_suggestion = (
+                    f"It's possible that the support was implemented in "
+                    f"module `{module}` and you may need to `import {module}`"
+                    f"({ctx}), otherwise "
+                )
+        unimplemented(
+            gb_type="Operator does not support running with fake tensors",
+            context=f"unsupported operator: {cause.func}",
+            explanation="",
+            hints=[
+                f"{import_suggestion}see "
+                "https://docs.google.com/document/d/1GgvOe7C8_NVOMLOCwDaYV1mXXyHMXY7ExoewHqooxrs/edit#heading=h.64r4npvq0w0"
+                " for how to fix",
+            ],
+            from_exc=cause,
+        )
+    elif isinstance(
+        cause, torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode
+    ):
+        raise UserError(
+            UserErrorType.CONSTRAINT_VIOLATION,
+            str(cause),
+            case_name="constrain_as_size_example",
+        ) from cause
+    elif isinstance(cause, torch._subclasses.fake_tensor.FakeTensorDeviceMismatchError):
+        _wrap_graph_break_with_torch_runtime_err(
+            lambda: unimplemented(
+                gb_type="Tensor device mismatch",
+                context=f"{op} {node.target}",
+                explanation=str(cause),
+                hints=["Move inputs, parameters, and buffers to the same device."],
+                from_exc=cause,
+            )
+        )
+        raise AssertionError("should not be reachable") from None
+    elif isinstance(cause, ValueRangeError):
+        raise UserError(UserErrorType.CONSTRAINT_VIOLATION, e.args[0]) from e
+    elif isinstance(cause, TypeError) and "argument" in str(cause):
+        _record_fake_op_graph_break(tx, node, args, kwargs)
+        unimplemented(
+            gb_type="TypeError when making fake tensor call",
+            context=f"TypeError {node.target}: {cause}",
+            explanation="",
+            hints=[*graph_break_hints.USER_ERROR],
+            from_exc=cause,
+        )
+    elif "no fake impl registered" in str(cause) and _custom_op_fake_impl_pending(
+        tx, node.target
+    ):
+        # A custom op was defined and register_fake'd inside the compiled
+        # function, then called. Under nested graph breaks Dynamo traces
+        # into the inlined op definition, so register_fake's mutation of
+        # _abstract_fn is recorded as a pending side effect rather than run
+        # eagerly; it is not yet applied to the real op when the op is called
+        # here, so its fake kernel raises "no fake impl registered". (Without
+        # nested graph breaks the definition graph-breaks and the op is fully
+        # registered before the call, so this path is not hit.) Graph break:
+        # the definition (and register_fake) run eagerly and the op call
+        # itself falls back to eager -- it is not captured into the resumed
+        # graph. Unlike the generic RuntimeError below this is recoverable,
+        # so do NOT wrap it as a hard TorchRuntimeError.
+        # NB: gated on a pending _abstract_fn mutation so a genuinely
+        # unregistered op still hard-errors below with actionable guidance.
+        _record_fake_op_graph_break(tx, node, args, kwargs)
+        unimplemented(
+            gb_type="Custom op missing fake impl during tracing",
+            context=f"{node.target}",
+            explanation="A custom operator was defined and register_fake'd "
+            "inside the compiled function, then called before the "
+            "register_fake side effect was applied.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+            from_exc=cause,
+        )
+    elif _is_subclass_data_ptr_error_in_custom_op(node, cause, args, kwargs):
+        # Stay a hard error: the data pointer may have been read by the
+        # op's own fake impl, which an eager fallback would hide.
+        _wrap_graph_break_with_torch_runtime_err(
+            lambda: unimplemented(
+                gb_type="Custom op accessed a data pointer with a Tensor subclass input",
+                context=f"{node.target}",
+                explanation="A custom op accessed a data pointer while one of its inputs is a Tensor subclass wrapping FakeTensors. "
+                "Either the subclass's `__torch_dispatch__` passed the op through, so the op's own implementation ran on fake data "
+                "instead of its registered fake implementation, or the fake implementation itself accessed a data pointer. "
+                "Tensor subclasses are desugared into plain tensors only in the compiled graph, not while Dynamo traces the op.",
+                hints=[
+                    "Register a rule for this op and subclass with `torch.library.register_torch_dispatch` that unwraps the subclass, so the fake implementation runs. The rule also runs in eager mode. Rewrap outputs if needed.",
+                    "Alternatively, make the subclass's `__torch_dispatch__` unwrap its inputs for this op.",
+                    "If the fake implementation accesses a data pointer, remove that access: fake implementations must not read data.",
+                ],
+                from_exc=cause,
+            )
+        )
+        raise AssertionError("should not be reachable") from None
+    msg = get_concrete_sizes_from_symints(str(e), fake_mode)
+    from .exc import (
+        FakeTensorObservedException,
+        ObservedException,
+        raise_observed_exception,
+    )
+
+    if not node.users:
+        tx.output.graph.erase_node(node)
+    try:
+        raise_observed_exception(RuntimeError, tx, args=[msg])
+    except ObservedException as e:
+        raise FakeTensorObservedException(msg, real_stack=e.real_stack) from None
+
+
 @bytecode_tracing_timed("get_fake_value")
 def get_fake_value(
     node: torch.fx.Node,
@@ -230,12 +470,7 @@ def get_fake_value(
         If `True`, you must be prepared to deal with such return values, ideally
         by further wrapping them as this graph's fakes.
     """
-    from torch.utils._sympy.value_ranges import ValueRangeError
-
-    from . import graph_break_hints
-    from .exc import unimplemented, Unsupported, UserError, UserErrorType
-
-    op = node.op
+    from .exc import Unsupported
 
     # FX Node should always return the same fake value
     if "example_value" in node.meta and is_fake(node.meta["example_value"]):
@@ -258,29 +493,10 @@ def get_fake_value(
         # pyrefly: ignore [implicit-any]
         id_to_initial_version = {}
 
-    nnmodule = None
     fake_mode = tx.fake_mode
     if fake_mode is None:
         raise AssertionError("fake_mode must not be None")
-    if op == "call_method" and len(args) > 0 and isinstance(args[0], torch.nn.Module):
-        # If the first argument is nn.Module, should copy to fake mode.
-        args = (deepcopy_to_fake_tensor(args[0], fake_mode),) + tuple(args[1:])
-
-    if op == "call_module":
-        nnmodule = tx.output.nn_modules[node.target]  # type: ignore[index]
-
-        if (
-            is_lazy_module(nnmodule)
-            and inspect.getattr_static(nnmodule, "_initialize_hook", None) is not None
-        ):
-            # In the case of a lazy module, we want to run
-            # the pre-hooks which initialize it.
-            # Afterwards, lazy module deletes its pre-hooks
-            # to avoid treating it as lazy on subsequent recompile.
-            nnmodule._infer_parameters(nnmodule, args)
-
-        # no matter it's lazy module or not, we should copy to fake mode.
-        nnmodule = deepcopy_to_fake_tensor(nnmodule, fake_mode)
+    args, nnmodule = _fake_nn_module_args(node, tx, args, fake_mode)
 
     if node.name in ["interpolate", "is_integer", "wrapped_gradient"] or any(
         isinstance(a, complex) for a in args
@@ -295,15 +511,6 @@ def get_fake_value(
             for arg in args
         )
 
-    def record_op(failed_op: object = None) -> None:
-        # The op graph-breaks, then runs eagerly on its inputs' devices.
-        _record_graph_break_op(
-            tx,
-            lambda p: p.add_graph_break_op(
-                node.target, failed_op, _tensor_device_types((args, kwargs))
-            ),
-        )
-
     try:
         from torch._dynamo.eval_frame import _use_eager_on_nested_compile
 
@@ -315,192 +522,10 @@ def get_fake_value(
         # run_node and wrap_fake_exception graph-break on these.
         fake_failures = (NotImplementedError, UnsupportedFakeTensorException)
         if isinstance(e.__cause__, fake_failures):
-            record_op()
+            _record_fake_op_graph_break(tx, node, args, kwargs)
         raise
     except RuntimeError as e:
-        cause: BaseException = e
-        if e.__cause__ is not None:
-            cause = e.__cause__
-
-        graph_break_causes = (
-            torch._subclasses.fake_tensor.DataDependentOutputException,
-            torch._subclasses.fake_tensor.DynamicOutputShapeException,
-            torch._subclasses.fake_tensor.UnsupportedOperatorException,
-        )
-        if isinstance(cause, graph_break_causes):
-            # These graph-break below; so do the TypeError and pending fake impl
-            # branches.
-            record_op(cause.func)
-        if isinstance(
-            cause, torch._subclasses.fake_tensor.DataDependentOutputException
-        ):
-            # capture_scalar_outputs only works for these ops right now
-            # see torch/_subclasses/fake_impls.py
-            if cause.func in (
-                torch.ops.aten.item.default,
-                torch.ops.aten._local_scalar_dense.default,
-            ):
-                # does this actually get triggered?
-                hints = [
-                    "Enable tracing of data-dependent output operators with "
-                    "`torch._dynamo.config.capture_scalar_outputs = True`",
-                ]
-            else:
-                hints = [
-                    "Consider wrapping the operator into a PyTorch-understood custom operator "
-                    "(see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html)",
-                ]
-            unimplemented(
-                gb_type="Data dependent operator",
-                context=str(cause.func),
-                explanation=f"Operator `{cause.func}` has a non-Tensor output "
-                "whose value is dependent on the data of Tensor inputs.",
-                hints=hints,
-                from_exc=cause,
-            )
-        elif isinstance(
-            cause, torch._subclasses.fake_tensor.DynamicOutputShapeException
-        ):
-            if not torch._dynamo.config.capture_dynamic_output_shape_ops:
-                unimplemented(
-                    gb_type="Dynamic shape operator",
-                    context=str(cause.func),
-                    explanation=f"Operator `{cause.func}`'s output shape depends on input Tensor data.",
-                    hints=[
-                        "Enable tracing of dynamic shape operators with "
-                        "`torch._dynamo.config.capture_dynamic_output_shape_ops = True`",
-                    ],
-                    from_exc=cause,
-                )
-            else:
-                unimplemented(
-                    gb_type="Dynamic shape operator (no meta kernel)",
-                    context=str(cause.func),
-                    explanation=f"Operator `{cause.func}` does not have a meta kernel that supports dynamic output shapes",
-                    hints=[
-                        "Please report an issue to PyTorch",
-                    ],
-                    from_exc=cause,
-                )
-        elif isinstance(
-            cause, torch._subclasses.fake_tensor.UnsupportedOperatorException
-        ):
-            op = cause.func  # type: ignore[assignment]
-            import_suggestion = ""
-            if isinstance(op, torch._ops.OpOverload):
-                maybe_pystub = torch._C._dispatch_pystub(
-                    op._schema.name, op._schema.overload_name
-                )
-                if maybe_pystub is not None:
-                    module, ctx = maybe_pystub
-                    import_suggestion = (
-                        f"It's possible that the support was implemented in "
-                        f"module `{module}` and you may need to `import {module}`"
-                        f"({ctx}), otherwise "
-                    )
-            unimplemented(
-                gb_type="Operator does not support running with fake tensors",
-                context=f"unsupported operator: {cause.func}",
-                explanation="",
-                hints=[
-                    f"{import_suggestion}see "
-                    "https://docs.google.com/document/d/1GgvOe7C8_NVOMLOCwDaYV1mXXyHMXY7ExoewHqooxrs/edit#heading=h.64r4npvq0w0"
-                    " for how to fix",
-                ],
-                from_exc=cause,
-            )
-        elif isinstance(
-            cause, torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode
-        ):
-            raise UserError(
-                UserErrorType.CONSTRAINT_VIOLATION,
-                str(cause),
-                case_name="constrain_as_size_example",
-            ) from cause
-        elif isinstance(
-            cause, torch._subclasses.fake_tensor.FakeTensorDeviceMismatchError
-        ):
-            _wrap_graph_break_with_torch_runtime_err(
-                lambda: unimplemented(
-                    gb_type="Tensor device mismatch",
-                    context=f"{op} {node.target}",
-                    explanation=str(cause),
-                    hints=["Move inputs, parameters, and buffers to the same device."],
-                    from_exc=cause,
-                )
-            )
-            raise AssertionError("should not be reachable") from None
-        elif isinstance(cause, ValueRangeError):
-            raise UserError(UserErrorType.CONSTRAINT_VIOLATION, e.args[0]) from e
-        elif isinstance(cause, TypeError) and "argument" in str(cause):
-            record_op()
-            unimplemented(
-                gb_type="TypeError when making fake tensor call",
-                context=f"TypeError {node.target}: {cause}",
-                explanation="",
-                hints=[*graph_break_hints.USER_ERROR],
-                from_exc=cause,
-            )
-        elif "no fake impl registered" in str(cause) and _custom_op_fake_impl_pending(
-            tx, node.target
-        ):
-            # A custom op was defined and register_fake'd inside the compiled
-            # function, then called. Under nested graph breaks Dynamo traces
-            # into the inlined op definition, so register_fake's mutation of
-            # _abstract_fn is recorded as a pending side effect rather than run
-            # eagerly; it is not yet applied to the real op when the op is called
-            # here, so its fake kernel raises "no fake impl registered". (Without
-            # nested graph breaks the definition graph-breaks and the op is fully
-            # registered before the call, so this path is not hit.) Graph break:
-            # the definition (and register_fake) run eagerly and the op call
-            # itself falls back to eager -- it is not captured into the resumed
-            # graph. Unlike the generic RuntimeError below this is recoverable,
-            # so do NOT wrap it as a hard TorchRuntimeError.
-            # NB: gated on a pending _abstract_fn mutation so a genuinely
-            # unregistered op still hard-errors below with actionable guidance.
-            record_op()
-            unimplemented(
-                gb_type="Custom op missing fake impl during tracing",
-                context=f"{node.target}",
-                explanation="A custom operator was defined and register_fake'd "
-                "inside the compiled function, then called before the "
-                "register_fake side effect was applied.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-                from_exc=cause,
-            )
-        elif _is_subclass_data_ptr_error_in_custom_op(node, cause, args, kwargs):
-            # Stay a hard error: the data pointer may have been read by the
-            # op's own fake impl, which an eager fallback would hide.
-            _wrap_graph_break_with_torch_runtime_err(
-                lambda: unimplemented(
-                    gb_type="Custom op accessed a data pointer with a Tensor subclass input",
-                    context=f"{node.target}",
-                    explanation="A custom op accessed a data pointer while one of its inputs is a Tensor subclass wrapping FakeTensors. "
-                    "Either the subclass's `__torch_dispatch__` passed the op through, so the op's own implementation ran on fake data "
-                    "instead of its registered fake implementation, or the fake implementation itself accessed a data pointer. "
-                    "Tensor subclasses are desugared into plain tensors only in the compiled graph, not while Dynamo traces the op.",
-                    hints=[
-                        "Register a rule for this op and subclass with `torch.library.register_torch_dispatch` that unwraps the subclass, so the fake implementation runs. The rule also runs in eager mode. Rewrap outputs if needed.",
-                        "Alternatively, make the subclass's `__torch_dispatch__` unwrap its inputs for this op.",
-                        "If the fake implementation accesses a data pointer, remove that access: fake implementations must not read data.",
-                    ],
-                    from_exc=cause,
-                )
-            )
-            raise AssertionError("should not be reachable") from None
-        msg = get_concrete_sizes_from_symints(str(e), fake_mode)
-        from .exc import (
-            FakeTensorObservedException,
-            ObservedException,
-            raise_observed_exception,
-        )
-
-        if not node.users:
-            tx.output.graph.erase_node(node)
-        try:
-            raise_observed_exception(RuntimeError, tx, args=[msg])
-        except ObservedException as e:
-            raise FakeTensorObservedException(msg, real_stack=e.real_stack) from None
+        _raise_for_fake_runtime_error(e, node, tx, args, kwargs, fake_mode)
 
     if not allow_non_graph_fake:
         _ = pytree.tree_map_only(
