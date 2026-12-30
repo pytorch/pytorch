@@ -3,6 +3,7 @@
 #include <ATen/PythonTorchFunctionTLS.h>
 #include <ATen/ScalarOps.h>
 #include <ATen/core/Tensor.h>
+#include <c10/core/Device.h>
 #include <c10/core/Layout.h>
 #include <c10/core/MemoryFormat.h>
 #include <c10/core/Scalar.h>
@@ -10,6 +11,7 @@
 #include <c10/core/SymInt.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/SmallVector.h>
+#include <torch/csrc/Device.h>
 #include <torch/csrc/Dtype.h>
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/Export.h>
@@ -23,11 +25,22 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace torch::fast_parse {
 
 TORCH_PYTHON_API extern std::atomic<bool> g_fast_parse_enabled;
+// Negative disables hit counting (default); >= 0 counts fast-path hits for
+// tests without atomic RMW overhead when disabled.
+TORCH_PYTHON_API extern std::atomic<int64_t> g_fast_parse_hits;
+TORCH_PYTHON_API void record_fast_parse_hit_slow();
+
+inline void record_fast_parse_hit() {
+  if (C10_UNLIKELY(g_fast_parse_hits.load(std::memory_order_relaxed) >= 0)) {
+    record_fast_parse_hit_slow();
+  }
+}
 
 // Pass the bound Tensor for Tensor methods and nullptr for module functions
 // (never a module object, or THPVariable_CheckExact will always reject it).
@@ -76,6 +89,7 @@ TORCH_FAST_PARSE_KW(out)
 TORCH_FAST_PARSE_KW(alpha)
 TORCH_FAST_PARSE_KW(beta)
 TORCH_FAST_PARSE_KW(dtype)
+TORCH_FAST_PARSE_KW(device)
 TORCH_FAST_PARSE_KW(dim)
 TORCH_FAST_PARSE_KW(keepdim)
 TORCH_FAST_PARSE_KW(memory_format)
@@ -108,20 +122,29 @@ struct TensorArg {
   }
 };
 
-// Owns an at::Tensor copy (or wrapped scalar tensor for exact primitives)
-// taken while the GIL is held; used for ops in should_allow_numbers_as_tensors.
+// Owns an at::Tensor copy (or defers wrapped_scalar_tensor until dispatch for
+// exact primitives so failed later args do not allocate); used for ops in
+// should_allow_numbers_as_tensors.
 struct TensorOrNumberArg {
-  using Storage = at::Tensor;
+  struct Storage {
+    at::Tensor tensor;
+    at::Scalar scalar;
+    bool is_scalar = false;
+    inline at::Tensor to_tensor() && {
+      return C10_UNLIKELY(is_scalar) ? at::native::wrapped_scalar_tensor(scalar)
+                                     : std::move(tensor);
+    }
+  };
   static inline bool try_unpack(PyObject* obj, Storage& out) {
-    if (TensorArg::try_unpack(obj, out)) {
+    if (TensorArg::try_unpack(obj, out.tensor)) {
+      out.is_scalar = false;
       return true;
     }
-    at::Scalar s;
-    if (!torch::detail::try_unpack_exact_scalar(obj, s)) {
-      return false;
+    if (torch::detail::try_unpack_exact_scalar(obj, out.scalar)) {
+      out.is_scalar = true;
+      return true;
     }
-    out = at::native::wrapped_scalar_tensor(s);
-    return true;
+    return false;
   }
 };
 
@@ -235,6 +258,48 @@ struct LayoutArg {
       return true;
     }
     return false;
+  }
+};
+
+struct OptionalDeviceArg {
+  using Storage = std::optional<at::Device>;
+  static inline bool try_unpack(PyObject* obj, Storage& out) {
+    if (Py_IsNone(obj)) {
+      out = std::nullopt;
+      return true;
+    }
+    if (C10_LIKELY(THPDevice_Check(obj))) {
+      out = reinterpret_cast<THPDevice*>(obj)->device;
+      return true;
+    }
+    // Exact ASCII names forbidden to register_privateuse1_backend
+    // (DeviceType.cpp), plus "meta" when no privateuse1 backend is registered.
+    if (!PyUnicode_CheckExact(obj) || !PyUnicode_IS_ASCII(obj)) {
+      return false;
+    }
+    std::string_view s(
+        reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(obj)),
+        static_cast<size_t>(PyUnicode_GET_LENGTH(obj)));
+    using DT = c10::DeviceType;
+    if (s == "cpu") {
+      out.emplace(DT::CPU);
+    } else if (s == "cuda") {
+      out.emplace(DT::CUDA);
+    } else if (
+        s.size() == 6 && s.substr(0, 5) == "cuda:" && s[5] >= '0' &&
+        s[5] <= '9') {
+      out.emplace(DT::CUDA, static_cast<c10::DeviceIndex>(s[5] - '0'));
+    } else if (s == "mps") {
+      out.emplace(DT::MPS);
+    } else if (s == "xpu") {
+      out.emplace(DT::XPU);
+    } else if (
+        s == "meta" && C10_LIKELY(!c10::is_privateuse1_backend_registered())) {
+      out.emplace(DT::Meta);
+    } else {
+      return false;
+    }
+    return true;
   }
 };
 

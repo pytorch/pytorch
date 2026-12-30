@@ -2215,7 +2215,8 @@ class TestTorchFunctionRedispatch(TestCase):
                 return func(*args, **(kwargs or {}))
 
         a = torch.tensor([1.0, 2.0])
-        # Outside Mode: redispatch_function exercises !peek_skip_next() on scalar fast path.
+        # Verify redispatch_function does not leak skip_next before Mode runs,
+        # and that Mode intercepts +, ==, > (catching a missing guard on __eq__).
         self.assertEqual(
             torch.overrides.redispatch_function(torch.Tensor.__eq__, (), (a, 1), {}),
             torch.tensor([True, False]),
