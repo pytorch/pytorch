@@ -65,8 +65,10 @@ from torch._inductor.aoti_eager import (
     load_aoti_eager_cache,
 )
 from torch._inductor.codegen.common import (
+    BackendFeature,
     DataTypePropagation,
     get_device_op_overrides,
+    has_backend_feature,
     OptimizationContext,
 )
 from torch._inductor.graph import GraphLowering
@@ -1589,6 +1591,19 @@ if torch.bfloat16 not in test_dtypes and not HAS_GPU:
         for pair in itertools.product([*test_dtypes, torch.bfloat16], repeat=2)
         if torch.bfloat16 in pair
     ]
+
+
+def _check_masked_scatter_backward(self: TestCase, grad, mask, source):
+    def fn(grad, mask, source):
+        return aten.masked_scatter_backward(grad, mask, source.shape)
+
+    self.common(fn, (grad, mask, source))
+
+    if has_backend_feature(self.device, BackendFeature.MASKED_SCATTER_WITH_INDEX):
+        _, codes = run_and_get_code(torch.compile(fn), grad, mask, source)
+        self.assertGreater(len(codes), 0)
+        for code in codes:
+            self.assertNotRegex(code, r"masked_scatter_backward(\.default)?\(")
 
 
 def _pdl_last_kernel_code(self: TestCase, middle, *args):
@@ -3798,6 +3813,69 @@ class CommonTemplate:
             return a.clamp(min=1.5), a.clamp(min=2)
 
         self.common(fn, (torch.randint(4, (4,)),))
+
+    def test_clamp_integer_bound_saturates(self):
+        # Eager drops an integer bound outside the dtype's range instead of
+        # converting (wrapping) it to the dtype.
+        def fn(a, b, c):
+            return (
+                a.clamp(-300, 400),
+                torch.clamp_min(a, -1),
+                torch.clamp_max(a, 400),
+                torch.clamp_min(a, a.shape[0] - 300),
+                b.clamp(-300, 50),
+                F.hardtanh(b, -300.5, 400.5),
+                torch.clamp_max(c, 2**63),
+                torch.clamp_max(c, 2**64 - 1),
+            )
+
+        int64 = torch.iinfo(torch.int64)
+        self.common(
+            fn,
+            (
+                torch.tensor([0, 1, 100, 200, 255], dtype=torch.uint8),
+                torch.tensor([-128, -3, 0, 3, 127], dtype=torch.int8),
+                torch.tensor([int64.min, -5, 0, 7, int64.max]),
+            ),
+        )
+
+    def test_clamp_tensor_bound_rounds_to_result_dtype(self):
+        # TensorIterator converts a float64 bound to the float16 result dtype once;
+        # going through float32 first rounds this bound down to 1.0 instead.
+        if self.device != GPU_TYPE:
+            raise unittest.SkipTest("C++ codegen converts float64 to float16 twice")
+
+        def fn(x, lo, hi):
+            return torch.clamp(x, lo, hi), torch.clamp(x, max=hi)
+
+        eps = torch.finfo(torch.float16).eps
+        mid = torch.tensor(1.0 + eps / 2, dtype=torch.float64)
+        args = (
+            torch.tensor([1.0, 1.0009765625, 2.0], dtype=torch.float16),
+            torch.tensor(-1.0),
+            mid.nextafter(torch.tensor(2.0, dtype=torch.float64)),
+        )
+        args = [arg.to(self.device) for arg in args]
+        self.assertEqual(torch.compile(fn)(*args), fn(*args), atol=0, rtol=0)
+
+    @skip_if_halide  # rounds fp16/bf16 constants to their dtype
+    def test_threshold_converts_threshold_to_input_dtype(self):
+        # Eager compares against the threshold converted to the input dtype: int8
+        # truncates -2.5 to -2 and -0.5 to 0, and CUDA rounds 0.7 up to float16
+        # 0.7002 and 0.7015 up to bfloat16 0.7031 (CPU compares those in float32).
+        def fn(a, b, c):
+            return (
+                F.threshold(a, -2.5, 7),
+                F.threshold(a, -0.5, 9),
+                F.threshold(b, 0.7, -1.0),
+                F.threshold(c, 0.7015, -1.0),
+            )
+
+        a = torch.tensor([-128, -3, -2, -1, 0, 2, 3, 127], dtype=torch.int8)
+        b = torch.tensor([0.69970703125, 0.7001953125, 0.0], dtype=torch.float16)
+        c = torch.tensor([0.69921875, 0.703125, 0.0], dtype=torch.bfloat16)
+        a, b, c = a.to(self.device), b.to(self.device), c.to(self.device)
+        self.assertEqual(torch.compile(fn)(a, b, c), fn(a, b, c), atol=0, rtol=0)
 
     @skip_if_device(
         lambda device: device == "mps",
@@ -9509,6 +9587,48 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(fn, (value, mask, source))
 
+    @skip_if_cpu
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    @parametrize("num_selected,num_source", [(0, 0), (0, 3), (4, 4), (4, 7), (8, 8)])
+    def test_masked_scatter_backward(self, dtype, num_selected, num_source):
+        grad = make_tensor(8, 5, dtype=dtype, device=self.device)
+        mask = (torch.arange(8, device=self.device) * 3 % 8 < num_selected).view(8, 1)
+        source = torch.empty(num_source, 5, device=self.device)
+
+        _check_masked_scatter_backward(self, grad, mask, source)
+
+    @skip_if_cpu
+    def test_masked_scatter_backward_empty_grad(self):
+        grad = torch.empty(0, 5, device=self.device)
+        mask = torch.empty(0, 1, dtype=torch.bool, device=self.device)
+        source = torch.empty(3, 5, device=self.device)
+
+        _check_masked_scatter_backward(self, grad, mask, source)
+
+    @skip_if_cpu
+    def test_masked_scatter_backward_noncontiguous(self):
+        grad = make_tensor(5, 8, dtype=torch.float32, device=self.device).t()
+        mask = (torch.arange(40, device=self.device) % 3 == 0).view(5, 8).t()
+        source = torch.empty(4, 5, device=self.device)
+
+        _check_masked_scatter_backward(self, grad, mask, source)
+
+    def test_masked_scatter_backward_too_many_selected(self):
+        if not has_backend_feature(
+            self.device, BackendFeature.MASKED_SCATTER_WITH_INDEX
+        ):
+            self.skipTest("requires the masked_scatter_backward decomposition")
+
+        @torch.compile
+        def fn(grad, mask, source):
+            return aten.masked_scatter_backward(grad, mask, source.shape)
+
+        grad = make_tensor(8, 5, dtype=torch.float32, device=self.device)
+        mask = torch.arange(8, device=self.device).view(8, 1) % 4 != 0
+        source = torch.empty(3, 5, device=self.device)
+
+        self.assertEqual(fn(grad, mask, source), grad[mask.view(-1)][:3])
+
     def test_scatter_empty_index(self):
         def fn(x):
             m = torch.nn.AdaptiveMaxPool1d((0,), return_indices=False).eval()
@@ -10068,6 +10188,102 @@ for dtype in (torch.int32, torch.int64):
             self.assertEqual(
                 out, matmul_with_op(inps[0], inps[1], fn), atol=atol, rtol=rtol
             )
+
+    @torch._inductor.config.patch({"joint_graph_constant_folding": True})
+    def test_remove_no_ops_input_metadata_mutation(self):
+        def div_one(x):
+            y = x / 1
+            x.transpose_(0, 1)
+            return y
+
+        def mul_one(x):
+            y = x * 1
+            x.transpose_(0, 1)
+            return y
+
+        def add_zero(x):
+            y = x + 0
+            x.transpose_(0, 1)
+            return y
+
+        def sub_zero(x):
+            y = x - 0
+            x.transpose_(0, 1)
+            return y
+
+        for fn in (div_one, mul_one, add_zero, sub_zero):
+            with self.subTest(op=fn.__name__):
+                x_eager = torch.randn(3, 4, device=self.device)
+                x_compiled = x_eager.clone()
+                eager = fn(x_eager)
+                compiled = torch.compile(fn, backend="inductor")(x_compiled)
+                self.assertEqual(compiled.shape, eager.shape)
+                self.assertEqual(compiled.stride(), eager.stride())
+                self.assertEqual(compiled, eager)
+                self.assertEqual(x_compiled.shape, x_eager.shape)
+                self.assertEqual(x_compiled.stride(), x_eager.stride())
+                self.assertEqual(x_compiled, x_eager)
+
+    @torch._inductor.config.patch({"joint_graph_constant_folding": True})
+    def test_remove_no_ops_preserves_aliasing(self):
+        def two_outs(x):
+            t = x + 2
+            return t / 1, t * 1
+
+        def stale_view_input_alias(x):
+            return x.clone().t() * 1
+
+        def stale_view_output_alias(x):
+            t = x + 2
+            return t.clone().view(-1), t * 1
+
+        x = torch.randn(3, 4, device=self.device)
+        with self.subTest(case="two_outs"):
+            out1, out2 = torch.compile(two_outs, backend="inductor")(x)
+            self.assertNotEqual(
+                out1.untyped_storage().data_ptr(),
+                out2.untyped_storage().data_ptr(),
+            )
+            self.assertEqual((out1, out2), two_outs(x))
+
+        with self.subTest(case="stale_view_input_alias"):
+            out = torch.compile(stale_view_input_alias, backend="inductor")(x)
+            self.assertNotEqual(
+                out.untyped_storage().data_ptr(),
+                x.untyped_storage().data_ptr(),
+            )
+            self.assertEqual(out, stale_view_input_alias(x))
+
+        with self.subTest(case="stale_view_output_alias"):
+            out1, out2 = torch.compile(stale_view_output_alias, backend="inductor")(x)
+            self.assertNotEqual(
+                out1.untyped_storage().data_ptr(),
+                out2.untyped_storage().data_ptr(),
+            )
+            self.assertEqual((out1, out2), stale_view_output_alias(x))
+
+    def test_remove_no_ops_keeps_copy_of_mutated_buffer_view(self):
+        # x * 1 and x + 0 on views of a buffer copy its value before the
+        # in-place update; dropping them would return views of the updated
+        # buffer.
+        class KVCache(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cache = torch.nn.Buffer(torch.randn(4, 8))
+
+            def forward(self, x, idx):
+                flat = self.cache.view(-1) * 1
+                row = self.cache[1] + 0
+                self.cache.index_copy_(0, idx, x)
+                return flat, row
+
+        model = KVCache().to(self.device)
+        compiled = torch.compile(copy.deepcopy(model), fullgraph=True)
+        for i in (1, 3, 1):
+            x = torch.randn(1, 8, device=self.device)
+            idx = torch.tensor([i], device=self.device)
+            self.assertEqual(compiled(x, idx), model(x, idx))
+        self.assertEqual(compiled.cache, model.cache)
 
     def test_remove_noop_copy(self):
         def fn(x, y):
@@ -20332,6 +20548,34 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         # for constant buffers and so would pass even if a clone were generated.
         self.assertNotIn("aten::clone" if config.cpp_wrapper else "aten.clone", code[0])
 
+    @requires_gpu_and_triton
+    def test_lite_mode_triton_kernel_in_subgraph(self):
+        # Only the cond branch has the functional Triton HOP, so lite mode must
+        # reinplace and decompose it there, not just in the root graph.
+        from torch.testing._internal.triton_utils import add_kernel
+
+        def true_fn(x, y):
+            out = torch.zeros_like(x)
+            n_elements = out.numel()
+            add_kernel[(n_elements,)](x, y, out, n_elements, BLOCK_SIZE=16)
+            return out
+
+        def f(pred, x, y):
+            return torch.cond(pred, true_fn, lambda x, y: x - y, (x, y))
+
+        x = torch.randn(64, device=GPU_TYPE)
+        y = torch.randn(64, device=GPU_TYPE)
+
+        opt_f = torch.compile(f, mode="lite", fullgraph=True)
+        result, code = run_and_get_code(opt_f, torch.tensor(True), x, y)
+        self.assertEqual(result, x + y)
+        self.assertEqual(opt_f(torch.tensor(False), x, y), x - y)
+
+        self.assertIn(
+            "call_add_kernel" if config.cpp_wrapper else "add_kernel", code[0]
+        )
+        self.assertNotIn("aten::clone" if config.cpp_wrapper else "aten.clone", code[0])
+
     @lowering.force_fallback(aten.sort.default)
     def test_size_asserts_for_multi_output_fallback(self):
         @torch.compile
@@ -21121,6 +21365,24 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         inp = torch.randn(100, 100, device=self.device)
         self.assertTrue(CommonTemplate._is_triggering_buffer_reuse(fn, m, inp))
 
+    @skip_if_cpu
+    @requires_gpu_and_triton
+    @parametrize("cpp_wrapper", [False, True])
+    @parametrize("trunc", [False, True])
+    def test_div_singleton_by_cpu_scalar(self, cpp_wrapper, trunc):
+        # The nested div lowering sees the scalar after broadcasting to [1].
+        def fn(x, scale):
+            if trunc:
+                return torch.div(x, scale, rounding_mode="trunc")
+            return x / scale
+
+        x = torch.tensor([7.0], device=self.device)
+        with config.patch(cpp_wrapper=cpp_wrapper):
+            compiled = torch.compile(fn, fullgraph=True)
+            for value in (2.0, 3.0):
+                scale = torch.tensor(value, device="cpu")
+                self.assertEqual(compiled(x, scale), fn(x, scale))
+
     @requires_gpu_and_triton
     @parametrize("gpu_first", [False, True])
     def test_cpu_scalar_with_gpu_tensor(self, gpu_first):
@@ -21750,6 +22012,35 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         compiled_result = fn(self_tensor, tensor1, tensor2)
         self.assertEqual(eager_result, compiled_result, atol=atol, rtol=rtol)
+
+        # Test value=-1, which should also use one FMA
+        eager_result_neg = torch.addcmul(self_tensor, tensor1, tensor2, value=-1)
+
+        @torch.compile(fullgraph=True)
+        def fn_neg(s, t1, t2):
+            return torch.addcmul(s, t1, t2, value=-1)
+
+        self.assertEqual(
+            eager_result_neg,
+            fn_neg(self_tensor, tensor1, tensor2),
+            atol=atol,
+            rtol=rtol,
+        )
+
+        # The in-place form goes through Dynamo's decomposition, not the
+        # Inductor lowering above.
+        with torch._dynamo.config.patch(enable_dynamo_decompositions=True):
+
+            @torch.compile(fullgraph=True)
+            def fn_neg_inplace(s, t1, t2):
+                return s.addcmul_(t1, t2, value=-1)
+
+            self.assertEqual(
+                eager_result_neg,
+                fn_neg_inplace(self_tensor.clone(), tensor1, tensor2),
+                atol=atol,
+                rtol=rtol,
+            )
 
         # Test value != 1
         eager_result2 = torch.addcmul(self_tensor, tensor1, tensor2, value=2.5)
@@ -22655,6 +22946,16 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             check_lowp=False,
         )
 
+    @parametrize(
+        "dtype",
+        [torch.bool, torch.uint8, torch.int8, torch.int16, torch.half, torch.bfloat16],
+    )
+    def test_unaligned_input_views(self, dtype):
+        x = torch.tensor([0, 1, 0, 2], device=self.device, dtype=dtype)[1:]
+        scale = torch.tensor([0, 2], device=self.device, dtype=dtype)[1]
+        op = torch.bitwise_and if dtype == torch.bool else torch.mul
+        self.assertEqual(torch.compile(op, fullgraph=True)(x, scale), op(x, scale))
+
     # end of class CommonTemplate - add new tests here
 
 
@@ -22976,6 +23277,29 @@ if RUN_CPU:
             _, code_vec = run_and_get_cpp_code(opt_f, x_vec)
             FileCheck().check_not(".abs()").run(code_vec)
 
+        # Pallas emits JAX rather than C++ and has an unfused fma override.
+        @xfail_if_pallas
+        def test_addcmul_fma_bitwise_equal(self):
+            from torch._inductor.utils import run_and_get_cpp_code
+            from torch.testing import FileCheck
+
+            torch.manual_seed(0)
+            tensors = [torch.randn(8192) for _ in range(3)]
+            for value in (1.0, -1.0, 2.5, 0.37):
+
+                def fn(s, t1, t2, value=value):
+                    return torch.addcmul(s, t1, t2, value=value)
+
+                out, code = run_and_get_cpp_code(
+                    torch.compile(fn, fullgraph=True), *tensors
+                )
+                self.assertEqual(fn(*tensors), out, atol=0, rtol=0)
+                FileCheck().check_regex(r"(fmadd|std::fma)\(").check_not(
+                    "tmpbuf_out"
+                ).run(code)
+
+        test_addcmul_fma_bitwise_equal._expected_failure_halide = True
+
     copy_tests(CommonTemplate, CpuTests, "cpu")
 
 if RUN_GPU or HAS_MPS:
@@ -22988,6 +23312,123 @@ if RUN_GPU or HAS_MPS:
     class GPUTests(TestCase):
         common = check_model_gpu
         device = GPU_TYPE
+
+        def test_full_cross_device_scalar_widening(self):
+            def fn(x, value):
+                return x + torch.full(x.shape, value, dtype=x.dtype, device=x.device)
+
+            x = torch.ones(16, device=self.device, dtype=torch.float32)
+            value = torch.tensor(1.5, dtype=torch.float16)
+            result, codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True), x, value
+            )
+            self.assertEqual(result, fn(x, value), exact_device=True)
+            self.assertNotIn("aten.fill.Tensor", "".join(codes))
+            self.assertNotIn("_fill_Tensor(", "".join(codes))
+
+        def _check_fill_overflow(self, fn, value, overflow_value):
+            compiled = torch.compile(fn, fullgraph=True)
+            self.assertEqual(
+                compiled(value), fn(value), exact_device=True, atol=0, rtol=0
+            )
+
+            value.fill_(overflow_value)
+            self._assert_fill_overflow(fn, compiled, value)
+
+        def _assert_fill_overflow(self, fn, compiled, *args):
+            with self.assertRaisesRegex(RuntimeError, "overflow"):
+                fn(*args)
+            # The C++ wrapper reports the failed shim call.
+            msg = (
+                r"aoti_torch_\w+_fill_Tensor\(.*\) API call failed"
+                if config.cpp_wrapper
+                else "overflow"
+            )
+            with self.assertRaisesRegex(RuntimeError, msg):
+                compiled(*args)
+
+        @requires_cuda_and_triton
+        @config.patch({"graph_partition": True, "triton.cudagraphs": True})
+        def test_full_cross_device_scalar_cudagraphs(self):
+            def fn(value):
+                return torch.full((16,), value, dtype=torch.float16, device=self.device)
+
+            compiled = torch.compile(fn, fullgraph=True)
+            value = torch.tensor(3.0)
+            for v in (3.0, 4.0, 5.0):  # warmup, capture, replay
+                value.fill_(v)
+                self.assertEqual(
+                    compiled(value), fn(value), exact_device=True, atol=0, rtol=0
+                )
+            value.fill_(70000.0)
+            self._assert_fill_overflow(fn, compiled, value)
+
+        def test_full_cross_device_scalar_cpu_constructor(self):
+            def fn():
+                value = torch.full((), 70000.0, device="cpu")
+                return torch.full((16,), value, dtype=torch.float16, device=self.device)
+
+            self._assert_fill_overflow(fn, torch.compile(fn, fullgraph=True))
+
+        def test_full_cross_device_scalar_fill_size(self):
+            from torch._inductor.decomposition import select_decomp_table
+
+            dest = torch.empty(16, device=self.device, dtype=torch.float16)
+            gm = make_fx(aten.fill.Tensor, decomposition_table=select_decomp_table())(
+                dest, torch.tensor(1.5, dtype=torch.float32)
+            )
+            # Only the checked scalar conversion should reach native fill.
+            (fill,) = gm.graph.find_nodes(op="call_function", target=aten.fill.Tensor)
+            self.assertEqual(fill.meta["val"].shape, (1,))
+
+        def test_full_cross_device_scalar_narrowing(self):
+            def fn(value):
+                return (
+                    torch.full((16,), value, dtype=torch.float16, device=self.device)
+                    - 1
+                )
+
+            # The fill must round to half before the subtraction.
+            value = torch.tensor(1.0004, dtype=torch.float32)
+            self._check_fill_overflow(fn, value, 70000)
+            self._check_fill_overflow(fn, torch.tensor(3, dtype=torch.int64), 70000)
+
+        @requires_cuda_and_triton
+        def test_full_cross_device_scalar_empty_overflow(self):
+            def fn(value):
+                return torch.full((0,), value, dtype=torch.float16, device=self.device)
+
+            self._check_fill_overflow(fn, torch.tensor(3.0), 70000.0)
+
+            def inplace(value):
+                return dst.fill_(value)
+
+            def with_out(value):
+                return torch.full(dst.shape, value, out=dst)
+
+            for src, target in (("cpu", self.device), (self.device, "cpu")):
+                dst = torch.empty(0, dtype=torch.float16, device=target)
+                for op in (inplace, with_out):
+                    with self.subTest(op=op.__name__, src=src):
+                        value = torch.tensor(3.0, device=src)
+                        self._check_fill_overflow(op, value, 70000.0)
+
+        def test_full_cross_device_scalar_overflow(self):
+            def fn(value):
+                return torch.full((2,), value, dtype=torch.uint8, device="cpu")
+
+            value = torch.tensor(3.0, device=self.device)
+            self._check_fill_overflow(fn, value, 300.0)
+
+        @requires_cuda_and_triton
+        def test_full_cross_device_scalar_float8_inf(self):
+            def fn(value):
+                return torch.full(
+                    (4,), value, dtype=torch.float8_e5m2fnuz, device=self.device
+                )
+
+            value = torch.tensor(1.0, dtype=torch.float8_e5m2)
+            self._check_fill_overflow(fn, value, float("inf"))
 
         @requires_cuda_and_triton
         def test_noncontiguous_reshape_cat_backward(self):
@@ -25137,6 +25578,19 @@ if RUN_GPU:
             result, code = run_and_get_code(torch.compile(fn), inp)
             self.assertIn("0x80000000", code[0])
             torch.testing.assert_close(result, fn(inp))
+
+        @torch._inductor.config.patch(
+            {"triton.tile_reductions": True, "triton.coalesce_tiling_analysis": False}
+        )
+        @parametrize("dynamic", (False, True))
+        def test_tiled_reduction_keeps_reduction_in_reduction_dims(self, dynamic):
+            x = torch.randn(64, 288, device=GPU_TYPE)
+            if dynamic:
+                torch._dynamo.mark_dynamic(x, 0)
+            actual, code = run_and_get_code(torch.compile(torch.softmax), x, -1)
+            self.assertEqual(actual, torch.softmax(x, -1))
+            # The bad tiling folds the reduction into xnumel and emits r0_numel = 1.
+            FileCheck().check("r0_numel = 288").run(code[0])
 
         def test_3d_reductions_with_max_tiles_3(self):
             """Test that max_tiles=3 permits an R0/R1/R2 pure reduction."""

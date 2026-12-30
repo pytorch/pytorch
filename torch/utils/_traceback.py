@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import contextlib
+import functools
 import inspect
 import os.path
 import tempfile
@@ -130,6 +131,7 @@ def report_compile_source_on_error():
         raise exc.with_traceback(tb_next)  # noqa: B904
 
 
+@functools.lru_cache(maxsize=1024)
 def shorten_filename(fn, *, base=None):
     """Shorten a source filepath, with the assumption that torch/ subdirectories don't need to be shown to user."""
     if base is None:
@@ -225,6 +227,15 @@ class CapturedTraceback:
         """
         return traceback.format_list(self.summary())
 
+    def innermost_frame(self):
+        """The last frame of summary(), or None if summary() is empty. Much faster for deep stacks."""
+        import torch._C._profiler
+
+        if self.tb is None:
+            return None
+        frames = torch._C._profiler.symbolize_tracebacks([self.tb])[0][self.skip :]
+        return _frame_summary(frames[0]) if frames else None
+
     @staticmethod
     def format_all(tbs):
         """
@@ -256,5 +267,9 @@ def _extract_symbolized_tb(tb, skip):
     """
     stack = traceback.StackSummary()
     for f in reversed(tb[skip:]):
-        stack.append(traceback.FrameSummary(f["filename"], f["line"], f["name"]))
+        stack.append(_frame_summary(f))
     return stack
+
+
+def _frame_summary(frame):
+    return traceback.FrameSummary(frame["filename"], frame["line"], frame["name"])

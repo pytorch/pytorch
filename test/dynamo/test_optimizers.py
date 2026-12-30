@@ -275,7 +275,7 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
             fn([p])  # Only bytecode is cached: p has no gradient.
             with self.assertRaisesRegex(
                 torch._dynamo.exc.Unsupported,
-                "optimizer: pending mutation on parameter groups",
+                "The optimizer would see the parameter groups before your changes take effect",
             ):
                 fn(opt.param_groups[0]["params"])
         self.assertEqual(len(opt.param_groups[0]["params"]), 1)
@@ -294,7 +294,7 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         with torch.no_grad():
             with self.assertRaisesRegex(
                 torch._dynamo.exc.Unsupported,
-                "optimizer: pending mutation on parameter groups",
+                "The optimizer would see the parameter groups before your changes take effect",
             ):
                 torch.compile(fn, backend="eager", fullgraph=True)()
             self.assertEqual(opt.state, {})
@@ -429,15 +429,67 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(opt.state[p]["momentum_buffer"], p.grad)
         self.assertEqual(opt.state[q]["momentum_buffer"], q.grad)
 
-    @parametrize("opt_cls", (torch.optim.Adam, torch.optim.SGD))
-    def test_shared_tensor_lr(self, opt_cls):
+    @parametrize("opt_cls", (torch.optim.Adam, torch.optim.SGD, torch.optim.Adamax))
+    @parametrize("lr_shape", ((), (1,)))
+    def test_shared_tensor_lr(self, opt_cls, lr_shape):
         p, q = (Parameter(torch.ones(2)) for _ in range(2))
         p.grad = torch.ones_like(p)
         q.grad = torch.ones_like(q)
-        opt = opt_cls([{"params": [p]}, {"params": [q]}], lr=torch.tensor(0.01))
+        opt = opt_cls([{"params": [p]}, {"params": [q]}], lr=torch.full(lr_shape, 0.01))
         step = opt.step.__wrapped__.__wrapped__
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled_step = torch.compile(step, backend=counter, fullgraph=True)
         with torch.no_grad():
-            torch.compile(step, backend="eager", fullgraph=True)(opt)
+            compiled_step(opt)
+            compiled_step(opt)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("write_lr", (False, True))
+    def test_tensor_lr_kwarg(self, write_lr):
+        p = Parameter(torch.ones(2))
+        p.grad = torch.ones_like(p)
+        lr = torch.tensor(0.125)
+        other = torch.tensor(0.5)
+        opt = torch.optim.Rprop([p], lr=lr, foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+
+        @torch.compile(backend="eager", fullgraph=not write_lr)
+        def fn():
+            if write_lr:
+                torch.mul(other, other, out=lr)
+            else:
+                other.div_(other=lr)
+            step(opt)
+
+        with torch.no_grad():
+            fn()
+        self.assertEqual(p, torch.full_like(p, 0.75 if write_lr else 0.875))
+
+    def test_tensor_lr_as_running_mean(self):
+        p = Parameter(torch.ones(2))
+        p.grad = torch.ones_like(p)
+        lr = torch.tensor([0.125])
+        opt = torch.optim.Rprop([p], lr=lr, foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            torch.ops.aten.instance_norm.default(
+                x,
+                None,
+                None,
+                running_mean=lr,
+                running_var=torch.ones_like(lr),
+                use_input_stats=True,
+                momentum=1.0,
+                eps=1e-5,
+                cudnn_enabled=False,
+            )
+            step(opt)
+
+        with torch.no_grad():
+            fn(torch.tensor([[[0.125, 0.375]]]))
+        self.assertEqual(p, torch.full_like(p, 0.75))
 
     def test_mutate_unannotated_lr_view(self):
         p = Parameter(torch.ones(2))
