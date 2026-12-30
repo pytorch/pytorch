@@ -1156,6 +1156,89 @@ graph():
     return (getitem, tq)""",
         )
 
+    def test_custom_op_def_with_fake_script_object(self):
+        # Calling the CustomOpDef must handle a FakeScriptObject argument as
+        # calling its TorchBindOpOverload does.
+        foo_type = "__torch__.torch.classes._TorchScriptTesting._Foo"
+
+        @torch.library.custom_op(
+            "_test_torchbind::takes_foo",
+            mutates_args=(),
+            schema=f"({foo_type} foo, Tensor x) -> Tensor",
+        )
+        def takes_foo(foo, x):
+            return foo.add_tensor(x)
+
+        takes_foo.register_fake(lambda foo, x: foo.add_tensor(x))
+        foo = torch.classes._TorchScriptTesting._Foo(10, 20)
+        self.assertEqual(takes_foo(foo, torch.ones(2)), torch.full((2,), 30.0))
+        with FakeTensorMode() as fake_mode:
+            fake_foo = torch._library.fake_class_registry.maybe_to_fake_obj(
+                fake_mode, foo
+            )
+            for fn in (takes_foo, takes_foo._opoverload):
+                self.assertEqual(fn(fake_foo, torch.ones(2)).shape, (2,))
+
+    def test_custom_op_def_overwrite_torchbind(self):
+        from torch._library.custom_ops import (
+            _ALL_OPDEFS,
+            _TorchBindCustomOpDef,
+            CustomOpDef,
+            OPDEF_TO_LIB,
+            OPDEFS,
+        )
+
+        qualname = "_test_torchbind::overwrite_foo"
+
+        def cleanup():
+            lib = OPDEF_TO_LIB.pop(qualname, None)
+            if lib is not None:
+                lib._destroy()
+            OPDEFS.pop(qualname, None)
+            _ALL_OPDEFS.pop(qualname, None)
+
+        self.addCleanup(cleanup)
+
+        foo_type = "__torch__.torch.classes._TorchScriptTesting._Foo"
+
+        @torch.library.custom_op(
+            qualname,
+            mutates_args=(),
+        )
+        def op_old(x: torch.Tensor) -> torch.Tensor:
+            return x + 1
+
+        self.assertIs(type(op_old), CustomOpDef)
+
+        @torch.library.custom_op(
+            qualname,
+            mutates_args=(),
+            schema=f"({foo_type} foo, Tensor x) -> Tensor",
+        )
+        def op_tb(foo, x):
+            return foo.add_tensor(x)
+
+        op_tb.register_fake(lambda foo, x: foo.add_tensor(x))
+        self.assertIs(type(op_old), _TorchBindCustomOpDef)
+
+        foo = torch.classes._TorchScriptTesting._Foo(10, 20)
+        self.assertEqual(op_old(foo, torch.ones(2)), torch.full((2,), 30.0))
+        with FakeTensorMode() as fake_mode:
+            fake_foo = torch._library.fake_class_registry.maybe_to_fake_obj(
+                fake_mode, foo
+            )
+            self.assertEqual(op_old(fake_foo, torch.ones(2)).shape, (2,))
+
+        @torch.library.custom_op(
+            qualname,
+            mutates_args=(),
+        )
+        def op_plain(x: torch.Tensor) -> torch.Tensor:
+            return x + 2
+
+        self.assertIs(type(op_old), CustomOpDef)
+        self.assertEqual(op_old(torch.ones(2)), torch.full((2,), 3.0))
+
     def test_deepcopy(self):
         tq = torch.classes._TorchScriptTesting._TensorQueue(
             torch.empty(
