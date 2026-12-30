@@ -110,7 +110,8 @@ void NCCLCachingAllocatorHook::regDeregMem(
     void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(te.addr_));
     size_t len = te.size_;
     TORCH_CHECK(
-        !registeredMemMap_.count(addr), "Memory already registered with NCCL");
+        !registeredMemMap_.contains(addr),
+        "Memory already registered with NCCL");
     registeredMemMap_.emplace(addr, MemInfo{len, te.device_});
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
       comm->register_address(addr, len, te.mempool_);
@@ -131,7 +132,8 @@ void NCCLCachingAllocatorHook::regDeregMem(
 
 void NCCLCachingAllocatorHook::registerComm(ProcessGroupNCCL* comm) {
   std::lock_guard<std::mutex> lock(mutex_);
-  TORCH_CHECK(!registeredComms_.count(comm), "Communicator already registered");
+  TORCH_CHECK(
+      !registeredComms_.contains(comm), "Communicator already registered");
   for (const auto& [addr, mem_info] : registeredMemMap_) {
     if (mem_info.device == comm->getDevice().index()) {
       comm->register_address(addr, mem_info.len);
@@ -142,7 +144,7 @@ void NCCLCachingAllocatorHook::registerComm(ProcessGroupNCCL* comm) {
 
 void NCCLCachingAllocatorHook::deregisterComm(ProcessGroupNCCL* comm) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!registeredComms_.count(comm)) {
+  if (!registeredComms_.contains(comm)) {
     return;
   }
   for (const auto& [addr, mem_info] : registeredMemMap_) {

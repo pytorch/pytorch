@@ -4376,8 +4376,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
     // Annotation, future additions) ship inside
     // `emitGpuStaticInternedData` so we don't re-check them.
     bool needHwQueueSpec = !hwQueueIidOverride.has_value() &&
-        state->gpuHwQueueInterned.find(hwQueueIid) ==
-            state->gpuHwQueueInterned.end();
+        !state->gpuHwQueueInterned.contains(hwQueueIid);
 
     // For kernel stages, intern the event name and the
     // `InternedComputeKernel` record on first sight in this sequence.
@@ -4386,8 +4385,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
     bool needKernelInterned = false;
     if (isKernel) {
       nameItem = internEventName(*state, name);
-      needKernelInterned = state->emittedKernelIids.find(kernelIid) ==
-          state->emittedKernelIids.end();
+      needKernelInterned = !state->emittedKernelIids.contains(kernelIid);
     }
 
     // Resolve dynamic compute-arg names for any metadata keys without a

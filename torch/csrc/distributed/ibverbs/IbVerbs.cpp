@@ -174,7 +174,7 @@ int lastErrno() {
 }
 
 std::string hint(const std::string& call, int err) {
-  if (call.rfind("ibv_reg", 0) == 0) {
+  if (call.starts_with("ibv_reg")) {
     if (err == ENOMEM) {
       return " Examine the locked memory limit (ulimit -l).";
     }
