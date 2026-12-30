@@ -38,8 +38,8 @@ if TYPE_CHECKING:
     from torch._guards import Source
     from torch._inductor.output_code import OutputCode
     from torch._inductor.utils import InputType
-    from torch._ops import OpOverload
     from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.types import IntLikeType
 
     from .descriptors import AOTInput, AOTOutput
@@ -1241,7 +1241,7 @@ class AOTConfig:
     fw_compiler: Callable[..., Any] | None
     bw_compiler: Callable[..., Any] | None
     partition_fn: Callable[..., Any] | None
-    decompositions: dict[OpOverload, Callable[..., Any]] | None
+    decompositions: _DecompositionTable | None
     num_params_buffers: int
     aot_id: int
     keep_inference_input_mutations: bool
