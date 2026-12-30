@@ -1301,12 +1301,9 @@ def run_joint_graph_passes_on_hops(
     # see the forward graph, and save it into a map and then later use it during
     # the backward.
 
-    # The stack of fw_nodes for invoke_subgraph HOP. There is an implicit
-    # assumption about the graph structure, i.e., if we have hop1, hop2, hop3,
-    # ... in the forward part of the joint graph, we will have .., hop3, hop2,
-    # hop1 order for the backward. This structure allows us to just use a stack
-    # to collect all the information that we need to pass from the forward hop
-    # node to the corresponding backward node.
+    # Each bw node is rewritten together with the fw node that has the same
+    # `call_id` (see `bw_to_fw_hop_node`), so the saved tensors of a fw call go
+    # to the bw of that call, whatever the order of the nodes in the graph.
 
     already_added_new_hop_mods = set()
 
@@ -1331,6 +1328,51 @@ def run_joint_graph_passes_on_hops(
         output = new_hop_gm.graph.find_nodes(op="output")[0]
         out_example_vals = [n.meta["val"] if n else None for n in output.args[0]]
         new_call_function_node.meta["val"] = tuple(out_example_vals)
+
+    def rewrite_fw_node(
+        fw_node: torch.fx.Node,
+        identifier: str,
+        new_fw_hop_gm: torch.fx.GraphModule,
+        saved_output_indices: range,
+    ) -> list[torch.fx.Node]:
+        # Replace `fw_node` by a call of `new_fw_hop_gm`, which has the same
+        # inputs and returns (*fw_outs, *saved_tensors, *sym_nodes), and return
+        # getitem nodes for the outputs at `saved_output_indices`.
+        fw_subgraph_attr = fw_node.args[0]
+        if not isinstance(fw_subgraph_attr, torch.fx.Node):
+            raise AssertionError(
+                f"expected fw invoke_subgraph HOP args[0] to be torch.fx.Node, "
+                f"got {type(fw_subgraph_attr)}"
+            )
+        with joint_gm.graph.inserting_after(fw_node):
+            new_fw_mod_attr_name = add_new_hop_gm(new_fw_hop_gm, f"fw{identifier}")
+            new_fw_mod_attr = joint_gm.graph.get_attr(new_fw_mod_attr_name)
+            new_fw_mod_attr.meta = copy.copy(fw_subgraph_attr.meta)
+
+        with joint_gm.graph.inserting_after(new_fw_mod_attr):
+            new_fw_node = joint_gm.graph.call_function(
+                the_function=invoke_subgraph,
+                args=(
+                    new_fw_mod_attr,
+                    new_fw_mod_attr_name,
+                    *fw_node.args[2:],
+                ),
+            )
+            propagate_meta_info(new_fw_hop_gm, new_fw_node, fw_node)
+
+        saved_outputs = []
+        with joint_gm.graph.inserting_after(new_fw_node):
+            for fw_out_idx in saved_output_indices:
+                saved_tensor_node = joint_gm.graph.call_function(
+                    the_function=operator.getitem, args=(new_fw_node, fw_out_idx)
+                )
+                saved_tensor_node.meta = copy.copy(new_fw_node.meta)
+                saved_tensor_node.meta["val"] = new_fw_node.meta["val"][fw_out_idx]
+                saved_outputs.append(saved_tensor_node)
+
+        fw_node.replace_all_uses_with(new_fw_node)
+        joint_gm.graph.erase_node(fw_node)
+        return saved_outputs
 
     for bw_node in reversed(bw_hop_nodes):
         identifier = bw_node.args[1].removeprefix("bw")
@@ -1367,46 +1409,9 @@ def run_joint_graph_passes_on_hops(
                 f"new_num_saved_nodes for identifier {identifier} must not be None"
             )
         total_outputs = old_num_fw_outputs + new_num_saved_nodes + new_num_sym_nodes
-
-        extra_fw_outputs = []
-
-        # Insert the new_fw_hop_gm into the joint_gm
-        fw_subgraph_attr = fw_node.args[0]
-        if not isinstance(fw_subgraph_attr, torch.fx.Node):
-            raise AssertionError(
-                f"expected fw invoke_subgraph HOP args[0] to be torch.fx.Node, "
-                f"got {type(fw_subgraph_attr)}"
-            )
-        with joint_gm.graph.inserting_after(fw_node):
-            new_fw_mod_attr_name = add_new_hop_gm(new_fw_hop_gm, f"fw{identifier}")
-            new_fw_mod_attr = joint_gm.graph.get_attr(new_fw_mod_attr_name)
-            new_fw_mod_attr.meta = copy.copy(fw_subgraph_attr.meta)
-
-        # new_hop_fw_gm output signature is (*fw_outs, *saved_tensors)
-        with joint_gm.graph.inserting_after(new_fw_mod_attr):
-            new_fw_node = joint_gm.graph.call_function(
-                the_function=invoke_subgraph,
-                args=(
-                    new_fw_mod_attr,
-                    new_fw_mod_attr_name,
-                    *fw_node.args[2:],
-                ),
-            )
-            propagate_meta_info(new_fw_hop_gm, new_fw_node, fw_node)
-
-        # old_num_fw_outputs = (*fw_outs)
-        # new_num_fw_outputs = (*fw_outs, *saved_tensors, *sym_nodes)
-        with joint_gm.graph.inserting_after(new_fw_node):
-            for fw_out_idx in range(old_num_fw_outputs, total_outputs):
-                saved_tensor_node = joint_gm.graph.call_function(
-                    the_function=operator.getitem, args=(new_fw_node, fw_out_idx)
-                )
-                saved_tensor_node.meta = copy.copy(new_fw_node.meta)
-                saved_tensor_node.meta["val"] = new_fw_node.meta["val"][fw_out_idx]
-                extra_fw_outputs.append(saved_tensor_node)
-
-        fw_node.replace_all_uses_with(new_fw_node)
-        joint_gm.graph.erase_node(fw_node)
+        extra_fw_outputs = rewrite_fw_node(
+            fw_node, identifier, new_fw_hop_gm, range(old_num_fw_outputs, total_outputs)
+        )
 
         # Bw node changes
         # Prepare the operands for the bwd graph
@@ -1489,24 +1494,7 @@ def run_joint_graph_passes_on_hops(
         if new_fw_hop_gm is None:
             continue
         for fw_node in extras:
-            fw_subgraph_attr = fw_node.args[0]
-            if not isinstance(fw_subgraph_attr, torch.fx.Node):
-                raise AssertionError(
-                    f"expected fw invoke_subgraph HOP args[0] to be torch.fx.Node, "
-                    f"got {type(fw_subgraph_attr)}"
-                )
-            with joint_gm.graph.inserting_after(fw_node):
-                new_attr_name = add_new_hop_gm(new_fw_hop_gm, f"fw{identifier}")
-                new_attr = joint_gm.graph.get_attr(new_attr_name)
-                new_attr.meta = copy.copy(fw_subgraph_attr.meta)
-            with joint_gm.graph.inserting_after(new_attr):
-                new_fw_node = joint_gm.graph.call_function(
-                    the_function=invoke_subgraph,
-                    args=(new_attr, new_attr_name, *fw_node.args[2:]),
-                )
-                propagate_meta_info(new_fw_hop_gm, new_fw_node, fw_node)
-            fw_node.replace_all_uses_with(new_fw_node)
-            joint_gm.graph.erase_node(fw_node)
+            rewrite_fw_node(fw_node, identifier, new_fw_hop_gm, range(0))
 
     joint_gm.graph.eliminate_dead_code()
     joint_gm.graph.lint()
