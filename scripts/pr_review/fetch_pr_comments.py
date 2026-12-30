@@ -2,9 +2,9 @@
 """Collect a pull request's title, description, labels and conversation for the review.
 
 Runs in the trusted `prepare` job, which holds GITHUB_TOKEN; the review job has
-neither the token nor network access to the API. The file is handed over as a
-`prepare` job output and rewritten in the review job from an environment
-variable, so it is one line of compact JSON capped at ``MAX_TOTAL_BYTES``.
+neither the token nor network access to the API. The file is handed over,
+encoded, as a `prepare` job output and rewritten in the review job from an
+environment variable, so it is compact JSON capped at ``MAX_TOTAL_BYTES``.
 
 ``labels`` are the names of the labels on the PR when the file was made, at most
 ``MAX_LABELS`` of them; ``labels_truncated`` is set when there were more.
@@ -79,8 +79,9 @@ MAX_LABELS = 50
 MAX_LABEL_BYTES = 120
 MAX_HUNK = 1500
 MAX_ITEMS = 200
-# Of the whole serialized file. One environment variable is limited to 128 KiB
-# (MAX_ARG_STRLEN) and a job output to 1 MB.
+# Of the whole serialized file. The workflow gzips and base64-encodes it, which
+# adds up to 20% when nothing compresses, and one environment variable is limited
+# to 128 KiB (MAX_ARG_STRLEN).
 MAX_TOTAL_BYTES = 100_000
 MAINTAINER_PERMISSIONS = ("triage", "push", "maintain", "admin")
 # Machine accounts registered as plain users, some with write access.
