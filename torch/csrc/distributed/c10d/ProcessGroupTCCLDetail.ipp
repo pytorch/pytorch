@@ -488,6 +488,605 @@ void TCCLEngine::all_reduce(
       });
 }
 
+// ring_step
+//
+// One ring step: stream `send_bytes` to the right neighbor while streaming
+// `recv_bytes` from the left, in kChunkSize pieces, one in flight per direction
+// (PIPELINE=1). Recv before send (UC credit-flow), every completion
+// status-checked, timeout_ watchdog. on_recv handles each piece (reduce or copy).
+template <typename OnRecv>
+void TCCLEngine::ring_step(
+    int send_peer,
+    const char* send_base,
+    std::size_t send_bytes,
+    int recv_peer,
+    std::size_t recv_bytes,
+    OnRecv on_recv) {
+  std::vector<ibv_wc> wcs(8);
+  // Bytes acknowledged sent
+  std::size_t send_off = 0;
+  // Bytes received and handled
+  std::size_t recv_off = 0;
+  // In-flight send piece size - 0 = none
+  std::size_t send_inflight = 0;
+  // In-flight recv piece size - 0 = none
+  std::size_t recv_inflight = 0;
+
+  auto post_recv_piece = [&]() {
+    if (recv_inflight == 0 && recv_off < recv_bytes) {
+      recv_inflight = std::min(kChunkSize, recv_bytes - recv_off);
+      connections_[recv_peer]->postRecv(
+          recv_buffers_[recv_peer], recv_inflight, tccl_wr::makeRecv(recv_peer));
+    }
+  };
+  auto post_send_piece = [&]() {
+    if (send_inflight == 0 && send_off < send_bytes) {
+      send_inflight = std::min(kChunkSize, send_bytes - send_off);
+      std::memcpy(
+          send_buffers_[send_peer].data(), send_base + send_off, send_inflight);
+      connections_[send_peer]->postSend(
+          send_buffers_[send_peer], send_inflight, tccl_wr::makeSend(send_peer));
+    }
+  };
+
+  // UC discipline: recv posted before the matching send can arrive.
+  post_recv_piece();
+  post_send_piece();
+
+  auto deadline = std::chrono::steady_clock::now() + timeout_;
+  while (recv_off < recv_bytes || send_off < send_bytes) {
+    bool made_progress = false;
+    // For a ring (size_ > 2) recv_peer != send_peer, so each peer's CQ carries
+    // exactly one direction; poll the one(s) with work outstanding.
+    for (int peer : {recv_peer, send_peer}) {
+      const bool pending =
+          (peer == recv_peer ? recv_inflight : send_inflight) != 0;
+      if (!pending) continue;
+      int n = connections_[peer]->pollCq(static_cast<int>(wcs.size()), wcs.data());
+      if (n == 0) continue;
+      made_progress = true;
+      for (int i = 0; i < n; ++i) {
+        const ibv_wc& wc = wcs[i];
+        checkCompletion(wc, "TCCL ring", peer);
+        if (tccl_wr::isSend(wc.wr_id)) {
+          send_off += send_inflight;
+          send_inflight = 0;
+          post_send_piece();
+        } else {
+          on_recv(recv_off, recv_buffers_[recv_peer].data(), recv_inflight);
+          recv_off += recv_inflight;
+          recv_inflight = 0;
+          post_recv_piece();
+        }
+      }
+    }
+    if (!made_progress) {
+      if (std::chrono::steady_clock::now() > deadline) {
+        throwTimeout(
+            "TCCL ring",
+            timeout_,
+            fmt::format(
+                " (send {}/{} to peer {}, recv {}/{} from peer {}). Timeout "
+                "set by init_process_group(timeout=) / set_timeout",
+                send_off,
+                send_bytes,
+                send_peer,
+                recv_off,
+                recv_bytes,
+                recv_peer));
+      }
+    }
+  }
+}
+
+// bidir_ring_step (contract in the header)
+//
+// Four independent piece-streams over the two neighbor connections. conn[right]
+// carries A_send (send completions) + B_recv (recv completions); conn[left]
+// carries B_send + A_recv. Each stream keeps up to kPipelineDepth pieces in
+// flight with an equal number of double-buffered staging slots, so a piece's
+// memcpy/reduce overlaps the wire transfer of another piece (JACCL PIPELINE=2).
+// Completions are demuxed by (isSend, slot) from the wr_id. Recv posted before
+// send (UC), per-WR wc.status check, timeout_ watchdog.
+template <typename OnRecvA, typename OnRecvB>
+void TCCLEngine::bidir_ring_step(
+    int right,
+    int left,
+    const char* sendA_base,
+    std::size_t sendA_bytes,
+    std::size_t recvA_bytes,
+    OnRecvA on_recv_A,
+    const char* sendB_base,
+    std::size_t sendB_bytes,
+    std::size_t recvB_bytes,
+    OnRecvB on_recv_B) {
+  constexpr int D = kPipelineDepth;
+  std::vector<ibv_wc> wcs(2 * D + 2);
+
+  // Per-stream state: next byte to post, bytes completed, in-flight slot count,
+  // and per-slot (offset, length) so a completion knows which piece it was
+  // (length 0 = slot free). Send buffers indexed by destination peer, recv by
+  // source peer, both in the depth pool [peer * D + slot].
+  std::size_t asend_next = 0, asend_done = 0;
+  std::size_t bsend_next = 0, bsend_done = 0;
+  std::size_t arecv_next = 0, arecv_done = 0;
+  std::size_t brecv_next = 0, brecv_done = 0;
+  int asend_if = 0, bsend_if = 0, arecv_if = 0, brecv_if = 0;
+  std::size_t asoff[D] = {0}, aslen[D] = {0}; // A send -> right
+  std::size_t bsoff[D] = {0}, bslen[D] = {0}; // B send -> left
+  std::size_t aroff[D] = {0}, arlen[D] = {0}; // A recv <- left
+  std::size_t broff[D] = {0}, brlen[D] = {0}; // B recv <- right
+
+  auto fill_send = [&](int peer,
+                       const char* base,
+                       std::size_t total,
+                       std::size_t& next_off,
+                       int& inflight,
+                       std::size_t* soff,
+                       std::size_t* slen) {
+    for (int s = 0; s < D; ++s) {
+      if (slen[s] == 0 && next_off < total) {
+        const std::size_t L = std::min(kChunkSize, total - next_off);
+        auto& buf =
+            pipe_send_buffers_[static_cast<std::size_t>(peer) * D + s];
+        std::memcpy(buf.data(), base + next_off, L);
+        soff[s] = next_off;
+        slen[s] = L;
+        connections_[peer]->postSend(buf, L, tccl_wr::makeSend(peer, s));
+        next_off += L;
+        ++inflight;
+      }
+    }
+  };
+  auto fill_recv = [&](int peer,
+                       std::size_t total,
+                       std::size_t& next_off,
+                       int& inflight,
+                       std::size_t* soff,
+                       std::size_t* slen) {
+    for (int s = 0; s < D; ++s) {
+      if (slen[s] == 0 && next_off < total) {
+        const std::size_t L = std::min(kChunkSize, total - next_off);
+        auto& buf =
+            pipe_recv_buffers_[static_cast<std::size_t>(peer) * D + s];
+        soff[s] = next_off;
+        slen[s] = L;
+        connections_[peer]->postRecv(buf, L, tccl_wr::makeRecv(peer, s));
+        next_off += L;
+        ++inflight;
+      }
+    }
+  };
+
+  // UC discipline: post recvs before sends.
+  fill_recv(left, recvA_bytes, arecv_next, arecv_if, aroff, arlen);
+  fill_recv(right, recvB_bytes, brecv_next, brecv_if, broff, brlen);
+  fill_send(right, sendA_base, sendA_bytes, asend_next, asend_if, asoff, aslen);
+  fill_send(left, sendB_base, sendB_bytes, bsend_next, bsend_if, bsoff, bslen);
+
+  auto done = [&]() {
+    return asend_done >= sendA_bytes && arecv_done >= recvA_bytes &&
+        bsend_done >= sendB_bytes && brecv_done >= recvB_bytes;
+  };
+
+  auto deadline = std::chrono::steady_clock::now() + timeout_;
+  while (!done()) {
+    bool made_progress = false;
+
+    if (asend_if != 0 || brecv_if != 0) {
+      int n = connections_[right]->pollCq(
+          static_cast<int>(wcs.size()), wcs.data());
+      for (int i = 0; i < n; ++i) {
+        const ibv_wc& wc = wcs[i];
+        checkCompletion(wc, "TCCL bidir-ring", right);
+        made_progress = true;
+        const int s = tccl_wr::slot(wc.wr_id);
+        if (tccl_wr::isSend(wc.wr_id)) {
+          asend_done += aslen[s];
+          aslen[s] = 0;
+          --asend_if;
+          fill_send(
+              right, sendA_base, sendA_bytes, asend_next, asend_if, asoff, aslen);
+        } else {
+          on_recv_B(
+              broff[s],
+              pipe_recv_buffers_[static_cast<std::size_t>(right) * D + s].data(),
+              brlen[s]);
+          brecv_done += brlen[s];
+          brlen[s] = 0;
+          --brecv_if;
+          fill_recv(right, recvB_bytes, brecv_next, brecv_if, broff, brlen);
+        }
+      }
+    }
+
+    if (bsend_if != 0 || arecv_if != 0) {
+      int n = connections_[left]->pollCq(
+          static_cast<int>(wcs.size()), wcs.data());
+      for (int i = 0; i < n; ++i) {
+        const ibv_wc& wc = wcs[i];
+        checkCompletion(wc, "TCCL bidir-ring", left);
+        made_progress = true;
+        const int s = tccl_wr::slot(wc.wr_id);
+        if (tccl_wr::isSend(wc.wr_id)) {
+          bsend_done += bslen[s];
+          bslen[s] = 0;
+          --bsend_if;
+          fill_send(
+              left, sendB_base, sendB_bytes, bsend_next, bsend_if, bsoff, bslen);
+        } else {
+          on_recv_A(
+              aroff[s],
+              pipe_recv_buffers_[static_cast<std::size_t>(left) * D + s].data(),
+              arlen[s]);
+          arecv_done += arlen[s];
+          arlen[s] = 0;
+          --arecv_if;
+          fill_recv(left, recvA_bytes, arecv_next, arecv_if, aroff, arlen);
+        }
+      }
+    }
+
+    if (made_progress) {
+      deadline = std::chrono::steady_clock::now() + timeout_;
+    } else if (std::chrono::steady_clock::now() > deadline) {
+      throwTimeout(
+          "TCCL bidir-ring",
+          timeout_,
+          fmt::format(
+              " (A send {}/{}->{}, A recv {}/{}<-{}, B send {}/{}->{}, "
+              "B recv {}/{}<-{})",
+              asend_done,
+              sendA_bytes,
+              right,
+              arecv_done,
+              recvA_bytes,
+              left,
+              bsend_done,
+              sendB_bytes,
+              left,
+              brecv_done,
+              recvB_bytes,
+              right));
+    }
+  }
+}
+
+// ring_all_reduce
+//
+// Bidirectional (double) ring: two counter-rotating rings over disjoint halves
+// of `data`, in place. Ring A (clockwise, d=+1) reduces the first half; ring B
+// (counter-clockwise, d=-1) reduces the second half. Both run their reduce-
+// scatter (size_-1 steps) + all-gather (size_-1 steps) driven IN LOCKSTEP by
+// bidir_ring_step, so both neighbor links carry traffic in both directions
+// (~2x the unidirectional ring bandwidth). d=+1 reproduces the classic single-
+// ring index math; d=-1 is the same algorithm on the reversed ring.
+template <typename T, typename ReduceOp>
+void TCCLEngine::ring_all_reduce(
+    T* data,
+    std::size_t count,
+    ReduceOp reduce_op) {
+  if (count == 0) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      data != nullptr,
+      "TCCL ring: all_reduce called with null data pointer.");
+  if (size_ <= 1) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      size_ > 2,
+      "TCCL ring_all_reduce requires size_ > 2 (dispatch uses mesh for <=2).");
+
+  const int N = size_;
+  const int right = (rank_ + 1) % N;
+  const int left = (rank_ + N - 1) % N;
+
+  // Two halves on the same buffer: ring A = [0, countA), ring B = [countA, count).
+  const std::size_t countA = count / 2;
+  const std::size_t countB = count - countA;
+  T* dataA = data;
+  T* dataB = data + countA;
+
+  // Per-half chunking into N pieces (ragged/empty last piece via the clamps).
+  const std::size_t chunkA = (countA + static_cast<std::size_t>(N) - 1) / N;
+  const std::size_t chunkB = (countB + static_cast<std::size_t>(N) - 1) / N;
+  auto ptrA = [&](int c) {
+    return reinterpret_cast<char*>(dataA) +
+        std::min<std::size_t>(static_cast<std::size_t>(c) * chunkA, countA) *
+        sizeof(T);
+  };
+  auto nbA = [&](int c) {
+    const std::size_t lo =
+        std::min<std::size_t>(static_cast<std::size_t>(c) * chunkA, countA);
+    const std::size_t hi = std::min<std::size_t>(
+        (static_cast<std::size_t>(c) + 1) * chunkA, countA);
+    return (hi - lo) * sizeof(T);
+  };
+  auto ptrB = [&](int c) {
+    return reinterpret_cast<char*>(dataB) +
+        std::min<std::size_t>(static_cast<std::size_t>(c) * chunkB, countB) *
+        sizeof(T);
+  };
+  auto nbB = [&](int c) {
+    const std::size_t lo =
+        std::min<std::size_t>(static_cast<std::size_t>(c) * chunkB, countB);
+    const std::size_t hi = std::min<std::size_t>(
+        (static_cast<std::size_t>(c) + 1) * chunkB, countB);
+    return (hi - lo) * sizeof(T);
+  };
+
+  // Reduce-scatter: A clockwise, B counter-clockwise.
+  for (int s = 0; s < N - 1; ++s) {
+    const int sendA = ((rank_ - s) % N + N) % N;
+    const int recvA = ((sendA - 1) % N + N) % N;
+    const int sendB = ((rank_ + s) % N + N) % N;
+    const int recvB = ((sendB + 1) % N + N) % N;
+    char* recvDstA = ptrA(recvA);
+    char* recvDstB = ptrB(recvB);
+    bidir_ring_step(
+        right,
+        left,
+        ptrA(sendA),
+        nbA(sendA),
+        nbA(recvA),
+        [&](std::size_t off, const void* src, std::size_t nbytes) {
+          reduce_op(
+              static_cast<const T*>(src),
+              reinterpret_cast<T*>(recvDstA + off),
+              nbytes / sizeof(T));
+        },
+        ptrB(sendB),
+        nbB(sendB),
+        nbB(recvB),
+        [&](std::size_t off, const void* src, std::size_t nbytes) {
+          reduce_op(
+              static_cast<const T*>(src),
+              reinterpret_cast<T*>(recvDstB + off),
+              nbytes / sizeof(T));
+        });
+  }
+
+  // All-gather: A clockwise, B counter-clockwise.
+  for (int s = 0; s < N - 1; ++s) {
+    const int sendA = ((rank_ - s + 1) % N + N) % N;
+    const int recvA = ((sendA - 1) % N + N) % N;
+    const int sendB = ((rank_ + s - 1) % N + N) % N;
+    const int recvB = ((sendB + 1) % N + N) % N;
+    char* recvDstA = ptrA(recvA);
+    char* recvDstB = ptrB(recvB);
+    bidir_ring_step(
+        right,
+        left,
+        ptrA(sendA),
+        nbA(sendA),
+        nbA(recvA),
+        [&](std::size_t off, const void* src, std::size_t nbytes) {
+          std::memcpy(recvDstA + off, src, nbytes);
+        },
+        ptrB(sendB),
+        nbB(sendB),
+        nbB(recvB),
+        [&](std::size_t off, const void* src, std::size_t nbytes) {
+          std::memcpy(recvDstB + off, src, nbytes);
+        });
+  }
+}
+
+// ring_all_gather
+inline void TCCLEngine::ring_all_gather(
+    const void* in,
+    const std::vector<void*>& out_ptrs,
+    std::size_t per_rank_bytes) {
+  if (per_rank_bytes == 0) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError, in != nullptr,
+      "TCCL ring: all_gather called with null input pointer.");
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      static_cast<int>(out_ptrs.size()) == size_,
+      "TCCL ring all_gather expects ",
+      size_,
+      " output pointers, got ",
+      out_ptrs.size());
+  // Self-placement: our own shard goes into our slot.
+  std::memcpy(out_ptrs[rank_], in, per_rank_bytes);
+  if (size_ <= 1) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      size_ > 2,
+      "TCCL ring_all_gather requires size_ > 2 (dispatch uses mesh for <=2).");
+
+  const int N = size_;
+  const int right = (rank_ + 1) % N;
+  const int left = (rank_ + N - 1) % N;
+  // Bidirectional: split each shard's bytes in half. Ring A circulates half A of
+  // every shard clockwise (send shard (rank-k) right, recv shard (rank-k-1) left);
+  // ring B circulates half B counter-clockwise (send shard (rank+k) left, recv
+  // shard (rank+k+1) right). Both cover all N-1 other shards, so out_ptrs[r] gets
+  // its half A via ring A and half B via ring B.
+  const std::size_t halfA = per_rank_bytes / 2;
+  const std::size_t halfB = per_rank_bytes - halfA;
+  for (int k = 0; k < N - 1; ++k) {
+    const int sendA = ((rank_ - k) % N + N) % N;
+    const int recvA = ((sendA - 1) % N + N) % N;
+    const int sendB = ((rank_ + k) % N + N) % N;
+    const int recvB = ((sendB + 1) % N + N) % N;
+    char* recvDstA = reinterpret_cast<char*>(out_ptrs[recvA]);
+    char* recvDstB = reinterpret_cast<char*>(out_ptrs[recvB]) + halfA;
+    bidir_ring_step(
+        right,
+        left,
+        reinterpret_cast<const char*>(out_ptrs[sendA]),
+        halfA,
+        halfA,
+        [&](std::size_t off, const void* src, std::size_t nbytes) {
+          std::memcpy(recvDstA + off, src, nbytes);
+        },
+        reinterpret_cast<const char*>(out_ptrs[sendB]) + halfA,
+        halfB,
+        halfB,
+        [&](std::size_t off, const void* src, std::size_t nbytes) {
+          std::memcpy(recvDstB + off, src, nbytes);
+        });
+  }
+}
+
+// ring_reduce_scatter
+template <typename T, typename ReduceOp>
+void TCCLEngine::ring_reduce_scatter(
+    const std::vector<const T*>& in_chunks,
+    T* out,
+    std::size_t count_per_rank,
+    ReduceOp reduce_op) {
+  if (count_per_rank == 0) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      static_cast<int>(in_chunks.size()) == size_ && out != nullptr,
+      "TCCL ring: reduce_scatter expects size_ input-chunk pointers and a "
+      "non-null output.");
+  const int N = size_;
+  const std::size_t chunk_bytes = count_per_rank * sizeof(T);
+  if (N <= 1) {
+    std::memcpy(out, in_chunks[0], chunk_bytes);
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      N > 2,
+      "TCCL ring_reduce_scatter requires size_ > 2 (dispatch uses mesh for <=2).");
+
+  // Ring reduce-scatter accumulates partials in place, so it needs a mutable
+  // copy of all N input chunks (mesh reduce_scatter reduces straight into `out`
+  // with no scratch). Bidirectional: split each chunk in half - ring A reduce-
+  // scatters half A clockwise (d=+1), ring B half B counter-clockwise (d=-1),
+  // driven in lockstep by bidir_ring_step so both neighbor links carry traffic
+  // both ways (~2x the unidirectional bandwidth, mirroring ring_all_gather).
+  std::vector<char> work(static_cast<std::size_t>(N) * chunk_bytes);
+  for (int c = 0; c < N; ++c) {
+    std::memcpy(
+        work.data() + static_cast<std::size_t>(c) * chunk_bytes,
+        in_chunks[c],
+        chunk_bytes);
+  }
+  const int right = (rank_ + 1) % N;
+  const int left = (rank_ + N - 1) % N;
+  auto chunk = [&](int c) {
+    return work.data() + static_cast<std::size_t>(c) * chunk_bytes;
+  };
+  const std::size_t abytes = (count_per_rank / 2) * sizeof(T);  // half A
+  const std::size_t bbytes = chunk_bytes - abytes;              // half B
+  // Ring A (d=+1): send chunk (rank-s-1) right, recv+reduce (rank-s-2) from left.
+  // Ring B (d=-1): the mirror - send chunk (rank+s+1) left, recv+reduce (rank+s+2)
+  // from right. Each lands work[rank_]'s half fully reduced after N-1 steps.
+  for (int s = 0; s < N - 1; ++s) {
+    const int sendA = ((rank_ - s - 1) % N + N) % N;
+    const int recvA = ((sendA - 1) % N + N) % N;
+    const int sendB = ((rank_ + s + 1) % N + N) % N;
+    const int recvB = ((sendB + 1) % N + N) % N;
+    char* aRecvHalf = chunk(recvA);
+    char* bRecvHalf = chunk(recvB) + abytes;
+    bidir_ring_step(
+        right,
+        left,
+        chunk(sendA),
+        abytes,
+        abytes,
+        [&](std::size_t off, const void* src, std::size_t nbytes) {
+          reduce_op(
+              static_cast<const T*>(src),
+              reinterpret_cast<T*>(aRecvHalf + off),
+              nbytes / sizeof(T));
+        },
+        chunk(sendB) + abytes,
+        bbytes,
+        bbytes,
+        [&](std::size_t off, const void* src, std::size_t nbytes) {
+          reduce_op(
+              static_cast<const T*>(src),
+              reinterpret_cast<T*>(bRecvHalf + off),
+              nbytes / sizeof(T));
+        });
+  }
+  std::memcpy(out, chunk(rank_), chunk_bytes);
+}
+
+// ring_broadcast
+//
+// Store-and-forward along the ring: each non-root rank receives a chunk from its
+// left, writes it, and (unless it is the chain tail = root's left neighbor)
+// forwards it right. RDMA does not relay, so forwarding is explicit. Per-chunk
+// synchronous, recv before send (UC credit-flow), wc.status check, timeout watchdog.
+inline void TCCLEngine::ring_broadcast(
+    void* data, std::size_t total_bytes, int root) {
+  if (size_ <= 1) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      size_ > 2,
+      "TCCL ring_broadcast requires size_ > 2 (dispatch uses mesh for <=2).");
+  const int N = size_;
+  // 0 = root ... N-1 = chain tail
+  const int pos = ((rank_ - root) % N + N) % N;
+  const bool is_root = (pos == 0);
+  const bool is_tail = (pos == N - 1);
+  const int right = (rank_ + 1) % N;
+  const int left = (rank_ + N - 1) % N;
+  char* base = reinterpret_cast<char*>(data);
+  std::vector<ibv_wc> wcs(8);
+
+  auto poll_one = [&](int peer, bool want_send) {
+    auto deadline = std::chrono::steady_clock::now() + timeout_;
+    while (true) {
+      int n = connections_[peer]->pollCq(static_cast<int>(wcs.size()), wcs.data());
+      for (int i = 0; i < n; ++i) {
+        checkCompletion(wcs[i], "TCCL ring_broadcast", peer);
+        if (tccl_wr::isSend(wcs[i].wr_id) == want_send) {
+          return;
+        }
+      }
+      if (n == 0 && std::chrono::steady_clock::now() > deadline) {
+        throwTimeout(
+            "TCCL ring_broadcast",
+            timeout_,
+            fmt::format(
+                " (root={}, pos={}). Timeout set by "
+                "init_process_group(timeout=) / set_timeout",
+                root,
+                pos));
+      }
+    }
+  };
+
+  std::size_t off = 0;
+  while (off < total_bytes) {
+    const std::size_t n = std::min(kChunkSize, total_bytes - off);
+    // Receive this chunk from the left, write to output
+    if (!is_root) {
+      connections_[left]->postRecv(recv_buffers_[left], n, tccl_wr::makeRecv(left));
+      poll_one(left, /*want_send=*/false);
+      std::memcpy(base + off, recv_buffers_[left].data(), n);
+    }
+    // Forward - root sends from data, others the just-received chunk
+    if (!is_tail) {
+      std::memcpy(send_buffers_[right].data(), base + off, n);
+      connections_[right]->postSend(send_buffers_[right], n, tccl_wr::makeSend(right));
+      poll_one(right, /*want_send=*/true);
+    }
+    off += n;
+  }
+}
+
 // broadcast
 inline void TCCLEngine::broadcast(
     void* data,
@@ -879,6 +1478,61 @@ inline void TCCLEngine::exchange(
       deadline = std::chrono::steady_clock::now() + timeout_;
     } else if (std::chrono::steady_clock::now() > deadline) {
       throwTimeout(what, timeout_, "");
+    }
+  }
+}
+
+// all-to-all (ring / store-and-forward, equal splits)
+inline void TCCLEngine::ring_all_to_all(
+    const char* send_base, char* recv_base, std::size_t seg_bytes) {
+  const int N = size_;
+  // Self segment: local copy.
+  std::memcpy(
+      recv_base + static_cast<std::size_t>(rank_) * seg_bytes,
+      send_base + static_cast<std::size_t>(rank_) * seg_bytes, seg_bytes);
+  if (N <= 1) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      N > 2,
+      "TCCL ring_all_to_all requires size_ > 2 (dispatch uses mesh for <=2).");
+
+  const int right = (rank_ + 1) % N;
+  const int left = (rank_ - 1 + N) % N;
+
+  // Forward block, furthest-destination first: segment for (rank+N-1), (rank+N-2),
+  // ..., (rank+1). The receiver peels the LAST segment (its immediate-dst hop) and
+  // forwards the front; ordering stays furthest-first at each hop.
+  std::vector<char> work(static_cast<std::size_t>(N - 1) * seg_bytes);
+  for (int h = N - 1; h >= 1; --h) {
+    const int dst = (rank_ + h) % N;
+    std::memcpy(
+        work.data() + static_cast<std::size_t>(N - 1 - h) * seg_bytes,
+        send_base + static_cast<std::size_t>(dst) * seg_bytes, seg_bytes);
+  }
+  std::vector<char> recv_work(static_cast<std::size_t>(N - 1) * seg_bytes);
+
+  for (int k = 1; k <= N - 1; ++k) {
+    const std::size_t block = static_cast<std::size_t>(N - k) * seg_bytes;
+    char* rw = recv_work.data();
+    ring_step(
+        right, work.data(), block, left, block,
+        [&](std::size_t off, const void* src, std::size_t nbytes) {
+          std::memcpy(rw + off, src, nbytes);
+        });
+    // Peel the last segment of the received block - destined for this rank,
+    // originated (k hops left) by rank (rank_ - k).
+    const int origin = (rank_ - k + N) % N;
+    std::memcpy(
+        recv_base + static_cast<std::size_t>(origin) * seg_bytes,
+        recv_work.data() + static_cast<std::size_t>(N - k - 1) * seg_bytes,
+        seg_bytes);
+    // Forward the front (N-k-1) segments next step.
+    if (N - k - 1 > 0) {
+      std::memcpy(
+          work.data(), recv_work.data(),
+          static_cast<std::size_t>(N - k - 1) * seg_bytes);
     }
   }
 }

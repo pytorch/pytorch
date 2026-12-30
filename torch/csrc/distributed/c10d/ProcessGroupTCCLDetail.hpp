@@ -323,9 +323,40 @@ class TCCLEngine {
   template <typename T, typename ReduceOp>
   void all_reduce(T* data, std::size_t count, ReduceOp reduce_op);
 
+  // In-place RING allreduce: reduce-scatter (size_-1 steps) + all-gather
+  // (size_-1 steps), each step sending to the right neighbor and receiving from
+  // the left.
+  template <typename T, typename ReduceOp>
+  void ring_all_reduce(T* data, std::size_t count, ReduceOp reduce_op);
+
+  // RING reduce_scatter: in_chunks[p] points at this rank's contribution
+  // destined for peer p (count_per_rank elements); on exit `out` holds the
+  // element-wise reduction across ranks of chunk number rank_.
+  template <typename T, typename ReduceOp>
+  void ring_reduce_scatter(
+      const std::vector<const T*>& in_chunks,
+      T* out,
+      std::size_t count_per_rank,
+      ReduceOp reduce_op);
+
+  // RING all_gather: `in` is this rank's shard (per_rank_bytes); on exit
+  // out_ptrs[r] holds rank r's shard. N-1 ring steps (send right / recv left)
+  // circulating shards; pure byte movement. out_ptrs.size() must equal size_.
+  // Requires size_ > 2.
+  void ring_all_gather(
+      const void* in,
+      const std::vector<void*>& out_ptrs,
+      std::size_t per_rank_bytes);
+
   // In-place broadcast of `total_bytes` bytes at `data` from rank `root` to
   // every rank.
   void broadcast(void* data, std::size_t total_bytes, int root);
+
+  // RING broadcast: pipelined store-and-forward of total_bytes from `root`
+  // along the ring (root -> right -> ... -> root's left neighbour). Enables
+  // broadcast on a ring-cabled cluster; on a full mesh the dispatch defaults to
+  // mesh broadcast.
+  void ring_broadcast(void* data, std::size_t total_bytes, int root);
 
   // Mesh all-gather. `in` is this rank's contiguous shard of `per_rank_bytes`
   // bytes; on exit out_ptrs[r] receives rank r's shard (per_rank_bytes bytes).
@@ -447,6 +478,15 @@ class TCCLEngine {
       const std::vector<std::vector<RecvSeg>>& recvs,
       const char* what);
 
+  // RING all-to-all (neighbours only, store-and-forward), EQUAL splits:
+  // send_base holds size_ segments of seg_bytes each (segment j destined for
+  // rank j); on exit recv_base holds size_ segments (segment i received from
+  // rank i).
+  void ring_all_to_all(
+      const char* send_base,
+      char* recv_base,
+      std::size_t seg_bytes);
+
  private:
   // Core mesh primitive shared by the mesh collectives. Exchanges up to
   // `total_bytes` with every non-self peer in kChunkSize chunks. Per chunk:
@@ -474,6 +514,48 @@ class TCCLEngine {
       SendSrc send_src,
       WantRecv want_recv,
       OnRecv on_recv);
+
+  // One ring step shared by reduce-scatter and all-gather: send `send_bytes`
+  // from `send_base` to right neighbor `send_peer` AND receive `recv_bytes`
+  // from left neighbor `recv_peer`, in kChunkSize pieces (PIPELINE=1, one in
+  // flight per direction). Recv before send (UC discipline), per-completion
+  // wc.status check + timeout_ watchdog. on_recv reduces/copies each received
+  // piece. The two directions carry independent byte counts (ragged last chunk
+  // differs).
+  template <typename OnRecv>
+  void ring_step(
+      int send_peer,
+      const char* send_base,
+      std::size_t send_bytes,
+      int recv_peer,
+      std::size_t recv_bytes,
+      OnRecv on_recv);
+
+  // Bidirectional ring step: two counter-rotating rings concurrently over the
+  // two neighbor links, so both links carry traffic in both directions (~2x the
+  // unidirectional ring bandwidth; JACCL all_reduce<MAX_DIR=2> equivalent).
+  //   ring A (clockwise): send sendA_bytes from sendA_base to `right`, recv
+  //     recvA_bytes from `left`, firing on_recv_A per received piece.
+  //   ring B (counter-clockwise): send sendB_bytes from sendB_base to `left`,
+  //   recv
+  //     recvB_bytes from `right`, firing on_recv_B per received piece.
+  // Four independent streams (A_send/A_recv/B_send/B_recv), kChunkSize pieces,
+  // PIPELINE=1 per stream. Completions demuxed by the (isSend, peer) wr_id: a
+  // connection's CQ carries one send stream and one recv stream (different
+  // rings). Recv posted before send (UC discipline), per-WR wc.status check,
+  // timeout_ watchdog.
+  template <typename OnRecvA, typename OnRecvB>
+  void bidir_ring_step(
+      int right,
+      int left,
+      const char* sendA_base,
+      std::size_t sendA_bytes,
+      std::size_t recvA_bytes,
+      OnRecvA on_recv_A,
+      const char* sendB_base,
+      std::size_t sendB_bytes,
+      std::size_t recvB_bytes,
+      OnRecvB on_recv_B);
 
   int rank_;
   int size_;
