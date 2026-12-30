@@ -292,6 +292,12 @@ class GuardManager:
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
     ) -> None: ...
+    def add_grad_dtype_match_guard(
+        self,
+        expected: torch.dtype | None,
+        verbose_code_parts: list[str],
+        user_stack: traceback.StackSummary | None,
+    ) -> None: ...
     def add_fake_tensor_match_guard(
         self,
         expected: bool,

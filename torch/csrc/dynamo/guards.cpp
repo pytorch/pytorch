@@ -12,6 +12,7 @@
 #include <fmt/format.h>
 #include <torch/csrc/autograd/grad_mode.h>
 #include <torch/csrc/autograd/utils/wrap_outputs.h>
+#include <torch/csrc/autograd/variable.h>
 #include <torch/csrc/dynamo/global_state_guard.h>
 #include <torch/csrc/dynamo/guards.h>
 #include <torch/csrc/dynamo/inductor_runtime_helpers.h>
@@ -181,6 +182,9 @@ TensorCheck::TensorCheck(
               ? std::nullopt
               : std::optional<c10::DeviceIndex>(v.device().index())),
       requires_grad_(v.requires_grad()),
+      output_grad_dtype_(
+          requires_grad_ ? torch::autograd::impl::output_grad_dtype(v)
+                         : std::nullopt),
       sizes_(std::move(dynamic_dims_sizes)),
       strides_(std::move(dynamic_dims_strides)),
       dim_(static_cast<int64_t>(sizes_.size())) {
@@ -202,6 +206,7 @@ TensorCheck::TensorCheck(
       dtype_(dtype),
       device_index_(device_index),
       requires_grad_(requires_grad),
+      output_grad_dtype_(dtype),
       sizes_(std::move(dynamic_dims_sizes)),
       strides_(std::move(dynamic_dims_strides)),
       dim_(static_cast<int64_t>(sizes_.size())) {}
@@ -234,13 +239,15 @@ bool TensorCheck::check(const LocalState& state, const at::Tensor& v) {
   }
 
   return check(
-      state,
-      v.key_set(),
-      v.dtype().toScalarType(),
-      v.device(),
-      v.sym_sizes(),
-      sym_strides,
-      v.requires_grad());
+             state,
+             v.key_set(),
+             v.dtype().toScalarType(),
+             v.device(),
+             v.sym_sizes(),
+             sym_strides,
+             v.requires_grad()) &&
+      (!requires_grad_ ||
+       output_grad_dtype_ == torch::autograd::impl::output_grad_dtype(v));
 }
 
 bool TensorCheck::check(
@@ -275,6 +282,15 @@ bool TensorCheck::check(
     }
   }
   return true;
+}
+
+static std::string grad_dtype_mismatch(
+    std::optional<at::ScalarType> expected,
+    std::optional<at::ScalarType> actual) {
+  return fmt::format(
+      "grad_dtype mismatch. expected {}, actual {}",
+      expected ? c10::toString(*expected) : "None",
+      actual ? c10::toString(*actual) : "None");
 }
 
 std::string TensorCheck::check_verbose(
@@ -312,6 +328,12 @@ std::string TensorCheck::check_verbose(
     fail_reason << "requires_grad mismatch. expected requires_grad="
                 << requires_grad_;
     return std::move(fail_reason).str();
+  } else if (requires_grad_) {
+    const auto actual = torch::autograd::impl::output_grad_dtype(v);
+    if (output_grad_dtype_ != actual) {
+      fail_reason << grad_dtype_mismatch(output_grad_dtype_, actual);
+      return std::move(fail_reason).str();
+    }
   }
   auto ndim = v.ndimension();
   if (ndim != dim_) {
@@ -1007,6 +1029,48 @@ class FAKE_TENSOR_MATCH : public LeafGuard {
 
  private:
   bool _expected;
+};
+
+// Identity-matched inputs and DTensors already guard their other properties.
+class GRAD_DTYPE_MATCH : public LeafGuard {
+ public:
+  GRAD_DTYPE_MATCH(
+      RootGuardManager* root_guard_manager,
+      std::optional<at::ScalarType> expected,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        _expected(expected) {}
+
+  bool check_nopybind(PyObject* value) override {
+    return THPVariable_Check(value) &&
+        torch::autograd::impl::output_grad_dtype(THPVariable_Unpack(value)) ==
+        _expected;
+  }
+
+  GuardDebugInfo check_verbose_nopybind(PyObject* value) override {
+    std::string reason = "expected a tensor";
+    if (THPVariable_Check(value)) {
+      const auto actual =
+          torch::autograd::impl::output_grad_dtype(THPVariable_Unpack(value));
+      if (actual == _expected) {
+        return GuardDebugInfo(true, 0);
+      }
+      reason = grad_dtype_mismatch(_expected, actual);
+    }
+    for (auto part : verbose_code_parts()) {
+      reason += " for " + py::cast<std::string>(part);
+    }
+    py::list reasons;
+    reasons.append(reason);
+    return GuardDebugInfo(false, std::move(reasons), 0, get_user_stack());
+  }
+
+ private:
+  std::optional<at::ScalarType> _expected;
 };
 
 class TRUE_MATCH : public LeafGuard {
@@ -7293,6 +7357,19 @@ PyObject* torch_c_dynamo_guards_init() {
             SKIP_IF_GUARD_ALREADY_PRESENT("NONE_MATCH");
             self.add_leaf_guard(std::make_shared<NONE_MATCH>(
                 self.get_root(),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
+          "add_grad_dtype_match_guard",
+          [](GuardManager& self,
+             std::optional<at::ScalarType> expected,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            SKIP_IF_GUARD_ALREADY_PRESENT("GRAD_DTYPE_MATCH");
+            self.add_leaf_guard(std::make_shared<GRAD_DTYPE_MATCH>(
+                self.get_root(),
+                expected,
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
           })

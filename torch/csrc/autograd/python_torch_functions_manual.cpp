@@ -6,6 +6,7 @@
 #include <torch/csrc/autograd/python_torch_functions.h>
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/autograd/utils/wrap_outputs.h>
+#include <torch/csrc/autograd/variable.h>
 #include <torch/csrc/jit/frontend/tracer.h>
 #include <torch/csrc/utils/device_lazy_init.h>
 #include <torch/csrc/utils/out_types.h>
@@ -617,6 +618,41 @@ static PyTypeObject THPVariableFunctions = {
     nullptr /* tp_new */
 };
 
+// A guard must not call grad_fn(): view replay can throw or re-enter
+// Dynamo from a node creation hook while the view mutex is held.
+std::optional<at::ScalarType> impl::output_grad_dtype(const at::Tensor& t) {
+  const auto* meta = get_autograd_meta(t);
+  if (meta && meta->is_view_) {
+    const auto* view = static_cast<const DifferentiableViewMeta*>(meta);
+    if (view->has_bw_view() &&
+        view->get_creation_meta() == CreationMeta::DEFAULT &&
+        view->get_attr_version() != t._version()) {
+      // Match VariableHooks::grad_fn. A replayed view function produces a
+      // fresh output. Only AsStridedBackward uses the old view's grad dtype.
+      if (view->get_backward_view().has_view_fn() || !has_view_history(*view)) {
+        return t.scalar_type();
+      }
+      return t.grad_dtype();
+    }
+  }
+  if (meta && meta->grad_fn_) {
+    return meta->grad_fn_->input_metadata(meta->output_nr_).grad_dtype();
+  }
+  // The leaf accumulation dtype is independent of the compiled output edge.
+  return t.scalar_type();
+}
+
+// Give a placeholder a non-leaf edge without retaining the original graph.
+static void set_placeholder_history(
+    const at::Tensor& t,
+    std::optional<at::ScalarType> grad_dtype,
+    const std::string& message) {
+  auto grad_fn = c10::make_intrusive<torch::autograd::Error>(message);
+  torch::autograd::set_history(t, grad_fn);
+  grad_fn->mutable_input_metadata(0).set_grad_dtype(grad_dtype);
+  torch::autograd::fire_node_creation_hooks(grad_fn);
+}
+
 void initTorchFunctions(PyObject* module) {
   static std::vector<PyMethodDef> torch_functions;
   gatherTorchFunctions(torch_functions);
@@ -844,20 +880,32 @@ void initTorchFunctions(PyObject* module) {
         at::DispatchKey::Functionalize, false);
     at::functionalization::impl::setFunctionalizationReapplyViewsTLS(false);
   });
+  auto c_module = py::reinterpret_borrow<py::module_>(module);
+  c_module.def("_get_output_grad_dtype", &impl::output_grad_dtype);
+  c_module.def(
+      "_set_placeholder_history",
+      [](const at::Tensor& t,
+         std::optional<at::ScalarType> grad_dtype,
+         const std::string& message) {
+        // is_fake also looks through functorch wrappers and tensor subclasses.
+        TORCH_CHECK(
+            t.is_meta() || t.is_fake() ||
+                py::module_::import("torch._subclasses.fake_tensor")
+                    .attr("is_fake")(t)
+                    .cast<bool>(),
+            "Expected a meta or fake tensor for placeholder history");
+        set_placeholder_history(t, grad_dtype, message);
+      });
   py_module.def(
       "_mirror_autograd_meta_to",
       [](const at::Tensor& src_, const at::Tensor& dst_) {
-        // Here, we unsafely set the grad function on the wrapper to be the same
-        // as the inner. We expect this grad_fn to NEVER be used. It's needed so
-        // that .is_leaf metadata is accurate on the wrapper
-        auto inner_autograd_meta = impl::get_autograd_meta(src_);
-        if (inner_autograd_meta) {
+        if (impl::get_autograd_meta(src_)) {
           dst_.set_requires_grad(src_.requires_grad());
           if (dst_.requires_grad()) {
-            auto new_grad_fn = c10::make_intrusive<torch::autograd::Error>(
+            set_placeholder_history(
+                dst_,
+                impl::output_grad_dtype(src_),
                 "Cannot backprop through mirrored meta, file a bug in PyTorch");
-            torch::autograd::set_history(dst_, new_grad_fn);
-            torch::autograd::fire_node_creation_hooks(new_grad_fn);
           }
         }
       });

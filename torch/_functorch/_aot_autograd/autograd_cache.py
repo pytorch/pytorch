@@ -707,6 +707,14 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         self.aliased_input_storage_offsets = _collect_aliased_input_storage_offsets(
             example_inputs
         )
+        # The joint graph includes casts to the input edges' gradient dtypes.
+        self.input_grad_dtypes = tuple(
+            (i, grad_dtype)
+            for i, t in enumerate(example_inputs)
+            if isinstance(t, torch.Tensor)
+            and t.requires_grad
+            and (grad_dtype := torch._C._get_output_grad_dtype(t)) != t.dtype
+        )
         # Input aliasing decides whether AOTAutograd builds synthetic bases, so
         # graphs traced with different input storage overlap must not share an entry.
         self.input_storage_overlap = storage_overlap_partition_for_cache_key(

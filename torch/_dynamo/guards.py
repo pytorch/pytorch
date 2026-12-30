@@ -91,12 +91,14 @@ from torch._dynamo._guard_shape_env import (
     produce_shape_guard_code_parts,
 )
 from torch._dynamo._guard_tensor_match import (
+    _grad_dtype_guard_code,
     _guard_device_index_is_current,
     convert_int_to_concrete_values,
     convert_to_concrete_values,
     dimension_marking_guard_parts,
     get_tensor_guard_code_part,
     match_on_id_for_tensor,
+    needs_grad_dtype_guard_on_id,
 )
 from torch._dynamo._guards_pickle_support import _is_shared_constant
 from torch._dynamo._guards_state_pickler import (
@@ -3131,6 +3133,22 @@ class GuardBuilder(GuardBuilderBase):
         return True
 
     @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: torch._C._get_output_grad_dtype(value),
+        eval_fn=lambda value, metadata: (
+            isinstance(value, torch.Tensor)
+            and torch._C._get_output_grad_dtype(value) == metadata
+        ),
+    )
+    def GRAD_DTYPE_MATCH(self, guard: Guard) -> None:
+        value = self.get(guard)
+        dtype = torch._C._get_output_grad_dtype(value)
+        code = [_grad_dtype_guard_code(self.arg_ref(guard), dtype)]
+        self._set_guard_export_info(guard, code)
+        self.get_guard_manager(guard).add_grad_dtype_match_guard(
+            dtype, get_verbose_code_parts(code, guard), guard.user_stack
+        )
+
+    @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: extract_tensor_metadata(value),
         eval_fn=lambda value, metadata: (
             isinstance(value, torch.Tensor)
@@ -3140,10 +3158,10 @@ class GuardBuilder(GuardBuilderBase):
     def TENSOR_MATCH(self, guard: Guard, value: Any | None = None) -> None:
         if config._unsafe_skip_fsdp_module_guards and guard.is_fsdp_module():
             return
-        # For tensors that are part of the Dynamo extracted Fx graph module, an
-        # ID_MATCH suffices.
         if match_on_id_for_tensor(guard):
             self.ID_MATCH(guard)
+            if needs_grad_dtype_guard_on_id(self.get(guard)):
+                self.GRAD_DTYPE_MATCH(guard)
             return
         if isinstance(value, TensorWeakRef):
             value = value()
@@ -3195,7 +3213,7 @@ class GuardBuilder(GuardBuilderBase):
         if output_graph is None:
             raise AssertionError("check_fn_manager.output_graph must not be None")
         if output_graph.export:
-            code.extend(self._export_tensor_match_code(guard, tensor_name))
+            code.extend(self._export_tensor_match_code(guard, value, tensor_name))
         else:
             self._add_tensor_match_guard(
                 guard, value, tensor_name, pytype, dispatch_keys, output_graph
@@ -3268,7 +3286,9 @@ class GuardBuilder(GuardBuilderBase):
         if len(code) > 0:
             self._set_guard_export_info(guard, code)
 
-    def _export_tensor_match_code(self, guard: Guard, tensor_name: str) -> list[str]:
+    def _export_tensor_match_code(
+        self, guard: Guard, value: torch.Tensor, tensor_name: str
+    ) -> list[str]:
         code: list[str] = []
         self.TYPE_MATCH(guard)
         terms = [
@@ -3289,6 +3309,10 @@ class GuardBuilder(GuardBuilderBase):
                 code.append(f"str({tensor_name}.{term}) == {str(real_value)!r}")
             else:
                 code.append(f"{tensor_name}.{term} == {real_value}")
+        if value.requires_grad:
+            grad_dtype = torch._C._get_output_grad_dtype(value)
+            if grad_dtype != value.dtype:
+                code.append(_grad_dtype_guard_code(tensor_name, grad_dtype))
         return code
 
     def _add_tensor_match_guard(

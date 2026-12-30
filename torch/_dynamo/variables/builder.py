@@ -90,6 +90,7 @@ from torch.utils._triton import (
 from torch.utils.weak import TensorWeakRef
 
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
+from .._guard_tensor_match import needs_grad_dtype_guard_on_id
 from ..device_interface import get_registered_device_interfaces
 from ..exc import (
     InputRealizationFailure,
@@ -2283,15 +2284,11 @@ class VariableBuilder:
             )
 
         if get_static_address_type(value) == "guarded":
-            # If it's a guarded tensor, we can install the parameter directly
-            # into  the Fx graph instead of lifting it as an input. Lifting
-            # offers no benefit,  such as regional compilation, since we still
-            # guard on the tensor's ID.  Moreover, installing it in the Fx graph
-            # eliminates the pre-graph bytecode  required to extract the tensor
-            # from locals/globals, reducing overhead.  This can lead to
-            # significant cost savings, especially for optimizers  handling many
-            # tensors.
+            # Install the parameter directly on the graph. Ordinary leaf
+            # parameters only need the identity guard.
             self.install_guards(GuardBuilder.ID_MATCH)
+            if needs_grad_dtype_guard_on_id(value):
+                self.install_guards(GuardBuilder.GRAD_DTYPE_MATCH)
             self.assert_not_wrapped_by_this_graph(value)
             return self.tx.output.register_attr_or_module(
                 value, self.name, source=source
@@ -2377,12 +2374,13 @@ class VariableBuilder:
 
         if (
             safe_has_grad(value)
-            and safe_grad(value) is not None
-            # type: ignore[attr-defined]
-            and value.dtype != safe_grad(value).dtype
+            and (grad := safe_grad(value)) is not None
+            and value.dtype != grad.dtype
+            # A retained gradient can follow a custom Function's declared
+            # output dtype. None permits a gradient of any dtype.
+            and torch._C._get_output_grad_dtype(value) not in (None, grad.dtype)
         ):
-            safe_grad_val = safe_grad(value)
-            grad_str = str(safe_grad_val.dtype) if safe_grad_val is not None else "None"
+            grad_str = str(grad.dtype)
             unimplemented(
                 gb_type="dtype mismatch between tensor and its gradient",
                 context=f"tensor dtype: {value.dtype}; grad dtype: {grad_str}",
@@ -2468,8 +2466,6 @@ class VariableBuilder:
         )
 
         if not is_dtensor and not is_polymorphic_act:
-            # We guard on the _local_tensor and the _spec, and therefore we don't
-            # have to guard on the outer DTensor.
             self.install_guards(
                 functools.partial(
                     guard_type,
@@ -2489,6 +2485,10 @@ class VariableBuilder:
             # we can skip a lot of these guards.
             if is_dtensor:
                 self.install_guards(GuardBuilder.TYPE_MATCH)
+                # The local tensor and spec do not describe a custom
+                # autograd.Function's output edge on the outer DTensor.
+                if value.requires_grad:
+                    self.install_guards(GuardBuilder.GRAD_DTYPE_MATCH)
 
                 inner_attrs = value.__tensor_flatten__()[0]
                 if inner_attrs != ["_local_tensor", "device_mesh"]:

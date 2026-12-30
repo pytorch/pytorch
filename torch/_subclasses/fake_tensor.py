@@ -49,6 +49,7 @@ from torch._subclasses.meta_utils import (
     is_sparse_compressed,
     is_sparse_compressed_layout,
     MetaConverter,
+    safe_is_leaf,
 )
 from torch._utils import _is_privateuse1_backend_available, render_call
 from torch.fx.immutable_collections import immutable_dict
@@ -1563,8 +1564,8 @@ class FakeTensorConverter:
             if t.is_mkldnn:
                 maybe_set_fake_dispatch_keys(out, torch._C._dispatch_keys(t))
 
-            # Propagate grad_dtype here rather than in meta_converter because
-            # meta tensors don't carry autograd metadata.
+            # Leaf accumulation is separate from the output edge that
+            # MetaConverter restores for non-leaf tensors.
             # Unwrap FunctionalTensor because accessing is_leaf/grad_fn on a
             # FunctionalTensor view whose base was mutated (e.g. via set_())
             # triggers lazy view replay through __torch_dispatch__, which
@@ -1576,7 +1577,7 @@ class FakeTensorConverter:
             )
             if (
                 inner_t.requires_grad
-                and inner_t.is_leaf
+                and safe_is_leaf(inner_t)
                 and inner_t.grad_dtype != inner_t.dtype
                 and out.is_leaf
             ):

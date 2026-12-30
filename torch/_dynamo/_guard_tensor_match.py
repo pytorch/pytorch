@@ -99,11 +99,24 @@ def get_tensor_guard_code_part(
         "current" if device_index_is_current else value.device.index
     )
     requires_grad = value.requires_grad
+    grad_dtype = torch._C._get_output_grad_dtype(value) if requires_grad else dtype
+    grad_info = f", grad_dtype={grad_dtype}" if grad_dtype != dtype else ""
     guard_str = (
         f"check_tensor({name}, {pytype.__qualname__}, {dispatch_key}, {dtype}, "
-        f"device={device_index}, requires_grad={requires_grad}, size={sizes}, stride={strides})"
+        f"device={device_index}, requires_grad={requires_grad}{grad_info}, size={sizes}, stride={strides})"
     )
     return guard_str
+
+
+def needs_grad_dtype_guard_on_id(value: torch.Tensor) -> bool:
+    # A view keeps its identity across a rebase. Check it first because
+    # reading is_leaf on a stale view can replay its history.
+    return value.requires_grad and (value._is_view() or not value.is_leaf)
+
+
+def _grad_dtype_guard_code(name: str, dtype: torch.dtype | None) -> str:
+    expr = f"torch._C._get_output_grad_dtype({name})"
+    return f"{expr} is None" if dtype is None else f"str({expr}) == {str(dtype)!r}"
 
 
 def match_on_id_for_tensor(guard: Guard) -> bool:

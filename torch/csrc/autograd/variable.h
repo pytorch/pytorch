@@ -14,6 +14,7 @@
 #include <ATen/core/VariableHooksInterface.h>
 #include <c10/util/Exception.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -753,7 +754,8 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
   /// The value of the version_counter at the time grad_fn was created. The
   /// grad_fn field is stale if attr_version_ !=
   /// version_counter.current_version().
-  uint32_t attr_version_;
+  /// Publish the rebuilt edge to output_grad_dtype without taking mutex_.
+  std::atomic<uint32_t> attr_version_;
   CreationMeta creation_meta_;
 
  public:
@@ -792,13 +794,13 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
   uint32_t get_attr_version() const {
     TORCH_CHECK(
         has_bw_view(), "attr_version can only exist for backward views.");
-    return attr_version_;
+    return attr_version_.load(std::memory_order_acquire);
   }
 
   void set_attr_version(uint32_t new_attr_version) {
     TORCH_CHECK(
         has_bw_view(), "attr_version can only exist for backward views.");
-    attr_version_ = new_attr_version;
+    attr_version_.store(new_attr_version, std::memory_order_release);
   }
 
   CreationMeta get_creation_meta() const {
@@ -834,6 +836,21 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
       bool shared_view_info,
       CreationMeta creation_meta = CreationMeta::DEFAULT);
 };
+
+namespace impl {
+
+// A view with an existing edge still needs a refresh even after the base
+// stops requiring gradients. A leaf view alone has no edge to rebuild.
+inline bool has_view_history(const DifferentiableViewMeta& view) {
+  return view.grad_fn_ || view.get_backward_view().base_.requires_grad();
+}
+
+// The dtype accepted by the output's backward edge. nullopt accepts any
+// gradient dtype. Leaves use scalar_type() regardless of the grad_dtype()
+// used for accumulation.
+std::optional<at::ScalarType> output_grad_dtype(const at::Tensor& t);
+
+} // namespace impl
 
 //~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 //                        Variable Implementation

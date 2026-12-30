@@ -7644,7 +7644,8 @@ class TestCppFakeTensorModeBindings(TestCase):
         for fake, expected in ((dst, keys), (src, torch._C._dispatch_keys(src))):
             buf = io.BytesIO()
             pickler = GuardsStatePickler({id(fake): fake}, {}, {}, {}, buf)
-            template, _, _, keys_raw, _ = pickler.reducer_override(fake)[1]
+            args = pickler.reducer_override(fake)[1]
+            template, keys_raw = args[0], args[3]
             self.assertIs(type(template), torch.Tensor)
             self.assertFalse(torch._C._is_fake_tensor(template))
             self.assertEqual(keys_raw, expected.raw_repr())

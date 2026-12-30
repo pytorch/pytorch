@@ -4693,6 +4693,24 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         c2 = self.gen_cache_key(fn, config, inputs=[torch.ones(2)])
         self.assertNotEqual(c1, c2)
 
+    def test_non_leaf_input_grad_dtype(self):
+        class Cast(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.set_output_grad_dtype(torch.float32, None)
+                return x.bfloat16(), x.bfloat16()
+
+        def fn(x):
+            return x.float()
+
+        config = self.default_config()
+        x = torch.ones(3, requires_grad=True)
+        fp32, unrestricted = Cast.apply(x)
+        default_key, _ = self.gen_cache_key(fn, config, inputs=[x.bfloat16()])
+        fp32_key, _ = self.gen_cache_key(fn, config, inputs=[fp32])
+        unrestricted_key, _ = self.gen_cache_key(fn, config, inputs=[unrestricted])
+        self.assertEqual(len({default_key, fp32_key, unrestricted_key}), 3)
+
     def test_different_global_configs(self):
         def fn(x):
             return x.cos().sin()

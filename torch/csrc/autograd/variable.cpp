@@ -56,7 +56,9 @@ DifferentiableViewMeta::DifferentiableViewMeta(
     view_chain_override_ = at::getDeterministicAlgorithmsOverride();
     self_impl->set_version_counter(
         impl::version_counter(backward_info_.value().base_));
-    attr_version_ = self_impl->version_counter().current_version();
+    attr_version_.store(
+        self_impl->version_counter().current_version(),
+        std::memory_order_relaxed);
     TORCH_INTERNAL_ASSERT(
         backward_info_.value().base_.unsafeGetTensorImpl() != self_impl);
   }
@@ -717,7 +719,7 @@ const c10::intrusive_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
     // See NOTE [ View + Inplace detection ]
     std::lock_guard<std::mutex> lock(diff_view_meta->mutex_);
     auto& view_info = diff_view_meta->get_backward_view();
-    if (!diff_view_meta->grad_fn_ && !view_info.base_.requires_grad()) {
+    if (!impl::has_view_history(*diff_view_meta)) {
       return diff_view_meta->grad_fn_;
     }
     auto current_version = self._version();
@@ -796,6 +798,8 @@ const c10::intrusive_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
         torch::autograd::fire_node_creation_hooks(fn);
         diff_view_meta->grad_fn_ = std::move(fn);
       }
+      // Publish the version after grad_fn_. The guard in output_grad_dtype
+      // reads the edge without taking mutex_ (a node hook can re-enter it).
       diff_view_meta->set_attr_version(current_version);
 
       torch::autograd::impl::update_tensor_hooks_on_new_gradfn(

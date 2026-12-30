@@ -15,6 +15,52 @@ from torch.testing._internal.common_utils import HardwareClassification
 class GuardTests(torch._inductor.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_tensor_guard_after_split_base_mutation(self):
+        def fn(x):
+            return x + 1
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        base = torch.arange(4.0, requires_grad=True) * 2
+        view, _ = base.split(2)
+        single = base[:2]
+        with torch.no_grad():
+            self.assertEqual(compiled(view), fn(view))
+            base.add_(1)
+            # Reading grad_fn would raise for the split and run a node
+            # creation hook for the slice. Guard checks must do neither.
+            nodes = []
+            with torch.autograd.graph.node_creation_hook(nodes.append):
+                self.assertEqual(compiled(view), fn(view))
+                self.assertEqual(compiled(single), fn(single))
+            self.assertEqual(nodes, [])
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_identity_matched_leaf_parameters(self):
+        def fn(param, state):
+            return param + next(iter(state))
+
+        param = torch.nn.Parameter(torch.ones(2))
+        key = torch.nn.Parameter(torch.ones(2))
+        torch._dynamo.mark_static_address(param, guard=True)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(param, {key: None}), param + key)
+        # Nested graph breaks can wrap fn and change the frame's local names.
+        (entry,) = torch._dynamo.eval_frame._debug_get_cache_entry_list(
+            compiled._torchdynamo_orig_callable
+        )
+        guards = str(entry.guard_manager)
+        self.assertNotIn("TENSOR_MATCH", guards)
+        self.assertNotIn("_get_output_grad_dtype", guards)
+
+        other = torch.nn.Parameter(torch.ones(2))
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled(param, {key: None}), param + key)
+            with self.assertRaisesRegex(RuntimeError, "Detected recompile"):
+                compiled(other, {key: None})
+            with self.assertRaisesRegex(RuntimeError, "Detected recompile"):
+                compiled(param, {other: None})
+
     def test_guard_failure_fn(self):
         def fn(x, y, k):
             x = x + 1
