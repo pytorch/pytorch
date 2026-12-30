@@ -1905,43 +1905,32 @@ class GuardBuilder(GuardBuilderBase):
         eval_fn=lambda value, metadata: metadata in value,
     )
     def DICT_CONTAINS(self, guard: Guard, key: str) -> None:
-        dict_ref = self.arg_ref(guard)
-
-        code = f"___dict_contains({key!r}, {dict_ref})"
-        if code in self.already_added_code_parts:
-            return
-        self._set_guard_export_info(guard, [code])
-        reason = (
-            f"Dictionary {dict_ref} must contain key {key!r}; Dynamo specialized the "
-            "compiled code on this key being present."
-        )
-
-        self.get_guard_manager(guard).add_dict_contains_guard(
-            True,
-            key,
-            get_verbose_code_parts(code, guard, recompile_hint=reason),
-            guard.user_stack,
-        )
-        self.already_added_code_parts.add(code)
+        self._dict_contains_guard(guard, key, present=True)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "key"),
         eval_fn=lambda value, metadata: metadata not in value,
     )
     def DICT_NOT_CONTAINS(self, guard: Guard, key: str) -> None:
-        dict_ref = self.arg_ref(guard)
+        self._dict_contains_guard(guard, key, present=False)
 
-        code = f"not ___dict_contains({key!r}, {dict_ref})"
+    def _dict_contains_guard(self, guard: Guard, key: str, present: bool) -> None:
+        dict_ref = self.arg_ref(guard)
+        code = f"___dict_contains({key!r}, {dict_ref})"
+        if not present:
+            code = f"not {code}"
         if code in self.already_added_code_parts:
             return
-        self._set_guard_export_info(guard, [code])
+        guard_type = "DICT_CONTAINS" if present else "DICT_NOT_CONTAINS"
+        self._set_guard_export_info(guard, [code], provided_func_name=guard_type)
+        must, state = ("must", "present") if present else ("must not", "absent")
         reason = (
-            f"Dictionary {dict_ref} must not contain key {key!r}; Dynamo specialized "
-            "the compiled code on this key being absent."
+            f"Dictionary {dict_ref} {must} contain key {key!r}; Dynamo specialized "
+            f"the compiled code on this key being {state}."
         )
 
         self.get_guard_manager(guard).add_dict_contains_guard(
-            False,
+            present,
             key,
             get_verbose_code_parts(code, guard, recompile_hint=reason),
             guard.user_stack,
@@ -1980,47 +1969,32 @@ class GuardBuilder(GuardBuilderBase):
         eval_fn=lambda value, metadata: metadata in value,
     )
     def SET_CONTAINS(self, guard: Guard, key: object) -> None:
-        set_ref = self.arg_ref(guard)
-        item = key
-
-        code = f"set.__contains__({set_ref}, {item!r})"
-        if code in self.already_added_code_parts:
-            return
-
-        self._set_guard_export_info(guard, [code])
-        reason = (
-            f"Set {set_ref} must contain item {item!r}; Dynamo specialized the "
-            "compiled code on this item being present."
-        )
-
-        self.get_guard_manager(guard).add_set_contains_guard(
-            True,
-            item,
-            get_verbose_code_parts(code, guard, recompile_hint=reason),
-            guard.user_stack,
-        )
-        self.already_added_code_parts.add(code)
+        self._set_contains_guard(guard, key, present=True)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "key"),
         eval_fn=lambda value, metadata: metadata not in value,
     )
     def SET_NOT_CONTAINS(self, guard: Guard, key: object) -> None:
-        set_ref = self.arg_ref(guard)
-        item = key
+        self._set_contains_guard(guard, key, present=False)
 
-        code = f"not set.__contains__({set_ref}, {item!r})"
+    def _set_contains_guard(self, guard: Guard, item: object, present: bool) -> None:
+        set_ref = self.arg_ref(guard)
+        code = f"set.__contains__({set_ref}, {item!r})"
+        if not present:
+            code = f"not {code}"
         if code in self.already_added_code_parts:
             return
-
-        self._set_guard_export_info(guard, [code])
+        guard_type = "SET_CONTAINS" if present else "SET_NOT_CONTAINS"
+        self._set_guard_export_info(guard, [code], provided_func_name=guard_type)
+        must, state = ("must", "present") if present else ("must not", "absent")
         reason = (
-            f"Set {set_ref} must not contain item {item!r}; Dynamo specialized the "
-            "compiled code on this item being absent."
+            f"Set {set_ref} {must} contain item {item!r}; Dynamo specialized the "
+            f"compiled code on this item being {state}."
         )
 
         self.get_guard_manager(guard).add_set_contains_guard(
-            False,
+            present,
             item,
             get_verbose_code_parts(code, guard, recompile_hint=reason),
             guard.user_stack,
