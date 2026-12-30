@@ -2147,6 +2147,9 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
   DISPATCH_TYPES(query, ([&]() {
                    dispatch_cutlassF<scalar_t>(launchKernel, computeCapability);
                  }));
+  if (!kernel_launched && !sdp::mem_eff_attention_built_for_cc(computeCapability)) {
+    at::cuda::detail::cutlass_arch_not_built("memory-efficient attention");
+  }
   TORCH_CHECK(kernel_launched, "cutlassF: no kernel found to launch!");
   AT_CUDA_CHECK(cudaGetLastError());
 
@@ -2291,3 +2294,17 @@ at::Tensor& _fill_mem_eff_dropout_mask_(
 
 } // namespace native
 } // namespace at
+
+namespace sdp {
+
+// Lets sdp_utils.cpp, which sees no __CUDA_ARCH_LIST__, route to another
+// backend when this build has no mem-efficient kernels for the device.
+bool mem_eff_attention_built_for_cc([[maybe_unused]] int cc) {
+  bool built = false;
+#if defined(USE_MEM_EFF_ATTENTION) && !defined(USE_ROCM)
+  dispatch_cutlassF<float>([&](auto, auto) { built = true; }, cc);
+#endif
+  return built;
+}
+
+} // namespace sdp
