@@ -23,6 +23,7 @@ try:
         test_misc,
         test_misc_copy,
         test_misc_descriptors,
+        test_misc_isinstance,
         test_misc_setattr,
         test_misc_torch_check,
         test_modules,
@@ -47,6 +48,7 @@ except ImportError:
     import test_misc
     import test_misc_copy
     import test_misc_descriptors
+    import test_misc_isinstance
     import test_misc_setattr
     import test_misc_torch_check
 
@@ -103,6 +105,7 @@ tests = [
     test_misc.MiscTests,
     test_misc_copy.CopyTests,
     test_misc_descriptors.DescriptorTests,
+    test_misc_isinstance.IsinstanceTests,
     test_misc_setattr.SetattrTests,
     test_misc_torch_check.TorchCheckTests,
     test_namedtuples.NamedTupleTests,
