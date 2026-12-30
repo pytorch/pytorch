@@ -3085,7 +3085,7 @@ class CppVecKernel(CppKernel):
             result_size = get_result_size(dtype)
             tiling_size = get_tiling_size(dtype)
             result_declare = (
-                f"__at_align__ std::array<{DTYPE_TO_CPP[dtype]}, {tiling_size}> tmpbuf;"
+                f"__at_align__ std::array<{DTYPE_TO_CPP[dtype]}, {tiling_size}> tmpbuf{{}};"
             )
             code.writeline(result_declare)
             if store_value:
