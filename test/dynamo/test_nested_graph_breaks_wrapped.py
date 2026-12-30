@@ -21,6 +21,7 @@ try:
         test_functions_descriptors,
         test_functions_iter,
         test_functions_math,
+        test_functions_methods,
         test_functions_partial,
         test_functions_wrappers,
         test_global,
@@ -58,6 +59,7 @@ except ImportError:
     import test_functions_descriptors
     import test_functions_iter
     import test_functions_math
+    import test_functions_methods
     import test_functions_partial
     import test_functions_wrappers
     import test_global
@@ -125,6 +127,7 @@ tests = [
     test_functions_wrappers.FunctionWrapperTests,
     test_functions_iter.FunctionIterTests,
     test_functions_descriptors.FunctionDescriptorTests,
+    test_functions_methods.FunctionMethodTests,
     test_global.TestGlobals,
     test_guards.GuardTests,
     test_hooks.HooksTests,
@@ -167,6 +170,9 @@ make_nested_cls(
 NestedGraphBreaksClosureTests = test_classes["NestedGraphBreaksClosureTests"]
 NestedGraphBreaksDecoratorTests = test_classes["NestedGraphBreaksDecoratorTests"]
 NestedGraphBreaksDefaultsTests = test_classes["NestedGraphBreaksDefaultsTests"]
+NestedGraphBreaksFunctionMethodTests = test_classes[
+    "NestedGraphBreaksFunctionMethodTests"
+]
 NestedGraphBreaksFunctionTests = test_classes["NestedGraphBreaksFunctionTests"]
 NestedGraphBreaksGuardTests = test_classes["NestedGraphBreaksGuardTests"]
 NestedGraphBreaksMiscTests = test_classes["NestedGraphBreaksMiscTests"]
@@ -223,7 +229,7 @@ xfails = [
     NestedGraphBreaksTupleTests.test_list_mul_constant_tuple_nested_graph_breaks,
     # generate_pycode cannot reconstruct a GetItemSource, which is what
     # debug_force_nested_calls sources the wrapped frame's *args by
-    NestedGraphBreaksFunctionTests.test_method_vt_reconstruct_pycode_nested_graph_breaks,
+    NestedGraphBreaksFunctionMethodTests.test_method_vt_reconstruct_pycode_nested_graph_breaks,
     # bytecode codegen issues with nested graph breaks
     NestedGraphBreaksDefaultsTests.test_frozenset_reconstruction2_nested_graph_breaks,
     # correctness issues due to debug_force_nested_calls wrapping
