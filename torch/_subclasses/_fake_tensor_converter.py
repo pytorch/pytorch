@@ -87,6 +87,32 @@ def _is_plain_tensor(t: object) -> bool:
     )
 
 
+def _copy_grad_dtype_and_backend_meta(t: Tensor, out: Tensor) -> None:
+    # Propagate grad_dtype here rather than in meta_converter because
+    # meta tensors don't carry autograd metadata.
+    # Unwrap FunctionalTensor because accessing is_leaf/grad_fn on a
+    # FunctionalTensor view whose base was mutated (e.g. via set_())
+    # triggers lazy view replay through __torch_dispatch__, which
+    # errors without an active FunctionalTensorMode.
+    inner_t = (
+        torch._from_functional_tensor(t.elem)
+        if isinstance(t, torch._subclasses.functional_tensor.FunctionalTensor)
+        else t
+    )
+    if (
+        inner_t.requires_grad
+        and inner_t.is_leaf
+        and inner_t.grad_dtype != inner_t.dtype
+        and out.is_leaf
+    ):
+        out.grad_dtype = inner_t.grad_dtype
+
+    # Propagate backend-specific metadata (e.g. PrivateUse1 BackendMeta) from
+    # the (unwrapped) real tensor onto the fake tensor. for_fake lets the
+    # backend drop data that is invalid on a fake; a no-op when there is none.
+    torch._utils.copy_backend_meta(inner_t, out, for_fake=True)
+
+
 # Similar to `MetaConverter`, this is a class for converting
 # multiple tensors into fake tensors which share the same view/storage
 # structure. Like `MetaConverter`, it uses `WeakIdRef` to
@@ -329,30 +355,29 @@ class FakeTensorConverter:
             if t.is_mkldnn:
                 maybe_set_fake_dispatch_keys(out, torch._C._dispatch_keys(t))
 
-            # Propagate grad_dtype here rather than in meta_converter because
-            # meta tensors don't carry autograd metadata.
-            # Unwrap FunctionalTensor because accessing is_leaf/grad_fn on a
-            # FunctionalTensor view whose base was mutated (e.g. via set_())
-            # triggers lazy view replay through __torch_dispatch__, which
-            # errors without an active FunctionalTensorMode.
-            inner_t = (
-                torch._from_functional_tensor(t.elem)
-                if isinstance(t, torch._subclasses.functional_tensor.FunctionalTensor)
-                else t
-            )
-            if (
-                inner_t.requires_grad
-                and inner_t.is_leaf
-                and inner_t.grad_dtype != inner_t.dtype
-                and out.is_leaf
-            ):
-                out.grad_dtype = inner_t.grad_dtype
+            _copy_grad_dtype_and_backend_meta(t, out)
 
-            # Propagate backend-specific metadata (e.g. PrivateUse1 BackendMeta) from
-            # the (unwrapped) real tensor onto the fake tensor. for_fake lets the
-            # backend drop data that is invalid on a fake; a no-op when there is none.
-            torch._utils.copy_backend_meta(inner_t, out, for_fake=True)
+        self._maybe_memoize_item(fake_mode, t, out, shape_env, source, symbolic_context)
+        if make_constant:
+            if cpp_fakes:
+                # The C++ mode records the constant's storage aliases itself.
+                torch._C._set_fake_constant(out, constant)
+            else:
+                self.add_constant_storage_mapping(cast(FakeTensor, out))
+        # NB: meta_converter set the memo
+        return out
 
+    # Memoizes item() of a real 0-d CPU tensor on its fake: the value itself for
+    # plain FakeTensorMode use, or a fresh symbol when the tensor has a source.
+    def _maybe_memoize_item(
+        self,
+        fake_mode: FakeTensorMode | CppFakeTensorMode,
+        t: Tensor,
+        out: Tensor,
+        shape_env: ShapeEnv | None,
+        source: Source | None,
+        symbolic_context: SymbolicContext | None,
+    ) -> None:
         from torch._dynamo.source import RandomValueSource
 
         value = None
@@ -451,14 +476,6 @@ class FakeTensorConverter:
                                 source=item_source,
                             ),
                         )
-        if make_constant:
-            if cpp_fakes:
-                # The C++ mode records the constant's storage aliases itself.
-                torch._C._set_fake_constant(out, constant)
-            else:
-                self.add_constant_storage_mapping(cast(FakeTensor, out))
-        # NB: meta_converter set the memo
-        return out
 
     # If you specify the device, it MUST be a meta tensor that is not fake.
     @overload
