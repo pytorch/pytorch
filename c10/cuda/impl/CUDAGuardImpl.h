@@ -7,7 +7,6 @@
 #include <c10/util/Exception.h>
 #include <c10/util/ScopeExit.h>
 
-#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAStream.h>
@@ -264,10 +263,7 @@ struct C10_CUDA_API CUDAGuardImpl final
   }
 
   void recordDataPtrOnStream(const c10::DataPtr& data_ptr, const Stream& stream)
-      const override {
-    CUDAStream cuda_stream{stream};
-    CUDACachingAllocator::recordStream(data_ptr, cuda_stream);
-  }
+      const override;
 
   double elapsedTime(void* event1, void* event2, const DeviceIndex device_index)
       const override {
