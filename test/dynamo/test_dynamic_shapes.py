@@ -23,6 +23,7 @@ try:
         test_misc,
         test_misc_copy,
         test_misc_descriptors,
+        test_misc_dynamic_sources,
         test_misc_isinstance,
         test_misc_mark_dynamic,
         test_misc_setattr,
@@ -49,6 +50,7 @@ except ImportError:
     import test_misc
     import test_misc_copy
     import test_misc_descriptors
+    import test_misc_dynamic_sources
     import test_misc_isinstance
     import test_misc_mark_dynamic
     import test_misc_setattr
@@ -107,6 +109,7 @@ tests = [
     test_misc.MiscTests,
     test_misc_copy.CopyTests,
     test_misc_descriptors.DescriptorTests,
+    test_misc_dynamic_sources.DynamicSourcesTests,
     test_misc_isinstance.IsinstanceTests,
     test_misc_mark_dynamic.MarkDynamicTests,
     test_misc_setattr.SetattrTests,
