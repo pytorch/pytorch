@@ -546,6 +546,17 @@ DOCKER_BUILDS_WORKFLOW_NAME = "docker-builds"
 # `name:` (for example after a run of the workflow file failed to start), which
 # prefixes its check names with the path.
 DOCKER_BUILDS_WORKFLOW_PATH = ".github/workflows/docker-builds.yml"
+# Workflows that merge gates look up by name. Mandatory checks match by
+# substring, so a path is only safe to map when its `name:` satisfies no other
+# workflow's check: "BC Lint" (lint-bc.yml) would pass for "Lint".
+WORKFLOW_PATH_TO_NAME = {
+    ".github/workflows/lint.yml": "Lint",
+    ".github/workflows/pull.yml": "pull",
+    ".github/workflows/inductor.yml": "inductor",
+    ".github/workflows/slow.yml": "slow",
+    ".github/workflows/greenlight-config-check.yml": "greenlight-config-check",
+    DOCKER_BUILDS_WORKFLOW_PATH: DOCKER_BUILDS_WORKFLOW_NAME,
+}
 
 
 def iter_issue_timeline_until_comment(
@@ -652,11 +663,15 @@ def gh_get_team_members(org: str, name: str) -> list[str]:
     return rc
 
 
+def normalize_workflow_name(name: str) -> str:
+    return WORKFLOW_PATH_TO_NAME.get(name, name)
+
+
 def get_check_run_name_prefix(workflow_run: Any) -> str:
     if workflow_run is None:
         return ""
     else:
-        return f"{workflow_run['workflow']['name']} / "
+        return f"{normalize_workflow_name(workflow_run['workflow']['name'])} / "
 
 
 def is_passing_status(status: str | None) -> bool:
@@ -712,7 +727,9 @@ def add_workflow_conclusions(
                 # This is the usual workflow run ID we see on GitHub
                 workflow_run_id = workflow_run["databaseId"]
                 # While this is the metadata name and ID of the workflow itself
-                workflow_name = workflow_run["workflow"]["name"]
+                workflow_name = normalize_workflow_name(
+                    workflow_run["workflow"]["name"]
+                )
                 workflow_id = workflow_run["workflow"]["databaseId"]
 
                 workflow_conclusion = node["conclusion"]
@@ -732,6 +749,8 @@ def add_workflow_conclusions(
                         url=workflow_run["url"],
                         run_id=workflow_run_id,
                     )
+                elif workflows[workflow_id].run_id > workflow_run_id:
+                    continue
                 workflow_obj = workflows[workflow_id]
 
             while checkruns is not None:

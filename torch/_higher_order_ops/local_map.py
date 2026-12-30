@@ -348,7 +348,9 @@ def create_hop_fw_bw(
 
         copy_fwd_metadata_to_bw_nodes(joint_hop_gm)
 
-        from torch._functorch._aot_autograd.graph_compile import prepare_for_partitioner
+        from torch._functorch._aot_autograd._partitioner_invoke_subgraph import (
+            prepare_for_partitioner,
+        )
         from torch._inductor.compile_fx import partition_fn
 
         # Match partitioner convention
