@@ -103,7 +103,7 @@ void validate_scaled_mm_meta_inputs(
 } // namespace
 
 // V2: Computes matrix multiply + bias while applying scaling to input and output matrices.
-// Scales are only applicable when matrices are of Float8 / Float4 type and assumed to be 1.0
+// Scales are only applicable when matrices are of Float8 / Float6 / Float4 type and assumed to be 1.0
 // by default. Shape inference + full input validation runs here in eager (before
 // TORCH_IMPL_FUNC) and during `torch.compile` tracing, so the same errors that the C++
 // kernel would otherwise raise late surface here. The output dtype defaults to `mat_a`'s
@@ -111,7 +111,7 @@ void validate_scaled_mm_meta_inputs(
 //
 // Arguments:
 //  - `mat_a`: the first operand, `torch.float8_e4m3fn[uz]`, `torch.float8_e5m2[uz]`,
-//    or `torch.float4_e2m1fn_x2`
+//    `torch.float6_e2m3fn_x4` (MXFP6, CUDA SM100 only), or `torch.float4_e2m1fn_x2`
 //  - `mat_b`: the second operand, dtype matching the constraints for `mat_a`
 //  - `scale_a`: tensor list with the inverse scale(s) of `mat_a`; shape/strides/dtype depend
 //    on the scaling scheme and may include 1 (single-level) or 2 (two-level NVFP4) entries
@@ -158,6 +158,14 @@ TORCH_META_FUNC(_scaled_mm_v2)(
       "Bias must be size ", mat2.sym_size(1), " but got ", bias->sym_numel());
 
   const auto out_dtype_ = out_dtype.value_or(self.scalar_type());
+  TORCH_CHECK_VALUE(
+      self.scalar_type() != kFloat6_e2m3fn_x4 || out_dtype_ == kBFloat16 ||
+          out_dtype_ == kFloat,
+      "MXFP6 scaled_mm requires out_dtype to be BFloat16 or Float, got ",
+      out_dtype_);
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      self.scalar_type() != kFloat6_e2m3fn_x4 || !bias.has_value(),
+      "MXFP6 scaled_mm does not support bias");
   set_output_raw_strided(
       0,
       {self.size(0), mat2.size(1)},
@@ -188,6 +196,9 @@ TORCH_META_FUNC(_scaled_addmm)(
            (contraction_dim[0] == 1 || contraction_dim[0] == -1) &&
            (contraction_dim[1] == 0 || contraction_dim[1] == -2)),
       "torch._scaled_addmm only supports contraction_dim=(1, 0)");
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      mat1.scalar_type() != kFloat6_e2m3fn_x4,
+      "torch._scaled_addmm does not support MXFP6");
   TORCH_CHECK_VALUE(self.dim() == 2, "input must be a matrix");
   validate_scaled_mm_meta_inputs(
       mat1,
@@ -572,6 +583,9 @@ TORCH_IMPL_FUNC(_scaled_mm_cpu_v2_out)(
     IntArrayRef contraction_dim,
     bool use_fast_accum,
     const Tensor& out) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      mat_a.scalar_type() != kFloat6_e2m3fn_x4,
+      "MXFP6 scaled_mm requires an NVIDIA CUDA device");
   // Materialize the scale lists so the existing acceptance helpers (which
   // take ArrayRef<Tensor>) work unchanged.
   std::vector<Tensor> scale_a(scale_a_list.begin(), scale_a_list.end());
