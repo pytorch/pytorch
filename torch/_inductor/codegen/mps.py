@@ -485,12 +485,12 @@ class MetalOverrides(OpOverrides):
 
     @staticmethod
     def floordiv(a: CSEVariable, b: CSEVariable) -> str:
-        int_max = torch.iinfo(torch.int32).max
-        # After promotion, a and b share a dtype, so checking a for int64 is enough.
+        # Require a literal divisor. Inferred bounds can miss rounding in computed values.
         if (
-            a.dtype == torch.int64
-            and a.bounds.issubset(ValueRanges(0, int_max))
-            and b.bounds.issubset(ValueRanges(1, int_max))
+            V.kernel.sort_indices.get(a.name) is a
+            and b.bounds.is_singleton()
+            and 0 < b.bounds.lower <= torch.iinfo(torch.int32).max
+            and V.kernel.cse.try_get(str(b.bounds.lower)) is b
         ):
             return f"long(c10::metal::floor_divide(int({a}), int({b})))"
         return f"c10::metal::floor_divide({a}, {b})"
@@ -711,6 +711,7 @@ class MetalKernel(SIMDKernel):
         super().__init__(tiling, **kwargs)
         self.headers = OrderedSet(["utils"])
         self.acc_var_ids = itertools.count()
+        self.sort_indices: dict[str, CSEVariable] = {}
         # Reductions shorter than a simdgroup run serially, in one thread per output
         rnumel = self.features.reduction_numel
         if isinstance(rnumel, sympy.Integer) and rnumel < self.simd_group_size:
@@ -725,7 +726,6 @@ class MetalKernel(SIMDKernel):
         index = self.prepare_indexing(index)
         dtype = V.graph.get_dtype(name)
         line = f"{var}[{self.index_to_str(index)}]"
-        bounds = ValueRanges.unknown()
         if dtype in LOW_PRECISION_TYPES:
             # TODO(NS): Figure out the right balance between optype casts
             # op_math_t for half-precision floats should be float32
@@ -734,7 +734,8 @@ class MetalKernel(SIMDKernel):
             cast = "c10::metal::cast_to" if dtype in FP8_METAL_NAMES else "static_cast"
             line = f"{cast}<float>({line})"
             dtype = torch.float32
-        elif dtype == torch.int64 and self.index_dtype == "int":
+        value = self.cse.generate(self.loads, line, dtype=dtype)
+        if dtype == torch.int64 and self.index_dtype == "int":
             buf = V.graph.try_get_buffer(name)
             if (
                 isinstance(buf, ir.MultiOutput)
@@ -744,8 +745,8 @@ class MetalKernel(SIMDKernel):
                 and name not in V.graph.mutated_buffers
             ):
                 # Sort indices are bounded by the length of the guarded sort output.
-                bounds = ValueRanges(0, torch.iinfo(torch.int32).max)
-        return self.cse.generate(self.loads, line, dtype=dtype, bounds=bounds)
+                self.sort_indices[value.name] = value
+        return value
 
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None

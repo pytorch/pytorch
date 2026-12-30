@@ -488,13 +488,29 @@ class MPSBasicTests(TestCase):
     def test_sort_index_floordiv(self, use_32bit):
         def fn(x):
             values, indices = x.sort()
-            return x[indices // 10], values // 10, indices // (2**32 + 1)
+            # Float32 rounds these divisors up to 2**31 before conversion to int64.
+            i = torch.arange(8, device=x.device, dtype=torch.float32)
+            divisor = (i / 8 + (2**31 - 8)).long()
+            return (
+                x[indices // 10],
+                values // 10,
+                indices // (2**32 + 1),
+                indices[:8] // divisor,
+            )
 
         x = torch.randperm(1024, device=self.device) + 2**40
         with contextlib.nullcontext() if use_32bit else force_grid_stride():
             out, (code,) = run_and_get_code(torch.compile(fn, dynamic=True), x)
         self.assertEqual(out, fn(x))
         self.assertEqual(code.count("floor_divide(int("), int(use_32bit))
+
+    def test_sort_index_floordiv_cat(self):
+        def fn(x):
+            values, indices = x.sort()
+            return torch.cat((indices // 10, values // 10))
+
+        x = torch.arange(16, device=self.device) + 2**40
+        self.assertEqual(torch.compile(fn, fullgraph=True)(x), fn(x))
 
     def test_argmax_bf16(self):
         def fn(x):
