@@ -1677,6 +1677,26 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 )
                 self.assertGreater(counters["inductor"]["cudagraph_skips"], 0)
 
+        @parametrize("graph_partition", [False, True])
+        def test_masked_scatter_backward(self, device, graph_partition):
+            def fn(x, mask, source):
+                return ((x * 2).masked_scatter(mask, source * 3) ** 2).sum()
+
+            mask = torch.zeros(2, 16, 32, dtype=torch.bool, device=device)
+            mask[:, 4:8] = True
+
+            with config.patch(graph_partition=graph_partition):
+                fn_c = torch.compile(fn, mode="reduce-overhead")
+                for _ in range(3):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    x = torch.randn(2, 16, 32, device=device, requires_grad=True)
+                    source = torch.randn(8, 32, device=device, requires_grad=True)
+                    expected = torch.autograd.grad(fn(x, mask, source), (x, source))
+                    actual = torch.autograd.grad(fn_c(x, mask, source), (x, source))
+                    self.assertEqual(actual, expected)
+
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+
         @torch._inductor.config.patch("graph_partition", True)
         def test_index_put_boolean_mutation_across_partitions(self, device):
             """
@@ -6540,6 +6560,56 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 1,
                 exactly=True,
             ).run(log_stream.getvalue())
+
+        @config.patch("graph_partition", True)
+        @config.patch("triton.cudagraph_support_input_mutation", True)
+        @config.patch(implicit_fallbacks=True)
+        @parametrize(
+            "case",
+            ("buffer", "add_first", "input", "constructor", "mutated", "mutated_tmp"),
+        )
+        def test_graph_partition_cpu_scalar_fill(self, device, case):
+            # A custom op keeps the mutation visible to the scheduler.
+            @torch.library.custom_op("mylib::inc_fill_value", mutates_args=["v"])
+            def inc(v: torch.Tensor) -> None:
+                v.add_(1)
+
+            @inc.register_fake
+            def _(v):
+                return None
+
+            class Mod(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.register_buffer("value", torch.tensor(3.0))
+
+                def forward(self, x, scalar):
+                    v = scalar if case == "input" else self.value
+                    if case in ("constructor", "mutated_tmp"):
+                        v = torch.arange(4, dtype=torch.float32, device="cpu").sum()
+                        if case == "mutated_tmp":
+                            v = v + self.value
+                    if case in ("mutated", "mutated_tmp"):
+                        inc(v)
+                    y = x + v if case == "add_first" else None
+                    b = torch.full((16,), v, dtype=torch.float16, device=device)
+                    return (y, b) if y is not None else b + v
+
+            mod, ref = Mod(), Mod()
+            compiled = torch.compile(mod, mode="reduce-overhead", fullgraph=True)
+            x = torch.ones(16, device=device)
+            scalar = torch.tensor(3.0)
+            for v in (3.0, 4.0, 5.0):  # warmup, capture, replay
+                mod.value.fill_(v)
+                ref.value.fill_(v)
+                scalar.fill_(v)
+                self.assertEqual(compiled(x, scalar), ref(x, scalar), atol=0, rtol=0)
+                self.assertEqual(mod.value, ref.value)
+
+            if case == "add_first":
+                # The fill broadcast can still replay when the add runs outside capture.
+                self.assertEqual(self.get_manager().new_graph_id().id, 2)
+                self.assertIs(self.get_manager().path_state, ExecutionState.EXECUTION)
 
         @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_cpu_scalar1(self, device):
