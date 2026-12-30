@@ -2645,7 +2645,6 @@ def type_attr_source(
     if type_attr is NO_SUCH_SUBOBJ:
         return None
 
-    # Guard that the instance __dict__ does not shadow a non-data descriptor.
     if (
         obj.source
         and type_has_instance_dict(py_type)
@@ -2750,13 +2749,11 @@ def _resolve_descriptor_get(
         is_data_descriptor,
     )
 
-    # source names the result of the read (obj.name), not the descriptor.
     owner_source = class_vt.source if obj is None else obj.source
     source = owner_source and AttrSource(owner_source, name)
     is_class_lookup = obj is None or issubclass(obj.python_type(), type)
 
     descr_get = inspect.getattr_static(type(type_attr), "__get__", None)
-    # The __get__ of a MethodType returns the method itself.
     if descr_get is None or isinstance(type_attr, types.MethodType):
         if is_class_lookup:
             return None
@@ -2769,7 +2766,6 @@ def _resolve_descriptor_get(
                 type_attr, source=source
             )
         fn_source = type_attr_source(tx, obj, name)
-        # A torch function mode has a source but no cls_source.
         fn_source = fn_source or (source and AttrSource(source, "__func__"))
         return build_mro_method(tx, type_attr, name, fn_source, obj)
     if is_lru_cache_wrapped_function(type_attr) and not is_class_lookup:
@@ -2839,7 +2835,6 @@ def _resolve_descriptor_get(
             descr_vt = VariableTracker.build(tx, type_attr, descr_source, realize=True)
         return descr_vt.tp_descr_get_impl(tx, obj, class_vt)
     if is_data_descriptor(type_attr):
-        # C data descriptor with no VT, e.g. a pybind property.
         value = obj.get_real_python_backed_value()
         if value is NO_SUCH_SUBOBJ:
             raise _UnhandledDescriptorError(f"unhandled {type(type_attr)} for {name}")
@@ -2872,7 +2867,6 @@ def _is_method_type(type_attr: object) -> bool:
 
 
 def _has_custom_call_method(obj: VariableTracker) -> bool:
-    # Its call_method resolves the method on the class MRO and traces it.
     if isinstance(obj, variables.UserDefinedObjectVariable):
         return False
     for cls in type(obj).__mro__:
@@ -2896,29 +2890,15 @@ def object_generic_getattr(
 
     type_attr = mro_lookup(obj.python_type(), name)
 
-    if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
-        result = _resolve_descriptor_get(tx, type_attr, obj, None, name)
-        if result is None:
-            raise _UnhandledDescriptorError(
-                f"unhandled data descriptor {type(type_attr)} for {name}"
-            )
-        return result
-
-    result = obj.lookup_instance_dict(tx, name)
-    if result is not None:
-        return result
+    if not is_data_descriptor(type_attr):
+        result = obj.lookup_instance_dict(tx, name)
+        if result is not None:
+            return result
 
     if type_attr is not NO_SUCH_SUBOBJ:
-        # Keep the custom tracing logic of a VT that overrides call_method. A
-        # tp_methods entry also wins over a method that Dynamo disabled, e.g.
-        # Optimizer._init_group.
-        is_method = _is_method_type(type_attr)
-        if obj.lookup_tp_method(name) is not None:
-            disabled = getattr(type_attr, "_torchdynamo_disable", False)
-            use_call_method = is_method or disabled
-        else:
-            use_call_method = is_method and _has_custom_call_method(obj)
-        if use_call_method:
+        if _is_method_type(type_attr) and (
+            obj.lookup_tp_method(name) is not None or _has_custom_call_method(obj)
+        ):
             source = obj.source and AttrSource(obj.source, name)
             return variables.CallMethodVariable(obj, name, source=source)
 
@@ -2929,21 +2909,16 @@ def object_generic_getattr(
             )
         return result
 
-    if not isinstance(obj, variables.UserDefinedObjectVariable):
-        # Not a user __getattr__: a VT that raises its own AttributeError.
-        result = obj.call_getattr_fallback(tx, name)
-        if result is not None:
-            return result
-        # The miss is real only if nothing else could provide the attribute.
-        py_type = obj.python_type()
-        if (
-            type_has_instance_dict(py_type)
-            or py_type.__getattribute__ not in _safe_c_slots()
-            or mro_lookup(py_type, "__getattr__") is not NO_SUCH_SUBOBJ
-        ):
-            raise _UnhandledDescriptorError(
-                f"object_generic_getattr: '{py_type.__name__}' has no attribute '{name}'"
-            )
+    obj.call_getattr_fallback(tx, name)
+    py_type = obj.python_type()
+    if (
+        type_has_instance_dict(py_type)
+        or py_type.__getattribute__ not in _safe_c_slots()
+        or mro_lookup(py_type, "__getattr__") is not NO_SUCH_SUBOBJ
+    ):
+        raise _UnhandledDescriptorError(
+            f"object_generic_getattr: '{py_type.__name__}' has no attribute '{name}'"
+        )
     raise_observed_exception(
         AttributeError,
         tx,
@@ -2968,7 +2943,6 @@ def generic_getattr(
     if obj.is_tensor() and name == "_grad":
         name = "grad"
 
-    # Pending attribute mutations. A user object checks them itself.
     if not isinstance(
         obj, variables.UserDefinedObjectVariable
     ) and tx.output.side_effects.has_pending_mutation_of_attr(obj, name):

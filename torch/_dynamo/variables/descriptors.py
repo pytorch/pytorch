@@ -1660,14 +1660,12 @@ class TupleGetterVariable(VariableTracker):
         if obj is None:
             return self
         _, (idx, _) = self.descriptor.__reduce__()
-        # PyTuple_Check
         if not isinstance(obj, variables.TupleVariable):
             raise_type_error(
                 tx,
                 f"descriptor for index '{idx}' for tuple subclasses "
                 f"doesn't apply to '{obj.python_type_name()}' object",
             )
-        # The tuple slot itself: a subclass's __getitem__ does not run.
         index = ConstantVariable.create(idx)
         return variables.TupleVariable.sq_item_impl(obj, tx, index)
 

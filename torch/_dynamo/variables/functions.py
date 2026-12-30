@@ -3723,7 +3723,6 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         obj: VariableTracker | None,
         owner: VariableTracker,
     ) -> VariableTracker:
-        # func_descr_get and lru_cache_descr_get both call PyMethod_New.
         if obj is None:
             return self
         return WrapperUserMethodVariable.create(self, obj)

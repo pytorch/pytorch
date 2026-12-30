@@ -2298,11 +2298,9 @@ class VariableTracker(metaclass=VariableTrackerMeta):
     def call_getattr_fallback(
         self, tx: InstructionTranslatorBase, name: str
     ) -> VariableTracker | None:
-        """Call __getattr__ fallback (step 6 of GenericGetAttr).
+        """Hook for an attribute that object_generic_getattr did not find.
 
-        Returns a VT if the type defines __getattr__ and it succeeds,
-        None otherwise.  The base returns None (most types have no
-        __getattr__).  UDOV overrides to walk the MRO for __getattr__.
+        A VT that knows that the attribute does not exist raises AttributeError.
         """
         return None
 

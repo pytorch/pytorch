@@ -75,6 +75,7 @@ from ..utils import (
     set_example_value,
     unpatched_nn_module_call,
     unpatched_nn_module_call_impl,
+    unpatched_nn_module_getattr,
 )
 from .base import Method, typestr, ValueMutationNew, VariableTracker
 from .functions import invoke_and_store_as_constant
@@ -1737,6 +1738,29 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             # noqa: RVT001
             return variables.NNModuleHooksDictVariable(result, source=hooks_dict_source)
         return super().tp_getattro_impl(tx, name)
+
+    def _call_user_getattr(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
+        getattr_fn = self._check_for_getattr()
+        if (
+            getattr_fn is unpatched_nn_module_getattr
+            and istype(self.value._parameters, dict)
+            and istype(self.value._buffers, dict)
+            and istype(self.value._modules, dict)
+        ):
+            out = self.manually_trace_nn_module_getattr(tx, name)
+        else:
+            out = super()._call_user_getattr(tx, name)
+
+        if (
+            self.source
+            and getattr_fn is torch.nn.Module.__getattr__
+            and isinstance(out, (UnspecializedNNModuleVariable, NNModuleVariable))
+        ):
+            source = AttrSource(self.get_nn_module_stack_source(), name)
+            out.set_nn_module_stack_source(source)
+        return out
 
     def manually_trace_nn_module_getattr(
         self, tx: "InstructionTranslatorBase", name: str
