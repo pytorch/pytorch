@@ -1061,8 +1061,7 @@ std::vector<at::Tensor> Reducer::get_variables_for_bucket(
 
   if (has_rebuilt_bucket_) {
     TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
-        cached_variables_for_bucket_.find(bucket_index) ==
-        cached_variables_for_bucket_.end());
+        !cached_variables_for_bucket_.contains(bucket_index));
     cached_variables_for_bucket_.insert(
         {bucket_index, std::move(variables_for_bucket)});
     return cached_variables_for_bucket_[bucket_index];

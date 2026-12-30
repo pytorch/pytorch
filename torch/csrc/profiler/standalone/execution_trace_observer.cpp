@@ -623,8 +623,7 @@ static void handleKernelBackendInfo(
 
       // get stream information
       TORCH_INTERNAL_ASSERT(
-          kwinputs.find("stream") != kwinputs.end(),
-          "stream is missing in triton kernel");
+          kwinputs.contains("stream"), "stream is missing in triton kernel");
       fc.inputValues.emplace_back(
           std::to_string(kwinputs.at("stream").toInt()));
       fc.inputTypes.emplace_back("\"Int\"");

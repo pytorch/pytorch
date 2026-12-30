@@ -234,7 +234,7 @@ class TunableOp {
           if (wildcard != ResultEntry::Null() &&
               wildcard != ResultEntry::Default() &&
               DonorIsUsable(wildcard, params)) {
-            borrowed = wildcard;
+            borrowed = std::move(wildcard);
           }
         }
       }
