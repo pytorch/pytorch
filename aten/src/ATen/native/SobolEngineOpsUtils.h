@@ -27,12 +27,6 @@ inline int64_t rightmost_zero(const int64_t n) {
   return i;
 }
 
-/// Function to get a subsequence of bits in the representation of an integer starting from
-/// `pos` and of length `length`
-inline int64_t bitsubseq(const int64_t n, const int64_t pos, const int64_t length) {
-  return (n >> pos) & ((1 << length) - 1);
-}
-
 /// Function to perform the inner product between a batched square matrix and a power of 2 vector
 inline at::Tensor cdot_pow2(const at::Tensor& bmat) {
   at::Tensor inter = at::arange(bmat.size(-1) - 1, -1, -1, bmat.options());
