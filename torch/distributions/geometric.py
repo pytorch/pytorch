@@ -10,7 +10,7 @@ from torch.distributions.utils import (
     logits_to_probs,
     probs_to_logits,
 )
-from torch.nn.functional import binary_cross_entropy_with_logits
+from torch.nn.functional import binary_cross_entropy_with_logits, logsigmoid
 from torch.types import _Number, Number
 
 
@@ -65,6 +65,7 @@ class Geometric(Distribution):
                 raise AssertionError("logits is unexpectedly None")
             # pyrefly: ignore [read-only]
             (self.logits,) = broadcast_all(logits)
+        self._param = self.probs if probs is not None else self.logits
         probs_or_logits = probs if probs is not None else logits
         if isinstance(probs_or_logits, _Number):
             batch_shape = torch.Size()
@@ -89,10 +90,12 @@ class Geometric(Distribution):
     def expand(self, batch_shape, _instance=None):
         new = self._get_checked_instance(Geometric, _instance)
         batch_shape = torch.Size(batch_shape)
+        is_logits = self._param is self.__dict__.get("logits")
         if "probs" in self.__dict__:
             new.probs = self.probs.expand(batch_shape)
         if "logits" in self.__dict__:
             new.logits = self.logits.expand(batch_shape)
+        new._param = new.logits if is_logits else new.probs
         super(Geometric, new).__init__(batch_shape, validate_args=False)
         new._validate_args = self._validate_args
         return new
@@ -132,6 +135,10 @@ class Geometric(Distribution):
     def log_prob(self, value):
         if self._validate_args:
             self._validate_sample(value)
+        if self._param is self.__dict__.get("logits"):
+            value, logits = broadcast_all(value, self.logits)
+            log_p = logsigmoid(logits)
+            return torch.where(value == 0, log_p, log_p + value * logsigmoid(-logits))
         value, probs = broadcast_all(value, self.probs)
         probs = probs.clone(memory_format=torch.contiguous_format)
         probs[(probs == 1) & (value == 0)] = 0
