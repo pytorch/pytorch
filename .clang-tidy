@@ -1,6 +1,6 @@
 ---
 # NOTE there must be no spaces before the '-', so put the comma last.
-# TODO: enable modernize-use-{ranges,constraints,designated-initializers}. C++20 is
+# TODO: enable modernize-use-{ranges,constraints}. C++20 is
 # available, but existing code needs cleanup first.
 # The check bugprone-unchecked-optional-access is also turned on.
 # Note that it can cause clang-tidy to hang randomly. The tracking issue
@@ -67,7 +67,6 @@ modernize-*,
 -modernize-return-braced-init-list,
 -modernize-use-auto,
 -modernize-use-constraints,
--modernize-use-designated-initializers,
 -modernize-use-integer-sign-comparison,
 -modernize-use-nodiscard,
 -modernize-use-ranges,

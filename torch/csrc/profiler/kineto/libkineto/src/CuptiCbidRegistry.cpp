@@ -35,8 +35,9 @@ void CuptiCbidRegistry::registerCbid(
     uint32_t cbid,
     bool requiresFlowCorrelation,
     bool isBlocklisted) {
-  getMapForDomain(domain)[cbid] =
-      CbidProperties{requiresFlowCorrelation, isBlocklisted};
+  getMapForDomain(domain)[cbid] = CbidProperties{
+      .requiresFlowCorrelation = requiresFlowCorrelation,
+      .isBlocklisted = isBlocklisted};
 }
 
 void CuptiCbidRegistry::registerCbidRange(
@@ -47,7 +48,11 @@ void CuptiCbidRegistry::registerCbidRange(
     bool isBlocklisted) {
   cbidRanges_.emplace_back(
       domain,
-      CbidRange{startCbid, endCbid, requiresFlowCorrelation, isBlocklisted});
+      CbidRange{
+          .startCbid = startCbid,
+          .endCbid = endCbid,
+          .requiresFlowCorrelation = requiresFlowCorrelation,
+          .isBlocklisted = isBlocklisted});
 }
 
 CuptiCbidRegistry::CuptiCbidRegistry() {

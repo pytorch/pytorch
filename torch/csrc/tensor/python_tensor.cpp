@@ -152,25 +152,52 @@ static PyObject* Tensor_is_sparse_csr(PyTensorType* self, void* /*unused*/) {
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables,modernize-avoid-c-arrays)
 static struct PyMethodDef metaclass_methods[] = {
-    {"__instancecheck__", Tensor_instancecheck, METH_O, nullptr},
-    {nullptr}};
+    {.ml_name = "__instancecheck__",
+     .ml_meth = Tensor_instancecheck,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr}};
 
 typedef PyObject* (*getter)(PyObject*, void*);
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables,modernize-avoid-c-arrays)
 static struct PyGetSetDef metaclass_properties[] = {
-    {"dtype", (getter)Tensor_dtype, nullptr, nullptr, nullptr},
-    {"layout", (getter)Tensor_layout, nullptr, nullptr, nullptr},
-    {"is_cuda", (getter)Tensor_is_cuda, nullptr, nullptr, nullptr},
-    {"is_xpu", (getter)Tensor_is_xpu, nullptr, nullptr, nullptr},
-    {"is_sparse", (getter)Tensor_is_sparse, nullptr, nullptr, nullptr},
-    {"is_sparse_csr", (getter)Tensor_is_sparse_csr, nullptr, nullptr, nullptr},
-    {nullptr}};
+    {.name = "dtype",
+     .get = (getter)Tensor_dtype,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "layout",
+     .get = (getter)Tensor_layout,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_cuda",
+     .get = (getter)Tensor_is_cuda,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_xpu",
+     .get = (getter)Tensor_is_xpu,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_sparse",
+     .get = (getter)Tensor_is_sparse,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_sparse_csr",
+     .get = (getter)Tensor_is_sparse_csr,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 static PyTypeObject metaclass = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch.tensortype", /* tp_name */
-    sizeof(PyTypeObject) /* tp_basicsize */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch.tensortype", /* tp_name */
+    .tp_basicsize = sizeof(PyTypeObject) /* tp_basicsize */
 };
 
 static void py_initialize_metaclass(PyTypeObject& metaclass) {
@@ -183,9 +210,9 @@ static void py_initialize_metaclass(PyTypeObject& metaclass) {
 }
 
 static PyTypeObject tensor_type_prototype = {
-    PyVarObject_HEAD_INIT(&metaclass, 0)
-    nullptr, /* tp_name */
-    sizeof(PyTensorType) /* tp_basicsize */
+    .ob_base =PyVarObject_HEAD_INIT(&metaclass, 0)
+    .tp_name = nullptr, /* tp_name */
+    .tp_basicsize = sizeof(PyTensorType) /* tp_basicsize */
 };
 
 static void py_initialize_tensor_type(

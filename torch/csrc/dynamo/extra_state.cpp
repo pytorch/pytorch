@@ -122,7 +122,7 @@ FrameExecStrategy get_region_exec_strategy(
   if (isolate_recompiles_id < 0) {
     return extra_state->strategy;
   }
-  FrameExecStrategy result{DEFAULT, DEFAULT};
+  FrameExecStrategy result{.cur_action = DEFAULT, .recursive_action = DEFAULT};
   auto it = extra_state->region_strategy_map.find(isolate_recompiles_id);
   if (it != extra_state->region_strategy_map.end()) {
     result = it->second;
@@ -394,8 +394,10 @@ CacheSnapshot snapshot_cache(
     return snapshot;
   }
   for (const PrecompileEntry& entry : extra_state->precompile_entries) {
-    snapshot.precompile_entries.push_back(
-        PrecompileCandidate{entry.guard_manager, entry.code, entry.root_mgr});
+    snapshot.precompile_entries.push_back(PrecompileCandidate{
+        .guard_manager = entry.guard_manager,
+        .code = entry.code,
+        .root_mgr = entry.root_mgr});
   }
   for_each_bucket(
       extra_state,
@@ -533,7 +535,7 @@ CacheLookupResult record_compile_result(
     FrameExecStrategy new_strategy,
     PyObject* guarded_code,
     PyObject* backend) {
-  CacheLookupResult result{py::none(), ""};
+  CacheLookupResult result{.code = py::none(), .trace_annotation = ""};
   // Built outside the critical section, since reading guarded_code and
   // setting attributes run Python, then spliced in, which does not.
   std::list<CacheEntry> pending;

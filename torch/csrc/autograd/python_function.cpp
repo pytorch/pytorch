@@ -2257,156 +2257,179 @@ PyObject* getRequiresGrad(PyObject* obj, void* _unused) {
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
 static struct PyGetSetDef THPFunction_properties[] = {
-    {"saved_tensors",
-     (getter)THPFunction_saved_tensors,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"saved_variables",
-     (getter)THPFunction_saved_variables,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"_raw_saved_tensors",
-     (getter)THPFunction_raw_saved_tensors,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"next_functions",
-     (getter)THPFunction_next_functions,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"to_save",
-     &getObject<&THPFunction::to_save>,
-     &setObject<&THPFunction::to_save>,
-     nullptr,
-     nullptr},
-    {"non_differentiable",
-     &getObject<&THPFunction::non_differentiable>,
-     &setObject<&THPFunction::non_differentiable>,
-     nullptr,
-     nullptr},
-    {"dirty_tensors",
-     &getObject<&THPFunction::dirty_tensors>,
-     &setObject<&THPFunction::dirty_tensors>,
-     nullptr,
-     nullptr},
-    {"output_grad_dtypes",
-     &getObject<&THPFunction::output_grad_dtypes>,
-     &setObject<&THPFunction::output_grad_dtypes>,
-     nullptr,
-     nullptr},
-    {"saved_for_forward",
-     &getObject<&THPFunction::saved_for_forward>,
-     &setObject<&THPFunction::saved_for_forward>,
-     nullptr,
-     nullptr},
-    {"needs_input_grad",
-     &getNeedsInputGrad,
-     &setNeedsInputGrad,
-     nullptr,
-     nullptr},
-    {"requires_grad", getRequiresGrad, nullptr, nullptr, nullptr},
-    {"metadata", (getter)THPFunction_metadata, nullptr, nullptr, nullptr},
-    {"_input_metadata",
-     (getter)THPFunction_input_metadata,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"_input_grad_buffers",
-     (getter)THPFunction_input_grad_buffers,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"materialize_grads",
-     nullptr,
-     (setter)THPFunction_set_materialize_grads,
-     nullptr,
-     nullptr},
-    {"_is_pure_view",
-     nullptr,
-     (setter)THPFunction_set_pure_view,
-     nullptr,
-     nullptr},
-    {"_materialize_non_diff_grads",
-     (getter)THPFunction_get_materialize_non_diff_grads,
-     (setter)THPFunction_set_materialize_non_diff_grads,
-     nullptr,
-     nullptr},
-    {"_compiled_autograd_backward_state",
-     (getter)THPFunction_get_compiled_autograd_backward_state,
-     (setter)THPFunction_set_compiled_autograd_backward_state,
-     nullptr,
-     nullptr},
-    {nullptr}};
+    {.name = "saved_tensors",
+     .get = (getter)THPFunction_saved_tensors,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "saved_variables",
+     .get = (getter)THPFunction_saved_variables,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_raw_saved_tensors",
+     .get = (getter)THPFunction_raw_saved_tensors,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "next_functions",
+     .get = (getter)THPFunction_next_functions,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "to_save",
+     .get = &getObject<&THPFunction::to_save>,
+     .set = &setObject<&THPFunction::to_save>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "non_differentiable",
+     .get = &getObject<&THPFunction::non_differentiable>,
+     .set = &setObject<&THPFunction::non_differentiable>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "dirty_tensors",
+     .get = &getObject<&THPFunction::dirty_tensors>,
+     .set = &setObject<&THPFunction::dirty_tensors>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "output_grad_dtypes",
+     .get = &getObject<&THPFunction::output_grad_dtypes>,
+     .set = &setObject<&THPFunction::output_grad_dtypes>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "saved_for_forward",
+     .get = &getObject<&THPFunction::saved_for_forward>,
+     .set = &setObject<&THPFunction::saved_for_forward>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "needs_input_grad",
+     .get = &getNeedsInputGrad,
+     .set = &setNeedsInputGrad,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "requires_grad",
+     .get = getRequiresGrad,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "metadata",
+     .get = (getter)THPFunction_metadata,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_input_metadata",
+     .get = (getter)THPFunction_input_metadata,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_input_grad_buffers",
+     .get = (getter)THPFunction_input_grad_buffers,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "materialize_grads",
+     .get = nullptr,
+     .set = (setter)THPFunction_set_materialize_grads,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_is_pure_view",
+     .get = nullptr,
+     .set = (setter)THPFunction_set_pure_view,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_materialize_non_diff_grads",
+     .get = (getter)THPFunction_get_materialize_non_diff_grads,
+     .set = (setter)THPFunction_set_materialize_non_diff_grads,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_compiled_autograd_backward_state",
+     .get = (getter)THPFunction_get_compiled_autograd_backward_state,
+     .set = (setter)THPFunction_set_compiled_autograd_backward_state,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
 static struct PyMethodDef THPFunction_methods[] = {
-    {(char*)"name", THPFunction_name, METH_NOARGS, nullptr},
-    {(char*)"_sequence_nr", THPFunction_sequence_nr, METH_NOARGS, nullptr},
-    {(char*)"_set_sequence_nr", THPFunction_set_sequence_nr, METH_O, nullptr},
-    {(char*)"maybe_clear_saved_tensors",
-     THPFunction_maybe_clear_saved_tensors,
-     METH_NOARGS,
-     nullptr},
-    {(char*)"apply",
-     castPyCFunctionWithKeywords(THPFunction_apply),
-     METH_CLASS | METH_VARARGS | METH_KEYWORDS,
-     nullptr},
-    {(char*)"_register_hook_dict",
-     THPFunction__register_hook_dict,
-     METH_O,
-     nullptr},
-    {(char*)"register_hook", THPFunction_register_hook, METH_O, nullptr},
-    {(char*)"register_prehook", THPFunction_register_prehook, METH_O, nullptr},
-    {(char*)"_get_compiled_autograd_symints",
-     THPFunction_get_compiled_autograd_symints,
-     METH_NOARGS,
-     nullptr},
-    {nullptr}};
+    {.ml_name = (char*)"name",
+     .ml_meth = THPFunction_name,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"_sequence_nr",
+     .ml_meth = THPFunction_sequence_nr,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"_set_sequence_nr",
+     .ml_meth = THPFunction_set_sequence_nr,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"maybe_clear_saved_tensors",
+     .ml_meth = THPFunction_maybe_clear_saved_tensors,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"apply",
+     .ml_meth = castPyCFunctionWithKeywords(THPFunction_apply),
+     .ml_flags = METH_CLASS | METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"_register_hook_dict",
+     .ml_meth = THPFunction__register_hook_dict,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"register_hook",
+     .ml_meth = THPFunction_register_hook,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"register_prehook",
+     .ml_meth = THPFunction_register_prehook,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"_get_compiled_autograd_symints",
+     .ml_meth = THPFunction_get_compiled_autograd_symints,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr}};
 
 PyTypeObject THPFunctionType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C._FunctionBase", /* tp_name */
-    sizeof(THPFunction), /* tp_basicsize */
-    0, /* tp_itemsize */
-    (destructor)THPFunction_dealloc, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C._FunctionBase", /* tp_name */
+    .tp_basicsize = sizeof(THPFunction), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = (destructor)THPFunction_dealloc, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
     // NOLINTNEXTLINE(misc-redundant-expression)
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE |
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE |
         Py_TPFLAGS_HAVE_GC, /* tp_flags */
-    nullptr, /* tp_doc */
-    (traverseproc)THPFunction_traverse, /* tp_traverse */
-    (inquiry)THPFunction_clear, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    THPFunction_methods, /* tp_methods */
-    nullptr, /* tp_members */
-    THPFunction_properties, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    THPFunction_new /* tp_new */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = (traverseproc)THPFunction_traverse, /* tp_traverse */
+    .tp_clear = (inquiry)THPFunction_clear, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = THPFunction_methods, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = THPFunction_properties, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = THPFunction_new /* tp_new */
 };
 
 bool THPFunction_initModule(PyObject* module) {

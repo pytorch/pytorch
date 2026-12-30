@@ -27,7 +27,12 @@ struct RawTensors {
 
   void operator()(TensorMetadata& t) {
     tensors_.emplace_back(RawTensorInfo{
-        t.impl(), t.data_, t.device_, false, t.allocation_id_, t.id_});
+        .impl_ = t.impl(),
+        .storage_ = t.data_,
+        .device_ = t.device_,
+        .is_free_ = false,
+        .allocation_id_ref_ = t.allocation_id_,
+        .id_ref_ = t.id_});
   }
 
   void operator()(std::optional<TensorMetadata>& t) {
@@ -40,7 +45,12 @@ struct RawTensors {
     const StorageImplData ptr{a.ptr_};
     const auto is_free = a.alloc_size_ < 0;
     tensors_.emplace_back(RawTensorInfo{
-        NoTensorImpl, ptr, a.device(), is_free, a.allocation_id_, a.id_});
+        .impl_ = NoTensorImpl,
+        .storage_ = ptr,
+        .device_ = a.device(),
+        .is_free_ = is_free,
+        .allocation_id_ref_ = a.allocation_id_,
+        .id_ref_ = a.id_});
   }
 
   void operator()(std::vector<TensorMetadata>& t) {

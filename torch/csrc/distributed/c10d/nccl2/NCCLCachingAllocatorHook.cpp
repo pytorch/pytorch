@@ -94,7 +94,8 @@ void NCCLCachingAllocatorHook::registerMemPreHook() {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(segmentInfo.address);
     registeredMemMap_.emplace(
-        addr, MemInfo{segmentInfo.total_size, segmentInfo.device});
+        addr,
+        MemInfo{.len = segmentInfo.total_size, .device = segmentInfo.device});
   }
 }
 
@@ -112,7 +113,7 @@ void NCCLCachingAllocatorHook::regDeregMem(
     TORCH_CHECK(
         !registeredMemMap_.contains(addr),
         "Memory already registered with NCCL");
-    registeredMemMap_.emplace(addr, MemInfo{len, te.device_});
+    registeredMemMap_.emplace(addr, MemInfo{.len = len, .device = te.device_});
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
       comm->register_address(addr, len, te.mempool_);
     }

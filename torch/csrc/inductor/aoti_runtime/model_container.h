@@ -412,7 +412,8 @@ class AOTInductorModelContainer {
         extracted_constant_map_entry_names_.emplace_back(
             this->constant_original_fqn(idx));
         extracted_constant_map_entries_.push_back(
-            {extracted_constant_map_entry_names_.back().c_str(), it->second});
+            {.name = extracted_constant_map_entry_names_.back().c_str(),
+             .handle = it->second});
       }
     }
 
@@ -1051,12 +1052,13 @@ class AOTInductorModelContainer {
           return std::isdigit(c);
         })) {
       return {
-          std::nullopt,
-          "AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS must be a non-negative integer, "
-          "got \"" +
+          .value = std::nullopt,
+          .error =
+              "AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS must be a non-negative integer, "
+              "got \"" +
               value + "\""};
     }
-    return {std::stoll(value), ""};
+    return {.value = std::stoll(value), .error = ""};
   }
   const MaxGraphsEnv max_graphs_env_ = read_max_graphs_env();
 

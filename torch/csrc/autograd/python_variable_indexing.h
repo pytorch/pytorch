@@ -76,7 +76,9 @@ inline UnpackedSlice __PySlice_Unpack(PyObject* _r) {
   }
 
   return UnpackedSlice{
-      std::move(start_sym), std::move(stop_sym), std::move(step_sym)};
+      .start = std::move(start_sym),
+      .stop = std::move(stop_sym),
+      .step = std::move(step_sym)};
 }
 
 Py_ssize_t THPVariable_length(PyObject* self);

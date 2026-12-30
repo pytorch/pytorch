@@ -76,7 +76,8 @@ stricterDeterministicOverride(
   if (!b->enabled) {
     return a;
   }
-  return DeterministicAlgorithmsSetting{true, a->warn_only && b->warn_only};
+  return DeterministicAlgorithmsSetting{
+      .enabled = true, .warn_only = a->warn_only && b->warn_only};
 }
 
 TORCH_API std::optional<DeterministicAlgorithmsSetting>

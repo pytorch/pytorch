@@ -24,9 +24,9 @@ void CaptureTracker::captureBegin(const CaptureRegistration& registration) {
   capture_tree_.emplace(
       registration.capture_id,
       CaptureTreeNode{
-          registration.parent_capture_id,
-          root_capture_id,
-          registration.primary_stream});
+          .parent_capture_id = registration.parent_capture_id,
+          .root_capture_id = root_capture_id,
+          .primary_stream = registration.primary_stream});
   captureBegin();
   if (registration.parent_capture_id.has_value()) {
     reuse_stream_aliases_.emplace(
@@ -76,7 +76,9 @@ size_t CaptureTracker::captureEnd(CaptureId_t capture_id) {
 AllocationContext CaptureTracker::allocationContext(
     cudaStream_t request_stream) const {
   const auto info = c10::cuda::captureInfoMayInitCtx(request_stream);
-  AllocationContext context{info.status != CaptureStatus::None, std::nullopt};
+  AllocationContext context{
+      .is_capturing = info.status != CaptureStatus::None,
+      .tracked_capture_id = std::nullopt};
   if (info.status != CaptureStatus::Active) {
     return context;
   }

@@ -1433,8 +1433,11 @@ void aoti_torch_warn(
     const char* file,
     uint32_t line,
     const char* msg) {
-  ::c10::warn(
-      ::c10::Warning(::c10::UserWarning(), {func, file, line}, msg, false));
+  ::c10::warn(::c10::Warning(
+      ::c10::UserWarning(),
+      {.function = func, .file = file, .line = line},
+      msg,
+      false));
 }
 
 AOTITorchError aoti_torch__alloc_from_pool(

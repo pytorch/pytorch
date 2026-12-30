@@ -75,7 +75,9 @@ typedef struct VISIBILITY_HIDDEN ExtraState {
   // Frame state to detect dynamic shape dims
   py::dict frame_state;
   // Actions to apply to all frames with this code object (non-isolated)
-  FrameExecStrategy strategy{DEFAULT, DEFAULT};
+  FrameExecStrategy strategy{
+      .cur_action = DEFAULT,
+      .recursive_action = DEFAULT};
   // Per-region strategies for isolated compiles. When an isolated region
   // hits its recompile limit, only that region goes RUN_ONLY.
   std::unordered_map<int64_t, FrameExecStrategy> region_strategy_map;

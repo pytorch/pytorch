@@ -30,10 +30,10 @@ static PyObject* THPVariable_nested_tensor(
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
 static PyMethodDef nested_functions_manual[] = {
-    {"nested_tensor",
-     castPyCFunctionWithKeywords(THPVariable_nested_tensor),
-     METH_VARARGS | METH_KEYWORDS,
-     nullptr},
+    {.ml_name = "nested_tensor",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_nested_tensor),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
 };
 
 PyMethodDef* get_nested_functions_manual() {

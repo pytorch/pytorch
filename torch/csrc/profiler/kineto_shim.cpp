@@ -206,8 +206,8 @@ static_assert(
 const DeviceAndResource kineto_ids() {
 #ifdef USE_KINETO
   return {
-      /*device=*/libkineto::processId(),
-      /*resource=*/libkineto::systemThreadId()};
+      /*device=*/.device = libkineto::processId(),
+      /*resource=*/.resource = libkineto::systemThreadId()};
 #else
   return {};
 #endif // USE_KINETO

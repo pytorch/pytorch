@@ -201,112 +201,116 @@ static PyObject* clear_non_cpu_constants(PyObject* self, PyObject* unused) {
 }
 
 static std::array<PyMethodDef, 2> mode_methods = {{
-    {"clear_non_cpu_constants", clear_non_cpu_constants, METH_NOARGS, nullptr},
-    {nullptr},
+    {.ml_name = "clear_non_cpu_constants",
+     .ml_meth = clear_non_cpu_constants,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr},
 }};
 
 static PyGetSetDef mode_properties[] = {
-    {"avoid_device_init",
-     get_mode_field<&c10::FakeTensorMode::avoid_device_init_>,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"_creation_traceback",
-     get_mode_pyobject<&c10::FakeTensorMode::creation_traceback_>,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"static_shapes",
-     get_mode_field<&c10::FakeTensorMode::static_shapes_>,
-     set_mode_field<&c10::FakeTensorMode::static_shapes_>,
-     nullptr,
-     nullptr},
-    {"allow_meta",
-     get_mode_field<&c10::FakeTensorMode::allow_meta_>,
-     set_mode_field<&c10::FakeTensorMode::allow_meta_>,
-     nullptr,
-     nullptr},
-    {"_allow_unsafe_data_ptr_access",
-     get_mode_field<&c10::FakeTensorMode::allow_unsafe_data_ptr_access_>,
-     set_mode_field<&c10::FakeTensorMode::allow_unsafe_data_ptr_access_>,
-     nullptr,
-     nullptr},
-    {"allow_non_fake_inputs",
-     get_mode_field<&c10::FakeTensorMode::allow_non_fake_inputs_>,
-     set_mode_field<&c10::FakeTensorMode::allow_non_fake_inputs_>,
-     nullptr,
-     nullptr},
-    {"allow_fallback_kernels",
-     get_mode_field<&c10::FakeTensorMode::allow_fallback_kernels_>,
-     set_mode_field<&c10::FakeTensorMode::allow_fallback_kernels_>,
-     nullptr,
-     nullptr},
-    {"propagate_real_tensors",
-     get_mode_field<&c10::FakeTensorMode::propagate_real_tensors_>,
-     set_mode_field<&c10::FakeTensorMode::propagate_real_tensors_>,
-     nullptr,
-     nullptr},
-    {"epoch",
-     get_mode_field<&c10::FakeTensorMode::epoch_>,
-     set_mode_field<&c10::FakeTensorMode::epoch_>,
-     nullptr,
-     nullptr},
-    {"allow_scalar_outputs",
-     get_mode_field<&c10::FakeTensorMode::allow_scalar_outputs_>,
-     set_mode_field<&c10::FakeTensorMode::allow_scalar_outputs_>,
-     nullptr,
-     nullptr},
-    {"fake_tensor_converter",
-     get_mode_pyobject<&c10::FakeTensorMode::fake_tensor_converter_>,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"shape_env",
-     get_mode_pyobject<&c10::FakeTensorMode::shape_env_>,
-     nullptr,
-     nullptr,
-     nullptr},
-    {nullptr}};
+    {.name = "avoid_device_init",
+     .get = get_mode_field<&c10::FakeTensorMode::avoid_device_init_>,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_creation_traceback",
+     .get = get_mode_pyobject<&c10::FakeTensorMode::creation_traceback_>,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "static_shapes",
+     .get = get_mode_field<&c10::FakeTensorMode::static_shapes_>,
+     .set = set_mode_field<&c10::FakeTensorMode::static_shapes_>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "allow_meta",
+     .get = get_mode_field<&c10::FakeTensorMode::allow_meta_>,
+     .set = set_mode_field<&c10::FakeTensorMode::allow_meta_>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_allow_unsafe_data_ptr_access",
+     .get = get_mode_field<&c10::FakeTensorMode::allow_unsafe_data_ptr_access_>,
+     .set = set_mode_field<&c10::FakeTensorMode::allow_unsafe_data_ptr_access_>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "allow_non_fake_inputs",
+     .get = get_mode_field<&c10::FakeTensorMode::allow_non_fake_inputs_>,
+     .set = set_mode_field<&c10::FakeTensorMode::allow_non_fake_inputs_>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "allow_fallback_kernels",
+     .get = get_mode_field<&c10::FakeTensorMode::allow_fallback_kernels_>,
+     .set = set_mode_field<&c10::FakeTensorMode::allow_fallback_kernels_>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "propagate_real_tensors",
+     .get = get_mode_field<&c10::FakeTensorMode::propagate_real_tensors_>,
+     .set = set_mode_field<&c10::FakeTensorMode::propagate_real_tensors_>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "epoch",
+     .get = get_mode_field<&c10::FakeTensorMode::epoch_>,
+     .set = set_mode_field<&c10::FakeTensorMode::epoch_>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "allow_scalar_outputs",
+     .get = get_mode_field<&c10::FakeTensorMode::allow_scalar_outputs_>,
+     .set = set_mode_field<&c10::FakeTensorMode::allow_scalar_outputs_>,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "fake_tensor_converter",
+     .get = get_mode_pyobject<&c10::FakeTensorMode::fake_tensor_converter_>,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "shape_env",
+     .get = get_mode_pyobject<&c10::FakeTensorMode::shape_env_>,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 PyTypeObject PyCppFakeTensorModeType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C._CppFakeTensorMode", /* tp_name */
-    sizeof(PyCppFakeTensorMode), /* tp_basicsize */
-    0, /* tp_itemsize */
-    cpp_fake_tensor_mode_dealloc, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    offsetof(PyCppFakeTensorMode, weakreflist), /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    mode_methods.data(), /* tp_methods */
-    nullptr, /* tp_members */
-    mode_properties, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    cpp_fake_tensor_mode_init, /* tp_init */
-    nullptr, /* tp_alloc */
-    cpp_fake_tensor_mode_new, /* tp_new */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C._CppFakeTensorMode", /* tp_name */
+    .tp_basicsize = sizeof(PyCppFakeTensorMode), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = cpp_fake_tensor_mode_dealloc, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset =
+        offsetof(PyCppFakeTensorMode, weakreflist), /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = mode_methods.data(), /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = mode_properties, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = cpp_fake_tensor_mode_init, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = cpp_fake_tensor_mode_new, /* tp_new */
 };
 
 py::object getCppFakeTensorModePyObj(

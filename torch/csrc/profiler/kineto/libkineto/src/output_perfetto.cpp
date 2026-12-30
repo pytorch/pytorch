@@ -535,7 +535,7 @@ InternedItem intern(
   if (isNew) {
     ++nextIid;
   }
-  return {it->second, isNew};
+  return {.iid = it->second, .isNew = isNew};
 }
 
 // Named one-liners over the templated `intern` so call sites read
@@ -703,79 +703,153 @@ struct DtypeNames {
 const std::unordered_map<std::string, ScalarType>& dtypeMap() {
   static const std::unordered_map<std::string, ScalarType> kMap = [] {
     constexpr DtypeNames kDtypes[] = {
-        {"Byte", "unsigned char", ScalarType::SCALAR_TYPE_BYTE},
-        {"Char", "signed char", ScalarType::SCALAR_TYPE_CHAR},
-        {"Short", "short", ScalarType::SCALAR_TYPE_SHORT},
-        {"Int", "int", ScalarType::SCALAR_TYPE_INT},
-        {"Long", "long", ScalarType::SCALAR_TYPE_LONG},
-        {"Half", "c10::Half", ScalarType::SCALAR_TYPE_HALF},
-        {"Float", "float", ScalarType::SCALAR_TYPE_FLOAT},
-        {"Double", "double", ScalarType::SCALAR_TYPE_DOUBLE},
-        {"ComplexHalf",
-         "c10::complex<Half>",
-         ScalarType::SCALAR_TYPE_COMPLEX_HALF},
-        {"ComplexFloat",
-         "c10::complex<float>",
-         ScalarType::SCALAR_TYPE_COMPLEX_FLOAT},
-        {"ComplexDouble",
-         "c10::complex<double>",
-         ScalarType::SCALAR_TYPE_COMPLEX_DOUBLE},
-        {"Bool", "bool", ScalarType::SCALAR_TYPE_BOOL},
-        {"QInt8", "c10::qint8", ScalarType::SCALAR_TYPE_QINT8},
-        {"QUInt8", "c10::quint8", ScalarType::SCALAR_TYPE_QUINT8},
-        {"QInt32", "c10::qint32", ScalarType::SCALAR_TYPE_QINT32},
-        {"BFloat16", "c10::BFloat16", ScalarType::SCALAR_TYPE_BFLOAT16},
-        {"QUInt4x2", "c10::quint4x2", ScalarType::SCALAR_TYPE_QUINT4X2},
-        {"QUInt2x4", "c10::quint2x4", ScalarType::SCALAR_TYPE_QUINT2X4},
-        {"Bits1x8", "c10::bits1x8", ScalarType::SCALAR_TYPE_BITS1X8},
-        {"Bits2x4", "c10::bits2x4", ScalarType::SCALAR_TYPE_BITS2X4},
-        {"Bits4x2", "c10::bits4x2", ScalarType::SCALAR_TYPE_BITS4X2},
-        {"Bits8", "c10::bits8", ScalarType::SCALAR_TYPE_BITS8},
-        {"Bits16", "c10::bits16", ScalarType::SCALAR_TYPE_BITS16},
-        {"Float8_e5m2",
-         "c10::Float8_e5m2",
-         ScalarType::SCALAR_TYPE_FLOAT8_E5M2},
-        {"Float8_e4m3fn",
-         "c10::Float8_e4m3fn",
-         ScalarType::SCALAR_TYPE_FLOAT8_E4M3FN},
-        {"Float8_e5m2fnuz",
-         "c10::Float8_e5m2fnuz",
-         ScalarType::SCALAR_TYPE_FLOAT8_E5M2FNUZ},
-        {"Float8_e4m3fnuz",
-         "c10::Float8_e4m3fnuz",
-         ScalarType::SCALAR_TYPE_FLOAT8_E4M3FNUZ},
-        {"UInt16", "unsigned short", ScalarType::SCALAR_TYPE_UINT16},
-        {"UInt32", "unsigned int", ScalarType::SCALAR_TYPE_UINT32},
-        {"UInt64", "unsigned long", ScalarType::SCALAR_TYPE_UINT64},
-        {"UInt1", "c10::dummy_uint1_7_t<1>", ScalarType::SCALAR_TYPE_UINT1},
-        {"UInt2", "c10::dummy_uint1_7_t<2>", ScalarType::SCALAR_TYPE_UINT2},
-        {"UInt3", "c10::dummy_uint1_7_t<3>", ScalarType::SCALAR_TYPE_UINT3},
-        {"UInt4", "c10::dummy_uint1_7_t<4>", ScalarType::SCALAR_TYPE_UINT4},
-        {"UInt5", "c10::dummy_uint1_7_t<5>", ScalarType::SCALAR_TYPE_UINT5},
-        {"UInt6", "c10::dummy_uint1_7_t<6>", ScalarType::SCALAR_TYPE_UINT6},
-        {"UInt7", "c10::dummy_uint1_7_t<7>", ScalarType::SCALAR_TYPE_UINT7},
-        {"Int1", "c10::dummy_int1_7_t<1>", ScalarType::SCALAR_TYPE_INT1},
-        {"Int2", "c10::dummy_int1_7_t<2>", ScalarType::SCALAR_TYPE_INT2},
-        {"Int3", "c10::dummy_int1_7_t<3>", ScalarType::SCALAR_TYPE_INT3},
-        {"Int4", "c10::dummy_int1_7_t<4>", ScalarType::SCALAR_TYPE_INT4},
-        {"Int5", "c10::dummy_int1_7_t<5>", ScalarType::SCALAR_TYPE_INT5},
-        {"Int6", "c10::dummy_int1_7_t<6>", ScalarType::SCALAR_TYPE_INT6},
-        {"Int7", "c10::dummy_int1_7_t<7>", ScalarType::SCALAR_TYPE_INT7},
-        {"Float8_e8m0fnu",
-         "c10::Float8_e8m0fnu",
-         ScalarType::SCALAR_TYPE_FLOAT8_E8M0FNU},
-        {"Float4_e2m1fn_x2",
-         "c10::Float4_e2m1fn_x2",
-         ScalarType::SCALAR_TYPE_FLOAT4_E2M1FN_X2},
-        {"BComplex32",
-         "c10::complex<BFloat16>",
-         ScalarType::SCALAR_TYPE_BCOMPLEX32},
-        {"Float8_e5m3fnu",
-         "c10::Float8_e5m3fnu",
-         ScalarType::SCALAR_TYPE_FLOAT8_E5M3FNU},
-        {"Float6_e2m3fn_x4",
-         "c10::Float6_e2m3fn_x4",
-         ScalarType::SCALAR_TYPE_FLOAT6_E2M3FN_X4},
+        {.scalarType = "Byte",
+         .typeMeta = "unsigned char",
+         .value = ScalarType::SCALAR_TYPE_BYTE},
+        {.scalarType = "Char",
+         .typeMeta = "signed char",
+         .value = ScalarType::SCALAR_TYPE_CHAR},
+        {.scalarType = "Short",
+         .typeMeta = "short",
+         .value = ScalarType::SCALAR_TYPE_SHORT},
+        {.scalarType = "Int",
+         .typeMeta = "int",
+         .value = ScalarType::SCALAR_TYPE_INT},
+        {.scalarType = "Long",
+         .typeMeta = "long",
+         .value = ScalarType::SCALAR_TYPE_LONG},
+        {.scalarType = "Half",
+         .typeMeta = "c10::Half",
+         .value = ScalarType::SCALAR_TYPE_HALF},
+        {.scalarType = "Float",
+         .typeMeta = "float",
+         .value = ScalarType::SCALAR_TYPE_FLOAT},
+        {.scalarType = "Double",
+         .typeMeta = "double",
+         .value = ScalarType::SCALAR_TYPE_DOUBLE},
+        {.scalarType = "ComplexHalf",
+         .typeMeta = "c10::complex<Half>",
+         .value = ScalarType::SCALAR_TYPE_COMPLEX_HALF},
+        {.scalarType = "ComplexFloat",
+         .typeMeta = "c10::complex<float>",
+         .value = ScalarType::SCALAR_TYPE_COMPLEX_FLOAT},
+        {.scalarType = "ComplexDouble",
+         .typeMeta = "c10::complex<double>",
+         .value = ScalarType::SCALAR_TYPE_COMPLEX_DOUBLE},
+        {.scalarType = "Bool",
+         .typeMeta = "bool",
+         .value = ScalarType::SCALAR_TYPE_BOOL},
+        {.scalarType = "QInt8",
+         .typeMeta = "c10::qint8",
+         .value = ScalarType::SCALAR_TYPE_QINT8},
+        {.scalarType = "QUInt8",
+         .typeMeta = "c10::quint8",
+         .value = ScalarType::SCALAR_TYPE_QUINT8},
+        {.scalarType = "QInt32",
+         .typeMeta = "c10::qint32",
+         .value = ScalarType::SCALAR_TYPE_QINT32},
+        {.scalarType = "BFloat16",
+         .typeMeta = "c10::BFloat16",
+         .value = ScalarType::SCALAR_TYPE_BFLOAT16},
+        {.scalarType = "QUInt4x2",
+         .typeMeta = "c10::quint4x2",
+         .value = ScalarType::SCALAR_TYPE_QUINT4X2},
+        {.scalarType = "QUInt2x4",
+         .typeMeta = "c10::quint2x4",
+         .value = ScalarType::SCALAR_TYPE_QUINT2X4},
+        {.scalarType = "Bits1x8",
+         .typeMeta = "c10::bits1x8",
+         .value = ScalarType::SCALAR_TYPE_BITS1X8},
+        {.scalarType = "Bits2x4",
+         .typeMeta = "c10::bits2x4",
+         .value = ScalarType::SCALAR_TYPE_BITS2X4},
+        {.scalarType = "Bits4x2",
+         .typeMeta = "c10::bits4x2",
+         .value = ScalarType::SCALAR_TYPE_BITS4X2},
+        {.scalarType = "Bits8",
+         .typeMeta = "c10::bits8",
+         .value = ScalarType::SCALAR_TYPE_BITS8},
+        {.scalarType = "Bits16",
+         .typeMeta = "c10::bits16",
+         .value = ScalarType::SCALAR_TYPE_BITS16},
+        {.scalarType = "Float8_e5m2",
+         .typeMeta = "c10::Float8_e5m2",
+         .value = ScalarType::SCALAR_TYPE_FLOAT8_E5M2},
+        {.scalarType = "Float8_e4m3fn",
+         .typeMeta = "c10::Float8_e4m3fn",
+         .value = ScalarType::SCALAR_TYPE_FLOAT8_E4M3FN},
+        {.scalarType = "Float8_e5m2fnuz",
+         .typeMeta = "c10::Float8_e5m2fnuz",
+         .value = ScalarType::SCALAR_TYPE_FLOAT8_E5M2FNUZ},
+        {.scalarType = "Float8_e4m3fnuz",
+         .typeMeta = "c10::Float8_e4m3fnuz",
+         .value = ScalarType::SCALAR_TYPE_FLOAT8_E4M3FNUZ},
+        {.scalarType = "UInt16",
+         .typeMeta = "unsigned short",
+         .value = ScalarType::SCALAR_TYPE_UINT16},
+        {.scalarType = "UInt32",
+         .typeMeta = "unsigned int",
+         .value = ScalarType::SCALAR_TYPE_UINT32},
+        {.scalarType = "UInt64",
+         .typeMeta = "unsigned long",
+         .value = ScalarType::SCALAR_TYPE_UINT64},
+        {.scalarType = "UInt1",
+         .typeMeta = "c10::dummy_uint1_7_t<1>",
+         .value = ScalarType::SCALAR_TYPE_UINT1},
+        {.scalarType = "UInt2",
+         .typeMeta = "c10::dummy_uint1_7_t<2>",
+         .value = ScalarType::SCALAR_TYPE_UINT2},
+        {.scalarType = "UInt3",
+         .typeMeta = "c10::dummy_uint1_7_t<3>",
+         .value = ScalarType::SCALAR_TYPE_UINT3},
+        {.scalarType = "UInt4",
+         .typeMeta = "c10::dummy_uint1_7_t<4>",
+         .value = ScalarType::SCALAR_TYPE_UINT4},
+        {.scalarType = "UInt5",
+         .typeMeta = "c10::dummy_uint1_7_t<5>",
+         .value = ScalarType::SCALAR_TYPE_UINT5},
+        {.scalarType = "UInt6",
+         .typeMeta = "c10::dummy_uint1_7_t<6>",
+         .value = ScalarType::SCALAR_TYPE_UINT6},
+        {.scalarType = "UInt7",
+         .typeMeta = "c10::dummy_uint1_7_t<7>",
+         .value = ScalarType::SCALAR_TYPE_UINT7},
+        {.scalarType = "Int1",
+         .typeMeta = "c10::dummy_int1_7_t<1>",
+         .value = ScalarType::SCALAR_TYPE_INT1},
+        {.scalarType = "Int2",
+         .typeMeta = "c10::dummy_int1_7_t<2>",
+         .value = ScalarType::SCALAR_TYPE_INT2},
+        {.scalarType = "Int3",
+         .typeMeta = "c10::dummy_int1_7_t<3>",
+         .value = ScalarType::SCALAR_TYPE_INT3},
+        {.scalarType = "Int4",
+         .typeMeta = "c10::dummy_int1_7_t<4>",
+         .value = ScalarType::SCALAR_TYPE_INT4},
+        {.scalarType = "Int5",
+         .typeMeta = "c10::dummy_int1_7_t<5>",
+         .value = ScalarType::SCALAR_TYPE_INT5},
+        {.scalarType = "Int6",
+         .typeMeta = "c10::dummy_int1_7_t<6>",
+         .value = ScalarType::SCALAR_TYPE_INT6},
+        {.scalarType = "Int7",
+         .typeMeta = "c10::dummy_int1_7_t<7>",
+         .value = ScalarType::SCALAR_TYPE_INT7},
+        {.scalarType = "Float8_e8m0fnu",
+         .typeMeta = "c10::Float8_e8m0fnu",
+         .value = ScalarType::SCALAR_TYPE_FLOAT8_E8M0FNU},
+        {.scalarType = "Float4_e2m1fn_x2",
+         .typeMeta = "c10::Float4_e2m1fn_x2",
+         .value = ScalarType::SCALAR_TYPE_FLOAT4_E2M1FN_X2},
+        {.scalarType = "BComplex32",
+         .typeMeta = "c10::complex<BFloat16>",
+         .value = ScalarType::SCALAR_TYPE_BCOMPLEX32},
+        {.scalarType = "Float8_e5m3fnu",
+         .typeMeta = "c10::Float8_e5m3fnu",
+         .value = ScalarType::SCALAR_TYPE_FLOAT8_E5M3FNU},
+        {.scalarType = "Float6_e2m3fn_x4",
+         .typeMeta = "c10::Float6_e2m3fn_x4",
+         .value = ScalarType::SCALAR_TYPE_FLOAT6_E2M3FN_X4},
     };
     constexpr std::pair<std::string_view, ScalarType> kTypeMetaAliases[] = {
         {"c10::complex<c10::Half>", ScalarType::SCALAR_TYPE_COMPLEX_HALF},
@@ -1623,12 +1697,18 @@ std::vector<uint8_t> buildTracePreamble(
       bool ok{false};
     };
     std::array<ClockSpec, 6> clocks = {{
-        {CLOCK_BOOTTIME, BuiltinClock::BUILTIN_CLOCK_BOOTTIME},
-        {CLOCK_REALTIME_COARSE, BuiltinClock::BUILTIN_CLOCK_REALTIME_COARSE},
-        {CLOCK_MONOTONIC_COARSE, BuiltinClock::BUILTIN_CLOCK_MONOTONIC_COARSE},
-        {CLOCK_REALTIME, BuiltinClock::BUILTIN_CLOCK_REALTIME},
-        {CLOCK_MONOTONIC, BuiltinClock::BUILTIN_CLOCK_MONOTONIC},
-        {CLOCK_MONOTONIC_RAW, BuiltinClock::BUILTIN_CLOCK_MONOTONIC_RAW},
+        {.posixId = CLOCK_BOOTTIME,
+         .protoId = BuiltinClock::BUILTIN_CLOCK_BOOTTIME},
+        {.posixId = CLOCK_REALTIME_COARSE,
+         .protoId = BuiltinClock::BUILTIN_CLOCK_REALTIME_COARSE},
+        {.posixId = CLOCK_MONOTONIC_COARSE,
+         .protoId = BuiltinClock::BUILTIN_CLOCK_MONOTONIC_COARSE},
+        {.posixId = CLOCK_REALTIME,
+         .protoId = BuiltinClock::BUILTIN_CLOCK_REALTIME},
+        {.posixId = CLOCK_MONOTONIC,
+         .protoId = BuiltinClock::BUILTIN_CLOCK_MONOTONIC},
+        {.posixId = CLOCK_MONOTONIC_RAW,
+         .protoId = BuiltinClock::BUILTIN_CLOCK_MONOTONIC_RAW},
     }};
     for (auto& clock : clocks) {
       clock.ok = (::clock_gettime(clock.posixId, &clock.ts) == 0) &&
@@ -1755,25 +1835,30 @@ struct GpuComputeArgName {
   const char* name;
 };
 constexpr GpuComputeArgName kGpuComputeArgNames[] = {
-    {ComputeArgIid::WorkgroupSize, "workgroup_size"},
-    {ComputeArgIid::GridSize, "grid_size"},
-    {ComputeArgIid::ThreadCount, "thread_count"},
-    {ComputeArgIid::SharedMemDynamic, "shared_mem_dynamic"},
-    {ComputeArgIid::RegistersPerThread, "registers_per_thread"},
-    {ComputeArgIid::OccupancyLimitBlocks, "occupancy_limit_blocks"},
-    {ComputeArgIid::OccupancyLimitRegisters, "occupancy_limit_registers"},
-    {ComputeArgIid::OccupancyLimitSharedMem, "occupancy_limit_shared_mem"},
-    {ComputeArgIid::OccupancyLimitWarps, "occupancy_limit_warps"},
-    {ComputeArgIid::OccupancyLimitBarriers, "occupancy_limit_barriers"},
-    {ComputeArgIid::SmMaximumWarpsPerActiveCyclePct,
-     "sm__maximum_warps_per_active_cycle_pct"},
-    {ComputeArgIid::SmMaximumWarpsAvgPerActiveCycle,
-     "sm__maximum_warps_avg_per_active_cycle"},
-    {ComputeArgIid::ProcessName, "process_name"},
-    {ComputeArgIid::ProcessId, "process_id"},
-    {ComputeArgIid::Device, "device"},
-    {ComputeArgIid::Stream, "stream"},
-    {ComputeArgIid::Context, "context"},
+    {.iid = ComputeArgIid::WorkgroupSize, .name = "workgroup_size"},
+    {.iid = ComputeArgIid::GridSize, .name = "grid_size"},
+    {.iid = ComputeArgIid::ThreadCount, .name = "thread_count"},
+    {.iid = ComputeArgIid::SharedMemDynamic, .name = "shared_mem_dynamic"},
+    {.iid = ComputeArgIid::RegistersPerThread, .name = "registers_per_thread"},
+    {.iid = ComputeArgIid::OccupancyLimitBlocks,
+     .name = "occupancy_limit_blocks"},
+    {.iid = ComputeArgIid::OccupancyLimitRegisters,
+     .name = "occupancy_limit_registers"},
+    {.iid = ComputeArgIid::OccupancyLimitSharedMem,
+     .name = "occupancy_limit_shared_mem"},
+    {.iid = ComputeArgIid::OccupancyLimitWarps,
+     .name = "occupancy_limit_warps"},
+    {.iid = ComputeArgIid::OccupancyLimitBarriers,
+     .name = "occupancy_limit_barriers"},
+    {.iid = ComputeArgIid::SmMaximumWarpsPerActiveCyclePct,
+     .name = "sm__maximum_warps_per_active_cycle_pct"},
+    {.iid = ComputeArgIid::SmMaximumWarpsAvgPerActiveCycle,
+     .name = "sm__maximum_warps_avg_per_active_cycle"},
+    {.iid = ComputeArgIid::ProcessName, .name = "process_name"},
+    {.iid = ComputeArgIid::ProcessId, .name = "process_id"},
+    {.iid = ComputeArgIid::Device, .name = "device"},
+    {.iid = ComputeArgIid::Stream, .name = "stream"},
+    {.iid = ComputeArgIid::Context, .name = "context"},
 };
 
 // Append one `ExtraComputeArg` to `parent`, naming it via the
@@ -4170,15 +4255,18 @@ void PerfettoTraceLogger::emitGpuRenderStage(
   // invokes the lambda once per active session).
   KernelLaunchInfo launchInfo;
   GpuLaunchMetadataHooks launchHooks{
-      [this](std::string_view fieldName, int64_t value) {
-        return resolveCustomHwQueueName(fieldName, value);
-      },
-      [this](ActivityType type, std::string_view fieldName) {
-        return shouldDropRawJsonMetadata(type, fieldName);
-      },
-      [this](ActivityType type, std::string_view fieldName) {
-        return isKnownRawJsonMetadata(type, fieldName);
-      },
+      .resolveHwQueueName =
+          [this](std::string_view fieldName, int64_t value) {
+            return resolveCustomHwQueueName(fieldName, value);
+          },
+      .shouldDropRawJson =
+          [this](ActivityType type, std::string_view fieldName) {
+            return shouldDropRawJsonMetadata(type, fieldName);
+          },
+      .isKnownRawJson =
+          [this](ActivityType type, std::string_view fieldName) {
+            return isKnownRawJsonMetadata(type, fieldName);
+          },
   };
   GpuLaunchMetadataVisitor metadataVisitor{
       launchInfo, activity.type(), jsonFallbackFields_, launchHooks};
@@ -4203,15 +4291,19 @@ void PerfettoTraceLogger::emitGpuRenderStage(
   HwQueueKey hwQueueKey{};
   if (launchInfo.channel) {
     hwQueueKey = {
-        HwQueueKey::Kind::Channel,
-        rawDeviceId,
-        static_cast<uint64_t>(*launchInfo.channel)};
+        .kind = HwQueueKey::Kind::Channel,
+        .deviceId = rawDeviceId,
+        .id = static_cast<uint64_t>(*launchInfo.channel)};
   } else if (launchInfo.hsaQueue) {
     hwQueueKey = {
-        HwQueueKey::Kind::HsaQueue, rawDeviceId, *launchInfo.hsaQueue};
+        .kind = HwQueueKey::Kind::HsaQueue,
+        .deviceId = rawDeviceId,
+        .id = *launchInfo.hsaQueue};
   } else {
     hwQueueKey = {
-        HwQueueKey::Kind::Stream, rawDeviceId, static_cast<uint64_t>(streamId)};
+        .kind = HwQueueKey::Kind::Stream,
+        .deviceId = rawDeviceId,
+        .id = static_cast<uint64_t>(streamId)};
   }
   const bool hasLaunchHwQueueName =
       launchInfo.hwQueueName && !launchInfo.hwQueueName->empty();
@@ -4381,7 +4473,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
     // For kernel stages, intern the event name and the
     // `InternedComputeKernel` record on first sight in this sequence.
     // Both go into the same `InternedData` block opened below.
-    InternedItem nameItem{0, false};
+    InternedItem nameItem{.iid = 0, .isNew = false};
     bool needKernelInterned = false;
     if (isKernel) {
       nameItem = internEventName(*state, name);
@@ -4402,7 +4494,10 @@ void PerfettoTraceLogger::emitGpuRenderStage(
         InternedItem argName = internComputeArgName(*state, kv.key());
         needFallbackArgNames |= argName.isNew;
         fallbackArgs.push_back(
-            {argName.iid, argName.isNew, kv.key(), &kv.value()});
+            {.iid = argName.iid,
+             .isNew = argName.isNew,
+             .name = kv.key(),
+             .value = &kv.value()});
       }
     }
 

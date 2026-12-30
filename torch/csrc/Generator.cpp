@@ -323,78 +323,119 @@ static PyObject* THPGenerator_pickleSetState(PyObject* _self, PyObject* state) {
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
 static struct PyGetSetDef THPGenerator_properties[] = {
-    {"device",
-     reinterpret_cast<getter>(THPGenerator_get_device),
-     nullptr,
-     nullptr,
-     nullptr},
-    {nullptr}};
+    {.name = "device",
+     .get = reinterpret_cast<getter>(THPGenerator_get_device),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
 static PyMethodDef THPGenerator_methods[] = {
-    {"__reduce__", THPGenerator_reduce, METH_NOARGS, nullptr},
-    {"__setstate__", THPGenerator_pickleSetState, METH_O, nullptr},
-    {"get_state", THPGenerator_getState, METH_NOARGS, nullptr},
-    {"set_state", THPGenerator_setState, METH_O, nullptr},
-    {"clone_state", THPGenerator_cloneState, METH_NOARGS, nullptr},
-    {"graphsafe_get_state",
-     THPGenerator_graphSafeGetState,
-     METH_NOARGS,
-     nullptr},
-    {"graphsafe_set_state", THPGenerator_graphSafeSetState, METH_O, nullptr},
-    {"set_offset", THPGenerator_setOffset, METH_O, nullptr},
-    {"manual_seed", THPGenerator_manualSeed, METH_O, nullptr},
-    {"seed", THPGenerator_seed, METH_NOARGS, nullptr},
-    {"initial_seed", THPGenerator_initialSeed, METH_NOARGS, nullptr},
-    {"get_offset", THPGenerator_getOffset, METH_NOARGS, nullptr},
-    {"philox_state", THPGenerator_philoxState, METH_O, nullptr},
-    {nullptr}};
+    {.ml_name = "__reduce__",
+     .ml_meth = THPGenerator_reduce,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "__setstate__",
+     .ml_meth = THPGenerator_pickleSetState,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "get_state",
+     .ml_meth = THPGenerator_getState,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "set_state",
+     .ml_meth = THPGenerator_setState,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "clone_state",
+     .ml_meth = THPGenerator_cloneState,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "graphsafe_get_state",
+     .ml_meth = THPGenerator_graphSafeGetState,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "graphsafe_set_state",
+     .ml_meth = THPGenerator_graphSafeSetState,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "set_offset",
+     .ml_meth = THPGenerator_setOffset,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "manual_seed",
+     .ml_meth = THPGenerator_manualSeed,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "seed",
+     .ml_meth = THPGenerator_seed,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "initial_seed",
+     .ml_meth = THPGenerator_initialSeed,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "get_offset",
+     .ml_meth = THPGenerator_getOffset,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "philox_state",
+     .ml_meth = THPGenerator_philoxState,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr}};
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
 static struct PyMemberDef THPGenerator_members[] = {
-    {"_cdata", T_ULONGLONG, offsetof(THPGenerator, cdata), READONLY, nullptr},
-    {nullptr}};
+    {.name = "_cdata",
+     .type = T_ULONGLONG,
+     .offset = offsetof(THPGenerator, cdata),
+     .flags = READONLY,
+     .doc = nullptr},
+    {.name = nullptr}};
 
 static PyTypeObject THPGeneratorType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C.Generator", /* tp_name */
-    sizeof(THPGenerator), /* tp_basicsize */
-    0, /* tp_itemsize */
-    THPGenerator_dealloc, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C.Generator", /* tp_name */
+    .tp_basicsize = sizeof(THPGenerator), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = THPGenerator_dealloc, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
     // NOLINTNEXTLINE(misc-redundant-expression)
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    offsetof(THPGenerator, weakreflist), /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    THPGenerator_methods, /* tp_methods */
-    THPGenerator_members, /* tp_members */
-    THPGenerator_properties, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    THPGenerator_pynew, /* tp_new */
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset =
+        offsetof(THPGenerator, weakreflist), /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = THPGenerator_methods, /* tp_methods */
+    .tp_members = THPGenerator_members, /* tp_members */
+    .tp_getset = THPGenerator_properties, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = THPGenerator_pynew, /* tp_new */
 };
 
 static PyObject* THPGenerator_pySetMetaclass(
@@ -423,8 +464,11 @@ static PyObject* THPGenerator_pySetMetaclass(
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
 static PyMethodDef THPGenerator_moduleMethods[] = {
-    {"_set_generator_metaclass", THPGenerator_pySetMetaclass, METH_O, nullptr},
-    {nullptr, nullptr, 0, nullptr}};
+    {.ml_name = "_set_generator_metaclass",
+     .ml_meth = THPGenerator_pySetMetaclass,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr}};
 
 bool THPGenerator_init(PyObject* module) {
   THPGeneratorClass = reinterpret_cast<PyObject*>(&THPGeneratorType);

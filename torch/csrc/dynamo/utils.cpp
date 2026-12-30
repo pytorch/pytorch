@@ -5,10 +5,10 @@
 namespace torch::dynamo {
 
 static std::array<PyMethodDef, 1> _methods = {{
-    {nullptr,
-     nullptr,
-     0,
-     nullptr} // Sentinel value indicating the end of the array
+    {.ml_name = nullptr,
+     .ml_meth = nullptr,
+     .ml_flags = 0,
+     .ml_doc = nullptr} // Sentinel value indicating the end of the array
 }};
 
 static bool is_instancemethod(py::object obj) {
@@ -16,11 +16,11 @@ static bool is_instancemethod(py::object obj) {
 }
 
 static struct PyModuleDef _module = {
-    PyModuleDef_HEAD_INIT,
-    "torch._C._dynamo.utils",
-    "Module containing C utils",
-    -1,
-    _methods.data()};
+    .m_base = PyModuleDef_HEAD_INIT,
+    .m_name = "torch._C._dynamo.utils",
+    .m_doc = "Module containing C utils",
+    .m_size = -1,
+    .m_methods = _methods.data()};
 
 PyObject* torch_c_dynamo_utils_init() {
   auto m = PyModule_Create(&_module);

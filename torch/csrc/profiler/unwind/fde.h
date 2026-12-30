@@ -134,8 +134,10 @@ struct FDE {
       }
       return;
     }
-    state().registers.at(reg) =
-        Action{A_LOAD_CFA_OFFSET, -1, offset * data_alignment_factor_};
+    state().registers.at(reg) = Action{
+        .kind = A_LOAD_CFA_OFFSET,
+        .reg = -1,
+        .data = offset * data_alignment_factor_};
   }
 
   void restore(int64_t reg) {

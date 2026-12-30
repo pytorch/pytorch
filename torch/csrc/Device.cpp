@@ -211,71 +211,83 @@ typedef PyObject* (*getter)(PyObject*, void*);
 // NB: If you edit these properties/methods, update torch/_C/__init__.pyi.in
 
 static const std::initializer_list<PyGetSetDef> THPDevice_properties = {
-    {"type",
-     reinterpret_cast<getter>(THPDevice_type),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"index",
-     reinterpret_cast<getter>(THPDevice_index),
-     nullptr,
-     nullptr,
-     nullptr},
-    {nullptr}};
+    {.name = "type",
+     .get = reinterpret_cast<getter>(THPDevice_type),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "index",
+     .get = reinterpret_cast<getter>(THPDevice_index),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 static const std::initializer_list<PyMethodDef> THPDevice_methods = {
-    {"__reduce__", THPDevice_reduce, METH_NOARGS, nullptr},
-    {"__enter__", THPDevice_enter, METH_NOARGS, nullptr},
-    {"__exit__", THPDevice_exit, METH_VARARGS, nullptr},
-    {nullptr} /* Sentinel */
+    {.ml_name = "__reduce__",
+     .ml_meth = THPDevice_reduce,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "__enter__",
+     .ml_meth = THPDevice_enter,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "__exit__",
+     .ml_meth = THPDevice_exit,
+     .ml_flags = METH_VARARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr} /* Sentinel */
 };
 
 PyTypeObject THPDeviceType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch.device", /* tp_name */
-    sizeof(THPDevice), /* tp_basicsize */
-    0, /* tp_itemsize */
-    nullptr, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    reinterpret_cast<reprfunc>(THPDevice_repr), /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    reinterpret_cast<hashfunc>(THPDevice_hash), /* tp_hash  */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch.device", /* tp_name */
+    .tp_basicsize = sizeof(THPDevice), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = nullptr, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = reinterpret_cast<reprfunc>(THPDevice_repr), /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = reinterpret_cast<hashfunc>(THPDevice_hash), /* tp_hash  */
     // TODO: We're not sure if this is a good idea or not, because making
     // torch.device callable means that it will start returning true
     // for callable() queries, and that is unexpected.  We can always add
     // this later, so for now, don't actually implement this
     // THPDevice_call, /* tp_call */
-    nullptr, /* tp_call */
-    reinterpret_cast<reprfunc>(THPDevice_str), /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    static_cast<richcmpfunc>(THPDevice_rc), /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = reinterpret_cast<reprfunc>(THPDevice_str), /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare =
+        static_cast<richcmpfunc>(THPDevice_rc), /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
     // NOLINTBEGIN(*const-cast)
-    const_cast<PyMethodDef*>(std::data(THPDevice_methods)), /* tp_methods */
-    nullptr, /* tp_members */
-    const_cast<PyGetSetDef*>(std::data(THPDevice_properties)), /* tp_getset */
+    .tp_methods =
+        const_cast<PyMethodDef*>(std::data(THPDevice_methods)), /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = const_cast<PyGetSetDef*>(
+        std::data(THPDevice_properties)), /* tp_getset */
     // NOLINTEND(*const-cast)
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    THPDevice_pynew, /* tp_new */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = THPDevice_pynew, /* tp_new */
 };
 
 void THPDevice_init(PyObject* module) {
