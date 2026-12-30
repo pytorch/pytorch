@@ -175,6 +175,14 @@ try:
     from quantization.core.experimental.test_floatx import TestFloat8DtypeCPUOnlyCPU  # noqa: F401
 except ImportError as e:
     log.warning(e)
+try:
+    from quantization.core.experimental.test_floatx import TestPackedFloatShellOpsCPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.experimental.test_floatx import TestPackedFloatShellOpsCUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
 
 # Collect workflow test variants for every instantiated device type.
 globals().update(
