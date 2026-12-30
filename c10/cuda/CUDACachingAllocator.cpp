@@ -1748,6 +1748,8 @@ class DeviceCachingAllocator {
     C10_CUDA_CHECK(cudaGetDeviceProperties(&device_prop, id));
 
     setMemoryFraction(CUDAAllocatorConfig::per_process_memory_fraction());
+    stats.max_split_size =
+        static_cast<int64_t>(AcceleratorAllocatorConfig::max_split_size());
     context_recorder_.store(nullptr);
   }
 

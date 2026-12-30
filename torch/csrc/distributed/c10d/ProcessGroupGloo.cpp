@@ -1826,6 +1826,10 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::allgather_coalesced(
       invalidArgument, output_lists, input_list.size(), getSize());
 
   assertSameDevice(invalidArgument, input_list);
+  const auto& device = input_list[0].device();
+  if (device.type() != at::kCPU && device.type() != at::kCUDA) {
+    invalidArgument(c10::str("unsupported device type ", device.type()));
+  }
 
   // Expect i'th tensor of each list from 'output_lists' match i'th tensor
   // from 'input_list' in type and size.
@@ -2769,6 +2773,9 @@ static at::Tensor& checkSingleTensor(std::vector<at::Tensor>& tensors) {
   }
   if (tensor.is_sparse()) {
     TORCH_CHECK(false, "input tensor has to be dense");
+  }
+  if (!tensor.is_cpu() && !tensor.is_cuda()) {
+    TORCH_CHECK(false, "unsupported device type ", tensor.device().type());
   }
   return tensor;
 }
