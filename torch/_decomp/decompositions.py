@@ -2101,10 +2101,14 @@ def _fused_rms_norm_backward(
     M = prod(outer_dims)  # type: ignore[arg-type]
     from torch.fx.experimental.symbolic_shapes import guard_or_false
 
+    # The kernels return d_weight in the weight's dtype, which can differ from the
+    # input's. This decomp is also the op's meta kernel, so it must agree with them.
+    weight_dtype = weight.dtype if weight is not None else input.dtype
+
     if guard_or_false(M == 0) or guard_or_false(N == 0):
         return (
             input.new_zeros(input_shape) if output_mask[0] else None,
-            input.new_zeros(input_shape[axis:]) if output_mask[1] else None,
+            input.new_zeros(inner_dims, dtype=weight_dtype) if output_mask[1] else None,
         )
 
     rstd = _unsqueeze_to_dim(rstd, input_cast.dim())  # type: ignore[union-attr]
@@ -2133,7 +2137,7 @@ def _fused_rms_norm_backward(
 
     return (
         _maybe_cast(d_input, input.dtype),
-        _maybe_cast(d_weight, input.dtype),
+        _maybe_cast(d_weight, weight_dtype),
     )
 
 
@@ -6573,3 +6577,13 @@ def one_hot(self: Tensor, num_classes: int = -1) -> Tensor:
         self.unsqueeze(-1)
         == torch.arange(num_classes, dtype=self.dtype, device=self.device)
     ).to(torch.int64)
+
+
+@register_decomposition(aten.native_channel_shuffle)
+def native_channel_shuffle(input: Tensor, groups: int) -> Tensor:
+    # Registered in torch._decomp so static FakeTensor picks it up via
+    # is_torch_decomp_decomposition instead of falling through to C++
+    # math_channel_shuffle (contiguous) and disagreeing with AOT/Inductor on CPU.
+    import torch._refs.nn.functional as refs_F
+
+    return refs_F.channel_shuffle(input, groups)
