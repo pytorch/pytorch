@@ -54,6 +54,8 @@
 #include <ATen/ops/scalar_tensor.h>
 #endif
 
+#include <ATen/native/cuda/Mxfp4MM.h>
+
 // forward declare
 class cublasCommonArgs;
 
@@ -1457,6 +1459,18 @@ _scaled_mxfp4_mxfp4(
           const std::optional<Tensor>& bias,
           const c10::ScalarType out_dtype,
           Tensor& out) {
+#if defined(AT_CUDA_MXFP4_SM12X_ENABLED) && !defined(USE_ROCM)
+  if (mxfp4_sm12x_supported(mat_a.get_device())) {
+    TORCH_CHECK_VALUE(swizzle_a == SwizzleType::SWIZZLE_32_4_4,
+        "scale_a must be swizzled to SWIZZLE_32_4_4 format");
+    TORCH_CHECK_VALUE(swizzle_b == SwizzleType::SWIZZLE_32_4_4,
+        "scale_b must be swizzled to SWIZZLE_32_4_4 format");
+    TORCH_CHECK_VALUE(out.scalar_type() == out_dtype,
+        "expected out.scalar_type() to be ", out_dtype);
+    TORCH_CHECK_VALUE(!bias.has_value(), "MXFP4 on SM12 does not support bias");
+    return scaled_mxfp4_sm120(mat_a, mat_b, scale_a, scale_b, out);
+  }
+#endif
 #if defined(_WIN32) || (!defined(USE_ROCM) && !defined(USE_MSLK))
   TORCH_CHECK_NOT_IMPLEMENTED(false, "MXFP4 scaling supported on ROCM and CUDA+FBGEMM_GENAI only");
 #else
