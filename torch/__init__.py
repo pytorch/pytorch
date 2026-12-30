@@ -313,6 +313,9 @@ if sys.platform == "win32":
             if platform.machine() != "ARM64":
                 ctypes.CDLL("vcruntime140_1.dll")
         except OSError:
+            # The vc_redist.x64.exe URL below is intentional on ARM64: the x64
+            # redistributable installs both the ARM64 and x64 runtimes.
+            # https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist#latest-supported-redistributable-version
             print(
                 textwrap.dedent(
                     """
@@ -3487,6 +3490,14 @@ if "TORCH_CUDA_SANITIZER" in os.environ:
 # Populate magic methods on SymInt and SymFloat
 import torch.fx.experimental.sym_node
 from torch import compiler as compiler, fx as fx
+
+# torch.precompile is torch.compiler.precompile under a shorter name. The
+# sys.modules entry makes "import torch.precompile" resolve to it at runtime,
+# and torch/precompile.pyi does the same for type checkers.
+from torch.compiler import precompile as precompile
+
+
+sys.modules["torch.precompile"] = precompile
 
 
 class _TritonLibrary:
