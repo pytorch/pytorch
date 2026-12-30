@@ -30,6 +30,7 @@ from torch.testing._internal.common_device_type import (
     E4M3_MAX_POS,
     e4m3_type,
     instantiate_device_type_tests,
+    IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED,
     largeTensorTest,
     preserves_device_selection,
     requires_capabilities,
@@ -1898,9 +1899,12 @@ class TestGetSplitKDeviceRouting(common_utils.TestCase):
 class TestFlexDecodingLargeKV(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @unittest.skipIf(
+        not IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED or torch.version.hip,
+        "requires CUDA",
+    )
     @requires_capabilities(Capability.attention.flex_attention)
     @unittest.skip("OOMs in CI")
-    @skipCUDAIf(torch.version.hip is not None, "Not supported on ROCm/HIP")
     @largeTensorTest("16GB", inductor=True)
     def test_large_kv_decode_int64_pointer_math(self, device):
         H, D = 1, 128
