@@ -4,24 +4,22 @@ import inspect
 import logging
 import os
 import warnings
-from typing import Any, cast, TYPE_CHECKING
+from typing import Any, cast
 from typing_extensions import deprecated
 
 import torch
 import torch.distributed as dist
 from torch.distributed.checkpoint.default_planner import _EmptyStateDictLoadPlanner
 from torch.distributed.checkpoint.logger import _dcp_method_logger
+from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.stateful import Stateful
 
 from ._storage_utils import _storage_setup
 from .default_planner import DefaultLoadPlanner
 from .planner import LoadPlan, LoadPlanner
 from .storage import StorageReader
-from .utils import _api_bc_check, _DistWrapper, _profile
+from .utils import _api_bc_check, _DistWrapper, _normalize_generation_id, _profile
 
-
-if TYPE_CHECKING:
-    from torch.distributed.checkpoint.metadata import Metadata
 
 __all__ = ["load_state_dict", "load"]
 
@@ -65,6 +63,7 @@ def load(
     planner: LoadPlanner | None = None,
     process_group: dist.ProcessGroup | None = None,
     no_dist: bool = False,
+    generation_id: str | int | None = None,
 ) -> None:
     """
     Load a checkpoint into a distributed state dict in SPMD style.
@@ -124,6 +123,14 @@ def load(
             (Default: ``None``)
         no_dist (bool): If ``True``, this function will assume the intent is to load
             a checkpoint without using cross-rank synchronization. (Default: ``False``)
+        generation_id (Optional[Union[str, int]]):
+            Optional expected generation identifier recorded in checkpoint metadata
+            when saving (e.g., step number or monotonically increasing token). When
+            loading per-rank checkpoints saved with ``use_collectives=False``, DCP
+            verifies across all ranks that every rank's metadata agrees on the same
+            ``generation_id`` (and matches this expected value when provided) before
+            mutating ``state_dict``. Raises ``CheckpointException`` on mismatch.
+            (Default: ``None``)
     Returns:
         None.
 
@@ -186,6 +193,7 @@ def load(
             process_group=process_group,
             no_dist=no_dist,
             planner=planner,
+            generation_id=generation_id,
         )
         for key in keys:
             if key not in state_dict:
@@ -200,6 +208,45 @@ def load(
                 state_dict[key] = stateful_sd[key]
 
 
+def _verify_generation_id(
+    distW: _DistWrapper,
+    metadata: Metadata,
+    *,
+    use_collectives: bool,
+    expected_generation_id: str | None,
+) -> None:
+    """Verify checkpoint generation consistency before mutating state_dict.
+
+    For per-rank checkpoints (``use_collectives=False``), gather every rank's
+    recorded ``generation_id`` and reject mixed-generation overwrites (where
+    some ranks committed a newer generation while others still hold an older
+    one). Legacy checkpoints where all ranks carry ``None`` remain accepted
+    unless ``expected_generation_id`` is explicitly requested.
+    """
+    local_gen = getattr(metadata, "generation_id", None)
+
+    if not use_collectives and distW.use_dist:
+        all_gens = distW.all_gather_object((distW.rank, local_gen))
+        rank_gens = dict(all_gens)
+        if expected_generation_id is not None:
+            if any(gen != expected_generation_id for _, gen in all_gens):
+                raise RuntimeError(
+                    f"Checkpoint generation_id mismatch across ranks: "
+                    f"expected {expected_generation_id!r}, got {rank_gens}."
+                )
+        elif len(set(rank_gens.values())) > 1:
+            raise RuntimeError(
+                f"Inconsistent checkpoint generation_id across ranks in per-rank "
+                f"checkpoint: {rank_gens}. This indicates a partial or interrupted "
+                f"overwrite across ranks."
+            )
+    elif expected_generation_id is not None and local_gen != expected_generation_id:
+        raise RuntimeError(
+            f"Checkpoint generation_id mismatch on rank {distW.rank}: "
+            f"expected {expected_generation_id!r}, got {local_gen!r}."
+        )
+
+
 def _load_state_dict(
     state_dict: dict[str, Any],
     storage_reader: StorageReader,
@@ -207,8 +254,10 @@ def _load_state_dict(
     coordinator_rank: int = 0,
     no_dist: bool = False,
     planner: LoadPlanner | None = None,
+    generation_id: str | int | None = None,
 ) -> None:
     torch._C._log_api_usage_once("torch.distributed.checkpoint.load_state_dict")
+    expected_generation_id = _normalize_generation_id(generation_id)
 
     distW = _DistWrapper(process_group, not no_dist, coordinator_rank)
     if planner is None:
@@ -297,6 +346,14 @@ def _load_state_dict(
         local_plan: LoadPlan = local_step()
         global_plan: list[LoadPlan] = global_step([local_plan])
         central_plan = global_plan[0]
+
+    if metadata is not None:
+        _verify_generation_id(
+            distW,
+            metadata,
+            use_collectives=use_collectives,
+            expected_generation_id=expected_generation_id,
+        )
 
     @_dcp_method_logger(**ckpt_kwargs)
     def read_data():

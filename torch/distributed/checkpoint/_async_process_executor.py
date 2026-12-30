@@ -51,6 +51,7 @@ class _AsyncCheckpointRequest:
     planner: SavePlanner | None = None
     no_dist: bool = False
     use_collectives: bool = True
+    generation_id: str | int | None = None
 
 
 @dataclass(init=False)
@@ -192,6 +193,7 @@ class _AsyncCheckpointProcess:
         planner: SavePlanner | None = None,
         no_dist: bool = False,
         use_collectives: bool = True,
+        generation_id: str | int | None = None,
     ) -> Metadata:
         # Create a unique identifier to locate requests/responses
         # from the checkpoint daemon process.
@@ -203,6 +205,7 @@ class _AsyncCheckpointProcess:
             planner=planner,
             no_dist=no_dist,
             use_collectives=use_collectives,
+            generation_id=generation_id,
         )
         self._send(async_cp_request)
         result = self._wait_for_response()
@@ -219,6 +222,7 @@ class _AsyncCheckpointProcess:
         planner: SavePlanner | None = None,
         no_dist: bool = False,
         use_collectives: bool = True,
+        generation_id: str | int | None = None,
     ) -> Metadata:
         from torch.distributed.checkpoint.state_dict_saver import save
 
@@ -229,6 +233,7 @@ class _AsyncCheckpointProcess:
             planner=planner,
             no_dist=no_dist,
             use_collectives=use_collectives,
+            generation_id=generation_id,
         )
         return metadata
 
@@ -326,6 +331,7 @@ class _AsyncCheckpointProcess:
                         planner=obj.planner,
                         no_dist=obj.no_dist,
                         use_collectives=obj.use_collectives,
+                        generation_id=obj.generation_id,
                     )
                     parent_conn.send(response)
                     logger.info(
@@ -383,6 +389,7 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
         process_group: dist.ProcessGroup | None = None,
         no_dist: bool = False,
         use_collectives: bool = True,
+        generation_id: str | int | None = None,
     ) -> Metadata:
         global _CHECKPOINT_PROCESS
         if _CHECKPOINT_PROCESS is None:
@@ -419,6 +426,7 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
             planner=planner,
             no_dist=no_dist,
             use_collectives=use_collectives,
+            generation_id=generation_id,
         )
 
     def execute_save(
@@ -431,6 +439,7 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
         process_group: dist.ProcessGroup | None = None,
         no_dist: bool = False,
         use_collectives: bool = True,
+        generation_id: str | int | None = None,
     ) -> Future:
         """
         NOTE:
@@ -463,6 +472,7 @@ class _ProcessBasedAsyncCheckpointExecutor(_AsyncCheckpointExecutor):
             planner=planner,
             no_dist=no_dist,
             use_collectives=use_collectives,
+            generation_id=generation_id,
         )
         f.add_done_callback(lambda f: self._executor.shutdown(wait=False))
 

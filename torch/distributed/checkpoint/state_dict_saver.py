@@ -33,7 +33,7 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.checkpoint.storage import StorageWriter, WriteResult
 from torch.distributed.distributed_c10d import _get_default_group
 
-from .utils import _api_bc_check, _DistWrapper, _profile
+from .utils import _api_bc_check, _DistWrapper, _normalize_generation_id, _profile
 
 
 if TYPE_CHECKING:
@@ -95,6 +95,7 @@ def save(
     process_group: dist.ProcessGroup | None = None,
     no_dist: bool = False,
     use_collectives: bool = True,
+    generation_id: str | int | None = None,
 ) -> Metadata:
     """
     Save a distributed model in SPMD style.
@@ -153,6 +154,12 @@ def save(
             (Default: ``True``)
             This configuration is experimental and should be used with caution.
             It will change the format of the saved checkpoint and may not be backward compatible.
+        generation_id (Optional[Union[str, int]]):
+            Optional caller-supplied generation identifier (for example, a training step)
+            stored in each rank's checkpoint metadata without requiring collectives during
+            save. On load, per-rank checkpoints verify that all ranks share the same
+            ``generation_id``, rejecting mixed-generation overwrites caused by crashes.
+            (Default: ``None``)
 
     Returns:
         Metadata: Metadata object for the saved checkpoint.
@@ -200,6 +207,7 @@ def save(
             no_dist=no_dist,
             planner=planner,
             use_collectives=use_collectives,
+            generation_id=generation_id,
         )
 
 
@@ -229,6 +237,7 @@ def async_save(
     async_stager: AsyncStager | None = None,
     no_dist: bool = False,
     use_collectives: bool = True,
+    generation_id: str | int | None = None,
 ) -> Future | AsyncSaveResponse:
     """Asynchronous version of ``save``. This code first de-stages the state_dict on to the
     staging storage (defaults to CPU memory), and then calls the `save` in a separate thread.
@@ -296,6 +305,7 @@ def async_save(
 
     """
     torch._C._log_api_usage_once("torch.distributed.checkpoint.async_save")
+    normalized_generation_id = _normalize_generation_id(generation_id)
 
     if dist.is_available() and dist.is_initialized():
         pg = process_group or _get_default_group()
@@ -354,6 +364,7 @@ def async_save(
             process_group=process_group,
             no_dist=no_dist,
             use_collectives=use_collectives,
+            generation_id=normalized_generation_id,
         )
 
         if owned_async_stager is not None:
@@ -420,8 +431,10 @@ def _save_state_dict(
     no_dist: bool = False,
     planner: SavePlanner | None = None,
     use_collectives: bool = True,
+    generation_id: str | int | None = None,
 ) -> Metadata:
     torch._C._log_api_usage_once("torch.distributed.checkpoint.save_state_dict")
+    normalized_generation_id = _normalize_generation_id(generation_id)
 
     distW = _DistWrapper(process_group, not no_dist, coordinator_rank)
     if planner is None:
@@ -506,6 +519,7 @@ def _save_state_dict(
     def finish_checkpoint(all_results):
         if global_metadata is None:
             raise AssertionError("global_metadata is None")
+        global_metadata.generation_id = normalized_generation_id
         storage_writer.finish(metadata=global_metadata, results=all_results)
         return global_metadata
 

@@ -22,6 +22,7 @@ class _AsyncCheckpointExecutor(abc.ABC):
         process_group: dist.ProcessGroup | None = None,
         no_dist: bool = False,
         use_collectives: bool = True,
+        generation_id: str | int | None = None,
     ) -> Future:
         """
         Execute the checkpoint save request asynchronously.

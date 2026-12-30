@@ -164,6 +164,7 @@ class Metadata:
     storage_data: Any = None
     storage_meta: StorageMeta | None = None
     version: str | None = None
+    generation_id: str | None = None
 
 
 @dataclass(frozen=True)
