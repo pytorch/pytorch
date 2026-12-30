@@ -36,7 +36,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM90OrLater
+from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA
 from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     instantiate_device_type_tests,
@@ -46,7 +46,6 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
     HardwareClassification,
-    skipIfXpu,
     TEST_WITH_ROCM,
     xfailIfNoAcceleratorTriton,
 )
@@ -527,14 +526,12 @@ class TestUserStreamCompile(InductorTestCase):
     @onlyAccelerator
     @inductor_config.patch({"triton.autotune_at_compile_time": True})
     def test_user_stream_context_autotune_at_compile_time(self, device):
-        device_module = torch.get_device_module(device)
-
         def fn(x):
-            s = device_module.Stream()
-            s.wait_stream(device_module.current_stream())
-            with device_module.stream(s):
+            s = torch.Stream(device=device)
+            s.wait_stream(torch.accelerator.current_stream(device))
+            with s:
                 y = x * 3
-            device_module.current_stream().wait_stream(s)
+            torch.accelerator.current_stream(device).wait_stream(s)
             return x * 2 + y
 
         from torch._inductor.utils import run_and_get_code
@@ -2015,7 +2012,7 @@ class GraphModule(torch.nn.Module):
 
         The per-stream alignment copy should be keyed on the consuming stream,
         not on each use, so an input used several times within one
-        ``torch.cuda.stream`` block is cloned once per block.
+        stream context is cloned once per block.
 
         Here ``x`` is read once on ``s1`` and twice on ``s2``, and we verify
         that there are exactly two ``copy_if_misaligned`` clones of the
@@ -2160,7 +2157,7 @@ class GraphModule(torch.nn.Module):
                 f"sum consumer {inp} does not route through synchronize_event barrier",
             )
 
-    @skipIfXpu(msg="intel/torch-xpu-ops/issues/5178")
+    @skipXPUIf(True, "intel/torch-xpu-ops/issues/5178")
     @onlyAccelerator
     def test_barrier_deps_exclude_nodes_defined_after_sync(self, device):
         """A get_attr constant first used after the barrier is not a barrier dep.
@@ -2336,7 +2333,8 @@ class TestStreamOrderingStress(InductorTestCase):
             for e, a in zip(expected, actual):
                 self.assertEqual(a, e)
 
-    def _heavy_matmul_chain(self, x, w, depth=8):
+    @staticmethod
+    def _heavy_matmul_chain(x, w, depth=8):
         """Chain of matmuls to create substantial GPU work (~ms).
         Used to widen the race window between streams so that missing
         synchronization is observable."""
@@ -2505,24 +2503,23 @@ class TestStreamOrderingStress(InductorTestCase):
     @onlyAccelerator
     def test_race_pipeline(self, device):
         N = self.N
-        matmul_chain = self._heavy_matmul_chain
 
         def fn(x, w):
             streams = [torch.Stream(device=device) for _ in range(4)]
             events = [torch.Event(device=device) for _ in range(3)]
 
             with streams[0]:
-                h = matmul_chain(x, w, depth=4)
+                h = self._heavy_matmul_chain(x, w, depth=4)
                 events[0].record(streams[0])
 
             with streams[1]:
                 events[0].wait(streams[1])
-                h = matmul_chain(h, w, depth=4)
+                h = self._heavy_matmul_chain(h, w, depth=4)
                 events[1].record(streams[1])
 
             with streams[2]:
                 events[1].wait(streams[2])
-                h = matmul_chain(h, w, depth=4)
+                h = self._heavy_matmul_chain(h, w, depth=4)
                 events[2].record(streams[2])
 
             with streams[3]:
@@ -2818,7 +2815,7 @@ class TestStreamIdentity(InductorTestCase):
 
 
 @xfailIfNoAcceleratorTriton
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@unittest.skipUnless(TEST_CUDA, "requires CUDA")
 class TestPDLWithMultiStream(InductorTestCase):
     """Tests that PDL (Programmatic Dependent Launch) composes safely with
     user-annotated multi-stream code under torch.compile.
@@ -3154,7 +3151,8 @@ class TestPDLWithMultiStream(InductorTestCase):
 class TestAOTIUserStreams(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def _runtime_name(self, cuda_name):
+    @staticmethod
+    def _runtime_name(cuda_name):
         if TEST_WITH_ROCM:
             return cuda_name.replace("cuda", "hip", 1)
         return cuda_name
@@ -3173,15 +3171,13 @@ class TestAOTIUserStreams(InductorTestCase):
             result = loaded(*inputs)
         return result, code
 
-    @skipIfXpu(msg="intel/torch-xpu-ops/issues/5177")
+    @skipXPUIf(True, "intel/torch-xpu-ops/issues/5177")
     @onlyAccelerator
     def test_record_wait_event_basic(self, device):
-        device_module = torch.get_device_module(device)
-
         class Model(torch.nn.Module):
             def forward(self, x):
-                s = device_module.Stream()
-                with device_module.stream(s):
+                s = torch.Stream(device=device)
+                with s:
                     y = x + 1
                 event = s.record_event()
                 event.wait()
@@ -3201,20 +3197,18 @@ class TestAOTIUserStreams(InductorTestCase):
             self.assertIn(self._runtime_name("cudaStreamWaitEvent"), code)
             self.assertIn("AOTIPerThreadStreamCache", code)
 
-    @skipIfXpu(msg="intel/torch-xpu-ops/issues/5177")
+    @skipXPUIf(True, "intel/torch-xpu-ops/issues/5177")
     @onlyAccelerator
     def test_two_stream_dependency(self, device):
-        device_module = torch.get_device_module(device)
-
         class Model(torch.nn.Module):
             def forward(self, x):
-                s1 = device_module.Stream()
-                s2 = device_module.Stream()
-                with device_module.stream(s1):
+                s1 = torch.Stream(device=device)
+                s2 = torch.Stream(device=device)
+                with s1:
                     a = x + 1
                 event = s1.record_event()
                 s2.wait_event(event)
-                with device_module.stream(s2):
+                with s2:
                     b = a * 2
                 final = s2.record_event()
                 final.wait()
@@ -3236,15 +3230,13 @@ class TestAOTIUserStreams(InductorTestCase):
             )
             self.assertIn("_aoti_aux_stream_cache.get(2", code)
 
-    @skipIfXpu(msg="intel/torch-xpu-ops/issues/5177")
+    @skipXPUIf(True, "intel/torch-xpu-ops/issues/5177")
     @onlyAccelerator
     def test_stream_synchronize_raises(self, device):
-        device_module = torch.get_device_module(device)
-
         class Model(torch.nn.Module):
             def forward(self, x):
-                s = device_module.Stream()
-                with device_module.stream(s):
+                s = torch.Stream(device=device)
+                with s:
                     y = x + 1
                 s.synchronize()
                 return y * 2
@@ -3273,14 +3265,13 @@ class TestStreamCudagraphInteraction(InductorTestCase):
         The implicit current stream resolves at runtime to the current stream,
         which correctly returns the cudagraph capture stream during recording.
         """
-        device_module = torch.get_device_module(device)
-        s1 = device_module.Stream()
-        ev = device_module.Event()
-        ev2 = device_module.Event()
+        s1 = torch.Stream(device=device)
+        ev = torch.Event(device=device)
+        ev2 = torch.Event(device=device)
 
         def fn(x, y):
             ev.record()
-            with device_module.stream(s1):
+            with s1:
                 ev.wait()
                 z = x * 2
                 ev2.record()
@@ -3305,15 +3296,14 @@ class TestStreamCudagraphInteraction(InductorTestCase):
         semantically identical to ev.record() — both should resolve to the
         capture stream during cudagraph recording, not the stale default stream.
         """
-        device_module = torch.get_device_module(device)
-        s1 = device_module.Stream()
-        ev = device_module.Event()
-        ev2 = device_module.Event()
+        s1 = torch.Stream(device=device)
+        ev = torch.Event(device=device)
+        ev2 = torch.Event(device=device)
 
         def fn(x, y):
-            cur = device_module.current_stream()
+            cur = torch.accelerator.current_stream(device)
             ev.record(cur)
-            with device_module.stream(s1):
+            with s1:
                 ev.wait()
                 z = x * 2
                 ev2.record()
@@ -3338,15 +3328,14 @@ class TestStreamCudagraphInteraction(InductorTestCase):
         capture ends. If wait_stream(default, side) is incorrectly reordered
         before the side-stream work, capture fails with StreamCaptureUnjoined.
         """
-        device_module = torch.get_device_module(device)
-        side = device_module.Stream()
+        side = torch.Stream(device=device)
 
         def fn(x):
             a = x * 2
-            side.wait_stream(device_module.current_stream())
-            with device_module.stream(side):
+            side.wait_stream(torch.accelerator.current_stream(device))
+            with side:
                 b = a + 1
-            device_module.current_stream().wait_stream(side)
+            torch.accelerator.current_stream(device).wait_stream(side)
             return b
 
         x = torch.randn(1024, device=device)
@@ -3364,15 +3353,14 @@ class TestStreamCudagraphInteraction(InductorTestCase):
         When the waiting-stream computation uses an input independent of the
         waited-on stream, it must still be ordered after wait_stream.
         """
-        device_module = torch.get_device_module(device)
-        side = device_module.Stream()
+        side = torch.Stream(device=device)
 
         def fn(x, y):
             a = x * 2
-            side.wait_stream(device_module.current_stream())
-            with device_module.stream(side):
+            side.wait_stream(torch.accelerator.current_stream(device))
+            with side:
                 b = y + 1
-            device_module.current_stream().wait_stream(side)
+            torch.accelerator.current_stream(device).wait_stream(side)
             return a + b
 
         x = torch.randn(1024, device=device)
@@ -3394,8 +3382,6 @@ class TestStreamExternalObjectRestore(InductorTestCase):
         """Forward snapshots external object registry, backward restores it."""
         from torch._dynamo.graph_bytecode_inputs import store_user_object_weakrefs
 
-        device_module = torch.get_device_module(device)
-
         def fn(x):
             s = torch.Stream(device=device)
             with s:
@@ -3404,7 +3390,7 @@ class TestStreamExternalObjectRestore(InductorTestCase):
         compiled_fn = torch.compile(fn)
         x = torch.randn(4, 4, device=device, requires_grad=True)
         out = compiled_fn(x)
-        store_user_object_weakrefs(device_module.Stream(device=device))
+        store_user_object_weakrefs(torch.Stream(device=device))
         out.sum().backward()
         self.assertIsNotNone(x.grad)
         torch.testing.assert_close(x.grad, torch.full_like(x, 2.0))
