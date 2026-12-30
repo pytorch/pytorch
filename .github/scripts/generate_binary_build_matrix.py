@@ -93,7 +93,9 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
             "nvidia-nvshmem-cu13==3.8.0; platform_system == 'Linux'"
         ),
         "windows": (
-            "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.2.2; platform_system == 'Windows' and platform_machine == 'AMD64' | "
+            "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cublas,cufile,nvjitlink,nvtx]==13.2.2; platform_system == 'Windows' and platform_machine == 'AMD64' | "
+            "nvidia-cusolver==12.2.0.11; platform_system == 'Windows' and platform_machine == 'AMD64' | "
+            "nvidia-cusparse==12.8.2.51; platform_system == 'Windows' and platform_machine == 'AMD64' | "
             "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64' | "
             "nvidia-cudnn-cu13==9.29.0.40; platform_system == 'Windows' and platform_machine == 'AMD64' | "
             "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'"
