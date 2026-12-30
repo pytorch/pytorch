@@ -52,6 +52,8 @@ name: !{{ build_environment }}
     with GHA's native `container:` directive. They share the same reusable
     workflows but pass `use_container_directive: false` so the build/test
     container is launched via `docker run` from a step instead. -#}
+{#- Nightly and RC tag pushes, the runs whose wheels are published -#}
+{%- set publish_if = "github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/')))" %}
 {%- set release_runner_if = "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))" %}
 {%- if "aarch64" in build_environment %}
   {%- set build_runs_on = "${{ " ~ release_runner_if ~ " && 'rel-l-arm64g3-44-340' || 'l-arm64g3-61-463' }}" %}
@@ -436,6 +438,12 @@ jobs:
     name: !{{ job_name }}
     if: !{{ owner_if }}
     needs: [get-label-type{%- if pin_docker_image %}, get-docker-tag{%- endif %}]
+  {%- if attest_artifacts %}
+    permissions:
+      id-token: write
+      contents: read
+      attestations: write
+  {%- endif %}
     runs-on: "!{{ runner_prefix }}!{{ build_runs_on }}"
     timeout-minutes: !{{ 420 if arch_type == 'xpu' else timeout_minutes }}
     container:
@@ -489,6 +497,16 @@ jobs:
           if-no-files-found: error
           path: ${{ runner.temp }}/artifacts/!{{ config['build_name'] }}/*
   {%- endfor %}
+  {%- if attest_artifacts %}
+      - name: Attest build provenance
+        if: ${{ !{{ publish_if }} }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+    {%- for config in group %}
+            ${{ runner.temp }}/artifacts/!{{ config['build_name'] }}/*
+    {%- endfor %}
+  {%- endif %}
   {%- if arch_type == 'cuda-aarch64' %}
       # LLVM BOLT keeps the unoptimized libraries in build/lib/prebolt, with a
       # libtorch_python.so per interpreter under prebolt/<SOABI>/ (see
@@ -533,6 +551,10 @@ jobs:
     if: !{{ lane['if'] }}
     uses: ./.github/workflows/_binary-build-linux.yml
     needs: !{{ lane['needs'] }}
+    permissions:
+      id-token: write
+      contents: read
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -574,6 +596,9 @@ jobs:
       timeout-minutes: ${{ matrix.timeout_minutes }}
       build_name: ${{ matrix.build_name }}
       build_environment: !{{ build_environment }}
+  {%- if attest_artifacts %}
+      attest: true
+  {%- endif %}
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
 {%- endfor %}
@@ -804,6 +829,9 @@ jobs:
     permissions:
       id-token: write
       contents: read
+  {%- if attest_artifacts %}
+      attestations: read
+  {%- endif %}
     needs: !{{ job['needs'] }}
     uses: ./.github/workflows/_binary-upload.yml
     strategy:
@@ -832,6 +860,9 @@ jobs:
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}!{{ job['image_suffix'] }}
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
+  {%- if attest_artifacts %}
+      verify: attestations
+  {%- endif %}
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -870,6 +901,18 @@ jobs:
     if: !{{ lane['if'] }}
     needs: !{{ lane['needs'] }}
     runs-on: "mt-l-x86iavx512-16-128"
+  {%- if attest_artifacts %}
+    permissions:
+      id-token: write
+      contents: read
+      attestations: read
+    {#- One output per leg, holding sha256sum output for its zips. Matrix legs
+        that set different outputs all reach libtorch-upload. #}
+    outputs:
+    {%- for lt_config in lane['configs'] %}
+      !{{ lt_config['build_name'] }}: ${{ steps.sha256.outputs['!{{ lt_config['build_name'] }}'] }}
+    {%- endfor %}
+  {%- endif %}
     container:
       image: !{{ lane['image_registry_host'] }}pytorch/${{ matrix.container_image }}:${{ matrix.container_image_tag_prefix }}!{{ lane['image_suffix'] }}
     timeout-minutes: 60
@@ -900,13 +943,25 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-          sparse-checkout: .ci/libtorch/
+          sparse-checkout: |
+            .ci/libtorch/
+  {%- if attest_artifacts %}
+            .github/actions/verify-attestations/
+  {%- endif %}
           show-progress: false
       - uses: !{{ common.download_artifact_action }}
         name: Download Wheel Artifact
         with:
           name: ${{ matrix.source_wheel_build_name }}
           path: "${{ github.workspace }}/wheel_artifact/"
+  {%- if attest_artifacts %}
+      - name: Verify wheel attestation
+        if: ${{ !{{ publish_if }} }}
+        uses: ./.github/actions/verify-attestations
+        with:
+          path: wheel_artifact
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+  {%- endif %}
       - name: Extract libtorch from wheel
         run: |
           set -eux
@@ -924,6 +979,21 @@ jobs:
         run: |
           python3 .ci/libtorch/smoke_test_extract_libtorch.py \
             --output-dir "${GITHUB_WORKSPACE}/libtorch_output"
+  {%- if attest_artifacts %}
+      - name: Record libtorch sha256
+        id: sha256
+        shell: bash
+        env:
+          BUILD_NAME: ${{ matrix.build_name }}
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE}/libtorch_output"
+          {
+            echo "${BUILD_NAME}<<EOF"
+            find . -type f -printf '%P\0' | sort -z | xargs -0 sha256sum
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+  {%- endif %}
       - uses: !{{ common.upload_artifact_action }}
         if: always()
         with:
@@ -970,6 +1040,10 @@ jobs:
       LIBTORCH_CONFIG: ${{ matrix.libtorch_config }}
       LIBTORCH_VARIANT: ${{ matrix.libtorch_variant }}
       build_name: ${{ matrix.build_name }}
+  {%- if attest_artifacts %}
+      verify: sha256sums
+      expected_sha256sums: ${{ needs['libtorch-extract!{{ lane['suffix'] }}'].outputs[matrix.build_name] }}
+  {%- endif %}
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}

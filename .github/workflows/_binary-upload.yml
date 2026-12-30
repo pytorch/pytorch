@@ -57,6 +57,20 @@ on:
         required: false
         type: string
         description: Desired python version
+      verify:
+        required: false
+        type: string
+        default: ""
+        description: |
+          How to check the artifact on nightly and RC tag pushes before publishing it.
+          "attestations": every file has a provenance attestation from a build job of this run.
+          "sha256sums": the files match expected_sha256sums exactly.
+          Empty skips the check.
+      expected_sha256sums:
+        required: false
+        type: string
+        default: ""
+        description: sha256sum output for every file of the artifact, for verify "sha256sums"
     secrets:
       github-token:
         required: true
@@ -104,6 +118,7 @@ jobs:
           fetch-depth: "1"
           sparse-checkout: |
             .ci/pytorch/binary_upload.sh
+            .github/actions/verify-attestations
 
       - name: Configure AWS credentials(PyTorch account) for nightly
         if: ${{ github.event_name == 'push' && github.event.ref == 'refs/heads/nightly' }}
@@ -129,6 +144,31 @@ jobs:
         with:
           name: ${{ inputs.build_name }}
           path: "${{ runner.temp }}/artifacts/"
+
+      # A job on a shared runner could have replaced the artifact since the build
+      - name: Verify build attestations
+        if: ${{ inputs.verify == 'attestations' && github.event_name == 'push' && (github.event.ref == 'refs/heads/nightly' || (startsWith(github.event.ref, 'refs/tags/') && !startsWith(github.event.ref, 'refs/tags/ciflow/'))) }}
+        uses: ./.github/actions/verify-attestations
+        with:
+          path: ${{ runner.temp }}/artifacts
+          github-token: ${{ secrets.github-token }}
+
+      - name: Verify artifact sha256
+        if: ${{ inputs.verify == 'sha256sums' && github.event_name == 'push' && (github.event.ref == 'refs/heads/nightly' || (startsWith(github.event.ref, 'refs/tags/') && !startsWith(github.event.ref, 'refs/tags/ciflow/'))) }}
+        shell: bash
+        env:
+          PKG_DIR: "${{ runner.temp }}/artifacts"
+          EXPECTED_SHA256SUMS: ${{ inputs.expected_sha256sums }}
+        run: |
+          set -euo pipefail
+          cd "${PKG_DIR}"
+          if [[ -z "${EXPECTED_SHA256SUMS}" ]]; then
+            echo "::error::verify is sha256sums but expected_sha256sums is empty"
+            exit 1
+          fi
+          # Every file must be listed, so nothing unchecked gets published
+          diff <(find . -type f -printf '%P\n' | sort) <(awk '{print $2}' <<< "${EXPECTED_SHA256SUMS}" | sort)
+          sha256sum --check --strict <<< "${EXPECTED_SHA256SUMS}"
 
       - name: Set DRY_RUN (only for tagged pushes)
         if: ${{ github.event_name == 'push' && (github.event.ref == 'refs/heads/nightly' || (startsWith(github.event.ref, 'refs/tags/') && !startsWith(github.event.ref, 'refs/tags/ciflow/'))) }}

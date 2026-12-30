@@ -21,6 +21,11 @@ on:
       build_environment:
         required: true
         type: string
+      attest:
+        required: false
+        default: false
+        type: boolean
+        description: Attest the wheel's build provenance on nightly and RC tag pushes, for the upload job to verify
       runner_prefix:
         required: false
         default: "mt-"
@@ -89,6 +94,7 @@ on:
 permissions:
   id-token: write
   contents: read
+  attestations: write
 
 jobs:
   build:
@@ -203,6 +209,12 @@ jobs:
           name: ${{ inputs.build_name }}
           if-no-files-found: error
           path: ${{ runner.temp }}/artifacts/*
+
+      - name: Attest build provenance
+        if: ${{ inputs.attest && github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/artifacts/*
 
       - name: Cleanup docker
         if: ${{ always() && !inputs.use_container_directive }}

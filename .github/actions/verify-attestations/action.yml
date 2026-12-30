@@ -1,0 +1,75 @@
+name: Verify build attestations
+
+description: |
+  Fails unless every file under a directory has a build provenance attestation
+  made by a binary build job of this workflow run, at this commit and ref.
+  Binary build jobs attest their wheels on nightly and RC tag pushes. Use this
+  before trusting an artifact that a job on a shared runner could have replaced.
+
+inputs:
+  path:
+    description: Directory whose files must all be attested
+    required: true
+  github-token:
+    description: Token used to fetch the attestations
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install gh
+      shell: bash
+      env:
+        GH_VERSION: 2.108.0
+        GH_SHA256: 09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+      run: |
+        set -euo pipefail
+        archive="${RUNNER_TEMP}/gh_${GH_VERSION}_linux_amd64.tar.gz"
+        # Not every image has curl, but all of them have python3
+        python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(*sys.argv[1:])' \
+          "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" "${archive}"
+        echo "${GH_SHA256}  ${archive}" | sha256sum --check --strict -
+        tar -xzf "${archive}" -C "${RUNNER_TEMP}"
+        echo "${RUNNER_TEMP}/gh_${GH_VERSION}_linux_amd64/bin" >> "${GITHUB_PATH}"
+
+    - name: Verify attestations
+      shell: bash
+      env:
+        ARTIFACT_DIR: ${{ inputs.path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        # The inline build jobs sign as this workflow file, the matrix ones as
+        # _binary-build-linux.yml. Other jobs here lack attestations: write.
+        signers=(
+          "${GITHUB_SERVER_URL}/${GITHUB_WORKFLOW_REF}"
+          "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/_binary-build-linux.yml@${GITHUB_REF}"
+        )
+        # Other runs at this commit can sign as _binary-build-linux.yml too
+        run_prefix="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/"
+        mapfile -t files < <(find "${ARTIFACT_DIR}" -type f | sort)
+        if (( ${#files[@]} == 0 )); then
+          echo "::error::No files to verify in ${ARTIFACT_DIR}"
+          exit 1
+        fi
+        for file in "${files[@]}"; do
+          verified=""
+          for signer in "${signers[@]}"; do
+            matches=$(gh attestation verify "${file}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --cert-identity "${signer}" \
+              --source-digest "${GITHUB_SHA}" \
+              --source-ref "${GITHUB_REF}" \
+              --format json \
+              --jq "[.[].verificationResult.signature.certificate.runInvocationURI | select(startswith(\"${run_prefix}\"))] | length") || continue
+            if (( matches > 0 )); then
+              verified="${signer}"
+              break
+            fi
+          done
+          if [[ -z "${verified}" ]]; then
+            echo "::error::${file} has no attestation from a build job of run ${GITHUB_RUN_ID}"
+            exit 1
+          fi
+          echo "${file}: attested by ${verified}"
+        done
