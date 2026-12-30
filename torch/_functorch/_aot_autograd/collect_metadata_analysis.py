@@ -98,6 +98,22 @@ def _is_result_of_custom_autograd_fn(o: Tensor, grad_fn: Any) -> bool:
     )
 
 
+def _has_custom_autograd_mutation(t: Tensor) -> bool:
+    grad_fn = t.grad_fn
+    while grad_fn is not None:
+        # mark_dirty on a view rebases the base onto CopySlices.
+        if isinstance(grad_fn, torch._C._functions.CopySlices):
+            return _is_result_of_custom_autograd_fn(t, grad_fn._wrapped_node)
+        if _is_result_of_custom_autograd_fn(t, grad_fn):
+            return True
+        # Look past subsequent in-place metadata operations such as t_().
+        edges = grad_fn.next_functions
+        if len(edges) != 1:
+            break
+        grad_fn = edges[0][0]
+    return False
+
+
 # Note [Tangents memory format]
 # We assume tangents memory format to be similar to corresponding output's memory_format.
 # The idea is that we are technically making a guess about the strides of our tangents,
@@ -322,6 +338,14 @@ def run_functionalized_fw_and_collect_metadata(
                 mutates_data
                 and are_all_mutations_under_no_grad_or_inference_mode(f_arg)
             )
+            # A custom Function runs forward under no_grad, but mark_dirty
+            # makes the mutation visible to autograd even for a hidden kernel write.
+            if (
+                mutations_under_no_grad_or_inference_mode
+                and _has_custom_autograd_mutation(f_arg)
+            ):
+                mutations_hidden_from_autograd = False
+                mutations_under_no_grad_or_inference_mode = False
             mutation_inductor_storage_resize = was_inductor_storage_resized(f_arg)
 
             if mutates_storage_metadata:

@@ -240,6 +240,13 @@ class InplaceDouble(torch.autograd.Function):
         return grad * 2
 
 
+class InplaceDoubleWithCustomGrad(InplaceDouble):
+    @staticmethod
+    def backward(ctx, grad):
+        # Distinguish the custom backward from the derivative of mul_(2).
+        return grad * 7
+
+
 class ModuleWithGradFunc(torch.nn.Module):
     def __init__(self, func):
         super().__init__()
@@ -1134,6 +1141,51 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
         compiled_model = torch.compile(mod, backend="eager")
         after = compiled_model(*args, **kwargs)
         self.assertEqual(before, after)
+
+    @parametrize("backend", ("eager", "aot_eager", "inductor"))
+    @parametrize("grad_enabled", (False, True))
+    def test_mark_dirty_graph_input_grad(self, backend, grad_enabled):
+        def fn(x):
+            with torch.set_grad_enabled(grad_enabled):
+                y = InplaceDoubleWithCustomGrad.apply(x)
+            return y.sum()
+
+        w = torch.ones(4, requires_grad=True)
+        x = w * 1
+        old_grad_fn = x.grad_fn
+        loss = torch.compile(fn, backend=backend, fullgraph=True)(x)
+        expected = torch.full_like(w, 7 if grad_enabled else 1)
+        self.assertEqual(torch.autograd.grad(loss, w, retain_graph=True)[0], expected)
+        self.assertEqual(x.grad_fn is not old_grad_fn, grad_enabled)
+        self.assertEqual(torch.autograd.grad(x.sum(), w)[0], expected)
+
+    @parametrize("pass_view", (False, True))
+    @torch._functorch.config.patch(debug_assert=True)
+    def test_mark_dirty_graph_input_view_grad(self, pass_view):
+        def fn(x, view):
+            InplaceDoubleWithCustomGrad.apply(x[:2] if view is None else view)
+            return x.sum()
+
+        w = torch.ones(4, requires_grad=True)
+        x = w * 1
+        opt_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        loss = opt_fn(x, x[:2] if pass_view else None)
+        expected = torch.tensor([7.0, 7.0, 1.0, 1.0])
+        self.assertEqual(torch.autograd.grad(loss, w, retain_graph=True)[0], expected)
+        self.assertEqual(torch.autograd.grad(x.sum(), w)[0], expected)
+
+    def test_mark_dirty_before_inplace_transpose(self):
+        # Dynamo graph breaks on t_() of an input, so exercise AOTAutograd directly.
+        from functorch.compile import aot_function, nop
+
+        def fn(x):
+            InplaceDoubleWithCustomGrad.apply(x)
+            return x.t_().sum()
+
+        w = torch.ones(2, 3, requires_grad=True)
+        opt_fn = aot_function(fn, nop, keep_inference_input_mutations=True)
+        loss = opt_fn(w * 1)
+        self.assertEqual(torch.autograd.grad(loss, w)[0], torch.full_like(w, 7))
 
     def test_mark_dirty_discarded_output_grad(self):
         class TimesThreeInplace(torch.autograd.Function):
