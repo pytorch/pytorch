@@ -4677,6 +4677,49 @@ for dtype in (torch.int32, torch.int64):
             msg=lambda msg: f"{msg}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
         )
 
+    def test_truncdiv_div_by_zero_int_cpu_inductor_raises_error(self):
+        if not is_cpp_backend(self.device):
+            raise unittest.SkipTest("cpp backend required")
+
+        code = """
+import torch
+
+def fn(a, b):
+    return torch.div(a, b, rounding_mode="trunc")
+
+opt = torch.compile(fn, backend="inductor", fullgraph=True)
+for dtype in (torch.uint8, torch.int32, torch.int64):
+    a = torch.arange(1, 68, dtype=dtype)
+    b = torch.full((67,), 3, dtype=dtype)
+    torch.testing.assert_close(opt(a, b), fn(a, b))
+    b[-1] = 0
+    try:
+        opt(a, b)
+    except RuntimeError as exc:
+        if "ZeroDivisionError" not in str(exc):
+            raise
+    else:
+        raise AssertionError("expected ZeroDivisionError")
+
+for dtype in (torch.int32, torch.int64):
+    a = torch.full((67,), torch.iinfo(dtype).min, dtype=dtype)
+    torch.testing.assert_close(opt(a, torch.full_like(a, -1)), a)
+"""
+        env = os.environ.copy()
+        env.setdefault("TORCHINDUCTOR_CPP_CACHE_PRECOMPILE_HEADERS", "0")
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=lambda msg: f"{msg}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+
     @skip_if_cpu
     def test_floordiv_div_by_zero_int(self):
         # Integer floor division by zero is undefined behavior on CUDA/Triton.

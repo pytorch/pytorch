@@ -907,7 +907,7 @@ class CppOverrides(OpOverrides):
     # pyrefly: ignore [bad-override]
     def truncdiv(a, b):
         # a and b are integer type
-        return f"{a} / {b}"
+        return f"truncdiv_integral({a}, {b})"
 
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -1740,7 +1740,7 @@ class CppVecOverrides(CppOverrides):
         # a and b are integer type
         _t = f"decltype({b})"
         b = f"{_t}::set({_t}(1), {b}, {cexpr_index(V.kernel.num_elems)})"
-        return f"{a} / {b}"
+        return f"truncdiv_integral({a}, {b})"
 
     @staticmethod
     def minimum(a, b):
