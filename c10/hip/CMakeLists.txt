@@ -63,8 +63,5 @@ endif()
 add_subdirectory(test)
 
 # ---[ Installation
-install(DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-        DESTINATION include
-        FILES_MATCHING PATTERN "*.h")
-install(FILES ${CMAKE_BINARY_DIR}/c10/hip/impl/hip_cmake_macros.h
-  DESTINATION include/c10/hip/impl)
+torch_install_headers(DIRECTORY ${CMAKE_CURRENT_LIST_DIR} DESTINATION . PATTERNS "*.h")
+torch_install_headers(FILES ${CMAKE_BINARY_DIR}/c10/hip/impl/hip_cmake_macros.h DESTINATION c10/hip/impl)

@@ -1048,29 +1048,19 @@ foreach(HEADER  ${INSTALL_HEADERS})
   string(REPLACE "${CMAKE_CURRENT_SOURCE_DIR}/" "ATen/" HEADER_SUB ${HEADER})
   string(REPLACE "${CMAKE_SOURCE_DIR}/" "" HEADER_SUB ${HEADER_SUB})
   get_filename_component(DIR ${HEADER_SUB} DIRECTORY)
-  install(FILES ${HEADER} DESTINATION "${AT_INSTALL_INCLUDE_DIR}/${DIR}")
+  torch_install_headers(FILES ${HEADER} DESTINATION "${DIR}")
 endforeach()
 
 # TODO: Install hip_generated_headers when we have it
-foreach(HEADER ${generated_headers} ${cuda_generated_headers})
-  # NB: Assumed to be flat
-  install(FILES ${HEADER} DESTINATION ${AT_INSTALL_INCLUDE_DIR}/ATen)
-endforeach()
+torch_install_headers(FILES ${generated_headers} ${cuda_generated_headers} DESTINATION ATen)
 
 if(USE_XPU)
-  foreach(HEADER ${xpu_generated_headers})
-    install(FILES ${HEADER} DESTINATION ${AT_INSTALL_INCLUDE_DIR}/ATen)
-  endforeach()
+  torch_install_headers(FILES ${xpu_generated_headers} DESTINATION ATen)
 endif()
 
-message("AT_INSTALL_INCLUDE_DIR ${AT_INSTALL_INCLUDE_DIR}/ATen/core")
-foreach(HEADER ${core_generated_headers})
-  message("core header install: ${HEADER}")
-  install(FILES ${HEADER} DESTINATION ${AT_INSTALL_INCLUDE_DIR}/ATen/core)
-endforeach()
+torch_install_headers(FILES ${core_generated_headers} DESTINATION ATen/core)
 
-install(FILES ${ops_h} ${ops_generated_headers}
-  DESTINATION ${AT_INSTALL_INCLUDE_DIR}/ATen/ops)
+torch_install_headers(FILES ${ops_h} ${ops_generated_headers} DESTINATION ATen/ops)
 install(FILES ${CMAKE_BINARY_DIR}/aten/src/ATen/Declarations.yaml
   DESTINATION ${AT_INSTALL_SHARE_DIR}/ATen)
 
