@@ -4231,7 +4231,6 @@ class FunctoolsPartialVariable(VariableTracker):
                 and target.descriptor.__objclass__ is torch._frozendict
             ):
                 variables.FrozenDictVariable.unsupported("partial of frozendict")
-            tx.output.untracked_keyword_ids.update(map(id, self.keywords))
         merged_args = self.args + args
         merged_kwargs = {**self.keywords, **kwargs}
         return self.func.call_function(tx, merged_args, merged_kwargs)
