@@ -98,6 +98,11 @@ def make_test(fn=None, expected_frame_count=1):
     return test_fn
 
 
+class WithIndex:
+    def __index__(self):
+        return 5
+
+
 class BottomlessReduce:
     # Every save reduces to a fresh instance, so the pickler recurses without
     # bound on every Python version (3.14's C pickler no longer overflows on a
