@@ -10559,6 +10559,19 @@
     XPU: foreach_tensor_add_list_kernel_xpu_
   autogen: _foreach_add.List_out
 
+- func: _foreach_add.List_ScalarList(Tensor[] self, Tensor[] other, *, Scalar[] alpha) -> Tensor[]
+  device_check: NoCheck   # foreach kernels fall back to slow path when tensor are on different devices
+  variants: function
+  dispatch:
+    CompositeExplicitAutograd: foreach_tensor_add_list_scalarlist_kernel_slow
+
+- func: _foreach_add_.List_ScalarList(Tensor(a!)[] self, Tensor[] other, *, Scalar[] alpha) -> ()
+  device_check: NoCheck   # foreach kernels fall back to slow path when tensor are on different devices
+  variants: function
+  dispatch:
+    CompositeExplicitAutograd: foreach_tensor_add_list_scalarlist_kernel_slow_
+  autogen: _foreach_add.List_ScalarList_out
+
 - func: _foreach_add.ScalarList(Tensor[] self, Scalar[] scalars) -> Tensor[]
   device_check: NoCheck   # foreach kernels fall back to slow path when tensor are on different devices
   variants: function
