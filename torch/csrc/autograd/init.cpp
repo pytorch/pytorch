@@ -561,6 +561,9 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
             version_counter.enabled(),
             "Cannot use a tensor with a disabled version counter as the version source");
         auto detached = tensor.detach();
+        TORCH_CHECK(
+            !detached.is_same(tensor),
+            "Cannot replace the version counter because detach() returned the same TensorImpl");
         torch::autograd::impl::set_version_counter(detached, version_counter);
         return detached;
       },

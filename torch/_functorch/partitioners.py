@@ -85,7 +85,7 @@ from ._aot_autograd.descriptors import (
     SubclassGetAttrAOTOutput,
 )
 from ._aot_autograd.functional_utils import _is_functional_graph
-from ._aot_autograd.graph_compile import is_opaque_node
+from ._aot_autograd.graph_compile import _get_input_alias_base, is_opaque_node
 from ._aot_autograd.logging_utils import get_aot_graph_name
 from ._aot_autograd.utils import (
     _is_bwd_seed_offset,
@@ -822,26 +822,18 @@ def _extract_fwd_bwd_outputs(
 
 
 def _get_backward_dependencies(
-    joint_module: fx.GraphModule,
-    *,
-    num_fwd_outputs: int,
-    stop_at: Callable[[fx.Node], bool] | None = None,
+    bwd_outputs: list[fx.Node],
+    get_inputs: Callable[[fx.Node], Iterator[fx.Node]] | None = None,
 ) -> OrderedSet[fx.Node]:
-    _, bwd_outputs, _, _ = _extract_fwd_bwd_outputs(
-        joint_module, num_fwd_outputs=num_fwd_outputs
-    )
-    backward_dependencies: OrderedSet[fx.Node] = OrderedSet()
-    backward_dependency_stack = [
-        output for output in bwd_outputs if output is not None and output.op != "output"
-    ]
-    while backward_dependency_stack:
-        node = backward_dependency_stack.pop()
-        if node in backward_dependencies:
+    deps: OrderedSet[fx.Node] = OrderedSet()
+    stack = [n for n in bwd_outputs if n is not None and n.op != "output"]
+    while stack:
+        node = stack.pop()
+        if node in deps:
             continue
-        backward_dependencies.add(node)
-        if stop_at is None or not stop_at(node):
-            backward_dependency_stack.extend(node.all_input_nodes)
-    return backward_dependencies
+        deps.add(node)
+        stack.extend(node.all_input_nodes if get_inputs is None else get_inputs(node))
+    return deps
 
 
 def _remove_by_name(saved_values: list[fx.Node], name: str) -> None:
@@ -1426,6 +1418,40 @@ def _extract_fwd_bwd_modules(
 
     if saved_opaque_nodes is None:
         saved_opaque_nodes = []
+
+    if not omit_aot_autograd_runtime:
+        owners = OrderedSet[fx.Node]()
+        for alias in joint_module.graph.find_nodes(
+            op="call_function", target=aten.alias.default
+        ):
+            if not _has_tag_must_be_in_backward(alias) or not alias.meta.get(
+                "saved_tensor_with_no_vc_check"
+            ):
+                continue
+            owner = alias
+            while (
+                not must_recompute(owner)
+                and (base := _get_input_alias_base(owner)) is not None
+            ):
+                owner = base
+            # A live stash must not keep an otherwise unused checked base
+            # alive or read zeros substituted for a missing cotangent.
+            if "saved_tensor_grad_mask" in owner.meta:
+                owners.add(owner)
+                alias.meta["partitioner_tag"] = "is_forward"
+                saved_values.append(alias)
+        if owners and (bases := owners.intersection(saved_values)):
+            # Min-cut may have selected a common base. Save its backward
+            # views and let the unused-save filter below drop a dead base.
+            saved = OrderedSet(saved_values)
+            saved.update(
+                n
+                for n in _get_backward_dependencies(bwd_outputs)
+                if _has_tag_is_forward(n)
+                and _get_input_alias_base(n) in bases
+                and not must_recompute(n)
+            )
+            saved_values[:] = list(saved)
 
     bwd_graph = _extract_graph_with_inputs_outputs(
         joint_module.graph,
@@ -2488,6 +2514,16 @@ def _mutated_input_desc(desc: AOTOutput | None) -> AOTInput | None:
     return None
 
 
+def _pin_mutable_input_read(node: fx.Node) -> bool:
+    results = _tensor_results(node)
+    if any(n.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE for n in results):
+        return False
+    for pinned in results:
+        pinned.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+        pinned.meta["reads_fw_mutated_input"] = True
+    return True
+
+
 def force_save_fw_mutated_input_readers(joint_module: fx.GraphModule) -> None:
     # Recomputing a read of an input the forward mutates is not equivalent to
     # saving that read. Example, where x requires grad and buf does not:
@@ -2605,17 +2641,8 @@ def force_save_fw_mutated_input_readers(joint_module: fx.GraphModule) -> None:
                 if user not in tainted:
                     tainted.add(user)
                     stack.append(user)
-            else:
-                results = _tensor_results(user)
-                if any(
-                    n.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE
-                    for n in results
-                ):
-                    honored.append(user)
-                    continue
-                for pinned in results:
-                    pinned.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-                    pinned.meta["reads_fw_mutated_input"] = True
+            elif not _pin_mutable_input_read(user):
+                honored.append(user)
     if honored:
         warning_once(
             log,
@@ -4456,14 +4483,20 @@ def min_cut_rematerialization_partition(
         # CSE runs before partitioning, so do not merge a forward-only value
         # with a value that is also needed by the backward graph. Otherwise the
         # partitioner may save the merged value as an extra forward output.
-        backward_dependencies = _get_backward_dependencies(
+        # Identical reads may need to run on opposite sides of a caller
+        # mutation, and views may have different version-check requirements.
+        _, bwd_outputs, _, _ = _extract_fwd_bwd_outputs(
             joint_module, num_fwd_outputs=num_fwd_outputs
         )
+        backward_dependencies = _get_backward_dependencies(bwd_outputs)
 
-        def partition_key(node: fx.Node) -> tuple[bool, bool]:
+        def partition_key(node: fx.Node) -> tuple[bool, ...]:
             return (
                 node in backward_dependencies,
+                _has_tag_must_be_in_backward(node),
                 bool(node.meta.get("saved_tensor_from_data_alias", False)),
+                bool(node.meta.get("saved_tensor_with_no_vc_check", False)),
+                bool(node.meta.get("stashed_graph_input", False)),
             )
 
         cse_graph = fx_graph_cse(fx_g, extra_node_key=partition_key)

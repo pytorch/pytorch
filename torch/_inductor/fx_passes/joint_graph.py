@@ -108,7 +108,9 @@ def remove_no_ops(
     """
     Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1)
     """
-    from .post_grad import _aliased_by_writing_op
+    from torch._functorch.partitioners import _pin_mutable_input_read
+
+    from .post_grad import _aliased_by_writing_op, _input_copy_used_in_backward
 
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
@@ -177,6 +179,9 @@ def remove_no_ops(
                     return
 
             if _aliased_by_writing_op(node, [replacement]):
+                return
+            if _input_copy_used_in_backward(node, replacement):
+                _pin_mutable_input_read(node)
                 return
 
             node.replace_all_uses_with(replacement)

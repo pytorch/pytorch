@@ -69,7 +69,13 @@ from .autograd_cache import (
     should_use_remote_autograd_cache,
 )
 from .codegen import aggregate_runtime_wrapper_sources
-from .descriptors import AOTInput, AOTOutput, ForwardTokenAOTInput, PlainAOTOutput
+from .descriptors import (
+    AOTInput,
+    AOTOutput,
+    ForwardTokenAOTInput,
+    PlainAOTOutput,
+    TangentAOTInput,
+)
 from .graph_capture import aot_dispatch_autograd_graph, aot_dispatch_base_graph
 from .input_output_analysis import (
     _storage_overlap_partition,
@@ -104,6 +110,7 @@ from .schemas import (
     FxValue,
     MutationType,
     PlainTensorMeta,
+    SavedTensorInputAlias,
     SubclassMeta,
     TraceFn,
     ViewAndMutationMeta,
@@ -1236,7 +1243,7 @@ def run_joint_graph_passes_on_hops(
         )
 
         # Step 2) and 3) - Run joint graph passes and partitioner
-        _mark_saved_tensor_data_aliases(joint_hop_gm, num_fw_outputs)
+        _mark_saved_tensor_aliases(joint_hop_gm, num_fw_outputs)
         try:
             new_fw_hop_gm, new_bw_hop_gm = partition_fn(
                 joint_hop_gm,
@@ -2285,41 +2292,247 @@ def _get_input_alias_base(node: torch.fx.Node) -> torch.fx.Node | None:
     return base if isinstance(base, torch.fx.Node) else None
 
 
-def _mark_saved_tensor_data_aliases(
-    graph: torch.fx.GraphModule, num_fwd_outputs: int
+def _mark_saved_tensor_grad_masks(
+    gm: GraphModule, num_fwd_outputs: int, meta: ViewAndMutationMeta
 ) -> None:
-    # The partitioner's no-op removal erases .data's independent counter origin.
-    data_input_roots: set[torch.fx.Node] = set()
-    for node in graph.graph.nodes:
-        data_origin = any(
-            target is torch._C._autograd._get_data_attr  # type: ignore[attr-defined]
-            for _, target in node.meta.get("source_fn_stack", ())
-        )
-        base = _get_input_alias_base(node)
-        if data_origin or (
-            base is not None and base.meta.get("saved_tensor_from_data_alias", False)
-        ):
-            node.meta["saved_tensor_from_data_alias"] = True
-        if data_origin:
-            root: torch.fx.Node | None = node
-            while root is not None and root.op != "placeholder":
-                root = _get_input_alias_base(root)
-            if root is not None:
-                data_input_roots.add(root)
-    if not data_input_roots:
-        return
-    from ..partitioners import _get_backward_dependencies
-
-    checked_dependencies = _get_backward_dependencies(
-        graph,
-        num_fwd_outputs=num_fwd_outputs,
-        stop_at=lambda node: is_sym_node(node)
-        or node.meta.get("saved_tensor_from_data_alias", False)
-        or node.meta.get("saved_tensor_with_no_vc_check", False),
+    from ..partitioners import (
+        _extract_fwd_bwd_outputs,
+        _get_backward_dependencies,
+        _has_tag_is_backward,
+        _has_tag_is_forward,
+        _METADATA_ONLY_OPS,
     )
-    for node in data_input_roots:
-        if node not in checked_dependencies:
+
+    # Record eager checks before CSE can merge reads from different backward
+    # nodes and before a checked sibling can promote an unchecked stash.
+    num_tangents = len(meta.traced_tangents_descs)
+    if num_tangents < 2 and sum(info.requires_grad for info in meta.input_info) < 2:
+        return
+    primals = [n for n in gm.graph.find_nodes(op="placeholder") if _is_primal(n)]
+    primals = primals[len(meta.tokens) :]
+    if len(primals) != len(meta.input_info):
+        return
+    owners = {n: n for n in primals if isinstance(n.meta.get("val"), Tensor)}
+    if not any(
+        isinstance(u.target, torch._ops.OpOverload) and u.target.is_view
+        for inp in owners
+        for u in inp.users
+    ):
+        return
+
+    for node in gm.graph.nodes:
+        if node.op != "call_function":
+            continue
+        if node.is_impure():
+            return
+        if _has_tag_is_forward(node):
+            base = _get_input_alias_base(node)
+            if (
+                base is not None
+                and base in owners
+                and not node.meta.get("saved_tensor_from_data_alias")
+            ):
+                owners[node] = owners[base]
+
+    _, bwd, _, _ = _extract_fwd_bwd_outputs(gm, num_fwd_outputs=num_fwd_outputs)
+    all_grads = sum(
+        1 << i for i, info in enumerate(meta.input_info) if info.requires_grad
+    )
+    all_masks = all_grads, (1 << meta.num_forward_returns) - 1
+    masks: dict[torch.fx.Node, tuple[int, int]] = {}
+    for owner in primals:
+        if owner.meta.get("custom_saved_tensor_uses"):
+            masks[owner] = owner.meta.get("saved_tensor_grad_deps", all_masks)
+
+    for grad in bwd:
+        if grad in owners:
+            masks[owners[grad]] = all_masks
+    stashed_views: dict[torch.fx.Node, list[torch.fx.Node]] = defaultdict(list)
+    for node in _get_backward_dependencies(bwd):
+        if node.op != "call_function" or node in owners:
+            continue
+        if node.target in _METADATA_ONLY_OPS and is_sym_node(node):
+            continue
+        for inp in node.all_input_nodes:
+            owner = owners.get(inp)
+            if owner is None:
+                continue
+            if _has_tag_is_forward(node):
+                # A forward read may produce an independent saved tensor.
+                # Only charge it to the input if backward recomputes it.
+                masks.setdefault(owner, (0, 0))
+            elif node.meta.get("saved_tensor_with_no_vc_check"):
+                continue
+            elif "partitioner_tag" not in node.meta and inp.meta.get(
+                "saved_tensor_with_no_vc_check"
+            ):
+                if inp is not owner:
+                    stashed_views[inp].append(node)
+            elif "partitioner_tag" not in node.meta and owner.meta.get(
+                "custom_saved_tensor_uses"
+            ):
+                continue
+            elif _has_tag_is_backward(node):
+                args, outs = masks.get(owner, (0, 0))
+                in_mask, out_mask = node.meta.get("saved_tensor_grad_deps", all_masks)
+                masks[owner] = args | in_mask, outs | out_mask
+            else:
+                masks[owner] = all_masks
+    for owner, (in_mask, out_mask) in masks.items():
+        # Only returns that receive a tangent can trigger a check.
+        if out_mask.bit_count() >= num_tangents:
+            out_mask = 0
+        if in_mask != all_grads or out_mask:
+            owner.meta["saved_tensor_grad_mask"] = in_mask, out_mask
+
+    # Give a view created and stashed inside a custom forward the same
+    # separate backward alias as a stashed argument before no-op removal.
+    for view, users in stashed_views.items():
+        if "saved_tensor_grad_mask" not in owners[view].meta:
+            continue
+        with gm.graph.inserting_before(min(users)):
+            alias = gm.graph.call_function(aten.alias.default, (view,))
+        alias.meta.update(view.meta, partitioner_tag="is_backward")
+        for user in users:
+            user.replace_input_with(view, alias)
+
+
+def _is_data_alias(node: torch.fx.Node) -> bool:
+    return node.meta.get("saved_tensor_from_data_alias", False) or any(
+        target is torch._C._autograd._get_data_attr  # type: ignore[attr-defined]
+        for _, target in node.meta.get("source_fn_stack", ())
+    )
+
+
+def _mark_saved_tensor_aliases(
+    gm: GraphModule,
+    num_fwd_outputs: int,
+    fw_metadata: ViewAndMutationMeta | None = None,
+) -> None:
+    from ..partitioners import _extract_fwd_bwd_outputs, _has_tag_is_forward
+
+    # Record .data and direct ctx saves before partitioning removes no-op views.
+    has_data_alias = False
+    stashed: set[torch.fx.Node] = set()
+    for node in gm.graph.nodes:
+        base = _get_input_alias_base(node) if has_data_alias or stashed else None
+        if _is_data_alias(node) or (
+            base is not None and base.meta.get("saved_tensor_from_data_alias")
+        ):
+            # Accessing .data after unpacking a checked save still checks it.
+            if _has_tag_is_forward(node):
+                node.meta["saved_tensor_from_data_alias"] = True
+                has_data_alias = True
+            else:
+                node.meta.pop("saved_tensor_from_data_alias", None)
+        if node.meta.get("saved_tensor_with_no_vc_check") or base in stashed:
+            stashed.add(node)
+
+    if fw_metadata is not None:
+        _mark_saved_tensor_grad_masks(gm, num_fwd_outputs, fw_metadata)
+    if not has_data_alias and not stashed:
+        return
+
+    fwd, bwd, _, _ = _extract_fwd_bwd_outputs(gm, num_fwd_outputs=num_fwd_outputs)
+    _resolve_saved_tensor_checks(bwd, stashed)
+    _preserve_stashed_reads(gm.graph, fwd, bwd, stashed)
+
+
+def _resolve_saved_tensor_checks(
+    bwd_outputs: list[torch.fx.Node], stashed: set[torch.fx.Node]
+) -> None:
+    # A checked use wins when a view is also saved directly on ctx.
+    from ..partitioners import _get_backward_dependencies, _has_tag_is_forward
+
+    data_inputs: set[torch.fx.Node] = set()
+
+    def checked_inputs(node: torch.fx.Node) -> Generator[torch.fx.Node, None, None]:
+        if is_sym_node(node) or node.meta.get("saved_tensor_with_no_vc_check"):
+            return
+        if node.meta.get("saved_tensor_from_data_alias"):
+            while (base := _get_input_alias_base(node)) is not None:
+                node = base
+            if node.op == "placeholder":
+                data_inputs.add(node)
+            return
+
+        forward = _has_tag_is_forward(node)
+        base = _get_input_alias_base(node) if forward else None
+        inputs = [base] if base is not None else node.all_input_nodes
+        for inp in inputs:
+            if forward and base is None and inp in stashed:
+                continue
+            if inp.meta.get("saved_tensor_with_no_vc_check"):
+                # The custom backward interpreter has no partitioner tag.
+                # Its directly returned gradients are backward aliases.
+                if "partitioner_tag" not in node.meta or not _has_tag_is_forward(inp):
+                    continue
+                inp.meta["saved_tensor_with_no_vc_check"] = False
+            yield inp
+
+    checked = _get_backward_dependencies(bwd_outputs, checked_inputs)
+    for node in data_inputs:
+        if node not in checked:
             node.meta["saved_tensor_from_data_alias"] = True
+
+
+def _preserve_stashed_reads(
+    graph: torch.fx.Graph,
+    fwd_outputs: list[torch.fx.Node],
+    bwd_outputs: list[torch.fx.Node],
+    stashed: set[torch.fx.Node],
+) -> None:
+    from ..partitioners import (
+        _get_backward_dependencies,
+        _has_tag_is_forward,
+        _has_tag_must_be_in_forward,
+        _METADATA_ONLY_OPS,
+        _pin_mutable_input_read,
+    )
+
+    # A caller write also changes .data, without bumping its independent counter.
+    caller_owned: set[StorageWeakRef] = set()
+    for node in itertools.chain(graph.find_nodes(op="placeholder"), fwd_outputs):
+        caller_owned.update(_storage_refs(node))
+
+    live: set[torch.fx.Node] = set()
+    for node in reversed(graph.nodes):
+        data_alias = node.meta.get("saved_tensor_from_data_alias")
+        if not data_alias and "saved_tensor_with_no_vc_check" not in node.meta:
+            continue
+        if caller_owned.isdisjoint(_storage_refs(node)):
+            continue
+        live.add(node)
+        if data_alias:
+            stashed.add(node)
+        if not node.meta.get("saved_tensor_with_no_vc_check"):
+            continue
+        # Min-cut may save a view's base. Never exempt a different user.
+        base = _get_input_alias_base(node)
+        if node.target is aten.alias.default and not _has_tag_is_forward(node):
+            # A no-op view can disappear before partitioning. Only the
+            # original input stash sees a subsequent set_ on the caller.
+            node.meta["stashed_graph_input"] = base is not None and _is_primal(base)
+        if base is not None and base.users.keys() == {node}:
+            base.meta.setdefault("saved_tensor_with_no_vc_check", True)
+
+    # Keep forward snapshots and defer live reads until after the caller's write.
+    for node in _get_backward_dependencies(bwd_outputs):
+        if (
+            node.op != "call_function"
+            or node.target in _METADATA_ONLY_OPS
+            or is_sym_node(node)
+        ):
+            continue
+        if _has_tag_is_forward(node):
+            if _get_view_type(node.target) is _ViewType.NonView and any(
+                inp in stashed for inp in node.all_input_nodes
+            ):
+                _pin_mutable_input_read(node)
+        elif not _has_tag_must_be_in_forward(node) and any(
+            inp in live for inp in node.all_input_nodes
+        ):
+            node.meta["partitioner_tag"] = "must_be_in_backward"
 
 
 def _partition_joint_graph_into_fw_bw(
@@ -2345,7 +2558,9 @@ def _partition_joint_graph_into_fw_bw(
         + num_tokens  # See Note [Side-Effectful Tokens in AOTAutograd]
     )
 
-    _mark_saved_tensor_data_aliases(fx_g, num_inner_fwd_outputs)
+    _mark_saved_tensor_aliases(
+        fx_g, num_inner_fwd_outputs, fw_metadata if inner_meta is fw_metadata else None
+    )
     fx_g = run_joint_graph_passes_on_hops(
         fx_g, joint_inputs, aot_config, default_partition_fn=partition_fn
     )
@@ -2437,6 +2652,147 @@ def _maybe_unlift_partitioned_effect_tokens(
     return num_inner_fwd_outputs, joint_inputs
 
 
+def _saved_tensor_grad_readers(graph: torch.fx.Graph, num_symints: int) -> list[int]:
+    from ..partitioners import _METADATA_ONLY_OPS
+
+    # Use the partitioned backward so saved snapshots stop the dependency
+    # walk, while recomputation still reads the original input.
+    deps: dict[torch.fx.Node, int] = defaultdict(int)
+    for i, grad in enumerate(pytree.tree_leaves(graph.output_node().args[0])):
+        if grad is not None:
+            deps[grad] |= 1 << i
+    for node in reversed(graph.nodes):
+        if node.op != "call_function" or node not in deps:
+            continue
+        # The compiled backward still computes discarded gradients. Don't
+        # feed changed values to indexing, custom operators or side effects.
+        readers = deps[node]
+        target = node.target
+        value = node.meta.get("val")
+        if target in _METADATA_ONLY_OPS and is_sym_node(node):
+            continue
+        if not (
+            isinstance(target, torch._ops.OpOverload)
+            and target.namespace in ("aten", "prims")
+            and isinstance(value, Tensor)
+            and value.dtype.is_floating_point
+            and (
+                torch.Tag.pointwise in target.tags
+                or torch.Tag.reduction in target.tags
+                or _get_input_alias_base(node) is not None
+                or target in (torch.ops.aten.mm.default, torch.ops.aten.bmm.default)
+            )
+        ):
+            readers = -1  # Propagate an unsafe use through every union below.
+        for inp in node.all_input_nodes:
+            deps[inp] |= readers
+    return [deps[n] for n in graph.find_nodes(op="placeholder")[num_symints:]]
+
+
+def _zeroable_saved_tensors(graph: torch.fx.Graph, num_symints: int) -> set[int]:
+    # A discarded output still contributes to the compiled backward. A zero
+    # cotangent alone is insufficient (0 * NaN is NaN). Permit zeroing a save
+    # only for a product or mask with that cotangent and additive accumulation.
+    aten = torch.ops.aten
+
+    def preserves_zero(node: torch.fx.Node) -> bool:
+        # Reductions and scaling can occur on either side of the product.
+        if node.target in (
+            aten.sum.default,
+            aten.sum.dim_IntList,
+            aten.neg.default,
+            aten._to_copy.default,
+            torch.ops.prims.convert_element_type.default,
+        ):
+            return True
+        divide = node.target in (aten.div.Scalar, aten.div.Tensor)
+        if not divide and node.target not in (aten.mul.Scalar, aten.mul.Tensor):
+            return False
+        if len(node.args) != 2:
+            return False
+        scale = node.args[1]
+        if isinstance(scale, torch.fx.Node):
+            scale = scale.meta.get("val")
+        value = node.meta.get("val")
+        if not isinstance(value, Tensor) or not value.dtype.is_floating_point:
+            return False
+        if divide and (type(scale) is int or isinstance(scale, torch.SymInt)):
+            return statically_known_true(scale != 0)
+        if type(scale) is not int and type(scale) is not float:
+            return False
+        info = torch.finfo(value.dtype)
+        if divide:
+            # A large divisor preserves zero even if it rounds to infinity.
+            return info.tiny <= abs(scale) < torch.inf
+        return abs(scale) <= info.max
+
+    cotangents: set[torch.fx.Node] = set()
+    for node in graph.nodes:
+        if isinstance(node.meta.get("desc"), TangentAOTInput) or (
+            node.op == "call_function"
+            and (
+                _get_input_alias_base(node) in cotangents
+                or (preserves_zero(node) and node.args[0] in cotangents)
+                # Multiple returned losses can feed the same backward node.
+                or (
+                    node.target is aten.add.Tensor
+                    and not node.kwargs
+                    and all(
+                        isinstance(arg, torch.fx.Node) and arg in cotangents
+                        for arg in node.args
+                    )
+                )
+            )
+        ):
+            cotangents.add(node)
+        elif node.target in (aten.scalar_tensor.default, aten.full.default):
+            # Inductor lowers the zero branch of where to full([], 0).
+            fill = node.args[-1] if node.args else None
+            if type(fill) in (int, float) and fill == 0:
+                cotangents.add(node)
+
+    additive = {graph.output_node()}
+    products: set[torch.fx.Node] = set()
+    for node in reversed(graph.nodes):
+        if node.op != "call_function" or node.target is aten.as_strided.default:
+            continue
+        # A zero replacement preserves the saved sizes and strides. Its
+        # storage offset may change.
+        if node.target in (
+            aten.sym_size.int,
+            aten.sym_numel.default,
+            aten.sym_stride.int,
+        ):
+            products.add(node)
+            continue
+        view = _get_input_alias_base(node) is not None
+        if (
+            view
+            and not node.meta.get("saved_tensor_with_no_vc_check")
+            and node.users.keys() <= products
+        ):
+            products.add(node)
+        if not node.users.keys() <= additive:
+            continue
+        if (
+            view
+            or preserves_zero(node)
+            or (node.target is aten.add.Tensor and "alpha" not in node.kwargs)
+        ):
+            additive.add(node)
+        elif node.target in (aten.mul.Tensor, aten.mm.default, aten.bmm.default):
+            if any(inp in cotangents for inp in node.all_input_nodes):
+                products.add(node)
+        elif (
+            node.target is aten.where.self
+            and len(node.args) == 3
+            and all(inp in cotangents for inp in node.args[1:])
+        ):
+            products.add(node)
+    saved = graph.find_nodes(op="placeholder")[num_symints:]
+    return {i for i, n in enumerate(saved) if n.users.keys() <= products}
+
+
 def _categorize_saved_tensors_for_backward(
     fw_module: torch.fx.GraphModule,
     bw_module: torch.fx.GraphModule,
@@ -2483,19 +2839,27 @@ def _categorize_saved_tensors_for_backward(
     num_opaque_objects_saved_for_bw = 0
     saved_tensor_is_graph_input: list[bool] = []
     saved_tensor_inputs_mutated_in_bw: dict[int, int] = {}
-    saved_tensor_input_alias_indices: list[int | None] = []
-    unwrapped_input_idx = {node: i for i, node in enumerate(placeholders)}
+    saved_tensor_input_alias_indices: list[SavedTensorInputAlias] = []
+    unwrapped_input_idx = {
+        node: i for i, node in enumerate(placeholders) if _is_primal(node)
+    }
 
-    def input_alias_index(node: torch.fx.Node) -> int | None:
-        while True:
-            if node.meta.get("saved_tensor_from_data_alias", False):
+    def input_alias_index(node: torch.fx.Node | None) -> SavedTensorInputAlias:
+        if node is not None and "stashed_graph_input" in node.meta:
+            while (base := _get_input_alias_base(node)) is not None:
+                node = base
+            if "saved_tensor_grad_mask" in node.meta:
+                return unwrapped_input_idx.get(node)
+            return None
+        while node is not None:
+            if node.meta.get("saved_tensor_with_no_vc_check"):
                 return None
-            if node in unwrapped_input_idx:
-                return unwrapped_input_idx[node]
-            base = _get_input_alias_base(node)
-            if base is None:
-                return None
-            node = base
+            if node.meta.get("saved_tensor_from_data_alias"):
+                return "data"
+            if node.op == "placeholder":
+                return unwrapped_input_idx.get(node)
+            node = _get_input_alias_base(node)
+        return None
 
     for idx, node in enumerate(fw_outs_saved_for_bw):
         if is_sym_node(node):
@@ -2512,13 +2876,11 @@ def _categorize_saved_tensors_for_backward(
                 # and returned from the autograd.Function output, we need to
                 # detach() it to prevent a reference cycle. Record
                 # if the saved_tensor is a graph input here to help.
-                is_graph_input = node.op == "placeholder"
-                saved_tensor_is_graph_input.append(is_graph_input)
-                saved_tensor_input_alias_indices.append(
-                    None
-                    if node.meta.get("saved_tensor_with_no_vc_check", False)
-                    else input_alias_index(node)
+                saved_tensor_is_graph_input.append(
+                    node.op == "placeholder"
+                    or node.meta.get("stashed_graph_input", False)
                 )
+                saved_tensor_input_alias_indices.append(input_alias_index(node))
                 # record dynamic tensor activations
                 dynamic_dims: set[int] = {
                     dim
@@ -2533,8 +2895,6 @@ def _categorize_saved_tensors_for_backward(
             saved_tensor_is_graph_input.append(False)
             saved_tensor_input_alias_indices.append(None)
 
-    fw_metadata.num_symints_saved_for_bw = num_symints_saved_for_bw
-    fw_metadata.num_opaque_objects_saved_for_bw = num_opaque_objects_saved_for_bw
     num_tensors_saved_for_bw = (
         num_fw_outs_saved_for_bw
         - num_symints_saved_for_bw
@@ -2545,14 +2905,6 @@ def _categorize_saved_tensors_for_backward(
             "expected one saved_tensor_is_graph_input entry per saved tensor, "
             f"got {len(saved_tensor_is_graph_input)} != {num_tensors_saved_for_bw}"
         )
-    fw_metadata.saved_tensor_is_graph_input = saved_tensor_is_graph_input
-    fw_metadata.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
-    fw_metadata.saved_tensor_input_alias_indices = saved_tensor_input_alias_indices
-    inner_meta.num_symints_saved_for_bw = num_symints_saved_for_bw
-    inner_meta.num_opaque_objects_saved_for_bw = num_opaque_objects_saved_for_bw
-    inner_meta.saved_tensor_is_graph_input = saved_tensor_is_graph_input
-    inner_meta.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
-    inner_meta.saved_tensor_input_alias_indices = saved_tensor_input_alias_indices
 
     # See Note [Activations with no version counter checks in eager]
     # Count tensors saved with no version counter check.
@@ -2565,8 +2917,54 @@ def _categorize_saved_tensors_for_backward(
         if isinstance(node, torch.fx.Node)
         and node.meta.get("saved_tensor_with_no_vc_check", False)
     )
-    fw_metadata.num_tensors_saved_with_no_vc_check = num_tensors_saved_with_no_vc_check
-    inner_meta.num_tensors_saved_with_no_vc_check = num_tensors_saved_with_no_vc_check
+    for meta in (fw_metadata, inner_meta):
+        meta.num_symints_saved_for_bw = num_symints_saved_for_bw
+        meta.num_opaque_objects_saved_for_bw = num_opaque_objects_saved_for_bw
+        meta.saved_tensor_is_graph_input = saved_tensor_is_graph_input
+        meta.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
+        meta.saved_tensor_input_alias_indices = saved_tensor_input_alias_indices
+        meta.num_tensors_saved_with_no_vc_check = num_tensors_saved_with_no_vc_check
+
+    fw_metadata.saved_tensor_grad_masks = {}
+    safe_to_zero = None
+    readers = None
+    all_grads = 0
+    num_checked = num_tensors_saved_for_bw - num_tensors_saved_with_no_vc_check
+    live_inputs = set(saved_tensor_input_alias_indices[num_checked:])
+    for i, owner in enumerate(saved_tensor_input_alias_indices[:num_checked]):
+        if not isinstance(owner, int):
+            continue
+        # Keep a direct input checked unless a separate saved alias carries
+        # the live ctx read and the checked consumer can be pruned.
+        if saved_tensor_is_graph_input[i] and owner not in live_inputs:
+            continue
+        mask = placeholders[owner].meta.get("saved_tensor_grad_mask")
+        if mask is None:
+            continue
+        if readers is None:
+            readers = _saved_tensor_grad_readers(
+                bw_module.graph, num_symints_saved_for_bw
+            )
+            all_grads = sum(
+                1 << j
+                for j, info in enumerate(fw_metadata.input_info)
+                if info.requires_grad
+            )
+        if readers[i] < 0:
+            continue
+        args, outs = mask
+        args |= readers[i]
+        if args == all_grads:
+            args = 0
+        if outs:
+            if safe_to_zero is None:
+                safe_to_zero = _zeroable_saved_tensors(
+                    bw_module.graph, num_symints_saved_for_bw
+                )
+            if i not in safe_to_zero:
+                outs = 0
+        if args or outs:
+            fw_metadata.saved_tensor_grad_masks[i] = args, outs
 
     if torch._functorch.config.donated_buffer:
         fw_metadata.bw_donated_idxs = collect_bw_donated_buffer_idxs(

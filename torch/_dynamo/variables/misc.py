@@ -1301,6 +1301,7 @@ class AutogradFunctionVariable(VariableTracker):
 @dataclasses.dataclass
 class SavedTensorBox:
     tensors: list[VariableTracker] = dataclasses.field(default_factory=list)
+    unpacked: bool = False
 
 
 class AutogradFunctionContextVariable(UserDefinedObjectVariable):
@@ -1514,6 +1515,8 @@ class AutogradFunctionContextVariable(UserDefinedObjectVariable):
                 return variables.ConstantVariable.create(None)
             return variables.TupleVariable(list(self.dirty_tensors))
         if name == "saved_tensors" and self.saved_tensors is not None:
+            if self.inference:
+                self.saved_tensors.unpacked = True
             return variables.TupleVariable(list(self.saved_tensors.tensors))
 
         return super().tp_getattro_impl(tx, name)

@@ -18,6 +18,7 @@
 #include <torch/csrc/DynamicTypes.h>
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/THP.h>
+#include <torch/csrc/autograd/anomaly_mode.h>
 #include <torch/csrc/autograd/functions/accumulate_grad.h>
 #include <torch/csrc/autograd/functions/basic_ops.h>
 #include <torch/csrc/autograd/functions/utils.h>
@@ -44,6 +45,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -106,9 +108,12 @@ PyObject* materialize_needs_input_grad(THPFunction* self) {
   return Py_NewRef(self->needs_input_grad);
 }
 
+enum class SavedTensorMode { Check, Raw, Zero };
+
 static PyObject* unpack_saved_variables(
     THPFunction* self,
-    const std::function<PyObject*(const Variable&)>& unpack_fn) {
+    const std::function<PyObject*(const Variable&)>& unpack_fn,
+    at::ArrayRef<SavedTensorMode> modes = {}) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(!self->has_freed_buffers, ERR_BACKWARD_TWICE);
   auto& saved_variables = self->saved_variables;
@@ -129,7 +134,20 @@ static PyObject* unpack_saved_variables(
   // and in any case saved_for will be non-NULL.)
   TORCH_INTERNAL_ASSERT(saved_for);
   for (const auto i : c10::irange(num_saved)) {
-    auto unpacked_var = saved_variables[i].unpack(saved_for);
+    const auto& var = saved_variables[i];
+    const auto mode = modes.empty() ? SavedTensorMode::Check : modes[i];
+    // A saved tensor hook must still run even for a pruned derivative.
+    auto raw =
+        mode == SavedTensorMode::Check ? std::nullopt : var.get_raw_data();
+    auto unpacked_var =
+        raw.has_value() ? std::move(*raw) : var.unpack(saved_for);
+    if (mode == SavedTensorMode::Zero && unpacked_var.defined()) {
+      // An absent output can still contribute 0 * NaN to a requested
+      // gradient. Only saves proven exclusive to that output can be zeroed.
+      unpacked_var = unpacked_var.new_empty_strided_symint(
+          unpacked_var.sym_sizes(), unpacked_var.sym_strides());
+      unpacked_var.zero_();
+    }
     THPObjectPtr value;
     if (!unpacked_var.defined()) {
       value = Py_NewRef(Py_None);
@@ -140,6 +158,13 @@ static PyObject* unpack_saved_variables(
   }
   return saved.release();
   END_HANDLE_TH_ERRORS
+}
+
+Variable zeros_without_gil(
+    const VariableInfo& variable,
+    at::OptionalDeviceGuard& device_guard) {
+  pybind11::gil_scoped_release gil;
+  return variable.zeros(device_guard);
 }
 
 PyObject* to_py_size(const std::vector<c10::SymInt>& size) {
@@ -482,7 +507,18 @@ variable_list PyNode::apply_with_saved(
   saved.before(f->materialize_non_diff_grads);
   saved.before(f->output_info);
   saved.before(f->input_info);
-  variable_list result = apply_with_saved_impl(variable_list(inputs), saved);
+  // Compiled Autograd bypasses the AOT backward wrapper that normally
+  // materializes missing gradients after checking which outputs participated.
+  variable_list grads(inputs);
+  if (!f->materialize_grads && f->boxed_grads_call && is_aot_backward()) {
+    at::OptionalDeviceGuard device_guard;
+    for (const auto i : c10::irange(grads.size())) {
+      if (!grads[i].defined() && !input_metadata(i).was_default_constructed()) {
+        grads[i] = zeros_without_gil(f->output_info[i], device_guard);
+      }
+    }
+  }
+  variable_list result = apply_with_saved_impl(grads, saved);
   saved.after(f->compiled_autograd_symints);
   saved.after(f->saved_variables);
   saved.after(f->needs_input_grad);
@@ -496,12 +532,6 @@ PyObject* PyNode::to_py_args(
     const variable_list& inputs,
     at::OptionalDeviceGuard* device_guard) {
   auto* py_fn = reinterpret_cast<THPFunction*>(pyobj());
-
-  auto zeros_without_gil = [](const VariableInfo& variable,
-                              at::OptionalDeviceGuard& dg) {
-    pybind11::gil_scoped_release gil;
-    return variable.zeros(dg);
-  };
 
   auto num_inputs = inputs.size();
   THPObjectPtr pyInputs(PyTuple_New(static_cast<Py_ssize_t>(num_inputs)));
@@ -2026,7 +2056,9 @@ int THPFunction_set_materialize_non_diff_grads(
   END_HANDLE_TH_ERRORS_RET(-1)
 }
 
-PyObject* THPFunction_saved_tensors(THPFunction* self, void* _unused) {
+PyObject* get_saved_tensors(
+    THPFunction* self,
+    at::ArrayRef<SavedTensorMode> modes = {}) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(
       !self->saved_tensors_accessed_and_cleared,
@@ -2038,7 +2070,7 @@ PyObject* THPFunction_saved_tensors(THPFunction* self, void* _unused) {
     return Py_NewRef(self->saved_for_forward);
   } else {
     PyObject* result = unpack_saved_variables(
-        self, [](const Variable& var) { return THPVariable_Wrap(var); });
+        self, [](const Variable& var) { return THPVariable_Wrap(var); }, modes);
     if (!result) {
       return nullptr;
     }
@@ -2050,6 +2082,108 @@ PyObject* THPFunction_saved_tensors(THPFunction* self, void* _unused) {
 
     return result;
   }
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* THPFunction_saved_tensors(THPFunction* self, void* _unused) {
+  return get_saved_tensors(self);
+}
+
+PyObject* THPFunction_saved_tensors_for_backward(
+    PyObject* obj,
+    PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* deps = nullptr;
+  PyObject* grad_args = nullptr;
+  if (!PyArg_ParseTuple(
+          args,
+          "OO!:_saved_tensors_for_backward",
+          &deps,
+          &PyList_Type,
+          &grad_args)) {
+    return nullptr;
+  }
+  auto* self = reinterpret_cast<THPFunction*>(obj);
+  const auto& node = self->cdata;
+  if (!node || self->saved_variables.empty()) {
+    return get_saved_tensors(self);
+  }
+
+  // AOTAutograd defers materialization to distinguish a missing gradient
+  // from an explicitly supplied zero. Keep non-differentiable slots as None.
+  c10::SmallVector<bool, 24> outputs;
+  bool missing_output = false;
+  if (!self->materialize_grads) {
+    at::OptionalDeviceGuard device_guard;
+    const auto count = self->output_info.size();
+    TORCH_CHECK(
+        count == node->num_inputs() &&
+            static_cast<Py_ssize_t>(count) == PyList_Size(grad_args),
+        "Invalid number of output gradients");
+    for (const auto i : c10::irange(count)) {
+      const auto index = static_cast<Py_ssize_t>(i);
+      THPObjectPtr grad(PyList_GetItemRef(grad_args, index));
+      if (!grad) {
+        return nullptr;
+      }
+      outputs.push_back(grad.get() != Py_None);
+      if (!outputs.back() &&
+          !node->input_metadata(i).was_default_constructed()) {
+        missing_output = true;
+        auto* zero = THPVariable_Wrap(
+            zeros_without_gil(self->output_info[i], device_guard));
+        if (!zero || PyList_SetItem(grad_args, index, zero) < 0) {
+          return nullptr;
+        }
+      }
+    }
+  }
+
+  const auto* exec_info = get_current_graph_task_exec_info();
+  if (!exec_info || (exec_info->empty() && !missing_output) ||
+      node.get() != get_current_node().get() || !node->post_hooks().empty() ||
+      AnomalyMode::is_enabled()) {
+    return get_saved_tensors(self);
+  }
+
+  // AOTAutograd indexes arguments, but next_edges only counts tensors.
+  c10::SmallVector<bool, 24> inputs;
+  if (!exec_info->empty()) {
+    size_t edge = 0;
+    for (bool is_tensor : self->is_variable_input) {
+      inputs.push_back(
+          !is_tensor || !node->next_edge(edge).is_valid() ||
+          node->task_should_compute_output(edge));
+      edge += is_tensor;
+    }
+  }
+
+  using Indices = std::vector<size_t>;
+  using Dependencies = std::unordered_map<size_t, std::pair<Indices, Indices>>;
+  auto needed = [](const Indices& indices, at::ArrayRef<bool> active) {
+    if (indices.empty() || active.empty()) {
+      return true;
+    }
+    for (const auto i : indices) {
+      TORCH_CHECK(
+          i < active.size(), "Invalid saved tensor gradient dependency");
+      if (active[i]) {
+        return true;
+      }
+    }
+    return false;
+  };
+  c10::SmallVector<SavedTensorMode, 24> modes(
+      self->saved_variables.size(), SavedTensorMode::Check);
+  for (const auto& [slot, readers] : py::cast<Dependencies>(py::handle(deps))) {
+    TORCH_CHECK(slot < modes.size(), "Invalid saved tensor index");
+    if (!needed(readers.first, inputs)) {
+      modes[slot] = SavedTensorMode::Raw;
+    } else if (!needed(readers.second, outputs)) {
+      modes[slot] = SavedTensorMode::Zero;
+    }
+  }
+  return get_saved_tensors(self, modes);
   END_HANDLE_TH_ERRORS
 }
 
@@ -2353,6 +2487,10 @@ static struct PyMethodDef THPFunction_methods[] = {
     {(char*)"maybe_clear_saved_tensors",
      THPFunction_maybe_clear_saved_tensors,
      METH_NOARGS,
+     nullptr},
+    {(char*)"_saved_tensors_for_backward",
+     THPFunction_saved_tensors_for_backward,
+     METH_VARARGS,
      nullptr},
     {(char*)"apply",
      castPyCFunctionWithKeywords(THPFunction_apply),
