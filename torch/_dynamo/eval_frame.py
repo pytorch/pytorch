@@ -701,12 +701,8 @@ class OptimizedModule(torch.nn.Module):
 
     def _aot_compile(self, inputs: list[torch._dynamo.aot_compile.ModelInput]) -> None:
         """
-        Deprecated, use torch.precompile: AOT Compile a set of inputs and use that as the
-        forward function
+        Experimental: AOT Compile a set of inputs and use that as the forward function
         """
-        from torch._dynamo.aot_compile import _warn_deprecated
-
-        _warn_deprecated("torch.compile(module)._aot_compile()")
         model = self._orig_mod
         hooks = self.dynamo_ctx._hooks
         if hooks is None:
@@ -750,9 +746,8 @@ class OptimizedModule(torch.nn.Module):
             raise RuntimeError(
                 "AOT Compile is not enabled, please set torch._dynamo.config.enable_aot_compile=True"
             )
-        from torch._dynamo.aot_compile import _warn_deprecated, AOTCompiledModel
+        from torch._dynamo.aot_compile import AOTCompiledModel
 
-        _warn_deprecated("torch.compile(module)._load_aot_compiled_module()")
         compiled_forward = AOTCompiledModel.deserialize(self._orig_mod, data)
         if not isinstance(compiled_forward, AOTCompiledModel):
             raise AssertionError(
@@ -1166,12 +1161,8 @@ class _TorchDynamoContext:
         fn = innermost_fn(fn)
 
         def aot_compile(example_inputs: tuple[tuple[Any, ...], dict[str, Any]]) -> Any:
-            from torch._dynamo.aot_compile import (
-                _warn_deprecated,
-                aot_compile_fullgraph,
-            )
+            from torch._dynamo.aot_compile import aot_compile_fullgraph
 
-            _warn_deprecated("torch.compile(...).aot_compile()")
             if torch._inductor.config.force_disable_caches:
                 raise RuntimeError(
                     "Cannot precompile with torch._inductor.config.force_disable_caches=True; caching is required."

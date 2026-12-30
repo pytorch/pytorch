@@ -925,7 +925,6 @@ wrap_top_frame = False
 record_runtime_overhead = True
 
 # Flag to enable the use of torch.compile().aot_compile() API. Should be always True.
-# The API is deprecated in favor of torch.precompile.
 enable_aot_compile = True
 
 # HACK: this is for testing custom ops profiling only
