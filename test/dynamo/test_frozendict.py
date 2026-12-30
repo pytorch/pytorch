@@ -759,8 +759,22 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         _, actual = self.assert_fallback(fn, torch.ones(1), partial(dict, **{key: 1}))
         self.assertIs(actual, key)
 
+    @parametrize("via_partial", [False, True])
+    def test_unrelated_keywords(self, via_partial):
+        def fn(x, cfg):
+            norm = torch.nn.functional.layer_norm
+            if via_partial:
+                y = partial(norm, weight=cfg["weight"])(x, (3,))
+            else:
+                y = norm(x, (3,), **cfg)
+            return frozendict(weight=y)["weight"] + 1
+
+        args = torch.randn(3), {"weight": torch.randn(3)}
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+
     @parametrize_mapping_type
-    def test_duplicate_proxy_keyword(self, mapping_type):
+    def test_expanded_proxy_keyword_fallback(self, mapping_type):
         make = frozendict if mapping_type is dict else dict
 
         def fn(x, d):
@@ -771,7 +785,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         reason = (
-            "expanding frozendict entries"
+            "dict merge from frozen keys"
             if make is dict
             else "keyword names without a runtime key source"
         )
@@ -1756,6 +1770,17 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             reason="dict merge from frozen keys",
         )
 
+    def test_expand_frozen_keywords(self):
+        @torch.compile(backend="eager")
+        def fn(x, src):
+            return x + 1, dict(**src)
+
+        x = torch.ones(1)
+        for _ in range(2):
+            key = "".join(["dynamic", "key"])
+            _, result = fn(x, frozendict({key: x}))
+            self.assertIs(next(iter(result)), key)
+
     def test_update_expanded_keywords(self):
         def fn(dst, src, kwargs):
             dst.update(src, **kwargs)
@@ -1784,12 +1809,11 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             return x + 1, result
 
         x, src = torch.ones(1), frozendict({123456: 2})
-        reason = (
-            "expanding frozendict entries" if unpack else "dict merge from frozen keys"
-        )
         for _ in range(2):
             key = int("123456")
-            _, result = self.assert_fallback(fn, x, {key: 1}, src, reason=reason)
+            _, result = self.assert_fallback(
+                fn, x, {key: 1}, src, reason="dict merge from frozen keys"
+            )
             self.assertIs(next(iter(result)), key)
             self.assertEqual(result[key], 2)
 

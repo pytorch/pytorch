@@ -1132,7 +1132,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             # escaped through an earlier iteration or copy.
             if self.items or (self.source and tx.output.side_effects.is_modified(self)):
                 FrozenDictVariable.unsupported("dict merge from frozen keys")
-            if any(id(k) in tx.output.untracked_keyword_ids for k in kwargs):
+            # DICT_MERGE builds **kwargs, losing the source of each runtime key.
+            if tx.current_instruction.opname == "DICT_MERGE" or (
+                kwargs and kwargs is not tx.literal_kwargs
+            ):
                 FrozenDictVariable.unsupported("dict.update with expanded keywords")
         if args or kwargs:
             tx.output.side_effects.mutation(self)
@@ -1968,7 +1971,7 @@ if torch._has_frozendict:
                     cls.unsupported("frozendict iterable")
                 if not isinstance(other, FrozenDictVariable):
                     cls.check_key_sources(tx, items)
-            if any(id(name) in tx.output.untracked_keyword_ids for name in kwargs):
+            if kwargs and kwargs is not tx.literal_kwargs:
                 cls.unsupported("keyword names without a runtime key source")
             for name, value in kwargs.items():
                 items[HashableTracker(ConstantVariable.create(name))] = value
