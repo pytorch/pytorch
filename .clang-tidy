@@ -1,10 +1,7 @@
 ---
 # NOTE there must be no spaces before the '-', so put the comma last.
-# NOTE the modernize-use-{ranges,constraints,designated-initializers} and
-# readability-container-contains checks are disabled because they advise
-# C++20-only constructs (std::ranges, requires-clauses, designated
-# initializers, associative-container .contains()) that some internal builds
-# still on C++17 cannot compile.
+# TODO: enable modernize-use-{ranges,constraints,designated-initializers}. C++20 is
+# available, but existing code needs cleanup first.
 # The check bugprone-unchecked-optional-access is also turned on.
 # Note that it can cause clang-tidy to hang randomly. The tracking issue
 # can be found at https://github.com/llvm/llvm-project/issues/69369.
@@ -12,7 +9,6 @@
 InheritParentConfig: true
 Checks: '
 clang-analyzer-*,
--clang-analyzer-optin.cplusplus.UninitializedObject,
 bugprone-*,
 -bugprone-assignment-in-selection-statement,
 -bugprone-command-processor,
@@ -21,14 +17,12 @@ bugprone-*,
 -bugprone-exception-copy-constructor-throws,
 -bugprone-forward-declaration-namespace,
 -bugprone-invalid-enum-default-initialization,
--bugprone-lambda-function-name,
 -bugprone-macro-parentheses,
 -bugprone-random-generator-seed,
 -bugprone-reserved-identifier,
 -bugprone-return-const-ref-from-parameter,
 -bugprone-signed-bitwise,
 -bugprone-std-namespace-modification,
--bugprone-swapped-arguments,
 -bugprone-throwing-static-initialization,
 -bugprone-unchecked-string-to-number-conversion,
 -bugprone-unhandled-code-paths,
@@ -57,7 +51,6 @@ cppcoreguidelines-*,
 -facebook-hte-RelativeInclude,
 misc-*,
 -misc-anonymous-namespace-in-header,
--misc-confusable-identifiers,
 -misc-const-correctness,
 -misc-explicit-constructor,
 -misc-include-cleaner,
@@ -66,7 +59,6 @@ misc-*,
 -misc-non-private-member-variables-in-classes,
 -misc-override-with-different-visibility,
 -misc-unused-parameters,
--misc-unused-using-decls,
 -misc-use-anonymous-namespace,
 modernize-*,
 -modernize-avoid-c-style-cast,
@@ -80,28 +72,29 @@ modernize-*,
 -modernize-use-nodiscard,
 -modernize-use-ranges,
 -modernize-use-scoped-lock,
--modernize-use-starts-ends-with,
--modernize-use-std-bit,
 -modernize-use-string-view,
 -modernize-use-structured-binding,
 -modernize-use-trailing-return-type,
 -modernize-use-using,
 performance-*,
 -performance-enum-size,
+# -faster-string-find is a deprecated alias for -prefer-single-char-overloads,
+# and the performance-* enable means we get a warning about it without this.
 -performance-faster-string-find,
--performance-string-view-conversions,
--performance-use-std-move,
+readability-container-contains,
+readability-container-data-pointer,
 readability-container-size-empty,
 readability-delete-null-pointer,
 readability-duplicate-include,
+readability-misleading-indentation,
 readability-misplaced-array-index,
 readability-named-parameter,
 readability-redundant*,
 readability-simplify-subscript-expr,
 readability-static-definition-in-anonymous-namespace,
 readability-string-compare,
+readability-uniqueptr-delete-release,
 -readability-redundant-access-specifiers,
--readability-redundant-control-flow,
 -readability-redundant-inline-specifier,
 -readability-redundant-lambda-parameter-list,
 -readability-redundant-nested-if,

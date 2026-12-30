@@ -19,8 +19,7 @@ inline cudnnDataType_t getDataType(const at::Tensor& t) {
     return CUDNN_DATA_HALF;
   } else if (scalar_type == at::kDouble) {
     return CUDNN_DATA_DOUBLE;
-  }
-    else if (scalar_type == at::kBFloat16) {
+  } else if (scalar_type == at::kBFloat16) {
     return CUDNN_DATA_BFLOAT16;
   } else if (scalar_type == at::kQInt8) {
     return CUDNN_DATA_INT8;
