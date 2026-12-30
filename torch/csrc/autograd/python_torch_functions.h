@@ -1,6 +1,4 @@
-#include <ATen/core/Tensor.h>
 #include <Python.h>
-#include <optional>
 
 namespace torch::autograd {
 
@@ -20,10 +18,6 @@ inline PyObject* TypeError_to_NotImplemented_(
   }
   return ret;
 }
-
-namespace impl {
-std::optional<at::ScalarType> output_grad_dtype(const at::Tensor& t);
-} // namespace impl
 
 void initTorchFunctions(PyObject* module);
 

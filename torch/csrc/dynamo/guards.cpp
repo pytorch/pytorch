@@ -11,7 +11,6 @@
 #include <c10/util/flat_hash_map.h>
 #include <fmt/format.h>
 #include <torch/csrc/autograd/grad_mode.h>
-#include <torch/csrc/autograd/python_torch_functions.h>
 #include <torch/csrc/autograd/utils/wrap_outputs.h>
 #include <torch/csrc/autograd/variable.h>
 #include <torch/csrc/dynamo/global_state_guard.h>
@@ -1053,15 +1052,21 @@ class GRAD_DTYPE_MATCH : public LeafGuard {
   }
 
   GuardDebugInfo check_verbose_nopybind(PyObject* value) override {
-    if (!THPVariable_Check(value)) {
-      return GuardDebugInfo(false, "expected a tensor", 0);
+    std::string reason = "expected a tensor";
+    if (THPVariable_Check(value)) {
+      const auto actual =
+          torch::autograd::impl::output_grad_dtype(THPVariable_Unpack(value));
+      if (actual == _expected) {
+        return GuardDebugInfo(true, 0);
+      }
+      reason = grad_dtype_mismatch(_expected, actual);
     }
-    const auto actual =
-        torch::autograd::impl::output_grad_dtype(THPVariable_Unpack(value));
-    if (actual != _expected) {
-      return GuardDebugInfo(false, grad_dtype_mismatch(_expected, actual), 0);
+    for (auto part : verbose_code_parts()) {
+      reason += " for " + py::cast<std::string>(part);
     }
-    return GuardDebugInfo(true, 0);
+    py::list reasons;
+    reasons.append(reason);
+    return GuardDebugInfo(false, std::move(reasons), 0, get_user_stack());
   }
 
  private:

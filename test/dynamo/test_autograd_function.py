@@ -2308,6 +2308,13 @@ class GraphModule(torch.nn.Module):
         (expected,) = torch.autograd.grad(mul(arg, scale).sum(), t)
         self.assertEqual(actual, expected, atol=0, rtol=0)
         self.assertEqual(cnt.frame_count, 2)
+        reason = torch._dynamo.utils.guard_failures[mul.__code__][0]
+        self.assertIn("grad_dtype mismatch", reason)
+        if source == "input":
+            self.assertIn("tensor 'arg'", reason)
+        else:
+            name = "list(dict.keys(arg))[0]" if source == "dict_key" else "arg"
+            self.assertIn(f"_get_output_grad_dtype({name})", reason)
 
     @parametrize("view_as_real", (False, True))
     def test_set_output_grad_dtype_on_rebased_leaf_view(self, view_as_real):
@@ -4356,6 +4363,47 @@ class AutogradFunctionFunctorchTests(torch._dynamo.test_case.TestCase):
 
 
 class OutputGradDtypeTests(torch._dynamo.test_case.TestCase):
+    class Cast(torch.autograd.Function):
+        @staticmethod
+        def forward(x, grad_dtype):
+            return x.bfloat16()
+
+        @staticmethod
+        def setup_context(ctx, inputs, output):
+            ctx.set_output_grad_dtype(inputs[1])
+
+        @staticmethod
+        def backward(ctx, grad):
+            return grad, None
+
+    @parametrize("grad_dtype", (torch.float32, None))
+    def test_set_output_grad_dtype_in_func_grad(self, device, grad_dtype):
+        scale = torch.full((2,), 1 + 2**-9, device=device)
+
+        def mul(t):
+            return (t * scale).sum()
+
+        x = torch.ones(2, device=device)
+        # Dynamo only allows the eager backend inside a functorch transform.
+        compiled = torch.compile(mul, backend="eager", fullgraph=True)
+        expected = torch.func.grad(lambda x: mul(self.Cast.apply(x, grad_dtype)))(x)
+        actual = torch.func.grad(lambda x: compiled(self.Cast.apply(x, grad_dtype)))(x)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], 1)
+
+    def test_set_output_grad_dtype_export_guard(self, device):
+        def mul(t):
+            return t * 2
+
+        x = torch.ones(2, device=device, requires_grad=True)
+        t = self.Cast.apply(x, torch.float32)
+        gm, guards = torch._dynamo.export(mul)(t)
+        self.assertEqual(gm(t), mul(t))
+        self.assertIn(
+            "str(torch._C._get_output_grad_dtype(L['t'])) == 'torch.float32'",
+            [code for guard in guards for code in guard.code_list or ()],
+        )
+
     def test_set_output_grad_dtype_after_base_stops_requiring_grad(self, device):
         def make_view():
             base = torch.ones(2, device=device)

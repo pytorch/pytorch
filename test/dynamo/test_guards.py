@@ -46,8 +46,12 @@ class GuardTests(torch._inductor.test_case.TestCase):
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(param, {key: None}), param + key)
         (entry,) = torch._dynamo.eval_frame._debug_get_cache_entry_list(fn.__code__)
-        guards = str(entry.guard_manager)
-        self.assertIn("ID_MATCH", guards)
+        manager = entry.guard_manager
+        other = torch.nn.Parameter(torch.ones(2))
+        self.assertTrue(manager.check({"param": param, "state": {key: None}}))
+        self.assertFalse(manager.check({"param": other, "state": {key: None}}))
+        self.assertFalse(manager.check({"param": param, "state": {other: None}}))
+        guards = str(manager)
         self.assertNotIn("TENSOR_MATCH", guards)
         self.assertNotIn("_get_output_grad_dtype", guards)
 

@@ -845,6 +845,11 @@ inline bool has_view_history(const DifferentiableViewMeta& view) {
   return view.grad_fn_ || view.get_backward_view().base_.requires_grad();
 }
 
+// The dtype accepted by the output's backward edge. nullopt accepts any
+// gradient dtype. Leaves use scalar_type() regardless of the grad_dtype()
+// used for accumulation.
+std::optional<at::ScalarType> output_grad_dtype(const at::Tensor& t);
+
 } // namespace impl
 
 //~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

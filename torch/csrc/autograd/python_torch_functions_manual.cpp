@@ -6,6 +6,7 @@
 #include <torch/csrc/autograd/python_torch_functions.h>
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/autograd/utils/wrap_outputs.h>
+#include <torch/csrc/autograd/variable.h>
 #include <torch/csrc/jit/frontend/tracer.h>
 #include <torch/csrc/utils/device_lazy_init.h>
 #include <torch/csrc/utils/out_types.h>
@@ -886,13 +887,12 @@ void initTorchFunctions(PyObject* module) {
       [](const at::Tensor& t,
          std::optional<at::ScalarType> grad_dtype,
          const std::string& message) {
-        // A wrapper subclass can carry its fake tensors in inner attributes.
+        // is_fake also looks through functorch wrappers and tensor subclasses.
         TORCH_CHECK(
             t.is_meta() || t.is_fake() ||
-                (t.unsafeGetTensorImpl()->is_python_dispatch() &&
-                 py::module_::import("torch._subclasses.fake_tensor")
-                     .attr("is_fake")(t)
-                     .cast<bool>()),
+                py::module_::import("torch._subclasses.fake_tensor")
+                    .attr("is_fake")(t)
+                    .cast<bool>(),
             "Expected a meta or fake tensor for placeholder history");
         set_placeholder_history(t, grad_dtype, message);
       });
