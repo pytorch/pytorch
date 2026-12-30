@@ -79,15 +79,15 @@ class _MaskedToDense(torch.autograd.Function):
         if input.layout == torch.strided:
             if dtype is None or input.dtype == dtype:
                 return input
-            return MaskedTensor(input.get_data().to(dtype), input.get_mask())
-
-        ctx.layout = input.layout
-        data = input.get_data()
-        mask = input.get_mask()
-
-        if dtype is None:
-            return MaskedTensor(data.to_dense(), mask.to_dense())
-        return MaskedTensor(data.to_dense().to(dtype), mask.to_dense())
+            data = input.get_data()
+            mask = input.get_mask()
+        else:
+            ctx.layout = input.layout
+            data = input.get_data().to_dense()
+            mask = input.get_mask().to_dense()
+        if dtype is not None:
+            data = data.to(dtype)
+        return MaskedTensor(data, mask)
 
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -228,17 +228,14 @@ def _function_where(func, *args, **kwargs):
 
 @register_function_func([torch.Tensor.contiguous])
 def _function_contiguous(func, *args, **kwargs):
-    memory_format = kwargs.get(
-        "memory_format", args[1] if len(args) > 1 else torch.contiguous_format
+    return _MaskedContiguous.apply(
+        args[0], kwargs.get("memory_format", torch.contiguous_format)
     )
-    return _MaskedContiguous.apply(args[0], memory_format)
 
 
 @register_function_func([torch.Tensor.to_dense])
 def _function_to_dense(func, *args, **kwargs):
     dtype = kwargs.get("dtype", args[1] if len(args) > 1 else None)
-    if dtype is None:
-        return _MaskedToDense.apply(args[0])
     return _MaskedToDense.apply(args[0], dtype)
 
 
@@ -343,10 +340,9 @@ def is_non_overlapping_and_dense(func, *args, **kwargs):
 def contiguous(func, *args, **kwargs):
     if _get_data(args[0]).is_sparse:
         raise ValueError("MaskedTensors with sparse data do not have contiguous")
-    memory_format = kwargs.get(
-        "memory_format", args[1] if len(args) > 1 else torch.contiguous_format
+    return _MaskedContiguous.apply(
+        args[0], kwargs.get("memory_format", torch.contiguous_format)
     )
-    return _MaskedContiguous.apply(args[0], memory_format)
 
 
 @register_dispatch_func([torch.ops.aten.new_empty_strided])
