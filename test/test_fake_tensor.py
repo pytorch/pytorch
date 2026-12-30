@@ -77,7 +77,10 @@ from torch.fx.experimental.symbolic_shapes import (
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 from torch.nn.attention import sdpa_kernel, SDPBackend
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_FLASH_ATTENTION,
+    TEST_CUDNN,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -96,6 +99,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfCppFakeTensor,
     skipIfCrossRef,
+    skipIfRocm,
     skipIfTorchDynamo,
     skipIfWindows,
     subtest,
@@ -119,6 +123,7 @@ from torch.utils._python_dispatch import (
     BaseTorchDispatchMode,
     TorchDispatchMode,
 )
+from torch.utils.dlpack import ReadOnlyTensorWrapper
 
 
 aten = torch.ops.aten
@@ -130,6 +135,42 @@ torch._dynamo.config.fake_tensor_cache_crosscheck_enabled = True
 # A conv with cpu inputs and xpu weights dispatches to aten::_slow_conv2d_forward, which
 # is unimplemented on XPU, so the expected device-mismatch error never surfaces.
 XPU_SLOW_CONV2D_SKIP = "XPU lacks aten::_slow_conv2d_forward for mixed cpu/xpu conv, see https://github.com/intel/torch-xpu-ops/issues/5125"
+
+
+def _ctc_args(
+    T=50,
+    il=None,
+    tl=(10, 20, 30),
+    tgt_dtype=torch.int,
+    tgt_device=None,
+    lp_dtype=torch.float,
+    lp_contiguous=True,
+    contiguous=True,
+    tensor_lengths=False,
+    blank=0,
+):
+    N, C, S = len(tl), 20, sum(tl)
+    tgt_device = tgt_device or ("cuda" if tensor_lengths else "cpu")
+
+    log_probs = torch.randn(N, T, C, device="cuda", dtype=lp_dtype).log_softmax(-1)
+    log_probs = log_probs.transpose(0, 1)
+    if lp_contiguous:
+        log_probs = log_probs.contiguous()
+    targets = torch.randint(1, C, (2 * S,), dtype=tgt_dtype, device=tgt_device)
+
+    targets = targets[:S] if contiguous else targets[::2]
+
+    il = il if il is not None else [T] * N
+
+    if tensor_lengths:
+        il = torch.tensor(il, dtype=torch.int, device="cuda")
+        tl = torch.tensor(tl, dtype=torch.int, device="cuda")
+
+    return log_probs, targets, il, tl, blank
+
+
+def _fake_args(mode, args):
+    return [mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args]
 
 
 def expectedFailurePropagateRealTensors(fn):
@@ -942,6 +983,38 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
         self.assertIn("_fake_device", reconstructed.__dict__)
         self.assertNotIn("fake_device", reconstructed.__dict__)
         self.assertEqual(reconstructed.to("meta").fake_device, torch.device("meta"))
+
+    @skipIfCppFakeTensor("exercises Python FakeTensor construction")
+    def test_constructor_arguments(self):
+        with FakeTensorMode() as mode:
+            elem = torch.empty(2, 2, device="meta")
+            for kwargs in (
+                {"device": "cpu"},
+                {"device": torch.device("cpu")},
+                {"fake_device": torch.device("cpu")},
+                {"_fake_device": torch.device("cpu")},
+                {"device": "cpu", "fake_device": torch.device("cpu")},
+                {"device": "cpu", "_nonzero_memo": None, "_item_memo_vc": 1},
+            ):
+                fake = FakeTensor(mode, elem, **kwargs)
+                self.assertEqual(fake.fake_device, torch.device("cpu"))
+
+            with self.assertRaisesRegex(TypeError, "missing required argument: 'dev"):
+                FakeTensor(mode, elem)
+            with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'b'"):
+                FakeTensor(mode, elem, "cpu", _item_memo=None, b=1, a=2)
+
+    @skipIfCppFakeTensor("exercises Python FakeTensor memo attributes")
+    def test_new_fake_tensor_memo_state(self):
+        with FakeTensorMode(shape_env=ShapeEnv()):
+            x = torch.randint(0, 3, (10,))
+        self.assertEqual(sum("_memo" in name for name in x.__dict__), 0)
+        for memo in ("nonzero", "item", "unique", "unique_consecutive", "nested_int"):
+            self.assertIsNone(getattr(x, f"{memo}_memo"))
+            setattr(x, f"{memo}_memo", None)
+            self.assertIsNone(getattr(x, f"{memo}_memo"))
+        self.assertEqual(sum("_memo" in name for name in x.__dict__), 15)
+        self.assertTrue(all(v is None for k, v in x.__dict__.items() if "_memo" in k))
 
     @unittest.skipIf(not dist.is_available(), "requires distributed")
     def test_fsdp_flat_param(self):
@@ -2561,7 +2634,7 @@ def forward(self, x_1):
             elif layout == "scalar":
                 y = torch.empty(())
 
-        self._check_fast_ne(mode, x, y, label, symbolic=symbolic)
+        self._check_fast_comparison(mode, x, y, label, symbolic=symbolic)
 
     @parametrize(
         "dtypes",
@@ -2580,7 +2653,7 @@ def forward(self, x_1):
         with mode:
             x = torch.empty(size, 3, dtype=dtypes[0])
             y = torch.empty(size, 3, dtype=dtypes[1])
-        self._check_fast_ne(mode, x, y, "fast is_contiguous")
+        self._check_fast_comparison(mode, x, y, "fast is_contiguous")
 
     @torch.fx.experimental._config.patch(backed_size_oblivious=True)
     @parametrize(
@@ -2609,20 +2682,20 @@ def forward(self, x_1):
         with mode:
             x = torch.empty(size, 3)
             y = torch.empty(other_size, 3)
-        self._check_fast_ne(mode, x, y, "slow backed size oblivious")
+        self._check_fast_comparison(mode, x, y, "slow backed size oblivious")
 
-    def _check_fast_ne(self, mode, x, y, label, *, symbolic=True):
+    def _check_fast_comparison(self, mode, x, y, label, *, name="ne", symbolic=True):
         from torch._subclasses import fake_impls
 
         if isinstance(mode, CppFakeTensorMode):
             label = "slow native fast path fallback"
-        op = torch.ops.aten.ne.Tensor
+        op = getattr(torch.ops.aten, name).Tensor
         fast = fake_impls.get_fast_op_impls()[op]
         with patch.object(fake_impls, "count_label") as count:
             result = fast(mode, x, y)
         count.assert_any_call(label)
         with mode:
-            expected = torch._refs.ne(x, y)
+            expected = getattr(torch._refs, name)(x, y)
             with patch.object(fake_impls, "count_label") as count:
                 dispatched = op(x, y)
         if symbolic:
@@ -2634,6 +2707,20 @@ def forward(self, x_1):
             self.assertEqual(actual.stride(), expected.stride())
             self.assertEqual(actual.storage_offset(), expected.storage_offset())
             self.assertIs(maybe_get_fake_mode(actual), mode)
+
+    @parametrize("name", ["lt", "gt", "ge"])
+    @parametrize("transpose", [False, True])
+    def test_fast_ordered_comparison(self, name, transpose):
+        shape_env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=shape_env)
+        size = shape_env.create_unbacked_symint()
+        with mode:
+            x = torch.empty(size, 3, 4, dtype=torch.int64)
+            y = torch.empty(1, 3, 4, dtype=torch.float32)
+            if transpose:
+                x, y = x.transpose(1, 2), y.transpose(1, 2)
+        label = "slow no contiguity match" if transpose else "fast is_contiguous"
+        self._check_fast_comparison(mode, x, y, label, name=name)
 
     def test_nanmean_out(self):
         # Regression test to ensure we don't error out.
@@ -2903,6 +2990,101 @@ def forward(self, x_1):
             check(dense, (2, 2))
             self.assertEqual(dense.layout, torch.strided)
 
+    @parametrize(
+        "call_op",
+        [
+            subtest(lambda t: aten.cumsum.default(t, 0), name="cumsum"),
+            subtest(lambda t: aten.cumprod.default(t, 0), name="cumprod"),
+            subtest(lambda t: aten.cumsum_.default(t.clone(), 0), name="cumsum_"),
+            subtest(lambda t: aten.cumprod_.default(t.clone(), 0), name="cumprod_"),
+            subtest(
+                lambda t: aten.cumsum.out(
+                    t, 0, out=torch.empty((0,), dtype=t.dtype, device=t.device)
+                ),
+                name="cumsum_out",
+            ),
+            subtest(
+                lambda t: aten.cumprod.out(
+                    t, 0, out=torch.empty((0,), dtype=t.dtype, device=t.device)
+                ),
+                name="cumprod_out",
+            ),
+        ],
+    )
+    @parametrize("cpp", [False, True])
+    @parametrize("suppress", [False, True])
+    def test_symbolic_cumsum_and_cumprod_preserve_dim_with_hint_one(
+        self, call_op, cpp, suppress
+    ):
+        import torch.fx.experimental._config as sym_cfg
+        from torch._dynamo.source import ConstantSource
+        from torch.utils._sympy.value_ranges import ValueRanges
+
+        # Regression test: aten.cumsum/cumprod previously fell back to
+        # _cumsumprod_common on symbolic shapes, broadcasting (s0, 1) <= (s0,)
+        # and collapsing s0 -> 1 under suppress_guards() when hint(s0) == 1.
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=cpp):
+            se = ShapeEnv(specialize_zero_one=False)
+            fm = FakeTensorMode(shape_env=se)
+            if not cpp:
+                fm.cache_enabled = False
+            sym = se.create_symbol(1, source=ConstantSource("s40"))
+            se.var_to_range[sym] = ValueRanges(1, 1000)
+            s40 = se.create_symintnode(sym, hint=1)
+            with fm:
+                with sym_cfg.patch(backed_size_oblivious=True):
+                    t_exp = torch.empty_strided(
+                        (s40,), (1,), dtype=torch.int64, device="cpu"
+                    )
+                    y_exp = call_op(t_exp)
+                guard_ctx = (
+                    se.suppress_guards() if suppress else contextlib.nullcontext()
+                )
+                with guard_ctx:
+                    t_ir = torch.empty_strided(
+                        (s40,), (1,), dtype=torch.int64, device="cpu"
+                    ).zero_()
+                    with enable_python_dispatcher():
+                        y_ir = call_op(t_ir)
+            self.assertEqual(y_exp.shape[0].node.expr, sym)
+            self.assertEqual(y_ir.shape[0].node.expr, sym)
+            self.assertEqual(y_ir.dtype, torch.int64)
+            self.assertEqual(se.guards, [])
+            self.assertEqual(se.replacements, {})
+
+    @parametrize("op_name", ["cumsum", "cumprod"])
+    @parametrize("cpp", [False, True])
+    def test_cumsum_and_cumprod_meta_error_checks(self, op_name, cpp):
+        inplace_op = getattr(aten, f"{op_name}_").default
+        out_op = getattr(aten, op_name).out
+        with (
+            torch._dynamo.config.patch(use_cpp_fake_tensor=cpp),
+            FakeTensorMode(),
+        ):
+            x = torch.empty((3, 5), dtype=torch.int32)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Bad in-place call: input tensor dtype int and output tensor dtype float should match",
+            ):
+                inplace_op(x, 1, dtype=torch.float32)
+            with self.assertRaisesRegex(
+                RuntimeError, "Expected out tensor to have dtype"
+            ):
+                out_op(
+                    x,
+                    1,
+                    dtype=torch.int64,
+                    out=torch.empty((0,), dtype=torch.int32),
+                )
+
+    @parametrize("op_name", ["cumsum", "cumprod"])
+    def test_cumsum_and_cumprod_out_meta_device_mismatch(self, op_name):
+        out_op = getattr(aten, op_name).out
+        with self.assertRaisesRegex(RuntimeError, "Expected out tensor to have device"):
+            out_op(torch.empty(3, device="meta"), 0, out=torch.empty(0))
+        with self.assertRaisesRegex(RuntimeError, "Expected out tensor to have device"):
+            out_op(torch.empty(3), 0, out=torch.empty(0, device="meta"))
+
 
 instantiate_parametrized_tests(TestFakeTensor)
 
@@ -3033,6 +3215,38 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                     torch.ops.aten.convolution.default(
                         x, w, b, [1, 1], [1, 1], [1, 1], False, [0, 0], 1
                     )
+
+    @onlyAccelerator
+    @parametrize("cpp", [False, True])
+    @parametrize("shape", [(), (2,)])
+    def test_fill_tensor_mixed_device(self, device, cpp, shape):
+        device_pairs = [("cpu", device), (device, "cpu")]
+        devices = self.get_all_devices()
+        if len(devices) > 1:
+            device_pairs.append((device, devices[1]))
+
+        ops = (aten.fill.Tensor, aten.fill_.Tensor)
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=cpp), FakeTensorMode():
+            for op, (dst, src) in itertools.product(ops, device_pairs):
+                with self.subTest(op=op, dst=dst, src=src):
+                    destination = torch.empty(shape, device=dst)
+                    value = torch.tensor(1.0, device=src)
+                    result = op(destination, value)
+                    self.assertEqual(result.device, destination.device)
+                    self.assertTrue(is_fake_tensor(result))
+
+    @parametrize("cpp", [False, True])
+    @parametrize("shape", [(), (2,)])
+    def test_fill_tensor_mixed_device_rejects_meta_value(self, device, cpp, shape):
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=cpp), FakeTensorMode():
+            for op in (aten.fill.Tensor, aten.fill_.Tensor):
+                with self.subTest(op=op):
+                    destination = torch.empty(shape, device=device)
+                    value = torch.empty((), device="meta")
+                    with self.assertRaisesRegex(
+                        FakeTensorDeviceMismatchError, f"{destination.device} and meta!"
+                    ):
+                        op(destination, value)
 
     @onlyAccelerator
     @parametrize("reverse", [False, True])
@@ -3863,6 +4077,101 @@ assert not torch.cuda.is_initialized()
             msg=lambda msg: f"{msg}\nsubprocess failed:\n{result.stderr.decode()}",
         )
 
+    @skipIfRocm
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    @parametrize(
+        "kwargs,expected",
+        [
+            subtest(({}, True), name="eligible"),
+            subtest(({"T": 300, "tl": (10, 20, 255)}, True), name="tl_255"),
+            subtest(({"T": 300, "tl": (10, 20, 256)}, False), name="tl_256"),
+            subtest(({"tl": (10, 20, 60)}, False), name="tl_gt_il"),
+            subtest(({"il": (50, 49, 50)}, False), name="short_input"),
+            subtest(({"tgt_dtype": torch.long}, False), name="int64_targets"),
+            subtest(({"tgt_device": "cuda"}, False), name="cuda_targets"),
+            subtest(({"contiguous": False}, False), name="noncontiguous_targets"),
+            subtest(({"lp_dtype": torch.double}, False), name="double_log_probs"),
+            subtest(({"blank": 1}, False), name="nonzero_blank"),
+        ],
+    )
+    def test_use_cudnn_ctc_loss(self, kwargs, expected):
+        args = _ctc_args(**kwargs)
+        self.assertEqual(torch._use_cudnn_ctc_loss(*args), expected)
+        with FakeTensorMode(allow_fallback_kernels=False) as mode:
+            fake_args = _fake_args(mode, args)
+            self.assertEqual(torch._use_cudnn_ctc_loss(*fake_args), expected)
+
+    @skipIfRocm
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    def test_use_cudnn_ctc_loss_reads_cudnn_flag(self):
+        args = _ctc_args()
+        FakeTensorMode.cache_clear()
+        with FakeTensorMode(allow_fallback_kernels=False) as mode:
+            fake_args = _fake_args(mode, args)
+            self.assertTrue(torch._use_cudnn_ctc_loss(*fake_args))
+            with torch.backends.cudnn.flags(enabled=False):
+                self.assertFalse(torch._use_cudnn_ctc_loss(*fake_args))
+
+    @skipIfRocm
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    @parametrize(
+        "kwargs,expected",
+        [
+            subtest(({}, True), name="eligible"),
+            subtest(({"T": 300, "tl": (10, 20, 256)}, False), name="tl_256"),
+            subtest(({"tl": (10, 20, 60)}, False), name="tl_gt_il"),
+        ],
+    )
+    def test_use_cudnn_ctc_loss_tensor_lengths(self, kwargs, expected):
+        args = _ctc_args(tensor_lengths=True, **kwargs)
+        self.assertEqual(torch._use_cudnn_ctc_loss(*args), expected)
+        # the fake impl only knows the lengths' values under propagate_real_tensors
+        if not torch._functorch.config.fake_tensor_propagate_real_tensors:
+            expected = False
+        with FakeTensorMode(allow_fallback_kernels=False) as mode:
+            fake_args = _fake_args(mode, args)
+            self.assertEqual(torch._use_cudnn_ctc_loss(*fake_args), expected)
+
+    @skipIfRocm
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    @parametrize(
+        "kwargs",
+        [
+            subtest({}, name="list_lengths"),
+            subtest({"tensor_lengths": True}, name="tensor_lengths"),
+            subtest({"tensor_lengths": True, "tgt_device": "cpu"}, name="cpu_targets"),
+            subtest(
+                {"tensor_lengths": True, "tgt_device": "cpu", "contiguous": False},
+                name="strided_cpu_targets",
+            ),
+        ],
+    )
+    @parametrize("lp_contiguous", [False, True])
+    def test_cudnn_ctc_loss(self, kwargs, lp_contiguous):
+        args = (*_ctc_args(lp_contiguous=lp_contiguous, **kwargs), True, False)
+        real_out = torch._cudnn_ctc_loss(*args)
+        with FakeTensorMode(allow_fallback_kernels=False) as mode:
+            fake_out = torch._cudnn_ctc_loss(*_fake_args(mode, args))
+        for r, f in zip(real_out, fake_out, strict=True):
+            prims.utils.compare_tensor_meta(f, r, check_strides=True)
+
+    @skipIfRocm
+    @skipIfTorchDynamo("uses torch.compile")
+    @unittest.skipIf(not TEST_CUDNN, "requires cuDNN")
+    @parametrize("tensor_lengths", [False, True])
+    @parametrize("reduction", ["none", "sum"])
+    def test_compile_ctc_loss_dynamic(self, tensor_lengths, reduction):
+        log_probs, *args, _ = _ctc_args(tensor_lengths=tensor_lengths)
+        log_probs.requires_grad_()
+        f = partial(torch.nn.functional.ctc_loss, reduction=reduction)
+        cf = torch.compile(f, dynamic=True, fullgraph=True, backend="aot_eager")
+        expected, actual = f(log_probs, *args), cf(log_probs, *args)
+        # compiled graph uses the native kernel, not cuDNN
+        self.assertEqual(actual, expected, atol=1e-3, rtol=1e-4)
+        grad = torch.autograd.grad(expected.sum(), log_probs)
+        actual_grad = torch.autograd.grad(actual.sum(), log_probs)
+        self.assertEqual(actual_grad, grad, atol=1e-3, rtol=0)
+
 
 instantiate_parametrized_tests(TestFakeTensorCUDA)
 make_propagate_real_tensors_cls(TestFakeTensorCUDA)
@@ -4068,6 +4377,61 @@ instantiate_device_type_tests(
 @instantiate_parametrized_tests
 class TestFakeTensorConverter(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("cls", [torch.nn.UninitializedParameter, torch.nn.UninitializedBuffer])
+    def test_from_tensor_rejects_uninitialized(self, cls):
+        with self.assertRaisesRegex(ValueError, "uninitialized"):
+            FakeTensorMode().from_tensor(cls())
+
+    def test_rejects_uninitialized_tensor_inside_wrapper(self):
+        wrapper = TwoTensor(torch.empty(0), torch.empty(0))
+        wrapper.b = torch.nn.UninitializedBuffer()
+        with self.assertRaisesRegex(ValueError, "uninitialized"):
+            FakeTensorMode().from_tensor(wrapper)
+
+    # Dynamo would otherwise read is_nested before FakeTensor conversion.
+    @torch._dynamo.config.patch(nontraceable_tensor_subclasses={ReadOnlyTensorWrapper})
+    def test_rejects_read_only_grad(self):
+        x = torch.nn.Parameter(torch.ones(2))
+        x.grad = ReadOnlyTensorWrapper(torch.ones_like(x))
+        with self.assertRaisesRegex(
+            RuntimeError, "Cannot convert ReadOnlyTensorWrapper to a fake tensor"
+        ):
+            FakeTensorMode().from_tensor(x)
+
+    def test_fake_copy_rejects_lazy_buffers(self):
+        module = torch.nn.LazyBatchNorm2d()
+        with torch._subclasses.fake_tensor.FakeCopyMode(FakeTensorMode()):
+            with self.assertRaisesRegex(ValueError, "uninitialized"):
+                copy.deepcopy(module)
+
+    def test_export_rejects_expanded_weight(self):
+        from torch.nn.utils._expanded_weights import ExpandedWeight
+
+        class Linear(torch.nn.Module):
+            def forward(self, x, weight):
+                return torch.nn.functional.linear(x, weight)
+
+        weight = ExpandedWeight(torch.randn(3, 2, requires_grad=True), 4, "sum")
+        with self.assertRaisesRegex(RuntimeError, "ExpandedWeight"):
+            torch.export.export(Linear(), (torch.randn(4, 2), weight), strict=False)
+
+    @torch._dynamo.config.patch(nontraceable_tensor_subclasses={ReadOnlyTensorWrapper})
+    def test_make_fx_rejects_read_only_tensor(self):
+        x = ReadOnlyTensorWrapper(torch.randn(2))
+        with self.assertRaisesRegex(
+            RuntimeError, "Cannot convert ReadOnlyTensorWrapper to a fake tensor"
+        ):
+            make_fx(lambda t: t + 1, tracing_mode="fake")(x)
+
+    @unittest.skipUnless(dist.is_available(), "requires distributed")
+    def test_from_tensor_rejects_sharded_tensor(self):
+        from torch.distributed._shard.sharded_tensor import ShardedTensor
+
+        # Conversion must reject the wrapper before accessing any shards.
+        x = torch.Tensor._make_wrapper_subclass(ShardedTensor, (2,))
+        with self.assertRaisesRegex(RuntimeError, "ShardedTensor"):
+            FakeTensorMode().from_tensor(x)
 
     @parametrize("active", [False, True])
     @parametrize(
@@ -5723,6 +6087,15 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
                 after_downstream_hit.misses,
                 before_downstream_hit.misses,
             )
+
+    def test_dispatch_debug_log(self):
+        with FakeTensorMode():
+            x = torch.randn(2)
+            with self.assertLogs("torch._subclasses.fake_tensor", "DEBUG") as logs:
+                aten.neg.default(x)
+        messages = "\n".join(record.getMessage() for record in logs.records)
+        self.assertIn("aten.neg.default (FakeTensor(", messages)
+        self.assertIn("FakeTensorMode.__torch_dispatch__: aten.neg.default", messages)
 
     def test_cache_symbolic_dtype_changing_view_preserves_dtype(self):
         fake_mode, x = self._symbolic_cache_input(dtype=torch.complex64)
