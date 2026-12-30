@@ -319,7 +319,6 @@ __global__ void allToAllV(void *send_data, void *recv_data, int64_t* out_splits_
   auto output_splits = out_splits_offsets;
   auto source_offsets = out_splits_offsets + npes;
   int bid = blockIdx.x;
-  int tid = threadIdx.x;
   int blocks_per_peer = max(gridDim.x / npes, 1);
 
   // Calculate the output offsets
@@ -332,14 +331,16 @@ __global__ void allToAllV(void *send_data, void *recv_data, int64_t* out_splits_
   for (int i = bid / blocks_per_peer; i < npes; i += gridDim.x / blocks_per_peer) {
     int peer = (mype + i) % npes;
     auto peer_global = rocshmem_team_translate_pe(team, peer, ROCSHMEM_TEAM_WORLD);
-    // Total amount from `peer`
-    auto peer_size = output_splits[peer] * stride;
-    // Amount to get from `peer` in this block
-    auto block_size = peer_size / blocks_per_peer;
-    // Being lazy here, we should handle the residual if the division is not exact
-    CUDA_KERNEL_ASSERT(block_size * blocks_per_peer == peer_size);
-    // This block's offset in the data from `peer`
-    auto block_offset = block_size * (bid % blocks_per_peer);
+    // Partition whole rows, giving one extra row to the first remainder blocks.
+    auto rows_per_block = output_splits[peer] / blocks_per_peer;
+    auto remainder = output_splits[peer] % blocks_per_peer;
+    int64_t peer_block = bid % blocks_per_peer;
+    auto start_row = rows_per_block * peer_block + min(peer_block, remainder);
+    auto block_size = (rows_per_block + (peer_block < remainder)) * stride;
+    if (block_size == 0) {
+      continue;
+    }
+    auto block_offset = start_row * stride;
     auto source_offset = source_offsets[peer] * stride + block_offset;
     auto write_offset = peer_offsets[peer] * stride + block_offset;
     rocshmem_getmem_nbi_wg(

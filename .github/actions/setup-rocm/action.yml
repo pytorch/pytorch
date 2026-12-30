@@ -2,6 +2,12 @@ name: Setup ROCm host
 
 description: Set up ROCm host for CI
 
+inputs:
+  ecr-login:
+    description: Log into ECR (read-only) through the job's OIDC token
+    required: false
+    default: "true"
+
 runs:
   using: composite
   steps:
@@ -30,17 +36,19 @@ runs:
         cat /etc/apt/sources.list.d/rocm.list || true
         cat /opt/rocm/.info/version || true
         whoami
-
-    - name: Runner health check amdgpu info
-      if: always()
-      shell: bash
-      run: |
-        dpkg -l | grep -E "  amdgpu"
+        # free(1) reports the node's memory. On a pod, the cgroup values are the pod's limit.
+        free -m || true
+        grep -H . /sys/fs/cgroup/memory.{current,max} /sys/fs/cgroup/memory/memory.{usage,limit}_in_bytes 2>/dev/null || true
+        ls -l /dev/kfd /dev/dri || true
 
     - name: Runner health check amd-smi
       if: always()
       shell: bash
       run: |
+        # Diagnostics run first, so their output survives if the health lines below fail.
+        # Callers may set MATRIX_RUNNER in the step env so the script can compare the visible
+        # render devices with the count in the runner label; without it that check is skipped.
+        bash "${{ github.action_path }}/../../scripts/amd/rocm_gpu_partition.sh" || true
         amd-smi monitor -ptumv
         amd-smi list
 
@@ -115,6 +123,7 @@ runs:
         echo "GPU_FLAG=--device=/dev/mem --device=/dev/kfd $DEVICE_FLAG --group-add video --group-add $render_gid --group-add daemon --group-add bin --cap-add=SYS_PTRACE --security-opt seccomp=unconfined" >> "${GITHUB_ENV}"
 
     - name: Login to ECR
+      if: inputs.ecr-login == 'true'
       uses: pytorch/pytorch/.github/actions/ecr-login@main
 
     - name: Preserve github env variables for use in docker

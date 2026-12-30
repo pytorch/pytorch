@@ -33,6 +33,30 @@ namespace cuda {
 // to CUDAGraph::capture_begin
 TORCH_CUDA_CPP_API MempoolId_t graph_pool_handle();
 
+#if !defined(USE_ROCM)
+inline constexpr uint32_t kGraphFillBlockSize = 128;
+
+// Graph fill kernel resolved via cudaGetFuncBySymbol in `device`'s primary
+// context.
+TORCH_CUDA_CPP_API cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device);
+
+inline constexpr uint32_t kGraphMemcpyBlockSize = 256;
+inline constexpr uint32_t kGraphMemcpyBulkShift = 15; // 32 KiB per bulk block
+
+// Intra-device D2D graph memcpy kernels resolved via cudaGetFuncBySymbol in
+// `device`'s primary context.
+struct TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels {
+  cudaFunction_t small_1b = nullptr;
+  cudaFunction_t small_4b = nullptr;
+  cudaFunction_t small_16b = nullptr;
+  cudaFunction_t aligned_128b = nullptr;
+  cudaFunction_t misaligned_128b = nullptr;
+};
+
+TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels
+get_graph_memcpy_kernels(c10::DeviceIndex device);
+#endif // !defined(USE_ROCM)
+
 // Returns true if any CUDAGraph capture is currently active in this process.
 // Used by ProcessGroupNCCL's ROCm watchdog workaround to avoid calling
 // hipEventQuery during active capture on HIP runtimes without the
@@ -229,6 +253,11 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   };
 
   std::stack<at::cuda::CUDAStreamGuard> conditional_node_streams_;
+  // Set when a parent capture is abandoned with an active child conditional
+  // capture (via reset() or failed child setup) so capture_end_pre() raises
+  // instead of calling cudaStreamEndCapture on the parent stream; cleared on
+  // capture_begin().
+  bool abandoned_parent_capture_ = false;
   std::stack<CaptureId_t> conditional_graph_capture_ids_;
   std::stack<OwnedCUDAStream> conditional_node_raw_streams_;
   std::stack<cudaGraphConditionalHandle> conditional_node_handles_;

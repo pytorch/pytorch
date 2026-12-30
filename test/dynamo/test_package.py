@@ -939,6 +939,55 @@ print(eval(f"bbmod.{name}.{path}") is code)
         ):
             self.assertEqual(torch.compile(fn, backend="inductor")(x), expected)
 
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    @parametrize("dtensor_input", (False, True))
+    @torch._dynamo.config.patch(caching_precompile=True)
+    @torch.compiler.config.patch(compile_on_one_rank=False)
+    def test_caching_precompile_misses_on_other_rank(self, dtensor_input):
+        # With compile_on_one_rank off in both runs, the package still bakes in
+        # the mesh coordinate of the rank that traced it, so it may only serve
+        # that rank (#206141).
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import DeviceMesh
+        from torch.distributed.tensor import DTensor, Replicate, Shard
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        if dtensor_input:
+
+            def fn(d):
+                return d.redistribute(placements=[Shard(0)]).to_local()
+
+        else:
+
+            def fn(x, mesh):
+                d = DTensor.from_local(x, mesh, [Replicate()], run_check=False)
+                return d.redistribute(mesh, [Shard(0)]).to_local()
+
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+        self.addCleanup(dist.destroy_process_group)
+        x = torch.arange(4.0)
+        mesh = DeviceMesh("cpu", [0, 1])
+        other_rank_mesh = DeviceMesh("cpu", [0, 1], _rank=1)
+        if dtensor_input:
+            rank0_args = (DTensor.from_local(x, mesh, [Replicate()], run_check=False),)
+            rank1_args = (
+                DTensor.from_local(x, other_rank_mesh, [Replicate()], run_check=False),
+            )
+        else:
+            rank0_args = (x, mesh)
+            rank1_args = (x, other_rank_mesh)
+
+        torch.compile(fn, backend="inductor")(*rank0_args)
+        self._save_and_reload(expected_backends=1, expected_dynamo=1)
+
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(torch.compile(fn, backend="inductor")(*rank0_args), x[:2])
+
+        compiles = torch._dynamo.utils.counters["frames"]["total"]
+        out = torch.compile(fn, backend="inductor")(*rank1_args)
+        self.assertEqual(out, x[2:])
+        self.assertEqual(torch._dynamo.utils.counters["frames"]["total"], compiles + 1)
+
     def test_partial_guard_does_not_create_partial_dict(self):
         # Pickling the guards must not create a guarded partial's __dict__:
         # the guard on its dict state would be rebuilt from the changed value.
@@ -1934,15 +1983,21 @@ def fn(x):
             self.assertEqual(torch.compile(fn)(x), expected)  # noqa: UNSPECIFIED_BACKEND
         self.assertEqual(torch._dynamo.utils.counters["frames"]["total"], compiles)
 
-    def _serve_from_a_fresh_import(self, fn_name):
+    def _serve_from_a_fresh_import(self, fn_name, sources):
+        # sources maps module names to source code. The last module has the function.
         ctx = DiskDynamoStore()
-        module_name = "torch.test_package_graph_break_helper"
-        self.addCleanup(sys.modules.pop, module_name, None)
         with tempfile.TemporaryDirectory() as tmp_dir:
-            helper_path = os.path.join(tmp_dir, "package_graph_break_helper.py")
-            with open(helper_path, "w") as f:
-                f.write(PKG_GRAPH_BREAK_MODULE)
-            fn = getattr(import_from_path(module_name, helper_path), fn_name)
+
+            def import_fn():
+                for module_name, source in sources.items():
+                    helper_path = os.path.join(tmp_dir, f"{module_name}.py")
+                    with open(helper_path, "w") as f:
+                        f.write(source)
+                    self.addCleanup(sys.modules.pop, module_name, None)
+                    module = import_from_path(module_name, helper_path)
+                return getattr(module, fn_name)
+
+            fn = import_fn()
             x = torch.randn(3)
             expected = fn(x)
             package = CompilePackage(fn)
@@ -1954,7 +2009,7 @@ def fn(x):
 
             torch._dynamo.reset()
             # A fresh import, as the loading process would see the module.
-            fn = getattr(import_from_path(module_name, helper_path), fn_name)
+            fn = import_fn()
             with torch.compiler.set_stance("fail_on_recompile"):
                 package, backends = ctx.load_package(fn, self.path())
                 compiled_fn = torch._dynamo.optimize(package=package)(fn)
@@ -1965,7 +2020,32 @@ def fn(x):
     def test_an_iterator_rebuilt_at_a_graph_break_is_served(self, fn_name):
         # Rebuilding the iterator calls a builtin or a module attribute, loaded
         # through a global the loading process has to bind as well.
-        self._serve_from_a_fresh_import(fn_name)
+        sources = {"torch.test_package_graph_break_helper": PKG_GRAPH_BREAK_MODULE}
+        self._serve_from_a_fresh_import(fn_name, sources)
+
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_same_code_after_a_graph_break_in_two_modules(self):
+        # The code after the break is the same in both modules. The package still has
+        # to tell the two resume functions apart.
+        step = """
+import torch
+
+def step(x):
+    x = x {} 1
+    torch._dynamo.graph_break()
+    return x * 2
+"""
+        fn = """
+from _resume_mod_a import step as step_a
+
+def fn(x):
+    return step(step_a(x))
+"""
+        sources = {
+            "_resume_mod_a": step.format("+"),
+            "_resume_mod_b": step.format("-") + fn,
+        }
+        self._serve_from_a_fresh_import("fn", sources)
 
     def test_file_change(self):
         ctx = DiskDynamoStore()
