@@ -8,6 +8,7 @@ import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo import resume_execution
 from torch._dynamo.bytecode_transformation import _cached_cleaned_instructions
+from torch.testing._internal.common_utils import HardwareClassification
 
 
 def fn_creator():
@@ -28,6 +29,8 @@ def fn_creator():
 
 
 class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_freevars(self):
         fn = fn_creator()
         opt_fn = torch.compile(fn, backend="eager")
@@ -49,7 +52,7 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
                 "    return x + 1",
             ]
         )
-        self._check_compiled_src(src, *args)
+        return self._check_compiled_src(src, *args)
 
     def _check_compiled_src(self, src, *args):
         scope = {"torch": torch}
@@ -90,6 +93,94 @@ class ResumeFunctionTests(torch._dynamo.test_case.TestCase):
         code = resume.__code__
         start = dis.Bytecode(code).exception_entries[0].start
         self.assertEqual(code.co_code[start], dis.EXTENDED_ARG)
+
+    def test_resume_function_drops_dead_code(self):
+        body = ["    x = x + 1"] * 100
+        scope = self._check_graph_break_in_generated_fn(body, torch.ones(2), True)
+        code = scope["fn"].__code__
+        (resume,) = resume_execution.ContinueExecutionCache.cache[code].values()
+        self.assertLess(len(resume.co_code), len(code.co_code) // 4)
+
+    def test_resume_functions_with_other_dead_code_differ(self):
+        # Caches and compile packages compare code objects.
+        codes = []
+        for op in "+-":
+            src = f"def fn(x):\n    x = x {op} 1\n    torch._dynamo.graph_break()\n    return x * 2"
+            code = self._check_compiled_src(src, torch.ones(2))["fn"].__code__
+            codes += resume_execution.ContinueExecutionCache.cache[code].values()
+        self.assertNotEqual(*codes)
+
+    def test_graph_breaks_before_dead_code(self):
+        # After the first break the else branch is dead. It comes after the second
+        # break, so that break only finds its original offset if both sides drop it.
+        def fn(x, flag):
+            with torch.no_grad():
+                if flag:
+                    a = x + 1
+                    torch._dynamo.graph_break()
+                    b = x * 2
+                    torch._dynamo.graph_break()
+                    c = x - 3
+                else:
+                    a = b = c = x.sin().cos()
+            return a, b, c, x + 4
+
+        x = torch.ones(2, requires_grad=True)
+        counter = torch._dynamo.testing.CompileCounter()
+        actual = torch.compile(fn, backend=counter)(x, True)
+        self.assertEqual(actual, fn(x, True))
+        # Each part has to enter no_grad again, and the last one has to leave it.
+        self.assertEqual([y.requires_grad for y in actual], [False, False, False, True])
+        self.assertTrue(torch.is_grad_enabled())
+        self.assertEqual(counter.frame_count, 3)
+
+    def test_graph_breaks_in_loop_that_cannot_repeat(self):
+        # Dynamo skips a function if a loop goes on after the graph break. It does not
+        # look past a return, so the first break is fine. After that break the loop can
+        # only end, so its dead code must not make the second break skip the function.
+        def fn(x, flag):
+            while True:
+                if flag:
+                    x = x + 1
+                    torch._dynamo.graph_break()
+                    if x.dim() == 0:
+                        return x
+                    x = x * 2
+                    torch._dynamo.graph_break()
+                    break
+                x = x - 1
+            x = x + 4
+            return x * 5
+
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=counter)(x, True), fn(x, True))
+        self.assertEqual(counter.frame_count, 3)
+
+    def test_except_block_after_dead_return_is_not_a_loop(self):
+        # Python 3.12+ puts the except block at the end of the function. It jumps back to
+        # the code after the try block, and no return comes before it here: the only one
+        # is dead after the first graph break.
+        def fn(x, flag):
+            if flag:
+                x = x + 1
+                torch._dynamo.graph_break()
+                try:
+                    x = x * 2
+                except ValueError:
+                    x = x - 5
+                x = x + 7
+                torch._dynamo.graph_break()
+                x = x + 8
+                raise RuntimeError(f"end {x.sum().item()}")
+            else:
+                return x - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        for f in (fn, torch.compile(fn, backend=counter)):
+            with self.assertRaisesRegex(RuntimeError, "^end 38.0$"):
+                f(torch.ones(2), True)
+        self.assertEqual(counter.frame_count, 3)
 
     def test_resume_offset_lookup_does_not_assemble(self):
         def fn(x):
