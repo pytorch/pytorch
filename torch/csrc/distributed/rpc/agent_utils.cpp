@@ -27,7 +27,7 @@ std::unordered_map<std::string, worker_id_t> collectNames(
         workerNameVector.size());
 
     TORCH_CHECK(
-        nameToId.find(workerName) == nameToId.end(),
+        !nameToId.contains(workerName),
         "RPC worker name ",
         workerName,
         " is not unique. Workers ",
@@ -104,7 +104,7 @@ std::unordered_map<std::string, worker_id_t> collectCurrentNames(
         int workerId = std::stoi(workerInfoVec.at(1));
 
         TORCH_CHECK(
-            nameToId.find(workerName) == nameToId.end(),
+            !nameToId.contains(workerName),
             "RPC worker name ",
             workerName,
             " is not unique. Workers ",

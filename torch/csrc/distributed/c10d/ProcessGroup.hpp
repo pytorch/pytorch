@@ -963,8 +963,7 @@ class TORCH_API ProcessGroup : public torch::CustomClassHolder {
   }
 
   bool hasBackendForDeviceType(c10::DeviceType deviceType) {
-    return deviceTypeToBackendType_.find(deviceType) !=
-        deviceTypeToBackendType_.end();
+    return deviceTypeToBackendType_.contains(deviceType);
   }
 
   void setBackend(
@@ -1019,7 +1018,7 @@ class TORCH_API ProcessGroup : public torch::CustomClassHolder {
 
   c10::intrusive_ptr<Backend> getBackend(BackendType backendType) const {
     TORCH_CHECK(
-        backendTypeToBackend_.find(backendType) != backendTypeToBackend_.end(),
+        backendTypeToBackend_.contains(backendType),
         "Could not find backend type ",
         uint16_t(backendType),
         " for Process Group with name ",

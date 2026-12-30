@@ -1248,7 +1248,7 @@ void TensorPipeAgent::updateGroupMembership(
     workerNameToURL_.insert({name, nodeAddrStr});
 
     for (const auto& it : reverseDeviceMaps) {
-      if (reverseDeviceMaps_.find(it.first) == reverseDeviceMaps_.end()) {
+      if (!reverseDeviceMaps_.contains(it.first)) {
         reverseDeviceMaps_[it.first] = it.second;
       }
     }
