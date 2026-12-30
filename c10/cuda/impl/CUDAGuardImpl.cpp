@@ -1,7 +1,14 @@
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/impl/CUDAGuardImpl.h>
 
 namespace c10::cuda::impl {
+
+void CUDAGuardImpl::recordDataPtrOnStream(
+    const c10::DataPtr& data_ptr,
+    const Stream& stream) const {
+  CUDACachingAllocator::recordStream(data_ptr, CUDAStream{stream});
+}
 
 uint64_t CUDAGuardImpl::getStreamCaptureId(const Stream& stream) const {
   const auto info = captureInfoMayInitCtx(CUDAStream(stream));
