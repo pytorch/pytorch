@@ -243,6 +243,8 @@ def reduction_combine(
             mean, m2, weight = reduction_project(reduction_type, next_value)
         return f"welford_combine({var}, {{{mean}, {m2}, {weight}}})"
     if reduction_type in ("argmin", "argmax"):
+        if isinstance(index, sympy.Expr):
+            index = cexpr_index(index)
         if (
             hasattr(next_value, "dtype")
             and next_value.dtype == torch.bool
@@ -761,6 +763,14 @@ class CppOverrides(OpOverrides):
             # abs(x) == x for unsigned types; return identity to avoid
             # -Wtautological-compare and unsigned unary minus warnings.
             return f"{x}"
+        if isinstance(x, CppCSEVariable) and x.dtype in (
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+        ):
+            # eager wraps abs(INT_MIN) to INT_MIN
+            return f"{x} < 0 ? {CppOverrides.neg(x)} : {x}"
         return f"std::abs({x})"
 
     @staticmethod
@@ -775,6 +785,11 @@ class CppOverrides(OpOverrides):
 
     @staticmethod
     def neg(x):
+        dtype = x.dtype if isinstance(x, CppCSEVariable) else None
+        if dtype is not None and dtype in (torch.int32, torch.int64):
+            # -INT_MIN is signed overflow in C++; eager wraps
+            cpp_type = DTYPE_TO_CPP[dtype]
+            return f"{cpp_type}(-static_cast<std::make_unsigned_t<{cpp_type}>>({x}))"
         return f"decltype({x})(-{x})"
 
     @staticmethod
@@ -3774,7 +3789,7 @@ class CppVecKernel(CppKernel):
                             "expected horizontal_reduction is not None"
                         )
                     t_extra = f", {str(horizontal_reduction).lower()}"
-                    arg_extra = f", {self._adjust_argreduce_index(index)}"
+                    arg_extra = f", {cexpr_index(self._adjust_argreduce_index(index))}"
             if self.tail_size:
                 return (
                     f"{reduction_type}_combine_vec<{cdtype}, {n_src}, {n_idx}{t_extra}>"

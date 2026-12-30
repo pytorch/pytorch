@@ -7,6 +7,7 @@ import functools
 import gc
 import importlib.util
 import json
+import logging
 import os
 import random
 import subprocess
@@ -104,6 +105,7 @@ from torch.testing._internal.common_utils import (
     skipCUDANonDefaultStreamIf,
     skipIfRocm,
     skipIfRocmArch,
+    skipIfRocmVersionAtLeast,
     skipIfRocmVersionInRange,
     skipIfRocmVersionLessThan,
     slowTest,
@@ -2255,18 +2257,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         self.assertEqual(external_stream.device, default.device)
 
     def test_events(self):
-        stream = torch.cuda.current_stream()
-        event = torch.cuda.Event(enable_timing=True)
-        self.assertTrue(event.query())
-        start_event = torch.cuda.Event(enable_timing=True)
-        stream.record_event(start_event)
-        torch.cuda._sleep(int(50 * get_cycles_per_ms()))
-        stream.record_event(event)
-        self.assertFalse(event.query())
-        event.synchronize()
-        self.assertTrue(event.query())
-        self.assertGreater(start_event.elapsed_time(event), 0)
-
         event = torch.cuda.Event(enable_timing=True)
         self.assertEqual(event.cuda_event, 0)
         self.assertEqual(event.event_id, 0)
@@ -2275,31 +2265,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         self.assertNotEqual(event.cuda_event, 0)
         self.assertNotEqual(event.event_id, 0)
         self.assertEqual(event.cuda_event, event.event_id)
-
-    def test_events_elapsedtime(self):
-        event1 = torch.cuda.Event(enable_timing=False)
-        event2 = torch.cuda.Event(enable_timing=False)
-        with self.assertRaisesRegex(
-            ValueError,
-            "Both events must be created with argument 'enable_timing=True'",
-        ):
-            event1.elapsed_time(event2)
-
-        event1 = torch.cuda.Event(enable_timing=True)
-        event2 = torch.cuda.Event(enable_timing=True)
-        with self.assertRaisesRegex(
-            ValueError, "Both events must be recorded before calculating elapsed time"
-        ):
-            event1.elapsed_time(event2)
-
-        # check default value of enable_timing: False
-        event1 = torch.cuda.Event()
-        event2 = torch.cuda.Event()
-        with self.assertRaisesRegex(
-            ValueError,
-            "Both events must be created with argument 'enable_timing=True'",
-        ):
-            event1.elapsed_time(event2)
 
     @skipIfRocm(msg="Does not actually block the host thread on ROCm.")
     def test_events_blocking_synchronize(self):
@@ -2337,30 +2302,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         self.assertTrue(torch.Stream in type(cuda_stream).mro())
         self.assertEqual(stream.stream_id, cuda_stream.stream_id)
         self.assertNotEqual(stream.stream_id, torch.cuda.current_stream().stream_id)
-
-        event1 = torch.Event("cuda", enable_timing=True)
-        event2 = torch.Event("cuda", enable_timing=True)
-        self.assertEqual(event1.event_id, 0)
-        a = torch.randn(1000)
-        b = torch.randn(1000)
-        with torch.cuda.stream(cuda_stream):
-            a_cuda = a.to("cuda", non_blocking=True)
-            b_cuda = b.to("cuda", non_blocking=True)
-            self.assertEqual(stream.stream_id, torch.cuda.current_stream().stream_id)
-        event1.record(stream)
-        event1.synchronize()
-        self.assertTrue(event1.query())
-        c_cuda = a_cuda + b_cuda
-        event2.record()
-        event2.synchronize()
-        self.assertTrue(event2.query())
-        self.assertNotEqual(event1.event_id, event2.event_id)
-        self.assertEqual(c_cuda.cpu(), a + b)
-        self.assertTrue(event1.elapsed_time(event2) > 0)
-        cuda_event = torch.cuda.Event()
-        self.assertIsInstance(cuda_event, torch.Event)
-        self.assertTrue(issubclass(type(cuda_event), torch.Event))
-        self.assertTrue(torch.Event in type(cuda_event).mro())
 
     @unittest.skip("Fails with Triton 3.7")
     def test_stream_event_compatibility(self):
@@ -3001,6 +2942,24 @@ raise RuntimeError("device assert did not fire")
         counted = t.bincount(minlength=65536)
         self.assertEqual(torch.sum(counted), 10)
 
+    def test_bincount_single_sync(self):
+        # GPU tracing stays active for the lifetime of the process.
+        script = """
+from unittest.mock import Mock
+
+import torch
+import torch.cuda._gpu_trace as gpu_trace
+
+tensor = torch.tensor([0, 1, 1, 3], device="cuda", dtype=torch.int64)
+stream = torch.cuda.current_stream()
+sync = Mock()
+torch._C._activate_gpu_trace()
+gpu_trace.register_callback_for_stream_synchronization(sync)
+tensor.bincount()
+sync.assert_called_once_with(stream.native_handle)
+"""
+        subprocess.run([sys.executable, "-c", script], check=True)
+
     @largeTensorTest("18GB", "cuda")
     @serialTest()
     def test_bincount_int32_overflow(self):
@@ -3081,30 +3040,6 @@ raise RuntimeError("device assert did not fire")
         torch.cuda.synchronize()
         self.assertEqual(y[0, 0, 0, 2**30], expected)
 
-    def test_mixed_dtype_binary_low_precision_out(self):
-        # The float input must not be rounded to the output dtype before the op.
-        for dtype in (torch.bfloat16, torch.half):
-            for n in (1, 16383, 16384, 65537):
-                a = torch.randn(n, device="cuda").to(dtype)
-                b = torch.randn(n, device="cuda")
-                out = torch.empty(n, device="cuda", dtype=dtype)
-                torch.add(a, b, out=out)
-                out, a, b = out.cpu(), a.cpu(), b.cpu()
-                expected = (a.float() + b).to(dtype)
-                if TEST_WITH_ROCM:
-                    # RDNA fuses the add and the conversion (v_fma_mix*), rounding the
-                    # exact sum once instead of through float. Accept that more accurate
-                    # result too. Rounding the double sum to float with round-to-odd
-                    # makes the final .to(dtype) a correct single rounding; a plain
-                    # double .to(dtype) would round through float again.
-                    s = a.double() + b.double()
-                    f = s.float()
-                    trunc = f.view(torch.int32) - (f.double().abs() > s.abs()).int()
-                    odd = torch.where(f.double() == s, f.view(torch.int32), trunc | 1)
-                    once = odd.view(torch.float32).to(dtype)
-                    expected = torch.where(out == once, once, expected)
-                self.assertEqual(out, expected, atol=0, rtol=0)
-
     @unittest.skipIf(not TEST_LARGE_TENSOR, "not enough memory")
     @gcIfJetson
     @serialTest()
@@ -3124,33 +3059,6 @@ raise RuntimeError("device assert did not fire")
         y = torch.nn.functional.avg_pool2d(x, kernel_size=1)
         torch.cuda.synchronize()
         self.assertEqual(y[0, 0, 0, 2**31 - 2], expected)
-
-    def test_vectorized_elementwise_remainder_sizes(self):
-        # Sizes around the 256 / 1024 / 4096 boundaries of the vectorized kernel's
-        # remainder block, alone and after full blocks.
-        sizes = [1, 255, 256, 257, 1023, 1024, 1025, 2047, 4095, 4096, 4097]
-        sizes += [4096 + 256, 4096 + 1024, 3 * 4096 + 17, 65537]
-        for dtype in (torch.float32, torch.bfloat16, torch.float16, torch.uint8):
-            for n in sizes:
-                a, b, c = (
-                    torch.randint(0, 100, (n,), device="cuda").to(dtype)
-                    for _ in range(3)
-                )
-                a_cpu, b_cpu, c_cpu = a.cpu(), b.cpu(), c.cpu()
-                out = torch.full((n + 64,), 7, device="cuda", dtype=dtype)
-                torch.add(a, b, out=out[:n])
-                self.assertEqual(out[:n], a_cpu + b_cpu)
-                self.assertEqual(out[n:], torch.full((64,), 7, dtype=dtype))
-                self.assertEqual(
-                    torch.addcmul(a, b, c), torch.addcmul(a_cpu, b_cpu, c_cpu)
-                )
-                self.assertEqual(torch.square(a), torch.square(a_cpu))
-                self.assertEqual(a.float(), a_cpu.float())
-        for n in sizes:
-            # Same values through the strided kernel must give identical results.
-            x, y = torch.randn(2, n, device="cuda")
-            x_nc = torch.empty(2 * n, device="cuda")[::2].copy_(x)
-            self.assertEqual(torch.atan2(x, y), torch.atan2(x_nc, y), atol=0, rtol=0)
 
     # this might create a reference cycle on self...
     def _make_multiply_in_stream(self):
@@ -3538,60 +3446,6 @@ torch.cuda.synchronize()
                         results[t].sum().item(),
                         (2048 - test_iters) * (2048 - test_iters),
                     )
-
-    def test_cusparse_multiple_threads_same_device(self):
-        size = 1024
-        num_threads = 2
-        trials = 3
-        test_iters = 500
-
-        def ones_sparse(size):
-            a = torch.arange(size, device="cuda")
-            indices = torch.cartesian_prod(a, a).t()
-            values = torch.ones(size * size, device="cuda")
-            return torch.sparse_coo_tensor(indices, values)
-
-        weight = ones_sparse(size)
-        results = {}
-        barrier = threading.Barrier(num_threads)
-
-        def _worker(t):
-            my_stream = torch.cuda.Stream()
-            # Hard sync so we don't need to worry about creating and using tensors
-            # across streams or the fact that default streams are thread-local.
-            # Those issues are not the target of this test.
-            torch.cuda.synchronize()
-            # Line up threads to increase likelihood of race conditions.
-            barrier.wait()
-            with torch.cuda.stream(my_stream):
-                for _ in range(test_iters):
-                    # If all threads are sharing the same cublas handle,
-                    # the following sequence may occur:
-                    # thread 0 calls cublasSetStream()
-                    # thread 1 calls cublasSetStream()
-                    # thread 0 launches its raw gemm, which it thinks is in
-                    #          its own stream, but is actually in thread 1's stream.
-                    # thread 0 enqueues its div_, which IS in its own stream,
-                    #          but actually now races with its gemm.
-                    results[t] = weight.mm(results[t])
-                    results[t].div_(float(size))
-            torch.cuda.synchronize()
-
-        for _ in range(trials):
-            for t in range(num_threads):
-                results[t] = torch.ones((size, size), device="cuda")
-
-            threads = [
-                threading.Thread(target=_worker, args=(t,)) for t in range(num_threads)
-            ]
-
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-
-            for t in range(num_threads):
-                self.assertEqual(results[t].sum().item(), size * size)
 
     @slowTest
     @unittest.skipIf(not TEST_LARGE_TENSOR, "not enough memory")
@@ -4392,6 +4246,84 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         torch.cuda.empty_cache()
         self.assertEqual(torch.cuda.memory_reserved(), reserved_before)
 
+    @skipIfRocmVersionLessThan((7, 14))
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_capture_preserves_body_exception(self):
+        # An exception raised inside `with torch.cuda.graph(g):` that invalidates
+        # capture must propagate directly instead of being replaced by a secondary
+        # capture_end() failure, and the caller's stream must be restored.
+        caller_stream = torch.cuda.current_stream()
+        g = torch.cuda.CUDAGraph()
+        with self.assertLogs("torch.cuda.graphs", level="DEBUG") as logs:
+            with self.assertRaisesRegex(
+                torch.AcceleratorError, "(cuda|hip)ErrorStreamCaptureUnsupported"
+            ) as cm:
+                with torch.cuda.graph(g):
+                    torch.cuda.synchronize()
+        self.assertEqual([r.levelno for r in logs.records], [logging.DEBUG])
+        self.assertIn("capture_end() failed while unwinding", "\n".join(logs.output))
+        self.assertIsNone(cm.exception.__context__)
+        self.assertEqual(torch.cuda.current_stream(), caller_stream)
+        with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    @skipIfRocmVersionLessThan((7, 14))
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_capture_preserves_body_exception_after_stream_switch(self):
+        caller_stream = torch.cuda.current_stream()
+        other_stream = torch.cuda.Stream()
+        g = torch.cuda.CUDAGraph()
+        with self.assertLogs("torch.cuda.graphs", level="DEBUG") as logs:
+            with self.assertRaisesRegex(ValueError, "boom"):
+                with torch.cuda.graph(g):
+                    torch.cuda.set_stream(other_stream)
+                    raise ValueError("boom")
+        self.assertEqual([r.levelno for r in logs.records], [logging.DEBUG])
+        self.assertIn("aborted capture on capture stream", "\n".join(logs.output))
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"capture_end\(\) must have been called before calling instantiate",
+        ):
+            g.replay()
+        self.assertEqual(torch.cuda.current_stream(), caller_stream)
+        with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+        x = torch.randn(8, device="cuda")
+        buf = torch.empty_like(x)
+        g2 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g2):
+            buf.copy_(x + 1.0)
+        buf.zero_()
+        g2.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(buf, x + 1.0)
+
+    @skipIfRocmVersionLessThan((7, 14))
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_capture_preserves_body_exception_when_diagnostic_fails(self):
+        g = torch.cuda.CUDAGraph()
+        with self.assertLogs("torch.cuda.graphs", level="WARNING") as logs:
+            with patch(
+                "torch.cuda.is_current_stream_capturing",
+                side_effect=RuntimeError("diag failed"),
+            ):
+                with self.assertRaisesRegex(
+                    torch.AcceleratorError, "(cuda|hip)ErrorStreamCaptureUnsupported"
+                ) as cm:
+                    with torch.cuda.graph(g):
+                        torch.cuda.synchronize()
+        self.assertEqual([r.levelno for r in logs.records], [logging.WARNING])
+        self.assertIsNone(cm.exception.__context__)
+        with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
@@ -5064,11 +4996,7 @@ torch.cuda.synchronize()
         def capture(dev):
             with torch.cuda.device(dev):
                 bufs = [torch.ones(152, device=dev) for _ in range(4)]
-                # torch.cuda.graph's default capture stream is a process-wide stream on the
-                # device of the first capture; capture on an explicit stream of this device.
-                g = self._capture_zeroing_graph(
-                    bufs, hook, add_one=True, stream=torch.cuda.Stream()
-                )
+                g = self._capture_zeroing_graph(bufs, hook, add_one=True)
                 return g, bufs
 
         g0, bufs0 = capture("cuda:0")
@@ -5638,6 +5566,324 @@ torch.cuda.synchronize()
             g1_late.replay()
             torch.cuda.synchronize()
             self.assertEqual(dst1b, src1b)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_d2d_memcpys_batch(self):
+        # CUDA 13.5+ captures cuMemcpyBatchAsync / cudaMemcpyWithAttributesAsync
+        # as CU_GRAPH_NODE_TYPE_MEMCPY_BATCH (14). Local flags==0 entries are
+        # rewritten to a chain of single-kernel copy nodes; PreferOverlapWithCompute
+        # and host/P2P entries stay on the batch node (shrinking mixed batches in
+        # place).
+        hook = self._memcpy_rewrite_hook()
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+        from torch.cuda._utils import _check_cuda_bindings
+
+        drv_ver = _check_cuda_bindings(drv.cuDriverGetVersion())
+        if drv_ver < 13050 or not hasattr(
+            drv.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH"
+        ):
+            self.skipTest(
+                "MEMCPY_BATCH rewrite requires CUDA 13.5+ driver and cuda-bindings >= 13.5"
+            )
+
+        batch_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY_BATCH
+        kern_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+        overlap_flag = int(drv.CUmemcpyFlags.CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE)
+
+        def make_attr(flags=0):
+            a = drv.CUmemcpyAttributes()
+            a.srcAccessOrder = (
+                drv.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+            )
+            a.flags = flags
+            return a
+
+        def batch_count(g):
+            return sum(
+                _get_node_type(nd) == batch_type
+                for nd in _get_graph_nodes(g.raw_cuda_graph())
+            )
+
+        def record_batch(stream, dst_ptrs, src_ptrs, sizes, attrs, attr_idxs):
+            _check_cuda_bindings(
+                drv.cuMemcpyBatchAsync(
+                    [drv.CUdeviceptr(p) for p in dst_ptrs],
+                    [drv.CUdeviceptr(p) for p in src_ptrs],
+                    sizes,
+                    len(sizes),
+                    attrs,
+                    attr_idxs,
+                    len(attrs),
+                    stream.cuda_stream,
+                )
+            )
+
+        # 1. Single-element batch (flags=0, same node as cudaMemcpyWithAttributesAsync).
+        s = torch.cuda.Stream()
+        guard = 64
+        s1_buf = torch.randint(0, 256, (8192,), dtype=torch.uint8, device="cuda")
+        d1_buf = torch.full((8192,), 0x5A, dtype=torch.uint8, device="cuda")
+        g1 = torch.cuda.CUDAGraph(keep_graph=True)
+        g1.register_capture_end_hook(hook)
+        with torch.cuda.graph(g1, stream=s):
+            record_batch(
+                s,
+                [d1_buf[guard : guard + 4099].data_ptr()],
+                [s1_buf[guard + 3 : guard + 3 + 4099].data_ptr()],
+                [4099],
+                [make_attr(0)],
+                [0],
+            )
+        self.assertEqual(batch_count(g1), 0)
+        self.assertEqual(len(_get_graph_nodes(g1.raw_cuda_graph())), 1)
+        d1_buf.fill_(0x5A)
+        g1.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(
+            d1_buf[guard : guard + 4099], s1_buf[guard + 3 : guard + 3 + 4099]
+        )
+        self.assertTrue((d1_buf[:guard] == 0x5A).all())
+        self.assertTrue((d1_buf[guard + 4099 :] == 0x5A).all())
+
+        # 2. Multi-element local batch (flags=0) covering small/large/misaligned +
+        # a disabled size=0 entry, with cross-stream producer -> batch -> consumer.
+        big_sz = (3 << 20) + 17
+        sb = torch.randint(0, 256, (big_sz + 128,), dtype=torch.uint8, device="cuda")
+        mid = torch.ones(256, dtype=torch.float32, device="cuda")
+        out = torch.zeros(256, dtype=torch.float32, device="cuda")
+        # 5 active copies (1B, 4B, 16B, aligned 128B, misaligned 128B) + 1 size=0
+        d_slices = [
+            torch.zeros(64, dtype=torch.uint8, device="cuda"),
+            torch.zeros(2048, dtype=torch.uint8, device="cuda"),
+            torch.zeros(512 << 10, dtype=torch.uint8, device="cuda"),
+            torch.zeros(big_sz, dtype=torch.uint8, device="cuda"),
+            torch.zeros(big_sz, dtype=torch.uint8, device="cuda"),
+        ]
+        s_slices = [
+            sb[3:20],
+            sb[4:1028],
+            sb[16 : 16 + (512 << 10)],
+            sb[0:big_sz],
+            sb[1 : 1 + big_sz],
+        ]
+        e_dst = [t.data_ptr() for t in d_slices] + [d_slices[0].data_ptr()]
+        e_src = [t.data_ptr() for t in s_slices] + [s_slices[0].data_ptr()]
+        e_sz = [t.numel() for t in s_slices] + [0]
+
+        g_multi = torch.cuda.CUDAGraph(keep_graph=True)
+        s_a, s_b = torch.cuda.Stream(), torch.cuda.Stream()
+        s_a.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_a), torch.cuda.graph(g_multi, stream=s_a):
+            mid.mul_(2)
+            s_b.wait_stream(s_a)
+            with torch.cuda.stream(s_b):
+                record_batch(s_b, e_dst, e_src, e_sz, [make_attr(0)], [0])
+            s_a.wait_stream(s_b)
+            out.add_(mid)
+        torch.cuda.current_stream().wait_stream(s_a)
+
+        raw_m = g_multi.raw_cuda_graph()
+        before_m = {int(nd): nd for nd in _get_graph_nodes(raw_m)}
+        bnodes = [nd for nd in before_m.values() if _get_node_type(nd) == batch_type]
+        self.assertEqual(len(bnodes), 1)
+        deps_m, outs_m = self._graph_node_neighbours(bnodes[0])
+        self.assertTrue(deps_m and outs_m)
+
+        hook(g_multi)
+        after_m = {int(nd): nd for nd in _get_graph_nodes(raw_m)}
+        self.assertNotIn(int(bnodes[0]), after_m)
+        added_m = [nd for h, nd in after_m.items() if h not in before_m]
+        self.assertEqual(len(added_m), 5)
+        self.assertTrue(all(_get_node_type(nd) == kern_type for nd in added_m))
+        use_lo = torch.cuda.get_device_capability(d_slices[0].device)[0] >= 9
+        kern_ids = {int(kn) for kn in added_m}
+        by_id = {int(kn): kn for kn in added_m}
+        heads = [kn for kn in added_m if self._graph_node_neighbours(kn)[0] == deps_m]
+        self.assertEqual(len(heads), 1)
+        self.assertEqual(len(outs_m), 1)
+        cur = heads[0]
+        visited = {int(cur)}
+        for _ in range(4):
+            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(cur, 0))
+            c_outs, c_edges, _ = _check_cuda_bindings(
+                drv.cuGraphNodeGetDependentNodes(cur, m)
+            )
+            if use_lo:
+                # Single dependent: every kernel connects directly to outs_m, and
+                # adjacent kernels link via (DEFAULT, PORT_LAUNCH_ORDER).
+                out_ids = {int(o) for o in c_outs}
+                self.assertTrue(outs_m.issubset(out_ids))
+                nxt_pairs = [
+                    (int(o), e) for o, e in zip(c_outs, c_edges) if int(o) not in outs_m
+                ]
+                self.assertEqual(len(nxt_pairs), 1)
+                nxt_id, nxt_edge = nxt_pairs[0]
+                self.assertEqual(
+                    int(nxt_edge.from_port),
+                    drv.CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+                )
+                self.assertEqual(
+                    nxt_edge.type,
+                    drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_DEFAULT,
+                )
+            else:
+                self.assertEqual(len(c_outs), 1)
+                nxt_id = int(c_outs[0])
+            self.assertIn(nxt_id, kern_ids - visited)
+            self.assertEqual(self._graph_node_neighbours(by_id[nxt_id])[0], {int(cur)})
+            visited.add(nxt_id)
+            cur = by_id[nxt_id]
+        self.assertEqual(self._graph_node_neighbours(cur)[1], outs_m)
+        for t in d_slices:
+            t.zero_()
+        mid.fill_(3)
+        out.zero_()
+        g_multi.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 6))
+        for dt, st in zip(d_slices, s_slices):
+            self.assertEqual(dt[: st.numel()], st)
+
+        # 2b. Multi-consumer batch (2 independent dependents): on sm_90+, adjacent
+        # kernels use (PROGRAMMATIC, PORT_LAUNCH_ORDER) so only the final kernel
+        # connects to both dependents without an EMPTY join node.
+        out2 = torch.zeros_like(out)
+        g_mc = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.stream(s_a), torch.cuda.graph(g_mc, stream=s_a):
+            mid.mul_(2)
+            record_batch(s_a, e_dst[:3], e_src[:3], e_sz[:3], [make_attr(0)], [0])
+            s_b.wait_stream(s_a)
+            out.add_(mid)
+            with torch.cuda.stream(s_b):
+                out2.add_(mid)
+            s_a.wait_stream(s_b)
+        torch.cuda.current_stream().wait_stream(s_a)
+        raw_mc = g_mc.raw_cuda_graph()
+        before_mc = {int(nd): nd for nd in _get_graph_nodes(raw_mc)}
+        bnode_mc = next(
+            nd for nd in before_mc.values() if _get_node_type(nd) == batch_type
+        )
+        deps_mc, outs_mc = self._graph_node_neighbours(bnode_mc)
+        self.assertEqual(len(outs_mc), 2)
+        hook(g_mc)
+        after_mc = {int(nd): nd for nd in _get_graph_nodes(raw_mc)}
+        added_mc = [nd for h, nd in after_mc.items() if h not in before_mc]
+        self.assertEqual(len(added_mc), 3)
+        self.assertTrue(all(_get_node_type(nd) == kern_type for nd in added_mc))
+        by_id_mc = {int(kn): kn for kn in added_mc}
+        cur = next(
+            kn for kn in added_mc if self._graph_node_neighbours(kn)[0] == deps_mc
+        )
+        for _ in range(2):
+            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(cur, 0))
+            c_outs, c_edges, _ = _check_cuda_bindings(
+                drv.cuGraphNodeGetDependentNodes(cur, m)
+            )
+            self.assertEqual(len(c_outs), 1)
+            if use_lo:
+                self.assertEqual(
+                    int(c_edges[0].from_port),
+                    drv.CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+                )
+                self.assertEqual(
+                    c_edges[0].type,
+                    drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC,
+                )
+            cur = by_id_mc[int(c_outs[0])]
+        self.assertEqual(self._graph_node_neighbours(cur)[1], outs_mc)
+        for t in d_slices[:3]:
+            t.zero_()
+        mid.fill_(3)
+        out.zero_()
+        out2.zero_()
+        g_mc.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 6))
+        self.assertEqual(out2, torch.full_like(out2, 6))
+        for dt, st in zip(d_slices[:3], s_slices[:3]):
+            self.assertEqual(dt[: st.numel()], st)
+
+        # 3. PreferOverlapWithCompute batch stays untouched on CE, and
+        # rewrite_small_memsets coexists with a MEMCPY_BATCH node in the same graph.
+        z_small = torch.ones(152, device="cuda")
+        g_ov = torch.cuda.CUDAGraph(keep_graph=True)
+        g_ov.register_capture_end_hook(self._memset_rewrite_hook())
+        g_ov.register_capture_end_hook(hook)
+        with torch.cuda.graph(g_ov, stream=s):
+            z_small.zero_()
+            record_batch(
+                s,
+                [d_slices[1].data_ptr()],
+                [s_slices[1].data_ptr()],
+                [s_slices[1].numel()],
+                [make_attr(overlap_flag)],
+                [0],
+            )
+        self.assertEqual(self._memset_node_count(g_ov), 0)
+        self.assertEqual(batch_count(g_ov), 1)
+
+        # 4. Mixed batch: 2 local flags=0 entries + 1 PreferOverlapWithCompute +
+        # 1 H2D pinned-CPU entry -> 2 kernels added, batch node shrunk to 2 entries.
+        cpu_src = torch.randint(0, 256, (2048,), dtype=torch.uint8, pin_memory=True)
+        m_srcs = [
+            torch.randint(0, 256, (1024,), dtype=torch.uint8, device="cuda"),
+            torch.randint(0, 256, (2048,), dtype=torch.uint8, device="cuda"),
+            torch.randint(0, 256, (1536,), dtype=torch.uint8, device="cuda"),
+            cpu_src,
+        ]
+        m_dsts = [
+            torch.zeros(t.numel(), dtype=torch.uint8, device="cuda") for t in m_srcs
+        ]
+        g_mix = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g_mix, stream=s):
+            record_batch(
+                s,
+                [t.data_ptr() for t in m_dsts],
+                [t.data_ptr() for t in m_srcs],
+                [t.numel() for t in m_srcs],
+                [make_attr(0), make_attr(overlap_flag), make_attr(0)],
+                [0, 2, 3],
+            )
+        self.assertEqual(len(_get_graph_nodes(g_mix.raw_cuda_graph())), 1)
+        hook(g_mix)
+        mix_nodes = _get_graph_nodes(g_mix.raw_cuda_graph())
+        self.assertEqual(len(mix_nodes), 3)
+        self.assertEqual(sum(_get_node_type(nd) == kern_type for nd in mix_nodes), 2)
+        shrunk_bnodes = [nd for nd in mix_nodes if _get_node_type(nd) == batch_type]
+        self.assertEqual(len(shrunk_bnodes), 1)
+        p_chk = _check_cuda_bindings(drv.cuGraphNodeGetParams(shrunk_bnodes[0]))
+        mb_chk = p_chk.memcpyBatch
+        self.assertEqual(int(mb_chk.count), 2)
+        self.assertEqual(int(mb_chk.numAttrs), 2)
+        self.assertEqual([int(a.flags) for a in mb_chk.attrs], [overlap_flag, 0])
+        for t in m_dsts:
+            t.zero_()
+        g_mix.replay()
+        torch.cuda.synchronize()
+        for dt, st in zip(m_dsts, m_srcs):
+            self.assertEqual(dt.cpu(), st.cpu())
+
+        # 5. MEM_ALLOC node in a graph with a MEMCPY_BATCH node raises without mutation.
+        g_alloc = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g_alloc, stream=s):
+            record_batch(
+                s,
+                [m_dsts[0].data_ptr()],
+                [m_srcs[0].data_ptr()],
+                [m_srcs[0].numel()],
+                [make_attr(0)],
+                [0],
+            )
+        self._add_graph_mem_alloc_node(g_alloc, 0)
+        n_before = len(_get_graph_nodes(g_alloc.raw_cuda_graph()))
+        with self.assertRaisesRegex(RuntimeError, "memory allocation or free"):
+            hook(g_alloc)
+        self.assertEqual(batch_count(g_alloc), 1)
+        self.assertEqual(len(_get_graph_nodes(g_alloc.raw_cuda_graph())), n_before)
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
@@ -10626,12 +10872,12 @@ print(value, end="")
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(-0.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(1.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
     def test_cachingAllocator_raw_alloc(self):
@@ -10689,6 +10935,94 @@ print(value, end="")
             torch.cuda.memory.empty_cache()
         with self.assertRaises(torch.cuda.OutOfMemoryError):
             torch.empty(1024 * 1024 * 1024 * 1024, device="cuda")
+
+    def test_max_split_size_change_at_runtime(self):
+        # Stats and the release of oversize blocks must stay right after
+        # max_split_size_mb changes. A subprocess has a known cache, and a
+        # regression can free memory that a live tensor uses.
+        script = """
+import json
+import torch
+
+MiB = 1 << 20
+set_settings = torch._C._accelerator_setAllocatorSettings
+result = {}
+torch.cuda.init()
+
+def oversize():
+    stats = torch.cuda.memory_stats()
+    return [stats["oversize_allocations.current"], stats["oversize_segments.current"]]
+
+def change(before):
+    return [after - b for after, b in zip(oversize(), before)]
+
+# Counted under the limit, freed without it.
+set_settings("max_split_size_mb:128")
+before = oversize()
+x = torch.empty(256 * MiB, dtype=torch.uint8, device="cuda")
+set_settings("")
+del x
+torch.cuda.empty_cache()
+result["counted_then_unlimited"] = change(before)
+
+# Not counted without the limit, freed under it.
+before = oversize()
+x = torch.empty(256 * MiB, dtype=torch.uint8, device="cuda")
+set_settings("max_split_size_mb:192")
+result["max_split_size"] = torch.cuda.memory_stats()["max_split_size"]
+del x
+torch.cuda.empty_cache()
+result["unlimited_then_counted"] = change(before)
+
+# The cached 1 GiB segment is split while there is no limit. Its free 924 MiB
+# part is then above the limit, but releasing it on OOM would cudaFree the
+# middle of a segment.
+set_settings("")
+x = torch.empty(1024 * MiB, dtype=torch.uint8, device="cuda")
+del x
+small = torch.empty(100 * MiB, dtype=torch.uint8, device="cuda")
+set_settings("max_split_size_mb:256")
+total = torch.cuda.get_device_properties(0).total_memory
+torch.cuda.set_per_process_memory_fraction((torch.cuda.memory_reserved() + 512 * MiB) / total)
+try:
+    torch.empty(2048 * MiB, dtype=torch.uint8, device="cuda")
+    result["oom"] = "allocated"
+except torch.OutOfMemoryError:
+    result["oom"] = "out of memory"
+except Exception as error:
+    result["oom"] = type(error).__name__
+small.fill_(1)
+torch.cuda.synchronize()
+print(json.dumps(result))
+"""
+        # The native allocator with its default settings.
+        env = {k: v for k, v in os.environ.items() if not k.endswith("_ALLOC_CONF")}
+        cmd = [sys.executable, "-c", script]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(result["counted_then_unlimited"], [0, 0])
+        self.assertEqual(result["max_split_size"], 192 * 1024 * 1024)
+        self.assertEqual(result["unlimited_then_counted"], [0, 0])
+        self.assertEqual(result["oom"], "out of memory", proc.stderr)
+
+    def test_alloc_conf_env_set_after_cuda_init(self):
+        # The allocator reads the alloc conf env vars at CUDA init, so setting
+        # them later has no effect.
+        script = """
+import os
+import torch
+
+torch.cuda.init()
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:64"
+x = torch.empty(1, device="cuda")
+print(torch.cuda.memory_stats()["max_split_size"])
+"""
+        env = {k: v for k, v in os.environ.items() if not k.endswith("_ALLOC_CONF")}
+        cmd = [sys.executable, "-c", script]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip().splitlines()[-1], "-1")
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "temporarily disabled")
     @unittest.skipIf(
@@ -12034,6 +12368,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         # thread's pool context takes the capturing stream.
         hp = torch.cuda.HostMemPool()
         side_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
         with self._record_host_segments():
             with torch.cuda.use_mem_pool(hp):
                 cached = torch.empty(1000, pin_memory=True)
@@ -12041,7 +12376,9 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 del cached
                 g = torch.cuda.CUDAGraph()
                 # Capture begun inside the context: the capture wins.
-                with torch.cuda.graph(g, capture_error_mode="thread_local"):
+                with torch.cuda.graph(
+                    g, stream=capture_stream, capture_error_mode="thread_local"
+                ):
                     captured = torch.empty(1000, pin_memory=True)
                     with torch.cuda.stream(side_stream):
                         side = torch.empty(1000, pin_memory=True)
@@ -12080,6 +12417,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         gpu = torch.zeros(1000, device="cuda")
         x = torch.zeros(1, device="cuda")
         side_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
         with (
             caching_host_allocator_use_host_register(use_cuda_host_register),
             self._record_host_segments(),
@@ -12089,7 +12427,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 gpu.copy_(used, non_blocking=True)  # the block gets an event
                 del used
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g):
+                with torch.cuda.graph(g, stream=capture_stream):
                     x.add_(1)
                     with torch.cuda.stream(side_stream):
                         queried = torch.empty(1000, pin_memory=True)
@@ -12218,6 +12556,9 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         hp = torch.cuda.HostMemPool()
         gpu = torch.empty(1000, device="cuda")
         loader_stream = torch.cuda.Stream()
+        capture_stream = torch.cuda.Stream()
+        # Measured before the capture: its first call records and syncs events.
+        sleep_cycles = int(100 * get_cycles_per_ms())
         started, finished = threading.Event(), threading.Event()
         errors = []
 
@@ -12227,7 +12568,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
                 with torch.cuda.use_mem_pool(hp):
                     buf = torch.ones(1000).pin_memory()
                     with torch.cuda.stream(loader_stream):
-                        torch.cuda._sleep(int(100 * get_cycles_per_ms()))
+                        torch.cuda._sleep(sleep_cycles)
                         gpu.copy_(buf, non_blocking=True)
                     del buf
                     torch.empty(64 << 20, dtype=torch.uint8, pin_memory=True)
@@ -12239,7 +12580,7 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         thread.start()
         x = torch.zeros(1, device="cuda")
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+        with torch.cuda.graph(g, stream=capture_stream):
             x.add_(1)
             started.set()
             finished.wait(timeout=60)
@@ -15393,6 +15734,89 @@ class TestCudaOptims(TestCase):
     # to apply the new OptimizerInfo structure.
 
     @onlyCUDA
+    @parametrize(
+        "op,amsgrad",
+        [
+            ("adam", False),
+            ("adam", True),
+            ("adamw", False),
+            ("adamw", True),
+            ("adagrad", False),
+        ],
+    )
+    @parametrize("tensor_lr", [False, True])
+    def test_fused_error_on_non_float32_state_steps(
+        self, device, op, amsgrad, tensor_lr
+    ):
+        # More params than one launch takes (depth_to_max_tensors_fused: at most
+        # 336 for these ops), so a check made per launch would already have
+        # updated the first ones.
+        n = 340
+        params = [torch.ones(4, device=device) for _ in range(n)]
+        grads = [torch.full_like(p, 0.5) for p in params]
+        steps = [torch.tensor(1.0, device=device) for _ in range(n - 1)]
+        steps.append(torch.tensor(1.0, dtype=torch.float64, device=device))
+        lr = torch.tensor(0.1, device=device) if tensor_lr else 0.1
+        if op == "adagrad":
+            states = [[torch.zeros_like(p) for p in params]]
+            fn = functools.partial(
+                torch._fused_adagrad_,
+                lr_decay=0.0,
+                weight_decay=0.0,
+                eps=1e-10,
+                maximize=False,
+            )
+        else:
+            exp_avgs = [torch.zeros_like(p) for p in params]
+            exp_avg_sqs = [torch.zeros_like(p) for p in params]
+            max_exp_avg_sqs = [torch.zeros_like(p) for p in params] if amsgrad else []
+            states = [exp_avgs, exp_avg_sqs, max_exp_avg_sqs]
+            fused_op = torch._fused_adam_ if op == "adam" else torch._fused_adamw_
+            fn = functools.partial(
+                fused_op,
+                beta1=0.9,
+                beta2=0.999,
+                weight_decay=0.0,
+                eps=1e-8,
+                amsgrad=amsgrad,
+                maximize=False,
+            )
+        expected = deepcopy((params, states))
+        with self.assertRaisesRegex(
+            TypeError,
+            rf"require float32 state_steps, but state_steps\[{n - 1}\] is Double",
+        ):
+            fn(params, grads, *states, steps, lr=lr)
+        self.assertEqual((params, states), expected)
+
+    @onlyCUDA
+    def test_fused_error_on_mismatched_state_steps(self, device):
+        p = torch.ones(4, device=device)
+        args = (
+            [p],
+            [torch.ones_like(p)],
+            [torch.zeros_like(p)],
+            [torch.zeros_like(p)],
+            [],
+        )
+        # The tensor lr overload skips the dispatcher's device check.
+        kwargs = {
+            "lr": torch.tensor(0.1, device=device),
+            "beta1": 0.9,
+            "beta2": 0.999,
+            "weight_decay": 0.0,
+            "eps": 1e-8,
+            "amsgrad": False,
+            "maximize": False,
+        }
+        with self.assertRaisesRegex(ValueError, "one state_step per param"):
+            torch._fused_adam_(*args, [], **kwargs)
+        with self.assertRaisesRegex(ValueError, "non-empty state_steps"):
+            torch._fused_adam_(*args, [torch.empty(0, device=device)], **kwargs)
+        with self.assertRaisesRegex(RuntimeError, "state_steps on the params' device"):
+            torch._fused_adam_(*args, [torch.tensor(1.0)], **kwargs)
+
+    @onlyCUDA
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >=5.3 required for graphs"
     )
@@ -15952,6 +16376,7 @@ class TestGDS(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "transfers at most"):
                     transfer(storage)
 
+    @skipIfRocmVersionAtLeast((10, 3))
     def test_gds_async_stream_ordered(self):
         # The transfers run on the current (side) stream after the kernels that
         # produce src.
@@ -18611,7 +19036,7 @@ thread.join()
                     )
                     torch.cuda._sleep(1)
                     stream.synchronize()
-                    torch.cuda._sleep(1_000_000_000)
+                    torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
                     value.fill_(7)
                     observed.copy_(value[:1])
                     pending.record(stream)

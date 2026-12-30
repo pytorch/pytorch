@@ -6,6 +6,7 @@ import itertools
 import functools
 import operator
 import random
+import threading
 import unittest
 import warnings
 from torch.testing import make_tensor
@@ -1720,6 +1721,10 @@ class TestSparse(TestSparseBase):
         for d in range(1, 3):
             for i in range(sizes[d]):
                 test_shape(1, 10, sizes, d, i)
+
+    def test_select_with_full_slice(self, device):
+        x = torch.sparse_coo_tensor([[0, 1], [1, 0]], [2.0, 3.0], (2, 2), device=device)
+        self.assertEqual(x[:, 0].to_dense(), x.to_dense().select(1, 0))
 
     @dtypes(*integral_types())
     def test_select_no_type_promotion(self, device, dtype):
@@ -4594,6 +4599,55 @@ class TestSparseOneOff(TestCase):
         ):
             x + sparse_y
 
+    def test_sparse_multiple_threads_same_device(self, device):
+        device_mod = torch.get_device_module(device)
+        size = 1024
+        num_threads = 2
+        trials = 3
+        test_iters = 500
+
+        def ones_sparse(size):
+            a = torch.arange(size, device=device)
+            indices = torch.cartesian_prod(a, a).t()
+            values = torch.ones(size * size, device=device)
+            return torch.sparse_coo_tensor(indices, values)
+
+        weight = ones_sparse(size)
+        results = {}
+        barrier = threading.Barrier(num_threads)
+
+        def _worker(t):
+            my_stream = device_mod.Stream()
+            # Hard sync so we don't need to worry about creating and using tensors
+            # across streams or the fact that default streams are thread-local.
+            # Those issues are not the target of this test.
+            device_mod.synchronize()
+            # Line up threads to increase likelihood of race conditions.
+            barrier.wait()
+            with device_mod.stream(my_stream):
+                for _ in range(test_iters):
+                    # If threads share a library handle bound to one stream, a thread's
+                    # mm can run on another thread's stream and race with its div_.
+                    results[t] = weight.mm(results[t])
+                    results[t].div_(float(size))
+            device_mod.synchronize()
+
+        for _ in range(trials):
+            for t in range(num_threads):
+                results[t] = torch.ones((size, size), device=device)
+
+            threads = [
+                threading.Thread(target=_worker, args=(t,)) for t in range(num_threads)
+            ]
+
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            for t in range(num_threads):
+                self.assertEqual(results[t].sum().item(), size * size)
+
 
 def _sparse_to_dense(tensor):
     if tensor.dtype != torch.bool:
@@ -4758,6 +4812,10 @@ class TestSparseMaskedReductions(TestCase):
 class TestSparseMeta(TestCase):
     hw_classification = HardwareClassification.GENERIC
     exact_dtype = True
+
+    def test_csr_select_with_full_slice(self):
+        x = torch.empty((2, 3, 4), device='meta', layout=torch.sparse_csr)
+        self.assertEqual(x[0, :].shape, (3, 4))
 
     def _test_meta_sparse_coo(self, dtype):
         r = torch.empty(4, 4, layout=torch.sparse_coo, device='meta', dtype=dtype)
