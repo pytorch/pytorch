@@ -2933,6 +2933,66 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
             graph.replay()
             check(*captured)
 
+    @skip_if_lt_x_gpu(4)
+    @skip_if_no_flydsl
+    @parametrize("flydsl", [False, True])
+    @parametrize("kind", ["RowWise", "TensorWise"])
+    def test_fused_flydsl_fp8_width_errors(self, flydsl: bool, kind: str) -> None:
+        """FP8 widths the stock path rejects raise its error with and without the env var."""
+        self._init_flydsl()
+        m, group, fp8 = 8192, dist.group.WORLD.group_name, torch.float8_e4m3fn
+        scaling, plain = getattr(ScalingType, kind).value, SwizzleType.NO_SWIZZLE.value
+
+        def ones(*shape, dtype=torch.float32):
+            return torch.ones(*shape, device=device_type).to(dtype)
+
+        def scales(rows, n):
+            return (
+                (ones(rows, 1), ones(1, n)) if kind == "RowWise" else (ones(1), ones(1))
+            )
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop(_FLY_ENV, None)
+            if flydsl:
+                os.environ[_FLY_ENV] = "1"
+            for k, n in ((1208, 1280), (1280, 1272)):
+                lm, b = m // self.world_size, ones(n, k, dtype=fp8).t()
+                sa, sb = scales(lm, n)
+                with self.assertRaisesRegex(ValueError, "divisible by 16"):
+                    torch.ops.symm_mem.fused_all_gather_scaled_matmul(
+                        ones(lm, k, dtype=fp8),
+                        [b],
+                        sa,
+                        scaling,
+                        plain,
+                        [sb],
+                        scaling,
+                        plain,
+                        0,
+                        group,
+                        [None],
+                        [torch.bfloat16],
+                        [False],
+                    )
+                sa, sb = scales(m, n)
+                with self.assertRaisesRegex(ValueError, "divisible by 16"):
+                    torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
+                        ones(m, k, dtype=fp8),
+                        b,
+                        sa,
+                        scaling,
+                        plain,
+                        sb,
+                        scaling,
+                        plain,
+                        "sum",
+                        0,
+                        0,
+                        group,
+                        [m, n],
+                        out_dtype=torch.bfloat16,
+                    )
+
     def _check_flydsl_rowwise(self, *, use_compile: bool) -> None:
         self._init_flydsl()
         tp = self.world_size
@@ -3417,7 +3477,12 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                 for ag, k, n, row, tensor in (
                     (True, 1200, 1328, True, False),
                     (True, 1280, 1536, True, True),
-                    (True, 1200, 1332, False, False),  # N % 8
+                    # K % 16 and N % 16: the stock path raises.
+                    (True, 1208, 1328, False, False),
+                    (True, 1200, 1336, False, False),
+                    (True, 1280, 1528, False, False),
+                    (False, 1208, 1872, False, False),
+                    (False, 1200, 1880, False, False),
                     (True, 1200, 128, False, False),
                     (False, 1200, 1872, True, True),
                     (False, 1200, 128, False, False),

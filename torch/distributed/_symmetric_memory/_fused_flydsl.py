@@ -335,6 +335,9 @@ def _scaled_meta(a, b, sa, sb, world, *, rowwise, ag):
     (rows, k), n = a.shape, b.size(1)
     if not (0 < rows <= 262144 and 256 <= k <= 16384):
         return False
+    # _scaled_mm_v2 raises on these: leave them to the stock path, so that the env var does not change that.
+    if k % 16 or n % 16:
+        return False
     if rowwise:
         if sa.shape != (rows, 1) or sb.shape != (1, n):
             return False
@@ -351,7 +354,6 @@ def _scaled_meta(a, b, sa, sb, world, *, rowwise, ag):
     if ag:
         return (
             rows * world <= 262144
-            and b.size(1) % 8 == 0  # the kernel stores 8 columns at a time
             and k % 256 == 0
             and _ag_fits(rows, k, n, world, 1)
             and n <= _fp8_ag_max_n(k, rowwise)

@@ -80,7 +80,8 @@ The kernels take `K` in multiples of 256 (128 for BF16) and `N` in multiples of
 the outputs trimmed, which costs copies of the operands and temporary memory
 for them. Calls where padding would add more than 25% of multiplication work,
 tensor-wise FP8 all-gathers of such widths, and all-gathers with `N` not a multiple
-of 8 use the stock implementation.
+of 8 use the stock implementation. FP8 calls need `K` and `N` in multiples of 16,
+as the stock implementation does.
 
 Reduce-scatter requires sum without reshaping and scales
 each local product before reduction. The rows must fill whole tiles on every
