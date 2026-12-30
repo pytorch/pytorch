@@ -191,7 +191,11 @@ struct is_inner_dim_vectorizing<BinaryFunctor<arg1_t, arg2_t, return_t, func_t>>
 // ensure that we load from memory at the correct precision (scalar_t)
 // to avoid expensive loads.  For the whole sordid story see
 // https://dev-discuss.pytorch.org/t/cuda-loops-case-study-code-generation-vs-templates/302
-template <typename arg1_t, typename arg2_t = arg1_t, typename return_t = arg1_t, typename func_t>
+//
+// Pass false for should_handle_cpu_scalar_second_input if the caller handles a
+// CPU scalar second input itself: the BUnaryFunctor kernel could then never
+// run, and compiling it would only grow the binary.
+template <typename arg1_t, typename arg2_t = arg1_t, typename return_t = arg1_t, typename func_t, bool should_handle_cpu_scalar_second_input = true>
 void opmath_gpu_kernel_with_scalars(TensorIteratorBase& iter, const func_t& f) {
   TORCH_INTERNAL_ASSERT(iter.ntensors() == 3);
 
@@ -213,9 +217,13 @@ void opmath_gpu_kernel_with_scalars(TensorIteratorBase& iter, const func_t& f) {
     const OptionalDeviceGuard device_guard(iter.device(1));
     gpu_kernel(iter, af);
   } else if (iter.is_cpu_scalar(2)) {
-    BUnaryFunctor<arg1_t, arg2_t, return_t, func_t> bf(f, iter.scalar_value<opmath_arg2_t>(2));
-    iter.remove_operand(2);
-    gpu_kernel(iter, bf);
+    if constexpr (should_handle_cpu_scalar_second_input) {
+      BUnaryFunctor<arg1_t, arg2_t, return_t, func_t> bf(f, iter.scalar_value<opmath_arg2_t>(2));
+      iter.remove_operand(2);
+      gpu_kernel(iter, bf);
+    } else {
+      TORCH_INTERNAL_ASSERT(false, "the caller must handle a CPU scalar second input");
+    }
   } else {
     gpu_kernel(iter, BinaryFunctor<arg1_t, arg2_t, return_t, func_t>(f));
   }
@@ -263,7 +271,7 @@ void opmath_symmetric_gpu_kernel_with_scalars(TensorIteratorBase& iter, const fu
 
 // Legacy variant that assumes that func_t has the correct types
 // that we expect to load from memory
-template <typename func_t>
+template <bool should_handle_cpu_scalar_second_input = true, typename func_t>
 void gpu_kernel_with_scalars(TensorIteratorBase& iter, const func_t& f) {
   using traits = function_traits<func_t>;
   static_assert(
@@ -272,7 +280,7 @@ void gpu_kernel_with_scalars(TensorIteratorBase& iter, const func_t& f) {
   using arg1_t = typename traits::template arg<0>::type;
   using arg2_t = typename traits::template arg<1>::type;
   using return_t = typename traits::result_type;
-  opmath_gpu_kernel_with_scalars<arg1_t, arg2_t, return_t, func_t>(iter, f);
+  opmath_gpu_kernel_with_scalars<arg1_t, arg2_t, return_t, func_t, should_handle_cpu_scalar_second_input>(iter, f);
 }
 
 namespace { // functions for `gpu_kernel_multiple_outputs`.

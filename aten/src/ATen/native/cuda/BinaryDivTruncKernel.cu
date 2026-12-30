@@ -39,7 +39,7 @@ void div_trunc_kernel_cuda(TensorIteratorBase& iter) {
   } else {
     AT_DISPATCH_FLOATING_TYPES_AND2(
         kHalf, kBFloat16, dtype, "div_trunc_cuda", [&]() {
-          gpu_kernel_with_scalars(
+          gpu_kernel_with_scalars</*should_handle_cpu_scalar_second_input=*/false>(
               iter, [] GPU_LAMBDA(scalar_t a, scalar_t b) -> scalar_t {
                 return std::trunc(a / b);
               });

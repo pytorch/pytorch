@@ -54,7 +54,8 @@ void div_true_kernel_cuda(TensorIteratorBase& iter) {
   } else {
     AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(
         kHalf, kBFloat16, common_dtype, "div_true_cuda", [&]() {
-          gpu_kernel_with_scalars(iter, vectorize_inner_dim(DivFunctor<scalar_t>()));
+          gpu_kernel_with_scalars</*should_handle_cpu_scalar_second_input=*/false>(
+              iter, vectorize_inner_dim(DivFunctor<scalar_t>()));
         });
   }
 }
