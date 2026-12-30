@@ -142,6 +142,8 @@ aten::_foreach_acos
 aten::_foreach_acos.out
 aten::_foreach_acos_
 aten::_foreach_add.List
+aten::_foreach_add.List_ScalarList
+aten::_foreach_add.List_ScalarList_out
 aten::_foreach_add.List_out
 aten::_foreach_add.Scalar
 aten::_foreach_add.ScalarList
@@ -150,6 +152,7 @@ aten::_foreach_add.Scalar_out
 aten::_foreach_add.Tensor
 aten::_foreach_add.Tensor_out
 aten::_foreach_add_.List
+aten::_foreach_add_.List_ScalarList
 aten::_foreach_add_.Scalar
 aten::_foreach_add_.ScalarList
 aten::_foreach_add_.Tensor
