@@ -443,3 +443,76 @@ def register_device_interface_handlers(combined: TorchHandlerRegistry) -> None:
             and current_stream_fn not in combined.handlers
         ):
             combined.handlers[current_stream_fn] = handle_current_stream
+
+    # Register synchronize and exchange_device for third-party PrivateUse1
+    # backends (e.g. torch_npu) that expose a device module on torch.<name>.
+    # The explicit @register entries above always win; this probe runs last
+    # so a backend function that aliases an already-registered function is
+    # skipped (the alias shares that handler, and register() would raise on
+    # the duplicate).
+    from ..trace_rules import _get_privateuse1_backend_fns
+
+    privateuse1_backend_fns = _get_privateuse1_backend_fns()
+    privateuse1_backend_name = torch._C._get_privateuse1_backend_name()
+
+    # synchronize: add the backend's synchronize to the dispatch table used
+    # by handle_synchronize, and register the handler if not already present.
+    backend_synchronize = privateuse1_backend_fns.get("synchronize")
+    if (
+        backend_synchronize is not None
+        and backend_synchronize is not torch.accelerator.synchronize
+        and backend_synchronize not in _synchronize_fn_to_device_type
+        and backend_synchronize not in combined.handlers
+    ):
+        _synchronize_fn_to_device_type[backend_synchronize] = privateuse1_backend_name
+        combined.register(backend_synchronize)(handle_synchronize)
+
+    # _exchange_device / _maybe_exchange_device: dedupe a backend that
+    # aliases one to the other (register() would raise on the duplicate),
+    # and require the backend to provide current_device / set_device (the
+    # guard source and cleanup hook in exchange_device_helper).
+    privateuse1_exchange_fns = list(
+        dict.fromkeys(
+            privateuse1_backend_fns[name]
+            for name in ("_exchange_device", "_maybe_exchange_device")
+            if name in privateuse1_backend_fns
+            and privateuse1_backend_fns[name] not in combined.handlers
+        )
+    )
+    if privateuse1_exchange_fns:
+        device_mod = torch.get_device_module(privateuse1_backend_name)
+
+        def _handle_backend_exchange_device(
+            self,
+            tx: "InstructionTranslatorBase",
+            *args: VariableTracker,
+            **kwargs: VariableTracker,
+        ) -> VariableTracker:
+            # Check the contract before tracing: a missing method would
+            # otherwise surface as an AttributeError from the cleanup hook
+            # (set_device) or at guard-build time (current_device), leaving
+            # the process on the switched device.
+            for required in ("current_device", "set_device"):
+                if not hasattr(device_mod, required):
+                    unimplemented(
+                        gb_type="privateuse1 backend missing current_device/set_device",
+                        context=(
+                            f"torch.{privateuse1_backend_name}.{required}() is "
+                            f"missing; {self.value.__name__} requires it"
+                        ),
+                        explanation=(
+                            f"torch.{privateuse1_backend_name} defines "
+                            f"{self.value.__name__} but not {required}(). "
+                            "The Dynamo exchange contract (see the "
+                            "Note(Dynamo) section of "
+                            "torch.utils.rename_privateuse1_backend's "
+                            "docstring) requires both current_device() and "
+                            "set_device()"
+                        ),
+                        hints=[*graph_break_hints.USER_ERROR],
+                    )
+            return exchange_device_helper(
+                tx, list(args), kwargs, self.value, privateuse1_backend_name
+            )
+
+        combined.register(*privateuse1_exchange_fns)(_handle_backend_exchange_device)
