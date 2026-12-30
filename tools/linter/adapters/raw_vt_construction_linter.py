@@ -45,7 +45,9 @@ _SCOPES = (ast.Module, ast.ClassDef, *_FUNCTION_SCOPES, *_COMPREHENSION_SCOPES)
 # builder.py and those of its parts that construct VariableTrackers directly
 _BUILDER_FILES = frozenset(
     {
+        "_builder_callables.py",
         "_builder_containers.py",
+        "_builder_numpy.py",
         "_builder_torch_objects.py",
         "_builder_triton.py",
         "builder.py",
