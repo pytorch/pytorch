@@ -3491,6 +3491,14 @@ if "TORCH_CUDA_SANITIZER" in os.environ:
 import torch.fx.experimental.sym_node
 from torch import compiler as compiler, fx as fx
 
+# torch.precompile is torch.compiler.precompile under a shorter name. The
+# sys.modules entry keeps "import torch.precompile" from failing at runtime;
+# type checkers do not follow it, so the docs spell "from torch import precompile".
+from torch.compiler import precompile as precompile
+
+
+sys.modules["torch.precompile"] = precompile
+
 
 class _TritonLibrary:
     lib = torch.library.Library("triton", "DEF")

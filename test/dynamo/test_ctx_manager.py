@@ -579,7 +579,7 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled.dtype, torch.float32)
 
     def test_autocast_ctor_signature_is_pinned(self):
-        # builder.py and ctx_manager.py each hard-code this parameter list, in
+        # wrap_autocast and ctx_manager.py each hard-code this parameter list, in
         # attribute-name and parameter-name form respectively; a new or reordered
         # constructor parameter has to be reflected in both.
         self.assertEqual(
