@@ -589,6 +589,25 @@ class TestForeachDevice(TestCase):
                 expected = ref(ref_inputs, **kwargs)
                 self.assertEqual(expected, actual)
 
+    @dtypes(torch.float32, torch.float64, torch.bfloat16)
+    def test_add_list_with_scalarlist_alpha(self, device, dtype):
+        a = [make_tensor((n, n), dtype=dtype, device=device) for n in range(1, 6)]
+        b = [make_tensor((n, n), dtype=dtype, device=device) for n in range(1, 6)]
+        alphas = [0.5, -1.0, 2.0, 0.0, 3.5]
+        expected = [torch.add(x, y, alpha=al) for x, y, al in zip(a, b, alphas)]
+
+        # out-of-place
+        self.assertEqual(torch._foreach_add(a, b, alpha=alphas), expected)
+
+        # in-place
+        a_copy = [x.clone() for x in a]
+        torch._foreach_add_(a_copy, b, alpha=alphas)
+        self.assertEqual(a_copy, expected)
+
+        # wrong number of alphas should error
+        with self.assertRaises(RuntimeError):
+            torch._foreach_add(a, b, alpha=alphas[:2])
+
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
     def test_add_scalar_with_empty_list_and_empty_tensor(self, device, dtype):
         # TODO: enable empty list case
