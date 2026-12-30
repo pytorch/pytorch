@@ -503,9 +503,9 @@ IF(USE_MSLK)
     target_compile_definitions(mslk PRIVATE MSLK_NO_EXTENDED_SHAPES)
 
     target_include_directories(mslk PRIVATE
-      # MSLK version of Composable Kernel is used due to some customizations
-      ${MSLK_THIRD_PARTY}/composable_kernel/include
-      ${MSLK_THIRD_PARTY}/composable_kernel/library/include
+      # Keep CK headers in sync with the config.h generated from MSLK_CK_DIR above.
+      ${MSLK_CK_DIR}/include
+      ${MSLK_CK_DIR}/library/include
       ${PROJECT_SOURCE_DIR}/third_party/cutlass/include
       ${PROJECT_SOURCE_DIR}/third_party/cutlass/tools/util/include
       ${MSLK_INCLUDE} # includes mslk/gemm/gemm_torch.h, mslk/utils/utils.h, mslk/utils/tuning_cache.hpp
