@@ -30,7 +30,7 @@ from torch.testing._internal.common_device_type import (
     E4M3_MAX_POS,
     e4m3_type,
     instantiate_device_type_tests,
-    IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED,
+    IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED as TEST_ON_CUDA,
     largeTensorTest,
     preserves_device_selection,
     requires_capabilities,
@@ -1396,12 +1396,9 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             device=device,
         )
 
-    @skipIf(
-        not IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED or torch.version.hip,
-        "requires CUDA",
-    )
     @requires_capabilities(Capability.attention.flex_attention)
     @unittest.skip("OOMs in CI")
+    @unittest.skipIf(not TEST_ON_CUDA or torch.version.hip, "requires CUDA")
     @largeTensorTest("16GB", inductor=True)
     def test_large_kv_decode_int64_pointer_math(self, device):
         H, D = 1, 128
