@@ -20,7 +20,7 @@ import logging
 import operator
 import textwrap
 import types
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from itertools import chain
 from typing import Any, NoReturn, NotRequired, Optional, TYPE_CHECKING
@@ -2837,6 +2837,29 @@ class SymNodeVariable(VariableTracker):
             ),
         )
 
+    def _convert(
+        self, tx: "InstructionTranslatorBase", fn: Callable[[Any], Any]
+    ) -> VariableTracker:
+        from .builder import wrap_fx_proxy
+
+        return wrap_fx_proxy(
+            tx=tx,
+            proxy=tx.output.create_proxy("call_function", fn, (self.as_proxy(),), {}),
+        )
+
+    def _binary_op(
+        self,
+        tx: "InstructionTranslatorBase",
+        op: Callable[[Any, Any], Any],
+        other: VariableTracker,
+        reverse: bool,
+    ) -> VariableTracker:
+        lhs, rhs = (other, self) if reverse else (self, other)
+        proxy = tx.output.create_proxy(
+            "call_function", op, *proxy_args_kwargs([lhs, rhs], {})
+        )
+        return SymNodeVariable.create(tx, proxy, sym_num=None)
+
     def int_(
         self,
         tx: "InstructionTranslatorBase",
@@ -2894,17 +2917,7 @@ class SymNodeVariable(VariableTracker):
         # SymInt.__int__: https://github.com/pytorch/pytorch/blob/ee336ca5440939b8ad65e916d47421f849e56178/torch/__init__.py#L462
         # SymFloat.__int__: https://github.com/pytorch/pytorch/blob/ee336ca5440939b8ad65e916d47421f849e56178/torch/__init__.py#L682
         # SymBool.__int__: https://github.com/pytorch/pytorch/blob/ee336ca5440939b8ad65e916d47421f849e56178/torch/__init__.py#L784
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx=tx,
-            proxy=tx.output.create_proxy(
-                "call_function",
-                sym_int,
-                (self.as_proxy(),),
-                {},
-            ),
-        )
+        return self._convert(tx, sym_int)
 
     def nb_add_impl(
         self,
@@ -2915,14 +2928,7 @@ class SymNodeVariable(VariableTracker):
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1139 (PyNumber_Add)
         if not _is_sym_arith_operand(other):
             return VariableTracker.build(tx, NotImplemented)
-        args = [other, self] if reverse else [self, other]
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.add, *proxy_args_kwargs(args, {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.add, other, reverse)
 
     def nb_or_impl(
         self,
@@ -2930,15 +2936,10 @@ class SymNodeVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
+        # self stays the left operand for reverse too; | is commutative.
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.or_, *proxy_args_kwargs([self, other], {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.or_, other, False)
 
     def nb_and_impl(
         self,
@@ -2946,15 +2947,10 @@ class SymNodeVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
+        # self stays the left operand for reverse too; & is commutative.
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.and_, *proxy_args_kwargs([self, other], {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.and_, other, False)
 
     def nb_xor_impl(
         self,
@@ -2962,15 +2958,10 @@ class SymNodeVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
+        # self stays the left operand for reverse too; ^ is commutative.
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.xor, *proxy_args_kwargs([self, other], {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.xor, other, False)
 
     def nb_lshift_impl(
         self,
@@ -2980,14 +2971,7 @@ class SymNodeVariable(VariableTracker):
     ) -> VariableTracker:
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        args = [other, self] if reverse else [self, other]
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.lshift, *proxy_args_kwargs(args, {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.lshift, other, reverse)
 
     def nb_rshift_impl(
         self,
@@ -2997,14 +2981,7 @@ class SymNodeVariable(VariableTracker):
     ) -> VariableTracker:
         if not other.is_symnode_like():
             return VariableTracker.build(tx, NotImplemented)
-        args = [other, self] if reverse else [self, other]
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.rshift, *proxy_args_kwargs(args, {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.rshift, other, reverse)
 
     def nb_subtract_impl(
         self,
@@ -3015,14 +2992,7 @@ class SymNodeVariable(VariableTracker):
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1135 (PyNumber_Subtract)
         if not _is_sym_arith_operand(other):
             return VariableTracker.build(tx, NotImplemented)
-        args = [other, self] if reverse else [self, other]
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.sub, *proxy_args_kwargs(args, {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.sub, other, reverse)
 
     def nb_multiply_impl(
         self,
@@ -3033,14 +3003,7 @@ class SymNodeVariable(VariableTracker):
         # sequence * sym_node must go through sq_repeat and not nb_multiply
         if not _is_sym_arith_operand(other):
             return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.mul, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.mul, other, reverse)
 
     def nb_floor_divide_impl(
         self,
@@ -3050,14 +3013,7 @@ class SymNodeVariable(VariableTracker):
     ) -> VariableTracker:
         if not _is_sym_arith_operand(other):
             return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.floordiv, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.floordiv, other, reverse)
 
     def nb_true_divide_impl(
         self,
@@ -3067,14 +3023,7 @@ class SymNodeVariable(VariableTracker):
     ) -> VariableTracker:
         if not _is_sym_arith_operand(other):
             return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.truediv, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.truediv, other, reverse)
 
     def nb_remainder_impl(
         self,
@@ -3084,31 +3033,14 @@ class SymNodeVariable(VariableTracker):
     ) -> VariableTracker:
         if not _is_sym_arith_operand(other):
             return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.mod, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.mod, other, reverse)
 
     def nb_float_impl(
         self,
         tx: "InstructionTranslatorBase",
     ) -> VariableTracker:
         # SymFloat.__float__: https://github.com/pytorch/pytorch/blob/ee336ca5440939b8ad65e916d47421f849e56178/torch/__init__.py#L679
-        from .builder import wrap_fx_proxy
-
-        return wrap_fx_proxy(
-            tx=tx,
-            proxy=tx.output.create_proxy(
-                "call_function",
-                sym_float,
-                (self.as_proxy(),),
-                {},
-            ),
-        )
+        return self._convert(tx, sym_float)
 
     def method___float__(
         self, tx: "InstructionTranslatorBase", *args: Any, **kwargs: Any
@@ -3177,18 +3109,9 @@ class SymNodeVariable(VariableTracker):
         z: VariableTracker | None,
         reverse: bool = False,
     ) -> VariableTracker:
-        if z is not None:
+        if not (z is None and _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
-        if not _is_sym_arith_operand(other):
-            return VariableTracker.build(tx, NotImplemented)
-        lhs, rhs = (other, self) if reverse else (self, other)
-        return SymNodeVariable.create(
-            tx,
-            tx.output.create_proxy(
-                "call_function", operator.pow, *proxy_args_kwargs([lhs, rhs], {})
-            ),
-            sym_num=None,
-        )
+        return self._binary_op(tx, operator.pow, other, reverse)
 
     def method___abs__(
         self, tx: "InstructionTranslatorBase", *args: Any, **kwargs: Any
