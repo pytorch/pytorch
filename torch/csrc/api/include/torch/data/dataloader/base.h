@@ -41,7 +41,6 @@ class DataLoaderBase {
   DataLoaderBase(DataLoaderBase&&) = delete;
   DataLoaderBase& operator=(const DataLoaderBase&) = delete;
   DataLoaderBase& operator=(DataLoaderBase&&) = delete;
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   virtual ~DataLoaderBase() {
     join();
   }

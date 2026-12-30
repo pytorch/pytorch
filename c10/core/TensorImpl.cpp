@@ -1252,7 +1252,6 @@ void FakeTensorMode::set_constant(
   extra_meta->fake_constant_ = std::move(constant);
 }
 
-// NOLINTNEXTLINE(bugprone-exception-escape)
 void FakeTensorMode::clear_constant(c10::TensorImpl* fake_impl) noexcept {
   c10::intrusive_ptr<c10::TensorImpl> old_constant;
   std::vector<c10::weak_intrusive_ptr<c10::TensorImpl>> old_aliases;
@@ -1265,7 +1264,7 @@ void FakeTensorMode::clear_constant(c10::TensorImpl* fake_impl) noexcept {
   }
 
   TORCH_INTERNAL_ASSERT(old_constant->has_storage());
-  auto* old_key = old_constant->storage().unsafeGetStorageImpl();
+  auto* old_key = old_constant->unsafe_storage().unsafeGetStorageImpl();
   auto old_it = constant_storage_mapping_.find(old_key);
   if (old_it == constant_storage_mapping_.end()) {
     return;

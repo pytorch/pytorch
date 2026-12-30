@@ -19,7 +19,6 @@ namespace torch::nn {
 /// `clone()` method. We do not want to use this pattern in the base class,
 /// because then storing a module would always require templatizing it.
 template <typename Derived>
-// NOLINTNEXTLINE(bugprone-exception-escape)
 class Cloneable : public Module {
  public:
   using Module::Module;
