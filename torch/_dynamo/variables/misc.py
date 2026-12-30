@@ -10,13 +10,10 @@ Key classes include:
 - GetAttrVariable: Tracks attribute access
 - MethodWrapperVariable: Handles method wrappers
 - PythonModuleVariable: Tracks Python modules
-- NumpyVariable: Handles numpy functions and types
 """
 
 import builtins
-import contextvars
 import dataclasses
-import enum
 import functools
 import inspect
 import itertools
@@ -24,19 +21,16 @@ import random
 import re
 import sys
 import types
-import typing
 import weakref
 from collections.abc import Callable
 from random import Random
-from types import BuiltinFunctionType
 from typing import Any, cast, NoReturn, TYPE_CHECKING
 
 import torch._C
-import torch._numpy as tnp
 from torch._dynamo.variables.tuples import TupleVariable
 from torch._guards import ReconstructionStatus, Source
 
-from .. import config, graph_break_hints, trace_rules, variables
+from .. import graph_break_hints, trace_rules, variables
 from ..bytecode_transformation import create_call_function, create_instruction
 from ..create_parameter_op import do_not_convert_to_tracable_parameter
 from ..exc import (
@@ -58,8 +52,6 @@ from ..source import (
 )
 from ..utils import (
     check_positional,
-    check_unspec_or_constant_args,
-    istype,
     no_keywords,
     proxy_args_kwargs,
     raise_args_mismatch,
@@ -69,9 +61,7 @@ from .base import (
     AsPythonConstantNotImplementedError,
     AttributeMutationExisting,
     GetSet,
-    getset_build,
     load_pending_mutation,
-    Member,
     Method,
     NO_SUCH_SUBOBJ,
     readonly_setter,
@@ -101,11 +91,6 @@ from .user_defined import (
 
 
 if TYPE_CHECKING:
-    # numpy is an optional runtime dependency, so it is only imported for the
-    # dtype annotation below. Everything that actually touches numpy at runtime
-    # goes through torch._numpy or a guarded import inside a class body.
-    import numpy as np
-
     from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
@@ -1888,361 +1873,6 @@ class PythonModuleVariable(VariableTracker):
         return python_constant_repr_impl(self, tx)
 
 
-class TypingVariable(VariableTracker):
-    def __init__(self, value: object, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.value = value
-
-    def mp_subscript_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
-    ) -> VariableTracker:
-        # e.g., List[int] → typing.List[int]
-        if not key.is_python_constant():
-            unimplemented(
-                gb_type="non-constant typing subscript",
-                context=f"TypingVariable[{key}]",
-                explanation=f"Cannot subscript typing construct {self.value} with a non-constant key.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
-        try:
-            new_typing = cast(Any, self.value)[key.as_python_constant()]
-        except Exception as e:
-            # e.g. a TypeError for the wrong number of type arguments.
-            raise_observed_exception(type(e), tx, args=list(e.args))
-        return VariableTracker.build(tx, new_typing)
-
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: "VariableTracker", op: str
-    ) -> "VariableTracker":
-        if op in ("__eq__", "__ne__"):
-            if istype(other, TypingVariable):
-                result = self.value == other.value
-                if op == "__ne__":
-                    result = not result
-                return ConstantVariable.create(result)
-            return ConstantVariable.create(NotImplemented)
-        return ConstantVariable.create(NotImplemented)
-
-    def call_method(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        unimplemented(
-            gb_type="unsupported method call on `typing` variable",
-            context=f"typing variable: {self.value}, method name: {name}, args: {args}, kwargs: {kwargs}",
-            explanation=f"`torch.compile` does not support method call `{name}` on `typing` variable f{self.value}.",
-            hints=[
-                f"Avoid calling the {name} method on {self.value}.",
-                *graph_break_hints.SUPPORTABLE,
-            ],
-        )
-
-    def nb_or_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        reverse: bool = False,
-    ) -> VariableTracker:
-        # GenericAlias types (e.g. Callable[[int], bool]) support __or__ for
-        # type unions (e.g. Callable[[int], bool] | None).
-        if not other.is_python_constant():
-            return VariableTracker.build(tx, NotImplemented)
-        other_val = other.as_python_constant()
-        # A reflected `other | self` runs self's __ror__, which keeps `other` first.
-        method = getattr(type(self.value), "__ror__" if reverse else "__or__", None)
-        if method is None:
-            return VariableTracker.build(tx, NotImplemented)
-        result = method(self.value, other_val)
-        if result is NotImplemented:
-            return VariableTracker.build(tx, NotImplemented)
-        return VariableTracker.build(tx, result)
-
-    def tp_getattro_impl(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker:
-        from .builder import SourcelessBuilder, VariableBuilder
-
-        if tx.output.side_effects.has_pending_mutation_of_attr(self, name):
-            return tx.output.side_effects.load_attr(self, name)
-
-        try:
-            value = getattr(self.value, name)
-        except AttributeError:
-            raise_observed_exception(AttributeError, tx)
-        if self.source:
-            attr_source = AttrSource(self.source, name)
-            return VariableBuilder(tx, attr_source)(value)
-        else:
-            return SourcelessBuilder.create(tx, value)
-
-    def as_python_constant(self) -> Any:
-        return self.value
-
-    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        return hash(self.value), False
-
-    def get_real_python_backed_value(self) -> Any:
-        return self.value
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        if isinstance(self.value, typing.TypeVar):
-            # A TypeVar built during tracing. Load the trace-time object so it
-            # stays identical to the one inside any typing constants built
-            # from it (e.g. list[T].__parameters__).
-            codegen.append_output(codegen.create_load_const_unchecked(self.value))
-            return
-        if not isinstance(self.value, types.GenericAlias):
-            return super().reconstruct(codegen)
-        # We're just trying to load the type here. Reconstructing the type from
-        # scratch is tricky - for a type like `typing.List[int]` we'd need to
-        # deconstruct the origin and args.  The origin for `List[int]` is `list`
-        # and the args is `(int,)`. When we recombine those we get the parts
-        # back and need to emit code for:
-        #
-        #     `typing.List[int]`
-        #
-        # But it's # worse than that - what if `typing` isn't in the globals (or
-        # was loaded like `import typing as _typing ; _typing.List[int]`?) so we
-        # really need to do something like:
-        #
-        #   `sys.modules["typing"].List[int]`
-        #
-        # Argh - but what if they rewrote the global `int`?  So we have to do:
-        #
-        #   `sys.modules["typing"].List[sys.modules["builtins"].int]`
-        #
-        # But where do we get `sys`? What if they never imported it or have
-        # something ELSE called `sys`?
-        #
-        # Let's skip all that noise and just emit it as a simple const.
-        #
-        codegen.append_output(codegen.create_load_const(self.value))
-
-    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return python_constant_repr_impl(self, tx)
-
-
-@functools.lru_cache(maxsize=1)
-def get_np_to_tnp_map() -> dict[types.BuiltinFunctionType, types.FunctionType]:
-    """
-    This generates a mapping from numpy modules to their torch._numpy
-    modules equivalents.
-    """
-    from ..utils import NP_TO_TNP_MODULE
-
-    np_fn_to_tnp_fn = {}
-
-    for np_mod, tnp_mod in NP_TO_TNP_MODULE.items():
-        for fn_name, tnp_fn in tnp_mod.__dict__.items():
-            if callable(tnp_fn):
-                # some internal details do leak from tnp
-                # which are not part of numpy API.
-                if np_fn := getattr(np_mod, fn_name, None):
-                    np_fn_to_tnp_fn[np_fn] = tnp_fn
-
-    return np_fn_to_tnp_fn
-
-
-@functools.lru_cache(maxsize=1)
-def get_tnp_to_np_map() -> dict[types.FunctionType, types.BuiltinFunctionType]:
-    """
-    This is just the reverse mapping of get_np_to_tnp_map() - mapping from
-    torch._numpy modules to numpy equivalents.
-    """
-    m = get_np_to_tnp_map()
-    return {v: k for k, v in m.items()}
-
-
-class NumpyVariable(VariableTracker):
-    """
-    Wrapper around `numpy.*`. Currently, is able to trace a small subset of numpy functions as well as numpy dtypes.
-    """
-
-    constant_fold_functions = (tnp.issubdtype,)
-
-    def __init__(self, value: object, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.value = value
-
-    def get_real_python_backed_value(self) -> Any:
-        return self.value
-
-    def tp_richcompare_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        op: str,
-    ) -> VariableTracker:
-        # NumpyVariable wraps singleton numpy module attrs (dtypes, ufuncs,
-        # constants); compare by the backed value for eq/ne, else NotImplemented.
-        if op not in ("__eq__", "__ne__") or not hasattr(other, "value"):
-            return ConstantVariable.create(NotImplemented)
-        result = (
-            self.value == other.value if op == "__eq__" else self.value != other.value
-        )
-        return ConstantVariable.create(result)
-
-    @classmethod
-    def can_constant_fold_through(cls, fn: types.FunctionType) -> bool:
-        mod = fn.__module__.split(".")
-        if len(mod) < 2:
-            raise AssertionError(
-                f"Expected module path with at least 2 parts, got {mod}"
-            )
-        if mod[:2] != ["torch", "_numpy"]:
-            raise AssertionError(
-                f"Expected torch._numpy module, got {'.'.join(mod[:2])}"
-            )
-        return fn in cls.constant_fold_functions
-
-    @staticmethod
-    def produces_constant_collection(fn: types.FunctionType) -> bool:
-        mod = fn.__module__.split(".")
-        if len(mod) < 2:
-            raise AssertionError(
-                f"Expected module path with at least 2 parts, got {mod}"
-            )
-        if mod[:2] != ["torch", "_numpy"]:
-            raise AssertionError(
-                f"Expected torch._numpy module, got {'.'.join(mod[:2])}"
-            )
-        return fn in np_constant_collection_functions
-
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        if not config.trace_numpy:
-            unimplemented(
-                gb_type="attempted to trace numpy function with config.trace_numpy=False",
-                context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs}",
-                explanation=f"Attempted to trace numpy function {self.value} "
-                "while `torch._dynamo.config.trace_numpy` was set to False.",
-                hints=[
-                    "Set `torch._dynamo.config.trace_numpy` to True to trace numpy functions.",
-                ],
-            )
-
-        from ..utils import numpy_to_tensor_wrapper
-        from .tensor import NumpyNdarrayVariable
-
-        func = get_np_to_tnp_map().get(cast(BuiltinFunctionType, self.value))
-        if func is None:
-            unimplemented(
-                gb_type="attempted to trace numpy function unsupported by PyTorch",
-                context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs} (corresponding torch function: {func})",
-                explanation=f"Can't find numpy numpy function {self.value} in torch._numpy.",
-                hints=[
-                    *graph_break_hints.SUPPORTABLE,
-                ],
-            )
-
-        # We are dealing with a function that produces a const collection type (np.dtype, np.iinfo/np.finfo)
-        if func is None:
-            raise AssertionError(
-                f"Could not find torch._numpy equivalent for {self.value}"
-            )
-        if self.produces_constant_collection(func):
-            try:
-                return VariableTracker.build(
-                    tx,
-                    self.as_python_constant()(
-                        *[x.as_python_constant() for x in args],
-                        **{k: v.as_python_constant() for k, v in kwargs.items()},
-                    ),
-                )
-            except AsPythonConstantNotImplementedError:
-                unimplemented(
-                    gb_type="numpy function that produces a const collection type encountered non-const arguments",
-                    context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs} (corresponding torch function: {func})",
-                    explanation=f"numpy function {self.value} that produces a const collection type "
-                    "(e.g. np.dtype, np.iinfo/np.finfo) "
-                    "received arguments that are not constant.",
-                    hints=[
-                        *graph_break_hints.USER_ERROR,
-                    ],
-                )
-        else:
-            if (
-                func.__module__ == "torch._numpy.random"
-                and config.use_numpy_random_stream
-            ):
-                unimplemented(
-                    gb_type="attempted to trace torch._numpy.random function with config.use_numpy_random_stream=True",
-                    context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs} (corresponding torch function: {func})",
-                    explanation=f"Attempted to trace {self.value} when `torch._dynamo.config.use_numpy_random_stream` "
-                    "is set to True.",
-                    hints=[
-                        "Set `torch._dynamo.config.use_numpy_random_stream` to False.",
-                        f"Avoid calling {self.value}.",
-                    ],
-                )
-
-            args, kwargs = NumpyNdarrayVariable.patch_args(func.__name__, args, kwargs)
-
-            if self.can_constant_fold_through(func) and (
-                check_unspec_or_constant_args(args, kwargs)
-            ):
-                # constant fold
-                return VariableTracker.build(
-                    tx,
-                    self.as_python_constant()(
-                        *[x.as_python_constant() for x in args],
-                        **{k: v.as_python_constant() for k, v in kwargs.items()},
-                    ),
-                )
-
-            # TODO Add all the functions that go from constants to constants to can_constant_fold_through
-            proxy = tx.output.create_proxy(
-                "call_function",
-                numpy_to_tensor_wrapper(func),
-                *proxy_args_kwargs(args, kwargs),
-            )
-            return NumpyNdarrayVariable.create(tx, proxy)
-
-    def call_method(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        unimplemented(
-            gb_type="attempted to trace numpy.* function as a method",
-            context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs}",
-            explanation="Tracing numpy.* functions as methods is not supported.",
-            hints=[
-                *graph_break_hints.DIFFICULT,
-            ],
-        )
-
-    def as_python_constant(self) -> BuiltinFunctionType:
-        # The declared type is what callers rely on (they call the result), but
-        # the builder also routes numpy dtypes and `np._CopyMode` here, so this
-        # is a widening the annotation already claimed before `value` was typed.
-        return cast(BuiltinFunctionType, self.value)
-
-    def as_proxy(self) -> Any:
-        if config.trace_numpy:
-            if isinstance(self.value, enum.EnumType):
-                # This is mostly for np._CopyMode
-                return self.value
-            if isinstance(self.value, type):
-                # This handles numpy dtype attributes such as np.float32
-                # We return a string as we don't want to serialize non-PyTorch objects in the output FX graph
-                # In torch/_numpy we normalize strings to their dtypes when the input is a dtype, as NumPy does
-                return self.value.__name__
-
-        return super().as_proxy()
-
-
 # Used to keep track of NULLs pushed on the stack for Python 3.11 function calls
 class NullVariable(VariableTracker):  # noqa: RVT001
     def __init__(self, **kwargs: Any) -> None:
@@ -2414,161 +2044,6 @@ class ConstantLikeVariable(VariableTracker):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
         return VariableTracker.build(tx, hasattr(self.value, name))  # type: ignore[return-value]
-
-
-class NumpyDTypeVariable(ConstantLikeVariable):
-    def as_proxy(self) -> str:
-        """Similar to how numpy dtype descriptors (e.g. np.float32 ) are handled by NumpyVariable:
-
-        np.dtype() objects are serialized as strings, torch._numpy wrappers will normalize to the torch dtype.
-        This also handles unsupported things nicely (i.e. structured arrays and object arrays).
-        """
-        # All three construction paths produce a real numpy.dtype:
-        # NumpyVariable.call_function, builder.py's
-        # is_numpy_dtype branch, and ConstantLikeVariable.tp_getattro_impl's
-        # isinstance(result, self.np_dtype) branch.
-        dtype = cast("np.dtype[Any]", self.value)
-        # .type.__name__ / .name drop endianness. Non-native byte order must
-        # not be lowered to a native scalar name (silent correctness bug).
-        if not dtype.isnative:
-            unimplemented(
-                gb_type="numpy.dtype with non-native byte order",
-                context=f"as_proxy {dtype!r}",
-                explanation=(
-                    "torch.compile cannot preserve numpy.dtype byte order when "
-                    f"lowering {dtype!r} into the FX graph. Using the scalar "
-                    "type name would silently change results for endian-sensitive "
-                    "ops such as astype/view."
-                ),
-                hints=[
-                    "Use a native-endian dtype inside the compiled region.",
-                    "Move the endian-sensitive cast/view outside torch.compile.",
-                    *graph_break_hints.SUPPORTABLE,
-                ],
-            )
-        return dtype.type.__name__
-
-
-np_constant_collection_functions = frozenset((tnp.finfo, tnp.iinfo, tnp.dtype))
-
-
-class ContextVarVariable(VariableTracker):
-    """Wraps a contextvars.ContextVar for Dynamo tracing.
-
-    .get() is resolved at trace time with a guard that re-checks at cache time.
-    .set() and .reset() graph-break in Phase 1.
-    """
-
-    _nonvar_fields = {
-        "cv_obj",
-        *VariableTracker._nonvar_fields,
-    }
-
-    def __init__(self, cv_obj: contextvars.ContextVar[Any], **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.cv_obj = cv_obj
-
-    def python_type(self) -> type:
-        return contextvars.ContextVar
-
-    def get(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: "list[VariableTracker]",
-        kwargs: "dict[str, VariableTracker]",
-    ) -> "VariableTracker":
-        from ..source import ContextVarGetSource
-        from ..utils import is_safe_constant
-        from .base import NO_SUCH_SUBOBJ
-
-        # METH_FASTCALL only rejects kwargs; CPython still caps get() at 1 arg.
-        if len(args) > 1:
-            raise_observed_exception(
-                TypeError,
-                tx,
-                args=[f"get expected at most 1 argument, got {len(args)}"],
-            )
-
-        default_var = args[0] if args else None
-        has_default = default_var is not None
-        default_value = None
-
-        if has_default:
-            default_value = default_var.get_real_python_backed_value()
-            if default_value is NO_SUCH_SUBOBJ or not is_safe_constant(default_value):
-                unimplemented(
-                    gb_type="ContextVar.get() with non-constant default",
-                    context=f"ContextVar('{self.cv_obj.name}').get(...)",
-                    explanation=(
-                        "ContextVar.get() default argument must be a "
-                        "compile-time constant inside torch.compile."
-                    ),
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
-
-        value = self._get_value(tx, has_default, default_value)
-
-        if not self.source:
-            raise AssertionError("ContextVarVariable requires a source for .get()")
-        value_source = ContextVarGetSource(
-            base=self.source,
-            has_default=has_default,
-            default_value=default_value,
-        )
-        return VariableTracker.build(tx, value, source=value_source)
-
-    def set(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: "list[VariableTracker]",
-        kwargs: "dict[str, VariableTracker]",
-    ) -> "VariableTracker":
-        return self._mutation_unsupported(tx, "set")
-
-    def reset(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: "list[VariableTracker]",
-        kwargs: "dict[str, VariableTracker]",
-    ) -> "VariableTracker":
-        return self._mutation_unsupported(tx, "reset")
-
-    def _mutation_unsupported(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> NoReturn:
-        unimplemented(
-            gb_type="ContextVar mutation not supported",
-            context=f"ContextVar('{self.cv_obj.name}').{name}()",
-            explanation=(
-                f"ContextVar.{name}() is not yet supported inside "
-                f"torch.compile. Move the .{name}() call outside the "
-                f"compiled region."
-            ),
-            hints=[*graph_break_hints.SUPPORTABLE],
-        )
-
-    def _get_value(
-        self,
-        tx: "InstructionTranslatorBase",
-        has_default: bool,
-        default_value: Any,
-    ) -> Any:
-        if has_default:
-            return self.cv_obj.get(default_value)
-        try:
-            return self.cv_obj.get()
-        except LookupError:
-            raise_observed_exception(LookupError, tx, args=[f"{self.cv_obj!r}"])
-
-    tp_methods = {
-        "get": Method(get),
-        "set": Method(set),
-        "reset": Method(reset),
-    }
-    # contextvars.ContextVar.name is a read-only member.
-    tp_members = {
-        "name": Member(getset_build(lambda s: s.cv_obj.name), readonly_setter)
-    }
 
 
 class RandomClassVariable(VariableTracker):
@@ -2949,18 +2424,34 @@ class WeakRefVariable(VariableTracker):
 
 
 # Moved out of this module. Some of these import from it, so they are imported last.
+from ._context_vars import ContextVarVariable
 from ._debugging import (
     DebuggingVariable,
     IgnoredFunctionVariable,
     LoggingLoggerVariable,
     StringFormatVariable,
 )
+from ._numpy_functions import (
+    get_np_to_tnp_map,
+    get_tnp_to_np_map,
+    np_constant_collection_functions,
+    NumpyDTypeVariable,
+    NumpyVariable,
+)
+from ._typing_constructs import TypingVariable
 
 
 # Not used in this file, but imported from it elsewhere. An `__all__` would change what `import *` gives.
 _REEXPORTS = (
+    ContextVarVariable,
     DebuggingVariable,
+    get_np_to_tnp_map,
+    get_tnp_to_np_map,
     IgnoredFunctionVariable,
     LoggingLoggerVariable,
+    np_constant_collection_functions,
+    NumpyDTypeVariable,
+    NumpyVariable,
     StringFormatVariable,
+    TypingVariable,
 )
