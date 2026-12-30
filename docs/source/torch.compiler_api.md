@@ -73,6 +73,9 @@ f = torch.compiler.precompile.load("m.py", "m.cache")  # in a fresh process
 y = f(model, x1)
 ```
 
+`torch.precompile` is the same module under a shorter name: `torch.precompile.capture` is
+`torch.compiler.precompile.capture`. To import it, write `from torch import precompile`.
+
 The default `DynamoTracer` records every frame Dynamo compiles while your calls run and
 the artifact dispatches among them by their guards; `MakeFxTracer` is a single non-strict
 trace under the contract of Note [precompile programming model] in `torch/_precompile.py`.

@@ -185,9 +185,9 @@ def sample_inputs_householder_product(op_info, device, dtype, requires_grad, **k
     )
     yield SampleInput(make_arg((S, S)), make_arg((0,), low=None, high=None))
     # m = n = S, k = S - 2
-    yield SampleInput(make_arg((S, S)), make_arg((S - 2,), low=None, high=None))
-    # m = S, n = S -1, k = S - 2
-    yield SampleInput(make_arg((S, S - 1)), make_arg((S - 2,), low=None, high=None))
+    yield SampleInput(make_arg((S, S)), make_arg((S - 2,)))
+    # m = S, n = S - 1, k = S - 2
+    yield SampleInput(make_arg((S, S - 1)), make_arg((S - 2,)))
     if kwargs.get("small_inputs_only", False):
         return
     yield SampleInput(make_arg((33, 3)), make_arg((2,)))
@@ -1032,6 +1032,23 @@ def sample_inputs_linalg_eigh(op_info, device, dtype, requires_grad=False, **kwa
         sample.kwargs = {"UPLO": random.choice(["L", "U"])}
         sample.output_process_fn_grad = out_fn
         yield sample
+
+    if torch.device(device).type == "mps":
+        make_arg = partial(
+            make_fullrank_matrices_with_distinct_singular_values,
+            dtype=dtype,
+            device=device,
+            requires_grad=requires_grad,
+        )
+        # The blocked kernels take over once A and Q no longer fit in
+        # threadgroup memory: complex64 eigh from 45, float32 eigh (and
+        # eigvalsh under grad, which also computes Q) and complex64 eigvalsh
+        # from 64, everything at 97
+        cases = product([(), (3,)], [45, 64, 97])
+        for (batch, n), uplo in product(cases, ["L", "U"]):
+            sample = SampleInput(make_arg(*batch, n, n), kwargs={"UPLO": uplo})
+            sample.output_process_fn_grad = out_fn
+            yield sample
 
 
 def sample_inputs_linalg_pinv(op_info, device, dtype, requires_grad=False, **kwargs):

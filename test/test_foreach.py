@@ -148,10 +148,14 @@ class InplaceForeachVersionBumpCheck:
         pass
 
     def __exit__(self, exc_type, exc_value, traceback):
-        # note(crcrpar): some methods e.g. `_binary_test` could call the given inplace function multiple times
-        self._testcase.assertGreaterEqual(
-            [t._version for t in self._tensorlist], self._orig_version_counts
-        )
+        if exc_type is not None:
+            return
+
+        # A test may invoke the in-place operation more than once.
+        for tensor, original_version in zip(
+            self._tensorlist, self._orig_version_counts, strict=True
+        ):
+            self._testcase.assertGreater(tensor._version, original_version)
 
 
 def get_transform_func(num_tensors, dtype, device, is_fastpath):
@@ -260,6 +264,8 @@ class TestForeachDevice(TestCase):
                         device=device,
                         expect_fastpath=expect_fastpath,
                     )
+            except AssertionError:
+                raise
             except Exception as e:
                 with self.assertRaises(type(e)):
                     ref([ref_input, *sample.ref_args], **ref_kwargs)
