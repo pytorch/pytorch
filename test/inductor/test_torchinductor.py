@@ -13104,15 +13104,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         self.common(fn, (torch.randn(8, 8), torch.arange(4), torch.ones(4, 8)))
 
-    @skip_if_device(
-        lambda device: is_mps_backend(device),
-        "no deterministic index_put accumulate on MPS",
-    )
     def test_index_put_deterministic_fallback(self):
-        if is_mps_backend(self.device):
-            # MPS has no deterministic implementation for
-            # index_put_(accumulate=True) on floating dtypes
-            raise unittest.SkipTest("no deterministic index_put accumulate on MPS")
         with DeterministicGuard(True):
 
             def fn(a, b, c):

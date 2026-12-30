@@ -15858,7 +15858,7 @@ class TestErrorInputs(TestCase):
 
     def test_deterministic_index_put_out_of_bounds(self, device):
         with DeterministicGuard(True):
-            with self.assertRaises(torch.AcceleratorError):
+            with self.assertRaisesRegex(torch.AcceleratorError, "out of bounds"):
                 x = torch.zeros(4, device=device)
                 x.index_put_((torch.tensor([0, 4], device=device),), torch.ones(2, device=device), accumulate=True)
                 torch.mps.synchronize()
@@ -16014,6 +16014,9 @@ class TestComplex(TestCase):
 # Copied from `TestCommon` in `test_ops.py`, just enough to duplicate the `test_numpy_ref` for MPS
 @skipIfSlowGradcheckEnv
 class TestCommon(TestCase):
+    exact_dtype = True
+
+    @serialTest()
     @largeTensorTest("3GB")
     @largeMPSBufferTest((1 << 31) + 128)
     @parametrize("accumulate", [False, True])
@@ -16032,7 +16035,7 @@ class TestCommon(TestCase):
             result.index_put_((indices,), values, accumulate=accumulate)
         self.assertEqual(result.cpu(), expected, atol=0, rtol=0)
 
-    def test_nonzero_output_rounding(self, device):
+    def test_index_put_accumulate_rounding_order(self, device):
         destinations, updates = 257, 17
         dtype = torch.float32
         large = 2 / torch.finfo(dtype).eps
@@ -16047,8 +16050,6 @@ class TestCommon(TestCase):
         with DeterministicGuard(True):
             result[:, 1].index_put_((indices,), values, accumulate=True)
         self.assertEqual(result.cpu(), expected, atol=0, rtol=0)
-
-    exact_dtype = True
 
     @parametrize("shape, dtype", [((2, 3, 4, 5, 6), torch.complex64), ((32, 8192), torch.complex64),
                                   ((8192,), torch.complex32), ((64, 128), torch.complex32)])
