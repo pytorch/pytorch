@@ -1001,7 +1001,6 @@ def _register_quantization_maxpool2d():
             get_dequantize_per_tensor_activation_pattern(),
             KeywordArg("kernel_size"),
             *max_pool2d_args,
-            KeywordArg("offset_dtype"),
         )
         dequantize_maxpool2d_get_item_pattern = CallFunction(
             operator.getitem,
