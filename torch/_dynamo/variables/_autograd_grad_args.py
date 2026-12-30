@@ -2,7 +2,7 @@
 Helpers that inspect the ``outputs`` and ``inputs`` arguments of a traced
 ``torch.autograd.grad`` call.
 
-``handle_autograd_grad`` in ``torch.py`` uses them to reject ``GradientEdge``
+``handle_autograd_grad`` in ``_torch_handlers_autograd.py`` uses them to reject ``GradientEdge``
 arguments created outside the compiled region and to collect the tensors (and
 their ``grad_fn`` nodes) for its reachability check; the functorch
 ``_autograd_grad`` handler uses ``_collect_placeholder_nodes``.
