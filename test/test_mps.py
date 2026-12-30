@@ -11963,6 +11963,23 @@ class TestLinalgMPS(TestCaseMPS):
         A[:, -1] = A[:, :-1] @ torch.randn(n - 1, dtype=torch.float64)
         self.assertLess(residual((A.T @ A).float()), 1e-6)
 
+    # n = 8 runs eigh_jacobi, 200 the blocked kernels
+    @parametrize("n", [8, 200])
+    @dtypes(torch.float32, torch.complex64)
+    def test_linalg_eigh_nonfinite_and_scale(self, device, dtype, n):
+        A = torch.randn(n, n, dtype=dtype)
+        A = A + A.mH
+        for val in ("nan", "inf"):
+            for i, j in ((5, 7), (5, 5)):
+                B = A.clone()
+                B[i, j] = B[j, i] = float(val)
+                with self.assertRaises(torch.linalg.LinAlgError, msg=f"{val} at {(i, j)}"):
+                    torch.linalg.eigh(B.to(device))
+        # |a|^2 overflows (or flushes to zero) in float32 at these scales
+        for scale in (1e30, 1e-30):
+            w = torch.linalg.eigvalsh((A * scale).to(device)).cpu()
+            self.assertEqual(w / scale, torch.linalg.eigvalsh(A), atol=1e-4 * n, rtol=1e-4)
+
     @parametrize("n", [5, 32, 600])
     @parametrize("left", [True, False])
     @parametrize("b_row_major", [True, False])

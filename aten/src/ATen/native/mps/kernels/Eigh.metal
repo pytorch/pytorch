@@ -43,6 +43,20 @@ inline bool jacobi_rotation(
   return true;
 }
 
+// Largest |re| or |im|, with NaN as Inf. Unlike |a|^2 it cannot overflow
+inline float eigh_max_abs(float v) {
+  return isnan(v) ? INFINITY : ::metal::fabs(v);
+}
+inline float eigh_max_abs(float2 v) {
+  return max(eigh_max_abs(v.x), eigh_max_abs(v.y));
+}
+
+// Exponent e such that A * 2^-e has its largest entry amax near 1, so |a|^2
+// and the products in jacobi_rotation neither overflow nor flush to zero
+inline int eigh_scale_exp(float amax) {
+  return amax > 0 && isfinite(amax) ? clamp(ilogb(amax), -126, 126) : 0;
+}
+
 // Two-sided cyclic Jacobi with A and Q in threadgroup memory
 template <typename T>
 kernel void eigh_jacobi(
@@ -108,8 +122,29 @@ kernel void eigh_jacobi(
   threadgroup float red_diag[kEighMaxSimdGroups];
   threadgroup float red_off[kEighMaxSimdGroups];
 
+  float amax = 0.0f;
+  for (uint32_t i = tid; i < n * n; i += group_size) {
+    amax = max(amax, eigh_max_abs(Aw[i]));
+  }
+  amax = c10::metal::simd_max(amax);
+  if (simd_lane == 0) {
+    red_diag[simd_group] = amax;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint32_t s = 0; s < num_sg; ++s) {
+    amax = max(amax, red_diag[s]);
+  }
+  // A NaN or Inf entry fails the matrix rather than returning garbage
+  const bool finite = isfinite(amax);
+  const int scale_exp = eigh_scale_exp(amax);
+  const float scale = ldexp(1.0f, -scale_exp);
+  for (uint32_t i = tid; i < n * n; i += group_size) {
+    Aw[i] = Aw[i] * scale;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
   uint32_t sweep = 0;
-  for (; sweep < params.max_sweeps; ++sweep) {
+  for (; finite && sweep < params.max_sweeps; ++sweep) {
     if (tid == 0) {
       atomic_store_explicit(&any_rotation, 0u, memory_order_relaxed);
     }
@@ -229,7 +264,7 @@ kernel void eigh_jacobi(
   threadgroup uint32_t ord[kEighMaxStagedN];
   for (uint32_t j = simd_group; j < n; j += num_sg) {
     if (simd_lane == 0) {
-      wv[j] = svd_real_part(Aw[j * n + j]);
+      wv[j] = ldexp(svd_real_part(Aw[j * n + j]), scale_exp);
       ord[j] = j;
     }
   }
@@ -263,9 +298,7 @@ kernel void eigh_jacobi(
   threadgroup_barrier(mem_flags::mem_device);
 
   if (tid == 0) {
-    // NaN/Inf never triggers a rotation, so flag info to raise like the CPU
-    // path.
-    bool nonfinite = false;
+    bool nonfinite = !finite;
     for (uint32_t j = 0; j < n; ++j) {
       if (!isfinite(wv[j])) {
         nonfinite = true;
@@ -339,11 +372,12 @@ kernel void eigh_block_init(
   if (params.compute_v) {
     Qw[off] = r == c ? svd_one(T(0)) : T(0);
   }
-  const float a2 = c10::metal::simd_max(svd_abs2(v));
+  // Non-negative floats, Inf included, order like their bits
+  const float amax = c10::metal::simd_max(eigh_max_abs(v));
   if (simd_is_first()) {
     atomic_fetch_max_explicit(
         &state[kEighBlockStateSize * pos.y],
-        as_type<uint>(a2),
+        as_type<uint>(amax),
         memory_order_relaxed);
   }
   if (pos.x == 0) {
@@ -426,6 +460,11 @@ kernel void eigh_block_solve(
   threadgroup T Vs[m * m];
   threadgroup atomic_uint any_rotation;
 
+  const float amax =
+      as_type<float>(atomic_load_explicit(&state_b[0], memory_order_relaxed));
+  const int scale_exp = eigh_scale_exp(amax);
+  const float scale = ldexp(1.0f, -scale_exp);
+  const float gscale = amax * scale;
   // Read one triangle so the tile is exactly Hermitian
   for (uint32_t idx = tid; idx < m * m; idx += kThreads) {
     const uint32_t i = idx % m, j = idx / m;
@@ -438,11 +477,9 @@ kernel void eigh_block_solve(
     } else {
       v = svd_conj(A[gi * ld + gj]);
     }
-    As[idx] = v;
+    As[idx] = v * scale;
     Vs[idx] = i == j ? svd_one(T(0)) : T(0);
   }
-  const float gscale = precise::sqrt(
-      as_type<float>(atomic_load_explicit(&state_b[0], memory_order_relaxed)));
   const float tol = params.tol;
 
   // One sweep per block pair: more sweeps were slower and no more accurate,
@@ -509,7 +546,8 @@ kernel void eigh_block_solve(
   device T* V = Vb + (static_cast<ulong>(b) * (nb / 2) + k) * m * m;
   for (uint32_t idx = tid; idx < m * m; idx += kThreads) {
     const uint32_t i = idx % m, j = idx / m;
-    A[block_row(j, p, q) * ld + block_row(i, p, q)] = As[idx];
+    A[block_row(j, p, q) * ld + block_row(i, p, q)] =
+        As[idx] * ldexp(1.0f, scale_exp);
     V[idx] = Vs[idx];
   }
 }

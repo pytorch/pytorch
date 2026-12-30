@@ -109,7 +109,7 @@ static void eigh_blocked_mps(const Tensor& V, const Tensor& W, const Tensor& inf
     Tensor V_cols = V.mT();
     at::gather_out(V_cols, Qw.narrow(-1, 0, n), 1, idx.unsqueeze(-1).expand({batch, n, n}));
   }
-  // Nothing rotates once an Inf makes max |a|^2 non-finite, so check it too
+  // A NaN or Inf entry makes the max |a| in state non-finite and fails the matrix
   const Tensor finite = diag.isfinite().all(-1).logical_and(state.select(1, 0).view(kFloat).isfinite());
   const Tensor converged = state.select(1, 2).ne(0).logical_or(state.select(1, 1).eq(0));
   info.copy_(converged.logical_and(finite).logical_not());

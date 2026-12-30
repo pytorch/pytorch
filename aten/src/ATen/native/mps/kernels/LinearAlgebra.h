@@ -133,8 +133,8 @@ C10_METAL_CONSTEXPR uint32_t kEighBlock = 16;
 // Threads per eigh_block_update_{a,q} threadgroup
 C10_METAL_CONSTEXPR uint32_t kEighUpdateThreads = 256;
 
-// Per-matrix blocked Jacobi state: max |a|^2 as float bits, whether the current
-// sweep rotated, whether a previous sweep made no rotation
+// Per-matrix blocked Jacobi state: max |re|, |im| of A as float bits, whether
+// the current sweep rotated, whether a previous sweep made no rotation
 C10_METAL_CONSTEXPR uint32_t kEighBlockStateSize = 3;
 
 // Sweeps encoded by the blocked path; kernels of converged matrices exit early
