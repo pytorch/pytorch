@@ -6,6 +6,7 @@
 #include <ATen/record_function.h>
 #endif
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/irange.h>
 #include <ATen/native/cuda/Loops.cuh>
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <algorithm>
@@ -474,6 +475,38 @@ void multi_tensor_apply_for_fused_optimizer(
   TORCH_CHECK(
       tensor_lists.size() == depth,
       "Number of tensor lists has to match the depth");
+  // The kernels dereference each step as a float on the params' device.
+  const auto& params = tensor_lists[0];
+  TORCH_CHECK_VALUE(
+      state_steps.size() == params.size(),
+      "CUDA fused optimizers require one state_step per param, but got ",
+      state_steps.size(),
+      " state_steps for ",
+      params.size(),
+      " params");
+  for (const auto i : c10::irange(state_steps.size())) {
+    TORCH_CHECK_TYPE(
+        state_steps[i].scalar_type() == at::kFloat,
+        "CUDA fused optimizers require float32 state_steps, but state_steps[",
+        i,
+        "] is ",
+        state_steps[i].scalar_type());
+    TORCH_CHECK_VALUE(
+        state_steps[i].numel() > 0,
+        "CUDA fused optimizers require non-empty state_steps, but state_steps[",
+        i,
+        "] is empty");
+    TORCH_CHECK(
+        state_steps[i].device() == params[i].device(),
+        "CUDA fused optimizers require state_steps on the params' device, but state_steps[",
+        i,
+        "] is on ",
+        state_steps[i].device(),
+        " and params[",
+        i,
+        "] is on ",
+        params[i].device());
+  }
   using metadata_t = FusedOptimizerTensorListMetadata<depth>;
   metadata_t tensorListMeta;
   size_t state_step_index = state_steps.size();
