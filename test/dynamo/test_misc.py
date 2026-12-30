@@ -3480,9 +3480,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         x = torch.randn(4)
         self.assertEqual(fn(x), opt_fn(x))
 
-    # Reads of an instance __dict__ after an attribute write: these exercise the
-    # mapping view, not the setattr protocol (see test_tp_setattro.py for that).
-
     def test_class_reassignment_graph_break(self):
         class BaseClass:
             def __init__(self, x):
