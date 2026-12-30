@@ -6,7 +6,9 @@ import unittest
 
 import torch
 from torch.testing._internal.common_device_type import (
+    deviceCountAtLeast,
     expectedFailureCUDA,
+    expectedFailureMPS,
     expectedFailureXPU,
     instantiate_device_type_tests,
     skipXPUIf,
@@ -463,6 +465,142 @@ class TestStream(TestCase):
         self.assertIsInstance(event, torch.Event)
         self.assertTrue(issubclass(type(event), torch.Event))
         self.assertTrue(torch.Event in type(event).mro())
+
+    @expectedFailureMPS  # `torch.mps.Stream` does not accept kwargs given in test
+    def test_generic_stream_event(self, device):
+        m = torch.get_device_module(device)
+        stream = torch.Stream(device)
+        current_device = 0 if torch.device(device).type == "mps" else m.current_device()
+        self.assertEqual(stream.device_index, current_device)
+        module_stream = m.Stream(
+            stream_id=stream.stream_id,
+            device_index=stream.device_index,
+            device_type=stream.device_type,
+        )
+        self.assertIsInstance(module_stream, torch.Stream)
+        self.assertTrue(issubclass(type(module_stream), torch.Stream))
+        self.assertTrue(torch.Stream in type(module_stream).mro())
+        self.assertEqual(stream.stream_id, module_stream.stream_id)
+        self.assertNotEqual(stream.stream_id, m.current_stream().stream_id)
+
+    def test_events(self, device):
+        device_type = torch.device(device).type
+        m = torch.get_device_module(device)
+        event = m.Event(enable_timing=True)
+
+        def check_device_event_id(event):
+            if device_type == "cuda":
+                self.assertEqual(event.cuda_event, event.event_id)
+            elif device_type == "xpu":
+                self.assertEqual(event.syscl_event, event.event_id)
+
+        self.assertEqual(event.event_id, 0)
+        check_device_event_id(event)
+
+        event.record()
+        self.assertNotEqual(event.event_id, 0)
+        check_device_event_id(event)
+
+    @deviceCountAtLeast(2)
+    def test_multi_device_stream_context_manager(self, device):
+        m = torch.get_device_module(device)
+        src_device = 0
+        dst_device = 1
+        m.set_device(src_device)
+        src_prev_stream = m.current_stream(src_device)
+        dst_prev_stream = m.current_stream(dst_device)
+        with m.Stream(dst_device) as dst_stream:
+            self.assertEqual(dst_device, m.current_device())
+            self.assertEqual(dst_stream, m.current_stream())
+            self.assertEqual(src_prev_stream, m.current_stream(src_device))
+        self.assertEqual(src_device, m.current_device())
+        self.assertEqual(src_prev_stream, m.current_stream())
+        self.assertEqual(dst_prev_stream, m.current_stream(dst_device))
+
+    @expectedFailureMPS  # RuntimeError: Backend doesn't support getting stream native handle
+    def test_stream_native_handle(self, device):
+        m = torch.get_device_module(device)
+        device_type = torch.device(device).type
+        s1 = m.Stream()
+        s2 = m.Stream()
+        torch.accelerator.set_stream(s1)
+
+        def get_handle(stream):
+            if device_type == "cuda":
+                return stream.cuda_stream
+            elif device_type == "xpu":
+                return stream.sycl_queue
+            else:
+                raise NotImplementedError(
+                    f"No native handle defined for {device_type} stream"
+                )
+
+        self.assertEqual(
+            torch.accelerator.current_stream().native_handle, get_handle(s1)
+        )
+        self.assertEqual(
+            torch.accelerator.current_stream().native_handle, s1.native_handle
+        )
+        torch.accelerator.set_stream(s2)
+        self.assertEqual(
+            torch.accelerator.current_stream().native_handle, get_handle(s2)
+        )
+        self.assertEqual(
+            torch.accelerator.current_stream().native_handle, s2.native_handle
+        )
+
+    @expectedFailureMPS  # `accelerator.current_stream` error not raised
+    def test_accelerator_set_stream(self, device):
+        m = torch.get_device_module(device)
+        s1 = m.Stream()
+        s2 = m.Stream()
+        torch.accelerator.set_stream(s1)
+        self.assertEqual(torch.accelerator.current_stream().stream_id, s1.stream_id)
+        torch.accelerator.set_stream(s2)
+        self.assertEqual(torch.accelerator.current_stream().stream_id, s2.stream_id)
+        with self.assertRaisesRegex(RuntimeError, "The device index is out of range"):
+            torch.accelerator.current_stream(torch.accelerator.device_count())
+
+    @expectedFailureMPS  # MPS events exhibit different error conditions and messages
+    def test_stream_event_compatibility(self, device):
+        m = torch.get_device_module(device)
+        device_type = torch.device(device).type
+        s = m.Stream()
+        e1 = m.Event(enable_timing=True)
+        e2 = m.Event(enable_timing=True)
+        e3 = torch.Event(enable_timing=True)
+        with s:
+            self.assertEqual(torch.accelerator.current_stream(), s)
+            e1.record(s)
+            a = torch.randn(1000)
+            a_device = a.to(device_type)
+            del a_device
+            e2.record(s)
+            e2.synchronize()
+            self.assertGreater(e1.elapsed_time(e2), 0)
+            e3.record(s)
+        with self.assertRaisesRegex(
+            RuntimeError, f"expected other to be a torch.{device_type}.Event object"
+        ):
+            e1.elapsed_time(e3)
+        with self.assertRaisesRegex(
+            RuntimeError, "expected other to be a torch.Event object"
+        ):
+            e3.elapsed_time(e1)
+        with self.assertRaisesRegex(
+            RuntimeError, "expected event to be a torch.Event object"
+        ):
+            s.record_event(e1)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            f"expected stream to be a torch.Stream or torch.{device_type}.Stream object",
+        ):
+            e2.record(e2)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            f"expected stream to be a torch.Stream or torch.{device_type}.Stream object",
+        ):
+            e2.wait(e2)
 
 
 instantiate_device_type_tests(

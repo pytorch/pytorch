@@ -704,16 +704,6 @@ print(torch.xpu.is_initialized())
         torch.xpu.current_stream().record_event(e)
         self.assertTrue("torch.xpu.Event" in str(e))
 
-    def test_events(self):
-        event = torch.xpu.Event(enable_timing=True)
-        self.assertEqual(event.sycl_event, 0)
-        self.assertEqual(event.event_id, 0)
-
-        event.record()
-        self.assertNotEqual(event.sycl_event, 0)
-        self.assertNotEqual(event.event_id, 0)
-        self.assertEqual(event.sycl_event, event.event_id)
-
     @unittest.skipIf(not TEST_MULTIXPU, "requires multiple devices")
     def test_multi_events_elapsed_time(self):
         s0 = torch.xpu.current_stream(0)
@@ -735,78 +725,6 @@ print(torch.xpu.is_initialized())
             RuntimeError, "Both events must be on the same device"
         ):
             start_event.elapsed_time(end_event)
-
-    def test_generic_stream_event(self):
-        stream = torch.Stream("xpu")
-        self.assertEqual(stream.device_index, torch.xpu.current_device())
-        xpu_stream = torch.xpu.Stream(
-            stream_id=stream.stream_id,
-            device_index=stream.device_index,
-            device_type=stream.device_type,
-        )
-        self.assertIsInstance(xpu_stream, torch.Stream)
-        self.assertTrue(issubclass(type(xpu_stream), torch.Stream))
-        self.assertTrue(torch.Stream in type(xpu_stream).mro())
-        self.assertEqual(stream.stream_id, xpu_stream.stream_id)
-        self.assertNotEqual(stream.stream_id, torch.xpu.current_stream().stream_id)
-
-    def test_stream_event_compatibility(self):
-        s1 = torch.xpu.Stream()
-        s2 = torch.xpu.Stream()
-        torch.accelerator.set_stream(s1)
-        self.assertEqual(torch.accelerator.current_stream().stream_id, s1.stream_id)
-        self.assertEqual(
-            torch.accelerator.current_stream().native_handle, s1.sycl_queue
-        )
-        self.assertEqual(
-            torch.accelerator.current_stream().native_handle, s1.native_handle
-        )
-        torch.accelerator.set_stream(s2)
-        self.assertEqual(torch.accelerator.current_stream().stream_id, s2.stream_id)
-        self.assertEqual(
-            torch.accelerator.current_stream().native_handle, s2.sycl_queue
-        )
-        self.assertEqual(
-            torch.accelerator.current_stream().native_handle, s2.native_handle
-        )
-        with self.assertRaisesRegex(RuntimeError, "The device index is out of range"):
-            torch.accelerator.current_stream(torch.accelerator.device_count())
-        e1 = torch.xpu.Event(enable_timing=True)
-        e2 = torch.xpu.Event(enable_timing=True)
-        e3 = torch.Event(enable_timing=True)
-        s3 = torch.Stream()
-        with s3:
-            self.assertEqual(torch.accelerator.current_stream(), s3)
-            e1.record(s3)
-            a = torch.randn(1000)
-            a_xpu = a.to("xpu")
-            del a_xpu
-            e2.record(s3)
-            e2.synchronize()
-            self.assertGreater(e1.elapsed_time(e2), 0)
-            e3.record(s3)
-        with self.assertRaisesRegex(
-            RuntimeError, "expected other to be a torch.xpu.Event object"
-        ):
-            e1.elapsed_time(e3)
-        with self.assertRaisesRegex(
-            RuntimeError, "expected other to be a torch.Event object"
-        ):
-            e3.elapsed_time(e1)
-        with self.assertRaisesRegex(
-            RuntimeError, "expected event to be a torch.Event object"
-        ):
-            s3.record_event(e1)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "expected stream to be a torch.Stream or torch.xpu.Stream object",
-        ):
-            e2.record(e2)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "expected stream to be a torch.Stream or torch.xpu.Stream object",
-        ):
-            e2.wait(e2)
 
     @unittest.skipIf(not Xe2_Or_Later, "XPU IPC not available")
     def test_event_ipc_handle(self):
@@ -906,21 +824,6 @@ print(torch.xpu.is_initialized())
         with torch.accelerator.device_index(dst_device):
             self.assertEqual(torch.xpu.current_device(), 1)
         self.assertEqual(torch.xpu.current_device(), src_device)
-
-    @unittest.skipIf(not TEST_MULTIXPU, "only one GPU detected")
-    def test_multi_device_stream_context_manager(self):
-        src_device = 0
-        dst_device = 1
-        torch.xpu.set_device(src_device)
-        src_prev_stream = torch.xpu.current_stream(src_device)
-        dst_prev_stream = torch.xpu.current_stream(dst_device)
-        with torch.xpu.Stream(dst_device) as dst_stream:
-            self.assertEqual(dst_device, torch.xpu.current_device())
-            self.assertEqual(dst_stream, torch.xpu.current_stream())
-            self.assertEqual(src_prev_stream, torch.xpu.current_stream(src_device))
-        self.assertEqual(src_device, torch.xpu.current_device())
-        self.assertEqual(src_prev_stream, torch.xpu.current_stream())
-        self.assertEqual(dst_prev_stream, torch.xpu.current_stream(dst_device))
 
     @unittest.skipIf(not HAS_PYZES, "pyzes is required for this test")
     def test_sleep(self):
