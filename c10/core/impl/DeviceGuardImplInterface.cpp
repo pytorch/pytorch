@@ -42,6 +42,18 @@ const DeviceGuardImplInterface* fakeGuardFor(DeviceType type) {
   }
 }
 
+bool allowFakeGuardWhenUnlinked(DeviceType type) {
+  switch (type) {
+    case DeviceType::CUDA:
+    case DeviceType::HIP:
+    case DeviceType::XPU:
+    case DeviceType::MPS:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // FakeTensorMode unsets its own dispatch-mode slot for the duration of
 // __torch_dispatch__, so mode_active() covers user code and decompositions
 // while in_kernel_invocation() covers the meta kernel underneath.
@@ -74,9 +86,8 @@ void ensureCUDADeviceGuardSet() {
 namespace detail {
 
 const DeviceGuardImplInterface* getDeviceGuardImplSlow(DeviceType type) {
-  // See Note [Fake guard for unlinked device types] for why PrivateUse1 is
-  // excluded.
-  if (type != DeviceType::PrivateUse1 && fakeTensorModeActive()) {
+  // See Note [Fake guard for unlinked device types].
+  if (allowFakeGuardWhenUnlinked(type) && fakeTensorModeActive()) {
     if (const auto* fake_guard = fakeGuardFor(type)) {
       return fake_guard;
     }

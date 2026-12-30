@@ -153,15 +153,16 @@ struct ScopedFakeTensorModeState {
       delete;
 };
 
-// While a fake tensor mode is active, an unlinked device type gets a fake
-// guard that is not stored in the registry, except PrivateUse1 (see Note
-// [Fake guard for unlinked device types]).
+// While a fake tensor mode is active, an unlinked in-tree backend gets a fake
+// guard that is not stored in the registry, while out-of-tree backends still
+// throw (see Note [Fake guard for unlinked device types]).
 void expectFakeGuardForUnlinked(DeviceType type) {
   const auto* p = getDeviceGuardImpl(type);
   ASSERT_NE(p, nullptr);
   ASSERT_EQ(p->type(), type);
   ASSERT_FALSE(hasDeviceGuardImpl(type));
   ASSERT_THROW(getDeviceGuardImpl(DeviceType::PrivateUse1), c10::Error);
+  ASSERT_THROW(getDeviceGuardImpl(DeviceType::HPU), c10::Error);
 }
 
 } // namespace
@@ -170,6 +171,7 @@ TEST(GetDeviceGuardImpl, FakeGuardOnlyUnderFakeMode) {
   constexpr auto type = DeviceType::XPU;
   UnregisteredGuardImpl unregistered(type);
   UnregisteredGuardImpl unregistered_private_use1(DeviceType::PrivateUse1);
+  UnregisteredGuardImpl unregistered_hpu(DeviceType::HPU);
 
   ASSERT_FALSE(hasDeviceGuardImpl(type));
   ASSERT_THROW(getDeviceGuardImpl(type), c10::Error);

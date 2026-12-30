@@ -51,8 +51,12 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
   }
   Device exchangeDevice(Device d) const override {
     AT_ASSERT(d.type() == type());
-    TORCH_CHECK(
-        d.index() >= 0, "Invalid device index ", d.index(), " for ", type());
+    TORCH_CHECK_INDEX(
+        d.index() >= 0,
+        "Invalid device index ",
+        static_cast<int>(d.index()),
+        " for ",
+        type());
     Device old_device = getDevice();
     if (old_device.index() != d.index()) {
       state().current_device = d.index();
@@ -64,8 +68,12 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
   }
   void setDevice(Device d) const override {
     AT_ASSERT(d.type() == type());
-    TORCH_CHECK(
-        d.index() >= 0, "Invalid device index ", d.index(), " for ", type());
+    TORCH_CHECK_INDEX(
+        d.index() >= 0,
+        "Invalid device index ",
+        static_cast<int>(d.index()),
+        " for ",
+        type());
     state().current_device = d.index();
   }
   void uncheckedSetDevice(Device d) const noexcept override {

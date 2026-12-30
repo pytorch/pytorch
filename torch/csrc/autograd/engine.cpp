@@ -787,6 +787,9 @@ void GraphTask::exec_post_processing() {
   // graph capture boundary are skipped; see below.)
   if (!leaf_streams.empty()) {
     for (const auto& leaf_stream : leaf_streams) {
+      // stash_current_streams() sizes caller_current_streams_ to
+      // deviceCount(); fake indices >= deviceCount() (e.g. cuda:8 under
+      // FakeGuardImpl) have no stashed caller stream to sync against.
       if (leaf_stream.device_index() < 0 ||
           leaf_stream.device_index() >=
               static_cast<c10::DeviceIndex>(caller_current_streams_.size())) {
@@ -794,11 +797,7 @@ void GraphTask::exec_post_processing() {
       }
       // stash_current_cuda/privateuse1_streams() stashed streams for all device
       // IDs that already had a CUDA/privateuse1 context before the GraphTask
-      // executed. For inactive devices, it stashed a std::nullopt. I don't
-      // expect GraphTask's backward pass ran leaf nodes on any new devices, so
-      // the stashed streams should be enough. If leaf_stream.device_index()
-      // happens to be for a new device, operator* on the std::nullopt should
-      // throw an error.
+      // executed. For inactive devices, it stashed a std::nullopt.
       const auto& caller_current_stream =
           caller_current_streams_[leaf_stream.device_index()];
 
@@ -1253,9 +1252,7 @@ void Engine::evaluate_function(
       continue;
     }
     const auto device = inputs.buffer[pos].device();
-    bool is_accelerator = at::accelerator::isAccelerator(device.type()) &&
-        c10::impl::hasDeviceGuardImpl(device.type());
-    if (!is_accelerator) {
+    if (!has_accelerator_stream(device.type())) {
       continue;
     }
     auto& opt_ready_stream = inputs.ready_streams[pos];
@@ -1769,9 +1766,10 @@ auto Engine::ready_queue(
     at::Device device) -> std::shared_ptr<ReadyQueue> {
   bool multithreading_disabled =
       !c10::AutogradState::get_tls_state().get_multithreading_enabled();
-  // Unlinked backends under FakeTensorMode are not stored in
-  // device_guard_impl_registry (and fake indices may exceed
-  // device_ready_queues_.size()), so run them on the caller's CPU ready queue.
+  // Run on the caller's CPU ready queue whenever no dedicated device worker
+  // queue exists (e.g. unlinked backends under FakeTensorMode, fake indices
+  // >= device_ready_queues_.size(), 0-device builds where start_device_threads
+  // created no queues, or backends registered after engine init).
   if (multithreading_disabled || should_run_in_cpu_ready_queue(device.type()) ||
       !c10::impl::hasDeviceGuardImpl(device.type()) || device.index() < 0 ||
       device.index() >=

@@ -95,7 +95,6 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfCppFakeTensor,
     skipIfCrossRef,
-    skipIfHpu,
     skipIfTorchDynamo,
     skipIfWindows,
     subtest,
@@ -259,16 +258,16 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                     self=inputs, tensor1=inputs, tensor2=inputs, scalars=scalars
                 )
 
-    @skipIfHpu
+    @unittest.skipIf(torch.xpu._is_compiled(), "requires build without XPU")
     def test_storage_on_backend_not_linked_in(self):
-        # Under fake mode the device guard no longer raises for a backend that
-        # is not linked in, so the missing allocator must raise instead of
-        # being used. HPU is not linked into any in-tree build.
+        # Under fake mode the device guard no longer raises for an unlinked
+        # in-tree backend, so the missing allocator must raise instead of being
+        # used.
         with FakeTensorMode():
             with self.assertRaisesRegex(
-                RuntimeError, "no allocator registered for hpu"
+                RuntimeError, "no allocator registered for xpu"
             ):
-                torch.UntypedStorage(4, device="hpu")
+                torch.UntypedStorage(4, device="xpu")
 
     def test_device_guard_and_backward_on_backend_not_linked_in(self):
         if torch._functorch.config.fake_tensor_propagate_real_tensors:
