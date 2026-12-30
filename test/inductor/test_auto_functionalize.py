@@ -1,5 +1,6 @@
 # Owner(s): ["module: functionalization"]
 
+import io
 import unittest
 
 import numpy as np
@@ -415,12 +416,25 @@ def forward(self, arg0_1: "f32[3][1]cpu", arg1_1: "f32[3][1]cpu", arg2_1: "f32[3
             ("as_real", torch.view_as_real),
             ("as_real_transposed", lambda x: torch.view_as_real(x.t())),
             ("as_complex", lambda x: torch.view_as_complex(x[2:].view(-1, 2))),
+            (
+                "as_complex_noncontiguous",
+                lambda x: torch.view_as_complex(x.view(4, 3, 2))[:, 1:],
+            ),
+            ("as_complex_offset", lambda x: torch.view_as_complex(x.view(-1, 2))),
             ("real", lambda x: x.real),
             ("imag", lambda x: x.imag),
+            ("offset_imag", lambda x: x.imag),
+            ("offset_imag_slice", lambda x: x[:2].imag),
+            ("offset_as_real", torch.view_as_real),
             ("conj", lambda x: x.conj()),
             ("conj_slice", lambda x: x.conj()[1:]),
             ("conj_imag", lambda x: x.conj().imag),
             ("neg_slice", lambda x: x._neg_view()[1:]),
+            ("real_neg_slice", lambda x: x._neg_view()[1:]),
+            (
+                "real_conj_imag",
+                lambda x: torch.view_as_complex(x.view(-1, 2)).conj().imag,
+            ),
             (
                 "neg_complex",
                 lambda x: torch.view_as_complex(x[2:].view(-1, 2))._neg_view(),
@@ -432,12 +446,23 @@ def forward(self, arg0_1: "f32[3][1]cpu", arg1_1: "f32[3][1]cpu", arg2_1: "f32[3
     def test_auto_functionalize_complex_view(self, backend, dynamic, case, view):
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
             lib.define("copy_into(Tensor(a!) dst, Tensor src) -> ()")
+            observed_metadata = []
 
             def copy_into(dst, src):
+                observed_metadata.append(
+                    (
+                        dst.dtype,
+                        dst.is_conj(),
+                        dst.is_neg(),
+                        dst.stride(),
+                        dst.storage_offset(),
+                    )
+                )
                 dst.copy_(src)
 
             lib.impl("copy_into", copy_into, "CPU")
-            # Let copy_ handle the view bits on the mutable argument directly.
+            # Let copy_ handle the view bits directly so the dispatcher doesn't
+            # resolve them before the mutable argument reaches auto-functionalization.
             lib.impl("copy_into", torch.library.fallthrough_kernel, "Conjugate")
             lib.impl("copy_into", torch.library.fallthrough_kernel, "Negative")
 
@@ -445,19 +470,85 @@ def forward(self, arg0_1: "f32[3][1]cpu", arg1_1: "f32[3][1]cpu", arg2_1: "f32[3
                 torch.ops.mylib.copy_into(view(x), src)
                 return x
 
-            if case in ("as_complex", "neg_complex"):
-                x = torch.randn(12)
+            if case == "as_complex_noncontiguous":
+                base = torch.randn(24)
+            elif case == "as_complex_offset":
+                base = torch.randn(14)
+            elif case in ("as_complex", "neg_complex", "real_conj_imag"):
+                base = torch.randn(12)
+            elif case == "real_neg_slice":
+                base = torch.randn(5)
             elif case == "as_real_transposed":
-                x = torch.randn(3, 4, dtype=torch.complex128)
+                base = torch.randn(3, 4, dtype=torch.complex128)
+            elif case.startswith("offset_"):
+                base = torch.randn(6, dtype=torch.complex64)
             else:
-                x = torch.randn(5, dtype=torch.complex64)
+                base = torch.randn(5, dtype=torch.complex64)
+            expected_base = base.clone()
+            if case.startswith("offset_"):
+                x, expected_x = base[1:], expected_base[1:]
+            elif case == "as_complex_offset":
+                x, expected_x = base[2:], expected_base[2:]
+            else:
+                x, expected_x = base, expected_base
             src = torch.randn_like(view(x))
-            expected = f(x.clone(), src)
-            actual = torch.compile(f, backend=backend, fullgraph=True, dynamic=dynamic)(
-                x, src
+            expected = f(expected_x, src)
+            expected_metadata = observed_metadata[-1]
+            compiled = torch.compile(
+                f, backend=backend, fullgraph=True, dynamic=dynamic
             )
+            if backend == "inductor" and case in ("real_neg_slice", "real_conj_imag"):
+                with self.assertRaisesRegex(
+                    torch._inductor.exc.InductorError,
+                    "Inductor does not support mutable negative views of real bases",
+                ):
+                    compiled(x, src)
+                return
+            if case.startswith("offset_") or case == "as_complex_offset":
+                # A previously compiled graph may be reused for an input with
+                # identical sizes/strides but a different storage offset.
+                zero_base = base.clone()
+                zero_expected_base = base.clone()
+                zero_expected = f(zero_expected_base[: x.numel()], src)
+                self.assertEqual(compiled(zero_base[: x.numel()], src), zero_expected)
+                self.assertEqual(zero_base, zero_expected_base)
+            actual = compiled(x, src)
+            self.assertIs(actual, x)
             self.assertEqual(actual, expected)
-            self.assertEqual(x, expected)
+            self.assertEqual(base, expected_base)
+            self.assertEqual(observed_metadata[-1], expected_metadata)
+
+    @inductor_config.patch(enable_auto_functionalized_v2=True)
+    def test_auto_functionalize_complex_view_export(self):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("copy_into(Tensor(a!) dst, Tensor src) -> ()")
+
+            def copy_into(dst, src):
+                dst.copy_(src)
+
+            lib.impl("copy_into", copy_into, "CPU")
+
+            @torch.library.register_fake("mylib::copy_into", lib=lib)
+            def copy_into_fake(dst, src):
+                return None
+
+            class Model(torch.nn.Module):
+                def forward(self, x, src):
+                    torch.ops.mylib.copy_into(x.real, src)
+                    return x
+
+            x = torch.randn(5, dtype=torch.complex64)
+            src = torch.randn(5)
+            model = Model()
+            ep = torch.export.export(model, (x, src)).run_decompositions()
+            buffer = io.BytesIO()
+            torch.export.save(ep, buffer)
+            buffer.seek(0)
+            loaded = torch.export.load(buffer)
+            expected = model(x.clone(), src)
+            actual_x = x.clone()
+            self.assertEqual(loaded.module()(actual_x, src), expected)
+            self.assertEqual(actual_x, expected)
 
     @torch._inductor.config.patch(enable_auto_functionalized_v2=False)
     def test_auto_functionalize_optional_old(self):
