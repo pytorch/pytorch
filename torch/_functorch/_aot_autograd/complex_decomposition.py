@@ -23,9 +23,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
-
-    from torch._ops import OpOverload
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
 
 
 def _can_wrap(value: Any) -> bool:
@@ -130,7 +128,7 @@ def _assert_no_incorrect_aliasing_mutation(gm: fx.GraphModule) -> None:
 def decompose_complex_in_graph(
     gm: fx.GraphModule,
     flat_args: list[Any],
-    decompositions: Mapping[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
 ) -> fx.GraphModule:
     if not _has_complex(gm, flat_args):
         return gm
