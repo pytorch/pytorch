@@ -1,5 +1,5 @@
 # Owner(s): ["oncall: distributed"]
-# This test file contains positive tests for c10d with NCCL backend.
+# This test file contains positive tests for c10d with the NCCL and XCCL backends.
 # During the test, it is expected that ProcessGroup will not be aborted, destroyed or incur fatal error.
 # Please be mindful of this when adding tests here.
 # If you need to add tests for group creation, abort or destroy, please add tests in test_c10d_nccl.py.
@@ -33,7 +33,6 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
-    requires_accelerator_dist_backend,
     requires_nccl_version,
 )
 from torch.testing._internal.common_utils import (
@@ -67,17 +66,21 @@ def _nccl_version_at_least(device_type, version):
 
 
 class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
-    hw_classification = HardwareClassification.ACCELERATOR
+    hw_classification = HardwareClassification.CUDA
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # The XCCL variant shares the NCCL tests but belongs to the XPU suite.
+        if cls.device_type == "xpu":
+            cls.hw_classification = HardwareClassification.XPU
 
     @classmethod
     def backend_str(cls, device) -> str:
-        try:
-            backend = dist.get_default_backend_for_device(device)
-        except ValueError as error:
-            raise unittest.SkipTest(str(error)) from error
-        if backend not in ("nccl", "xccl"):
-            raise unittest.SkipTest(f"These tests require NCCL or XCCL, got {backend}")
-        return backend
+        if device == "cuda":
+            return "nccl"
+        if device == "xpu":
+            return "xccl"
+        raise unittest.SkipTest(f"No NCCL or XCCL backend for {device}")
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
@@ -86,19 +89,13 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 
     @classmethod
     def opts(cls, high_priority_stream=False):
-        device = cls.device_type
-        if isinstance(device, property):
-            device = device.fget(cls)
         pg_cls = (
-            c10d.ProcessGroupXCCL
-            if cls.backend_str(device) == "xccl"
-            else c10d.ProcessGroupNCCL
+            c10d.ProcessGroupXCCL if cls.device_type == "xpu" else c10d.ProcessGroupNCCL
         )
         opts = pg_cls.Options()
         opts.is_high_priority_stream = high_priority_stream
         return opts
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_empty_tensors(self, devices):
         device_type = torch.device(devices[0]).type
@@ -135,7 +132,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         pg.reduce_scatter(ys, xs).wait()
         self.assertEqual(0, ys[0].numel())
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_broadcast_ops(self, devices):
         device_type = torch.device(devices[0]).type
@@ -177,7 +173,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
                 for tensor in xs:
                     self.assertEqual(tensor, expected_tensor)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     @skipXPUIf(  # https://github.com/intel/torch-xpu-ops/issues/5385
         True, "c10d::allreduce_ has no SparseXPU dispatch"
@@ -207,7 +202,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
                 # Rethrow the exception if it's a different error
                 raise
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_allreduce_ops(self, devices):
         device_type = torch.device(devices[0]).type
@@ -310,7 +304,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         )
         torch.testing.assert_close(tensor, expected)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_alltoall_ops_with_cudafree_race(self, devices):
         device_type = torch.device(devices[0]).type
@@ -337,7 +330,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             work.wait()
         device_module.synchronize(local_device)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     @skipXPUIf(  # https://github.com/intel/torch-xpu-ops/issues/3570
         True, "XCCL collectives captured in an XPU graph are not replayed"
@@ -372,7 +364,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             expected_val *= self.world_size
             self.assertEqual(xs.item(), expected_val)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     @skipXPUIf(  # https://github.com/intel/torch-xpu-ops/issues/3570
         True, "XCCL collectives captured in an XPU graph are not replayed"
@@ -400,7 +391,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
                 for _ in range(100):
                     graph.replay()
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @requires_nccl_version(
         (2, 29), "Need NCCL 2.29+ for multisegment memory in CUDA graph"
     )
@@ -441,7 +431,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         self.assertEqual(static_output.sum().item(), expected_sum)
         torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_reduce_ops(self, devices):
         device_type = torch.device(devices[0]).type
@@ -504,7 +493,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
                     if self.rank == rt:
                         self.assertEqual(float_tensors_ref[0], float_tensors[0])
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_allgather_ops(self, devices):
         device_type = torch.device(devices[0]).type
@@ -542,7 +530,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         # Verification
         self.assertEqual(output_tensors, expected_output)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_allgather_base_ops(self, devices):
         device_type = torch.device(devices[0]).type
@@ -563,7 +550,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         # Verification
         self.assertEqual(torch.arange(self.world_size), output_t)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_allgather_base_basics(self, devices):
         device_type = torch.device(devices[0]).type
@@ -593,7 +579,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             # fails the check because the dtype is different
             allgather_base(output_t, tensor)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_gather_ops(self, devices):
         device_type = torch.device(devices[0]).type
@@ -633,7 +618,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             if rank == self.rank:
                 self.assertEqual(expected, output_ts)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_gather_stress(self, devices):
         device_type = torch.device(devices[0]).type
@@ -678,7 +662,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
                 if rank == self.rank:
                     self.assertEqual(output_ts[i], expected)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_gather_checks(self, devices):
         device_type = torch.device(devices[0]).type
@@ -717,7 +700,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             opts.rootRank = 0
             pg.gather([output_ts], [], opts)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_scatter_ops(self, devices):
         device_type = torch.device(devices[0]).type
@@ -755,7 +737,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             scatter(tensors, scatter_list, rank)
             self.assertEqual(expected, tensors)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_scatter_stress(self, devices):
         device_type = torch.device(devices[0]).type
@@ -802,7 +783,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
                 # Verification
                 self.assertEqual(tensors[i], expected)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_scatter_checks(self, devices):
         device_type = torch.device(devices[0]).type
@@ -847,7 +827,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             opts.rootRank = 0
             pg.scatter([], scatter_list, opts)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_reduce_scatter_base_basics(self, devices):
         device_type = torch.device(devices[0]).type
@@ -879,7 +858,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             # fails the check because the dtype is different
             reduce_scatter_base(output_t, tensor)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_reduce_scatter_v(self, devices):
         device_type = torch.device(devices[0]).type
@@ -893,7 +871,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         work.wait()
         self.assertEqual(expected, output)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_all_gather_v(self, devices):
         device_type = torch.device(devices[0]).type
@@ -907,7 +884,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         work.wait()
         self.assertEqual(expected, output_list)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_reduce_scatter_ops(self, devices):
         device_type = torch.device(devices[0]).type
@@ -1031,7 +1007,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
                 reduce_scatter(output_ref, tensor_lists_ref, c10d.ReduceOp.SUM)
                 self.assertEqual(output_ref, output)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_reduce_scatter_base_ops(self, devices):
         device_type = torch.device(devices[0]).type
@@ -1096,7 +1071,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         )
         torch.testing.assert_close(output_tensor, expected)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_barrier(self, devices):
         device_type = torch.device(devices[0]).type
@@ -1134,7 +1108,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
                     torch.tensor([(j + 1) * self.world_size]), tensors_list[i - 1][j]
                 )
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_send_recv(self, devices):
         device_type = torch.device(devices[0]).type
@@ -1150,7 +1123,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             dist.recv(recv_tensor, 0)
             self.assertEqual(send_tensor, recv_tensor)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_send_recv_complex(self, devices):
         device_type = torch.device(devices[0]).type
@@ -1166,7 +1138,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             dist.recv(recv_tensor, 0)
             self.assertEqual(send_tensor, recv_tensor)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_send_recv_object_list(self, devices):
         device_type = torch.device(devices[0]).type
@@ -1180,7 +1151,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             dist.recv_object_list(object_list, 0, device=device)
             self.assertEqual(object_list[0], 99)
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_tensor_register_hook(self, devices):
         device_type = torch.device(devices[0]).type
@@ -1206,7 +1176,6 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         # Unset env
         del os.environ["TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK"]
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @deviceCountAtLeast(2)
     def test_reduce_op_premul_sum(self, devices):
         device_type = torch.device(devices[0]).type
@@ -1351,7 +1320,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
 instantiate_device_type_tests(
     ProcessGroupNCCLOpTest,
     globals(),
-    except_for=["cpu"],
+    only_for=["cuda", "xpu"],
     allow_xpu=True,
 )
 

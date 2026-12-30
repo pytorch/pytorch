@@ -1,7 +1,8 @@
 # mypy: allow-untyped-defs
+import bisect
 import contextlib
 import functools
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any, overload, TypeVar
@@ -32,6 +33,7 @@ from torch._subclasses.functional_tensor import (
     FunctionalTensor,
 )
 from torch.fx.experimental.proxy_tensor import (
+    _DecompositionTable,
     _temp_remove_metadata_torch_function_mode,
     disable_proxy_modes_tracing,
     make_fx,
@@ -684,19 +686,21 @@ def unique_graph_id(proxy_mode, prefix):
     return unique_graph_name_with_root(proxy_mode.tracer.root, prefix)
 
 
-def unique_graph_name_with_root(
-    root: torch.fx.GraphModule, prefix: str
-) -> tuple[int, str]:
-    next_name = None
-    i = 0
-    # pyrefly: ignore [bad-assignment]
-    while not next_name:
-        candidate = f"{prefix}_{i}"
-        if hasattr(root, candidate):
-            i += 1
-        else:
-            next_name = candidate
-    return i, next_name
+def unique_graph_name_with_root(root: torch.nn.Module, prefix: str) -> tuple[int, str]:
+    """Returns a free index and name, not necessarily the smallest if there are gaps.
+
+    The name is not reserved: register it on root before asking for another one.
+    """
+    hi = 1
+    while hasattr(root, f"{prefix}_{hi}"):
+        hi *= 2
+    i = bisect.bisect_left(
+        range(hi),
+        True,
+        lo=hi // 2,
+        key=lambda idx: not hasattr(root, f"{prefix}_{idx}"),
+    )
+    return i, f"{prefix}_{i}"
 
 
 def _from_fun(t):
@@ -1550,7 +1554,7 @@ def materialize_as_graph(
     include_key_set: torch._C.DispatchKeySet | None = None,
     exclude_key_set: torch._C.DispatchKeySet | None = None,
     force_enable_grad=False,
-    subgraph_decomp_table: Mapping[OpOverload, Callable] | None = None,
+    subgraph_decomp_table: _DecompositionTable | None = None,
 ) -> torch.fx.GraphModule:
     if include_key_set is None:
         include_key_set = torch._C._dispatch_tls_local_include_set()
