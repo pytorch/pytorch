@@ -605,8 +605,8 @@ class ViewAndMutationMeta:
     )
 
     # Indexes of saved tensors which are donated buffer.
-    # Donated buffer means the tensor is not alias of any forward user input, forward user output,
-    # and backward output.
+    # Donated buffer means the tensor is not an alias of any forward user input,
+    # forward user output, backward output, or any other saved tensor.
     bw_donated_idxs: list[int] | None = None
 
     # Number of tokens used in backward, appended at the end of backward outputs.

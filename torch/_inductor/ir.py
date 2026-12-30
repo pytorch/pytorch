@@ -6398,11 +6398,11 @@ class InputBuffer(Buffer):
 
 class DonatedBuffer(InputBuffer):
     """
-    Represents a donated buffer which is a saved tensor that is not alias to any
-    fwd inputs, fwd user outputs, and bwd outputs. We generally cannot inplace
-    reuse the input tensor memory during backward since it might be used in another
-    function. However, donated buffer can be inplace reused during backward
-    to save memory.
+    Represents a donated buffer which is a saved tensor that is not an alias of
+    any fwd inputs, fwd user outputs, bwd outputs, or any other saved tensor. We
+    generally cannot inplace reuse the input tensor memory during backward since
+    it might be used in another function. However, donated buffer can be inplace
+    reused during backward to save memory.
     """
 
 

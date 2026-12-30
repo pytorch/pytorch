@@ -17,7 +17,7 @@ import operator
 import threading
 import time
 import traceback
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from typing import Any
@@ -805,43 +805,58 @@ def _aot_stage2c_make_inference_function(
     return compiled_fn
 
 
+def _get_fake_storage_ref(t: Tensor | None) -> StorageWeakRef | None:
+    # Only access storage if a tensor has storage (not sparse)
+    if t is not None and is_fake_tensor(t) and not is_sparse_any(t):
+        return StorageWeakRef(t.untyped_storage())
+    return None
+
+
 def collect_fw_donated_buffer_idxs(
     fw_ins: list[Tensor | None],
     user_fw_outs: list[Tensor | None],
     bw_outs: list[Tensor | None],
     saved_tensors: list[Tensor | None],
+    *,
+    allow_aliased_saved_tensors: bool = False,
 ) -> list[int]:
     """
     Checks if the saved tensors are donated buffers, which means a saved tensor is not
-    an alias of any tensors in fw_ins, user_fw_outs, and bw_outs.
+    an alias of any tensors in fw_ins, user_fw_outs, and bw_outs, and (unless
+    allow_aliased_saved_tensors is True) does not share storage with any other saved
+    tensor.
     """
-
-    storage_refs = set()
-
-    for t in itertools.chain(fw_ins, user_fw_outs, bw_outs):
-        # Only access storage if a tensor has storage (not sparse)
-        if t is not None and is_fake_tensor(t) and not is_sparse_any(t):
-            storage_refs.add(StorageWeakRef(t.untyped_storage()))
-
-    num_saved_tensor = len(saved_tensors)
-    donated_buffer_idxs = []
-    for i in range(num_saved_tensor):
-        t = saved_tensors[i]
-        if (
-            t is not None
-            and is_fake_tensor(t)
-            and not is_sparse_any(t)
-            and StorageWeakRef(t.untyped_storage()) not in storage_refs
-        ):
-            donated_buffer_idxs.append(i)
-
-    return donated_buffer_idxs
+    storage_refs = {
+        ref
+        for t in itertools.chain(fw_ins, user_fw_outs, bw_outs)
+        if (ref := _get_fake_storage_ref(t)) is not None
+    }
+    saved_refs = [_get_fake_storage_ref(t) for t in saved_tensors]
+    # Conservatively exclude any saved tensors that share an underlying storage
+    # rather than checking trace-time byte spans: bw_donated_idxs is computed before
+    # forward compilation / layout optimization, which can later restride saved
+    # activations. Keep allow_aliased_saved_tensors=True for saved_tensors_hooks
+    # filtering, where packing does not reuse storage in place.
+    saved_storage_counts: Counter[StorageWeakRef] | None = (
+        None
+        if allow_aliased_saved_tensors
+        else Counter(ref for ref in saved_refs if ref is not None)
+    )
+    return [
+        i
+        for i, ref in enumerate(saved_refs)
+        if ref is not None
+        and ref not in storage_refs
+        and (saved_storage_counts is None or saved_storage_counts[ref] == 1)
+    ]
 
 
 def collect_bw_donated_buffer_idxs(
     fw_module: torch.fx.GraphModule,
     bw_module: torch.fx.GraphModule,
     fw_metadata: ViewAndMutationMeta,
+    *,
+    allow_aliased_saved_tensors: bool = False,
 ) -> list[int]:
     """
     Collects backward donated buffer indexes from fw_module and bw_module.
@@ -889,6 +904,7 @@ def collect_bw_donated_buffer_idxs(
         user_fw_outs,
         bw_outs,
         saved_tensors,
+        allow_aliased_saved_tensors=allow_aliased_saved_tensors,
     )
 
     if fw_metadata.num_symints_saved_for_bw is None:
@@ -1774,10 +1790,14 @@ def maybe_inline_graph_saved_tensors_hooks(
                 and n.meta.get("saved_tensor_with_no_vc_check", False)
             ]
         )
+        # Packing hooks do not reuse storage in place, and the original storage
+        # can still be freed once all aliases are packed, so keep aliased saved
+        # intermediates eligible for hooks.
         bw_donated_idxs = collect_bw_donated_buffer_idxs(
             fw_module,
             bw_module,
             inner_meta,
+            allow_aliased_saved_tensors=True,
         )
         fw_donated_idxs = [
             i - inner_meta.num_symints_saved_for_bw for i in bw_donated_idxs
