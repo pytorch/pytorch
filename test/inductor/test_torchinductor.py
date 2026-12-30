@@ -22970,6 +22970,16 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             check_lowp=False,
         )
 
+    @parametrize(
+        "dtype",
+        [torch.bool, torch.uint8, torch.int8, torch.int16, torch.half, torch.bfloat16],
+    )
+    def test_unaligned_input_views(self, dtype):
+        x = torch.tensor([0, 1, 0, 2], device=self.device, dtype=dtype)[1:]
+        scale = torch.tensor([0, 2], device=self.device, dtype=dtype)[1]
+        op = torch.bitwise_and if dtype == torch.bool else torch.mul
+        self.assertEqual(torch.compile(op, fullgraph=True)(x, scale), op(x, scale))
+
     @parametrize("dtype", (torch.float16, torch.bfloat16))
     @parametrize("reduce", ("max", "min", "median", "nanmedian", "amax", "amin"))
     def test_lowp_extrema_backward(self, dtype, reduce):
