@@ -82,7 +82,7 @@ void PThreadPool::run(
 }
 
 PThreadPool* pthreadpool(size_t thread_count) {
-#if defined(WIN32)
+#if defined(_WIN32)
   // Keep the Windows singleton alive to avoid worker joins during DLL shutdown.
   static auto* const threadpool = new PThreadPool(thread_count);
   return threadpool;

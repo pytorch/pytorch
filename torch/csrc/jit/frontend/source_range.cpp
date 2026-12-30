@@ -11,7 +11,7 @@ namespace {
 
 // Literal text that every match of `pattern` starts with ("" if unknown).
 std::string literal_prefix(std::string_view pattern) {
-  constexpr std::string_view kMeta = "^$\\.*+?()[]{}|";
+  constexpr std::string_view kMeta = "^$\\.*+?()[]{}";
   if (pattern.find('|') != std::string_view::npos) {
     return "";
   }
@@ -137,7 +137,6 @@ size_t StringCordView::find_regex(
 
 StringCordView StringCordView::substr(size_t start, size_t size) const {
   std::vector<std::string_view> pieces;
-  std::vector<std::shared_ptr<std::string>> ownerships;
   if (start >= this->size()) {
     // out of bounds
     return StringCordView();
@@ -150,9 +149,9 @@ StringCordView StringCordView::substr(size_t start, size_t size) const {
 
   if (begin.line_ == end.line_) {
     // same line
-    pieces.push_back(pieces_[begin.line_].substr(begin.pos_, size));
+    pieces.push_back(pieces_.at(begin.line_).substr(begin.pos_, size));
   } else {
-    pieces.push_back(pieces_[begin.line_].substr(begin.pos_));
+    pieces.push_back(pieces_.at(begin.line_).substr(begin.pos_));
 
     size_t last_line = pieces_.size();
     if (end.has_next() && end.line_ < last_line) {
@@ -160,20 +159,14 @@ StringCordView StringCordView::substr(size_t start, size_t size) const {
       last_line = end.line_;
     }
     for (const auto i : c10::irange(begin.line_ + 1, last_line)) {
-      pieces.push_back(pieces_[i]);
+      pieces.push_back(pieces_.at(i));
     }
     if (end.has_next()) {
-      pieces.push_back(pieces_[end.line_].substr(0, end.pos_));
+      pieces.push_back(pieces_.at(end.line_).substr(0, end.pos_));
     }
   }
 
-  // share ownership
-  std::copy(
-      owned_strings_.begin(),
-      owned_strings_.end(),
-      std::back_inserter(ownerships));
-
-  return StringCordView(std::move(pieces), std::move(ownerships));
+  return StringCordView(std::move(pieces), owned_strings_);
 }
 
 bool StringCordView::operator==(const std::string& rhs) const {

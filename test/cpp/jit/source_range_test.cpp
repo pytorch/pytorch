@@ -45,13 +45,13 @@ TEST(SourceRangeTest, test_find_regex) {
 }
 
 TEST(SourceRangeTest, test_find_regex_matches_std_regex) {
-  const std::string text = "ab abb a.b aab hello world, hello_world ab+ x";
-  auto owned = std::make_shared<std::string>(text);
-  const std::string_view all(*owned);
+  const auto owned = std::make_shared<std::string>(
+      "ab abb a.b aab hello world, hello_world ab+ x");
+  const std::string_view text(*owned);
   const std::vector<StringCordView> views = {
-      StringCordView({all}, {owned}),
+      StringCordView({text}, {owned}),
       StringCordView(
-          {all.substr(0, 7), all.substr(7, 20), all.substr(27)}, {owned})};
+          {text.substr(0, 7), text.substr(7, 20), text.substr(27)}, {owned})};
   for (const char* pattern :
        {"ab*",
         "ab?",
@@ -71,16 +71,13 @@ TEST(SourceRangeTest, test_find_regex_matches_std_regex) {
         "\\bworld",
         "zzz",
         ""}) {
+    const std::regex re(pattern);
     for (const size_t start : c10::irange(text.size() + 1)) {
       std::cmatch expected;
       const auto flags = start > 0 ? std::regex_constants::match_prev_avail
                                    : std::regex_constants::match_default;
       const bool found = std::regex_search(
-          text.data() + start,
-          text.data() + text.size(),
-          expected,
-          std::regex(pattern),
-          flags);
+          text.data() + start, text.data() + text.size(), expected, re, flags);
       for (const auto& view : views) {
         size_t length = 0;
         const size_t pos = view.find_regex(pattern, start, &length);

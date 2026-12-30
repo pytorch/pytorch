@@ -192,6 +192,21 @@ class TestMultiGPUDevice(TestCase):
         self._test_copy_sync_current_stream(device_type, x0, x2)
 
     @deviceCountAtLeast(2)
+    def test_empty_on_current_device(self, devices):
+        # Inductor allocates every buffer through these bindings.
+        from torch._C._dynamo import guards
+
+        device_type = torch.device(devices[0]).type
+        device_module = torch.get_device_module(device_type)
+        empty_strided = getattr(guards, f"_empty_strided_{device_type}")
+        prev = device_module.current_device()
+        target = (prev + 1) % device_module.device_count()
+        with device_module.device(target):
+            t = empty_strided((2, 3), (3, 1), torch.float32)
+        self.assertEqual(t.device, torch.device(device_type, target))
+        self.assertEqual(device_module.current_device(), prev)
+
+    @deviceCountAtLeast(2)
     def test_cat_autogpu(self, devices):
         x = torch.randn(4, 4).to(devices[1])
         y = torch.randn(4, 4).to(devices[1])
@@ -1245,10 +1260,10 @@ t2.start()
         device_module.set_device(devices[0])
         g = _get_graph_by_device(devices[0])
         with device_module.device(devices[1]):
-            # Capture on an explicit stream of this device. The default capture stream
-            # is a process-wide singleton that may already belong to device 0, which
-            # would move the capture (and so capture_dev_) off this device and leave
-            # the assert below testing nothing.
+            # Capture on an explicit stream of this device. On XPU the default capture
+            # stream is a process-wide singleton that may already belong to device 0,
+            # which would move the capture (and so capture_dev_) off this device and
+            # leave the assert below testing nothing.
             s = device_module.Stream()
             a = torch.full((8,), 1, device=devices[1])
             b = a + 1  # warm up before capture
@@ -1339,6 +1354,23 @@ class TestMultiGPUCudaOnly(TestCase):
 
         with self.assertRaisesRegex(ValueError, "Expected a cuda device, but got: cpu"):
             torch.cuda.default_stream(torch.device("cpu"))
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(not TEST_MULTIGPU, "detected only one GPU")
+    def test_graph_default_capture_stream_per_device(self):
+        # The process-wide default capture stream is on at most one of these devices.
+        for dev in ("cuda:0", "cuda:1"):
+            with torch.cuda.device(dev):
+                x = torch.zeros(4, device=dev)
+                y = x + 1  # warm up
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    y = x + 1
+                x.fill_(1)
+                g.replay()
+                self.assertEqual(y, torch.full_like(y, 2))
 
     @unittest.skipIf(not TEST_MULTIGPU, "multi-GPU not supported")
     def test_tensor_device(self):

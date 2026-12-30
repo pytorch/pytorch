@@ -25,7 +25,6 @@ import copy
 import functools
 import inspect
 import itertools
-import linecache
 import logging
 import operator
 import re
@@ -48,9 +47,7 @@ from typing import (
     Optional,
     TYPE_CHECKING,
     TypedDict,
-    Union,
 )
-from typing_extensions import ParamSpec, TypeVar
 
 import sympy
 
@@ -67,11 +64,12 @@ from torch._guards import (
     CompileContext,
     CompileId,
     GlobalContextCheckpointState,
+    Guard,
+    ReconstructionStatus,
     Source,
     tracing,
     TracingContext,
 )
-from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._subclasses.fake_tensor import (
     CppFakeTensorMode,
@@ -86,20 +84,18 @@ from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.symbolic_shapes import (
     free_symbols,
     guard_scalar,
-    is_symbolic,
     ShapeEnv,
     Specialization,
-    uninteresting_files,
 )
 from torch.fx.node import Target
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from . import config, exc, logging as torchdynamo_logging, variables
-from ._pt2_compliant_ops import check_pt2_compliant_op
-from ._source_range_format import get_instruction_source_311
+from ._subgraph_tracer import SubgraphTracer
+from ._symbol_binding import LazyProxy
 from .backends.registry import CompiledFn, CompilerFn
+from .bytecode_analysis import livevars_analysis
 from .bytecode_transformation import (
     create_binary_slice,
     create_binary_subscr,
@@ -114,7 +110,6 @@ from .bytecode_transformation import (
     make_compiled_fn_name,
     unique_id_unbound_in,
 )
-from .code_context import code_context
 from .codegen import PyCodegen
 from .current_scope_id import enter_new_scope
 from .device_interface import get_interface_for_device
@@ -134,9 +129,11 @@ from .graph_id_filter import (
 from .graph_region_tracker import GraphRegionTracker
 from .guards import GuardBuilder, install_guard
 from .mutation_guard import is_dynamic_nn_module
+from .resume_execution import ContinueExecutionCache
 from .side_effects import (
     AttributeMutationExisting,
     AttributeMutationNew,
+    GeneratorReconstructionMode,
     SideEffects,
     ValueMutationExisting,
 )
@@ -149,19 +146,16 @@ from .source import (
     GetItemSource,
     GlobalStateSource,
     is_constant_source,
-    is_from_local_source,
     LocalSource,
     NumpyTensorSource,
     ParamBufferSource,
     ShapeEnvSource,
     SyntheticLocalSource,
-    TensorProperty,
-    TensorPropertySource,
+    TempLocalSource,
 )
 from .utils import (
     _extract_tensor_dict,
     _get_cudagraph_override,
-    bytecode_tracing_timed,
     checkpoint_params,
     CleanupHook,
     clone_inputs,
@@ -177,7 +171,6 @@ from .utils import (
     increment_op_count,
     istype,
     lazy_format_graph_code,
-    LazyString,
     nn_module_proxy,
     same,
     set_example_value,
@@ -206,16 +199,17 @@ from .variables.user_defined import RandomCallOnSource, UserDefinedDictVariable
 if TYPE_CHECKING:
     from torch._dynamo.dynamo_profiler import DynamoProfilerState
     from torch._dynamo.package import CompilePackage
-    from torch._dynamo.symbolic_convert import InstructionTranslatorBase
+    from torch._dynamo.symbolic_convert import (
+        InstructionTranslatorBase,
+        SpeculationEntry,
+    )
     from torch._dynamo.variables.functions import LocalGeneratorObjectVariable
     from torch._inductor import _CudagraphAnnotation
-    from torch.multiprocessing.reductions import StorageWeakRef
 
 log = logging.getLogger(__name__)
 graph_tabular_log = torch._logging.getArtifactLogger(__name__, "graph")
 graph_code_log = torch._logging.getArtifactLogger(__name__, "graph_code")
 graph_sizes_log = torch._logging.getArtifactLogger(__name__, "graph_sizes")
-trace_call_log = torch._logging.getArtifactLogger(__name__, "trace_call")
 
 RootGuardManager = guards.RootGuardManager
 
@@ -281,19 +275,6 @@ def _wrap_with_inductor_config(
     wrapped.__name__ = getattr(compiler_fn, "__name__", "<wrapped>")
     wrapped.__wrapped__ = compiler_fn  # type: ignore[attr-defined]
     return wrapped
-
-
-@dataclass(frozen=True)
-class AliasingInfo:
-    has_aliasing: bool
-    msg: str
-
-
-@dataclass(frozen=True)
-class MutationInfo:
-    has_mutation: bool
-    msg: str
-    mutated_input_indices: tuple[int, ...] = ()
 
 
 def collect_reachable_grad_fns(
@@ -529,6 +510,32 @@ class OutputGraphGuardsState:
         )
 
 
+def _is_nested_resume_call(tx: "InstructionTranslatorBase") -> bool:
+    if tx.current_instruction.opname != "CALL_FUNCTION_EX":
+        return False
+    meta = ContinueExecutionCache.generated_code_metadata.get(tx.f_code)
+    return (
+        meta is not None
+        and meta.nested_resume_call_offset is not None
+        and meta.nested_resume_call_offset == tx.current_instruction.offset
+    )
+
+
+def _failed_lazy_input(
+    value: VariableTracker, inputs: dict[Source, exc.InputRealizationFailure]
+) -> exc.InputRealizationFailure | None:
+    if (
+        type(value) is variables.LazyVariableTracker
+        and not value.is_realized()
+        and value.source is not None
+        and value.mutation_type is None
+    ):
+        failure = inputs.get(value.source)
+        if failure is not None and value.peek_value() is failure.value:
+            return failure
+    return None
+
+
 @dataclass
 class StackLocalsMetadata:
     """
@@ -730,6 +737,8 @@ class OutputGraph(OutputGraphCommon):
     the root InstructionTranslator's OutputGraph.
     """
 
+    reconstruction_guards: frozenset[Guard] = frozenset()
+
     side_effects: SideEffects
 
     def __init__(
@@ -766,6 +775,9 @@ class OutputGraph(OutputGraphCommon):
             _aotautograd_guards=[],
             compile_on_one_rank=torch.fx.experimental.proxy_tensor._coor_enabled(),
         )
+        # Generator reconstruction is a frame-wide dynamic scope. Keep it on
+        # OutputGraph so nested higher-order-op tracers observe the same mode.
+        self.generator_reconstruction_mode = GeneratorReconstructionMode.OFF
         self.tracers = [SubgraphTracer(self, is_export=export)]
         # Map from graph input's `Source` to its `VariableTracker` to
         # de-duplicate graph inputs by source and reuse the tracker
@@ -808,7 +820,14 @@ class OutputGraph(OutputGraphCommon):
             self.cudagraph_annotation = _CGA(fwd=_override[0], bwd=_override[1])
 
         self.region_tracker = GraphRegionTracker()
+        # Read once: config attribute access is slow, and this is checked for every node.
+        self.track_nodes_for_deduplication: bool = (
+            config.use_graph_deduplication or config.track_nodes_for_deduplication
+        )
         self._emit_debugger_breakpoint: bool = False
+        self._failed_reconstruction: weakref.ReferenceType[exc.Unsupported] | None = (
+            None
+        )
         self._shallow_copy_placeholder_snapshots: dict[torch.fx.Node, torch.Tensor] = {}
 
         # tracked_fakes says where any tensor that was wrapped to fake came
@@ -1686,7 +1705,7 @@ class OutputGraph(OutputGraphCommon):
         return self.current_tracer.real_value_cache
 
     @property
-    def bound_symbols(self) -> dict[sympy.Symbol, Union[torch.fx.Proxy, "LazyProxy"]]:
+    def bound_symbols(self) -> dict[sympy.Symbol, torch.fx.Proxy | LazyProxy]:
         return self.current_tracer.bound_symbols
 
     # If you are here, and you're looking for create_graph_input,
@@ -2189,7 +2208,11 @@ class OutputGraph(OutputGraphCommon):
         return alias_insts, overridden_sources
 
     def _get_stack_values_to_restore(
-        self, tx: "InstructionTranslatorBase", stack_pops: int
+        self,
+        tx: "InstructionTranslatorBase",
+        stack_pops: int,
+        eager_resume_args: VariableTracker | None = None,
+        keep_lazy: dict[int, tuple[Any, Any]] | None = None,
     ) -> tuple[list[VariableTracker], StackLocalsMetadata]:
         """
         Gets the stack + locals values belonging to tx that need to be restored.
@@ -2222,7 +2245,9 @@ class OutputGraph(OutputGraphCommon):
             # Allow lazy constants through for values being returned (top of stack)
             allow_lazy_constant = len(tx.stack) - i <= stack_pops
             variables.LazyVariableTracker.realize_all(
-                value, allow_lazy_constant=allow_lazy_constant
+                value,
+                keep_lazy if value is eager_resume_args else None,
+                allow_lazy_constant=allow_lazy_constant,
             )
             # Do not allow non-stack WithExitFunctionVariable reconstructions
             if not isinstance(value, variables.WithExitFunctionVariable):
@@ -2305,6 +2330,32 @@ class OutputGraph(OutputGraphCommon):
 
         return stack_values, meta
 
+    def _eager_resume_args(
+        self, tx: "InstructionTranslatorBase", stack_pops: int
+    ) -> tuple[VariableTracker | None, dict[int, tuple[Any, Any]] | None]:
+        inputs = tx.speculation_log.reconstruction_inputs
+        args_depth = 2 if sys.version_info >= (3, 14) else 1
+        if (
+            tx is self.root_tx
+            and stack_pops >= args_depth
+            and inputs
+            and _is_nested_resume_call(tx)
+        ):
+            args = tx.stack[-args_depth]
+            if type(args) is variables.ListVariable and args.source is None:
+                keep_lazy: dict[int, tuple[Any, Any]] = {}
+                # The first two arguments hold the rest of the resume chain.
+                for arg in args.items[2:]:
+                    failure = _failed_lazy_input(arg, inputs)
+                    if failure is not None:
+                        keep_lazy[id(arg)] = (arg, arg)
+                        self.reconstruction_guards = self.reconstruction_guards.union(
+                            failure.guards
+                        )
+                if keep_lazy:
+                    return args, keep_lazy
+        return None, None
+
     def compile_subgraph(
         self,
         tx: "InstructionTranslatorBase",
@@ -2329,6 +2380,8 @@ class OutputGraph(OutputGraphCommon):
         if self.root_tx is None:
             raise AssertionError("root_tx must not be None")
 
+        self._failed_reconstruction = None
+
         # Finalize shapes_spec wiring: errors if any spec assumption/derived
         # check still has unbound IntVar dependencies (i.e. an IntVar
         # appears in an expression but never as a bare-IntVar input slot).
@@ -2349,6 +2402,7 @@ class OutputGraph(OutputGraphCommon):
 
         self.compile_subgraph_reason = reason
         self.should_exit = True
+        eager_resume_args, keep_lazy = self._eager_resume_args(tx, stack_pops)
 
         log.debug("COMPILING GRAPH due to %s", reason)
 
@@ -2383,9 +2437,22 @@ class OutputGraph(OutputGraphCommon):
                     "all blocks in cur_tx.block_stack must be restorable"
                 )
 
-            stack_values, meta = self._get_stack_values_to_restore(
-                cur_tx, stack_pops if cur_tx is tx else 0
-            )
+            try:
+                stack_values, meta = self._get_stack_values_to_restore(
+                    cur_tx,
+                    stack_pops if cur_tx is tx else 0,
+                    eager_resume_args,
+                    keep_lazy,
+                )
+            except exc.Unsupported as error:
+                if error.input_realization_failure is not None:
+                    self.record_reconstruction_failure(
+                        tx,
+                        error,
+                        graph_break=reason.graph_break,
+                        input_failure_only=True,
+                    )
+                raise
             all_stack_values.append(stack_values)
             all_stack_locals_metas.append(meta)
 
@@ -2548,6 +2615,7 @@ class OutputGraph(OutputGraphCommon):
                 root,
                 graph_output_var,
                 overridden_sources=overridden_sources,
+                eager_resume_args=eager_resume_args,
             )
             self.codegen_suffix(tx, stack_values_flat, pass1, False)
 
@@ -2571,6 +2639,7 @@ class OutputGraph(OutputGraphCommon):
                 graph_output_var,
                 tempvars=tempvars,
                 overridden_sources=overridden_sources,
+                eager_resume_args=eager_resume_args,
             )
             self.codegen_suffix(tx, stack_values_flat, pass2, True)
 
@@ -2800,6 +2869,8 @@ class OutputGraph(OutputGraphCommon):
             self.side_effects.prune_dead_object_new(tx)
         self.raise_pending_event_record_violations_if_escaping(tx, all_stack_values)
 
+        if self.reconstruction_guards:
+            install_guard(*self.reconstruction_guards)
         return all_stack_locals_metas
 
     def codegen_cells(self, tx: "InstructionTranslatorBase", cg: PyCodegen) -> None:
@@ -2840,38 +2911,295 @@ class OutputGraph(OutputGraphCommon):
         cg: PyCodegen,
         log_side_effects: bool,
     ) -> None:
-        # NOTE: `codegen_save_tempvars` must run first to update `source` fields
-        # for variables with `AttributeMutationNew`, as they don't implement
-        # `reconstruct` themselves.
-        self.side_effects.codegen_save_tempvars(cg)
-        if self.backward_state:
-            if self.export:
-                raise AssertionError("backward_state is not supported in export mode")
-            for name, val in self.backward_state.items():
-                cg(val)
-                if self.backward_state_var is None:
+        try:
+            # NOTE: `codegen_save_tempvars` must run first to update `source` fields
+            # for variables with `AttributeMutationNew`, as they don't implement
+            # `reconstruct` themselves.
+            self.side_effects.codegen_save_tempvars(cg)
+            if self.backward_state:
+                if self.export:
                     raise AssertionError(
-                        "backward_state_var must not be None when backward_state is set"
+                        "backward_state is not supported in export mode"
                     )
-                cg.append_output(cg.create_load(self.backward_state_var))
-                cg.store_attr(name)
-        if config.replay_side_effects:
-            self.side_effects.codegen_hooks(cg)
+                for name, val in self.backward_state.items():
+                    cg(val)
+                    if self.backward_state_var is None:
+                        raise AssertionError(
+                            "backward_state_var must not be None when backward_state is set"
+                        )
+                    cg.append_output(cg.create_load(self.backward_state_var))
+                    cg.store_attr(name)
+            if config.replay_side_effects:
+                self.side_effects.codegen_hooks(cg)
 
-        # TODO get debug_locals working for nested graph breaks
-        # Return variables used for logging at the end
-        for debug_var, args in tx.debug_locals:
-            cg.add_push_null(lambda: cg(debug_var))
-            for arg in args:
-                cg(arg)
-            cg.extend_output(create_call_function(len(args), False))
-            cg.extend_output([create_instruction("POP_TOP")])
+            # TODO get debug_locals working for nested graph breaks
+            # Return variables used for logging at the end
+            for debug_var, args in tx.debug_locals:
+                cg.add_push_null(lambda: cg(debug_var))
+                for arg in args:
+                    cg(arg)
+                cg.extend_output(create_call_function(len(args), False))
+                cg.extend_output([create_instruction("POP_TOP")])
 
-        # codegen cells before we apply side effects
-        self.codegen_cells(tx, cg)
+            # codegen cells before we apply side effects
+            self.codegen_cells(tx, cg)
 
-        cg.restore_stack(stack_values, value_from_source=not tx.export)
-        self.side_effects.codegen_update_mutated(cg, log_side_effects)
+            cg.restore_stack(stack_values, value_from_source=not tx.export)
+            self.side_effects.codegen_update_mutated(cg, log_side_effects)
+        except exc.Unsupported as error:
+            self.record_reconstruction_failure(
+                tx, error, graph_break=self.compile_subgraph_reason.graph_break
+            )
+            raise
+
+    def _validated_input_failure(
+        self, error: exc.Unsupported
+    ) -> exc.InputRealizationFailure | None:
+        failure = error.input_realization_failure
+        if (
+            failure is None
+            # Packaged guards need a meta snapshot of the guarded input.
+            or self.package is not None
+            or config.generate_pycode
+            or self.root_tx.f_code not in ContinueExecutionCache.generated_code_metadata
+        ):
+            return None
+
+        source = failure.source
+        if type(source) is LocalSource and source.is_input:
+            if self.local_scope.get(source.local_name) is failure.value:
+                return failure
+        elif (
+            type(source) is GetItemSource
+            and type(source.index) is int
+            and type(source.base) is GetItemSource
+            and type(source.base.index) is int
+            and type(source.base.base) is LocalSource
+            and source.base.base.is_input
+            and source.base.base.local_name == "__nested_frame_values"
+        ):
+            frames = self.local_scope.get("__nested_frame_values")
+            if type(frames) is list:
+                try:
+                    frame = frames[source.base.index]
+                    if type(frame) is list and frame[source.index] is failure.value:
+                        return failure
+                except IndexError:
+                    pass
+        return None
+
+    def record_reconstruction_failure(
+        self,
+        tx: "InstructionTranslatorBase",
+        error: exc.Unsupported,
+        *,
+        graph_break: bool,
+        input_failure_only: bool = False,
+    ) -> bool:
+        if (
+            not config.nested_graph_breaks
+            or tx.parent is None
+            or not graph_break
+            or error.skip_frame
+            or tx.one_graph
+            or tx.error_on_graph_break
+        ):
+            return False
+        failed_input = self._validated_input_failure(error)
+        if input_failure_only and failed_input is None:
+            return False
+        self._failed_reconstruction = weakref.ref(error)
+        inputs: dict[Source, exc.InputRealizationFailure] | None = (
+            tx.speculation_log.reconstruction_inputs
+        )
+        if inputs is None or (
+            failed_input is not None and failed_input.source not in inputs
+        ):
+            if inputs is None:
+                inputs = {}
+                tx.speculation_log.reconstruction_inputs = inputs
+            if failed_input is not None:
+                inputs[failed_input.source] = failed_input
+            error.remove_from_stats()
+            raise exc.SpeculationRestartAnalysis(
+                restart_reason="collecting reconstructible graph-break checkpoints"
+            )
+        return True
+
+    def checkpoint_reconstruction(
+        self, tx: "InstructionTranslatorBase", entry: "SpeculationEntry"
+    ) -> None:
+        # Stack values need variable trackers even when their sources can emit
+        # bytecode. The generated eager call's own arguments can be forwarded.
+        inputs = tx.speculation_log.reconstruction_inputs
+        current = tx
+        while inputs and current is not None:
+            for value in current.stack:
+                failure = _failed_lazy_input(value, inputs)
+                if failure is not None:
+                    tx.reconstruction_checkpoints[id(entry)] = (
+                        entry,
+                        ReconstructionStatus.IMPOSSIBLE,
+                        failure.guards,
+                    )
+                    return
+            current = current.parent
+        tx.reconstruction_checkpoints[id(entry)] = (
+            entry,
+            self.can_reconstruct_continuation(tx),
+            (),
+        )
+
+    def can_reconstruct_continuation(
+        self, tx: "InstructionTranslatorBase"
+    ) -> ReconstructionStatus:
+        """Inspect the current continuation without pruning or realizing its values."""
+        if self.local_generators:
+            return ReconstructionStatus.UNKNOWN
+        # Continuation codegen supplies graph outputs before restoring these values.
+        cg = PyCodegen(self.root_tx, reconstruction_graph_outputs=True)
+        values: list[VariableTracker] = []
+        cells: set[VariableTracker] = set()
+        result = ReconstructionStatus.PROVEN
+        current = tx
+        while current is not None:
+            if (
+                current.block_stack
+                or current.active_generic_context_managers
+                or current.debug_locals
+                or current.exn_vt_stack
+                or current.export
+            ):
+                return ReconstructionStatus.UNKNOWN
+            reads = livevars_analysis(current.instructions, current.current_instruction)
+            reads = {
+                r.replace(".", "implicit") if r.startswith(".") else r for r in reads
+            }
+            cell_names = current.cellvars() + current.freevars()
+            values.extend(current.stack)
+            for name, value in current.symbolic_locals.items():
+                if name not in reads or name in cell_names:
+                    continue
+                if (
+                    current is self.root_tx
+                    and type(value.source) is LocalSource
+                    and value.source.local_name == name
+                ):
+                    continue
+                values.append(value)
+            for name in cell_names:
+                cell = current.symbolic_locals.get(name)
+                if not type.__instancecheck__(variables.CellVariable, cell):
+                    cell = current.symbolic_cellvars.get(name)
+                if cell is None:
+                    result = ReconstructionStatus.UNKNOWN
+                    continue
+                cells.add(cell)
+                if current is not self.root_tx:
+                    values.append(cell)
+            current = current.parent
+
+        if (
+            self.backward_state
+            or self.side_effects.tensor_hooks
+            or self.side_effects.save_for_backward
+        ):
+            result = ReconstructionStatus.UNKNOWN
+        for value in values:
+            status = cg.can_reconstruct(value)
+            if status is ReconstructionStatus.IMPOSSIBLE:
+                return ReconstructionStatus.IMPOSSIBLE
+            if status is ReconstructionStatus.UNKNOWN:
+                result = ReconstructionStatus.UNKNOWN
+        for var in self.side_effects._get_modified_vars():
+            if isinstance(var.mutation_type, AttributeMutationNew):
+                if (
+                    type(var) is variables.TensorVariable
+                    and var.class_type is torch.Tensor
+                    and not self.side_effects.store_attr_mutations.get(var)
+                    and cg.can_reconstruct(var, allow_cache=False)
+                    is ReconstructionStatus.PROVEN
+                ):
+                    continue
+                # Codegen can prune new objects or assign their reconstruction sources.
+                result = ReconstructionStatus.UNKNOWN
+                continue
+            # New objects are handled above because codegen_save_tempvars can
+            # assign them a TempLocalSource before mutation replay.
+            if not config.replay_side_effects and not isinstance(
+                var.source, TempLocalSource
+            ):
+                continue
+            if type(var) in (variables.ListVariable, variables.ConstDictVariable):
+                status = cg.can_reconstruct(var, allow_cache=False)
+                if status is ReconstructionStatus.IMPOSSIBLE:
+                    return ReconstructionStatus.IMPOSSIBLE
+                if status is ReconstructionStatus.UNKNOWN or var.source is None:
+                    result = ReconstructionStatus.UNKNOWN
+                elif cg.can_reconstruct(var.source) is not ReconstructionStatus.PROVEN:
+                    result = ReconstructionStatus.UNKNOWN
+            elif type(var) is variables.CellVariable and (
+                var.source is not None or var in cells
+            ):
+                if (
+                    var.source is None
+                    or cg.can_reconstruct(var.source) is not ReconstructionStatus.PROVEN
+                ):
+                    result = ReconstructionStatus.UNKNOWN
+                contents = self.side_effects.store_attr_mutations.get(var, {}).get(
+                    "cell_contents"
+                )
+                if (
+                    contents is not None
+                    and type(contents) is not variables.DeletedVariable
+                ):
+                    status = cg.can_reconstruct(contents)
+                    if status is ReconstructionStatus.IMPOSSIBLE:
+                        return ReconstructionStatus.IMPOSSIBLE
+                    if status is ReconstructionStatus.UNKNOWN:
+                        result = ReconstructionStatus.UNKNOWN
+            else:
+                result = ReconstructionStatus.UNKNOWN
+        return result
+
+    def should_reject_reconstruction_checkpoint(
+        self,
+        tx: "InstructionTranslatorBase",
+        entry: "SpeculationEntry",
+        error: BaseException,
+    ) -> bool:
+        if (
+            not isinstance(error, exc.Unsupported)
+            or error.skip_frame
+            or tx.one_graph
+            or tx.error_on_graph_break
+            or tx.output is not self
+        ):
+            return False
+        failure = self._failed_reconstruction
+        if failure is None or error is not failure():
+            failed_input = error.input_realization_failure
+            if (
+                failed_input is None
+                or type(failed_input.source) is not GetItemSource
+                or not _is_nested_resume_call(self.root_tx)
+                or not self.record_reconstruction_failure(
+                    tx, error, graph_break=True, input_failure_only=True
+                )
+            ):
+                return False
+        checkpoint = tx.reconstruction_checkpoints.get(id(entry))
+        if (
+            checkpoint is not None
+            and checkpoint[0] is entry
+            and checkpoint[1] is ReconstructionStatus.IMPOSSIBLE
+        ):
+            if checkpoint[2]:
+                self.reconstruction_guards = self.reconstruction_guards.union(
+                    checkpoint[2]
+                )
+            return True
+        return False
 
     def cleanup_graph(self) -> None:
         """
@@ -3147,7 +3475,7 @@ class OutputGraph(OutputGraphCommon):
         is enabled, otherwise None.
         """
         with torch._guards.TracingContext.clear_frame():
-            from .decorators import disable
+            from .eval_frame import _disable_compiled_graph
 
             if not self.should_exit:
                 raise AssertionError(
@@ -3183,7 +3511,7 @@ class OutputGraph(OutputGraphCommon):
             sub_gms = self.dedup_pass()
             root.add_nn_modules(sub_gms)  # type: ignore[arg-type]
 
-            self.current_tracer._maybe_preserve_original_meta(tx, output_node)
+            self.current_tracer.node_metadata.copy_original_meta(tx, output_node)
             if not config.do_not_emit_runtime_asserts:
                 # There is a rare scenario where codegen_suffix adds a new entry
                 # to self.nn_modules while `root` knows only about the
@@ -3192,8 +3520,7 @@ class OutputGraph(OutputGraphCommon):
                 # are out of sync. This only happens for `get_attr` nodes, so
                 # here we clean up the get_attr nodes that are unused.
                 with dynamo_timed("insert_deferred_runtime_asserts"):
-                    for attr in dir(root):
-                        subgraph = getattr(root, attr)
+                    for _, subgraph in sorted(root._modules.items()):
                         if isinstance(subgraph, fx.GraphModule):
                             insert_deferred_runtime_asserts(
                                 subgraph,
@@ -3203,7 +3530,7 @@ class OutputGraph(OutputGraphCommon):
                             )
                     self.remove_unused_get_attr_nodes()
                     insert_deferred_runtime_asserts(
-                        fx.GraphModule(root, self.graph),
+                        _make_graph_module(root, self.graph),
                         self.shape_env,
                         name,
                         export=self.export,
@@ -3404,7 +3731,7 @@ class OutputGraph(OutputGraphCommon):
 
                 compiled_fn = _tf_subclass_disabled_wrapper
 
-            compiled_fn = disable(
+            compiled_fn = _disable_compiled_graph(
                 compiled_fn, reason="do not trace Dynamo-compiled graph"
             )
 
@@ -3420,7 +3747,7 @@ class OutputGraph(OutputGraphCommon):
                     check_fn_source = inspect.getsource(specialization.check_fn).strip()
                     # Required because the LABDA_GUARD API requires a root guard manager
                     unused_root_guard_manager = RootGuardManager()
-                    check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]
+                    check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]  # noqa: LAMBDA_GUARD
                         unused_root_guard_manager,
                         specialization.check_fn,
                         [check_fn_source],
@@ -3947,6 +4274,12 @@ class OutputGraph(OutputGraphCommon):
         # There is a reference cycle between tracer and OutputGraph, causing
         # some of the tensor objects to be held alive for longer than necessary.
         self.root_tx = None  # type: ignore[assignment]
+        self._failed_reconstruction = None
+        # A generator left suspended by a failed frame keeps its tracer's .parent
+        # pointing at the frame's tracer, a cycle that holds the frame's inputs
+        # until a full GC. Unlink it so they are freed by refcount.
+        for gen in self.local_generators:
+            gen.inline_tracer.parent = None  # type: ignore[assignment]
         self.local_generators.clear()
         self.nn_modules.clear()
         self.used_inlined_inbuilt_modules_names.clear()
@@ -4099,1106 +4432,3 @@ class DynamoTracerOutput:
 
 
 _compile_id_counter = itertools.count()
-
-P = ParamSpec("P")
-R = TypeVar("R")
-
-
-class LazyProxy:
-    def __init__(
-        self,
-        tracer: "SubgraphTracer",
-        fn: Callable[P, R],
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> None:
-        self.tracer = tracer
-        # pyrefly: ignore [invalid-type-var]
-        self.fn = fn
-        self.args = args
-        self.kwargs = kwargs
-
-    def __call__(self) -> Any:
-        return self.fn(*self.args, **self.kwargs)
-
-
-class SubgraphTracer(fx.Tracer):
-    """
-    Holds an FX graph that is being traced. OutputGraph owns a SubgraphTracer
-    and the separation of responsibilities is that SubgraphTracer is
-    responsible for building the graph while OutputGraph is responsible for
-    compiling and executing the graph.
-    """
-
-    def __init__(
-        self,
-        output_graph: "OutputGraph",
-        parent: Optional["SubgraphTracer"] = None,
-        is_export: bool = False,
-        source_target: Target | None = None,
-        description: str | None = None,
-    ) -> None:
-        super().__init__()
-        self.output_graph = weakref.proxy(output_graph)
-        self.graph = torch.fx.Graph()
-
-        # See note [Export inputs must be explicitly passed in]
-        self.is_export = is_export
-        # Map from graph input name to its placeholder proxy object, where the
-        # map's keys give all current placeholder node names and can be used to
-        # create unique node names
-        self.input_name_to_proxy: dict[str, fx.Proxy] = {}
-        # Node => computed real value (see utils.get_real_value)
-        self.real_value_cache: dict[fx.Node, torch.Tensor] = {}
-        # [device-as-parameter] the single coor::current_device_index observation
-        # for this tracer, mirroring _current_device_edge's node cache. Per-tracer
-        # rather than per-graph: a HOP gives each subgraph its own tracer, and a
-        # proxy belonging to a sibling cannot be lifted into this one.
-        self.coor_current_device_index_var: VariableTracker | None = None
-
-        # SubgraphTracers can be nested. See NOTE [HigherOrderOperator tracing design]
-        self.parent = parent
-        self.source_target = source_target
-        self.description = description
-        # A dict mapping previously free variables (Proxy objects)
-        # to new Proxy objects that wrap inputs to this subgraph.
-        #
-        # This dict maps proxies in outer graphs to placeholders in current graph.
-        # It serves two purposes:
-        # - Proxies are associated with VariableTrackers. If we see
-        # the same VariableTracker twice (and it is a free variable),
-        # then we want to use the same Proxy in the current subgraph to
-        # record the tracing.
-        # - If we are tracing a HigherOrderOperator's body_fn, then we
-        # need to keep track of what free variables were lifted so we can
-        # rewrite the HigherOrderOperator call using the traced body_fn.
-        # Dicts maintain the order of args for the HigherOrderOperator call.
-        self.lifted_freevars: dict[fx.Proxy, fx.Proxy] = {}
-
-        # map basic symbols (unbacked and unbacked) to their bound proxies.
-        # There are only two cases where bound_symbols will be recorded:
-        # 1. when we create_graph_input for a backed SymInt that's basic symbol
-        # 2. when we track_produced_symints for intermediate results
-        # bound_symbols always map the symbol to the proxy whose
-        # tracer is the current tracer that's readily accessible in current tracer's graph.
-        self.bound_symbols: dict[sympy.Symbol, torch.fx.Proxy | LazyProxy] = {}
-
-        # Maps _DynamicScalar object ids to allocated SymInt nodes, for symbol reuse
-        self.dynamic_scalar_nodes: dict[int, torch.SymInt] = {}
-
-        self.prev_inst = None
-        self.stack_trace_cache: dict[tuple[tuple[object, ...], ...], str] = {}
-        # True if we want to allow externally visible side-effects (doesn't throw error on their existence)
-        # during this tracer's tracing. This is currently only used by experimental AC out-of-tree
-        # via torch._dynamo.utils._disable_side_effect_safety_checks_for_current_subtracer.
-        # Note: Externally visible side-effects are allowed if this flag OR the above flag is True.
-        self.unsafe_allow_externally_visible_side_effects = False
-        self.traced_with_externally_visible_side_effects = False
-        # True if we want to allow side effects by returning them as extra outputs from the subgraph.
-        # This is set when enable_side_effects_in_hop=True for HOPs like invoke_subgraph
-        # and checkpoint (when skip_fwd_side_effects_in_bwd_under_checkpoint config is True).
-        self.allow_side_effects_in_hop = False
-        # User code stack at the point where an externally-visible side effect
-        # was first detected and allowed (not raised).  None means no side
-        # effect; non-None means one occurred.
-        self.side_effect_stack: traceback.StackSummary | None = None
-        # All sources accessed via VariableBuilder (and cell loads) during
-        # this subtracer's trace. Used by invoke_subgraph reuse to collect
-        # guards and detect mutations on captured variables.
-        self.traced_sources: OrderedSet[Source] = OrderedSet()
-
-        # True if this tracer is currently tracing (reconstructing) into a Python generator
-        self.is_reconstructing_generator = False
-
-        self.debug_level: int = parent.debug_level + 1 if parent is not None else 0
-
-        self._cur_code = None
-        self._orig_gm_meta: list[Any] | None = None
-        self._orig_gm_lineno_map: dict[int, int | None] | None = None
-        self._orig_gm_firstlineno: int | None = None
-        # Each SubgraphTracer is associated with a source target, which indicates
-        # which operator this subgraph is attached to. We compute a source_fn_stack
-        # based on the source target. For the root tracer, it's set to [].
-        # This is useful for debugging and transforming the exported graph.
-        if self.parent is None:
-            self.source_fn_stack: list[Any] = []
-        elif source_target is None:
-            self.source_fn_stack = self.parent.source_fn_stack[:]
-        else:
-            self.source_fn_stack = self.parent.source_fn_stack + [
-                (self.graph._target_to_str(source_target), source_target)
-            ]
-
-        # This is used to create a unique name for the placeholder
-        self._used_names: OrderedSet[str] = OrderedSet()
-        # Stores the versions of the input tensors at the time they are inserted
-        # as placeholders in the graph. This is used to track input mutation.
-        self._input_versions_at_beginning: list[int] = []
-        if torch.is_inference_mode_enabled():
-            raise RuntimeError(
-                "Inference mode is supposed to be disabled during compilation. Please open an issue."
-            )
-
-        self.tracked_proxyable_vt: OrderedSet[VariableTracker] = OrderedSet()
-
-    def record_proxyable_vt(self, vt: VariableTracker) -> None:
-        self.tracked_proxyable_vt.add(vt)
-
-    # preserve original meta if it is available
-    def _maybe_preserve_original_meta(
-        self, tx: "InstructionTranslatorBase", node: fx.Node
-    ) -> None:
-        if (
-            self._orig_gm_meta
-            and self._orig_gm_lineno_map
-            and self._orig_gm_firstlineno
-        ):
-            lineno = tx.current_instruction.starts_line
-            node_idx = None
-            if lineno is not None:
-                node_idx = self._orig_gm_lineno_map.get(
-                    lineno - self._orig_gm_firstlineno, None
-                )
-            if node_idx is not None:
-                meta = self._orig_gm_meta[node_idx]
-                for field in fx.proxy._COPY_META_FIELDS:
-                    if field in meta:
-                        node.meta[field] = meta[field]
-                if "stack_trace" in meta:
-                    node.meta["stack_trace"] = meta["stack_trace"]
-
-    @bytecode_tracing_timed("create_proxy")
-    def create_proxy(
-        self,
-        kind: str,
-        target: Any,
-        args: Any,
-        kwargs: Any,
-        name: str | None = None,
-        type_expr: Any | None = None,
-        proxy_factory_fn: Callable[[fx.Node], fx.Proxy] | None = None,
-    ) -> fx.Proxy:
-        # NOTE: [Nested SubgraphTracer and free_variable handling]
-        # --------------------------------------------------------
-        # Read NOTE [HigherOrderOperator tracing design] first.
-        #
-        # Let's say we're in the middle of introspecting the body of a possibly
-        # nested HigherOrderOperator, and we see a free variable.
-        #
-        # There are two cases:
-        # 1. We see a free variable that is already tracked by Dynamo.
-        # 2. We see a free variable that has not been tracked by Dynamo
-        #
-        # In case 1, we call `maybe_lift_tracked_freevar_to_input` (below)
-        # which will lift the freevar to be an input of this subgraph
-        # and also recursively lift it to be an input on the parent(s).
-        #
-        # In case 2, before the call to `create_proxy`, the InstructionTranslator
-        # will see the freevar when it gets loaded by Python bytecode.
-        # E.g. for Python 3.11 the bytecodes that may do this are LOAD_DEREF or
-        # LOAD_GLOBAL.
-        # There, the InstructionTranslator asks Dynamo to begin tracking the
-        # freevar by building a new Variable.
-        # Building a new Variable automatically lifts the freevar to be an
-        # input of the root SubgraphTracer.
-        #
-        # The implications for the code below are:
-        # - We will always be in Case 1 when we get to this code.
-        # - Any "free variable" we encounter here is guaranteed to already be
-        #   bound, that is, it is either a graph input of the root graph, or
-        #   some local variable of the root graph or a subgraph.
-        # - The additional work we need to do here is *only* that we need to
-        #   lift this free variable into inputs (recursively) of each nested
-        #   higher-order-op subgraph until we hit the subgraph where the free
-        #   variable is bound
-        if self.parent is not None:
-            flat_args, tree_spec = pytree.tree_flatten((args, kwargs))
-            new_flat_args = []
-            for arg in flat_args:
-                maybe_new_arg = self.maybe_lift_tracked_freevar_to_input(arg)
-                new_flat_args.append(maybe_new_arg)
-
-            args, kwargs = pytree.tree_unflatten(new_flat_args, tree_spec)
-
-        rv = super().create_proxy(
-            kind,
-            target,
-            args,
-            kwargs,
-            name,
-            type_expr,
-            proxy_factory_fn,  # type: ignore[arg-type]
-        )
-
-        # append stack trace to fx node
-        tx = self.output_graph.current_tx
-
-        # log detailed location of line of code
-        if kind in ("call_function", "call_method", "call_module"):
-            cur_inst = tx.current_instruction
-            if (
-                cur_inst is not self.prev_inst
-                and cur_inst.positions is not None
-                and cur_inst.positions.lineno is not None
-            ):
-                tx_code = tx.f_code
-                header = tx.get_line_of_code_header(lineno=cur_inst.positions.lineno)
-
-                def get_trace_call_log_str() -> str:
-                    line = get_instruction_source_311(tx_code, cur_inst).rstrip()
-                    return f"TRACE FX call {rv.node.name} from {header}\n{line}"
-
-                trace_call_log.debug("%s", LazyString(get_trace_call_log_str))
-                self.prev_inst = cur_inst
-
-        # update reference to original meta if we're tracing a new code object
-        is_retracing = False
-        if tx.f_code is not self._cur_code:
-            orig_graphmodule_maybe = code_context.get_context(tx.f_code).get(
-                "orig_graphmodule", lambda: None
-            )()
-            if isinstance(orig_graphmodule_maybe, torch.fx.GraphModule):
-                is_retracing = True
-                self._orig_gm_meta = [
-                    nd.meta for nd in orig_graphmodule_maybe.graph.nodes
-                ]
-                self._orig_gm_lineno_map = orig_graphmodule_maybe._lineno_map
-                self._orig_gm_firstlineno = (
-                    orig_graphmodule_maybe.forward.__code__.co_firstlineno
-                )
-            else:
-                self._orig_gm_meta = None
-                self._orig_gm_lineno_map = None
-                self._orig_gm_firstlineno = None
-        nn_module_stack = tx.nn_module_stack
-        if nn_module_stack:
-            rv.node.meta["nn_module_stack"] = nn_module_stack.copy()
-
-        if kind in {"call_function", "call_method"}:
-            stack = (rv.node.name, target)
-            if nn_module_stack:
-                # Current codebase assumes that the nn_module_stack has the
-                # builtin modules in the stack.
-                current_nn_module = list(rv.node.meta["nn_module_stack"].values())[-1][
-                    1
-                ]
-                if current_nn_module.__module__.startswith(
-                    ("torch.nn.modules", "torch.ao.")
-                ) and not current_nn_module.__module__.startswith(
-                    "torch.nn.modules.container"
-                ):
-                    stack = (rv.node.name, current_nn_module)
-
-            rv.node.meta["source_fn_stack"] = self.source_fn_stack + [stack]
-        elif kind == "call_module":
-            if self.parent is not None:
-                unimplemented(
-                    gb_type="Invoking an nn.Module inside a higher order operator",
-                    context=f"Higher order op name: {self.source_target}",
-                    explanation="This is not supported.",
-                    hints=[],
-                )
-            # For modules we store the class
-            rv.node.meta["source_fn_stack"] = self.source_fn_stack + [
-                (
-                    rv.node.name,
-                    next(
-                        ty
-                        for k, (_, ty) in rv.node.meta["nn_module_stack"].items()
-                        if k.split("@")[0] == target
-                    ),
-                )
-            ]
-
-        self._maybe_preserve_original_meta(tx, rv.node)
-
-        if not is_retracing:
-            if "nn_module_stack" not in rv.node.meta:
-                nn_module_stack = tx.nn_module_stack
-                if nn_module_stack:
-                    rv.node.meta["nn_module_stack"] = nn_module_stack.copy()
-
-            if "source_fn_stack" not in rv.node.meta:
-                if kind in {"call_function", "call_method"}:
-                    rv.node.meta["source_fn_stack"] = self.source_fn_stack + [
-                        (rv.node.name, target)
-                    ]
-                elif kind == "call_module":
-                    if self.parent is not None:
-                        unimplemented(
-                            gb_type="Invoking an nn.Module inside a HigherOrderOperator",
-                            context="",
-                            explanation="This is not supported.",
-                            hints=[],
-                        )
-                    # For modules we store the class
-                    rv.node.meta["source_fn_stack"] = self.source_fn_stack + [
-                        (
-                            rv.node.name,
-                            rv.node.meta["nn_module_stack"][target][1],
-                        )
-                    ]
-
-        if "stack_trace" not in rv.node.meta:
-            frame_summaries: list[traceback.FrameSummary] = []
-            while tx:
-                # Avoid frame summaries from inside the torch/nn/modules. This ensures that we keep the stack trace of
-                # the user code.
-                if not tx.is_co_filename_from_nn_modules():
-                    frame_summaries.append(tx.frame_summary())
-                tx = getattr(tx, "parent", None)
-
-            filtered_frame_summaries = [
-                frame
-                for frame in frame_summaries
-                if frame.filename not in uninteresting_files()
-            ]
-
-            # Reverse the frame_summaries, such that the innermost frame is at the last
-            filtered_frame_summaries.reverse()
-
-            frame_keys = []
-            for frame in filtered_frame_summaries:
-                end_lineno = getattr(frame, "end_lineno", None)
-                start_lineno = frame.lineno
-                if start_lineno is None:
-                    source_lines = ()
-                else:
-                    # Traceback formats multiline source spans starting in Python 3.13.
-                    last_source_line = (
-                        end_lineno
-                        if sys.version_info >= (3, 13) and end_lineno is not None
-                        else start_lineno
-                    )
-                    source_lines = tuple(
-                        linecache.getline(frame.filename, lineno)
-                        for lineno in range(start_lineno, last_source_line + 1)
-                    )
-                frame_keys.append(
-                    (
-                        frame.filename,
-                        frame.lineno,
-                        frame.name,
-                        end_lineno,
-                        getattr(frame, "colno", None),
-                        getattr(frame, "end_colno", None),
-                        source_lines,
-                    )
-                )
-            cache_key = tuple(frame_keys)
-            stack_trace = self.stack_trace_cache.get(cache_key)
-            if stack_trace is None:
-                # official from_list stub doesn't have new-style type
-                msgs = traceback.StackSummary.from_list(
-                    filtered_frame_summaries
-                ).format()
-                stack_trace = "".join(msgs)
-                self.stack_trace_cache[cache_key] = stack_trace
-            rv.node.stack_trace = stack_trace
-
-        if (
-            torch._dynamo.config.use_graph_deduplication
-            or torch._dynamo.config.track_nodes_for_deduplication
-        ):
-            self.output_graph.region_tracker.track_node(
-                self.output_graph.current_tx, rv.node
-            )
-        return rv
-
-    def create_node(
-        self,
-        kind: str,
-        target: Target,
-        args: Any = None,
-        kwargs: Any = None,
-        name: str | None = None,
-        type_expr: Any | None = None,
-    ) -> fx.Node:
-        check_pt2_compliant_op(self.output_graph, kind, target, args, kwargs)
-        if self.parent is not None:
-            flat_args = pytree.arg_tree_leaves(*args, **kwargs)
-            for arg in flat_args:
-                if not isinstance(arg, torch.fx.Node):
-                    continue
-                if arg.graph != self.graph:
-                    raise AssertionError(
-                        "create_node using arg not from this SubgraphTracer"
-                    )
-
-        node = super().create_node(kind, target, args, kwargs, name, type_expr)
-        node.meta["creation_timestamp"] = self.output_graph.timestamp
-        self._used_names.add(node.name)
-        return node
-
-    # Note: we did not override erase_node since
-    # we call self.graph.erase_node elsewhere
-    def remove_node(self, node: fx.Node) -> None:
-        if len(node.users) > 0:
-            user_graph_nodes: list[torch.fx.Node] = []
-            for user in node.users:
-                # For the case where user.graph == self.graph, that is a real bug and will raise
-                # properly.
-                if user.graph != self.graph:
-                    # This is a nested graph, which needs to be deleted.
-                    # If we do not do this, we will raise on attempting to remove this.
-                    # As we only get here during restoration cleanup, this is sound.
-                    user_graph_nodes.extend(reversed(list(user.graph.nodes)))
-            for other_graph_node in user_graph_nodes:
-                other_graph_node.graph.erase_node(other_graph_node)
-        self.graph.erase_node(node)
-        self.input_name_to_proxy.pop(node.name, None)
-
-    # when before=True, we will insert this input before the most recent
-    # inserted proxy.  This is a hack to get around an ordering problem,
-    # where we first insert a tensor argument, and then insert bindings
-    # for SymInts that may occur in the tensor argument.
-    # Remove this if https://github.com/pytorch/pytorch/issues/99007 gets
-    # fixed.
-    def create_graph_input(
-        self,
-        name: str,
-        type_expr: Any,
-        example_value: Any,
-        before: bool = False,
-        source: Source | None = None,
-    ) -> fx.Proxy:
-        if isinstance(example_value, torch.Tensor):
-            self._input_versions_at_beginning.append(example_value._version)
-        log.debug(
-            "create_graph_input %s %s %s at debug_level %s before=%s",
-            name,
-            source.name if source is not None else "(none)",
-            example_value,
-            self.debug_level,
-            before,
-        )
-        if source is None:
-            if self.parent is None:
-                raise AssertionError(
-                    f"you are required to provide a source for inputs {name} example_val {example_value} on the root tracer"
-                )
-
-        # Note [Export inputs must be explicitly passed in]
-        # In eager, we are generally OK with adding graph inputs whenever we
-        # want, because we take care of writing the bytecode that knows how
-        # to source all the inputs.
-        #
-        # In export, this is bad, because you want a self-contained export
-        # object which only depends on the inputs you explicitly passed to it.
-        # So we are a bit more strict about what sources can become inputs
-        # in export
-        if self.is_export and self.parent is None:
-            if source is None:
-                raise AssertionError(
-                    "source must not be None for export root tracer inputs"
-                )
-            if not is_from_local_source(source, only_allow_input=True):
-                self.output_graph.source_to_user_stacks.setdefault(source, []).append(
-                    TracingContext.extract_stack()
-                )
-
-        # _used_names contains the names of all the nodes in the graph,
-        # including intermediates. This ensures that we do not have a name
-        # collision.
-        name = get_unique_name_wrt(name, self._used_names)
-        if self.input_name_to_proxy:
-            prev_name = next(reversed(self.input_name_to_proxy))
-            node = self.input_name_to_proxy[prev_name].node
-            if before:
-                ctx = self.graph.inserting_before(node)
-            else:
-                ctx = self.graph.inserting_after(node)
-        else:
-            ctx = self.graph.inserting_before(None)
-        with ctx:
-            proxy = self.create_proxy("placeholder", name, (), {}, type_expr=type_expr)
-            set_example_value(proxy.node, example_value)
-            if self.input_name_to_proxy and before:
-                k, v = self.input_name_to_proxy.popitem()
-                self.input_name_to_proxy[name] = proxy
-                self.input_name_to_proxy[k] = v
-            else:
-                self.input_name_to_proxy[name] = proxy
-
-            # For placeholder nodes, `name` is passed as a str to the target,
-            # and then torch.fx decides the node.name. So, record the `target`
-            # name as well in the _used_names to prevent any collision.
-            self._used_names.add(name)
-
-            # NOTE: [Auto lift basic free symbols when create_graph_input]
-            # There are two sources of basic symbols:
-            #
-            # - They can come from inputs, e.g. when an input tensor is specified as dynamic. We handle
-            # this case by intercepting at create_graph_input. Whenever we call create_graph_input, we
-            # try to also lift the basic symbols in example values as graph input.
-            #
-            #  1. When create_graph_input for a tensor that has symbolic shapes,
-            #     we look for basic symbols in its size and stride, we check if the symbol is bound
-            #     in current graph (i.e. bound_symbols), if it's not bound, we'll create a placeholder
-            #     for it then recursively check its parent, creates ph if not bound at parent until.
-            #     reachting the top-level, where we require a source is attached to the proxy.
-            #
-            #  2. When create_graph_input for a tensor that contains compound exprs,
-            #     for example, if an input to subgraph takes size [s1+s2//8], we'll look for the
-            #     the free basic symbols in the sizes and lift all of them following 1.
-            #
-            #  3. When create_graph_input for a symint. The following invariants hold:
-            #     a. if symint's expr is a basic symbol, we only lift it once.
-            #     b. if symint's expr is compuned, we lift the expr as a single input. We won't lift The basic symbols
-            #       in the compuned expr are NOT lifted. Because if the basic symbols are used inside the subgraph
-            #       they will be lifted according to 3.a
-            #
-            # - They can come from intermediate results:
-            # For example, data-dependent operators such as t.item(), t.nonzero(), where basic symbols
-            # might be created. For this purpose, we track the basic symbols of intermediate results
-            # immediately after they're created at wrap_fx_proxy with track_produced_symints. Notice
-            # that for basic symbols that're already tracked by create_graph_input, we won't track it again.
-            #
-            # Also see NOTE: [Export inputs must be explicitly passed in]
-            is_strict_export = self.is_export
-            # Use is_exporting() (not is_compiling()) to detect non-strict
-            # export. is_compiling() is now also True during regular
-            # torch.compile sessions, but only export sets is_exporting().
-            is_non_strict_export = torch.compiler.is_exporting()
-            if not is_strict_export and not is_non_strict_export:
-                if isinstance(example_value, torch.Tensor):
-                    self._lift_basic_symbols(example_value, source)
-                elif isinstance(example_value, (list, tuple)):
-                    for i, e in enumerate(example_value):
-                        if not isinstance(e, torch.Tensor):
-                            continue
-
-                        e_source = None
-                        if source:
-                            e_source = GetItemSource(
-                                base=source,
-                                index=i,
-                                index_is_slice=False,
-                            )
-
-                        self._lift_basic_symbols(e, e_source)
-
-            # Bound the symbol to ph if example_value is a SymInt with basic symbol.
-            if isinstance(example_value, torch.SymInt) and isinstance(
-                example_value.node.expr, sympy.Symbol
-            ):
-                self.bound_symbols[example_value.node.expr] = proxy
-            return proxy
-
-    # See NOTE: [Nested SubgraphTracer and free_variable handling] for more details
-    def lift_tracked_freevar_to_input(self, proxy: fx.Proxy) -> LazyProxy | fx.Proxy:
-        # You're doing something wrong if we are the root SubgraphTracer because
-        # Dynamo adds tensors to graph inputs before creating a proxy for them.
-        # (A stale cross-tracer cached proxy used to reach this via
-        # wrap_symfloat; see the fix in
-        # https://github.com/pytorch/pytorch/issues/193194.)
-        if self.parent is None:
-            raise AssertionError(
-                "lift_tracked_freevar_to_input should not be called on root SubgraphTracer"
-            )
-
-        example_value = proxy.node.meta["example_value"]
-
-        # To avoid lifting the same symbol twice, we check whether basic symbols has been tracked.
-        # For example, the basic symbols may have already been lifted for current subgraph when
-        # we automatically lift basic symbols in the sizes/strides of a tensor t.
-        # Suppose parent graph calls sz = t.size()[0], it creates
-        # a proxy in parent and the subgraph accesses sz via closure. sz's proxy is not tracked
-        # in current sub-tracer so we may lift the same symbol twice.
-        if (
-            isinstance(example_value, torch.SymInt)
-            and example_value.node.expr in self.bound_symbols
-        ):
-            return self.bound_symbols[example_value.node.expr]
-
-        # Proxies are associated with VariableTracker.
-        # It is possible that we've already lifted the Proxy to be an input.
-        # If that is the case, just return the already lifted Proxy.
-        if proxy in self.lifted_freevars:
-            return self.lifted_freevars[proxy]
-
-        # We first lift proxy to parent's graph then lift to current graph's input
-        # so that when we bind symints of the sizes in current graph, those symints
-        # would already be lifted as inputs to parent graph.
-        if proxy.tracer != self.parent:
-            self.parent.lift_tracked_freevar_to_input(proxy)
-
-        # Wrapper subclasses (e.g. DTensor) from dynamo-disabled regions may not
-        # have had track_produced_symints called, causing _lift_basic_symbols to
-        # hit "Source of 'sN' is None" when lifting inner tensor symbols.
-        if (
-            isinstance(example_value, torch.Tensor)
-            and is_traceable_wrapper_subclass(example_value)
-            and proxy.tracer is self.parent
-        ):
-            self.parent.track_produced_symints(example_value, proxy)
-
-        example_value = proxy.node.meta["example_value"]
-        type_expr = (
-            type(example_value.real_obj)
-            if isinstance(example_value, FakeScriptObject)
-            else type(example_value)
-        )
-        new_proxy = self.create_graph_input(proxy.node.name, type_expr, example_value)
-        self.lifted_freevars[proxy] = new_proxy
-        return new_proxy
-
-    def maybe_lift_tracked_freevar_to_input(self, arg: Any) -> Any:
-        """
-        If arg is a free variable, then lift it to be an input.
-        Returns the new lifted arg (if arg was a freevar), else the
-        original arg.
-        """
-        if not isinstance(arg, torch.fx.Proxy):
-            # Note: arg can be a python built-in slice type e.g.
-            # x[:max_seq] is represented as get_item(t, (slice(None, max_seq, None)))
-            # we need to also look into the slice variable itself to lift the
-            # proxies there.
-            if isinstance(arg, slice):
-                return slice(
-                    *(
-                        self.maybe_lift_tracked_freevar_to_input(sub_arg)
-                        for sub_arg in (arg.start, arg.stop, arg.step)
-                    )
-                )
-            else:
-                return arg
-        elif arg.tracer == self:
-            return arg
-        return self.lift_tracked_freevar_to_input(arg)
-
-    # See NOTE: [Auto lift basic free symbols when create_graph_input] for overall design
-    # You MUST call this API every time when creating a proxy in wrap_fx_proxy for a call
-    # that produced symints or tensors with unbacked symint shapes.
-    # This function is used to track the symints with its proxies created during
-    # dynamo tracing so that subgraph knows how to bind a symbol input with parent's proxy.
-    # LazyProxy are created for tensor shapes that're unbacked so that we don't create proxies
-    # for symbols that're not going to be used, the LazyProxy will be turned into a proxy
-    # when it's lifted as input to subgraph.
-    def track_produced_symints(
-        self, example_value: Any, e_proxy: LazyProxy | torch.fx.Proxy
-    ) -> None:
-        # When binding the symbols in an example_value, we bind the symbols
-        # to the proxy's associated Tracer instead of current tracer.
-        # This is because:
-        # 1. We may be calling wrap_tensors during speculate_subgraph because
-        # the variables are lazily realized. The proxy are top-level phs but
-        # current tracer is a subtracer.
-        # 2. For autograd.Function, we trace the backward graph with a new tracer
-        # whose parent is the forward tracer, but we're using all the proxies created
-        # in forward tracer to trace the backward.
-        # For example, forward calls save_for_backward for a input tensor t.
-        # Backward calls t.tolist(). In this case, all the proxies that backward tracer
-        # sees are from parent tracer (i.e. the forward tracer). (e.g. t[0].item())
-        # See test_validate_outputs_unbacked for repro on 2.
-        tracer = e_proxy.tracer
-        if not isinstance(tracer, SubgraphTracer):
-            raise AssertionError(f"tracer must be a SubgraphTracer, got {type(tracer)}")
-
-        def need_bind(s: Any) -> bool:
-            from torch.fx.experimental.symbolic_shapes import is_symbolic
-
-            return (
-                is_symbolic(s)
-                and isinstance(s.node.expr, sympy.Symbol)
-                and s.node.expr not in self.bound_symbols
-            )
-
-        def _proxy_with_example_value(
-            example_value: Any, *args: Any, **kwargs: Any
-        ) -> fx.Proxy:
-            # We need to insert proxy for creating sym_size/sym_stride/sym_storage right after e_proxy
-            nonlocal e_proxy
-            e_proxy = e_proxy() if isinstance(e_proxy, LazyProxy) else e_proxy
-            if not isinstance(e_proxy, torch.fx.Proxy):
-                raise AssertionError(
-                    f"e_proxy must be an fx.Proxy, got {type(e_proxy)}"
-                )
-            with tracer.graph.inserting_after(e_proxy.node):
-                proxy = tracer.create_proxy(*args, **kwargs)
-                set_example_value(proxy.node, example_value)
-                return proxy
-
-        if isinstance(example_value, torch.Tensor):
-            for i, s in enumerate(example_value.size()):
-                if need_bind(s):
-                    log.debug(
-                        "track_produced_symints %s for %s.size()[%s] at debug_level %s",
-                        s,
-                        e_proxy,
-                        i,
-                        tracer.debug_level,
-                    )
-                    lazy_proxy = LazyProxy(
-                        tracer,
-                        _proxy_with_example_value,
-                        s,
-                        "call_function",
-                        torch.ops.aten.sym_size.int,
-                        (e_proxy, i),
-                        {},
-                        type_expr=type(s),
-                    )
-                    self.track_produced_symints(s, lazy_proxy)
-
-            storage_offset = example_value.storage_offset()
-            if need_bind(storage_offset):
-                log.debug(
-                    "track_produced_symints %s for %s.storage_offset() at debug_level %s",
-                    storage_offset,
-                    e_proxy,
-                    tracer.debug_level,
-                )
-                lazy_proxy = LazyProxy(
-                    tracer,
-                    _proxy_with_example_value,
-                    storage_offset,
-                    "call_function",
-                    torch.ops.aten.sym_storage_offset,
-                    (e_proxy,),
-                    {},
-                    type_expr=type(storage_offset),
-                )
-                self.track_produced_symints(storage_offset, lazy_proxy)
-
-            if example_value.layout is torch.strided:
-                for i, s in enumerate(example_value.stride()):
-                    if need_bind(s):
-                        log.debug(
-                            "track_produced_symints %s for %s.stride()[%s] at debug_level %s",
-                            s,
-                            e_proxy,
-                            i,
-                            tracer.debug_level,
-                        )
-                        lazy_proxy = LazyProxy(
-                            tracer,
-                            _proxy_with_example_value,
-                            s,
-                            "call_function",
-                            torch.ops.aten.sym_stride.int,
-                            (e_proxy, i),
-                            {},
-                            type_expr=type(s),
-                        )
-                        self.track_produced_symints(s, lazy_proxy)
-
-            elif example_value.layout is torch.sparse_coo:
-                self.track_produced_symints(example_value._indices(), e_proxy)
-                self.track_produced_symints(example_value._values(), e_proxy)
-            elif example_value.layout in {torch.sparse_csr, torch.sparse_bsr}:
-                self.track_produced_symints(example_value.crow_indices(), e_proxy)
-                self.track_produced_symints(example_value.col_indices(), e_proxy)
-            elif example_value.layout in {torch.sparse_csc, torch.sparse_bsc}:
-                self.track_produced_symints(example_value.ccol_indices(), e_proxy)
-                self.track_produced_symints(example_value.row_indices(), e_proxy)
-            if is_traceable_wrapper_subclass(example_value):
-                attrs, ctx = example_value.__tensor_flatten__()
-                for attr in attrs:
-                    inner_t = getattr(example_value, attr)
-                    self.track_produced_symints(inner_t, getattr(e_proxy, attr))
-        elif isinstance(example_value, torch.SymInt):
-            if need_bind(example_value):
-                expr = example_value.node.expr
-                tracer.bound_symbols[expr] = e_proxy
-
-    # See Note [Auto lift basic free symbols when create_graph_input]
-    def _lift_basic_symbols(
-        self, example_value: torch.SymInt | torch.Tensor, src: Source | None
-    ) -> None:
-        # The before arg is for inserting symints in the sizes/strides of a tensor
-        # before the tensor. This ordering ensures that when we look at the tensor's
-        # symbols, they're already lifted/tracked. E.g. this assumption is used
-        # in insert_deferred_runtime_asserts.
-        def _lift_symbols_in_symint(
-            s: int | torch.SymInt,
-            source: Source | None,
-            before: bool = False,
-        ) -> None:
-            if not is_symbolic(s):
-                return
-
-            if not isinstance(s, torch.SymInt):
-                raise AssertionError(f"s must be a SymInt, got {type(s)}")
-            self_to_be_bound = self.lookup_unbound_symbols(s)
-            if len(self_to_be_bound) == 0:
-                return
-
-            # For subgraph
-            if self.parent is not None:
-                # Recursively lift symbols in symint until top-level.
-                self.parent._lift_basic_symbols(s, source)
-                for s0 in self_to_be_bound:
-                    parent_proxy = self.parent.bound_symbols[s0]
-                    example_val = parent_proxy.node.meta["example_value"]  # type: ignore[union-attr]
-                    if not isinstance(example_val, torch.SymInt):
-                        raise AssertionError(
-                            f"example_val must be a SymInt, got {type(example_val)}"
-                        )
-                    ph = self.create_graph_input(
-                        str(s0),
-                        type(example_val),
-                        example_val,
-                        before=before,
-                        source=source,
-                    )
-                    log.debug(
-                        "_lift_symbols_in_symint %s from %s at debug_level %s",
-                        s0,
-                        source.name if source is not None else "subgraph inputs",
-                        self.debug_level,
-                    )
-                    self.lifted_freevars[parent_proxy] = ph  # type: ignore[index]
-            # For root_tracer:
-            else:
-                if len(self_to_be_bound) != 1:
-                    raise AssertionError(
-                        f"For root tracer, we only expect to bind basic symbols (compound symbols "
-                        f"should be cached before) but got unbound symbols {self_to_be_bound} in {s}"
-                    )
-                if source is None:
-                    raise AssertionError(
-                        f"Source of '{s}' is None when lifting it to input of top-level. If it's an unbacked symbol, "
-                        "this could be because it's not tracked with lazy_bind_unbacked_symbols. "
-                        f"Otherwise, should provide a source when create_graph_input for `{s}` at root tracer."
-                    )
-                s0 = next(iter(self_to_be_bound))
-                ph = self.create_graph_input(
-                    str(s0),
-                    type(s),
-                    s,
-                    before=before,
-                    source=source,
-                )
-                log.debug(
-                    "_lift_symbols_in_symint %s from %s at debug_level %s",
-                    s,
-                    source.name if source is not None else "subgraph inputs",
-                    self.debug_level,
-                )
-                ph.node.meta["grapharg"] = GraphArg(
-                    source,
-                    s,
-                    pass_arg_as_tensor=False,
-                    fake_tensor=None,
-                    is_tensor=False,
-                )
-
-        if isinstance(example_value, torch.Tensor):
-            for i, s in enumerate(example_value.size()):
-                _lift_symbols_in_symint(
-                    s,
-                    (
-                        TensorPropertySource(src, TensorProperty.SIZE, i)
-                        if src is not None
-                        else None
-                    ),
-                    before=True,
-                )
-            if example_value.layout is torch.strided:
-                for i, s in enumerate(example_value.stride()):
-                    _lift_symbols_in_symint(
-                        s,
-                        (
-                            TensorPropertySource(src, TensorProperty.STRIDE, i)
-                            if src is not None
-                            else None
-                        ),
-                        before=True,
-                    )
-                _lift_symbols_in_symint(
-                    example_value.storage_offset(),
-                    (
-                        TensorPropertySource(src, TensorProperty.STORAGE_OFFSET)
-                        if src is not None
-                        else None
-                    ),
-                    before=True,
-                )
-            elif example_value.layout is torch.sparse_coo:
-                self._lift_basic_symbols(example_value._indices(), src)
-                self._lift_basic_symbols(example_value._values(), src)
-            elif example_value.layout in {torch.sparse_csr, torch.sparse_bsr}:
-                self._lift_basic_symbols(example_value.crow_indices(), src)
-                self._lift_basic_symbols(example_value.col_indices(), src)
-            elif example_value.layout in {torch.sparse_csc, torch.sparse_bsc}:
-                self._lift_basic_symbols(example_value.ccol_indices(), src)
-                self._lift_basic_symbols(example_value.row_indices(), src)
-            if is_traceable_wrapper_subclass(example_value):
-                attrs, ctx = example_value.__tensor_flatten__()
-                for attr in attrs:
-                    inner_t = getattr(example_value, attr)
-                    self._lift_basic_symbols(
-                        inner_t, AttrSource(src, attr) if src is not None else None
-                    )
-        elif isinstance(example_value, torch.SymInt):
-            _lift_symbols_in_symint(
-                example_value,
-                src,
-            )
-
-    # Lookup the proxy in current tracer for each symbol in expressions of s,
-    # See Note [Auto lift basic free symbols when create_graph_input]
-    def lookup_unbound_symbols(self, s: torch.SymInt) -> list[sympy.Symbol]:
-        free_symbols = s.node.expr.free_symbols
-        if len(free_symbols) == 0:
-            return []
-
-        to_be_bound = []
-        for s0 in free_symbols:
-            if s0 not in self.bound_symbols:
-                to_be_bound.append(s0)
-                continue
-
-            proxy = self.bound_symbols[s0]
-            if isinstance(proxy, LazyProxy):
-                proxy = proxy()
-                self.bound_symbols[s0] = proxy
-            if not isinstance(proxy, torch.fx.Proxy) or proxy.tracer is not self:
-                raise AssertionError(
-                    f"The proxy of symbol {s0} doesn't belong to current tracer."
-                )
-        # Sort the symbols so that we can have a deterministic lifting order
-        return sorted(to_be_bound, key=lambda s: s.name)
-
-    def has_input_mutation(self) -> MutationInfo:
-        input_versions_at_beginning = self._input_versions_at_beginning
-        input_nodes = []
-        tensor_placeholder_indices = []
-
-        input_versions_at_end = []
-        for placeholder_idx, node in enumerate(self.graph.nodes):
-            if node.op == "placeholder":
-                example_value = node.meta["example_value"]
-                if isinstance(example_value, torch.Tensor):
-                    input_versions_at_end.append(example_value._version)
-                    input_nodes.append(node)
-                    tensor_placeholder_indices.append(placeholder_idx)
-            else:
-                break
-
-        mutated_inputs = [
-            i
-            for i, (v1, v2) in enumerate(
-                zip(input_versions_at_beginning, input_versions_at_end)
-            )
-            if v1 != v2
-        ]
-
-        if mutated_inputs:
-            mutated_nodes = [input_nodes[i] for i in mutated_inputs]
-            mutated_input_indices = tuple(
-                tensor_placeholder_indices[i] for i in mutated_inputs
-            )
-            msg = f"Input mutation detected at {mutated_nodes}"
-            return MutationInfo(True, msg, mutated_input_indices)
-
-        return MutationInfo(False, "", ())
-
-    def has_aliased_input_mutation(self) -> MutationInfo:
-        from torch._dynamo.variables.higher_order_ops import get_tensor_storages
-        from torch._higher_order_ops.utils import _collect_fake_inputs
-
-        # Functionalization treats each subgraph input as an independent tensor,
-        # so aliased inputs are only safe if none of them is written.
-        placeholders = self.graph.find_nodes(op="placeholder")
-        storages: dict[int, set[StorageWeakRef]] = {}
-        storage_counts: collections.Counter[StorageWeakRef] = collections.Counter()
-        for idx, node in enumerate(placeholders):
-            example_value = _collect_fake_inputs([node])[0]
-            if isinstance(example_value, torch.Tensor):
-                storages[idx] = get_tensor_storages(example_value)
-                storage_counts.update(storages[idx])
-
-        mutated_indices = tuple(
-            i
-            for i in self.has_input_mutation().mutated_input_indices
-            if any(storage_counts[s] > 1 for s in storages[i])
-        )
-        if mutated_indices:
-            mutated_nodes = [placeholders[i] for i in mutated_indices]
-            msg = f"Mutation of aliased input detected at {mutated_nodes}"
-            return MutationInfo(True, msg, mutated_indices)
-        return MutationInfo(False, "", ())
-
-    def has_aliasing(self, *, allow_input_input_aliasing: bool = False) -> AliasingInfo:
-        from torch._dynamo.variables.higher_order_ops import get_tensor_storages
-        from torch._higher_order_ops.utils import _collect_fake_inputs
-
-        input_storages: dict[StorageWeakRef, torch.fx.Node] = dict()
-
-        for node in self.graph.nodes:
-            if node.op == "placeholder":
-                example_value = _collect_fake_inputs([node])[0]
-                if isinstance(example_value, torch.Tensor):
-                    for storage in get_tensor_storages(example_value):
-                        if storage in input_storages:
-                            # input-input aliasing
-                            if not allow_input_input_aliasing:
-                                msg = f"Input-to-input aliasing detected at nodes {input_storages[storage]} and {node}"
-                                return AliasingInfo(True, msg)
-                        else:
-                            input_storages[storage] = node
-            else:
-                break
-
-        output_storages: dict[StorageWeakRef, torch.fx.Node] = dict()
-        out_nodes = self.graph.find_nodes(op="output")[0]
-        for out_node in pytree.tree_leaves(out_nodes.args[0]):
-            if out_node:
-                example_value = _collect_fake_inputs([out_node])[0]
-                if isinstance(example_value, list):
-                    raise AssertionError("example_value must not be a list")
-                if isinstance(example_value, torch.Tensor):
-                    for storage in get_tensor_storages(example_value):
-                        if storage in output_storages:
-                            # output-output aliasing
-                            msg = f"Output-to-output aliasing detected at nodes {output_storages[storage]} and {out_node}"
-                            return AliasingInfo(True, msg)
-                        output_storages[storage] = out_node
-
-        intersected_storages = input_storages.keys() & output_storages.keys()
-        if len(intersected_storages) > 0:
-            # input-output aliasing
-            aliased = [
-                (input_storages[s], output_storages[s]) for s in intersected_storages
-            ]
-            aliased = ", ".join([f"{i} and {o}" for i, o in aliased])
-            msg = f"Input-to-output aliasing detected at nodes {aliased}"
-            return AliasingInfo(True, msg)
-
-        return AliasingInfo(False, "")
-
-
-# NOTE: [HigherOrderOperator tracing design]
-# Ignoring HigherOrderOperators for a moment,
-# OutputGraph represents the graph being built by Dynamo that may be compiled
-# and executed. It holds a root SubgraphTracer where the FX graph is built.
-#
-# HigherOrderOperators are operators that take functions as their arguments.
-# When Dynamo encounters a HigherOrderOperator, then it attempts to introspect
-# the function passed to it (call this the "body function"), capture it into a
-# GraphModule, and rewrite the call to the HigherOrderOperator to use the
-# GraphModule.
-#
-# The way we handle the capture of body functions is through having
-# (possibly nested) SubgraphTracers, one per body function.
-#
-# Mechanically, we do the introspection by:
-# - Creating a new SubgraphTracer via OutputGraph.subtracer
-# - Executing the body function.
-# This constructs the graph of the body function in the new SubgraphTracer
-# while modifying the state of the OutputGraph. For example:
-# - the OutputGraph can receive new GraphArgs (if we discover any new
-#   untracked Tensors)
-# - side effects from the body function get accumulated into
-#   OutputGraph.side_effects
-# - guards produced by the body function get accumulated into OutputGraph.guards
-#
-# The traced function has some special properties that make it easier for us
-# to transform later down the line:
-# - we lift all free variables to being inputs.
-#
-# If the introspection fails (due to the existence of graph breaks), then
-# we roll back the current OutputGraph state and graph break on the
-# HigherOrderOperator.
