@@ -686,7 +686,13 @@ class Node(_NodeBase):
 
             meta_val = self.meta.get(
                 "val",
-                self.meta.get("tensor_meta", self.meta.get("example_value", None)),
+                self.meta.get(
+                    "tensor_meta",
+                    self.meta.get(
+                        "example_value_metadata",
+                        self.meta.get("example_value", None),
+                    ),
+                ),
             )
             type_annotation = ""
             if include_tensor_metadata and isinstance(meta_val, torch.Tensor):
