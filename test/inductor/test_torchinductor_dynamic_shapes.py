@@ -709,6 +709,9 @@ _ARITHMETIC_OPS = {
 }
 
 
+_COMPARISON_OPS = ("eq", "ne", "lt", "le", "gt", "ge")
+
+
 class TestInductorDynamic(DynamicShapesTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
     # Lets instantiate_device_type_tests record the device it built each
@@ -3620,6 +3623,77 @@ else:
         expect = sub(3)
         actual = cfn(3)
         self.assertEqual(expect, actual)
+
+    def _check_comparison_ops(self, overload, operands, make_inputs):
+        """Every op must lower through overload, with SymType args only for Scalar."""
+
+        def fn(*inputs):
+            pairs = operands(*inputs)
+            ops = [getattr(torch, op) for op in _COMPARISON_OPS]
+            return [op(a, b) for op in ops for a, b in pairs]
+
+        calls = self._check_symint_lowering(fn, make_inputs)
+        contains_symtype = torch._inductor.lowering._contains_symtype
+        for op in _COMPARISON_OPS:
+            target = getattr(getattr(torch.ops.aten, op), overload)
+            op_args = [args[:2] for t, args in calls if t is target]
+            self.assertGreater(len(op_args), 0, msg=op)
+            has_symtype = any(map(contains_symtype, op_args))
+            self.assertEqual(has_symtype, overload == "Scalar", msg=op)
+
+    def _check_comparison_sym_scalar(self, device, sym, dtype):
+        def make_inputs(n):
+            x = torch.arange(n * 3, device=device, dtype=dtype).view(n, 3)
+            return x, torch.tensor(10, device=device)
+
+        def operands(x, t):
+            return [(x, sym(x, t))]
+
+        self._check_comparison_ops("Scalar", operands, make_inputs)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32])
+    @parametrize("scalar", list(_SYM_SCALARS))
+    def test_comparison_sym_scalar(self, device, scalar, dtype):
+        self._check_comparison_sym_scalar(device, _SYM_SCALARS[scalar], dtype)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_comparison_symbool_scalar(self, device, dtype):
+        def sym(x, t):
+            return t.item() == 10
+
+        self._check_comparison_sym_scalar(device, sym, dtype)
+
+    def _check_comparison_tensor_tensor(self, device, dtypes, operands):
+        def make_inputs(n):
+            a = torch.arange(n * 3, device=device).view(n, 3)
+            return a.to(dtypes[0]), a.flip(1).to(dtypes[1])
+
+        self._check_comparison_ops("Tensor", operands, make_inputs)
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize(
+        "dtypes",
+        [
+            (torch.float32, torch.float32),
+            (torch.int32, torch.int32),
+            (torch.float32, torch.int32),
+            (torch.int32, torch.int64),
+        ],
+    )
+    def test_comparison_tensor_tensor(self, device, dtypes):
+        self._check_comparison_tensor_tensor(device, dtypes, lambda a, b: [(a, b)])
+
+    @config.patch(fx_graph_cache=False)
+    def test_comparison_broadcast(self, device):
+        def operands(a, b):
+            return [(a[2:], b[:-2]), (a, b[:, :1]), (a[0], b)]
+
+        dtypes = (torch.float32, torch.float32)
+        self._check_comparison_tensor_tensor(device, dtypes, operands)
 
     def test_full_symbolic_value(self, device):
         def fn(a):
