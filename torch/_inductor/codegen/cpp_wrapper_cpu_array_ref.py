@@ -939,7 +939,7 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
         old_name = old.get_name()
         new_name = new.get_name()
         del_line = ";"
-        if old_name not in V.graph.get_output_names() and delete_old:
+        if delete_old and old_name not in V.graph.final_output_names:
             del_line = f"; {self.make_buffer_free(old)}"
 
         if old.get_size() == new.get_size() and old.get_stride() == new.get_stride():
