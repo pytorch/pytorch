@@ -1,5 +1,6 @@
 #pragma once
 
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/macros/Macros.h>
 #include <memory>
 
@@ -42,5 +43,14 @@ TORCH_API void setFuncTorchTLS(
 
 // get a mutable reference to the functorch tls
 TORCH_API std::unique_ptr<FuncTorchTLSBase>& functorchTLSAccessor();
+
+// True while any functorch transform (vmap, grad, jvp, functionalize) is
+// active: the dynamic layer keys stay in the TLS include set until the
+// interpreter stack is empty.
+inline bool are_functorch_transforms_active() {
+  auto include_set = c10::impl::tls_local_dispatch_key_set().included_;
+  return include_set.has(c10::DispatchKey::FuncTorchDynamicLayerFrontMode) ||
+      include_set.has(c10::DispatchKey::FuncTorchDynamicLayerBackMode);
+}
 
 } // namespace at::functorch

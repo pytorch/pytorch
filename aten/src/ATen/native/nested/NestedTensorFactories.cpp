@@ -110,10 +110,12 @@ Tensor _to_copy_nested(
       (non_blocking && self.is_cuda() && options.device().is_cpu() &&
        (options.layout() == c10::kStrided));
 
+  // get_buffer() requires a contiguous nested tensor
+  const Tensor src = self.contiguous();
   Tensor r;
-  r = at::empty_like(self, dtype, layout, device, pin_out, memory_format);
+  r = at::empty_like(src, dtype, layout, device, pin_out, memory_format);
   get_nested_tensor_impl(r)->get_buffer().copy_(
-      get_nested_tensor_impl(self)->get_buffer(), non_blocking);
+      get_nested_tensor_impl(src)->get_buffer(), non_blocking);
   return r;
 }
 
