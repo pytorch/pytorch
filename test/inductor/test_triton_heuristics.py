@@ -824,6 +824,7 @@ class TestTritonHeuristics(TestCase):
             persistent({"max_autotune": True}),
         )
 
+    @skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
     @parametrize(
         "max_autotune_pointwise,max_autotune_reduction,expected",
         [
@@ -903,6 +904,7 @@ class TestTritonHeuristics(TestCase):
             expected_max_configs,
         )
 
+    @skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
     def test_max_autotune_foreach_tristate(self):
         from torch._higher_order_ops.invoke_subgraph import (
             _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS,
