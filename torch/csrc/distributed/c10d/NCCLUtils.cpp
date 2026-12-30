@@ -490,7 +490,7 @@ ncclResult_t NCCLComm::registerSegment(
   // which are guaranteed to be with disjoint addr ranges. Thus, a ptr always
   // maps to a unique handle and should not be registered before the current
   // ptr is deregistered and freed.
-  if (registeredSegmentHandles_.count(ptr) > 0) {
+  if (registeredSegmentHandles_.contains(ptr)) {
     TORCH_CHECK(
         !errorOnRereg,
         "Segment with ptr ",
@@ -545,7 +545,7 @@ ncclResult_t NCCLComm::registerSegment(
 ncclResult_t NCCLComm::deregisterSegment(void* ptr, bool window /*false*/) {
   LockType lock(mutex_);
   TORCH_CHECK(
-      registeredSegmentHandles_.count(ptr) == 1,
+      registeredSegmentHandles_.contains(ptr),
       "Segment with ptr ",
       ptr,
       " is not registered on ncclComm_ ",

@@ -102,7 +102,7 @@ void populateXcclConfigFromHints(
     const std::unordered_map<std::string, std::string>& hints,
     const std::string& name) {
   for (const auto& [key, val] : hints) {
-    if (kLayerHints.count(key)) {
+    if (kLayerHints.contains(key)) {
       continue;
     } else if (key == "blocking") {
       config.blocking = std::stoi(val);
