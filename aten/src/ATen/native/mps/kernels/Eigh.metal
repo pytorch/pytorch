@@ -395,6 +395,7 @@ kernel void eigh_block_sweep(
 
 // One threadgroup of kEighBlock SIMD-groups per block pair; the lanes of a
 // SIMD-group cover the kEighPair rows of the tile
+static_assert(kEighPair == c10::metal::simdgroup_size, "one lane per tile row");
 template <typename T>
 kernel void eigh_block_solve(
     device T* Aw [[buffer(0)]],
@@ -526,7 +527,8 @@ inline void mm32(
     const threadgroup float* B,
     bool tb,
     uint simd_group) {
-  for (uint32_t blk = simd_group; blk < 16; blk += kEighUpdateThreads / 32) {
+  for (uint32_t blk = simd_group; blk < 16;
+       blk += kEighUpdateThreads / c10::metal::simdgroup_size) {
     const uint32_t bi = blk / 4, bj = blk % 4;
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint32_t k = 0; k < 4; ++k) {
