@@ -169,11 +169,20 @@ def with_effects_fake(
 @with_effects.py_impl(ProxyTorchDispatchMode)
 def with_effects_proxy(
     mode,
-    token: torch.Tensor,
-    op: torch._ops.OpOverload,
+    token: torch.Tensor | None,
+    op: OpType,
     *args: tuple[Any, ...],
     **kwargs: dict[str, Any],
 ) -> tuple[torch.Tensor, ...]:
+    if op is torch.ops.higher_order.while_loop:
+        # Trace and register the two subgraphs before creating the wrapper.
+        # The generic has_side_effect(op) below would mark every loop impure.
+        from torch._higher_order_ops.while_loop import while_loop_tracing
+
+        return while_loop_tracing(
+            mode, *args, with_effects_prefix=(token, op), **kwargs
+        )
+
     with disable_proxy_modes_tracing():
         out = with_effects(token, op, *args, **kwargs)
 
