@@ -1023,7 +1023,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
 
         # adjust `benchmark_iters` to fit in the maximum benchmarking duration
         benchmark_sleep_ms = self._pre_start_sleep_ms(device_type, estimated_timing)
-        if estimated_timing + benchmark_sleep_ms > 0:
+        if 0 < estimated_timing + benchmark_sleep_ms < float("inf"):
             benchmark_iters = max(
                 min(
                     benchmark_iters,

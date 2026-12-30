@@ -284,7 +284,9 @@ class ConstantVariable(VariableTracker):
                         source=item_source,
                     )
                 )
-            return variables.BaseListVariable.cls_for(type(value))(items, **kwargs)
+            from .lists import sequence_cls_for
+
+            return sequence_cls_for(type(value))(items, **kwargs)
 
         return ConstantVariable(value, **kwargs)
 
