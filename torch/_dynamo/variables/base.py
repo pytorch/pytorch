@@ -14,7 +14,7 @@ imported from here:
 - _type_methods.py: Method, GetSet and Member, the entries of the tp_methods,
   tp_getset and tp_members tables, and their getters and setters
 - _slot_wrappers.py: the wrappers of the slotdefs table
-- _slot_defs.py: the type slot structs and SlotDef
+- _slot_defs.py: the type slot structs, SlotDef and the slotdefs table
 
 These components form the foundation of Dynamo's variable handling system,
 enabling accurate tracking and transformation of Python code into optimized
@@ -34,14 +34,6 @@ from collections.abc import Callable, ItemsView, KeysView, ValuesView
 from contextvars import ContextVar
 from typing import Any, NoReturn, TYPE_CHECKING
 
-from torch._C._dynamo import (
-    get_type_slots,
-    has_slot,
-    PyMappingSlots,
-    PyNumberSlots,
-    PySequenceSlots,
-    PyTypeSlots,
-)
 from torch._guards import ReconstructionStatus
 
 from .. import graph_break_hints, variables
@@ -66,8 +58,10 @@ from ._mutation_types import (
 )
 from ._slot_defs import (
     _BIT_FIELD,
+    _compute_slotdefs,
     _fill,
     _SLOT_FN,
+    _SLOTDEFS,
     _tp_type,
     _TYPE_FIELDS,
     MPSLOT,
@@ -182,6 +176,39 @@ _REEXPORTS = (
     _TYPE_FIELDS,
     SlotGroup,
     WrapperType,
+    MPSLOT,
+    NBSLOT,
+    richcmp_eq,
+    richcmp_ge,
+    richcmp_gt,
+    richcmp_le,
+    richcmp_lt,
+    richcmp_ne,
+    _SLOTDEFS,
+    SQSLOT,
+    TPSLOT,
+    _wrap_binaryfunc,
+    _wrap_binaryfunc_r,
+    wrap_call,
+    _wrap_delattr,
+    _wrap_delitem,
+    _wrap_descr_delete,
+    _wrap_descr_get,
+    _wrap_descr_set,
+    _wrap_getattro,
+    _wrap_hashfunc,
+    _wrap_indexargfunc,
+    _wrap_init,
+    _wrap_new,
+    _wrap_objobjargproc,
+    _wrap_objobjproc,
+    _wrap_setattr,
+    _wrap_sq_delitem,
+    _wrap_sq_item,
+    _wrap_sq_setitem,
+    _wrap_ternaryfunc,
+    _wrap_ternaryfunc_r,
+    _wrap_unaryfunc,
 )
 
 
@@ -274,528 +301,6 @@ class AsPythonConstantNotImplementedError(NotImplementedError):
         msg = f"{vt} is not a constant" if msg is None else msg
         super().__init__(msg)
         self.vt = vt
-
-
-# ---------------------------------------------------------------------------
-# SLOTDEFS: Dynamo's analog of CPython's static slotdefs[] table
-# (Objects/typeobject.c).  One global table, shared by every type, mapping a
-# dunder name to the VariableTracker method that implements it (``impl``, the
-# slotdefs "function" column) and a ``wrapper`` that adapts a generic call into
-# the right impl invocation (the slotdefs "wrapper" column: arity + operand
-# order).  CPython also stores a slot offset per entry; Dynamo does not need it
-# -- dispatch only cares which impl to call, and MRO lookup already tells us
-# whether a name resolves.  Per-VT variation is which impl method is overridden;
-# the table itself never varies.  Lives here alongside the ``*_impl`` methods it
-# names so mapping and implementations stay together; consumers (call_method
-# here, getattro in object_protocol) both read it without an import cycle.
-# ---------------------------------------------------------------------------
-
-
-# The declarative slot table (mirrors CPython's static slotdefs[] array).  Each
-# entry: dunder name, impl method, ``group`` + ``slot`` (which slot sub-struct
-# and bit -- reflected ops share the forward slot's group/slot), and wrapper
-# (call shape).
-_SLOTDEFS: list[SlotDef] = [
-    # SlotDef("__getattribute__", ),
-    # SlotDef("__getattr__", ),
-    # SlotDef("__setattr__", ),
-    # SlotDef("__delattr__", ),
-    TPSLOT("__repr__", "tp_repr_impl", PyTypeSlots.TP_REPR, _wrap_unaryfunc),
-    # tp_hash_impl returns (int, bool), not a VariableTracker like other impls.
-    TPSLOT(
-        "__hash__",
-        "tp_hash_impl",
-        PyTypeSlots.TP_HASH,
-        _wrap_hashfunc,  # pyrefly: ignore[bad-argument-type]
-    ),
-    TPSLOT("__call__", "call_function", PyTypeSlots.TP_CALL, wrap_call),
-    TPSLOT("__str__", "tp_str_impl", PyTypeSlots.TP_STR, _wrap_unaryfunc),
-    TPSLOT(
-        "__getattribute__",
-        "tp_getattro_impl",
-        PyTypeSlots.TP_GETATTRO,
-        _wrap_getattro,
-    ),
-    TPSLOT(
-        "__getattr__",
-        "tp_getattro_impl",
-        PyTypeSlots.TP_GETATTRO,
-        _wrap_getattro,
-    ),
-    TPSLOT(
-        "__setattr__",
-        "tp_setattro_impl",
-        PyTypeSlots.TP_SETATTRO,
-        _wrap_setattr,
-    ),
-    TPSLOT(
-        "__delattr__",
-        "tp_setattro_impl",
-        PyTypeSlots.TP_SETATTRO,
-        _wrap_delattr,
-    ),
-    TPSLOT(
-        "__lt__",
-        "tp_richcompare_impl",
-        PyTypeSlots.TP_RICHCOMPARE,
-        richcmp_lt,
-    ),
-    TPSLOT(
-        "__le__",
-        "tp_richcompare_impl",
-        PyTypeSlots.TP_RICHCOMPARE,
-        richcmp_le,
-    ),
-    TPSLOT(
-        "__eq__",
-        "tp_richcompare_impl",
-        PyTypeSlots.TP_RICHCOMPARE,
-        richcmp_eq,
-    ),
-    TPSLOT(
-        "__ne__",
-        "tp_richcompare_impl",
-        PyTypeSlots.TP_RICHCOMPARE,
-        richcmp_ne,
-    ),
-    TPSLOT(
-        "__gt__",
-        "tp_richcompare_impl",
-        PyTypeSlots.TP_RICHCOMPARE,
-        richcmp_gt,
-    ),
-    TPSLOT(
-        "__ge__",
-        "tp_richcompare_impl",
-        PyTypeSlots.TP_RICHCOMPARE,
-        richcmp_ge,
-    ),
-    TPSLOT("__iter__", "tp_iter_impl", PyTypeSlots.TP_ITER, _wrap_unaryfunc),
-    TPSLOT(
-        "__next__",
-        "tp_iternext_impl",
-        PyTypeSlots.TP_ITERNEXT,
-        _wrap_unaryfunc,
-    ),
-    TPSLOT(
-        "__get__",
-        "tp_descr_get_impl",
-        PyTypeSlots.TP_DESCR_GET,
-        _wrap_descr_get,
-    ),
-    TPSLOT(
-        "__set__",
-        "tp_descr_set_impl",
-        PyTypeSlots.TP_DESCR_SET,
-        _wrap_descr_set,
-    ),
-    TPSLOT(
-        "__delete__",
-        "tp_descr_set_impl",
-        PyTypeSlots.TP_DESCR_SET,
-        _wrap_descr_delete,
-    ),
-    TPSLOT("__init__", "tp_init_impl", PyTypeSlots.TP_INIT, _wrap_init),
-    TPSLOT("__new__", "tp_new_impl", PyTypeSlots.TP_NEW, _wrap_new),
-    # SlotDef("__del__", ...), # missing
-    # SlotDef("__buffer__", ...), # missing
-    # SlotDef("__release_buffer__", ...), # missing
-    # SlotDef("__await__", ...), # missing
-    # SlotDef("__aiter__", ...), # missing
-    # SlotDef("__anext__", ...), # missing
-    NBSLOT(
-        "__add__",
-        "nb_add_impl",
-        PyNumberSlots.NB_ADD,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__radd__",
-        "nb_add_impl",
-        PyNumberSlots.NB_ADD,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__sub__",
-        "nb_subtract_impl",
-        PyNumberSlots.NB_SUBTRACT,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rsub__",
-        "nb_subtract_impl",
-        PyNumberSlots.NB_SUBTRACT,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__mul__",
-        "nb_multiply_impl",
-        PyNumberSlots.NB_MULTIPLY,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rmul__",
-        "nb_multiply_impl",
-        PyNumberSlots.NB_MULTIPLY,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__mod__",
-        "nb_remainder_impl",
-        PyNumberSlots.NB_REMAINDER,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rmod__",
-        "nb_remainder_impl",
-        PyNumberSlots.NB_REMAINDER,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__divmod__",
-        "nb_divmod_impl",
-        PyNumberSlots.NB_DIVMOD,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rdivmod__",
-        "nb_divmod_impl",
-        PyNumberSlots.NB_DIVMOD,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__pow__",
-        "nb_power_impl",
-        PyNumberSlots.NB_POWER,
-        _wrap_ternaryfunc,
-    ),
-    NBSLOT(
-        "__rpow__",
-        "nb_power_impl",
-        PyNumberSlots.NB_POWER,
-        _wrap_ternaryfunc_r,
-    ),
-    NBSLOT(
-        "__neg__",
-        "nb_negative_impl",
-        PyNumberSlots.NB_NEGATIVE,
-        _wrap_unaryfunc,
-    ),
-    NBSLOT(
-        "__pos__",
-        "nb_positive_impl",
-        PyNumberSlots.NB_POSITIVE,
-        _wrap_unaryfunc,
-    ),
-    NBSLOT(
-        "__abs__",
-        "nb_absolute_impl",
-        PyNumberSlots.NB_ABSOLUTE,
-        _wrap_unaryfunc,
-    ),
-    NBSLOT(
-        "__bool__",
-        "nb_bool_impl",
-        PyNumberSlots.NB_BOOL,
-        _wrap_unaryfunc,
-    ),
-    NBSLOT(
-        "__invert__",
-        "nb_invert_impl",
-        PyNumberSlots.NB_INVERT,
-        _wrap_unaryfunc,
-    ),
-    NBSLOT(
-        "__lshift__",
-        "nb_lshift_impl",
-        PyNumberSlots.NB_LSHIFT,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rlshift__",
-        "nb_lshift_impl",
-        PyNumberSlots.NB_LSHIFT,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__rshift__",
-        "nb_rshift_impl",
-        PyNumberSlots.NB_RSHIFT,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rrshift__",
-        "nb_rshift_impl",
-        PyNumberSlots.NB_RSHIFT,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__and__",
-        "nb_and_impl",
-        PyNumberSlots.NB_AND,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rand__",
-        "nb_and_impl",
-        PyNumberSlots.NB_AND,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__xor__",
-        "nb_xor_impl",
-        PyNumberSlots.NB_XOR,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rxor__",
-        "nb_xor_impl",
-        PyNumberSlots.NB_XOR,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__or__",
-        "nb_or_impl",
-        PyNumberSlots.NB_OR,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__ror__",
-        "nb_or_impl",
-        PyNumberSlots.NB_OR,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__int__",
-        "nb_int_impl",
-        PyNumberSlots.NB_INT,
-        _wrap_unaryfunc,
-    ),
-    NBSLOT(
-        "__float__",
-        "nb_float_impl",
-        PyNumberSlots.NB_FLOAT,
-        _wrap_unaryfunc,
-    ),
-    NBSLOT(
-        "__iadd__",
-        "nb_inplace_add_impl",
-        PyNumberSlots.NB_INPLACE_ADD,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__isub__",
-        "nb_inplace_subtract_impl",
-        PyNumberSlots.NB_INPLACE_SUBTRACT,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__imul__",
-        "nb_inplace_multiply_impl",
-        PyNumberSlots.NB_INPLACE_MULTIPLY,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__imod__",
-        "nb_inplace_remainder_impl",
-        PyNumberSlots.NB_INPLACE_REMAINDER,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__ipow__",
-        "nb_inplace_power_impl",
-        PyNumberSlots.NB_INPLACE_POWER,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__ilshift__",
-        "nb_inplace_lshift_impl",
-        PyNumberSlots.NB_INPLACE_LSHIFT,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__irshift__",
-        "nb_inplace_rshift_impl",
-        PyNumberSlots.NB_INPLACE_RSHIFT,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__iand__",
-        "nb_inplace_and_impl",
-        PyNumberSlots.NB_INPLACE_AND,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__ixor__",
-        "nb_inplace_xor_impl",
-        PyNumberSlots.NB_INPLACE_XOR,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__ior__",
-        "nb_inplace_or_impl",
-        PyNumberSlots.NB_INPLACE_OR,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__floordiv__",
-        "nb_floor_divide_impl",
-        PyNumberSlots.NB_FLOOR_DIVIDE,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rfloordiv__",
-        "nb_floor_divide_impl",
-        PyNumberSlots.NB_FLOOR_DIVIDE,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__truediv__",
-        "nb_true_divide_impl",
-        PyNumberSlots.NB_TRUE_DIVIDE,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rtruediv__",
-        "nb_true_divide_impl",
-        PyNumberSlots.NB_TRUE_DIVIDE,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__ifloordiv__",
-        "nb_inplace_floor_divide_impl",
-        PyNumberSlots.NB_INPLACE_FLOOR_DIVIDE,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__itruediv__",
-        "nb_inplace_true_divide_impl",
-        PyNumberSlots.NB_INPLACE_TRUE_DIVIDE,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__index__",
-        "nb_index_impl",
-        PyNumberSlots.NB_INDEX,
-        _wrap_unaryfunc,
-    ),
-    NBSLOT(
-        "__matmul__",
-        "nb_matrix_multiply_impl",
-        PyNumberSlots.NB_MATRIX_MULTIPLY,
-        _wrap_binaryfunc,
-    ),
-    NBSLOT(
-        "__rmatmul__",
-        "nb_matrix_multiply_impl",
-        PyNumberSlots.NB_MATRIX_MULTIPLY,
-        _wrap_binaryfunc_r,
-    ),
-    NBSLOT(
-        "__imatmul__",
-        "nb_inplace_matrix_multiply_impl",
-        PyNumberSlots.NB_INPLACE_MATRIX_MULTIPLY,
-        _wrap_binaryfunc,
-    ),
-    # Mapping
-    MPSLOT(
-        "__len__",
-        "mp_length_impl",
-        PyMappingSlots.MP_LENGTH,
-        _wrap_unaryfunc,
-    ),
-    MPSLOT(
-        "__getitem__",
-        "mp_subscript_impl",
-        PyMappingSlots.MP_SUBSCRIPT,
-        _wrap_binaryfunc,
-    ),
-    MPSLOT(
-        "__setitem__",
-        "mp_ass_subscript_impl",
-        PyMappingSlots.MP_ASS_SUBSCRIPT,
-        _wrap_objobjargproc,
-    ),
-    MPSLOT(
-        "__delitem__",
-        "mp_ass_subscript_impl",
-        PyMappingSlots.MP_ASS_SUBSCRIPT,
-        _wrap_delitem,
-    ),
-    # Sequence
-    SQSLOT(
-        "__len__",
-        "sq_length_impl",
-        PySequenceSlots.SQ_LENGTH,
-        _wrap_unaryfunc,
-    ),
-    SQSLOT(
-        "__add__",
-        "sq_concat_impl",
-        PySequenceSlots.SQ_CONCAT,
-        _wrap_binaryfunc,
-    ),
-    SQSLOT(
-        "__mul__",
-        "sq_repeat_impl",
-        PySequenceSlots.SQ_REPEAT,
-        _wrap_indexargfunc,
-    ),
-    SQSLOT(
-        "__rmul__",
-        "sq_repeat_impl",
-        PySequenceSlots.SQ_REPEAT,
-        _wrap_indexargfunc,
-    ),
-    SQSLOT(
-        "__getitem__",
-        "sq_item_impl",
-        PySequenceSlots.SQ_ITEM,
-        _wrap_sq_item,
-    ),
-    SQSLOT(
-        "__setitem__",
-        "sq_ass_item_impl",
-        PySequenceSlots.SQ_ASS_ITEM,
-        _wrap_sq_setitem,
-    ),
-    SQSLOT(
-        "__delitem__",
-        "sq_ass_item_impl",
-        PySequenceSlots.SQ_ASS_ITEM,
-        _wrap_sq_delitem,
-    ),
-    SQSLOT(
-        "__contains__",
-        "sq_contains_impl",
-        PySequenceSlots.SQ_CONTAINS,
-        _wrap_objobjproc,
-    ),
-    SQSLOT(
-        "__iadd__",
-        "sq_inplace_concat_impl",
-        PySequenceSlots.SQ_INPLACE_CONCAT,
-        _wrap_binaryfunc,
-    ),
-    SQSLOT(
-        "__imul__",
-        "sq_inplace_repeat_impl",
-        PySequenceSlots.SQ_INPLACE_REPEAT,
-        _wrap_indexargfunc,
-    ),
-]
-
-
-@functools.cache
-def _compute_slotdefs(obj_type: type) -> dict[str, SlotDef]:
-    masks = get_type_slots(obj_type)
-    d: dict[str, SlotDef] = {}
-    for sd in _SLOTDEFS:
-        if sd.name in d:
-            continue
-        if has_slot(masks[sd.group.value], sd.slot):
-            d[sd.name] = sd
-    return d
 
 
 class VariableTrackerMeta(type):
