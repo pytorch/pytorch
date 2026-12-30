@@ -78,9 +78,6 @@ def _call_suppressed(source_lines: list[str], node: ast.Call) -> bool:
 def check_file(path: str) -> list[LintMessage]:
     with open(path, encoding="utf-8") as f:
         content = f.read()
-    # Parsing dominates the runtime, and every match needs this identifier.
-    if "Library" not in content:
-        return []
     try:
         tree = ast.parse(content, filename=path)
     except SyntaxError:
