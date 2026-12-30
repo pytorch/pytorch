@@ -2777,6 +2777,61 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(4)
     @skip_if_no_flydsl
     @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
+    def test_fused_flydsl_width_agreement(self) -> None:
+        """Ranks whose widths differ but pad alike raise, on a new state and on an existing one; the state stays usable,
+        a graph may be a width's first call, and each width has its own barrier channel."""
+        self._init_flydsl()
+        m, tp, first = 8192, self.world_size, self.rank == 0
+
+        def rand(rows, cols):
+            return torch.rand(rows, cols, dtype=torch.bfloat16, device=device_type)
+
+        def ag(k):
+            A_shard, Bs = rand(m // tp, k), [_fly_weight(k, 1536, "col")]
+            return A_shard, Bs, self._fly_ag(A_shard, Bs, 0, True)
+
+        def rs(n, k=1408):
+            A, B = rand(m, k), _fly_weight(k, n, "col")
+            return A, B, self._fly_rs(A, B, 0)
+
+        def check_ag(A_shard, Bs, out):
+            self._fly_check_ag(A_shard, Bs, 0, *out, True)
+
+        def check_rs(A, B, out):
+            self._fly_check_rs(A, B, 0, out)
+
+        for call, check, op, same, other in (
+            (ag, check_ag, "ag", 1300, 1400),
+            (rs, check_rs, "rs", 900, 1000),
+        ):
+            for _ in range(2):  # the first builds the state
+                with self.assertRaisesRegex(RuntimeError, "different states"):
+                    call(same if first else other)
+            check(*call(same))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = call(other)
+            graph.replay()
+            check(*captured)
+            (st,) = (
+                s
+                for key, s in _fused_flydsl._states.items()
+                if key[0] == op and s.k == 1408 and other in s.widths
+            )
+            self.assertEqual(st.widths, {same: 0, other: 1})
+            real = type(st).__call__
+            with mock.patch.object(
+                type(st), "__call__", autospec=True, side_effect=real
+            ) as spy:
+                check(*call(same))
+                check(*call(other))
+            self.assertEqual([c.args[-1] for c in spy.call_args_list], [0, 1])
+        # A reduce-scatter's K stays on its rank: the sum is right whatever the others pass.
+        check_rs(*rs(1000, 1300 if first else 1400))
+
+    @skip_if_lt_x_gpu(4)
+    @skip_if_no_flydsl
+    @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
     @torch._inductor.config.patch(_micro_pipeline_tp=True)
     @fresh_cache()
     def test_fused_flydsl_rowwise_compile(self) -> None:
@@ -3715,6 +3770,24 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
             self.assertEqual(_fused_flydsl.barrier_ms(group), 2**31 - 1)
             store.set_timeout(timedelta(seconds=-1))
             self.assertEqual(_fused_flydsl.barrier_ms(group), 0)
+
+    def test_width_channels(self) -> None:
+        """Each width agrees once and keeps its channel; the widths past the last free channel share the last one and
+        agree on every call, so no two agreed widths wait on one channel unchecked."""
+        with mock.patch.object(_fused_flydsl, "check_group_agrees") as agrees:
+            for channels, want, rounds in (
+                (3, [0, 1, 2, 2, 0, 1, 2], 5),
+                (1, [0, 0, 0, 0, 0, 0, 0], 7),
+                (8, [0, 1, 2, 3, 0, 1, 2], 4),
+            ):
+                agrees.reset_mock()
+                st = mock.Mock(widths={}, channels=channels)
+                got = [
+                    _fused_flydsl._width_channel(st, "op", width)
+                    for width in (100, 200, 300, 400, 100, 200, 300)
+                ]
+                self.assertEqual(got, want)
+                self.assertEqual(agrees.call_count, rounds)
 
     def test_states_warning(self) -> None:
         """One warning per (group, device), when it goes past STATES_WARN states or STATES_WARN_BYTES; replacing a state

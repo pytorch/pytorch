@@ -3,14 +3,16 @@
 
 Opt-in: the ops' wrappers (__init__.py) call all_gather_matmul / matmul_reduce_scatter only with
 TORCH_SYMM_MEM_ENABLE_FLYDSL_ASYNC_TP set, and only for calls ag_supported() / rs_supported() admit (bf16, the
-gather / scatter dim first in memory, "sum", the kernels' tile multiples, TP 2/4/8); anything else takes the
-wrapper's next branch. The scaled ops admit row-wise and tensor-wise E4M3FN on TP4/8 with BF16 output.
+gather / scatter dim first in memory, "sum", whole tiles or widths that are padded to them (see Widths), TP 2/4/8);
+anything else takes the wrapper's next branch. The scaled ops admit row-wise and tensor-wise E4M3FN on TP4/8 with
+BF16 output.
 This module imports only torch: FlyDSL, triton and the kernels (_fused_flydsl_kernels.py,
 built on torch's vendored FlyDSL GEMM) are imported on the first admitted call.
 
 Every rank of a group must make the same call (shapes, A and B layouts, env vars, the FlyDSL and triton installs): the
 route and the state are chosen from each rank's own arguments and environment. Ranks that differ fail in
 check_group_agrees() (a store timeout, or different states) or at the barrier's timeout; no wrong result is computed.
+The exception is a reduce-scatter's K: it stays on its rank, so ranks may pass different Ks that pad alike.
 
 All-gather + matmul (_AGState): one state per (K, N, TP, B layout, rows per rank, group, device, tile), running one
 kernel (agmm_gfx950): the first KC blocks
@@ -45,7 +47,8 @@ Tiles: both kernels run the 256x256 tile, except a narrow all-gather at small M 
 K; the tile order is recomputed for the tile grid.
 
 Widths: the kernels take whole tiles of K and N. Calls of other widths run on zero-padded operands (_padded) and return
-outputs of the caller's shape. The state is the padded shape's.
+outputs of the caller's shape. The state is the padded shape's; the ranks also agree on the width before the padding
+that crosses ranks (an all-gather's K, a reduce-scatter's N), see _width_channel.
 """
 
 from __future__ import annotations
@@ -473,6 +476,21 @@ def check_group_agrees(op, group, what):
         )
 
 
+def _width_channel(st, op, width):
+    """The barrier channel of the calls on state `st` with this width before the padding. A width's first call is one
+    more agreement (a store round trip, no device work, so also under CUDA graph capture). On later calls, ranks that
+    pass different widths wait on different channels: the barrier times out, and no padding is taken for data. The last
+    channel is for the widths that find no other left: their calls agree every time, and each leaves one small key per
+    rank in the group's store. With the default signal pad only a TP 8 reduce-scatter has that many widths per state."""
+    channel = st.widths.get(width)
+    if channel is None:
+        check_group_agrees(op, st.group, f"{op} width {width} before padding")
+        channel = min(len(st.widths), st.channels - 1)
+        if channel < st.channels - 1:
+            st.widths[width] = channel
+    return channel
+
+
 def _control_block(ms):
     """The fused kernels' int32 control block: [epoch, timeout reporters, timeout ms (2^31 - 1 for none), unused]."""
     return torch.tensor(
@@ -560,6 +578,7 @@ class _AGState:
         self.half = self.shard + (lm if fp8 else 0)
         what = f"fused_all_gather_matmul M {m} K {k} N {n} out {cols} B transposed {b_t} tile {tile} fp8 {fp8} KC {kc}"
         check_group_agrees("fused_all_gather_matmul", group, what)
+        pad_bytes = symm_mem.get_signal_pad_size()
         self.buf = symm_mem.empty(
             2 * self.half, dtype=torch.int32, device=torch.device("cuda")
         )
@@ -572,6 +591,9 @@ class _AGState:
         self.mult = kc // (world - 1)
         self.prm = K.gemm_param(m, n, k, b_t, _group_m(lm // bm), bm, fp8=fp8)
         self.stream = None
+        self.widths: dict = {}
+        # The signal pad's size when buf was allocated: a later set_signal_pad_size() does not change buf's pad.
+        self.channels = pad_bytes // (4 * world)
         # Compiling also runs the kernel once: with kc 0 (no copy blocks) on flags far past any target.
         never = torch.full_like(self.flags, 1 << 30)
         a0 = torch.empty(m, k, dtype=b.dtype, device="cuda")
@@ -602,7 +624,7 @@ class _AGState:
         torch.cuda.synchronize()
         check_group_agrees("fused_all_gather_matmul", group, what + " built")
 
-    def __call__(self, a_shard, b, scales):
+    def __call__(self, a_shard, b, scales, channel):
         # Every wait target is a multiple of the epoch, so advance it last: only the launch itself can raise after it.
         K = self.K
         gat = torch.empty(self.m, self.k, dtype=b.dtype, device="cuda")
@@ -630,7 +652,7 @@ class _AGState:
             stage(sa, full_scale, self.shard)
             scales = full_scale, sb
         K._flush[(FLUSH_PROGRAMS,)](self.sink, num_warps=1)
-        self.hdl.barrier(channel=0, timeout_ms=self.bar_ms)
+        self.hdl.barrier(channel=channel, timeout_ms=self.bar_ms)
         K._bump[(1,)](self.ep, num_warps=1)
         self.gemm(
             c,
@@ -689,8 +711,9 @@ def _ag_2d(a, b, k, n, b_t, group, scales=None, return_a=True):
             kc = KC.get((k, n, world), KC_DEFAULT[world])
             st = _AGState(lm * world, k, n, cols, b_t, kc, group, b, tile)
             _store_state(skey, st, group.group_name, a.device.index)
+        channel = _width_channel(st, "fused_all_gather_matmul", out_k)
         _order_streams(st)
-        gat, c = st(a, b, scales)
+        gat, c = st(a, b, scales, channel)
     return (gat[:, :out_k].contiguous() if return_a else None), c
 
 
@@ -753,6 +776,7 @@ class _RSState:
         fp8 = b.dtype == torch.float8_e4m3fn
         what = f"fused_matmul_reduce_scatter M {m} K {k} N {n} B transposed {b_t} fp8 {fp8} R {r}"
         check_group_agrees("fused_matmul_reduce_scatter", group, what)
+        pad_bytes = symm_mem.get_signal_pad_size()
         self.buf = symm_mem.empty(
             m * n + self.nb * 32 * 2,
             dtype=torch.bfloat16,
@@ -766,6 +790,9 @@ class _RSState:
         self.ep = _control_block(self.ms)
         self.prm = K.gemm_param(m, n, k, b_t, fp8=fp8)
         self.stream = None
+        self.widths: dict = {}
+        # The signal pad's size when buf was allocated: a later set_signal_pad_size() does not change buf's pad.
+        self.channels = pad_bytes // (4 * world)
         # Compiling also runs the kernel once with no reducers and every peer entry on this rank's own staging, counter
         # offset 0: counter adds land on staging words every call rewrites.
         table = torch.full(
@@ -795,10 +822,10 @@ class _RSState:
         torch.cuda.synchronize()
         check_group_agrees("fused_matmul_reduce_scatter", group, what + " built")
 
-    def __call__(self, a, b, scales):
+    def __call__(self, a, b, scales, channel):
         # Every wait target is a multiple of the epoch, so advance it last: only the launch itself can raise after it.
         out = torch.empty(self.lm, self.n, dtype=torch.bfloat16, device="cuda")
-        self.hdl.barrier(channel=0, timeout_ms=self.bar_ms)
+        self.hdl.barrier(channel=channel, timeout_ms=self.bar_ms)
         self.K._bump[(1,)](self.ep, num_warps=1)
         self.gemm(
             self.stage,
@@ -853,8 +880,9 @@ def _rs_2d(a, b, k, n, b_t, group, scales=None):
                 )
             st = _RSState(m, k, n, b_t, r, (g, c), group, a, b)
             _store_state(skey, st, group.group_name, a.device.index)
+        channel = _width_channel(st, "fused_matmul_reduce_scatter", cols)
         _order_streams(st)
-        out = st(a, b, scales)
+        out = st(a, b, scales, channel)
     return out[:, :cols].contiguous()
 
 
