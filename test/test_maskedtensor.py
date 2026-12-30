@@ -291,6 +291,23 @@ class TestBasicsDevice(TestCase):
             _compare_mt_t(dense_mt, dense_data)
             _compare_mt_t(mt.grad.to_dense(), dense_data.grad)
 
+    def test_to_dense_dtype(self, device):
+        data = torch.randn((3, 3), device=device)
+        mask = (data > 0).bool()
+
+        for layout in (torch.strided, torch.sparse_coo):
+            if layout == torch.sparse_coo:
+                mt = masked_tensor(data.to_sparse_coo(), mask.to_sparse_coo())
+            else:
+                mt = masked_tensor(data, mask)
+
+            result = mt.to_dense(dtype=torch.float64)
+
+            self.assertEqual(result.get_data().dtype, torch.float64)
+            expected = mt.get_data().to_dense().to(torch.float64)
+            self.assertEqual(result.get_data(), expected)
+            self.assertEqual(result.get_mask().dtype, torch.bool)
+
     def test_to_dense_and_sparse_coo(self, device):
         for sample in _generate_sample_data(device=device, layout=torch.strided):
             data = sample.input
@@ -427,6 +444,18 @@ class TestBasicsDevice(TestCase):
         self.assertEqual(now_contiguous_mt.is_contiguous(), True)
         self.assertEqual(now_contiguous_mt.get_data().is_contiguous(), True)
         self.assertEqual(now_contiguous_mt.is_contiguous(), True)
+
+    def test_contiguous_memory_format(self, device):
+        data = torch.randn((2, 3, 4, 5), device=device)
+        mask = (data > 0).bool()
+        mt = masked_tensor(data, mask)
+
+        result = mt.contiguous(memory_format=torch.channels_last)
+
+        expected_strides = data.contiguous(memory_format=torch.channels_last).stride()
+        self.assertEqual(result.get_data().stride(), expected_strides)
+        self.assertEqual(result.get_mask().stride(), result.get_data().stride())
+        self.assertEqual(result.get_mask().dtype, torch.bool)
 
 class TestUnary(TestCase):
     hw_classification = HardwareClassification.GENERIC
