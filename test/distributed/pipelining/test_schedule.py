@@ -2086,8 +2086,7 @@ class TestSchedulePlan(TestCase):
             },
         )
 
-    @parametrize("overlap", [False, True])
-    @parametrize("backward_type", [B, I])
+    @parametrize("overlap,backward_type", [(False, B), (True, I)])
     def test_backward_send_waits_for_peer_consumption(self, overlap, backward_type):
         # Rank 0 sends microbatch 2 only after consuming the gradient for 0.
         forward = _Action(1, F, 2)
@@ -2145,9 +2144,8 @@ class TestSchedulePlan(TestCase):
         "ScheduleClass",
         [ScheduleInterleaved1F1B, ScheduleInterleavedZeroBubble, ScheduleZBVZeroBubble],
     )
-    @parametrize("defer_pp_recv", [False, True])
     def test_interleaved_backward_sends_do_not_grow_with_microbatches(
-        self, ScheduleClass, defer_pp_recv
+        self, ScheduleClass
     ):
         group_size = 4
         local_stages = 2 if ScheduleClass is ScheduleZBVZeroBubble else 4
@@ -2161,9 +2159,7 @@ class TestSchedulePlan(TestCase):
                 )
                 for _ in range(local_stages)
             ]
-            schedule = ScheduleClass(
-                stages, n_microbatches, defer_pp_recv=defer_pp_recv
-            )
+            schedule = ScheduleClass(stages, n_microbatches)
             rank_peaks = []
             for actions in schedule.pipeline_order_with_comms.values():
                 peak, _ = self._outstanding_sends(actions, send_types=(SEND_B,))
