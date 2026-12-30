@@ -1836,24 +1836,26 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
 
         holder = threading.Thread(target=hold_lock)
         holder.start()
-        self.assertTrue(lock_acquired.wait(30))
 
         async def run():
-            other_ran_while_locked = False
-
-            async def other_task():
-                nonlocal other_ran_while_locked
-                other_ran_while_locked = True
-                release_lock.set()
-
             waiting = asyncio.create_task(second.wait_notifications_async(timeout=5))
-            other = asyncio.create_task(other_task())
-            await other
-            self.assertTrue(other_ran_while_locked)
-            first.send_notification(second.peer_id, b"unblocked").wait()
-            self.assertEqual(await waiting, [(first.peer_id, b"unblocked")])
+            try:
+                # The notification waiter gets one turn while the holder
+                # still owns the lock. This coroutine must then resume.
+                await asyncio.sleep(0)
+                self.assertTrue(second._operation_lock.locked())
+                self.assertFalse(waiting.done())
+                release_lock.set()
+                first.send_notification(second.peer_id, b"unblocked").wait()
+                self.assertEqual(await waiting, [(first.peer_id, b"unblocked")])
+            finally:
+                release_lock.set()
+                if not waiting.done():
+                    waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
 
         try:
+            self.assertTrue(lock_acquired.wait(30))
             asyncio.run(run())
         finally:
             release_lock.set()

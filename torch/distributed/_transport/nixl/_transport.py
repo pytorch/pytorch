@@ -299,10 +299,13 @@ class NIXLTransport(Transport):
 
     @asynccontextmanager
     async def _locked_async(self, deadline: float):
+        delay = 1e-6
         while not self._operation_lock.acquire(blocking=False):
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError("transport lock wait timed out")
-            await asyncio.sleep(0)
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 2, 1e-3)
         try:
             yield
         finally:
@@ -419,7 +422,6 @@ class NIXLTransport(Transport):
         This first takes the transport lock, which serializes NIXL calls, and
         waits up to the transport's default timeout for it whatever ``timeout``
         is, even ``timeout=0``, raising ``TimeoutError`` if it stays busy.
-        Returning early instead would let transfers starve asyncio waiters.
         """
         timeout = self._timeout if timeout is None else timeout
         _validate_timeout(timeout)
@@ -459,9 +461,11 @@ class NIXLTransport(Transport):
     ) -> list[Notification]:
         """See ``Transport.wait_notifications_async``.
 
-        Yields to the asyncio event loop while waiting for the transport lock
-        and while polling for notifications, so an in-flight transfer holding
-        ``_operation_lock`` does not block unrelated asyncio tasks.
+        Each poll can wait up to the transport's default timeout for the
+        lock, even when ``timeout=0``, and raises ``TimeoutError`` if the lock
+        stays busy. Waiting for the lock lets notifications make progress
+        under transfer contention. Lock waits and notification polling both
+        yield to the asyncio event loop.
         """
         _validate_timeout(timeout)
         timeout = self._timeout if timeout is None else timeout
