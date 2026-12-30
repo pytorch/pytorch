@@ -48,16 +48,11 @@ configure_file(
     ${CMAKE_BINARY_DIR}/caffe2/core/macros.h)
 
 # ---[ Installing the header files
-install(DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/../caffe2
-        DESTINATION include
-        FILES_MATCHING PATTERN "*.h")
+torch_install_headers(DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/../caffe2 DESTINATION . PATTERNS "*.h")
 if(NOT INTERN_BUILD_ATEN_OPS)
-  install(DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/../aten/src/ATen/core
-          DESTINATION include/ATen
-          FILES_MATCHING PATTERN "*.h")
+  torch_install_headers(DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/../aten/src/ATen/core DESTINATION ATen PATTERNS "*.h")
 endif()
-install(FILES ${CMAKE_BINARY_DIR}/caffe2/core/macros.h
-        DESTINATION include/caffe2/core)
+torch_install_headers(FILES ${CMAKE_BINARY_DIR}/caffe2/core/macros.h DESTINATION caffe2/core)
 
 # ---[ ATen specific
 if(INTERN_BUILD_ATEN_OPS)

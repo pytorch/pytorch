@@ -15,16 +15,13 @@ file(TO_CMAKE_PATH "${PROJECT_SOURCE_DIR}" _project_src)
 file(TO_CMAKE_PATH "${CMAKE_BINARY_DIR}" _cmake_bindir)
 
 # --- Header wrapping with TORCH_STABLE_ONLY guards ---
-# Wrap installed headers so they error when included with TORCH_STABLE_ONLY
-# or TORCH_TARGET_VERSION defined. This is done at install time via a script.
-install(CODE "
-  execute_process(
-    COMMAND \"${_python_exe}\"
-      \"${_project_src}/tools/wrap_headers.py\"
-      \"\${CMAKE_INSTALL_PREFIX}/${TORCH_INSTALL_INCLUDE_DIR}\"
-    COMMAND_ERROR_IS_FATAL ANY
-  )
-")
+# Wrap and install headers. Codegen writes some of them, so do it after the
+# libraries are built.
+set(_header_deps torch)
+if(TARGET torch_python)
+  list(APPEND _header_deps torch_python)
+endif()
+torch_finalize_headers("${TORCH_INSTALL_INCLUDE_DIR}" ${_header_deps})
 
 # --- Compile commands merging ---
 # Merge compile_commands.json from build subdirectories.

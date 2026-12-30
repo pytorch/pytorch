@@ -77,5 +77,5 @@ set_target_properties(torch_shm_manager PROPERTIES
   INSTALL_RPATH "${_rpath_portable_origin}/../lib")
 
 install(TARGETS shm LIBRARY DESTINATION ${LIBSHM_INSTALL_LIB_SUBDIR})
-install(FILES libshm.h DESTINATION "include")
+torch_install_headers(FILES libshm.h DESTINATION .)
 install(TARGETS torch_shm_manager DESTINATION "bin")

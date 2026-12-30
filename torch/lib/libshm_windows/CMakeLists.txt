@@ -20,7 +20,7 @@ target_link_libraries(shm torch c10)
 
 
 install(TARGETS shm DESTINATION "${LIBSHM_INSTALL_LIB_SUBDIR}")
-install(FILES libshm.h DESTINATION "include")
+torch_install_headers(FILES libshm.h DESTINATION .)
 
 if(MSVC AND BUILD_SHARED_LIBS)
   install(FILES $<TARGET_PDB_FILE:shm> DESTINATION "${LIBSHM_INSTALL_LIB_SUBDIR}" OPTIONAL)

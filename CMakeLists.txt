@@ -173,6 +173,7 @@ set(CMAKE_C_STANDARD
 
 # ---[ Utils
 include(cmake/public/utils.cmake)
+include(cmake/WrapHeaders.cmake)
 
 # --- [ Check that minimal gcc version is 11.3+
 if(CMAKE_COMPILER_IS_GNUCXX AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11.3)
