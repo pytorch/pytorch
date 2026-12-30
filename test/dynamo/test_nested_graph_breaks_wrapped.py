@@ -10,38 +10,52 @@ from torch._dynamo.testing import make_test_cls_with_patches
 try:
     from . import (
         test_activation_checkpointing,
+        test_closures,
         test_comprehensions,
         test_ctx_manager,
+        test_dataclasses,
         test_decorators,
         test_dicts,
         test_exceptions,
         test_functions,
         test_global,
+        test_guards,
         test_hooks,
+        test_itertools,
         test_list,
         test_misc,
         test_modules,
+        test_namedtuples,
+        test_numpy,
         test_recompiles,
         test_repros,
+        test_sets,
         test_subgraphs,
         test_unspec,
     )
 except ImportError:
     import test_activation_checkpointing
+    import test_closures
     import test_comprehensions
     import test_ctx_manager
+    import test_dataclasses
     import test_decorators
     import test_dicts
     import test_exceptions
     import test_functions
     import test_global
+    import test_guards
     import test_hooks
+    import test_itertools
     import test_list
     import test_misc
 
     import test_modules
+    import test_namedtuples
+    import test_numpy
     import test_recompiles
     import test_repros
+    import test_sets
     import test_subgraphs
     import test_unspec
 
@@ -70,20 +84,31 @@ def make_nested_cls(cls, *extra_patches):
 
 
 tests = [
+    getattr(
+        test_activation_checkpointing, "ActivationCheckpointingViaTagsTestsCUDA", None
+    ),
+    test_closures.ClosureTests,
     test_comprehensions.ComprehensionTests,
     test_ctx_manager.CtxManagerTests,
+    test_dataclasses.DataclassTests,
     test_decorators.DecoratorTests,
     test_dicts.DictTests,
     test_exceptions.ExceptionTests,
     test_functions.FunctionTests,
     test_functions.DefaultsTests,
     test_global.TestGlobals,
+    test_guards.GuardTests,
     test_hooks.HooksTests,
+    test_itertools.ItertoolsTests,
     test_list.TupleTests,
+    test_list.SequenceTracingTests,
     test_misc.MiscTests,
     test_modules.NNModuleTests,
+    test_namedtuples.NamedTupleTests,
+    test_numpy.NumpyTests,
     test_recompiles.RecompileTests,
     test_repros.ReproTests,
+    test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
 ]
 tests.extend(test_activation_checkpointing.get_via_tags_device_test_classes())
@@ -91,6 +116,8 @@ tests.extend(test_functions.get_function_device_test_classes())
 
 test = None
 for test in tests:
+    if not test:
+        continue
     make_nested_cls(test)
 
 del test
@@ -102,9 +129,11 @@ make_nested_cls(
 )
 
 # Bind generated classes so static checkers see the names.
+NestedGraphBreaksClosureTests = test_classes["NestedGraphBreaksClosureTests"]
 NestedGraphBreaksDecoratorTests = test_classes["NestedGraphBreaksDecoratorTests"]
 NestedGraphBreaksDefaultsTests = test_classes["NestedGraphBreaksDefaultsTests"]
 NestedGraphBreaksFunctionTests = test_classes["NestedGraphBreaksFunctionTests"]
+NestedGraphBreaksGuardTests = test_classes["NestedGraphBreaksGuardTests"]
 NestedGraphBreaksMiscTests = test_classes["NestedGraphBreaksMiscTests"]
 NestedGraphBreaksReproTests = test_classes["NestedGraphBreaksReproTests"]
 NestedGraphBreaksSubGraphTests = test_classes["NestedGraphBreaksSubGraphTests"]
@@ -115,10 +144,10 @@ xfails = [
     # variable naming issues (debug_force_nested_calls changes L['x'] to L['args'][0])
     NestedGraphBreaksMiscTests.test_flat_name_to_original_fqn_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_compare_shapes_with_constant_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_guard_failure_fn2_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_guard_failure_fn_shape_control_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_guard_filter_fn_by_name_and_value_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_guard_sym_node_fstring_when_used_nested_graph_breaks,
+    NestedGraphBreaksGuardTests.test_guard_failure_fn2_nested_graph_breaks,
+    NestedGraphBreaksGuardTests.test_guard_failure_fn_shape_control_nested_graph_breaks,
+    NestedGraphBreaksGuardTests.test_guard_filter_fn_by_name_and_value_nested_graph_breaks,
+    NestedGraphBreaksGuardTests.test_guard_sym_node_fstring_when_used_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_replay_side_effects_config_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_replay_side_effects_model_attr_nested_graph_breaks,
     # caching_precompile initializes the package before debug_force_nested_calls
@@ -141,7 +170,7 @@ xfails = [
     NestedGraphBreaksMiscTests.test_torch_guards_stack_frame_register_inlining_deep_nested_graph_breaks,
     NestedGraphBreaksMiscTests.test_torch_guards_stack_frame_register_inlining_nested_graph_breaks,
     # differing op_count
-    NestedGraphBreaksMiscTests.test_nested_closure_nested_graph_breaks,
+    NestedGraphBreaksClosureTests.test_nested_closure_nested_graph_breaks,
     # debug_force_nested_calls tries to inline skipped functions
     NestedGraphBreaksTupleTests.test_binop_add_nested_graph_breaks,
     NestedGraphBreaksTupleTests.test_binop_imul_nested_graph_breaks,

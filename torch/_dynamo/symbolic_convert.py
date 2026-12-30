@@ -37,7 +37,6 @@ import itertools
 import linecache
 import logging
 import operator
-import re
 import sys
 import threading
 import traceback
@@ -81,6 +80,7 @@ from ._exception_stack import ExceptionStack, pygen_fetch_stopiteration_value, S
 from ._source_range_format import get_instruction_source_311
 from ._tensor_computation_trace import format_tensor_computation_trace
 from .bytecode_analysis import (
+    find_live_code,
     get_indexof,
     JUMP_OPNAMES,
     livevars_analysis,
@@ -191,6 +191,7 @@ from .variables.ctx_manager import (
     WithEnterFunctionVariable,
     WithExitFunctionVariable,
 )
+from .variables.deques import DequeIteratorVariable, DequeReverseIteratorVariable
 from .variables.dicts import ConstDictVariable
 from .variables.exception import TracebackVariable
 from .variables.functions import (
@@ -208,15 +209,10 @@ from .variables.functions import (
 from .variables.iter import MAX_ITERATOR_LIMIT
 from .variables.lazy import LazyVariableTracker
 from .variables.lists import (
-    BaseListVariable,
-    DequeIteratorVariable,
-    DequeReverseIteratorVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
     SliceVariable,
-    TupleIteratorVariable,
-    TupleVariable,
 )
 from .variables.misc import CellVariable, NullVariable, UnknownVariable
 from .variables.nn_module import NNModuleVariable, UnspecializedNNModuleVariable
@@ -252,6 +248,7 @@ from .variables.torch_function import (
     SymbolicTorchFunctionState,
     TorchFunctionModeVariable,
 )
+from .variables.tuples import TupleIteratorVariable, TupleVariable
 from .variables.user_defined import (
     RemovableHandleVariable,
     UserDefinedClassVariable,
@@ -1369,6 +1366,8 @@ class InstructionTranslatorBase(
         # blockstacks (with or try...else) and allow for early returns. Consequently,
         # there can be multiple RETURN_VALUE instructions. Another heuristic is to
         # halt detection upon encountering the first RETURN_VALUE or RETURN_CONST.
+        # Python 3.12 also moved except blocks to the end of the function. They jump back
+        # to the code after their try block, so skip jumps that can no longer run.
 
         # These heuristics can result in both false positives and negatives, but
         # in either case, the Dynamo code remains valid. For false positives
@@ -1387,13 +1386,19 @@ class InstructionTranslatorBase(
                 raise AssertionError(
                     "expected cur_tx.instruction_pointer is not None to be true"
                 )
+            back_jumps = set()
             for inst in cur_tx.instructions[cur_tx.instruction_pointer :]:
                 if inst.opname in ("RETURN_VALUE", "RETURN_CONST"):
                     break
                 if inst.opname in JUMP_OPNAMES:
                     jump_offset = inst.argval
                     if jump_offset < cur_offset:
-                        return True
+                        back_jumps.add(cur_tx.indexof[inst])
+            if back_jumps:
+                cur_index = cur_tx.instruction_pointer - 1
+                live = find_live_code(cur_tx.instructions, cur_tx.indexof, cur_index)
+                if back_jumps & live:
+                    return True
             cur_tx = cur_tx.parent
         return False
 
@@ -2126,8 +2131,7 @@ class InstructionTranslatorBase(
         self.stack.append(val)
 
     def _source_location_of(self, inst: Instruction) -> SourceLocation | None:
-        # Keyed by id because Instruction.__hash__ is a Python-level call; the
-        # entry keeps the instruction alive so the id cannot be reused.
+        # The entry keeps the instruction alive so the id cannot be reused.
         cache = self._source_location_cache
         entry = cache.get(id(inst))
         if entry is not None and entry[0] is inst:
@@ -3230,10 +3234,7 @@ class InstructionTranslatorBase(
                     "expected isinstance(null, NullVariable) to be true"
                 )
 
-        if not isinstance(
-            argsvars,
-            BaseListVariable,
-        ):
+        if not isinstance(argsvars, (ListVariable, TupleVariable)):
             argsvars = TupleVariable(unpack_iterable(self, argsvars))
 
         # Unpack for cases like fn(**obj) where obj is a map
@@ -3241,7 +3242,7 @@ class InstructionTranslatorBase(
             kwargsvars = DictBuiltinVariable.call_custom_dict(self, dict, kwargsvars)  # type: ignore[arg-type]
 
         # pyrefly: ignore [unbound-name]
-        if not isinstance(argsvars, BaseListVariable) or not isinstance(
+        if not isinstance(argsvars, (ListVariable, TupleVariable)) or not isinstance(
             # pyrefly: ignore [unbound-name]
             kwargsvars,
             ConstDictVariable,
@@ -4000,14 +4001,14 @@ class InstructionTranslatorBase(
     def _maybe_sync_dealloc_subscr(
         self, obj: VariableTracker, key: VariableTracker
     ) -> None:
+        from .variables.deques import DequeVariable
         from .variables.dicts import ConstDictVariable
-        from .variables.lists import BaseListVariable
 
         # TODO(dynamo-team): Refactor this to use sq_item / mp_ass_subscript
 
         item_var = None
         try:
-            if isinstance(obj, BaseListVariable):
+            if isinstance(obj, (ListVariable, TupleVariable, DequeVariable)):
                 item_var = obj.getitem_const(
                     self,  # pyrefly: ignore [bad-argument-type]
                     key,
@@ -5211,8 +5212,7 @@ class InstructionTranslatorBase(
 
     def is_co_filename_from_nn_modules(self) -> bool:
         filename = getattr(self.f_code, "co_filename", "<unknown>")
-        nn_modules_pattern = re.compile(r".*torch/nn/modules.*")
-        return nn_modules_pattern.match(normalize_path_separator(filename)) is not None
+        return "torch/nn/modules" in normalize_path_separator(filename)
 
     def store_global_weakref_by_id(self, prefix: str, value: object) -> str:
         global_name = self.output.install_global_by_id(prefix, weakref.ref(value))
@@ -6357,17 +6357,21 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         return (
             config.nested_graph_breaks
             and self._allow_nested_graph_breaks
-            and self.funcvar.should_allow_nested_graph_breaks()
+            and self._function_allows_nested_graph_breaks
             and self._can_compile_inline_stack(self.parent)
             and self.output.current_tracer.parent is None
         )
+
+    @functools.cached_property
+    def _function_allows_nested_graph_breaks(self) -> bool:
+        return self.funcvar.should_allow_nested_graph_breaks()
 
     @staticmethod
     def _can_compile_inline_stack(tx: InstructionTranslatorBase) -> bool:
         while isinstance(tx, InliningInstructionTranslator):
             if (
                 not tx._allow_nested_graph_breaks
-                or not tx.funcvar.should_allow_nested_graph_breaks()
+                or not tx._function_allows_nested_graph_breaks
                 or not tx._can_compile_partial_graph()
             ):
                 return False

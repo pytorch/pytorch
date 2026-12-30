@@ -57,7 +57,7 @@ enum class GemmEpilogue : int { None = 0, Bias = 1 };
 // ms - matrix stride along the reduction/output dimension
 // xs - vector stride
 // bias_r/bias_c - row/col strides of the bias (for addmm)
-// rows, x_ld/y_ld - gemv_rows: rows of x, row strides of x and y
+// rows, x_ld/y_ld - rows of x and row strides of x and y for multi-row GEMV
 // 64-bit so huge operands fit; kernels narrow to their IDX template width.
 struct GemvDims {
   int64_t n, K, ld, ms, xs;
@@ -75,6 +75,19 @@ C10_METAL_CONSTEXPR int kGemvRowsCols = 2; // gemv_rows output columns/TG
 C10_METAL_CONSTEXPR int kGemvRowsMax = 4; // most rows of x gemv_rows takes
 C10_METAL_CONSTEXPR int kGemvRowsSplitBytes = 1 << 18; // longest row split by K
 C10_METAL_CONSTEXPR int kGemvDefaultCores = 10; // fallback core count
+
+struct GemvRowsTile {
+  int cols;
+  int nsimd;
+};
+
+// Multi-row t2d tiles in increasing width. Halve the SIMD groups on the
+// widest tile to keep the four-row kernel's FP32 partials near 16 KiB.
+C10_METAL_CONSTEXPR GemvRowsTile kGemvT2dTiles[] = {
+    {32, kGemvT2dSimdgroups},
+    {64, kGemvT2dSimdgroups},
+    {128, kGemvT2dSimdgroups / 2}};
+
 // A 32-bit-index gemv K loop steps at most this far past K (gemv_nt_sk at 2x
 // unroll, at most one element per load byte); closer than that to INT32_MAX
 // the host dispatches the _i64 kernels.
@@ -102,6 +115,36 @@ struct EighParams {
   bool compute_v;
   bool upper; // UPLO: true read upper triangle, false read lower
 };
+
+struct EighBlockParams {
+  uint32_t n;
+  uint32_t ld; // padded size, nb * kEighBlock
+  uint32_t nb; // number of blocks, even
+  uint32_t round;
+  float tol;
+  bool compute_v;
+  bool upper;
+};
+
+// Block size of the blocked Jacobi kernels; each block pair is a
+// 2 * kEighBlock square solved by one threadgroup
+C10_METAL_CONSTEXPR uint32_t kEighBlock = 16;
+
+// Threads per eigh_block_update_{a,q} threadgroup
+C10_METAL_CONSTEXPR uint32_t kEighUpdateThreads = 256;
+
+// Per-matrix blocked Jacobi state: max |a|^2 as float bits, whether the current
+// sweep rotated, whether a previous sweep made no rotation
+C10_METAL_CONSTEXPR uint32_t kEighBlockStateSize = 3;
+
+// Sweeps encoded by the blocked path; kernels of converged matrices exit early
+C10_METAL_CONSTEXPR uint32_t kEighBlockMaxSweeps = 40;
+
+// Largest n that fits eigh_jacobi's static threadgroup arrays
+C10_METAL_CONSTEXPR uint32_t kEighMaxStagedN = 96;
+
+// Max SIMD-groups per eigh_jacobi threadgroup
+C10_METAL_CONSTEXPR uint32_t kEighMaxSimdGroups = 16;
 
 struct EigParams {
   int64_t n;
