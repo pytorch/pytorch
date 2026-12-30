@@ -1116,8 +1116,8 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         seen, record = self._record_reconstructed_types()
 
         def fn(x):
-            stream = MyStream()
-            event = MyEvent()
+            stream = MyStream(device="cpu")
+            event = MyEvent(device="cpu")
             torch._dynamo.graph_break()
             record(stream, event)
             return x + 1
@@ -1143,8 +1143,8 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         stream_cls = FirstStream
 
         def fn(x):
-            stream = stream_cls()
-            event = MyEvent()
+            stream = stream_cls(device="cpu")
+            event = MyEvent(device="cpu")
             torch._dynamo.graph_break()
             record(stream, event)
             return x + 1
