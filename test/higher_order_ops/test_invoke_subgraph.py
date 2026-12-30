@@ -3520,8 +3520,9 @@ class <lambda>(torch.nn.Module):
             return x * 0.5 + reg(h, w)
 
         def fn_unpaired_fw(x, w):
-            h = reg(x, w)
-            return reg(h.detach(), w)
+            h1 = reg(x, w)
+            h2 = reg(x, w)
+            return h1.detach() + h2
 
         torch.manual_seed(0)
         x0 = torch.randn(16, 32) * 0.15
@@ -3550,8 +3551,7 @@ class <lambda>(torch.nn.Module):
                         yc.sum().backward()
 
                     self.assertEqual(yc, yr)
-                    if fn_name != "unpaired_fw":
-                        self.assertIsNotNone(xc.grad)
+                    self.assertIsNotNone(xc.grad)
                     self.assertIsNotNone(wc.grad)
                     self.assertEqual(xc.grad, xr.grad)
                     self.assertEqual(wc.grad, wr.grad)
@@ -3722,6 +3722,281 @@ class <lambda>(torch.nn.Module):
         self.assertIsNotNone(wc.grad)
         self.assertEqual(xc.grad, xr.grad)
         self.assertEqual(wc.grad, wr.grad)
+
+    def test_reused_nested_region_effectful_checkpoint(self):
+        from torch._library.effects import EffectType
+        from torch.utils.checkpoint import checkpoint
+
+        with torch.library._scoped_library(
+            "_invoke_subgraph_ckpt_eff_test", "FRAGMENT"
+        ) as lib:
+            lib.define("eff_scale(Tensor x) -> Tensor")
+            calls = 0
+
+            def eff_scale_impl(x):
+                nonlocal calls
+                calls += 1
+                return x * 2.0
+
+            def eff_scale_meta(x):
+                return torch.empty_like(x)
+
+            def eff_scale_bwd(ctx, grad):
+                return grad * 2.0
+
+            lib.impl("eff_scale", eff_scale_impl, "CompositeExplicitAutograd")
+            lib.impl("eff_scale", eff_scale_meta, "Meta")
+            torch.library.register_autograd(
+                "_invoke_subgraph_ckpt_eff_test::eff_scale", eff_scale_bwd, lib=lib
+            )
+            torch.library._register_effectful_op(
+                "_invoke_subgraph_ckpt_eff_test::eff_scale",
+                EffectType.ORDERED,
+                lib=lib,
+            )
+
+            @nested_compile_region
+            def reg(a, b):
+                y = torch.ops._invoke_subgraph_ckpt_eff_test.eff_scale(a @ b)
+                return torch.sin(y) + y * y
+
+            def fn_ckpt_second(x, w):
+                h = reg(x, w)
+                return checkpoint(reg, h, w, use_reentrant=False)
+
+            def fn_ckpt_first(x, w):
+                h = checkpoint(reg, x, w, use_reentrant=False)
+                return reg(h, w)
+
+            def fn_no_ckpt(x, w):
+                h = reg(x, w)
+                return reg(h, w)
+
+            torch.manual_seed(0)
+            x0 = torch.randn(8, 8) * 0.25
+            w0 = torch.randn(8, 8) * 0.25
+
+            cases = (
+                ("ckpt_second", fn_ckpt_second, contextlib.nullcontext),
+                ("ckpt_first", fn_ckpt_first, contextlib.nullcontext),
+                (
+                    "budget_0.5",
+                    fn_no_ckpt,
+                    lambda: torch._functorch.config.patch(activation_memory_budget=0.5),
+                ),
+            )
+            for case_name, fn, ctx_factory in cases:
+                xr = x0.clone().requires_grad_(True)
+                wr = w0.clone().requires_grad_(True)
+                calls = 0
+                yr = fn_no_ckpt(xr, wr)
+                yr.sum().backward()
+                self.assertEqual(calls, 2)
+
+                for backend in ("aot_eager", "inductor"):
+                    with self.subTest(case=case_name, backend=backend):
+                        torch._dynamo.reset()
+                        xc = x0.clone().requires_grad_(True)
+                        wc = w0.clone().requires_grad_(True)
+                        calls = 0
+                        with ctx_factory():
+                            yc = torch.compile(fn, backend=backend, fullgraph=True)(
+                                xc, wc
+                            )
+                            self.assertTrue(yc.requires_grad)
+                            self.assertIsNotNone(yc.grad_fn)
+                            yc.sum().backward()
+
+                        self.assertEqual(calls, 2)
+                        self.assertEqual(yc, yr)
+                        self.assertIsNotNone(xc.grad)
+                        self.assertIsNotNone(wc.grad)
+                        self.assertEqual(xc.grad, xr.grad)
+                        self.assertEqual(wc.grad, wr.grad)
+
+    @torch._dynamo.config.patch(trace_autograd_ops=True)
+    def test_reused_nested_region_effectful_trace_autograd_ops(self):
+        from torch._library.effects import EffectType
+
+        with torch.library._scoped_library(
+            "_invoke_subgraph_trace_ag_eff_test", "FRAGMENT"
+        ) as lib:
+            lib.define("eff_scale(Tensor x) -> Tensor")
+            calls = 0
+
+            def eff_scale_impl(x):
+                nonlocal calls
+                calls += 1
+                return x * 2.0
+
+            def eff_scale_meta(x):
+                return torch.empty_like(x)
+
+            def eff_scale_bwd(ctx, grad):
+                return grad * 2.0
+
+            lib.impl("eff_scale", eff_scale_impl, "CompositeExplicitAutograd")
+            lib.impl("eff_scale", eff_scale_meta, "Meta")
+            torch.library.register_autograd(
+                "_invoke_subgraph_trace_ag_eff_test::eff_scale",
+                eff_scale_bwd,
+                lib=lib,
+            )
+            torch.library._register_effectful_op(
+                "_invoke_subgraph_trace_ag_eff_test::eff_scale",
+                EffectType.ORDERED,
+                lib=lib,
+            )
+
+            @nested_compile_region
+            def reg(a, b):
+                y = torch.ops._invoke_subgraph_trace_ag_eff_test.eff_scale(a @ b)
+                return y * y
+
+            def fn(x, w):
+                out1 = reg(x, w)
+                out2 = reg(x, w)
+                loss = (out1 + out2).sum()
+                (grad_w,) = torch.autograd.grad(loss, w)
+                return loss.detach(), grad_w
+
+            torch.manual_seed(0)
+            x0 = torch.randn(8, 8) * 0.25
+            w0 = torch.randn(8, 8) * 0.25
+
+            calls = 0
+            ref_loss, ref_grad_w = fn(x0, w0.clone().requires_grad_(True))
+            self.assertEqual(calls, 2)
+
+            for backend in ("aot_eager", "inductor"):
+                with self.subTest(backend=backend):
+                    torch._dynamo.reset()
+                    calls = 0
+                    recorder = (
+                        AotEagerAndRecordGraphs() if backend == "aot_eager" else backend
+                    )
+                    ctx = (
+                        torch._functorch.config.patch(unlift_effect_tokens=True)
+                        if backend == "aot_eager"
+                        else contextlib.nullcontext()
+                    )
+                    with ctx:
+                        loss, grad_w = torch.compile(
+                            fn, backend=recorder, fullgraph=True
+                        )(x0, w0.clone().requires_grad_(True))
+                    self.assertEqual(calls, 2)
+                    self.assertEqual(loss, ref_loss)
+                    self.assertEqual(grad_w, ref_grad_w)
+                    if isinstance(recorder, AotEagerAndRecordGraphs):
+                        fw_gm = recorder.fw_graphs[0]
+                        self.assertEqual(
+                            sum(
+                                1
+                                for n in fw_gm.graph.nodes
+                                if n.op == "call_function"
+                                and n.target is torch.ops.higher_order.with_effects
+                                and len(n.args) >= 4
+                                and n.args[1] is torch.ops.higher_order.invoke_subgraph
+                                and isinstance(n.args[3], str)
+                                and n.args[3].startswith("partitioned_fw")
+                            ),
+                            2,
+                        )
+                        self.assertEqual(
+                            sum(
+                                1
+                                for n in fw_gm.graph.nodes
+                                if n.op == "call_function"
+                                and n.target is torch.ops.higher_order.invoke_subgraph
+                                and isinstance(n.args[1], str)
+                                and n.args[1].startswith("partitioned_bw")
+                            ),
+                            2,
+                        )
+
+    def test_fake_tensor_prop_with_effects_invoke_subgraph(self):
+        import copy
+
+        from functorch.compile import nop
+        from torch._dynamo.backends.common import aot_autograd
+        from torch._inductor.compile_fx import compile_fx_inner
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        @nested_compile_region
+        def reg(a, b):
+            spd = b @ b.T + 4.0 * torch.eye(16, device=a.device, dtype=a.dtype)
+            return a @ torch.linalg.cholesky(spd)
+
+        def fn(x, w):
+            h = reg(x, w)
+            return reg(h, w)
+
+        torch.manual_seed(0)
+        x0 = torch.randn(8, 16) * 0.2
+        w0 = torch.randn(16, 16) * 0.2
+
+        torch._dynamo.reset()
+        fw_graphs = []
+
+        def capture_fw(gm, example_inputs):
+            fw_graphs.append(gm)
+            return gm
+
+        backend = aot_autograd(
+            fw_compiler=capture_fw,
+            bw_compiler=nop,
+            decompositions=torch._inductor.decomposition.select_decomp_table(),
+        )
+        xc = x0.clone().requires_grad_(True)
+        wc = w0.clone().requires_grad_(True)
+        with torch._functorch.config.patch(unlift_effect_tokens=True):
+            yc = torch.compile(fn, backend=backend, fullgraph=True)(xc, wc)
+            yc.sum().backward()
+
+        self.assertEqual(len(fw_graphs), 1)
+        fw_gm = fw_graphs[0]
+        we_nodes = [
+            n
+            for n in fw_gm.graph.nodes
+            if n.op == "call_function"
+            and n.target is torch.ops.higher_order.with_effects
+            and len(n.args) >= 4
+            and n.args[1] is torch.ops.higher_order.invoke_subgraph
+        ]
+        self.assertEqual(len(we_nodes), 2)
+
+        concrete_inputs = [
+            x0 if p.meta["val"].shape == x0.shape else w0
+            for p in fw_gm.graph.find_nodes(op="placeholder")
+        ]
+        # Exercise Inductor's compile_fx_inner with concrete inputs (fresh
+        # FakeTensorMode) starting from the original AOT graph, which previously
+        # crashed in post-grad detect_fake_mode.
+        fw_gm_for_inductor = copy.deepcopy(fw_gm)
+        compiled_fw = compile_fx_inner(fw_gm_for_inductor, list(concrete_inputs))
+        out_inductor = compiled_fw(list(concrete_inputs))
+        self.assertEqual(out_inductor[0], yc.detach())
+
+        fresh_mode = FakeTensorMode(allow_non_fake_inputs=True)
+        FakeTensorProp(fw_gm, mode=fresh_mode).propagate(*concrete_inputs)
+
+        for n in we_nodes:
+            vals = n.meta["val"]
+            self.assertIsInstance(vals, tuple)
+            for v in vals:
+                if isinstance(v, torch.Tensor):
+                    self.assertIs(v.fake_mode, fresh_mode)
+
+        submod = getattr(fw_gm, we_nodes[0].args[2].target)
+        sub_tensors = [
+            n.meta["val"]
+            for n in submod.graph.nodes
+            if isinstance(n.meta.get("val"), torch.Tensor)
+        ]
+        self.assertTrue(sub_tensors)
+        for v in sub_tensors:
+            self.assertIs(v.fake_mode, fresh_mode)
 
 
 _reuse_test_global = None
