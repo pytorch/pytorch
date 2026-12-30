@@ -2819,6 +2819,7 @@ def _aot_stage2b_bw_compile(
 
                     placeholder_list[i] = ph_arg.as_strided(ph_size, inductor_stride)
             compiled_bw_func = None
+            eager_compile_failed = False
             graph_name = get_aot_graph_name()
             if (
                 num_symints_saved_for_bw > 0
@@ -2839,6 +2840,7 @@ def _aot_stage2b_bw_compile(
                 except Exception as e:
                     if aot_config.force_non_lazy_backward_lowering:
                         raise
+                    eager_compile_failed = True
                     exc = e
                     trace_structured(
                         "artifact",
@@ -2891,6 +2893,7 @@ def _aot_stage2b_bw_compile(
                 placeholder_list,
                 saved_context,
                 saved_compile_context,
+                eager_compile_failed=eager_compile_failed,
             )
 
             return lazy_backward_info, compiled_bw_func

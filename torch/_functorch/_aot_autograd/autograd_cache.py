@@ -179,12 +179,12 @@ def check_bundled_output_code(
 
 def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
     """
-    Whether every rank hit AOTAutogradCache. The caller has to drop a lone hit.
+    Whether every rank hit the AOTAutogradCache. The caller has to drop a lone hit.
 
     Compilation itself issues collectives (see config._sync_decision_cross_ranks and the
     inductor pass that reorders collectives), and only the ranks that actually compile
-    reach them, so the hit/miss decision has to be unanimous. Every rank that could
-    reach one of those collectives should call this.
+    reach them, so the hit/miss decision has to be unanimous. All ranks entering
+    AOTAutogradCache.try_load must vote in the same order.
 
     The outcome is synchronized rather than the cache key: a key only says which entries
     are candidates, while the hit is decided afterwards by evaluating each candidate's
@@ -203,6 +203,7 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
 
     from torch._dynamo.distributed import (
         _compile_sync_pg_available,
+        all_ranks_hit_cache,
         get_compile_sync_pg,
     )
 
@@ -219,32 +220,8 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
             get_compile_sync_pg()
         return local_hit
 
-    pg = get_compile_sync_pg()
-    if pg is None:
-        return local_hit
-
-    from torch._subclasses.fake_tensor import unset_fake_temporarily
-    from torch.utils._mode_utils import no_dispatch
-
-    with no_dispatch(), unset_fake_temporarily():
-        decision = torch.tensor(
-            [local_hit],
-            dtype=torch.int32,
-            device=dist.distributed_c10d._get_object_coll_device(pg),
-        )
-        dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=pg)
-        all_ranks_hit = bool(decision.item())
-
-    if all_ranks_hit:
+    if all_ranks_hit_cache(local_hit, log, "AOTAutograd", "lookup"):
         return True
-
-    # The collective only carries whether every rank hit, so each rank reports its
-    # own decision here: grep for local_hit=False to find the ranks that missed.
-    log.info(
-        "AOTAutograd cache cross rank miss: rank=%d local_hit=%s",
-        dist.get_rank(),
-        local_hit,
-    )
 
     if local_hit:
         counters["aot_autograd"]["autograd_cache_cross_rank_miss"] += 1
