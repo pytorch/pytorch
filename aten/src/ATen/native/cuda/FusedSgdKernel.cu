@@ -2,10 +2,10 @@
 #include <ATen/OpMathType.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/ForeachUtils.h>
+#include <ATen/native/FusedOptimizerUtils.h>
 #include <c10/util/Exception.h>
 #include <ATen/native/cuda/ForeachFunctors.cuh>
 #include <ATen/native/cuda/MultiTensorApply.cuh>
-#include <ATen/native/FusedOptimizerUtils.h>
 
 namespace at::native {
 

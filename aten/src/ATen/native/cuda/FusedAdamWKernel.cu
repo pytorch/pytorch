@@ -1,10 +1,10 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/TypeDefault.h>
 #include <ATen/native/ForeachUtils.h>
+#include <ATen/native/FusedOptimizerUtils.h>
 #include <c10/util/Exception.h>
 #include <ATen/native/cuda/fused_adamw_amsgrad_impl.cuh>
 #include <ATen/native/cuda/fused_adamw_impl.cuh>
-#include <ATen/native/FusedOptimizerUtils.h>
 
 namespace at::native {
 

@@ -1,8 +1,8 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/TypeDefault.h>
 #include <ATen/native/ForeachUtils.h>
-#include <ATen/native/cuda/fused_adagrad_impl.cuh>
 #include <ATen/native/FusedOptimizerUtils.h>
+#include <ATen/native/cuda/fused_adagrad_impl.cuh>
 
 namespace at::native {
 
