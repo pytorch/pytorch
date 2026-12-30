@@ -19,6 +19,7 @@ import math
 import operator
 
 import torch
+from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
@@ -109,14 +110,6 @@ def _cost_model(device_type: str, dtype: torch.dtype) -> _CostModel:
     return _CUDA_COST_MODEL
 
 
-def _is_tf32_enabled(device_type: str) -> bool:
-    if device_type == "xpu":
-        return bool(torch.backends.mkldnn.allow_tf32)
-    # the precision Inductor's bmm lowering reads (kernel/bmm.py)
-    # (the legacy allow_tf32 getter raises once fp32_precision has been set)
-    return torch.backends.cuda.matmul.fp32_precision == "tf32"
-
-
 _VIEWS = (aten.view.default, aten.reshape.default, aten._unsafe_view.default)
 _GEMMS = (aten.mm.default, aten.addmm.default)
 
@@ -159,7 +152,7 @@ def should_rewrite(match: Match) -> bool:
             ws0, ws1 = gemm.args[-1].meta["val"].stride()
             if known(ws0 == 1) and not known(ws1 == 1):
                 return False
-    tf32 = _is_tf32_enabled(device_type)
+    tf32 = get_interface_for_device(device_type).allow_tf32()
     if (
         clone_val.dtype == torch.float32
         and not tf32
