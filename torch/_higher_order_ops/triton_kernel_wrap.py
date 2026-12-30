@@ -1532,10 +1532,33 @@ def identify_accessed_tensors(
 
 
 @dataclasses.dataclass
+class FusibleStoreArgs:
+    shape: list[ast.expr]
+    strides: list[ast.expr]
+    offsets: list[ast.expr]
+    block_shape: list[ast.expr]
+
+    def block_shape_values(self, constexprs: dict[str, Any]) -> list[int] | None:
+        """The extent of the stored output block in each dim, or None if unknown."""
+        values = []
+        for expr in self.block_shape:
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, int):
+                values.append(expr.value)
+            elif isinstance(expr, ast.Name) and isinstance(
+                constexprs.get(expr.id), int
+            ):
+                values.append(constexprs[expr.id])
+            else:
+                return None
+        return values
+
+
+@dataclasses.dataclass
 class TritonStore:
     store_node: ast.Call
     store_pointer_node: ast.Expr
     store_value_node: ast.Expr
+    fusible_args: FusibleStoreArgs | None = None
 
 
 @dataclasses.dataclass
@@ -1573,6 +1596,10 @@ def identify_triton_stores_from_ast(tree: ast.Module) -> TritonStores:
 
         return None
 
+    def _extract_dims(node, arg_name, positional_index):
+        arg = _extract_arg(node, arg_name, positional_index)
+        return list(arg.elts) if isinstance(arg, (ast.Tuple, ast.List)) else None
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             # Check if this is a tl.store call
@@ -1590,6 +1617,28 @@ def identify_triton_stores_from_ast(tree: ast.Module) -> TritonStores:
                     continue
 
                 stores.append(TritonStore(node, pointer_node, value_node))
+            # fusible_store(base, shape, strides, block_shape, offsets, value)
+            elif isinstance(node.func, ast.Name) and node.func.id == "fusible_store":
+                base_node = _extract_arg(node, "base", 0)
+                value_node = _extract_arg(node, "value", 5)
+
+                if base_node is None or value_node is None:
+                    continue
+
+                dims = {
+                    name: _extract_dims(node, name, i)
+                    for i, name in enumerate(
+                        ("shape", "strides", "block_shape", "offsets"), start=1
+                    )
+                }
+                fusible_args = None
+                if (
+                    all(d is not None for d in dims.values())
+                    and len(set(map(len, dims.values()))) == 1
+                ):
+                    fusible_args = FusibleStoreArgs(**dims)
+
+                stores.append(TritonStore(node, base_node, value_node, fusible_args))
 
     return TritonStores(stores=stores)
 
