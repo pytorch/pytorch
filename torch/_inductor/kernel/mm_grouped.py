@@ -14,7 +14,14 @@ from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
 
 from ..codegen.wrapper import PythonWrapperCodegen
-from ..ir import ChoiceCaller, FlexibleLayout, is_unaligned, Layout, TensorBox
+from ..ir import (
+    ChoiceCaller,
+    ExternKernel,
+    FlexibleLayout,
+    is_unaligned,
+    Layout,
+    TensorBox,
+)
 from ..lowering import fallback_handler, register_lowering
 from ..select_algorithm import (
     autotune_select_algorithm,
@@ -30,6 +37,7 @@ from ..utils import (
     get_gpu_shared_memory,
     get_num_sms,
     GPU_ALIGN_BYTES,
+    grouped_mm_needs_offsets_on_host,
     has_free_symbols,
     is_bf16x9_matmul,
     use_aten_gemm_kernels,
@@ -275,65 +283,6 @@ def has_grouped_mm_triton_support() -> bool:
     return torch.cuda.get_device_capability() >= (9, 0)
 
 
-_MAX_CUBLASLT_GROUPED_BATCH_COUNT = 1024
-
-
-def _cuda_version_at_least(major: int, minor: int) -> bool:
-    version = torch.version.cuda
-    if version is None:
-        return False
-    return tuple(int(v) for v in version.split(".")[:2]) >= (major, minor)
-
-
-def grouped_mm_needs_offsets_on_host(
-    dtype: torch.dtype,
-    device: torch.device | None = None,
-    num_groups: int | torch.SymInt | None = None,
-) -> bool:
-    """Whether ATen's `_grouped_mm` must read `offs` on the host for this call.
-
-    `select_grouped_mm_kernel` in GroupedBlas.cpp picks a fused kernel from
-    arch, dtype, CUDA version, and (for cuBLASLt) group count. Everything else
-    lands in `_grouped_mm_fallback`, which does `offs.cpu()` followed by one
-    `mm` per group (GroupedMMUtils.h), and that device-to-host copy cannot be
-    captured by a CUDA graph. The 3D x 3D case is exempt: it has no `offs` and
-    falls through to a plain `bmm`.
-    """
-    if not torch.cuda.is_available() or torch.version.hip:
-        # ROCm picks between CK-Tile and CK with a cost model over the group
-        # shapes, so the safe answer is per call, not per dtype.
-        return False
-    if device is not None and torch.device(device).type != "cuda":
-        return False
-    major = torch.cuda.get_device_capability(device)[0]
-    # CUTLASS grouped GEMM: bf16 only, sm90/sm100 only (no group-count cap).
-    if major in (9, 10) and dtype == torch.bfloat16:
-        return False
-    # cuBLASLt grouped GEMM: sm90-sm110, CUDA >= 13.3, and 1 <= num_groups <= 1024
-    # (kMaxCublasGroupedBatchCount in CublasGroupedArgs.h). fp16 always uses it
-    # when in range; bf16 (relevant on sm110, since sm90/sm100 matched CUTLASS
-    # above) requires `prefer_cublaslt_grouped_gemm`.
-    if 9 <= major <= 11 and _cuda_version_at_least(13, 3):
-        cublaslt_dtype = dtype == torch.float16 or (
-            dtype == torch.bfloat16
-            and torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
-        )
-        if cublaslt_dtype and num_groups is not None:
-            from torch.fx.experimental.symbolic_shapes import (
-                guard_or_false,
-                sym_and,
-            )
-
-            if guard_or_false(
-                sym_and(
-                    num_groups >= 1,
-                    num_groups <= _MAX_CUBLASLT_GROUPED_BATCH_COUNT,
-                )
-            ):
-                return False
-    return True
-
-
 def _rocm_gcn_arch() -> str:
     return torch.cuda.get_device_properties(
         torch.cuda.current_device()
@@ -504,6 +453,40 @@ def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
     return offs.to(dtype=offs_box.get_dtype(), device=offs_box.get_device())
 
 
+def _maybe_disable_cudagraphs_for_grouped_mm(
+    node: TensorBox,
+    extern_kernel_choice: ExternKernelChoice,
+    mat_a: TensorBox,
+    offs: TensorBox | None,
+) -> None:
+    # Skip when partitioning splits off cudagraph-unsafe ops: is_cudagraph_unsafe_op
+    # handles ATen extern _grouped_mm per partition. In whole-graph / AOTI mode,
+    # disable CUDA graphs only if ATen extern was selected (template kernels do
+    # not copy `offs` to host).
+    if (
+        extern_kernel_choice is not aten__grouped_mm
+        or offs is None
+        or V.graph.partition_plan.cudagraphs_per_partition
+        or V.graph.disable_cudagraphs_reason
+        or not isinstance(node.get_defining_op(), ExternKernel)
+    ):
+        return
+    offs_size = offs.get_size()
+    num_groups = offs_size[0] if len(offs_size) >= 1 else None
+    if grouped_mm_needs_offsets_on_host(
+        mat_a.get_dtype(),
+        device=mat_a.get_device(),
+        num_groups=num_groups,
+    ):
+        msg = "aten._grouped_mm fallback copies offsets to host and is not compatible with CUDA graphs"
+        fx_node = V.graph.current_node
+        if fx_node is not None and (
+            stack_trace := fx_node.meta.get("stack_trace", None)
+        ):
+            msg = f"{msg} Found from : \n {stack_trace}"
+        V.graph.disable_cudagraphs_reason = msg
+
+
 def _tuned_grouped_mm_common(
     operator_name: str,
     algorithm_name: str,
@@ -577,6 +560,9 @@ def _tuned_grouped_mm_common(
         choices.append(aten_choice)
         node, _ = autotune_select_algorithm(
             algorithm_name, choices, input_nodes, layout
+        )
+        _maybe_disable_cudagraphs_for_grouped_mm(
+            node, extern_kernel_choice, mat_a, offs
         )
         return node
     if use_aten_gemm_kernels():
@@ -731,6 +717,7 @@ def _tuned_grouped_mm_common(
     node, _ = autotune_select_algorithm(
         algorithm_name, choices, input_nodes, layout, input_gen_fns=input_gen_fns
     )
+    _maybe_disable_cudagraphs_for_grouped_mm(node, extern_kernel_choice, mat_a, offs)
     return node
 
 

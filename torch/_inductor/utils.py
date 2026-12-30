@@ -2812,6 +2812,89 @@ def _rocm_version_at_least(major: int, minor: int) -> bool:
     return _rocm_version_tuple() >= (major, minor)
 
 
+_MAX_CUBLASLT_GROUPED_BATCH_COUNT = 1024
+
+
+def grouped_mm_needs_offsets_on_host(
+    dtype: torch.dtype,
+    device: torch.device | None = None,
+    num_groups: int | SymInt | sympy.Expr | None = None,
+) -> bool:
+    """Whether ATen's `_grouped_mm` must read `offs` on the host for this call.
+
+    Keep in sync with `select_grouped_mm_kernel` in
+    `aten/src/ATen/native/cuda/GroupedBlas.cpp` and
+    `kMaxCublasGroupedBatchCount` in
+    `aten/src/ATen/native/cuda/CublasGroupedArgs.h`.
+
+    `select_grouped_mm_kernel` picks a fused kernel from arch, dtype, compiled
+    CUDA version, and (for cuBLASLt) group count. Everything else lands in
+    `_grouped_mm_fallback`, which does `offs.cpu()` followed by one `mm` per
+    group (`GroupedMMUtils.h`), and that device-to-host copy cannot be captured
+    by a CUDA graph. The 3D x 3D case is exempt: it has no `offs` and falls
+    through to a plain `bmm`.
+    """
+    if not torch.cuda.is_available():
+        return False
+    if torch.version.hip:
+        # ROCm is deliberately left unchanged (optimistically returning False):
+        # ROCm selects between CK-Tile and CK via a per-call cost model, so it
+        # can still crash under graph capture if a host-syncing fallback runs.
+        return False
+    if device is not None and torch.device(device).type != "cuda":
+        return False
+    major = torch.cuda.get_device_capability(device)[0]
+    # CUTLASS grouped GEMM: bf16 only, sm90/sm100 only (no group-count cap).
+    if major in (9, 10) and dtype == torch.bfloat16:
+        return False
+    # cuBLASLt grouped GEMM: sm90-sm110, CUDA_VERSION >= 13030 (CUDA 13.3), and
+    # 1 <= num_groups <= 1024 (`kMaxCublasGroupedBatchCount` in
+    # `CublasGroupedArgs.h`). fp16 always uses it when in range; bf16
+    # (relevant on sm110, since sm90/sm100 matched CUTLASS above) requires
+    # `prefer_cublaslt_grouped_gemm`.
+    get_cuda_compiled_version = getattr(torch._C, "_cuda_getCompiledVersion", None)
+    if (
+        9 <= major <= 11
+        and get_cuda_compiled_version is not None
+        and get_cuda_compiled_version() >= 13030
+    ):
+        cublaslt_dtype = dtype == torch.float16 or (
+            dtype == torch.bfloat16
+            and torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
+        )
+        if cublaslt_dtype and num_groups is not None:
+            if isinstance(num_groups, sympy.Basic):
+                if isinstance(num_groups, sympy.Integer):
+                    if 1 <= int(num_groups) <= _MAX_CUBLASLT_GROUPED_BATCH_COUNT:
+                        return False
+                else:
+                    from .virtualized import V
+
+                    sizevars = getattr(V.graph, "sizevars", None)
+                    if (
+                        sizevars is not None
+                        and sizevars.statically_known_geq(num_groups, 1)
+                        and sizevars.statically_known_leq(
+                            num_groups, _MAX_CUBLASLT_GROUPED_BATCH_COUNT
+                        )
+                    ):
+                        return False
+            else:
+                from torch.fx.experimental.symbolic_shapes import (
+                    statically_known_true,
+                    sym_and,
+                )
+
+                if statically_known_true(
+                    sym_and(
+                        num_groups >= 1,
+                        num_groups <= _MAX_CUBLASLT_GROUPED_BATCH_COUNT,
+                    )
+                ):
+                    return False
+    return True
+
+
 def _gfx1250_device_prereqs(device: torch.device | None) -> bool:
     """Check the runtime and compiler prerequisites shared by TDM paths.
 
@@ -5552,29 +5635,6 @@ def _fx_node_is_input_dependent_cudagraph_unsafe(fx_node: torch.fx.Node) -> bool
                 ):
                     return True
 
-    # _grouped_mm reads `offs` on the host unless ATen's kernel selection finds
-    # a fused grouped GEMM for this dtype/group-count on this GPU; the copy from
-    # `_grouped_mm_fallback` cannot be captured. The 3D x 3D form takes no
-    # offsets and falls through to `bmm`, so it stays capturable.
-    if target is torch.ops.aten._grouped_mm.default:
-        normalized = normalize_function(
-            target, fx_node.args, fx_node.kwargs, normalize_to_only_use_kwargs=True
-        )
-        if normalized is not None:
-            _, kwargs = normalized
-            offs = kwargs["offs"]
-            if offs is not None:
-                from .kernel.mm_grouped import grouped_mm_needs_offsets_on_host
-
-                input_val = kwargs["input"].meta["val"]
-                offs_val = offs.meta["val"]
-                num_groups = offs_val.shape[0] if offs_val.ndim >= 1 else None
-                return grouped_mm_needs_offsets_on_host(
-                    input_val.dtype,
-                    device=input_val.device,
-                    num_groups=num_groups,
-                )
-
     return False
 
 
@@ -5631,6 +5691,87 @@ def fx_node_crosses_devices(fx_node: torch.fx.Node) -> bool:
     return len(devices) > 1
 
 
+def _extern_grouped_mm_needs_offsets_on_host(node: ExternKernel) -> bool:
+    """Whether a lowered ATen `_grouped_mm` extern node will copy `offs` to host.
+
+    Checked post-lowering on extern/fallback kernels only, so template lowerings
+    (e.g. `triton_grouped_mm_template`) remain cudagraphable.
+    """
+    from torch.fx.operator_schemas import normalize_function
+
+    from . import ir
+
+    grouped_mm_ops = tuple(
+        op
+        for op in (
+            torch.ops.aten._grouped_mm.default,
+            getattr(torch.ops.aten._grouped_mm, "out", None),
+        )
+        if op is not None
+    )
+    op_overload = getattr(node, "op_overload", None)
+    if op_overload not in grouped_mm_ops:
+        return False
+
+    fx_node = getattr(node, "fx_node", None)
+    if fx_node is not None and fx_node.target in grouped_mm_ops:
+        normalized = normalize_function(
+            fx_node.target,
+            fx_node.args,
+            fx_node.kwargs,
+            normalize_to_only_use_kwargs=True,
+        )
+        if normalized is not None:
+            _, kwargs = normalized
+            offs = kwargs.get("offs")
+            if offs is None:
+                return False
+            input_node = kwargs.get("input", kwargs.get("self"))
+            if input_node is None:
+                return True
+            input_val = input_node.meta["val"]
+            offs_val = offs.meta["val"]
+            num_groups = offs_val.shape[0] if offs_val.ndim >= 1 else None
+            return grouped_mm_needs_offsets_on_host(
+                input_val.dtype,
+                device=input_val.device,
+                num_groups=num_groups,
+            )
+
+    if isinstance(node, ir.FallbackKernel):
+        args, kwargs = node.unflatten_args(node.inputs, node.constant_args)
+        normalized = normalize_function(
+            op_overload,
+            tuple(args),
+            kwargs,
+            normalize_to_only_use_kwargs=True,
+        )
+        if normalized is None:
+            return True
+        _, norm_kwargs = normalized
+        offs = norm_kwargs.get("offs")
+        if offs is None:
+            return False
+        mat_a = norm_kwargs.get("input", norm_kwargs.get("self"))
+        if mat_a is None:
+            return True
+    else:
+        # When fx_node is absent (e.g. deferred MultiTemplateBuffer
+        # finalization), `aten__grouped_mm` binds inputs as [mat_a, mat_b] or
+        # [mat_a, mat_b, offs].
+        if len(node.inputs) < 3:
+            return False
+        mat_a, offs = node.inputs[0], node.inputs[2]
+
+    offs_size = offs.get_size()
+    num_groups = offs_size[0] if len(offs_size) >= 1 else None
+    return grouped_mm_needs_offsets_on_host(
+        mat_a.get_dtype(),
+        device=mat_a.get_device(),
+        num_groups=num_groups,
+    )
+
+
 def is_cudagraph_unsafe_op(node: Operation) -> bool:
     """
     Returns True if the node is an op that is not cudagraphable.
@@ -5638,6 +5779,7 @@ def is_cudagraph_unsafe_op(node: Operation) -> bool:
     - Ops in FORBIDDEN_CUDAGRAPH_OPS (CPU sync, dynamic alloc, etc.)
     - Ops with the cudagraph_unsafe tag
     - index_put_ with boolean indices (triggers .nonzero() during capture)
+    - ATen _grouped_mm extern calls that copy offs to host
     - Control flow nodes (Switch, WhileLoop)
     - Ops with sparse tensor outputs
     """
@@ -5652,6 +5794,9 @@ def is_cudagraph_unsafe_op(node: Operation) -> bool:
 
     fx_node = getattr(node, "fx_node", None)
     if fx_node is not None and is_cudagraph_unsafe_fx_node(fx_node):
+        return True
+
+    if _extern_grouped_mm_needs_offsets_on_host(node):
         return True
 
     return False

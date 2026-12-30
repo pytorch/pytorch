@@ -4712,8 +4712,9 @@ class TestFxGraphCacheHashing(TestCase):
     def test_hash_prefer_cublaslt_grouped_gemm_change(self):
         """
         The flag decides whether `_grouped_mm` with offs is CUDAGraph-safe on
-        sm110 bf16, so it must be part of the cache key: a partition compiled
-        with it on cannot be replayed with it off.
+        sm110 bf16, so it must be part of the FX cache key to prevent invalid
+        cache reuse across processes (note: in-process toggles are not currently
+        guarded by Dynamo's GlobalStateGuard).
         """
         orig = torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
         try:

@@ -1782,8 +1782,9 @@ class FxGraphHashDetails:
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
             # _grouped_mm with offs is CUDAGraph-unsafe only when ATen falls
             # back to reading offs on the host; prefer_cublaslt_grouped_gemm
-            # decides that on sm110 bf16, so the partition (and generated
-            # wrapper) differs with this flag.
+            # decides that on sm110 bf16, so FX cache entries reused across
+            # processes must key on it (note: Dynamo's GlobalStateGuard does
+            # not currently guard in-process changes to this flag).
             torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm,
         )
         # MM template ALLOW_TF32 follows DeviceInterface.allow_tf32. CUDA's
