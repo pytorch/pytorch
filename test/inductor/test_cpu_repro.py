@@ -7137,6 +7137,35 @@ class CPUReproTests(TestCase):
             (torch.randn(1000), torch.rand(1000)),
         )
 
+    @config.patch(
+        {
+            "cpp.threads": -1,
+            "cpp.dynamic_threads": False,
+            # The cache key does not include the CPU count that is patched below.
+            "fx_graph_cache": False,
+            "fx_graph_remote_cache": False,
+        }
+    )
+    def test_reduction_with_implicit_dynamic_threads(self):
+        def fn(x):
+            return x.sum(), x.amax()
+
+        x = torch.randn(512, 1024)
+        # A thread count that matches the system leaves the parallel region open,
+        # so the per-thread accumulators must be sized at runtime as well.
+        with patch("os.cpu_count", return_value=4), set_num_threads(4):
+            actual, code = run_and_get_cpp_code(torch.compile(fn), x)
+        self.assertEqual(actual, fn(x))
+        FileCheck().check("int max_threads = omp_get_max_threads();").check(
+            "tid < max_threads"
+        ).run(code)
+        FileCheck().check_not("omp parallel num_threads(").run(code)
+
+        with patch("os.cpu_count", return_value=8), set_num_threads(4):
+            actual, code = run_and_get_cpp_code(torch.compile(fn), x)
+        self.assertEqual(actual, fn(x))
+        FileCheck().check("omp parallel num_threads(4)").check("tid < 4").run(code)
+
     @requires_vectorization
     @config.patch(
         max_autotune=True,

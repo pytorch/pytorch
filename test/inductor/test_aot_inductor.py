@@ -13225,6 +13225,28 @@ compiled.run_with_lazy_cuda_graphs(x)
         if self.device == "cpu" and not config.fallback_by_default:
             self.assertTrue(openmp_libraries(torch.randn(4096), {"cpp.threads": 2}))
 
+    def test_reduction_with_more_threads_than_compile_time(self):
+        if self.device != "cpu":
+            raise unittest.SkipTest("requires CPU")
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x.sum(), x.amax(), x.var()
+
+        x = torch.randn(512, 1024)
+        num_threads = torch.get_num_threads()
+        try:
+            # As on a 2-CPU machine with the default thread count.
+            torch.set_num_threads(2)
+            with patch("os.cpu_count", return_value=2):
+                package_path = AOTIRunnerUtil.compile(Model(), (x,))
+            compiled = torch._inductor.aoti_load_package(package_path)
+            for run_threads in (1, 2, 3, 8):
+                torch.set_num_threads(run_threads)
+                self.assertEqual(compiled(x), Model()(x))
+        finally:
+            torch.set_num_threads(num_threads)
+
     def test_unbounded_expr_substitutions(self):
         class Model(torch.nn.Module):
             def forward(self, x, y, a, b):
