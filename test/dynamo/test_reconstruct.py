@@ -4,6 +4,7 @@ import collections
 import contextlib
 import dis
 import functools
+import gc
 import inspect
 import types
 import unittest
@@ -106,9 +107,11 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             codegen = PyCodegen(tx.output.root_tx)
             guards = set(tx.output.guards)
             options = tx.output.code_options.copy()
+            gc.collect()
             globals_before = {
                 name: id(item) for name, item in tx.output.global_scope.items()
             }
+            cleanups_before = list(tx.output.cleanups)
             imports = tx._import_source_memo.copy()
             for _ in range(2):
                 self.assertIs(
@@ -117,9 +120,28 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
                 )
             self.assertEqual(set(tx.output.guards), guards)
             self.assertEqual(tx.output.code_options, options)
+            globals_after = {
+                name: id(item) for name, item in tx.output.global_scope.items()
+            }
+            self.assertEqual(tx.output.cleanups, cleanups_before)
+            # Prior tests' CleanupHook finalizers can remove stale compiled
+            # globals if GC runs during can_reconstruct(), so ignore removals
+            # of those names while still asserting no additions or rebindings.
+            removed_globals = globals_before.keys() - globals_after.keys()
+            self.assertTrue(
+                all(
+                    name.startswith(("__compiled_fn_", "__builtins_dict___"))
+                    for name in removed_globals
+                ),
+                f"Unexpected removed globals: {sorted(removed_globals)}",
+            )
             self.assertEqual(
-                {name: id(item) for name, item in tx.output.global_scope.items()},
-                globals_before,
+                globals_after,
+                {
+                    name: obj_id
+                    for name, obj_id in globals_before.items()
+                    if name not in removed_globals
+                },
             )
             self.assertEqual(tx._import_source_memo, imports)
             self.assertEqual(codegen._output, [])
