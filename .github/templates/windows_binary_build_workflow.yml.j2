@@ -416,3 +416,9 @@ jobs:
   !{{ upload.upload_extracted_libtorch(lt_config, True) }}
   {%- endif %}
 {%- endfor %}
+
+{#- Nightly and RC: refresh the indexes and validate once every wheel is uploaded. -#}
+{%- if branches == "nightly" and build_configs and build_configs[0]['package_type'] != 'libtorch' and os != "windows-arm64" %}
+
+  !{{ common.update_index_and_validate(lanes | map(attribute='upload_job') | list, "windows") }}
+{%- endif %}

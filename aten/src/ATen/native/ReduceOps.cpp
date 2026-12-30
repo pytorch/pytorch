@@ -5,6 +5,7 @@
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
+#include <ATen/EmptyTensor.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/Parallel.h>
 #include <ATen/WrapDimUtils.h>
@@ -2393,6 +2394,67 @@ Tensor sum_sparse_compressed(
       "Currently the only compressed sparse format supported for sum.dim_IntList is CSR, but got layout ",
       layout)
   return at::_sparse_csr_sum(self, *dim, keepdim, dtype);
+}
+
+static Tensor cum_op_meta(
+    const Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  maybe_wrap_dim(dim, self.dim());
+  const auto out_dtype =
+      at::native::get_dtype_from_self(self, dtype, /*promote_integers=*/true);
+  return Tensor(at::detail::empty_symint_meta(
+      self.sym_sizes(),
+      out_dtype,
+      std::nullopt,
+      kMeta,
+      std::nullopt,
+      std::nullopt));
+}
+
+static Tensor& cum_op_inplace_meta(
+    Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  maybe_wrap_dim(dim, self.dim());
+  if (dtype.has_value()) {
+    TORCH_CHECK(
+        *dtype == self.scalar_type(),
+        "Bad in-place call: input tensor dtype ",
+        self.dtype(),
+        " and output tensor dtype ",
+        c10::scalarTypeToTypeMeta(*dtype),
+        " should match");
+  }
+  return self;
+}
+
+Tensor cumsum_meta(
+    const Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  return cum_op_meta(self, dim, dtype);
+}
+
+Tensor& cumsum__meta(
+    Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  return cum_op_inplace_meta(self, dim, dtype);
+}
+
+Tensor cumprod_meta(
+    const Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  return cum_op_meta(self, dim, dtype);
+}
+
+Tensor& cumprod__meta(
+    Tensor& self,
+    int64_t dim,
+    std::optional<ScalarType> dtype) {
+  return cum_op_inplace_meta(self, dim, dtype);
 }
 
 } // namespace at::native

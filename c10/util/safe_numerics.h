@@ -79,29 +79,27 @@ C10_ALWAYS_INLINE bool mul_overflows(uint64_t a, uint64_t b, uint64_t* out) {
 
 template <typename It>
 bool safe_multiplies_u64(It first, It last, uint64_t* out) {
-#if C10_HAS_BUILTIN_OVERFLOW()
   uint64_t prod = 1;
   bool overflow = false;
   for (; first != last; ++first) {
+#if C10_HAS_BUILTIN_OVERFLOW()
     overflow |= c10::mul_overflows(prod, *first, &prod);
+#else
+    const auto x = static_cast<uint64_t>(*first);
+    if (x == 0) {
+      *out = 0;
+      return false;
+    }
+#if defined(_M_X64) || defined(_M_ARM64)
+    overflow |= __umulh(prod, x) != 0;
+#else
+    overflow |= prod > UINT64_MAX / x;
+#endif
+    prod *= x;
+#endif
   }
   *out = prod;
   return overflow;
-#else
-  uint64_t prod = 1;
-  uint64_t prod_log2 = 0;
-  bool is_zero = false;
-  for (; first != last; ++first) {
-    auto x = static_cast<uint64_t>(*first);
-    prod *= x;
-    // log2(0) isn't valid, so need to track it specially
-    is_zero |= (x == 0);
-    prod_log2 += std::bit_width(x - 1);
-  }
-  *out = prod;
-  // This test isn't exact, but avoids doing integer division
-  return !is_zero && (prod_log2 >= 64);
-#endif
 }
 
 template <typename Container>

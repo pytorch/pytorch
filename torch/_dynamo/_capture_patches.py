@@ -2,8 +2,8 @@
 The compiler configuration a precompile capture runs under: ``_capture_config``
 for the calls of a multi-graph capture, the Triton pins both precompile
 tracers lower under (``_frozen_kernel_config``, ``FROZEN_KERNEL_PINS``) and the
-checks that refuse capture options overriding them, and the frame converter
-that compiles a package's frames with ``allow_empty_graphs``.
+checks that refuse capture options overriding them, and the package's frame
+converter.
 """
 
 from __future__ import annotations
@@ -23,20 +23,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
     from typing import NoReturn
 
-    from .convert_frame import ConvertFrameReturn
-    from .hooks import Hooks
     from .repro.after_dynamo import WrapBackendDebug
-    from .types import CacheEntry, DynamoFrameType
-    from .variables.builder import FrameStateSizeEntry
 
 
 log = logging.getLogger(__name__)
-
-# Built once: config.patch() allocates a class and a ContextVar each time it is
-# called, and this runs on every frame Dynamo compiles for a package.
-_ALLOW_EMPTY_GRAPHS = torch._dynamo.config._make_closure_patcher(
-    allow_empty_graphs=True
-)
 
 
 # The Triton settings _frozen_kernel_config pins. A capture's options apply
@@ -44,11 +34,27 @@ _ALLOW_EMPTY_GRAPHS = torch._dynamo.config._make_closure_patcher(
 FROZEN_KERNEL_PINS = {"triton.autotune_at_compile_time": True, "triton.multi_kernel": 0}
 
 
-def _frozen_kernel_config() -> dict[str, object]:
+def _tunes_at_replay(options: Mapping[str, object]) -> bool:
+    """Whether a DynamoTracer capture compiling with ``options`` leaves kernel
+    tuning to the replay.
+
+    Under incremental autotuning the artifact ships every candidate config of
+    a kernel that is not tuned down to one, and the replay times them on its
+    own launches. ``incremental_autotune`` is read as the capture's compiles
+    see it (see _inductor_setting): that is what gives a kernel the plugin.
+    """
+    from torch._inductor.runtime.triton_heuristics import incremental_autotune_plugin
+
+    incremental = _inductor_setting(options, "incremental_autotune")
+    return bool(incremental) and incremental_autotune_plugin() is not None
+
+
+def _frozen_kernel_config(*, tunes_at_replay: bool = False) -> dict[str, object]:
     """The Triton config both precompile tracers lower under.
 
     A frozen DynamoTracer artifact replays each kernel with one recorded
-    config, so every kernel is tuned before replay. A nonzero
+    config, so every kernel is tuned before replay, unless ``tunes_at_replay``
+    (see _tunes_at_replay). A nonzero
     ``triton.multi_kernel`` is turned off: a multi-kernel picks its sub-kernel
     when the loaded module runs, by benchmarking at first launch or from the
     serving process's ``triton.multi_kernel``, which a frozen artifact cannot
@@ -56,13 +62,15 @@ def _frozen_kernel_config() -> dict[str, object]:
     """
     import torch._inductor.config as inductor_config
 
-    if inductor_config.triton.autotune_at_compile_time is False:
-        torch._logging.warning_once(
-            log,
-            "precompile capture overrides triton.autotune_at_compile_time=False: "
-            "every kernel is tuned during capture, before the artifact is written",
-        )
-    frozen: dict[str, object] = {"triton.autotune_at_compile_time": True}
+    frozen: dict[str, object] = {}
+    if not tunes_at_replay:
+        if inductor_config.triton.autotune_at_compile_time is False:
+            torch._logging.warning_once(
+                log,
+                "precompile capture overrides triton.autotune_at_compile_time=False: "
+                "every kernel is tuned during capture, before the artifact is written",
+            )
+        frozen["triton.autotune_at_compile_time"] = True
     if multi_kernel := inductor_config.triton.multi_kernel:
         torch._logging.warning_once(
             log,
@@ -99,7 +107,10 @@ def _check_capture_options(options: Mapping[str, object]) -> None:
             f"a DynamoTracer capture always compiles with {overridden}: an "
             "eager backward lowering fails on a remote autotune cache miss."
         )
-    frozen = {k: v for k, v in FROZEN_KERNEL_PINS.items() if options.get(k, v) != v}
+    pins = dict(FROZEN_KERNEL_PINS)
+    if _tunes_at_replay(options):
+        del pins["triton.autotune_at_compile_time"]
+    frozen = {k: v for k, v in pins.items() if options.get(k, v) != v}
     if frozen:
         raise PackageError(
             f"a DynamoTracer capture always compiles with {frozen}: the artifact "
@@ -107,8 +118,31 @@ def _check_capture_options(options: Mapping[str, object]) -> None:
         )
 
 
+def _inductor_setting(options: Mapping[str, object], key: str) -> object:
+    # An Inductor setting as a capture's compiles see it: the capture's options
+    # over the ambient config.
+    import torch._inductor.config as inductor_config
+
+    return options.get(key, getattr(inductor_config, key))
+
+
+def _graph_capture_available() -> bool:
+    # Whether this process has an accelerator Inductor can capture graphs on
+    # (CUDA, or one with a registered Graph Trees backend): without one, no
+    # graph compiled here runs as a CUDA graph.
+    from torch._inductor.graph_tree_backend import is_graph_tree_backend_available
+
+    return torch.accelerator.is_available() and is_graph_tree_backend_available()
+
+
 @contextlib.contextmanager
-def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
+def _capture_config(
+    *,
+    lowers_kernels: bool,
+    inductor_pins: Mapping[str, bool] | None = None,
+    tunes_at_replay: bool = False,
+    custom_backend: bool = False,
+) -> Iterator[None]:
     """The compiler configuration a multi-graph capture's calls run under.
 
     Backends serialize into the artifact (``bundled_autograd_cache``) rather
@@ -128,7 +162,10 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
     frozen configs, so every kernel's config must be chosen before replay
     anyway. Each kernel's synthetic arguments are allocated while the captured
     forward's tensors are still live, so peak device memory during capture
-    grows by roughly the backward's working set.
+    grows by roughly the backward's working set. With ``tunes_at_replay``
+    kernels tune on their launches instead (see _tunes_at_replay), and a
+    kernel incremental autotuning does not cover that no captured call
+    launches keeps its first candidate config.
     ``triton.multi_kernel`` is off (see _frozen_kernel_config). These Triton
     overrides, and their warnings, apply only when ``lowers_kernels``: an
     eager-backend capture lowers no kernels.
@@ -142,11 +179,20 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
     backward in one context before either runs, so on a miss the backward
     fails opening its own. Every eager backward lowering can hit this, not only
     capture's; CompilePackage.install() turns it off for the same reason.
-    ``allow_empty_graphs`` keeps an empty graph as a compiled frame so its
-    guards reach the artifact; it also extends the lifetime of objects the frame
-    holds -- with it on, a weakref callback on a value the frame captured does
-    not fire when the caller drops its reference (test/dynamo/test_repros.py
-    ReproTests.test_weakref_callback).
+    ``allow_empty_graphs`` is left alone, so a capture decides which frames to
+    compile the way torch.compile does: with the flag off, the default, a call
+    that traces no ops makes Dynamo skip that code object for the rest of the
+    process, and the package records the frame as an eager fallback. A capture
+    that compiled such a frame's later calls would serve graphs torch.compile
+    never runs, cut at other boundaries, and what a graph saves for its
+    backward depends on where it is cut.
+    ``inductor_pins`` are the Inductor settings a session reads once, when it
+    is created, and holds every captured call to; ``tunes_at_replay`` is
+    decided then too.
+    A ``custom_backend`` (neither Inductor nor eager) saves through the
+    AOTAutograd cache whatever its compilers are (``force_autograd_cache``), as
+    under ``torch._dynamo.aot_compile``: AOTAutograd otherwise consults the
+    cache only for Inductor's compilers.
 
     Every scope patches and restores for itself: ``config.patch`` is re-entrant
     and per-thread, so nested scopes unwind in order and a worker thread sees
@@ -177,6 +223,8 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
     # the capture is short one backend, so raise where the pickle fails instead.
     if torch._dynamo.config.strict_precompile:
         functorch_patch["strict_autograd_cache"] = True
+    if custom_backend:
+        functorch_patch["force_autograd_cache"] = True
     import torch._inductor.config as inductor_config
 
     # TODO: drop the bundled_autotune_remote_cache patch once
@@ -187,30 +235,27 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
         inductor_config.patch(
             {
                 **CAPTURE_INDUCTOR_PATCH,
-                **(_frozen_kernel_config() if lowers_kernels else {}),
+                **(
+                    _frozen_kernel_config(tunes_at_replay=tunes_at_replay)
+                    if lowers_kernels
+                    else {}
+                ),
+                **(inductor_pins or {}),
             }
         ),
-        torch._dynamo.config.patch(allow_empty_graphs=True),
     ):
         yield
 
 
-class _AllowEmptyGraphsConvertFrame(ConvertFrame):
-    """The package's frame converter, compiling its frames with allow_empty_graphs.
+class _PackageConvertFrame(ConvertFrame):
+    """The package's frame converter.
 
-    An uncovered no-op branch must become a guarded variant rather than Dynamo's
-    ordinary eager-only SkipFrame: a skip applies to the code object, so one
-    fallback call permanently skips that frame and no later call can capture
-    its other variants. Applied here as well as in _capture_config so the
-    package's frames get it -- with the object-lifetime side effect noted there
-    -- whenever this converter compiles them, including recompiles of a loaded
-    artifact outside any capture-config scope. Beneath CatchErrorsWrapper
-    rather than replacing it: frames its skipfile checks reject never pay the
-    patch, and this frame stays out of the user stack dynamo_start reports.
-    A frame under DistributedDataParallel with optimize_ddp="ddp_optimizer" is
-    refused by name when a package is attached; _clone_with_backend below, the
-    hook CatchErrorsWrapper calls only for that frame, says why. Without a
-    package the DDP clone keeps this subclass, so the flag survives it.
+    It compiles a frame exactly as ConvertFrame does, so a frame that traces no
+    ops is skipped as under torch.compile. The one difference is a frame under
+    DistributedDataParallel with optimize_ddp="ddp_optimizer": it is refused by
+    name when a package is attached; _clone_with_backend below, the hook
+    CatchErrorsWrapper calls only for that frame, says why. Without a package
+    the DDP clone keeps this subclass.
     """
 
     @property
@@ -248,19 +293,3 @@ class _AllowEmptyGraphsConvertFrame(ConvertFrame):
             )
 
         return refuse
-
-    def __call__(
-        self,
-        frame: DynamoFrameType,
-        cache_entry: CacheEntry | None,
-        hooks: Hooks,
-        frame_state: dict[str, int | FrameStateSizeEntry],
-        skip: int = 0,
-    ) -> ConvertFrameReturn:
-        revert = _ALLOW_EMPTY_GRAPHS()
-        try:
-            return super().__call__(
-                frame, cache_entry, hooks, frame_state, skip=skip + 1
-            )
-        finally:
-            revert()

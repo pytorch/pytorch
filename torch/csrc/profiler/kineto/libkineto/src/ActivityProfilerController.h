@@ -32,7 +32,9 @@ class Config;
 
 class ActivityProfilerController : public ConfigLoader::ConfigHandler {
  public:
-  explicit ActivityProfilerController(ConfigLoader& configLoader, bool cpuOnly);
+  explicit ActivityProfilerController(
+      ConfigLoader& configLoader,
+      bool hasDeviceToTrace);
   ActivityProfilerController(const ActivityProfilerController&) = delete;
   ActivityProfilerController& operator=(const ActivityProfilerController&) =
       delete;
@@ -52,6 +54,12 @@ class ActivityProfilerController : public ConfigLoader::ConfigHandler {
   // protocol override) use this to avoid a benign startup WARNING.
   static void addLoggerFactory(
       const std::string& protocol,
+      ActivityLoggerFactory::FactoryFunc factory,
+      bool warnOnOverwrite = true);
+
+  static void addLoggerFactory(
+      const std::string& protocol,
+      TraceFormat format,
       ActivityLoggerFactory::FactoryFunc factory,
       bool warnOnOverwrite = true);
 

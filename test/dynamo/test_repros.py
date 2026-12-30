@@ -1152,8 +1152,8 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             False,
         )
         # (dynamic shapes, static shapes)
-        self.assertIn(cnt.frame_count, (5, 7))
-        self.assertIn(cnt.op_count, (92, 106, 119))
+        self.assertIn(cnt.frame_count, (4, 7))
+        self.assertIn(cnt.op_count, (73, 106, 119))
 
     def test_convert_boxes_to_pooler_format(self):
         boxes1 = [
@@ -1674,9 +1674,9 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             self.assertTrue(same(opt_model(a, b, c, d), correct))
 
         if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnt.frame_count, """2""")
+            self.assertExpectedInline(cnt.frame_count, """4""")
         else:
-            self.assertExpectedInline(cnt.frame_count, """3""")
+            self.assertExpectedInline(cnt.frame_count, """5""")
 
     def test_hf_model_output(self):
         ex = ModelOutput(a=torch.randn(10), b=torch.randn(10), c=torch.randn(10))
@@ -5459,11 +5459,13 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
     cos = l_x_.cos();  l_x_ = None
     return (cos,)""",
         )
+        from torch._subclasses.fake_tensor import get_fake_mode, is_fake_tensor
+
         for node in graph.graph.nodes:
-            if "example_value" in node.meta and isinstance(
-                node.meta["example_value"], torch._subclasses.fake_tensor.FakeTensor
+            if "example_value" in node.meta and is_fake_tensor(
+                node.meta["example_value"]
             ):
-                shape_env = node.meta["example_value"].fake_mode.shape_env
+                shape_env = get_fake_mode(node.meta["example_value"]).shape_env
                 lower_ranges = [val.lower for val in shape_env.var_to_range.values()]
                 self.assertTrue(lower_ranges == [4, 2])
 
@@ -5893,6 +5895,67 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         ref = fn(x)
         res = opt_fn(x)
         self.assertEqual(ref, res)
+
+    def test_super_classmethod_from_instance_created_in_graph(self):
+        # super().cm() from an instance method, on an object built in the
+        # graph: the classmethod resolved through super() has no source.
+        class Parent:
+            @classmethod
+            def cm(cls, x):
+                return cls.__name__, x + 1
+
+        class Child(Parent):
+            def cm(self, x):
+                return super().cm(x)
+
+        def fn(x):
+            return Child().cm(x)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(4)
+        self.assertEqual(opt_fn(x), fn(x))
+
+    def test_super_missing_attribute_raises(self):
+        class Parent:
+            pass
+
+        class Child(Parent):
+            # super() starts after Child, so this does not satisfy super().msg.
+            msg = "child"
+
+            def read(self):
+                try:
+                    return super().msg
+                except AttributeError as e:
+                    return str(e), e.name
+
+        def fn(x, c):
+            return x + 1, c.read()
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.ones(1)
+        self.assertEqual(opt_fn(x, Child()), fn(x, Child()))
+        Parent.msg = "parent"
+        self.assertEqual(opt_fn(x, Child()), (x + 1, "parent"))
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_super_falsy_attribute(self):
+        # A base class attribute that is falsy is still found by the MRO walk.
+        class Parent:
+            flag = 0
+            empty = None
+
+        class Child(Parent):
+            def read(self):
+                return super().flag, super().empty
+
+        def fn(x, c):
+            return x + 1, c.read(), Child().read()
+
+        args = (torch.ones(1), Child())
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
 
     def test_super_classmethod_plain_function(self):
         class Parent:
