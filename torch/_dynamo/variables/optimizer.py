@@ -237,41 +237,60 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 arg for arg in args if isinstance(arg, dict) and "params" in arg
             ] or groups
 
-        def unsafe_state(group: dict[str, Any]) -> bool:
+        def graph_break(reason: str, hint: str) -> None:
+            unimplemented(
+                gb_type="optimizer: cannot safely initialize parameter groups or state",
+                context=f"optimizer: {type(self.value).__name__}",
+                explanation=f"Dynamo runs optimizer initialization before the traced operations execute. {reason}",
+                hints=[f"{hint}"],
+            )
+
+        if modified(groups) or any(
+            modified(group) or modified(group["params"]) for group in groups
+        ):
+            graph_break(
+                "The optimizer would see the parameter groups before your changes take effect.",
+                "Move parameter group changes outside the compiled function and any step closure.",
+            )
+        if modified(state):
+            graph_break(
+                "The optimizer would see the state dictionary before your changes take effect.",
+                "Update optimizer.state outside the compiled function and any step closure.",
+            )
+
+        for group in state_groups:
             needs_init = False
             for p in group["params"]:
                 entry = state.get(p)
                 if entry is not None and modified(entry):
-                    return True
+                    graph_break(
+                        "The optimizer would read a parameter's state before your changes take effect.",
+                        "Update optimizer.state outside the compiled function and any step closure.",
+                    )
                 if p.grad is not None and not entry:
-                    if entry is not None and entry in side_effects:
-                        return True
+                    if (entry is not None and entry in side_effects) or (
+                        not self._tracked_state_in_eager_init and state in side_effects
+                    ):
+                        graph_break(
+                            "Initialization could change optimizer state that the compiled code already read.",
+                            "Inspect optimizer.state outside the compiled function, before or after step() as appropriate.",
+                        )
                     needs_init = True
 
-            # Don't populate a dictionary Dynamo has already read, or initialize
-            # from a tensor option whose update hasn't run yet.
-            return needs_init and (
-                (not self._tracked_state_in_eager_init and state in side_effects)
-                or any(
-                    isinstance(v, torch.Tensor) and tx.output.may_mutate_tensor(v)
-                    for v in group.values()
-                )
-            )
-
-        if (
-            modified(groups)
-            or modified(state)
-            or any(modified(group) or modified(group["params"]) for group in groups)
-            or any(unsafe_state(group) for group in state_groups)
-        ):
-            unimplemented(
-                gb_type="optimizer: pending mutation on parameter groups or state",
-                context=f"optimizer: {type(self.value).__name__}",
-                explanation="Eager optimizer initialization cannot safely read or update parameter groups or state tracked by the current graph.",
-                hints=[
-                    "Move the optimizer group or state access outside the compiled region, or call step() in a separate compiled function."
-                ],
-            )
+            if needs_init:
+                for key, value in group.items():
+                    if isinstance(value, torch.Tensor) and tx.output.may_mutate_tensor(
+                        value
+                    ):
+                        option = (
+                            f"tensor option '{key}'"
+                            if type(key) is str
+                            else "a tensor option"
+                        )
+                        graph_break(
+                            f"Dynamo cannot rule out a write to {option}. Even a read in another parameter group can trigger this check.",
+                            "Move tensor updates outside the compiled function. For a fixed learning rate, use a float. If groups can be updated independently, give each its own learning rate tensor.",
+                        )
 
         # If there are pending mutations on a parameter (due to using closure)
         # then we need to graph break to allow the python version of the parameter

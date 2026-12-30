@@ -64,11 +64,11 @@
   ],
   "GB7038": [
     {
-      "Gb_type": "optimizer: pending mutation on parameter groups or state",
+      "Gb_type": "optimizer: cannot safely initialize parameter groups or state",
       "Context": "optimizer: {type(self.value).__name__}",
-      "Explanation": "Eager optimizer initialization cannot safely read or update parameter groups or state tracked by the current graph.",
+      "Explanation": "Dynamo runs optimizer initialization before the traced operations execute. {reason}",
       "Hints": [
-        "Move the optimizer group or state access outside the compiled region, or call step() in a separate compiled function."
+        "{hint}"
       ]
     }
   ],
@@ -5539,6 +5539,16 @@
       "Explanation": "The attribute '{name}' does not exist on opaque class {self.value}.",
       "Hints": [
         "Ensure '{name}' is a valid attribute of {type(self.value)}."
+      ]
+    }
+  ],
+  "GB7051": [
+    {
+      "Gb_type": "bytearray method on an existing bytearray",
+      "Context": "bytearray.{name}(): {source_name}",
+      "Explanation": "Dynamo leaves reverse() and copy() on bytearrays with a source to eager: the buffer may be shared with a tensor (torch.frombuffer), so the bytes seen during tracing can be stale.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],
