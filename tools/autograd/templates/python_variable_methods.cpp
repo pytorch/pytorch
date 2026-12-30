@@ -1129,6 +1129,7 @@ static PyObject * THPVariable_bool_scalar(PyObject* self, PyObject* args) {
   return THPVariable_is_nonzero(self, args);
 }
 
+// Matches TensorArg::try_unpack and torch::detail::try_unpack_exact_scalar.
 static inline bool is_exact_tensor_or_scalar_fast_call(
     PyObject* self,
     PyObject* const* args,
@@ -1146,8 +1147,9 @@ static PyObject * THPVariable___eq__(PyObject* self_, PyObject* const* args, Py_
   HANDLE_TH_ERRORS
 #ifdef USE_NUMPY
   // Exact Tensor/scalar args cannot be NumPy arrays; can_use_fast_path(self_)
-  // keeps __torch_function__ subclasses/modes seeing Tensor.__eq__ below.
+  // keeps subclasses/modes seeing Tensor.__eq__ below.
   if (is_exact_tensor_or_scalar_fast_call(self_, args, nargs, kwnames)) {
+    torch::fast_parse::record_fast_parse_hit();
     return THPVariable_eq(self_, args, nargs, kwnames);
   }
   if (torch::utils::is_numpy_available()) {
