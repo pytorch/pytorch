@@ -109,7 +109,6 @@ name: !{{ build_environment }}
 {%- set preview_docker_registry_host = "${{ needs.get-preview-docker-tag.outputs.docker_registry_host }}" %}
 {%- set preview_if = "${{ !failure() && !cancelled() && github.repository_owner == 'pytorch' && !startsWith(github.ref, 'refs/tags/v') && needs.get-preview-docker-tag.outputs.image_available == 'true' }}" %}
 {%- set preview_test_if = "${{ !failure() && !cancelled() && github.repository_owner == 'pytorch' && !startsWith(github.ref, 'refs/tags/v') && needs.get-preview-docker-tag.outputs.test_available == 'true' }}" %}
-{%- set rocm_test_if = "${{ !failure() && !cancelled() && github.repository_owner == 'pytorch' && needs.get-docker-tag.outputs.docker_registry_host == '' }}" if pin_docker_image else owner_if %}
 
 on:
   push:
@@ -658,7 +657,7 @@ jobs:
         'job_name': 'manywheel-test-rocm',
         'build_job': 'manywheel-build',
         'configs': rocm_configs,
-        'if': rocm_test_if,
+        'if': owner_if,
         'needs': '[get-label-type' ~ (', get-docker-tag' if pin_docker_image else '') ~ ', manywheel-build]',
         'image_suffix': docker_image_suffix,
         'image_registry_host': docker_registry_host}) %}
