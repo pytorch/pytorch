@@ -3841,17 +3841,23 @@ class TestInt32GateTypeClassifier(unittest.TestCase):
         self.assertIn("self.sizes()", gate)
         self.assertNotIn("numel()", gate)
 
+    def test_optional_ref_and_tensor_lists_are_gated(self):
+        # torchgen renders a structured impl's Tensor? as at::OptionalTensorRef and
+        # Tensor[] as at::ITensorListRef (at::TensorList in dispatcher signatures).
+        gate = gen_aot_lib._int32_size_gate(
+            "const at::Tensor & self, at::OptionalTensorRef bias, "
+            "const at::ITensorListRef & scales, at::TensorList others"
+        )
+        self.assertIn("bias.has_value() && bias->sizes()", gate)
+        self.assertIn("std::any_of(scales.begin(), scales.end()", gate)
+        self.assertIn("std::any_of(others.begin(), others.end()", gate)
+
     def test_unhandled_tensor_like_types_are_refused(self):
-        # torchgen renders Tensor? as at::OptionalTensorRef and Tensor[] as
-        # at::ITensorListRef, neither of which fits the accessors the gate emits.
-        for params in (
-            "const at::Tensor & self, at::OptionalTensorRef bias",
-            "const at::ITensorListRef & tensors",
-            "const c10::List<::std::optional<at::Tensor>> & indices",
-        ):
-            with self.subTest(params=params):
-                with self.assertRaisesRegex(RuntimeError, "unhandled tensor-like"):
-                    gen_aot_lib._int32_size_gate(params)
+        # A list of optional tensors fits none of the accessors the gate emits.
+        with self.assertRaisesRegex(RuntimeError, "unhandled tensor-like"):
+            gen_aot_lib._int32_size_gate(
+                "const c10::List<::std::optional<at::Tensor>> & indices"
+            )
 
     def test_scalar_only_signature_emits_nothing(self):
         self.assertEqual(gen_aot_lib._int32_size_gate("int64_t k, bool largest"), "")
