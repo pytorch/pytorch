@@ -5,9 +5,9 @@ See maybe_inline_graph_saved_tensors_hooks.
 
 import copy
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.utils._pytree as pytree
@@ -231,84 +231,29 @@ def _first_use(
     return min(uses, key=order.__getitem__) if uses else None
 
 
-# Inline Autograd saved_tensors_hooks into the forward and backward graphs:
-# each pack right after the last forward use of its saved tensor's storage,
-# each unpack right before the first backward use of its result.
-# This changes forward graph outputs and inputs.
-# Pack hook can return tensors, sym scalars, constants.
-# All tensors to save for backward will be grouped together at front.
-# Sym scalars grouped on another end. Constants are inlined in the graph.
-def maybe_inline_graph_saved_tensors_hooks(
+def _hook_filters(
+    mode: str,
     fw_module: torch.fx.GraphModule,
     bw_module: torch.fx.GraphModule,
-    num_inner_fwd_outputs: int,
+    fw_outs_saved_for_bw: Sequence[Any],
     inner_meta: ViewAndMutationMeta,
-    aot_config: AOTConfig,
     static_input_indices: list[int],
-) -> None:
-    if torch._dynamo.compiled_autograd.in_compiled_autograd_region:
-        return
+) -> tuple[set[str] | None, set[str] | None]:
+    """
+    The names of the saved tensors that may get hooks (None: all of them) and
+    of those that must not (None: none of them).
 
-    get_hooks = torch._functorch._aot_autograd.utils.top_saved_tensors_hooks
-    are_inline_hooks = (
-        torch._functorch._aot_autograd.utils.saved_tensors_hooks_are_inlineable
-    )
-
-    hooks = get_hooks()
-    if not are_inline_hooks(hooks):
-        return
-
-    pack_hook_gm, unpack_hook_gm = hooks
-
-    structured_logs: list[str] = []
-    maybe_log_graph(
-        fw_module,
-        "Forward graph pre saved_tensors_hooks inlining",
-        aot_config,
-        lambda: "aot_forward_graph_pre_saved_tensors_hooks",
-        structured_logs,
-    )
-    maybe_log_graph(
-        bw_module,
-        "Backward graph pre saved_tensors_hooks inlining",
-        aot_config,
-        lambda: "aot_backward_graph_pre_saved_tensors_hooks",
-        structured_logs,
-    )
-    fw_g = fw_module.graph
-    bw_g = bw_module.graph
-
-    fw_g_names = {node.name for node in fw_g.nodes}
-    bw_g_names = {node.name for node in bw_g.nodes}
-
-    def _gen_unused_name(candidate: str) -> str:
-        c = candidate
-        i = 0
-        while c in fw_g_names or c in bw_g_names:
-            c = f"{candidate}_{i}"
-            i = i + 1
-        return c
-
-    bw_g_inputs = bw_g.find_nodes(op="placeholder")
-
-    fw_out_n = fw_g.output_node()
-    fw_outs = fw_out_n.args[0]  # type: ignore[var-annotated]
-    fw_outs_inner_set = set(fw_outs[:num_inner_fwd_outputs])  # type: ignore[index]
-    fw_outs_saved_for_bw = fw_outs[num_inner_fwd_outputs:]  # type: ignore[index]
-    fw_outs_packed_tensors = []  # type: ignore[var-annotated]
-    fw_outs_packed_syms = []  # type: ignore[var-annotated]
-
-    # The main use case for saved_tensors_hooks is activation quantization,
-    # for memory usage optimization.
-    # Desired behavior is to quantize saved activations to free the original saved tensor.
-    # Saved nodes may include forward inputs, outputs, parameters.
-    # They may be held by something else and will not be deallocated after quantization.
-    # Donated buffers are intermediates in the graph invisible for the user,
-    # this guarantees that they can be deallocated.
-    # Using this as a default behavior to select saved nodes to apply hooks.
-    # There is also a config to apply hooks for all saved nodes without any filtering.
-    # The plan is to propagate meta about the source of the saved node to the user hook function.
-    mode = torch._functorch.config.saved_tensors_hooks_filtering_mode
+    The main use case for saved_tensors_hooks is activation quantization,
+    for memory usage optimization.
+    Desired behavior is to quantize saved activations to free the original saved tensor.
+    Saved nodes may include forward inputs, outputs, parameters.
+    They may be held by something else and will not be deallocated after quantization.
+    Donated buffers are intermediates in the graph invisible for the user,
+    this guarantees that they can be deallocated.
+    Using this as a default behavior to select saved nodes to apply hooks.
+    There is also a config to apply hooks for all saved nodes without any filtering.
+    The plan is to propagate meta about the source of the saved node to the user hook function.
+    """
     allow_set = None
     exclude_set = None
 
@@ -317,13 +262,12 @@ def maybe_inline_graph_saved_tensors_hooks(
 
         # collect_bw_donated_buffer_idxs requires inner_meta to have num_symints_saved_for_bw
         inner_meta.num_symints_saved_for_bw = len(
-            [n for n in fw_outs_saved_for_bw if is_sym_node(n)]  # type: ignore[arg-type]
+            [n for n in fw_outs_saved_for_bw if is_sym_node(n)]
         )
         # Count tensors with no version counter check (used in tensors_saved_for_backwards_slice)
         inner_meta.num_tensors_saved_with_no_vc_check = len(
             [
                 n
-                # pyrefly: ignore [not-iterable]
                 for n in fw_outs_saved_for_bw
                 if isinstance(n, torch.fx.Node)
                 and n.meta.get("saved_tensor_with_no_vc_check", False)
@@ -337,109 +281,77 @@ def maybe_inline_graph_saved_tensors_hooks(
         fw_donated_idxs = [
             i - inner_meta.num_symints_saved_for_bw for i in bw_donated_idxs
         ]
-        allow_set = {fw_outs_saved_for_bw[i].name for i in fw_donated_idxs}  # type: ignore[union-attr]
+        allow_set = {fw_outs_saved_for_bw[i].name for i in fw_donated_idxs}
     elif mode == "no_static":
-        fw_g_inputs = fw_g.find_nodes(op="placeholder")
+        fw_g_inputs = fw_module.graph.find_nodes(op="placeholder")
         exclude_set = {fw_g_inputs[i].name for i in static_input_indices}
+    return allow_set, exclude_set
 
-    if (allow_set is not None) and (not allow_set):
-        # This means we have empty whitelist,
-        # No donated (intermediate) saved.
-        # Do not do anything in this case
-        return
 
-    if aot_config.enable_log:
-        structured_logs.append(f"fw_outs_saved_for_bw:{fw_outs_saved_for_bw}")
-        structured_logs.append(f"mode:{mode}")
-        structured_logs.append(f"allow_set:{allow_set}")
-        structured_logs.append(f"exclude_set:{exclude_set}")
+class _HooksInliner:
+    """
+    Inlines the traced pack and unpack hook graphs of each saved tensor into
+    the forward and backward graphs, and collects the packed values that the
+    forward graph returns to the backward graph.
+    """
 
-    def _filtered_out(saved: torch.fx.Node) -> bool:
-        return ((allow_set is not None) and (saved.name not in allow_set)) or (
-            (exclude_set is not None) and (saved.name in exclude_set)
-        )
+    def __init__(
+        self,
+        fw_module: torch.fx.GraphModule,
+        bw_module: torch.fx.GraphModule,
+        num_inner_fwd_outputs: int,
+        aot_config: AOTConfig,
+        structured_logs: list[str],
+        pack_points: dict[torch.fx.Node, torch.fx.Node | None],
+    ) -> None:
+        self.fw_module = fw_module
+        self.bw_module = bw_module
+        self.num_inner_fwd_outputs = num_inner_fwd_outputs
+        self.aot_config = aot_config
+        self.structured_logs = structured_logs
+        self.fw_g = fw_module.graph
+        self.bw_g = bw_module.graph
+        self.fw_g_names = {node.name for node in self.fw_g.nodes}
+        self.bw_g_names = {node.name for node in self.bw_g.nodes}
+        self.bw_g_inputs = self.bw_g.find_nodes(op="placeholder")
+        self.fw_out_n = self.fw_g.output_node()
+        self.fw_outs = cast(Sequence[Any], self.fw_out_n.args[0])
+        self.fw_outs_inner_set = set(self.fw_outs[:num_inner_fwd_outputs])
+        self.fw_outs_packed_tensors: list[torch.fx.Node] = []
+        self.fw_outs_packed_syms: list[torch.fx.Node] = []
+        self.pack_points = pack_points
+        self.bw_uses_streams = _uses_streams(self.bw_g)
+        # A noop pack hook replaces its saved tensor with a renamed copy, which may
+        # be another pack's insertion point.
+        self.replaced: dict[torch.fx.Node, torch.fx.Node] = {}
+        self.bw_order = {n: i for i, n in enumerate(self.bw_g.nodes)}
 
-    hooked: set[torch.fx.Node] = {
-        saved
-        # pyrefly: ignore [not-iterable]
-        for saved in fw_outs_saved_for_bw
-        if isinstance(saved, torch.fx.Node)
-        and not _filtered_out(saved)
-        and isinstance(saved.meta["val"], torch.Tensor)
-    }
-    # The stream passes insert cross-stream syncs before the hooks are inlined
-    # and do not revisit them, and inlined hook nodes carry no stream. Moving a
-    # hook across a sync could race with another stream, so a graph that uses
-    # streams keeps its hooks at the graph boundary.
-    pack_points: dict[torch.fx.Node, torch.fx.Node | None] = (
-        {}
-        if _uses_streams(fw_g)
-        else _pack_insert_points(fw_g, hooked, num_inner_fwd_outputs)
-    )
-    bw_uses_streams = _uses_streams(bw_g)
-    # A noop pack hook replaces its saved tensor with a renamed copy, which may
-    # be another pack's insertion point.
-    replaced: dict[torch.fx.Node, torch.fx.Node] = {}
-    bw_order = {n: i for i, n in enumerate(bw_g.nodes)}
+    def _gen_unused_name(self, candidate: str) -> str:
+        c = candidate
+        i = 0
+        while c in self.fw_g_names or c in self.bw_g_names:
+            c = f"{candidate}_{i}"
+            i = i + 1
+        return c
 
-    # pyrefly: ignore [not-iterable]
-    for saved in fw_outs_saved_for_bw:
-        if _filtered_out(saved):  # type: ignore[arg-type]
-            if isinstance(saved.meta["val"], torch.Tensor):  # type: ignore[union-attr]
-                fw_outs_packed_tensors.append(saved)
-            continue
+    def inline_pack(
+        self, saved: torch.fx.Node, pack_g: torch.fx.Graph
+    ) -> tuple[Any, list[str]]:
+        """
+        Install pack hook graph as eiplogue of fw_module.
+        Saved tensor output becomes input of pack hook graph.
+        Replace saved tensor output with pack hook graph output.
+        Outputs symbolic scalars, tensors  are accumulated separately.
+        Then in forward outputs and backward inputs installed in order
+        sym_scalars, packed_saved_tensors.
+        Keeping all tensors together allows to preserve
+        the same identification at runtime,
+        updating only number of saved sym_scalars and tensors.
 
-        val = saved.meta["val"]  # type: ignore[union-attr]
-        if not isinstance(val, torch.Tensor):
-            continue
-
-        def _get_extra_info() -> dict[str, Any]:
-            return {"_fw_graph": fw_g, "_bw_graph": bw_g, "_node": saved}
-
-        with _saved_tensor_hook_context(_get_extra_info()):
-            pack_gm = prepare_hook_gm(aot_config, pack_hook_gm, (val,))
-            pack_g = pack_gm.graph
-            maybe_log_graph(
-                pack_gm,
-                f"saved_tensors_pack_hook {saved.name}",  # type: ignore[union-attr]
-                aot_config,
-                lambda: f"aot_saved_tensors_hooks_pack {saved.name}",  # type: ignore[union-attr]
-                structured_logs,
-            )
-
-            # Extract pack_out_val from the traced graph's output-node meta.
-            # `pack_g` is what gets inlined into the joint graph below via
-            # `node_copy`, so its output meta uses the same symbols the
-            # inlined nodes carry -- no identity mismatch, no need to re-run
-            # the hook to get an "example value".
-            pack_out_args = _materialize_fx_output_containers(
-                pack_g.output_node().args[0]
-            )
-            pack_out_val = pytree.tree_map_only(
-                torch.fx.Node,
-                lambda n: n.meta["val"],
-                pack_out_args,
-            )
-
-        requires_sc_handling = any(
-            is_traceable_wrapper_subclass(x) for x in pytree.tree_leaves(pack_out_val)
-        )
-        if requires_sc_handling:
-            raise NotImplementedError(
-                "Tensor subclasses in GraphModule saved tensors hooks are not supported"
-                "You can workaround it by manually returning subclass's inner tensors"
-                " in the pack hook, and reconstructing the subclass in the unpack hook"
-            )
-
-        # Install pack hook graph as eiplogue of fw_module.
-        # Saved tensor output becomes input of pack hook graph.
-        # Replace saved tensor output with pack hook graph output.
-        # Outputs symbolic scalars, tensors  are accumulated separately.
-        # Then in forward outputs and backward inputs installed in order
-        # sym_scalars, packed_saved_tensors.
-        # Keeping all tensors together allows to preserve
-        # the same identification at runtime,
-        # updating only number of saved sym_scalars and tensors.
+        Returns the outputs of the pack hook graph in the forward graph, and the
+        names that they get in both graphs ("" for non-nodes).
+        """
+        fw_g = self.fw_g
         pack_g_inputs = pack_g.find_nodes(op="placeholder")
         if len(pack_g_inputs) != 1:
             raise AssertionError(
@@ -447,19 +359,20 @@ def maybe_inline_graph_saved_tensors_hooks(
             )
         env = {pack_g_inputs[0]: saved}
         fw_pack_out_args = None
-        saved_n = saved
-        if not isinstance(saved_n, torch.fx.Node):
-            raise AssertionError(f"saved tensor must be a Node, got {type(saved_n)}")
+        if not isinstance(saved, torch.fx.Node):
+            raise AssertionError(f"saved tensor must be a Node, got {type(saved)}")
         # Pack right after the last forward use of the saved tensor's storage.
-        pack_after = pack_points.get(saved_n)
+        pack_after = self.pack_points.get(saved)
         if pack_after is not None:
-            pack_after = replaced.get(pack_after, pack_after)
-        with fw_g.inserting_before(fw_out_n if pack_after is None else pack_after.next):
+            pack_after = self.replaced.get(pack_after, pack_after)
+        with fw_g.inserting_before(
+            self.fw_out_n if pack_after is None else pack_after.next
+        ):
             for node in pack_g.nodes:
                 if node.op == "placeholder":
                     continue
                 new_n = fw_g.node_copy(node, lambda n: env[n])
-                fw_g_names.add(new_n.name)
+                self.fw_g_names.add(new_n.name)
                 env[node] = new_n
                 # Output node is temporarily copied to have remapped arguments.
                 # Removed in the end.
@@ -478,7 +391,7 @@ def maybe_inline_graph_saved_tensors_hooks(
 
             # This happens when hook is noop and it is either user input or user output.
             # Do not do anything with this node.
-            if _n.op == "placeholder" or _n in fw_outs_inner_set:
+            if _n.op == "placeholder" or _n in self.fw_outs_inner_set:
                 # This means the hook returned input primals unchanged
                 # Do not rename in this case.
                 n = _n
@@ -488,7 +401,7 @@ def maybe_inline_graph_saved_tensors_hooks(
                 # We can not specify desired name in node_copy.
                 # Copying node manually to set specific name,
                 # to have matching fw_outs, bw_inputs names.
-                new_node_name = _gen_unused_name(f"{saved.name}_hook_{out_idx}")  # type: ignore[union-attr]
+                new_node_name = self._gen_unused_name(f"{saved.name}_hook_{out_idx}")
                 with fw_g.inserting_before(_n):
                     n = fw_g.create_node(
                         _n.op,
@@ -506,37 +419,40 @@ def maybe_inline_graph_saved_tensors_hooks(
                 _n.replace_all_uses_with(n)
                 fw_g.erase_node(_n)
                 if _n is saved:
-                    replaced[saved_n] = n
+                    self.replaced[saved] = n
             if isinstance(n.meta["val"], torch.Tensor):
-                fw_outs_packed_tensors.append(n)
+                self.fw_outs_packed_tensors.append(n)
             elif is_sym_node(n):
-                fw_outs_packed_syms.append(n)
+                self.fw_outs_packed_syms.append(n)
+        return fw_pack_out_args, fw_outs_bw_ins_node_names
 
-        # Install unpack hook graph as a prologue of backward graph
-        # Saved tensors inputs are replaced with packed tensors and packed sym scalars.
-        # The saved tensors inputs usages in the graph are replaced with unpack hook graph outputs.
-        with _saved_tensor_hook_context(_get_extra_info()):
-            unpack_gm = prepare_hook_gm(aot_config, unpack_hook_gm, (pack_out_val,))
-            unpack_g = unpack_gm.graph
-            maybe_log_graph(
-                unpack_gm,
-                f"saved_tensors_unpack_hook {saved.name}",  # type: ignore[union-attr]
-                aot_config,
-                lambda: f"aot_saved_tensors_hooks_unpack {saved.name}",  # type: ignore[union-attr]
-                structured_logs,
-            )
+    def inline_unpack(
+        self,
+        saved: torch.fx.Node,
+        unpack_g: torch.fx.Graph,
+        fw_pack_out_args: Any,
+        pack_out_val: Any,
+        fw_outs_bw_ins_node_names: list[str],
+    ) -> None:
+        """
+        Install unpack hook graph as a prologue of backward graph
+        Saved tensors inputs are replaced with packed tensors and packed sym scalars.
+        The saved tensors inputs usages in the graph are replaced with unpack hook graph outputs.
+        """
+        bw_g = self.bw_g
+        bw_g_inputs = self.bw_g_inputs
 
         def find_saved_in_bw_inputs(
             bw_inputs: list[torch.fx.Node],
         ) -> torch.fx.Node | None:
             for n in bw_inputs:
-                if n.name == saved.name:  # type: ignore[union-attr]
+                if n.name == saved.name:
                     return n
 
         bw_g_input = find_saved_in_bw_inputs(bw_g_inputs)
         if not bw_g_input:
             raise AssertionError(
-                f"could not find saved tensor {saved.name} in bw_g_inputs"  # type: ignore[union-attr]
+                f"could not find saved tensor {saved.name} in bw_g_inputs"
             )
         original_bw_g_input_users = list(bw_g_input.users.keys())
         bw_g_input_used_directly = False
@@ -586,14 +502,16 @@ def maybe_inline_graph_saved_tensors_hooks(
         # Unpack right before the first backward use of the saved tensor.
         bw_unpack_out_n = None
         unpack_before = (
-            None if bw_uses_streams else _first_use(original_bw_g_input_users, bw_order)
+            None
+            if self.bw_uses_streams
+            else _first_use(original_bw_g_input_users, self.bw_order)
         )
         with bw_g.inserting_before(unpack_before or bw_g_inputs[-1].next):
             for node in unpack_g.nodes:
                 if node.op == "placeholder":
                     continue
                 new_n = bw_g.node_copy(node, lambda n: env[n])
-                bw_g_names.add(new_n.name)
+                self.bw_g_names.add(new_n.name)
                 env[node] = new_n
                 # Temporary insert output, to have remapped by node_copy args.
                 # Removed in the end.
@@ -617,83 +535,275 @@ def maybe_inline_graph_saved_tensors_hooks(
                 use_node._replace_input_with(bw_g_input, unpack_saved_tensor_n)
         bw_g.erase_node(bw_unpack_out_n)
 
-    # Changing forward graph outputs,
-    # Inserting packed_tensors and packed_syms on the place of saved tensors.
-    # Packed sym_scalars are together with saved symints
-    symint_outs_saved_for_bw = [n for n in fw_outs_saved_for_bw if is_sym_node(n)]  # type: ignore[arg-type]
-    fw_new_outs = pytree.tree_leaves(
-        (
-            fw_outs[:num_inner_fwd_outputs],  # type: ignore[index]
-            fw_outs_packed_tensors,
-            fw_outs_packed_syms,
-            symint_outs_saved_for_bw,
+    def rebuild_fw_outputs(
+        self, fw_outs_saved_for_bw: Sequence[Any]
+    ) -> tuple[list[torch.fx.Node], int]:
+        """
+        Changing forward graph outputs,
+        Inserting packed_tensors and packed_syms on the place of saved tensors.
+        Packed sym_scalars are together with saved symints
+
+        Returns the new forward outputs and the number of saved sym scalars.
+        """
+        symint_outs_saved_for_bw = [n for n in fw_outs_saved_for_bw if is_sym_node(n)]
+        fw_new_outs = pytree.tree_leaves(
+            (
+                self.fw_outs[: self.num_inner_fwd_outputs],
+                self.fw_outs_packed_tensors,
+                self.fw_outs_packed_syms,
+                symint_outs_saved_for_bw,
+            )
         )
+        self.fw_out_n.args = (tuple(fw_new_outs),)
+        return fw_new_outs, len(self.fw_outs_packed_syms) + len(
+            symint_outs_saved_for_bw
+        )
+
+    def check_alignment_and_log(
+        self, fw_new_outs: list[torch.fx.Node], num_saved_syms: int
+    ) -> None:
+        """
+        Assert that saved tensors and symints in forward outputs are aligned
+        with backward inputs, after logging the names and graphs.
+        """
+        fw_g = self.fw_g
+        bw_g = self.bw_g
+        aot_config = self.aot_config
+        structured_logs = self.structured_logs
+        _fw_n = self.num_inner_fwd_outputs
+        _fw_num_t = len(self.fw_outs_packed_tensors)
+        _fw_num_s = num_saved_syms
+        fw_outs_saved_tensors = fw_new_outs[_fw_n : _fw_n + _fw_num_t]
+        fw_outs_saved_syms = fw_new_outs[_fw_n + _fw_num_t :]
+        bw_new_ins = list(bw_g.find_nodes(op="placeholder"))
+        bw_ins_saved_syms = bw_new_ins[:_fw_num_s]
+        bw_ins_saved_tensors = bw_new_ins[_fw_num_s : _fw_num_s + _fw_num_t]
+
+        fw_t_names = [n.name for n in fw_outs_saved_tensors]
+        bw_t_names = [n.name for n in bw_ins_saved_tensors]
+        fw_s_names = [n.name for n in fw_outs_saved_syms]
+        bw_s_names = [n.name for n in bw_ins_saved_syms]
+
+        def _log_structured_logs() -> None:
+            if not aot_config.enable_log:
+                return
+
+            trace_structured(
+                "artifact",
+                metadata_fn=lambda: {
+                    "name": "aot_saved_tensors_hooks_graphs",
+                    "encoding": "string",
+                },
+                payload_fn=lambda: "\n".join(structured_logs),
+            )
+
+        if aot_config.enable_log:
+            structured_logs.append(
+                f"fw_outs[:num_inner_fwd_outputs]:{self.fw_outs[: self.num_inner_fwd_outputs]}"
+            )
+            structured_logs.append(
+                f"fw_outs_packed_tensors:{self.fw_outs_packed_tensors}"
+            )
+            structured_logs.append(f"fw_t_names:{fw_t_names}")
+            structured_logs.append(f"bw_t_names:{bw_t_names}")
+            structured_logs.append(f"fw_s_names:{fw_s_names}")
+            structured_logs.append(f"bw_s_names:{bw_s_names}")
+            structured_logs.append(f"\nfw_g_pre_assert:{fw_g}")
+            structured_logs.append(f"\nbw_g_pre_assert:{bw_g}")
+            maybe_log_graph(
+                self.fw_module,
+                "Forward graph after transform pre-assert",
+                aot_config,
+                lambda: "aot_forward_graph_pre_assert_saved_tensors_hooks",
+                structured_logs,
+            )
+            maybe_log_graph(
+                self.bw_module,
+                "Backward graph after transform pre-assert",
+                aot_config,
+                lambda: "aot_backward_graph_pre_assert_saved_tensors_hooks",
+                structured_logs,
+            )
+            _log_structured_logs()
+
+        if fw_t_names != bw_t_names:
+            raise AssertionError(
+                f"expected fw_t_names == bw_t_names, got {fw_t_names} != {bw_t_names}"
+            )
+        if fw_s_names != bw_s_names:
+            raise AssertionError(
+                f"expected fw_s_names == bw_s_names, got {fw_s_names} != {bw_s_names}"
+            )
+
+
+# Inline Autograd saved_tensors_hooks into the forward and backward graphs:
+# each pack right after the last forward use of its saved tensor's storage,
+# each unpack right before the first backward use of its result.
+# This changes forward graph outputs and inputs.
+# Pack hook can return tensors, sym scalars, constants.
+# All tensors to save for backward will be grouped together at front.
+# Sym scalars grouped on another end. Constants are inlined in the graph.
+def maybe_inline_graph_saved_tensors_hooks(
+    fw_module: torch.fx.GraphModule,
+    bw_module: torch.fx.GraphModule,
+    num_inner_fwd_outputs: int,
+    inner_meta: ViewAndMutationMeta,
+    aot_config: AOTConfig,
+    static_input_indices: list[int],
+) -> None:
+    if torch._dynamo.compiled_autograd.in_compiled_autograd_region:
+        return
+
+    get_hooks = torch._functorch._aot_autograd.utils.top_saved_tensors_hooks
+    are_inline_hooks = (
+        torch._functorch._aot_autograd.utils.saved_tensors_hooks_are_inlineable
     )
-    fw_out_n.args = (tuple(fw_new_outs),)
 
-    # Assert that saved tensors and symints in forward outputs are aligned with backward inputs
-    _fw_n = num_inner_fwd_outputs
-    _fw_num_t = len(fw_outs_packed_tensors)
-    _fw_num_s = len(fw_outs_packed_syms) + len(symint_outs_saved_for_bw)
-    fw_outs_saved_tensors = fw_new_outs[_fw_n : _fw_n + _fw_num_t]
-    fw_outs_saved_syms = fw_new_outs[_fw_n + _fw_num_t :]
-    bw_new_ins = list(bw_g.find_nodes(op="placeholder"))
-    bw_ins_saved_syms = bw_new_ins[:_fw_num_s]
-    bw_ins_saved_tensors = bw_new_ins[_fw_num_s : _fw_num_s + _fw_num_t]
+    hooks = get_hooks()
+    if not are_inline_hooks(hooks):
+        return
 
-    fw_t_names = [n.name for n in fw_outs_saved_tensors]
-    bw_t_names = [n.name for n in bw_ins_saved_tensors]
-    fw_s_names = [n.name for n in fw_outs_saved_syms]
-    bw_s_names = [n.name for n in bw_ins_saved_syms]
+    pack_hook_gm, unpack_hook_gm = hooks
 
-    def _log_structured_logs() -> None:
-        if not aot_config.enable_log:
-            return
+    structured_logs: list[str] = []
+    maybe_log_graph(
+        fw_module,
+        "Forward graph pre saved_tensors_hooks inlining",
+        aot_config,
+        lambda: "aot_forward_graph_pre_saved_tensors_hooks",
+        structured_logs,
+    )
+    maybe_log_graph(
+        bw_module,
+        "Backward graph pre saved_tensors_hooks inlining",
+        aot_config,
+        lambda: "aot_backward_graph_pre_saved_tensors_hooks",
+        structured_logs,
+    )
+    fw_g = fw_module.graph
+    bw_g = bw_module.graph
+    fw_outs = cast(Sequence[Any], fw_g.output_node().args[0])
+    fw_outs_saved_for_bw = fw_outs[num_inner_fwd_outputs:]
 
-        trace_structured(
-            "artifact",
-            metadata_fn=lambda: {
-                "name": "aot_saved_tensors_hooks_graphs",
-                "encoding": "string",
-            },
-            payload_fn=lambda: "\n".join(structured_logs),
-        )
+    mode = torch._functorch.config.saved_tensors_hooks_filtering_mode
+    allow_set, exclude_set = _hook_filters(
+        mode,
+        fw_module,
+        bw_module,
+        fw_outs_saved_for_bw,
+        inner_meta,
+        static_input_indices,
+    )
+
+    if (allow_set is not None) and (not allow_set):
+        # This means we have empty whitelist,
+        # No donated (intermediate) saved.
+        # Do not do anything in this case
+        return
 
     if aot_config.enable_log:
-        structured_logs.append(
-            f"fw_outs[:num_inner_fwd_outputs]:{fw_outs[:num_inner_fwd_outputs]}"  # type: ignore[index]
-        )
-        structured_logs.append(f"fw_outs_packed_tensors:{fw_outs_packed_tensors}")
-        structured_logs.append(f"fw_t_names:{fw_t_names}")
-        structured_logs.append(f"bw_t_names:{bw_t_names}")
-        structured_logs.append(f"fw_s_names:{fw_s_names}")
-        structured_logs.append(f"bw_s_names:{bw_s_names}")
-        structured_logs.append(f"\nfw_g_pre_assert:{fw_g}")
-        structured_logs.append(f"\nbw_g_pre_assert:{bw_g}")
-        maybe_log_graph(
-            fw_module,
-            "Forward graph after transform pre-assert",
-            aot_config,
-            lambda: "aot_forward_graph_pre_assert_saved_tensors_hooks",
-            structured_logs,
-        )
-        maybe_log_graph(
-            bw_module,
-            "Backward graph after transform pre-assert",
-            aot_config,
-            lambda: "aot_backward_graph_pre_assert_saved_tensors_hooks",
-            structured_logs,
-        )
-        _log_structured_logs()
+        structured_logs.append(f"fw_outs_saved_for_bw:{fw_outs_saved_for_bw}")
+        structured_logs.append(f"mode:{mode}")
+        structured_logs.append(f"allow_set:{allow_set}")
+        structured_logs.append(f"exclude_set:{exclude_set}")
 
-    if fw_t_names != bw_t_names:
-        raise AssertionError(
-            f"expected fw_t_names == bw_t_names, got {fw_t_names} != {bw_t_names}"
+    def _filtered_out(saved: torch.fx.Node) -> bool:
+        return ((allow_set is not None) and (saved.name not in allow_set)) or (
+            (exclude_set is not None) and (saved.name in exclude_set)
         )
-    if fw_s_names != bw_s_names:
-        raise AssertionError(
-            f"expected fw_s_names == bw_s_names, got {fw_s_names} != {bw_s_names}"
+
+    hooked: set[torch.fx.Node] = {
+        saved
+        for saved in fw_outs_saved_for_bw
+        if isinstance(saved, torch.fx.Node)
+        and not _filtered_out(saved)
+        and isinstance(saved.meta["val"], torch.Tensor)
+    }
+    # The stream passes insert cross-stream syncs before the hooks are inlined
+    # and do not revisit them, and inlined hook nodes carry no stream. Moving a
+    # hook across a sync could race with another stream, so a graph that uses
+    # streams keeps its hooks at the graph boundary.
+    pack_points: dict[torch.fx.Node, torch.fx.Node | None] = (
+        {}
+        if _uses_streams(fw_g)
+        else _pack_insert_points(fw_g, hooked, num_inner_fwd_outputs)
+    )
+    inliner = _HooksInliner(
+        fw_module,
+        bw_module,
+        num_inner_fwd_outputs,
+        aot_config,
+        structured_logs,
+        pack_points,
+    )
+
+    for saved in fw_outs_saved_for_bw:
+        if _filtered_out(saved):
+            if isinstance(saved.meta["val"], torch.Tensor):
+                inliner.fw_outs_packed_tensors.append(saved)
+            continue
+
+        val = saved.meta["val"]
+        if not isinstance(val, torch.Tensor):
+            continue
+
+        def _get_extra_info() -> dict[str, Any]:
+            return {"_fw_graph": fw_g, "_bw_graph": bw_g, "_node": saved}
+
+        with _saved_tensor_hook_context(_get_extra_info()):
+            pack_gm = prepare_hook_gm(aot_config, pack_hook_gm, (val,))
+            pack_g = pack_gm.graph
+            maybe_log_graph(
+                pack_gm,
+                f"saved_tensors_pack_hook {saved.name}",
+                aot_config,
+                lambda: f"aot_saved_tensors_hooks_pack {saved.name}",
+                structured_logs,
+            )
+
+            # Extract pack_out_val from the traced graph's output-node meta.
+            # `pack_g` is what gets inlined into the joint graph below via
+            # `node_copy`, so its output meta uses the same symbols the
+            # inlined nodes carry -- no identity mismatch, no need to re-run
+            # the hook to get an "example value".
+            pack_out_args = _materialize_fx_output_containers(
+                pack_g.output_node().args[0]
+            )
+            pack_out_val = pytree.tree_map_only(
+                torch.fx.Node,
+                lambda n: n.meta["val"],
+                pack_out_args,
+            )
+
+        requires_sc_handling = any(
+            is_traceable_wrapper_subclass(x) for x in pytree.tree_leaves(pack_out_val)
         )
+        if requires_sc_handling:
+            raise NotImplementedError(
+                "Tensor subclasses in GraphModule saved tensors hooks are not supported"
+                "You can workaround it by manually returning subclass's inner tensors"
+                " in the pack hook, and reconstructing the subclass in the unpack hook"
+            )
+
+        fw_pack_out_args, fw_outs_bw_ins_node_names = inliner.inline_pack(saved, pack_g)
+
+        with _saved_tensor_hook_context(_get_extra_info()):
+            unpack_gm = prepare_hook_gm(aot_config, unpack_hook_gm, (pack_out_val,))
+            unpack_g = unpack_gm.graph
+            maybe_log_graph(
+                unpack_gm,
+                f"saved_tensors_unpack_hook {saved.name}",
+                aot_config,
+                lambda: f"aot_saved_tensors_hooks_unpack {saved.name}",
+                structured_logs,
+            )
+
+        inliner.inline_unpack(
+            saved, unpack_g, fw_pack_out_args, pack_out_val, fw_outs_bw_ins_node_names
+        )
+
+    fw_new_outs, num_saved_syms = inliner.rebuild_fw_outputs(fw_outs_saved_for_bw)
+    inliner.check_alignment_and_log(fw_new_outs, num_saved_syms)
 
     fw_g.lint()
     bw_g.lint()
