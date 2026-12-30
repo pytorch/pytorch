@@ -956,7 +956,7 @@ AOTIModelPackageLoader::AOTIModelPackageLoader(
       registered_aoti_runner = getAOTIModelRunnerRegistry();
 
   TORCH_CHECK(
-      registered_aoti_runner.find(device_key) != registered_aoti_runner.end(),
+      registered_aoti_runner.contains(device_key),
       "Unsupported device key found: ",
       device_key);
 

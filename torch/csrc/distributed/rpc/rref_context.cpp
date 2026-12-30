@@ -543,7 +543,7 @@ void RRefContext::addPendingChild(
       !rref->isOwner(), "OwnerRRef should not have a pending child.");
   std::lock_guard<std::mutex> lock(mutex_);
   TORCH_INTERNAL_ASSERT(
-      pendingChildren_.find(forkId) == pendingChildren_.end(),
+      !pendingChildren_.contains(forkId),
       "Inconsistent states: attempt to add the same child fork twice.");
   pendingChildren_[forkId] = rref;
 }
@@ -599,7 +599,7 @@ void RRefContext::addPendingUser(
 
   std::lock_guard<std::mutex> lock(mutex_);
   TORCH_INTERNAL_ASSERT(
-      pendingUsers_.find(forkId) == pendingUsers_.end(),
+      !pendingUsers_.contains(forkId),
       "Inconsistent states: attempt to add the same UserRRef twice.");
 
   pendingUsers_.emplace(
@@ -722,7 +722,7 @@ void RRefContext::addSelfAsFork(c10::intrusive_ptr<OwnerRRef>& rref) {
   owners_[rrefId] = rref;
   auto& rrefForks = forks_[rrefId];
   TORCH_INTERNAL_ASSERT(
-      rrefForks.find(rrefId) == rrefForks.end(),
+      !rrefForks.contains(rrefId),
       "Attempt to add self as fork twice ",
       rrefId);
   rrefForks.insert(rrefId);
@@ -732,7 +732,7 @@ void RRefContext::addForkOfOwner(const RRefId& rrefId, const ForkId& forkId) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto& rrefForks = forks_[rrefId];
   TORCH_INTERNAL_ASSERT(
-      rrefForks.find(forkId) == rrefForks.end(),
+      !rrefForks.contains(forkId),
       "Got fork notification twice on the same RRef ",
       forkId);
   rrefForks.insert(forkId);

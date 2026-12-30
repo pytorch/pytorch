@@ -275,7 +275,7 @@ void DistAutogradContainer::isValidContext(int64_t context_id) {
   auto& shard = getShard(context_id);
   std::lock_guard<std::mutex> guard(shard.lock);
   TORCH_CHECK(
-      shard.contexts.find(context_id) != shard.contexts.end(),
+      shard.contexts.contains(context_id),
       "Could not find autograd context with id: ",
       context_id);
 }
