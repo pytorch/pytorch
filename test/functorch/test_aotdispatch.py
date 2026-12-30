@@ -9544,14 +9544,14 @@ def forward(self, primals_1, tangents_1):
 
     def test_quantize_activation_segment_placement_and_lint(self):
         import torch.fx as fx
+        from torch._functorch._aot_autograd._partitioner_quantization import (
+            enable_activation_quantization,
+            perform_fp8_activation_quantization,
+        )
         from torch._functorch._aot_autograd.descriptors import (
             PlainAOTOutput,
             SavedForBackwardsAOTOutput,
             SavedForBackwardsNoVcCheckAOTOutput,
-        )
-        from torch._functorch.partitioners import (
-            enable_activation_quantization,
-            perform_fp8_activation_quantization,
         )
         from torch._inductor.lowering import _has_saved_lowp_output_use
         from torch._library.fake_class_registry import FakeScriptObject
@@ -9678,12 +9678,18 @@ def forward(self, primals_1, tangents_1):
             assert_placeholders_first(bwd_mod)
 
             fwd_out = fwd_mod.graph.find_nodes(op="output")[0]
-            self.assertEqual(len(fwd_out.meta["desc"]), len(fwd_out.args[0]))
-            self.assertIsInstance(fwd_out.meta["desc"][0], PlainAOTOutput)
-            self.assertIsInstance(fwd_out.meta["desc"][3], SavedForBackwardsAOTOutput)
-            self.assertIsInstance(fwd_out.meta["desc"][4], SavedForBackwardsAOTOutput)
-            self.assertIsInstance(
-                fwd_out.meta["desc"][5], SavedForBackwardsNoVcCheckAOTOutput
+            self.assertEqual(
+                fwd_out.meta["desc"],
+                [
+                    PlainAOTOutput(0),
+                    SavedForBackwardsAOTOutput(0),
+                    SavedForBackwardsAOTOutput(1),
+                    SavedForBackwardsAOTOutput(2),
+                    SavedForBackwardsAOTOutput(3),
+                    SavedForBackwardsNoVcCheckAOTOutput(4),
+                    SavedForBackwardsAOTOutput(5),
+                    SavedForBackwardsAOTOutput(6),
+                ],
             )
             self.assertEqual(
                 fwd_out.meta["output_stack_traces"],
@@ -9804,13 +9810,14 @@ def forward(self, primals_1, tangents_1):
         for use_scaling in (True, False):
             with (
                 self.subTest(use_scaling=use_scaling),
-                torch._inductor.config.patch(
-                    post_grad_fusion_options={
+                patch.dict(
+                    "torch._inductor.config.post_grad_fusion_options",
+                    {
                         "activation_quantization_aten_pass": {
                             "quant_type": "torch.float8_e5m2",
                             "use_scaling": use_scaling,
                         }
-                    }
+                    },
                 ),
             ):
                 with FakeTensorMode():
@@ -9853,12 +9860,14 @@ def forward(self, primals_1, tangents_1):
 
     def test_functionalize_rng_ops_places_rng_state_in_saved_tensors_vc(self):
         import torch.fx as fx
+        from torch._functorch._aot_autograd._partitioner_rng import (
+            functionalize_rng_ops,
+        )
         from torch._functorch._aot_autograd.descriptors import (
             PlainAOTOutput,
             SavedForBackwardsAOTOutput,
             SavedForBackwardsNoVcCheckAOTOutput,
         )
-        from torch._functorch.partitioners import functionalize_rng_ops
         from torch._subclasses.fake_tensor import FakeTensorMode
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
         from torch.utils.checkpoint import CheckpointPolicy
@@ -9933,12 +9942,15 @@ def forward(self, primals_1, tangents_1):
             self.assertEqual(fw_outs[2].args[1], 0)
             self.assertEqual(fw_outs[3].name, "sin_default")
             self.assertEqual(fw_outs[4].name, "s0")
-            self.assertEqual(len(fw_out_node.meta["desc"]), 5)
-            self.assertIsInstance(
-                fw_out_node.meta["desc"][2], SavedForBackwardsAOTOutput
-            )
-            self.assertIsInstance(
-                fw_out_node.meta["desc"][3], SavedForBackwardsNoVcCheckAOTOutput
+            self.assertEqual(
+                fw_out_node.meta["desc"],
+                [
+                    PlainAOTOutput(0),
+                    SavedForBackwardsAOTOutput(0),
+                    SavedForBackwardsAOTOutput(1),
+                    SavedForBackwardsNoVcCheckAOTOutput(2),
+                    SavedForBackwardsAOTOutput(3),
+                ],
             )
             self.assertEqual(
                 fw_out_node.meta["output_stack_traces"], ["u", "v", None, "nv", "s"]
@@ -9996,7 +10008,7 @@ def forward(self, primals_1, tangents_1):
 
     def test_find_saved_tensors_vc_bw_insert_before_trailing_symint(self):
         import torch.fx as fx
-        from torch._functorch.partitioners import (
+        from torch._functorch._aot_autograd._partitioner_utils import (
             _find_saved_tensors_vc_bw_insert_before,
         )
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -10027,7 +10039,7 @@ def forward(self, primals_1, tangents_1):
         from torch._subclasses.fake_tensor import FakeTensorMode
 
         for offload_fn in (offload_activation_fw, offload_activation_fw_async):
-            with FakeTensorMode():
+            with self.subTest(offload_fn=offload_fn.__name__), FakeTensorMode():
                 g = fx.Graph()
                 p = g.placeholder("x")
                 p.meta["val"] = torch.empty(4)
