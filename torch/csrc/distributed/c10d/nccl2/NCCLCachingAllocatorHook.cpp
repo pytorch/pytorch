@@ -122,7 +122,7 @@ void NCCLCachingAllocatorHook::regDeregMem(
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(te.addr_));
     TORCH_CHECK(
-        registeredMemMap_.count(addr), "Memory not registered with NCCL");
+        registeredMemMap_.contains(addr), "Memory not registered with NCCL");
     registeredMemMap_.erase(addr);
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
       comm->deregister_address(addr, /*from_allocator_hook=*/true);
