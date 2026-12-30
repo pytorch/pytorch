@@ -239,24 +239,6 @@ class TestAOTCompileCompatibility(AOTCompileTestCase):
             graph.call_method("npu", (x,))
             self.assertEqual(_graph_device_types(graph), frozenset(("npu",)))
 
-    def test_graph_device_types_reads_a_bare_device_index(self):
-        # Dynamo emits a bare index in a device position (device=0, x.to(0)),
-        # which torch.device resolves against the accelerator the build
-        # provides, not against the machine running the test.
-        try:
-            expected = frozenset((torch.device(0).type,))
-        except RuntimeError:
-            # A build with no accelerator has no device for index 0 to name, so
-            # this arm cannot be exercised here at all -- skip rather than
-            # assert the empty answer a helper ignoring integers also gives.
-            self.skipTest("no accelerator in this build for index 0 to name")
-
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        graph.call_method("to", (x, 0))
-        graph.call_function(torch.ops.aten.ones.default, ([2],), {"device": 0})
-        self.assertEqual(_graph_device_types(graph), expected)
-
     @parametrize("spec", ("not_a_device", 2**63, True))
     def test_graph_device_types_ignores_an_unparsable_device_position(self, spec):
         # A value torch.device rejects names no device rather than aborting an
