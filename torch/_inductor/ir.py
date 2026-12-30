@@ -10552,6 +10552,59 @@ class DynamicScalar(ExternKernel):
         wrapper.codegen_dynamic_scalar(self)
 
 
+@dataclasses.dataclass(frozen=True)
+class HostScalarExpr:
+    """One node in a 0-D CPU scalar expression tree computed in the wrapper.
+
+    Leaf ops:
+        ("load", (buffer_name,), dtype)
+        ("const", (value,), dtype)
+        ("sym", (sympy_expr,), dtype)
+    Unary / binary / ternary ops store child `HostScalarExpr` nodes in `args`.
+    """
+
+    op: str
+    args: tuple[Any, ...]
+    dtype: torch.dtype
+
+
+class HostScalar(ExternKernel):
+    """0-D CPU scalar computed once in the Python or C++ wrapper and passed to
+    GPU kernels as a scalar argument.
+    """
+
+    def __init__(
+        self,
+        dtype: torch.dtype,
+        inputs: Sequence[IRNode],
+        expr: HostScalarExpr,
+        free_symbols: OrderedSet[sympy.Symbol],
+    ) -> None:
+        unwrapped_inputs = [cast(IRNode, inp) for inp in self.unwrap_storage(inputs)]
+        super().__init__(
+            None,
+            FixedLayout(torch.device("cpu"), dtype, size=[]),
+            unwrapped_inputs,
+        )
+        self.scalar_inputs: list[IRNode] = unwrapped_inputs
+        self.expr = expr
+        self.free_symbols = free_symbols
+
+    def should_allocate(self) -> bool:
+        return False
+
+    def get_free_symbol_uses(
+        self, unbacked_only: bool = False
+    ) -> OrderedSet[sympy.Symbol]:
+        out: OrderedSet[sympy.Symbol] = OrderedSet()
+        for sym in self.free_symbols:
+            out.update(get_free_symbols(sym, unbacked_only))
+        return out
+
+    def codegen(self, wrapper: PythonWrapperCodegen) -> None:
+        wrapper.codegen_host_scalar(self)
+
+
 class AssertScalar(ExternKernel):
     """
     The result of a call to aten._assert_scalar

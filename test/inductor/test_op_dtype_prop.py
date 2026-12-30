@@ -548,6 +548,8 @@ class TestCase(InductorTestCase):
     @requires_gpu()
     @config.patch("test_configs.runtime_triton_dtype_assert", True)
     @config.patch("test_configs.runtime_triton_shape_assert", True)
+    # The wrapper would compute 1 / sqrt(size) and pass the kernel a float.
+    @config.patch(hoist_fp64_cpu_scalar_compute=False)
     def test_index_expr_ks_arg_dtype_float(self):
         """
         When a symbolic scalar is used in a float context (e.g. math.sqrt of
