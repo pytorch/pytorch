@@ -49,11 +49,12 @@ struct TORCH_API StringCordView {
   }
 
   std::string str() const {
-    std::stringstream ss;
-    for (auto s : pieces_) {
-      ss << std::string(s);
+    std::string result;
+    result.reserve(size());
+    for (std::string_view s : pieces_) {
+      result.append(s);
     }
-    return std::move(ss).str();
+    return result;
   }
 
   bool operator==(const std::string& rhs) const;
