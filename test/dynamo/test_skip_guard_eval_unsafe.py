@@ -171,6 +171,92 @@ class RunDiffGuardTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(cnts.frame_count, 1)
 
+    def test_parameter_only_module(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(4), requires_grad=True)
+                self.scale = 2
+
+            def forward(self):
+                return self.weight.sin() * self.scale + 1
+
+        model = Model().eval()
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_model = torch.compile(model, backend=cnts, fullgraph=True)
+
+        with torch.no_grad():
+            expected = model()
+            self.assertEqual(opt_model(), expected)
+            self.assertEqual(cnts.frame_count, 1)
+
+            entries = torch._dynamo.eval_frame._debug_get_cache_entry_list(
+                Model.forward.__code__
+            )
+            self.assertEqual(len(entries), 1)
+            diff_root = entries[0].guard_manager.diff_guard_root
+            self.assertIsNotNone(diff_root)
+            self.assertEqual(len(diff_root.get_accessors()), 0)
+
+            # Non-diff module attribute guards are still skipped.
+            model.scale = 3
+            with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+                self.assertEqual(opt_model(), expected)
+
+        # Root-level GlobalStateGuard is preserved (matching regular tensor inputs).
+        with self.assertRaisesRegex(
+            RuntimeError, "Recompilation triggered with skip_guard_eval_unsafe stance"
+        ):
+            with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+                with torch.enable_grad():
+                    opt_model()
+
+        self.assertEqual(cnts.frame_count, 1)
+
+    def test_scalar_only_function(self):
+        def fn(a=1):
+            return torch.ones(4) + a
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
+
+        expected = fn(1)
+        self.assertEqual(opt_fn(1), expected)
+        self.assertEqual(cnts.frame_count, 1)
+
+        with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+            self.assertEqual(opt_fn(1), expected)
+
+        self.assertEqual(cnts.frame_count, 1)
+
+        # After recompiling on a new scalar value, both entries stay distinguishable.
+        expected2 = fn(2)
+        self.assertEqual(opt_fn(2), expected2)
+        self.assertEqual(cnts.frame_count, 2)
+
+        with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+            self.assertEqual(opt_fn(1), expected)
+            self.assertEqual(opt_fn(2), expected2)
+
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_direct_parameter_input(self):
+        def fn(w):
+            return w.sin() + 1
+
+        param = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
+
+        expected = fn(param)
+        self.assertEqual(opt_fn(param), expected)
+        self.assertEqual(cnts.frame_count, 1)
+
+        with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+            self.assertEqual(opt_fn(param), expected)
+
+        self.assertEqual(cnts.frame_count, 1)
+
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
