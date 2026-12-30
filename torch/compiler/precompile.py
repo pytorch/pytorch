@@ -1,4 +1,4 @@
-"""Public ``torch.compiler.precompile`` surface.
+"""Public ``torch.compiler.precompile`` surface, also available as ``torch.precompile``.
 
 Prototype API: capture ``fn`` ahead of time from the caller's own calls and lower
 it to a self-contained Python source artifact plus an acceleration cache, then
