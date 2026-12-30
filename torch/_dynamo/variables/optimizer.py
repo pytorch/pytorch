@@ -278,9 +278,12 @@ class OptimizerVariable(UserDefinedObjectVariable):
                     needs_init = True
 
             if needs_init:
+                # Before the first group, arbitrary user code can rebind storage
+                # or write through an incomplete schema. Later groups routinely
+                # share a tensor learning rate read by the preceding update.
                 for key, value in group.items():
                     if isinstance(value, torch.Tensor) and tx.output.may_mutate_tensor(
-                        value
+                        value, allow_reads=self._tracked_state_in_eager_init
                     ):
                         option = (
                             f"tensor option '{key}'"
@@ -288,8 +291,8 @@ class OptimizerVariable(UserDefinedObjectVariable):
                             else "a tensor option"
                         )
                         graph_break(
-                            f"Dynamo cannot rule out a write to {option}. Even a read in another parameter group can trigger this check.",
-                            "Move tensor updates outside the compiled function. For a fixed learning rate, use a float. If groups can be updated independently, give each its own learning rate tensor.",
+                            f"An earlier operation used {option} or an alias. Before the first group initializes, even a read requires a graph break.",
+                            "Move operations on this tensor outside the compiled function, or move reads after step() if you don't need the earlier value.",
                         )
 
         # If there are pending mutations on a parameter (due to using closure)

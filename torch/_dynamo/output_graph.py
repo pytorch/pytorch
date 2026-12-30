@@ -4320,8 +4320,8 @@ class OutputGraph(OutputGraphCommon):
     ) -> None:
         self.register_finalizer_fns.append(register_finalizer)
 
-    def may_mutate_tensor(self, tensor: torch.Tensor) -> bool:
-        """Return True unless all traced uses of this tensor and its aliases are read-only."""
+    def may_mutate_tensor(self, tensor: torch.Tensor, *, allow_reads: bool) -> bool:
+        """Check for traced uses of a tensor or its aliases, optionally allowing proven reads."""
         from torch._decomp import _should_decompose_because_unsafe_op
         from torch._library.utils import lookup_op
         from torch.fx.operator_schemas import get_signature_for_torch_op
@@ -4339,6 +4339,8 @@ class OutputGraph(OutputGraphCommon):
                 if isinstance(example, Tensor) and torch._C._is_alias_of(
                     tensor, example
                 ):
+                    if not allow_reads:
+                        return True
                     pending.append(node)
 
         # Fake tensor versions miss some foreach writes. Follow possible views
