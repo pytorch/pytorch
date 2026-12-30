@@ -1560,7 +1560,7 @@ def _fused_all_gather_scaled_matmul(
                     Bs[0].size(1),
                     True,
                     c10d._resolve_process_group(group_name),
-                    fly._scales(A_shard, Bs[0], A_scale, B_scales[0]),
+                    fly._scales(A_shard, Bs[0], A_scale, B_scales[0], ag=True),
                 )
                 return gathered, [out]
         A, res = _fused_all_gather_matmul_impl(

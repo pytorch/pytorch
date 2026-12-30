@@ -385,8 +385,14 @@ def scaled_supported(a, b, sa, sb, group_name, *, rowwise, ag):
     ) and _group_capable(group, a.device)
 
 
-def _scales(a, b, sa, sb):
+def _scales(a, b, sa, sb, *, ag=False):
     # Both kernels consume dense scales. AG stages only this rank's rows.
+    if ag and sa.numel() == 1:
+        # The kernel gathers the peers' scales with their rows, but the stock path applies this rank's tensor-wise scale
+        # to every row: gather ones and fold the scale into sb (tensor-wise too, see _scaled_meta).
+        # One launch per scale, as below: the product is already the dense [1, N].
+        sb = sb.reshape(1, 1).expand(1, b.size(1)) * sa.reshape(1, 1)
+        sa = sa.new_ones(a.size(0), 1)
     if sa.numel() == 1:
         sa = sa.reshape(1, 1).expand(a.size(0), 1).contiguous()
     if sb.numel() == 1:

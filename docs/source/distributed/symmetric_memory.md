@@ -67,9 +67,9 @@ with contiguous 2D E4M3FN activations, one column-major E4M3FN weight,
 contiguous FP32 scales, and explicit BF16 output. Both scales must be
 tensor-wise scalars or both row-wise (`[rows, 1]` for activations,
 `[1, columns]` for weights), without swizzling; MXFP8 calls use the stock
-implementation. For all-gather, use the same activation scalar
-on every rank for compatibility with the stock path, or shard row scales
-like the activation. Use dimension zero, no bias, and no fast
+implementation. For all-gather, shard row scales like the activation.
+An activation scalar is not gathered: each rank's own applies to all gathered
+rows, as in the stock implementation. Use dimension zero, no bias, and no fast
 accumulation. For contraction dimension `K` and output width `N`
 **per rank**, `K` is at most 16384, and `N` at most 16384 for reduce-scatter
 and `min(24576, 8*K)` (row-wise scales) or `min(16384, 6*K)` (tensor-wise

@@ -2932,12 +2932,14 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
 
         def check(result, sa, sb):
             full, up, down = result
+            tensorwise = sa.numel() == 1
             sa = sa.expand(m, 1).contiguous()
             sb = sb.expand(1, n).contiguous()
             data = torch.empty_like(a, dtype=torch.uint8)
-            scales = torch.empty_like(sa)
+            scales = sa if tensorwise else torch.empty_like(sa)
             dist.all_gather_into_tensor(data, a[:lm].view(torch.uint8))
-            dist.all_gather_into_tensor(scales, sa[:lm])
+            if not tensorwise:
+                dist.all_gather_into_tensor(scales, sa[:lm])
             self.assertEqual(full.view(torch.uint8), data)
             expected = torch._scaled_mm(
                 data.view(dtype), b, scales, sb, out_dtype=torch.bfloat16
@@ -2998,7 +3000,8 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
             self.assertEqual((ag.call_count, rs.call_count), (1, 1))
         check(first, sa, sb)
         check(run(sa * 2, sb * 2), sa * 2, sb * 2)
-        scalar_a = torch.tensor(0.25, device=device_type)
+        # A tensor-wise scale is not gathered: each rank applies its own to every row, as the stock path does.
+        scalar_a = torch.tensor((self.rank + 1) / 16, device=device_type)
         scalar_b = sb[:, :1].clone()
         with (
             mock.patch.object(
