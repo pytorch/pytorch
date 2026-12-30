@@ -12,6 +12,7 @@ import torch._dynamo
 import torch._inductor.test_case
 from torch._dynamo.package import DynamoCache
 from torch._dynamo.precompile_context import PrecompileContext
+from torch._dynamo.utils import CleanupHook
 from torch._inductor.runtime.runtime_utils import cache_dir
 from torch.testing._internal.common_utils import IS_FBCODE
 
@@ -108,3 +109,63 @@ class AOTCompileTestCase(torch._inductor.test_case.TestCase):
         torch._dynamo.utils.counters.clear()
         DynamoCache.clear()
         PrecompileContext.clear()
+
+    def _hide_leaked_dynamo_globals(self):
+        # A capture in this process leaks Dynamo's synthetic globals into the
+        # module dict of the code it compiles: the test's own module, or this
+        # one for the models defined here. Pop every name at a _MINTED_PREFIXES
+        # prefix from both for the duration of the test, and in cleanup strip
+        # whatever the test added before putting the originals back. A test that
+        # LOADS an artifact needs the __import_* half popped as well: its guards
+        # are rooted at those aliases, so a leaked one resolves and hides the
+        # seeding the test covers.
+        hidden = []
+        for g in (vars(sys.modules[type(self).__module__]), globals()):
+            # Disown before popping: the hook that installed each name still
+            # owns it and fires whenever its code object is collected, which
+            # after the update below would take the restored name with it.
+            leaked = {}
+            for k in [k for k in g if k.startswith(_MINTED_PREFIXES)]:
+                CleanupHook.disown(g, k)
+                leaked[k] = g.pop(k)
+            hidden.append((g, frozenset(g), leaked))
+
+        def restore():
+            torch._dynamo.reset()
+            for g, preexisting, leaked in hidden:
+                for k in [k for k in g if k not in preexisting]:
+                    CleanupHook.disown(g, k)
+                    del g[k]
+                g.update(leaked)
+
+        self.addCleanup(restore)
+
+
+# The fixed-prefix families Dynamo mints through unique_id,
+# unique_id_unbound_in and make_compiled_fn_name and binds into the module dict
+# of the function being compiled -- this module's dict, for a function defined
+# here -- plus the __import_* aliases a load seeds into its guard scope. Not
+# every name a compile can bind: variables/builtin.py mints under the builtin's
+# own __name__, which no literal tuple can enumerate. A leftover matters only
+# when a later mint tries that exact name -- same prefix, at the index the
+# counter is on -- which is what a test pre-binding the next minted name needs;
+# an __import_* leftover reaches no counter, and is listed because it is
+# indistinguishable from the alias a load has to bind; a ___unnamed_scope_* one,
+# minted by install_global_by_id off id() and compile id rather than a counter,
+# is listed for the same reason, bound to the live dict it stands in for the key
+# a load has to seed.
+_MINTED_PREFIXES = (
+    "__import_",
+    "__builtins_dict__",
+    "___unnamed_scope",
+    "__compiled_fn",
+    "__resume_at",
+    "__comprehension_",
+    "__gen_rand_values",
+    "__warnings_warn_wrapper",
+)
+
+
+class ScaleModule(torch.nn.Module):
+    def forward(self, x):
+        return x * 2
