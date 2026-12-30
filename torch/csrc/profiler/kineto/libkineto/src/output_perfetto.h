@@ -222,7 +222,8 @@ class PerfettoTraceLogger : public ActivityLogger {
   // Emit a structured `GpuRenderStageEvent` packet for a GPU activity
   // (CONCURRENT_KERNEL, GPU_MEMCPY, GPU_MEMSET, or an unresolved fallback
   // GPU_USER_ANNOTATION).
-  // The event lands on a `gpu_track` keyed by `(gpu_id, hw_queue_iid)`.
+  // When a hardware track is emitted, its hw_queue_id matches the
+  // specification referenced by the event's sequence-local hw_queue_iid.
   // `stageIid` selects which `InternedGpuRenderStageSpecification` the
   // event references. When `hwQueueIidOverride` is set the event lands on that
   // fixed HW queue spec instead of the channel-derived per-channel
@@ -268,6 +269,7 @@ class PerfettoTraceLogger : public ActivityLogger {
     uint64_t gpuUuid{0};
     uint64_t channelsUuid{0};
     uint64_t queueUuid{0};
+    uint64_t hwQueueId{0};
   };
   struct GenericGpuLogicalTrack {
     uint64_t apiUuid{0};
@@ -306,7 +308,8 @@ class PerfettoTraceLogger : public ActivityLogger {
       int64_t rootDeviceId,
       int64_t queueDeviceId,
       uint64_t hwQueueIid,
-      const HwQueueKey& hwQueueKey);
+      const HwQueueKey& hwQueueKey,
+      std::string_view queueName);
   std::optional<GenericGpuLogicalTrack> getOrCreateGenericGpuLogicalTrack(
       int64_t deviceId,
       int64_t resourceId,
@@ -495,7 +498,6 @@ class PerfettoTraceLogger : public ActivityLogger {
   std::unordered_map<uint64_t, std::string> genericGpuIdentityByUuid_;
   std::unordered_map<int64_t, uint64_t> genericGpuRootUuidByDevice_;
   std::unordered_map<int64_t, uint64_t> genericGpuChannelsUuidByDevice_;
-  std::unordered_map<std::string, uint64_t> genericGpuHwQueueUuidByKey_;
   std::unordered_map<std::string, uint64_t> genericGpuApiUuidByName_;
   std::unordered_map<std::string, uint64_t> genericGpuLogicalDeviceUuidByKey_;
   std::unordered_map<std::string, uint64_t> genericGpuLogicalQueueUuidByKey_;
@@ -577,10 +579,8 @@ class PerfettoTraceLogger : public ActivityLogger {
   std::unordered_map<std::string, uint64_t> hwQueueIidByName_;
   uint64_t nextHwQueueIid_{kGpuOtherStageIid + 1};
 
-  // Remaps ROCm global hardware-queue handles (raw `hsa_queue` values) to
-  // a small per-device ordinal for display, so a lane renders as
-  // "Queue #1" instead of a giant handle. The lane is still keyed on the
-  // raw handle via `hwQueueIidByChannel_`; this only affects the name.
+  // Remap process-local ROCm `hsa_queue` IDs to small per-device ordinals
+  // for display ("Queue #1"). This affects only the name, not queue identity.
   std::unordered_map<int64_t, std::unordered_map<uint64_t, uint64_t>>
       hsaQueueDisplayIndex_;
   // Look up (or allocate) the per-device display ordinal for an
