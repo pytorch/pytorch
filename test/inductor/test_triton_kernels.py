@@ -503,7 +503,7 @@ class KernelTestsArgReductionSemantics(_KernelTestsBase):
     @inductor_config.patch(strict_signed_zero=True)
     def test_dim_max_min_reuse_argreduce_value(self, device):
         dtypes = [torch.float32, torch.float16]
-        if get_interface_for_device(device).is_dtype_supported(
+        if get_interface_for_device(torch.device(device)).is_dtype_supported(
             torch.bfloat16, including_emulation=False
         ):
             dtypes.append(torch.bfloat16)
@@ -7287,6 +7287,11 @@ class CustomOpTestsRuntime(torch._inductor.test_case.TestCase):
             add_compiled(x, y).mean()
 
     @onlyAccelerator
+    @common_utils.decorateIf(
+        unittest.skip("compile-time autotuning only exists in inductor"),
+        lambda params: params["autotune_at_compile_time"]
+        and params["backend"] != "inductor",
+    )
     @common_utils.parametrize("backend", ["eager", "aot_eager", "inductor"])
     @common_utils.parametrize("autotune_at_compile_time", [True, False])
     def test_triton_kernel_reset_to_zero(
