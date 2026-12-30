@@ -47,13 +47,8 @@ static void eigh_blocked_mps(const Tensor& V, const Tensor& W, const Tensor& inf
   Tensor state = at::zeros({batch, kEighBlockStateSize}, options.dtype(kInt));
   Tensor args = at::empty({6}, options.dtype(kInt));
   const uint32_t batch_u = static_cast<uint32_t>(batch);
-  const EighBlockParams params{static_cast<uint32_t>(n),
-                               static_cast<uint32_t>(ld),
-                               static_cast<uint32_t>(nb),
-                               0,
-                               /*tol=*/1e-6f,
-                               compute_v,
-                               upper};
+  const EighBlockParams params{
+      static_cast<uint32_t>(n), static_cast<uint32_t>(ld), static_cast<uint32_t>(nb), 0, kEighTol, compute_v, upper};
   const auto type_str = scalarToMetalTypeString(V);
   auto init_pso = lib.getPipelineStateForFunc("eigh_block_init_" + type_str);
   auto sweep_pso = lib.getPipelineStateForFunc("eigh_block_sweep");
@@ -160,7 +155,7 @@ static void eigh_kernel_mps(const Tensor& eigenvalues,
   } else {
     const EighParams params{static_cast<uint32_t>(n),
                             /*max_sweeps=*/80u,
-                            /*tol=*/1e-6f,
+                            kEighTol,
                             compute_eigenvectors,
                             upper};
 

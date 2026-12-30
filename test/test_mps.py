@@ -11936,6 +11936,33 @@ class TestLinalgMPS(TestCaseMPS):
         A = A.to(torch.complex128)
         self.assertTrue(((A @ V - V * w[None, :]).norm(dim=-2) / A.norm(dim=[-2, -1])).max() < 1e-4)
 
+    # The eigenvector of the zero eigenvalue of a rank-deficient Gram matrix
+    # should be within a small factor of LAPACK's accuracy
+    def test_linalg_eigh_null_vector(self, device):
+        def residual(G):
+            v = torch.linalg.eigh(G.to(device)).eigenvectors[..., 0].cpu().double()
+            G = G.double()
+            return ((G @ v.unsqueeze(-1)).squeeze(-1).norm(dim=-1) / G.flatten(-2).norm(dim=-1)).max().item()
+
+        # Gram matrices of two-view triangulation systems from
+        # https://github.com/pytorch/pytorch/issues/211159 (LAPACK: 6e-8)
+        G = torch.tensor([
+            [[5937.595703125, 4771.1943359375, -752.5513916015625, -826.508544921875],
+             [4771.1943359375, 13094.166015625, -3731.1171875, -2276.739990234375],
+             [-752.5513916015625, -3731.1171875, 1179.1552734375, 527.540771484375],
+             [-826.508544921875, -2276.739990234375, 527.540771484375, 919.6466064453125]],
+            [[5278.29248046875, 4513.447265625, -184.61279296875, -696.7752685546875],
+             [4513.447265625, 13750.0947265625, -2643.94384765625, -2132.7041015625],
+             [-184.61279296875, -2643.94384765625, 655.8593139648438, 297.1767883300781],
+             [-696.7752685546875, -2132.7041015625, 297.1767883300781, 856.4166259765625]]])
+        self.assertLess(residual(G), 2e-7)
+
+        # Large enough for the blocked kernels (LAPACK: 3e-8)
+        n = 100
+        A = torch.randn(n, n, dtype=torch.float64) * torch.logspace(0, 2, n, dtype=torch.float64)
+        A[:, -1] = A[:, :-1] @ torch.randn(n - 1, dtype=torch.float64)
+        self.assertLess(residual((A.T @ A).float()), 1e-6)
+
     @parametrize("n", [5, 32, 600])
     @parametrize("left", [True, False])
     @parametrize("b_row_major", [True, False])
