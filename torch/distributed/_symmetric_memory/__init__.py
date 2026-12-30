@@ -480,13 +480,13 @@ def reduce_partials(
             if reduced is not None:
                 return reduced
         if reduce_op == "sum":
-            return torch.sum(partials, dim=dim)
+            return torch.sum(partials, dim=dim).to(output_dtype)
         if reduce_op == "avg":
-            return torch.mean(partials, dim=dim)
+            return torch.mean(partials, dim=dim).to(output_dtype)
     if reduce_op == "sum":
-        return torch.sum(partials, dim=dim)
+        return torch.sum(partials, dim=dim).to(output_dtype)
     if reduce_op == "avg":
-        return torch.mean(partials, dim=dim)
+        return torch.mean(partials, dim=dim).to(output_dtype)
     raise ValueError("reduce_op must be sum or avg")
 
 
