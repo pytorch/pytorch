@@ -15716,6 +15716,89 @@ class TestCudaOptims(TestCase):
     # to apply the new OptimizerInfo structure.
 
     @onlyCUDA
+    @parametrize(
+        "op,amsgrad",
+        [
+            ("adam", False),
+            ("adam", True),
+            ("adamw", False),
+            ("adamw", True),
+            ("adagrad", False),
+        ],
+    )
+    @parametrize("tensor_lr", [False, True])
+    def test_fused_error_on_non_float32_state_steps(
+        self, device, op, amsgrad, tensor_lr
+    ):
+        # More params than one launch takes (depth_to_max_tensors_fused: at most
+        # 336 for these ops), so a check made per launch would already have
+        # updated the first ones.
+        n = 340
+        params = [torch.ones(4, device=device) for _ in range(n)]
+        grads = [torch.full_like(p, 0.5) for p in params]
+        steps = [torch.tensor(1.0, device=device) for _ in range(n - 1)]
+        steps.append(torch.tensor(1.0, dtype=torch.float64, device=device))
+        lr = torch.tensor(0.1, device=device) if tensor_lr else 0.1
+        if op == "adagrad":
+            states = [[torch.zeros_like(p) for p in params]]
+            fn = functools.partial(
+                torch._fused_adagrad_,
+                lr_decay=0.0,
+                weight_decay=0.0,
+                eps=1e-10,
+                maximize=False,
+            )
+        else:
+            exp_avgs = [torch.zeros_like(p) for p in params]
+            exp_avg_sqs = [torch.zeros_like(p) for p in params]
+            max_exp_avg_sqs = [torch.zeros_like(p) for p in params] if amsgrad else []
+            states = [exp_avgs, exp_avg_sqs, max_exp_avg_sqs]
+            fused_op = torch._fused_adam_ if op == "adam" else torch._fused_adamw_
+            fn = functools.partial(
+                fused_op,
+                beta1=0.9,
+                beta2=0.999,
+                weight_decay=0.0,
+                eps=1e-8,
+                amsgrad=amsgrad,
+                maximize=False,
+            )
+        expected = deepcopy((params, states))
+        with self.assertRaisesRegex(
+            TypeError,
+            rf"require float32 state_steps, but state_steps\[{n - 1}\] is Double",
+        ):
+            fn(params, grads, *states, steps, lr=lr)
+        self.assertEqual((params, states), expected)
+
+    @onlyCUDA
+    def test_fused_error_on_mismatched_state_steps(self, device):
+        p = torch.ones(4, device=device)
+        args = (
+            [p],
+            [torch.ones_like(p)],
+            [torch.zeros_like(p)],
+            [torch.zeros_like(p)],
+            [],
+        )
+        # The tensor lr overload skips the dispatcher's device check.
+        kwargs = {
+            "lr": torch.tensor(0.1, device=device),
+            "beta1": 0.9,
+            "beta2": 0.999,
+            "weight_decay": 0.0,
+            "eps": 1e-8,
+            "amsgrad": False,
+            "maximize": False,
+        }
+        with self.assertRaisesRegex(ValueError, "one state_step per param"):
+            torch._fused_adam_(*args, [], **kwargs)
+        with self.assertRaisesRegex(ValueError, "non-empty state_steps"):
+            torch._fused_adam_(*args, [torch.empty(0, device=device)], **kwargs)
+        with self.assertRaisesRegex(RuntimeError, "state_steps on the params' device"):
+            torch._fused_adam_(*args, [torch.tensor(1.0)], **kwargs)
+
+    @onlyCUDA
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >=5.3 required for graphs"
     )
