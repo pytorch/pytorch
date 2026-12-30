@@ -1899,7 +1899,7 @@ class TestGetSplitKDeviceRouting(common_utils.TestCase):
 class TestFlexDecodingLargeKV(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @unittest.skipIf(
+    @skipIf(
         not IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED or torch.version.hip,
         "requires CUDA",
     )
