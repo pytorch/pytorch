@@ -1618,7 +1618,7 @@ def isnan(x):
     return make_pointwise(fn, override_return_dtype=torch.bool)(x)
 
 
-@register_lowering(aten.ceil)
+@register_lowering(aten.ceil, symint_args=True)
 def ceil(x):
     if is_integer_type(x):
         return clone(x)
@@ -1626,7 +1626,7 @@ def ceil(x):
     return make_pointwise(fn)(x)
 
 
-@register_lowering(aten.floor)
+@register_lowering(aten.floor, symint_args=True)
 def floor(x):
     if is_integer_type(x):
         return clone(x)
@@ -1634,7 +1634,7 @@ def floor(x):
     return make_pointwise(fn)(x)
 
 
-@register_lowering(aten.round.default)
+@register_lowering(aten.round.default, symint_args=True)
 def round(x):
     if is_integer_type(x):
         return clone(x)
@@ -1643,7 +1643,7 @@ def round(x):
         return make_pointwise(fn)(x)
 
 
-@register_lowering(aten.trunc)
+@register_lowering(aten.trunc, symint_args=True)
 def trunc(x):
     if is_integer_type(x):
         return clone(x)
@@ -4481,7 +4481,7 @@ def copy(self, src, non_blocking=False):
     return result
 
 
-@register_lowering(aten.clone)
+@register_lowering(aten.clone, symint_args=True)
 def clone(x, *, memory_format=None):
     # Don't materialize the layout here based on memory_format,
     # as we want to give the scheduler opportunity to perform layout optimization.
@@ -4925,12 +4925,13 @@ def _full(fill_value, device, dtype, size):
         def inner_fn(index):
             return ops.constant(value, dtype)
 
-    elif isinstance(value, sympy.Basic):
+    elif isinstance(value, (sympy.Basic, *SymTypes)):
+        expr = _sym_to_expr(value)
 
         def inner_fn(index):
             if dtype in (torch.int32, torch.int64):
-                return ops.index_expr(value, dtype)
-            return ops.value_expr(value, dtype)
+                return ops.index_expr(expr, dtype)
+            return ops.value_expr(expr, dtype)
 
     else:
         if len(value.get_size()) != 0:
@@ -4968,12 +4969,7 @@ def tensor_constructor(fill_value):
         dtype = dtype or torch.get_default_dtype()
         if len(size) == 1 and isinstance(size[0], (list, tuple, torch.Size)):
             size = tuple(size[0])
-        # See https://github.com/pytorch/pytorch/issues/118102
-        # All sizes at lowering time should be sympy.Symbol, not SymInt!
-        for s in size:
-            if isinstance(s, torch.SymInt):
-                raise AssertionError("expected: not isinstance(s, torch.SymInt)")
-        size = [sympy.expand(s) for s in size]
+        size = [sympy.expand(_sym_to_expr(s)) for s in size]
         full_pointwise = _full(fill_value, decode_device(device), dtype, size)
 
         if pin_memory:
@@ -5127,7 +5123,7 @@ def copy_strided(x, stride):
     return ir.ExternKernel.require_stride_order(x, stride_order)
 
 
-@register_lowering([torch.full, aten.full])
+@register_lowering([torch.full, aten.full], symint_args=True)
 def full(size, fill_value, **kwargs):
     if kwargs.get("dtype") is None:
         raise AssertionError("dtype should be handled by decomposition")
@@ -8585,7 +8581,7 @@ def div(a, b):
     return div_prim(a, b)
 
 
-@register_lowering([aten.fmod, prims.fmod], broadcast=True)
+@register_lowering([aten.fmod, prims.fmod], broadcast=True, symint_args=True)
 def fmod(a, b):
     is_integral = is_boolean_type(a) or is_integer_type(a)
 
@@ -9161,30 +9157,34 @@ def kthvalue(self, k, dim=-1, keepdim=False):
     return values, indices
 
 
-def register_pointwise_numeric(op, name=None, triton_fallback=None):
+def register_pointwise_numeric(op, name=None, triton_fallback=None, symint_args=False):
     return register_pointwise(
         op,
         name=name,
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         triton_fallback=triton_fallback,
+        symint_args=symint_args,
     )
 
 
-def register_pointwise_numeric_ldf64(op: torch._ops.OpOverloadPacket):
+def register_pointwise_numeric_ldf64(
+    op: torch._ops.OpOverloadPacket, symint_args: bool = False
+):
     register_op_requires_libdevice_fp64(op.__name__)
     return register_pointwise(
         op,
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+        symint_args=symint_args,
     )
 
 
 rsqrt = register_pointwise_numeric(aten.rsqrt)
 exp = register_pointwise_numeric_ldf64(aten.exp)
-exp2 = register_pointwise_numeric(aten.exp2)
+exp2 = register_pointwise_numeric(aten.exp2, symint_args=True)
 expm1 = register_pointwise_numeric(aten.expm1)
 relu = register_pointwise(aten.relu)
 sigmoid = register_pointwise_numeric_ldf64(aten.sigmoid)
-sqrt = register_pointwise_numeric_ldf64(aten.sqrt)
+sqrt = register_pointwise_numeric_ldf64(aten.sqrt, symint_args=True)
 square = register_pointwise(aten.square)
 sub = register_pointwise(
     aten.sub,
