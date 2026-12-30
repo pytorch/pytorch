@@ -1448,6 +1448,118 @@ def _aot_stage2b_fw_compile(
     )
 
 
+def _restride_saved_tensors_for_backward(
+    placeholder_list: list[Any],
+    forward_saved_for_backwards_strides: list[tuple[IntLikeType, ...] | None],
+    num_symints_saved_for_bw: int,
+) -> None:
+    """
+    Saved activations can have different stride to eager if the compiler does
+    layout optimization. Restride, in place, the placeholder values that are
+    used to compile the backward graph to the strides of the saved tensors.
+    """
+    for i in range(len(placeholder_list)):
+        ph_arg = placeholder_list[i]
+        if not isinstance(ph_arg, torch.Tensor):
+            continue
+
+        inductor_stride = None
+        # Per all_args calling convention
+        j = i - num_symints_saved_for_bw
+        if 0 <= j < len(forward_saved_for_backwards_strides):
+            inductor_stride = forward_saved_for_backwards_strides[j]
+        if inductor_stride is None:
+            continue
+
+        # Inductor can choose a different layout for a saved activation
+        # than the backward graph's placeholder has. This comparison must
+        # not specialize ph_arg's dynamic dims, which is why it is
+        # proof-only: statically_known_true consults the shape env's
+        # replacements and value ranges, and uses hints only to
+        # disprove, so it installs no guard and an incidental match at
+        # the current sizes is not mistaken for equality. A stride
+        # inductor genuinely specialized still compares equal, while
+        # s1 vs align(s1) correctly does not. inductor_stride may be
+        # symbolic, see set_tracing_context_output_strides.
+        stride_different = any(
+            not statically_known_true(ph_stride == inductor_stride[k])
+            for k, ph_stride in enumerate(ph_arg.stride())
+        )
+
+        if stride_different:
+            # Note that here we use the stride inductor chose to restride
+            # a FakeTensor. Under dynamic shapes that stride can be
+            # symbolic, since config.pad_dynamic_shapes lets inductor pad
+            # a symbolically-shaped buffer. It has to stay symbolic here:
+            # resolving it against the current hint bakes that constant
+            # into the backward graph and breaks every later call whose
+            # dynamic size differs.
+            #
+            # A solution that decide stride order based on inductor's
+            # stride and then apply that stride order to
+            # the FakeTensor does not work smoothly since some
+            # tensor's layout is not 'dense'. E.g. mixnet_l has a
+            # tensor with size [8, 64, 112, 112] and strides
+            # (2408448, 1, 21504, 192). The solution mentioned will
+            # decide a stride of (802816, 1, 7168, 64) for this
+            # tensor which is wrong.
+
+            ph_size = ph_arg.size()
+
+            placeholder_list[i] = ph_arg.as_strided(ph_size, inductor_stride)
+
+
+def _compile_backward_eagerly(
+    bw_module: torch.fx.GraphModule,
+    placeholder_list: list[Any],
+    aot_config: AOTConfig,
+    bw_compiler: Callable[..., Any],
+) -> Callable[..., Any] | None:
+    """
+    Compile the backward graph now instead of on its first call, see Note:
+    [Backward graph lazy lowering]. Returns None if that fails and
+    aot_config.force_non_lazy_backward_lowering is off.
+    """
+    compiled_bw_func = None
+    graph_name = get_aot_graph_name()
+    try:
+        # See Note: [Backward graph lazy lowering]
+        with torch._subclasses.fake_tensor.unset_fake_temporarily():
+            # If bw_module contains lifted constants, they will be real tensors stored as
+            # GraphModule. Deepcopying tensors under fake mode is not supported and will
+            # raise when attempting to set storage.
+            bw_module_copy = copy.deepcopy(bw_module)
+        with dynamo_timed("aot_call_bw_compiler", log_pt2_compile_event=True):
+            compiled_bw_func = bw_compiler(bw_module_copy, placeholder_list)
+        del bw_module_copy
+    except Exception as e:
+        if aot_config.force_non_lazy_backward_lowering:
+            raise
+        exc = e
+        trace_structured(
+            "artifact",
+            metadata_fn=lambda: {
+                "name": "eager_compile_backwards_failure",
+                "encoding": "string",
+            },
+            payload_fn=lambda: "\n".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__)
+            ),
+        )
+        log.warning(
+            "failed to eagerly compile backwards for dynamic, suppressing in case backwards not needed",
+            exc_info=True,
+        )
+    # Outside the try: a wrapper raising is a consumer bug, not a
+    # backward-lowering failure, and must not be reported as one.
+    if compiled_bw_func is not None:
+        check_bundled_output_code(compiled_bw_func, aot_config)
+        compiled_bw_func = maybe_wrap_compiled_graph(
+            compiled_bw_func, "backward", graph_name=graph_name
+        )
+    return compiled_bw_func
+
+
 def _aot_stage2b_bw_compile(
     bw_module: torch.fx.GraphModule,
     maybe_subclass_meta: SubclassMeta | None,
@@ -1470,114 +1582,20 @@ def _aot_stage2b_bw_compile(
         # forwards
         with track_graph_compiling(aot_config, "backward"), torch._C._DisableAutocast():
             placeholder_list = fx_placeholder_vals(bw_module)
-
-            forward_saved_for_backwards_strides = None
             if fwd_output_strides is not None:
                 inner_meta = _get_inner_meta(maybe_subclass_meta, fw_metadata)
-                forward_saved_for_backwards_strides = fwd_output_strides[
-                    inner_meta.tensors_saved_for_backwards_slice
-                ]
-
-            # saved activations can have different stride to eager if
-            # the compiler does layout optimization. We should restride the
-            # tensor passed in for compiling the backward graph using the
-            # saved tensor's stride.
-            for i in range(len(placeholder_list)):
-                ph_arg = placeholder_list[i]
-                if not isinstance(ph_arg, torch.Tensor):
-                    continue
-
-                if forward_saved_for_backwards_strides is None:
-                    continue
-
-                inductor_stride = None
-                # Per all_args calling convention
-                j = i - num_symints_saved_for_bw
-                if 0 <= j < len(forward_saved_for_backwards_strides):
-                    inductor_stride = forward_saved_for_backwards_strides[j]
-                if inductor_stride is None:
-                    continue
-
-                # Inductor can choose a different layout for a saved activation
-                # than the backward graph's placeholder has. This comparison must
-                # not specialize ph_arg's dynamic dims, which is why it is
-                # proof-only: statically_known_true consults the shape env's
-                # replacements and value ranges, and uses hints only to
-                # disprove, so it installs no guard and an incidental match at
-                # the current sizes is not mistaken for equality. A stride
-                # inductor genuinely specialized still compares equal, while
-                # s1 vs align(s1) correctly does not. inductor_stride may be
-                # symbolic, see set_tracing_context_output_strides.
-                stride_different = any(
-                    not statically_known_true(ph_stride == inductor_stride[k])
-                    for k, ph_stride in enumerate(ph_arg.stride())
+                _restride_saved_tensors_for_backward(
+                    placeholder_list,
+                    fwd_output_strides[inner_meta.tensors_saved_for_backwards_slice],
+                    num_symints_saved_for_bw,
                 )
-
-                if stride_different:
-                    # Note that here we use the stride inductor chose to restride
-                    # a FakeTensor. Under dynamic shapes that stride can be
-                    # symbolic, since config.pad_dynamic_shapes lets inductor pad
-                    # a symbolically-shaped buffer. It has to stay symbolic here:
-                    # resolving it against the current hint bakes that constant
-                    # into the backward graph and breaks every later call whose
-                    # dynamic size differs.
-                    #
-                    # A solution that decide stride order based on inductor's
-                    # stride and then apply that stride order to
-                    # the FakeTensor does not work smoothly since some
-                    # tensor's layout is not 'dense'. E.g. mixnet_l has a
-                    # tensor with size [8, 64, 112, 112] and strides
-                    # (2408448, 1, 21504, 192). The solution mentioned will
-                    # decide a stride of (802816, 1, 7168, 64) for this
-                    # tensor which is wrong.
-
-                    ph_size = ph_arg.size()
-
-                    placeholder_list[i] = ph_arg.as_strided(ph_size, inductor_stride)
             compiled_bw_func = None
-            graph_name = get_aot_graph_name()
             if (
                 num_symints_saved_for_bw > 0
                 or aot_config.force_non_lazy_backward_lowering
             ):
-                try:
-                    # See Note: [Backward graph lazy lowering]
-                    with torch._subclasses.fake_tensor.unset_fake_temporarily():
-                        # If bw_module contains lifted constants, they will be real tensors stored as
-                        # GraphModule. Deepcopying tensors under fake mode is not supported and will
-                        # raise when attempting to set storage.
-                        bw_module_copy = copy.deepcopy(bw_module)
-                    with dynamo_timed(
-                        "aot_call_bw_compiler", log_pt2_compile_event=True
-                    ):
-                        compiled_bw_func = bw_compiler(bw_module_copy, placeholder_list)
-                    del bw_module_copy
-                except Exception as e:
-                    if aot_config.force_non_lazy_backward_lowering:
-                        raise
-                    exc = e
-                    trace_structured(
-                        "artifact",
-                        metadata_fn=lambda: {
-                            "name": "eager_compile_backwards_failure",
-                            "encoding": "string",
-                        },
-                        payload_fn=lambda: "\n".join(
-                            traceback.format_exception(
-                                type(exc), exc, exc.__traceback__
-                            )
-                        ),
-                    )
-                    log.warning(
-                        "failed to eagerly compile backwards for dynamic, suppressing in case backwards not needed",
-                        exc_info=True,
-                    )
-            # Outside the try: a wrapper raising is a consumer bug, not a
-            # backward-lowering failure, and must not be reported as one.
-            if compiled_bw_func is not None:
-                check_bundled_output_code(compiled_bw_func, aot_config)
-                compiled_bw_func = maybe_wrap_compiled_graph(
-                    compiled_bw_func, "backward", graph_name=graph_name
+                compiled_bw_func = _compile_backward_eagerly(
+                    bw_module, placeholder_list, aot_config, bw_compiler
                 )
             # Compiled autograd will run the bw_module in the backward pass,
             # so recompilation need happen anyway if the backward pass is ever
