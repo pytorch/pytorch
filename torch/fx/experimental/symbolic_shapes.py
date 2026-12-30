@@ -15,7 +15,6 @@ as well as extensions to PyTorch (e.g., in custom operator implementations), you
 need to make use of these APIs to setup dynamic shapes support appropriately.
 """
 
-import abc
 import ast
 import atexit
 import collections
@@ -60,15 +59,21 @@ import torch.utils._pytree as pytree
 # NB: The sym_* functions are used via getattr() and must be imported here.
 from torch import SymBool, SymFloat, SymInt
 from torch._C._functorch import get_unwrapped, is_batchedtensor, is_gradtrackingtensor
-from torch._custom_class_base import CustomClassBase
 from torch._guards import ShapeGuard, SLoc, Source, TracingContext
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
-from torch._logging import dtrace_structured, LazyString, structured, trace_structured
+from torch._logging import dtrace_structured, structured, trace_structured
 from torch._subclasses.meta_utils import is_sparse_any
 from torch._utils_internal import signpost_event
 from torch.fx.experimental import _config as config
 from torch.fx.experimental._config import AggressiveGuardFreeMode
+from torch.fx.experimental._shape_guard_printers import (
+    DynamicDimConstraintPrinter,
+    LoggingShapeGuardPrinter,
+    ShapeGuardPrinter,
+    ShapeGuardPythonPrinter,
+    SymExprPrinter,
+)
 from torch.fx.experimental.recording import (
     FakeTensorMeta,
     record_shapeenv_event,
@@ -95,7 +100,7 @@ from torch.utils._sympy.functions import (
     TruncToInt,
 )
 from torch.utils._sympy.numbers import int_oo
-from torch.utils._sympy.printers import CppPrinter, PythonPrinter
+from torch.utils._sympy.printers import PythonPrinter
 from torch.utils._sympy.singleton_int import SingletonInt
 from torch.utils._sympy.solve import try_solve
 from torch.utils._sympy.symbol import make_symbol, prefix_str, symbol_is_type, SymT
@@ -122,6 +127,14 @@ InputList = list
 DimList = list
 
 log = logging.getLogger(__name__)
+
+# Not used in this file, but imported from it elsewhere. They are not in `__all__`, which lists public API.
+_REEXPORTS = (
+    LoggingShapeGuardPrinter,
+    ShapeGuardPrinter,
+    ShapeGuardPythonPrinter,
+    SymExprPrinter,
+)
 
 
 from torch.fx.experimental._size_hinting import (
@@ -405,9 +418,12 @@ def uninteresting_files() -> set[str]:
     import torch._subclasses.fake_tensor
     import torch._subclasses.meta_utils
     import torch.export._trace
+    import torch.fx.experimental._produce_guards
 
     mods = [
         sys.modules[__name__],
+        torch.fx.experimental._produce_guards,
+        torch.fx.experimental._shape_guard_printers,
         torch.export._trace,
         torch.fx.experimental.recording,
         torch.fx.experimental.sym_node,
@@ -2878,221 +2894,6 @@ class RuntimeAssert:
     stack: CapturedTraceback = field(repr=False)
 
 
-class _SymSafeMinMaxPrinter:
-    """Prints Max/Min as torch.sym_max/torch.sym_min.
-
-    Builtin max()/min() pick a branch by evaluating `a > b`, which guards on
-    backed symbols and raises a data-dependent error on unbacked ones. Any
-    printed expression that may be eval'd against SymInts has to avoid them.
-    """
-
-    def _print_Max(self, expr: sympy.Expr) -> str:
-        if len(expr.args) < 2:
-            raise AssertionError("Max expects at least two arguments")
-        return self._fold_binary_call("torch.sym_max", expr.args)
-
-    def _print_Min(self, expr: sympy.Expr) -> str:
-        if len(expr.args) < 2:
-            raise AssertionError("Min expects at least two arguments")
-        return self._fold_binary_call("torch.sym_min", expr.args)
-
-    def _fold_binary_call(self, fn: str, args: Sequence[sympy.Expr]) -> str:
-        printed = [self.doprint(a) for a in args]  # type: ignore[attr-defined]
-        result = printed[-1]
-        for arg in reversed(printed[:-1]):
-            result = f"{fn}({arg}, {result})"
-        return result
-
-
-# Used for printing SymExprs in compile_fx
-class SymExprPrinter(_SymSafeMinMaxPrinter, PythonPrinter):
-    def _print_Float(self, expr: sympy.Float) -> str:
-        return str(float(expr))
-
-
-class _ShapeGuardPrinter(abc.ABC):
-    """
-    Abstract base class for printers that convert symbolic expressions to string representations.
-
-    This class provides common functionality for printing symbolic expressions with
-    special handling for symbols that represent tensor shapes, strides, etc.
-    Subclasses implement specific formatting for different output languages.
-
-    Args:
-        symbol_to_source: Mapping from sympy symbols to their source objects
-        source_ref: Function to convert a source to its string representation
-        var_to_sources: Mapping from sympy symbols to their source objects (for error reporting)
-    """
-
-    def __init__(
-        self,
-        symbol_to_source: Mapping[sympy.Symbol, list[Source]],
-        source_ref: Callable[[Source], str],
-        var_to_sources: Mapping[sympy.Symbol, list[Source]],
-    ) -> None:
-        self.symbol_to_source = symbol_to_source
-        self.source_ref = source_ref
-        self.var_to_sources = var_to_sources
-        super().__init__()
-
-    def _print_Float(self, expr: sympy.Float) -> str:
-        """Convert a sympy Float to a Python float string representation."""
-        return str(float(expr))
-
-    def _print_Symbol(self, expr: sympy.Symbol) -> str:
-        """
-        Convert a sympy Symbol to its source representation.
-
-        This method looks up the symbol in symbol_to_source mapping and returns
-        the string representation of its first source. If the symbol is not in
-        symbol_to_source (which can happen when symbols appear in guard expressions
-        through simplification or substitution), it falls back to var_to_sources.
-
-        Args:
-            expr: The sympy Symbol to convert
-
-        Returns:
-            String representation of the symbol's source
-
-        Raises:
-            AssertionError: If the symbol is not found in either mapping
-        """
-        if not isinstance(expr, sympy.Symbol):
-            raise AssertionError(f"Expected sympy.Symbol, got {type(expr)}")
-
-        # Try symbol_to_source first, fall back to var_to_sources if not found
-        if source := self.symbol_to_source.get(expr):
-            return self.print_source(source[0])
-        elif source := self.var_to_sources.get(expr):
-            return self.print_source(source[0])
-        else:
-
-            def repr_sources(src: Mapping[sympy.Symbol, list[Source]]) -> str:
-                return repr(
-                    {
-                        symbol: [s.name for s in sources]
-                        for symbol, sources in src.items()
-                    }
-                )
-
-            raise RuntimeError(
-                f"{expr} not in {repr_sources(self.symbol_to_source)} or "
-                f"{repr_sources(self.var_to_sources)}.  This could be due to "
-                "the issue described in https://github.com/pytorch/pytorch/pull/90665"
-            )
-
-    @abc.abstractmethod
-    def print_source(self, source: Source) -> str:
-        """
-        Convert a source object to its string representation.
-
-        Args:
-            source: The source object to convert
-
-        Returns:
-            String representation of the source
-        """
-        ...
-
-    @abc.abstractmethod
-    def doprint(self, expr: sympy.Expr) -> str:
-        """
-        Convert a sympy expression to its string representation.
-
-        Args:
-            expr: The sympy expression to convert
-
-        Returns:
-            String representation of the expression
-        """
-        ...
-
-
-class ShapeGuardPythonPrinter(_SymSafeMinMaxPrinter, _ShapeGuardPrinter, PythonPrinter):
-    """
-    Python printer for shape guards that extends the base ShapeGuardPrinter.
-
-    This class provides functionality to print symbolic expressions as Python code,
-    with caching to improve performance when printing the same expressions multiple times.
-    It handles printing of sources and expressions according to Python syntax.
-
-    Args:
-        *args: Arguments passed to the parent classes.
-    """
-
-    def __init__(self, *args: Any) -> None:
-        super().__init__(*args)
-        self._print_cache: dict[sympy.Expr, str] = {}
-
-    def print_source(self, source: Source) -> str:
-        """
-        Convert a source object to its string representation using the source_ref function.
-
-        Args:
-            source: The source object to convert
-
-        Returns:
-            String representation of the source
-        """
-        return self.source_ref(source)
-
-    def doprint(self, expr: sympy.Expr) -> str:
-        """
-        Convert a sympy expression to its Python string representation with caching.
-
-        This method first checks if the expression is already in the cache.
-        If found, it returns the cached result; otherwise, it delegates to
-        PythonPrinter's doprint method and caches the result.
-
-        Args:
-            expr: The sympy expression to convert
-
-        Returns:
-            String representation of the expression in Python syntax
-        """
-        val = self._print_cache.get(expr, None)
-        if val is not None:
-            return val
-        else:
-            res = PythonPrinter.doprint(self, expr)
-            self._print_cache[expr] = res
-            return res
-
-
-@deprecated(
-    "`torch.fx.experimental.symbolic_shapes.ShapeGuardPrinter` is deprecated, "
-    "please use `torch.fx.experimental.symbolic_shapes.ShapeGuardPythonPrinter` instead.",
-    category=FutureWarning,
-)
-class ShapeGuardPrinter(ShapeGuardPythonPrinter):
-    pass
-
-
-class _ShapeGuardCppPrinter(_ShapeGuardPrinter, CppPrinter):
-    def __init__(self, *args: Any) -> None:
-        self.all_symbols: set[str] = set()
-        self.source_to_symbol: dict[Source, sympy.Symbol] = {}
-        super().__init__(*args)
-
-    def print_source(self, source: Source) -> str:
-        if source in self.source_to_symbol:
-            return self.source_to_symbol[source].name
-
-        source_name = source.name
-        mangled_name = re.sub("[^0-9a-zA-Z_]+", "_", source_name)
-        old_mangled_name = mangled_name
-        count = 0
-        while mangled_name in self.all_symbols:
-            mangled_name = f"{old_mangled_name}_{count}"
-            count += 1
-        self.source_to_symbol[source] = sympy.Symbol(mangled_name)
-        self.all_symbols.add(mangled_name)
-        return mangled_name
-
-    def doprint(self, expr: sympy.Expr) -> str:
-        return CppPrinter.doprint(self, expr)
-
-
 # ShapeEnv mints symbols with these prefixes. The rest of prefix_str belongs to
 # inductor (tmp0, i0, x0, ...) and never appears in a printed ShapeEnv expression,
 # so those names keep falling through to the eval globals.
@@ -3168,37 +2969,6 @@ class _ShapeGuardsHelper:
 @dataclass(frozen=True, slots=True)
 class _CppShapeGuardsHelper(_ShapeGuardsHelper):
     source_to_symbol: dict[Source, sympy.Symbol]
-
-
-class LoggingShapeGuardPrinter(ShapeGuardPythonPrinter):
-    def __init__(self, var_to_sources: Mapping[sympy.Symbol, list[Source]]) -> None:
-        super().__init__(var_to_sources, lambda n: n.name, var_to_sources)
-
-
-class DynamicDimConstraintPrinter(PythonPrinter):
-    """
-    Printer for dynamic dim constraints.
-    - Instead of symbol s_k it prints its source t.size()[i]
-    - Instead of Eq(_, _), Mod(_, _), etc. it prints _ == _, _ % _, etc.
-
-    We use this to suggest code for specifying dynamic dim constraints.
-    """
-
-    def __init__(
-        self,
-        symbol_to_source: dict[sympy.Symbol, list[Source]],
-        source_name_to_debug_name: Mapping[str, str],
-    ) -> None:
-        super().__init__()
-        self.symbol_to_source = symbol_to_source
-        self.source_name_to_debug_name = source_name_to_debug_name
-
-    def _print_Symbol(self, expr: sympy.Symbol) -> str:
-        if not isinstance(expr, sympy.Symbol):
-            raise AssertionError(f"Expected sympy.Symbol, got {type(expr)}")
-        if not self.symbol_to_source.get(expr):
-            raise AssertionError(f"Unknown symbol {expr} created by constraints solver")
-        return self.symbol_to_source[expr][0].name
 
 
 class DimConstraints:
@@ -6373,747 +6143,29 @@ class ShapeEnv:
         # TODO: Make this more efficient by binding all the size/stride/offsets
         # to locals before performing tests on them.
 
-        from torch._dynamo.source import TensorProperty, TensorPropertySource
+        from torch.fx.experimental._produce_guards import _GuardProducer
 
-        # Actual codegen must be delayed as we don't necessarily know what
-        # the symbol mapping is
-        input_guards = []
-
-        symbol_to_source: dict[sympy.Symbol, list[Source]] = collections.defaultdict(
-            list
-        )
-        symbol_to_constraints: defaultdict[sympy.Symbol, set[Constraint]] = (
-            collections.defaultdict(set)
-        )
-        constraint_violations: list[tuple[bool, str, Callable[[], str]]] = []
-
-        printers: list[_ShapeGuardPrinter] = []
-        py_printer = ShapeGuardPythonPrinter(
-            symbol_to_source, source_ref, self.var_to_sources
-        )
-        for lang in langs:
-            if lang in ["python", "verbose_python"]:
-                printers.append(py_printer)
-            elif lang == "cpp":
-                printers.append(
-                    _ShapeGuardCppPrinter(
-                        symbol_to_source, source_ref, self.var_to_sources
-                    )
-                )
-            else:
-                raise NotImplementedError(f"Unknown lang: {lang}")
-
-        def record_constraint_violation(
-            warn_only: bool,
-            debug_name: str,
-            msg: str,
-            hint: Callable[[], str] | None = None,
-        ) -> None:
-            constraint_violations.append(
-                (warn_only, debug_name, lambda: f"{msg}{hint()}" if hint else msg)
-            )
-
-        def is_dim(src: object) -> TypeGuard[TensorPropertySource]:
-            return (
-                isinstance(src, TensorPropertySource)
-                and src.prop is TensorProperty.SIZE
-            )
-
+        producer = _GuardProducer(self, source_ref, langs)
         if equalities_inputs:
-            source_index = {}
-            for i, src in enumerate(sources):
-                source_index[src.name] = i
+            producer.check_equalities_inputs(placeholders, sources, equalities_inputs)
+        producer.track_inputs(placeholders, sources, input_contexts)
 
-            def get_expression(tensor_dim_src: Source) -> sympy.Expr:
-                fake = placeholders[source_index[tensor_dim_src.base.name]]  # type: ignore[attr-defined]
-                if tensor_dim_src.idx is None:  # type: ignore[attr-defined]
-                    raise AssertionError("tensor_dim_src.idx must not be None")
-                symint = fake.shape[tensor_dim_src.idx]  # type: ignore[attr-defined]
-                if isinstance(symint, torch.SymInt):
-                    return symint.node.expr
-                else:
-                    if type(symint) is not int:
-                        raise AssertionError(f"Expected int, got {type(symint)}")
-                    return sympy.Integer(symint)
-
-            for src1, src2 in equalities_inputs.source_pairs:
-                expr1, expr2 = get_expression(src1), get_expression(src2)  # type: ignore[]
-                # Check whether given input shape values satisfy a specified equation s = s'.
-                # - Raise when the equation was violated by the given input shape values.
-                # - Otherwise issue a guard to constrain them.
-                concrete_val = self.evaluate_expr(sympy.Eq(expr1, expr2))
-                if not concrete_val:
-                    raise ConstraintViolationError(
-                        f"{src1.name} = {expr1 if isinstance(expr1, int) else expr1.xreplace(self.backed_var_to_val)}"
-                        " is not equal to "
-                        f"{src2.name} = {expr2 if isinstance(expr2, int) else expr2.xreplace(self.backed_var_to_val)}"
-                    )
-
-            for srcEq, root, fn in equalities_inputs.derived_equalities:
-                expr1 = get_expression(srcEq)
-                # recall that root is either a phantom symbol or an input source
-                if isinstance(root, sympy.Symbol):
-                    expr2, debug_name = root, self.var_to_sources[root][0].name
-                elif isinstance(root, sympy.Integer):
-                    expr2, debug_name = root, str(root)
-                else:
-                    expr2, debug_name = get_expression(root), self._debug_name(root)
-                expr2_ = fn(expr2)
-                # Check whether given input shape values satisfy a specified equation s = fn(s').
-                # - Raise when the equation was violated by the given input shape values.
-                # - Otherwise issue a guard to constrain them.
-                concrete_val = self.evaluate_expr(sympy.Eq(expr1, expr2_))
-                if not concrete_val:
-                    raise ConstraintViolationError(
-                        f"Expected input {srcEq.name} to be equal to "
-                        f"{fn(sympy.Symbol(debug_name))}, "
-                        f"where {debug_name} = {expr2.xreplace(self.backed_var_to_val)}, "
-                        f"but got {expr1.xreplace(self.backed_var_to_val)}"
-                    )
-
-            for phantom_symbol in equalities_inputs.phantom_symbols:
-                if isinstance(phantom_symbol, sympy.Symbol):
-                    # we created additional phantom symbols that are not input shape dimensions
-                    symbol_to_source[phantom_symbol].extend(
-                        self.var_to_sources[phantom_symbol]
-                    )
-
-        # How do we know what the value of s0 is?  Fresh variables can only be
-        # bound by inputs, so there MUST be some other input which binds the
-        # variable.  If there is no such input, this is an error in our
-        # system.  We record where all symbols come from, to help you diagnose
-        # why those symbols didn't occur.
-        #
-        # In fact, generally speaking it is only possible for the "outermost"
-        # user of a ShapeEnv to evaluate the guards, because some inputs may
-        # not be available to inner levels.  For example, Dynamo can guard on
-        # tensors that never actually become graph arguments (they are
-        # pruned).  In this case, only Dynamo knows about these arguments.
-        def track_symint(
-            source: Source, val: IntLikeType, constraint: DimConstraint = None
-        ) -> None:
-            log.debug(
-                "track_symint %s %s %s",
-                LazyString(lambda: source.name),
-                val,
-                constraint,
-            )
-            if isinstance(val, SymInt) and not is_symbolic(val):
-                raise AssertionError("val must be symbolic if it is a SymInt")
-
-            if isinstance(val, SymInt) and (i := val.node.maybe_as_int()) is not None:
-                val = i
-
-            if isinstance(val, SymInt):
-                s = val.node.expr
-                if isinstance(s, sympy.Symbol):
-                    symbol_to_source[s].append(source)
-                    if constraint is not None and not isinstance(
-                        constraint, RelaxedUnspecConstraint
-                    ):
-                        symbol_to_constraints[s].add(constraint)
-                else:
-                    constraint_violated = False
-                    if isinstance(constraint, StrictMinMaxConstraint):
-                        # try inferring the ranges of the expr s
-                        sym_vrs = {
-                            x: self.var_to_range.get(x, None) for x in s.free_symbols
-                        }
-                        if any(vr is None for vr in sym_vrs.values()):
-                            # some of the free symbols in s don't have ranges
-                            constraint_violated = True
-                    elif isinstance(constraint, RelaxedUnspecConstraint):
-                        if s.is_number:
-                            i = int(s)
-                            # Don't complain about 0/1 specialization, we
-                            # expect to have to compile in this case anyway
-                            if i not in (0, 1):
-                                constraint_violated = True
-                    if constraint_violated:
-                        if constraint is None:
-                            raise AssertionError("constraint must not be None")
-
-                        def hint(s: sympy.Expr) -> str:
-                            sexpr = py_printer.doprint(s)
-                            return f"{sexpr}."
-
-                        var_with_range = self._render_range_for_constraint_violation(
-                            source, constraint
-                        )
-                        msg = (
-                            f"Not all values of {var_with_range} are valid because "
-                            f"{self._debug_name(source)} was inferred to be equal to "
-                        )
-                        record_constraint_violation(
-                            constraint.warn_only,
-                            self._debug_name(source),
-                            msg,
-                            hint=functools.partial(hint, s),
-                        )
-
-                input_guards.append((source, s))
-            else:
-                s = sympy.Integer(val)
-                input_guards.append((source, s))
-                constraint_violated = False
-                if isinstance(constraint, StrictMinMaxConstraint):
-                    if not (
-                        s == constraint.vr.lower == constraint.vr.upper
-                    ):  # allow static constraints
-                        constraint_violated = True
-                elif isinstance(constraint, RelaxedUnspecConstraint):
-                    # Don't complain about 0/1 specialization, we
-                    # expect to have to compile in this case anyway
-                    if val not in (0, 1):
-                        constraint_violated = True
-                if constraint_violated:
-                    if constraint is None:
-                        raise AssertionError("constraint must not be None")
-                    var_with_range = self._render_range_for_constraint_violation(
-                        source, constraint
-                    )
-                    user_stack = self.specialization_stacks.get(source, None)
-                    msg = (
-                        f"You marked {self._debug_name(source)} as dynamic but your code "
-                        f"specialized it to be a constant ({val}). If you're using mark_dynamic, "
-                        f"either remove it or use maybe_mark_dynamic. If you're using Dim.DYNAMIC, "
-                        f"replace it with either Dim.STATIC or Dim.AUTO."
-                        + (
-                            "\n\nUser stack:\n" + "".join(user_stack.format())
-                            if user_stack
-                            else ""
-                        )
-                    )
-                    record_constraint_violation(
-                        constraint.warn_only, self._debug_name(source), msg
-                    )
-
-        def track_singletonint_source(source: Source, val: IntLikeType) -> None:
-            if isinstance(val, SymInt) and is_symbolic(val):
-                s = val.node.expr
-                if isinstance(s, sympy.Symbol) and isinstance(
-                    self.backed_var_to_val.get(s), SingletonInt
-                ):
-                    symbol_to_source[s].append(source)
-
-        def track_symfloat(source: Source, val: FloatLikeType) -> None:
-            log.debug("track_symfloat %s %s", LazyString(lambda: source.name), val)
-            if isinstance(val, SymFloat) and not is_symbolic(val):
-                raise AssertionError("val must be symbolic if it is a SymFloat")
-
-            if (
-                isinstance(val, SymFloat)
-                and (f := val.node.maybe_as_float()) is not None
-            ):
-                val = f
-
-            if isinstance(val, SymFloat):
-                s = val.node.expr
-                if isinstance(s, sympy.Symbol):
-                    symbol_to_source[s].append(source)
-                input_guards.append((source, s))
-            else:
-                s = sympy.Float(val)
-                input_guards.append((source, s))
-
-        # pyrefly: ignore [bad-argument-type, no-matching-overload]
-        for t, source, context in zip(placeholders, sources, input_contexts):
-            if isinstance(source, str):
-                from torch._dynamo.source import LocalSource
-
-                source = LocalSource(source)
-            if not isinstance(source, Source):
-                raise AssertionError(f"Expected Source, got {type(source)}")
-            if t is None:
-                continue
-            if isinstance(t, (SymInt, int)):
-                constraint = (
-                    None if context is None else getattr(context, "constraint", None)
-                )
-                track_symint(source, t, constraint)
-                continue
-            elif isinstance(t, (SymFloat, float)):
-                track_symfloat(source, t)
-                continue
-            if not isinstance(t, Tensorlike):
-                raise AssertionError(f"Expected Tensorlike, got {type(t)}")
-            if is_traceable_wrapper_subclass(t):
-                from torch._dynamo.source import AttrSource
-
-                if not isinstance(context, SubclassSymbolicContext):
-                    raise AssertionError(
-                        f"Expected SubclassSymbolicContext, got {type(context)}"
-                    )
-
-                # For most subclasses, we need to track symints on BOTH the
-                # outer and inner tensors.  Some wrapper subclasses expose an
-                # outer size/stride that is fully derived from inner tensors
-                # and metadata; for those, the outer guards are redundant and
-                # can be costly to evaluate on small compiled graphs.
-                # TODO: type this better
-                sources_tensors_constraints: list[tuple[Source, Any, Any, Any]] = []
-                if context.track_outer_size_stride:
-                    sources_tensors_constraints.append(
-                        (
-                            source,
-                            t,
-                            context.constraint_sizes,
-                            context.constraint_strides,
-                        )
-                    )
-                else:
-                    for i, ss in enumerate(t.size()):
-                        track_singletonint_source(
-                            TensorPropertySource(source, TensorProperty.SIZE, i), ss
-                        )
-                    for i, ss in enumerate(t.stride()):
-                        track_singletonint_source(
-                            TensorPropertySource(source, TensorProperty.STRIDE, i), ss
-                        )
-                attrs, _ = t.__tensor_flatten__()
-                for attr in attrs:
-                    match getattr(t, attr):
-                        case torch.Tensor() as inner_t:
-                            inner_context = context.inner_contexts[attr]
-                            sources_tensors_constraints.append(
-                                (
-                                    AttrSource(source, attr),
-                                    inner_t,
-                                    inner_context.constraint_sizes,  # type: ignore[attr-defined]
-                                    inner_context.constraint_strides,  # type: ignore[attr-defined]
-                                )
-                            )
-                        case CustomClassBase():
-                            pass
-                        case unexpected:
-                            raise AssertionError(
-                                f"expected Tensor or CustomClassBase, got {type(unexpected)}"
-                            )
-            else:
-                sources_tensors_constraints = [
-                    (source, t, context.constraint_sizes, context.constraint_strides)  # type: ignore[attr-defined]
-                ]
-
-            for (
-                src,
-                curr_t,
-                constraint_size,
-                constraint_stride,
-            ) in sources_tensors_constraints:
-                if is_sparse_any(curr_t):
-                    for i, ss in enumerate(curr_t.size()):
-                        property_source = TensorPropertySource(
-                            src, TensorProperty.SIZE, i
-                        )
-                        track_symint(property_source, ss, constraint_size[i])
-                else:
-                    for i, ss in enumerate(curr_t.size()):
-                        property_source = TensorPropertySource(
-                            src, TensorProperty.SIZE, i
-                        )
-                        track_symint(property_source, ss, constraint_size[i])
-
-                    for i, ss in enumerate(curr_t.stride()):
-                        property_source = TensorPropertySource(
-                            src, TensorProperty.STRIDE, i
-                        )
-                        track_symint(property_source, ss, constraint_stride[i])
-                    track_symint(
-                        TensorPropertySource(src, TensorProperty.STORAGE_OFFSET),
-                        curr_t.storage_offset(),
-                    )
-
-        # 1. Every input must equal the final simplified symbolic expression
-        #    stored on the placeholder.  Given a placeholder (s0*2, s1),
-        #    if we have an input (2, 3), we must show s0*2 == 2 and s1 == 3.
-        #    This does a lot of work: it covers duck sizing and equality guards.
-        all_exprs: list[list[str]] = [[] for _ in langs]
-
-        self.dim_constraints = DimConstraints(
-            symbol_to_source,
+        self.dim_constraints = dim_constraints = DimConstraints(
+            producer.symbol_to_source,
             self.backed_var_to_val,
-            set(symbol_to_constraints.keys()),
+            set(producer.symbol_to_constraints.keys()),
             self.source_name_to_debug_name,
         )
 
         if not _simplified:
-            for source, expr in input_guards:
-                srcname = source.name
-                if self._translation_validation_enabled:
-                    # Ignore sources that were not turned into SymInts.
-                    if srcname in self.source_to_symbol:
-                        self._add_target_expr(
-                            sympy.Eq(self.source_to_symbol[srcname], expr)
-                        )
-
-                # Small optimization
-                if (
-                    isinstance(expr, sympy.Symbol)
-                    and symbol_to_source.get(expr)
-                    and source == symbol_to_source[expr][0]
-                ):
-                    continue
-
-                # This logic excludes static values found on tensors from guarding, because
-                # dynamo's check_tensor_fn does that (see guards.cpp).
-                # However, for non tensor sources, we still need to guard here.
-                if ignore_static and isinstance(source, TensorPropertySource):
-                    if expr.is_number:
-                        if self.log.isEnabledFor(logging.DEBUG):
-                            self.log.debug(
-                                "Skipping guard %s == %s", source_ref(source), expr
-                            )
-                        continue
-
-                if is_dim(source):
-                    self.dim_constraints.add_equality(source, expr)
-
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    res = f"{printer.print_source(source)} == {printer.doprint(expr)}"
-
-                    if lang == "verbose_python":
-                        if (s0 := self.source_to_var.get(srcname)) is not None:
-                            if source != self.var_to_sources[s0][0]:
-                                res = (
-                                    f"{res}  # duck sizing added this equality because these "
-                                    f"variables had the same size {self.backed_var_to_val[s0]} "
-                                    "(to avoid this specialization, set torch.fx.experimental._config.use_duck_shape = False)"
-                                )
-                            elif (sloc := self.replacements_slocs.get(s0)) is not None:
-                                res = f"{res}  # {sloc}"
-                            else:
-                                res = f"{res}  # (unknown var {s0}, please file a bug)"
-                        else:
-                            res = f"{res}  # (unknown source {srcname}, please file a bug)"
-                    exprs.append(res)
-
-                if (
-                    isinstance(source, TensorPropertySource)
-                    and source.prop is TensorProperty.SIZE
-                    and equalities_inputs
-                    and len(expr.free_symbols) == 1
-                ):
-                    symbol = next(iter(expr.free_symbols))
-                    if (
-                        isinstance(expr, sympy.Symbol)
-                        and expr in symbol_to_constraints
-                        and not equalities_inputs.is_equal(
-                            source, symbol_to_source[expr][0]
-                        )
-                    ):
-                        msg = (
-                            f"The values of {self._debug_name(source)} = {source.name} and "
-                            f"{self._debug_name(symbol_to_source[expr][0])} = {symbol_to_source[expr][0].name} "
-                            "must always be equal."
-                        )
-                        record_constraint_violation(
-                            equalities_inputs.warn_only, self._debug_name(source), msg
-                        )
-
-                    if (
-                        not isinstance(expr, sympy.Symbol)
-                        and symbol in symbol_to_constraints
-                        and not equalities_inputs.is_derived(
-                            source,
-                            symbol_to_source[symbol][0],
-                            lambda x: expr.xreplace({symbol: x}),
-                        )
-                    ):
-                        src = symbol_to_source[symbol][0]
-                        msg = (
-                            f"The values of {self._debug_name(source)} = {source.name} must always be related to "
-                            f"the values of {self._debug_name(src)} = {src.name} by "
-                            f"{self._debug_name(source)} = {expr.xreplace({symbol: sympy.sympify(self._debug_name(src))})}."
-                        )
-                        record_constraint_violation(
-                            equalities_inputs.warn_only, self._debug_name(source), msg
-                        )
-
-                # NB: Not necessary to report constraint violations here:
-                # constraints are guaranteed to be on symbols (we've already
-                # caught constants and non-atomic expressions), so we only
-                # have relational constraints, but we don't support those
-                # at the moment
-
-        # 2. Every guard must evaluate to True (but remember many guards
-        #    like s0 == s1*2 because trivial due to simplification)
-        issued = set()
-
-        def issue_guard(guard: ShapeGuard) -> None:
-            expr = self.simplify(guard.expr)
-
-            # Avoid re-issuing the same guard.
-            if expr in issued:
-                return
-
-            issued.add(expr)
-
-            try:
-                is_trivial = False
-                if any(
-                    is_dim(source)
-                    for s in expr.free_symbols
-                    for source in symbol_to_source.get(s, ())
-                ):
-                    if self.dim_constraints is None:
-                        raise AssertionError("dim_constraints must not be None")
-                    is_trivial = self.dim_constraints.add(expr)
-
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    guard_expr = printer.doprint(expr)
-                    if lang == "verbose_python":
-                        guard_expr = f"{guard_expr}  # {guard.sloc}"
-                    exprs.append(guard_expr)
-
-                self._add_target_expr(expr)
-                # A non-relational constraint on a single sizevar can violate
-                # a constraint
-                if not is_trivial and len(expr.free_symbols) == 1:
-                    symbol = next(iter(expr.free_symbols))
-                    # Subclasses opting out of outer size/stride tracking leave their
-                    # outer dims out of symbol_to_source; fall back as _print_Symbol does.
-                    sources = symbol_to_source.get(symbol) or self.var_to_sources.get(
-                        symbol
-                    )
-                    if not sources:
-                        return
-                    source = sources[0]
-                    constraints = symbol_to_constraints[symbol]
-                    for c in constraints:
-                        if isinstance(c, StrictMinMaxConstraint):
-                            var_with_range = (
-                                self._render_range_for_constraint_violation(source, c)
-                            )
-                            msg = (
-                                f"Not all values of {var_with_range} "
-                                f"satisfy the generated guard {py_printer.doprint(expr)}."
-                            )
-                            record_constraint_violation(
-                                c.warn_only, self._debug_name(source), msg
-                            )
-                        elif isinstance(c, RelaxedUnspecConstraint):
-                            # This is fine, we allow guards here as long as it
-                            # didn't constrain it to one value  (we don't
-                            # actually know this; this depends on our
-                            # ValueRanges reasoning capability)
-                            pass
-                        else:
-                            raise AssertionError(f"unrecognized constraint {c}")
-            except Exception:
-                self.log.warning("Failing guard allocated at %s", guard.sloc)
-                raise
-
-        # First, issue all guards.
-        # This removes all the checks that follow from bounds
-        # We could simply emit those and also the bounds 2 <= size when necessary
-        for guard in guards if guards is not None else self.guards:
-            if self._maybe_evaluate_static(guard.expr, axioms=()) is not None:
-                continue
-
-            issue_guard(guard)
-
-        # Because there are guards that export's constraint solver can suggest good fixes for, that we may have
-        # deferred as runtime asserts, and that produce_guards() alone won't do anything with (e.g. divisiblity guards),
-        # we want to send runtime asserts to export's constraint solver too. These will still stay in the graph as asserts,
-        # but export's constraint solver can decide whether to do anything with them (i.e. raise an error and provide
-        # suggested fixes, or decide it's out of scope and leave as a runtime assert in the graph).
-        for ra in self.deferred_runtime_asserts.get(None, []):
-            if self._maybe_evaluate_static(ra.expr, axioms=()) is not None:
-                continue
-            expr = self.simplify(ra.expr)
-
-            self.dim_constraints.add(expr)
-
-        # 3. Every symbol must be within its value range (this handles 0/1
-        # specialization too).
-        for symbol, sources in symbol_to_source.items():
-            r = self.var_to_range.get(symbol)
-            if r is None:
-                continue
-            vr_sloc = self.var_to_range_sloc[symbol]
-
-            if not sources:
-                raise AssertionError(f"sources must not be empty for symbol {symbol}")
-            bounds: list[sympy.Basic] = []
-            rf = source_ref(sources[0])
-            verbose_expr = ""
-            if r.lower not in (-sympy.oo, -int_oo):
-                if any(is_dim(source) for source in sources):
-                    self.dim_constraints.add(sympy.Ge(symbol, r.lower))
-                # Only print lower bound in simplified mode if it is not the
-                # default
-                if not _simplified or r.lower != self._default_value_range().lower:
-                    bounds.append(sympy.Le(r.lower, symbol, evaluate=False))
-                verbose_expr = f"{r.lower} <= {rf}  # {vr_sloc.lower}"
-            if r.upper not in (sympy.oo, int_oo):
-                if any(is_dim(source) for source in sources):
-                    self.dim_constraints.add(sympy.Le(symbol, r.upper))
-                # nontrivial upper bound is always interesting
-                bounds.append(sympy.Le(symbol, r.upper, evaluate=False))
-                if verbose_expr:
-                    verbose_expr = f"{r.lower} <= {rf} <= {r.upper}  # {vr_sloc.lower} and {vr_sloc.upper}"
-                else:
-                    verbose_expr = f"{rf} <= {r.upper}  # {vr_sloc.upper}"
-            if bounds:
-                bound = sympy.And(*bounds, evaluate=False)
-
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    if lang == "verbose_python":
-                        exprs.append(verbose_expr)
-                    else:
-                        exprs.append(printer.doprint(bound))
-                # NB: verbose_exprs are done above
-
-                # Check constraints
-                constraints = symbol_to_constraints[symbol]
-                for c in constraints:
-                    if isinstance(c, StrictMinMaxConstraint):
-                        # TODO: With int_oo, I think this condition is a noop
-                        # now
-                        if not (c.vr & self._default_value_range()).issubset(r):
-                            source = sources[0]
-
-                            expr = sympy.And(
-                                sympy.Le(r.lower, symbol), sympy.Le(symbol, r.upper)
-                            )
-                            guard_expr = py_printer.doprint(expr)
-                            var_with_range = (
-                                self._render_range_for_constraint_violation(source, c)
-                            )
-                            msg = f"Not all values of {var_with_range} satisfy the generated guard {guard_expr}"
-                            record_constraint_violation(
-                                c.warn_only,
-                                self._debug_name(source),
-                                msg,
-                            )
-            # We NaN specialize, which means similar to 0/1 specialization we
-            # should assume that the float is NOT nan.  This is load bearing
-            # if you have something like an equality guard, nan will play
-            # merry hell with the reasoning.
-            if symbol_is_type(symbol, SymT.FLOAT):
-                res = f"not math.isnan({py_printer.print_source(sources[0])})"
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    if lang == "verbose_python":
-                        exprs.append(
-                            f"{res}  # implicit guard for float input due to NaN specialization in the framework"
-                        )
-                    elif lang == "python":
-                        exprs.append(res)
-                    elif lang == "cpp":
-                        exprs.append(f"~std::isnan({printer.print_source(sources[0])})")
-                    else:
-                        raise NotImplementedError(f"Unimplemented for lang: {lang}")
-
-        # Exclusion guard for stable graph selection with automatic dynamic.
-        #
-        # When automatic_dynamic promotes a static dim to dynamic, the new
-        # (more general) graph is inserted *before* the old (specialized) graph
-        # in the guard cache.  Without an exclusion guard, inputs that exactly
-        # match the old graph's static sizes would be captured by the new
-        # dynamic graph instead, violating the invariant "once an input is
-        # served by graph X it is always served by graph X". This condition
-        # is true iff there is no branching on dynamic shapes.
-        #
-        # Soundness argument (cache-flip / LIFO order):
-        #   Graph_new sits before Graph_old in the cache.  Graph_old accepts
-        #   only inputs whose sizes match its static constraints exactly.
-        #   Graph_new must therefore reject exactly that set of inputs so they
-        #   fall through to Graph_old.  The excluded values are the static
-        #   sizes from Graph_old, so the guard
-        #       Or(Ne(s0, v0), Ne(s1, v1), ...)
-        #   passes iff at least one dim differs from the old sizes — i.e. the
-        #   input does NOT fully match Graph_old.  Conversely, when every dim
-        #   matches the old sizes the guard fails and the input falls through
-        #   to Graph_old, which is guaranteed to accept it.
-        #
-        # Theorem: For graphs G0, ..., Gn compiled via progressive dynamism
-        # (one dim per step), each input is accepted by at most one graph.
-        #
-        #   Setup: G0 is all-static with shape S. Gk is created by making
-        #   dim d_k dynamic, with exclusion guard d_k != S[d_k].
-        #
-        #   Proof by induction on n:
-        #
-        #   Base case (n=0): Only G0, all-static. Trivially unique.
-        #
-        #   Inductive step: Assume the property holds for G0, ..., G_{n-1}.
-        #   We add Gn with newly-dynamic dim d_n and exclusion d_n != S[d_n].
-        #
-        #   For any input X that passes Gn's shape guards, exactly one of:
-        #
-        #   Case A — exclusion passes (X[d_n] != S[d_n]):
-        #     Dim d_n is static in all G0, ..., G_{n-1} with value S[d_n],
-        #     so X fails all prior graphs on that dim. Only Gn accepts X.
-        #
-        #   Case B — exclusion rejects (X[d_n] == S[d_n]):
-        #     X matches Gn's shape guards on all other dims, and matches
-        #     the static value for d_n. So X satisfies G_{n-1}'s shape
-        #     guards. By the inductive hypothesis, exactly one of
-        #     G0, ..., G_{n-1} accepts X. Gn rejects X.
-        #
-        #   Corollary: Evaluation order does not affect correctness.
-        #
-        # All exclusion pairs across all tensors and scalars are flattened
-        # into a single list — each pair is just (symbol, excluded_int),
-        # and the multi-tensor case is the same logic as multi-dim within
-        # one tensor.  The combined Or rejects only when ALL pairs match
-        # simultaneously, which is the exact condition for Graph_old to
-        # accept.  If the current concrete values already match every
-        # excluded value the guard is skipped (it would fail on creation).
-        import torch._dynamo.config as dynamo_config
-
-        if (
-            dynamo_config.automatic_dynamic_exclusion_guard
-            and not dynamo_config.enable_compiler_collectives
-            and self.exclusion_constraints
-        ):
-            all_pairs = [
-                (sym, val)
-                for sym, val in self.exclusion_constraints
-                if symbol_to_source.get(sym)
-            ]
-            if all_pairs and not all(
-                self.backed_var_to_val.get(sym) == val for sym, val in all_pairs
-            ):
-                if len(all_pairs) == 1:
-                    excl_expr = sympy.Ne(
-                        all_pairs[0][0], all_pairs[0][1], evaluate=False
-                    )
-                else:
-                    excl_expr = sympy.Or(
-                        *[sympy.Ne(sym, val, evaluate=False) for sym, val in all_pairs]
-                    )
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    guard_expr = printer.doprint(excl_expr)
-                    if lang == "verbose_python":
-                        guard_expr = (
-                            f"{guard_expr}  # exclusion guard for automatic dynamic"
-                        )
-                    exprs.append(guard_expr)
-
-        if constraint_violations:
-            warn_msgs: list[str] = []
-            error_msgs: list[str] = []
-            debug_names = set()
-            for warn_only, debug_name, msg_cb in constraint_violations:
-                if warn_only:
-                    str_msg = f"  {len(warn_msgs) + 1}. {msg_cb()}"
-                    warn_msgs.append(str_msg)
-                else:
-                    str_msg = f"  - {msg_cb()}"
-                    error_msgs.append(str_msg)
-                    # pyrefly: ignore [bad-argument-type]
-                    debug_names.add(debug_name)
-            if len(error_msgs) > 0:
-                debug_names_str = ", ".join(sorted(debug_names))
-                err = "\n".join(error_msgs)
-                raise ConstraintViolationError(
-                    f"Constraints violated ({debug_names_str})! "
-                    'For more information, run with TORCH_LOGS="+dynamic".\n'
-                    f"{err}"
-                )
-            elif len(warn_msgs) > 0:
-                log.debug("%s Warning only constraints violated", len(warn_msgs))
+            producer.emit_input_guards(
+                dim_constraints, ignore_static, equalities_inputs
+            )
+        producer.issue_guards(dim_constraints, guards)
+        producer.add_runtime_asserts_to_dim_constraints(dim_constraints)
+        producer.emit_value_range_guards(dim_constraints, _simplified)
+        producer.emit_exclusion_guard()
+        producer.raise_constraint_violations()
 
         signpost_event(
             "dynamic",
@@ -7121,8 +6173,8 @@ class ShapeEnv:
             {
                 **self.co_fields,
                 **self.counter,
-                "num_guards": len(all_exprs[0]),
-                "free_symbols": sum(1 for v in symbol_to_source.values() if v),
+                "num_guards": len(producer.all_exprs[0]),
+                "free_symbols": sum(1 for v in producer.symbol_to_source.values() if v),
                 # The keys are meaningless from an aggregate perspective, so
                 # don't include them.  Biggest first.
                 "symbol_guard_counts": sorted(
@@ -7159,17 +6211,7 @@ class ShapeEnv:
         if guards is None:
             self._check_translation_validate()
 
-        helpers: list[_ShapeGuardsHelper] = []
-        for exprs, printer, lang in zip(all_exprs, printers, langs):
-            if lang == "cpp":
-                if not isinstance(printer, _ShapeGuardCppPrinter):
-                    raise AssertionError(
-                        f"Expected _ShapeGuardCppPrinter, got {type(printer)}"
-                    )
-                helpers.append(_CppShapeGuardsHelper(exprs, printer.source_to_symbol))
-            else:
-                helpers.append(_ShapeGuardsHelper(exprs))
-        return helpers
+        return producer.helpers()
 
     def produce_guards_expression(
         self,
