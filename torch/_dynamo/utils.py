@@ -4499,17 +4499,19 @@ def object_has_getattribute(value: object) -> bool:
 
 
 def object_get_dict(obj: Any) -> dict[str, Any]:
-    # Unlike a __dict__ read, this does not run a user-defined __dict__.
-    instance_dict = torch._C._dynamo.guards.maybe_get_generic_dict(obj)
-    if instance_dict is not None:
-        return instance_dict
     if isinstance(obj, threading.local):
-        # threading.local stores attributes in a per-thread C-backed dict that
-        # object.__getattribute__ cannot see. CPython passes that dict directly
-        # to _PyObject_GenericSetAttrWithDict:
+        # threading.local stores attributes in a per-thread C-backed dict, which
+        # is not the generic dict of a subclass instance. CPython passes that
+        # dict directly to _PyObject_GenericSetAttrWithDict:
         # https://github.com/python/cpython/blob/v3.13.0/Modules/_threadmodule.c#L1707-L1730
         return threading.local.__getattribute__(obj, "__dict__")
-    raise AttributeError(f"'{type(obj).__name__}' object has no attribute '__dict__'")
+    # Unlike a __dict__ read, this does not run a user-defined __dict__.
+    instance_dict = torch._C._dynamo.guards.maybe_get_generic_dict(obj)
+    if instance_dict is None:
+        raise AttributeError(
+            f"'{type(obj).__name__}' object has no attribute '__dict__'"
+        )
+    return instance_dict
 
 
 def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:

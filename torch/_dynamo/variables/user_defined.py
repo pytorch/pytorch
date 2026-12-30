@@ -4190,22 +4190,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 raise
             handle_observed_exception(tx)
 
-        if not self._object_has_getattribute:
-            if self.cls_source is not None and not is_constant_source(self.cls_source):
-                mro_attr_source(tx, self.value_type, self.cls_source, name)
-        # Install before inlining so nested graph breaks preserve the guard.
-        # A traced deletion may leave the name present in the live dict.
-        if (
-            self.source
-            and not is_constant_source(self.source)
-            and (
-                not self._object_has_getattribute
-                or isinstance(self, variables.UnspecializedNNModuleVariable)
-            )
-            and type_has_instance_dict(self.value_type)
-            and name not in object_get_dict(self.value)
-        ):
-            install_not_in_instance_dict_guard(self.source, name)
         return self._call_user_getattr(tx, name)
 
     def lookup_instance_dict(
@@ -4241,6 +4225,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def call_getattr_fallback(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> NoReturn:
+        if self.cls_source is not None and not is_constant_source(self.cls_source):
+            mro_attr_source(tx, self.value_type, self.cls_source, name)
+        # A traced deletion may leave the name present in the live dict.
+        if (
+            self.source
+            and not is_constant_source(self.source)
+            and type_has_instance_dict(self.value_type)
+            and name not in object_get_dict(self.value)
+        ):
+            install_not_in_instance_dict_guard(self.source, name)
         raise_observed_exception(
             AttributeError,
             tx,

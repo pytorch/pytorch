@@ -208,7 +208,6 @@ def type_implements_mp_slot(obj_type: type, slot: int) -> bool:
 
 
 # Flag Include/object.h
-Py_TPFLAGS_MANAGED_DICT = 1 << 4
 Py_TPFLAGS_SEQUENCE = 1 << 5
 Py_TPFLAGS_MAPPING = 1 << 6
 Py_TPFLAGS_DISALLOW_INSTANTIATION = 1 << 7
@@ -221,8 +220,6 @@ def type_has_instance_dict(obj_type: type) -> bool:
 
     https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1417-L1433
     """
-    if obj_type.__flags__ & Py_TPFLAGS_MANAGED_DICT:
-        return True
     return obj_type.__dictoffset__ != 0
 
 
@@ -3045,7 +3042,9 @@ def generic_hasattr_str(
                 and inspect.getattr_static(obj.value, name, NO_SUCH_SUBOBJ)
                 is NO_SUCH_SUBOBJ
             )
-            if obj.source and not found_by_user_getattr:
+            # A pending write answers for the traced object, not the real one.
+            pending = tx.output.side_effects.has_pending_mutation_of_attr(obj, name)
+            if obj.source and not found_by_user_getattr and not pending:
                 install_guard(
                     obj.source.make_guard(
                         functools.partial(GuardBuilder.HASATTR, attr=name)
