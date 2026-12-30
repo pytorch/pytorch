@@ -132,9 +132,7 @@ FALLBACK_ALLOW_LIST = OrderedSet(
 log = logging.getLogger(__name__)
 lowerings: dict[Callable[..., Any] | str, Callable[..., Any]] = {}
 # User-registered lowerings that take priority over built-in lowerings.
-user_lowerings: dict[
-    torch._ops.OpOverload | torch._ops.HigherOrderOperator, Callable[..., Any]
-] = {}
+user_lowerings: dict[torch._ops.OpOverload, Callable[..., Any]] = {}
 # Use maybe_layout_constraints to access this dict, we lazily register tag-based layout constraints
 _maybe_layout_constraints: dict[torch._ops.OpOverload, Callable[..., Any] | None] = {}
 fallbacks = OrderedSet[torch._ops.OpOverload]()
@@ -577,6 +575,33 @@ def fetch_symint_args_kwargs(
     return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
 
 
+class _NamedFlexLowerings:
+    """Registration-only experiment. Install both directions in a fresh process."""
+
+    def __init__(self, previous):
+        self.previous = previous
+        self.providers = {}
+
+    def __call__(self, *args, **kwargs):
+        from torch.nn.attention import flex_attention as flex
+
+        # Both Flex HOPs put kernel_options before the two captured buffer tuples.
+        backend = args[-3].get("BACKEND", "AUTO")
+        if backend == "AUTO":
+            for fn in self.providers.values():
+                result = fn(*args, **kwargs)
+                if result is not NotImplemented:
+                    return result
+        elif backend not in flex._BUILTIN_BACKENDS:
+            if backend not in self.providers:
+                raise RuntimeError(f"No lowering registered for {backend}")
+            result = self.providers[backend](*args, **kwargs)
+            if result is NotImplemented:
+                raise RuntimeError(f"{backend} declined the requested FlexAttention call")
+            return result
+        return self.previous(*args, **kwargs) if self.previous is not None else None
+
+
 def _register_lowering(
     aten_fn,
     decomp_fn: Callable[..., Any],
@@ -585,6 +610,8 @@ def _register_lowering(
     convert_input_to_bool: bool,
     lowering_dict: dict[Callable[..., Any] | str, Callable[..., Any]],
     symint_args: bool = False,
+    *,
+    name: str | None = None,
 ):
     """
     Add a lowering to lowerings dict
@@ -627,6 +654,11 @@ def _register_lowering(
             args = [args]
 
         out = decomp_fn(*args, **kwargs)
+        if name is not None:
+            if out is NotImplemented:
+                return out
+            if out is None:
+                raise TypeError("Named lowerings must return IR or NotImplemented")
         if symint_args:
             out = pytree.tree_map(_sym_to_expr, out)
         validate_ir(out)
@@ -634,6 +666,25 @@ def _register_lowering(
         return out
 
     aten_fn = get_overloads(aten_fn)
+    if name is not None:
+        from torch.nn.attention import flex_attention as flex
+
+        ops = torch.ops.higher_order
+        if lowering_dict is not user_lowerings or len(aten_fn) != 1 or aten_fn[0] not in (
+            ops.flex_attention, ops.flex_attention_backward
+        ):
+            raise ValueError("This experiment only names FlexAttention user lowerings")
+        op = aten_fn[0]
+        slot = user_lowerings.get(op)
+        if not isinstance(slot, _NamedFlexLowerings):
+            slot = _NamedFlexLowerings(slot)
+        if not name or name in flex._BUILTIN_BACKENDS or name in slot.providers:
+            raise ValueError(f"Reserved or duplicate name: {name}")
+        slot.providers[name] = wrapped
+        user_lowerings[op] = slot
+        if op is ops.flex_attention:
+            flex._VALID_BACKENDS = flex._BUILTIN_BACKENDS + tuple(slot.providers)
+        return wrapped
 
     lowering_dict.update(dict.fromkeys(aten_fn, wrapped))
     if lowering_dict is lowerings:
@@ -652,6 +703,8 @@ def register_lowering(
     convert_input_to_bool=False,
     lowering_dict=lowerings,
     symint_args=False,
+    *,
+    name: str | None = None,
 ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     """
     Shim to support decorator syntax.
@@ -664,6 +717,7 @@ def register_lowering(
         convert_input_to_bool=convert_input_to_bool,
         lowering_dict=lowering_dict,
         symint_args=symint_args,
+        name=name,
     )
 
 

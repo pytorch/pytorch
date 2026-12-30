@@ -24,7 +24,6 @@ from torch._precompile import PrecompileError as PrecompileError
 
 from . import config, precompile
 from ._cache import CacheInfo
-from ._lowering import register_lowering
 
 
 if TYPE_CHECKING:
@@ -39,7 +38,6 @@ __all__ = [
     "nonstrict_trace",
     "allow_in_graph",
     "substitute_in_graph",
-    "register_lowering",
     "list_backends",
     "disable",
     "set_default_backend",

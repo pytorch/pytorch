@@ -1785,10 +1785,6 @@ class FxGraphHashDetails:
         inputs_to_check: Sequence[int],
     ) -> None:
         self.gm = gm
-        if keys := torch.compiler._lowering.graph_keys(
-            gm, before_decomposition=hasattr(self, "aot_config")
-        ):
-            self.lowering_overrides = keys
         # Replace opaque references with hashable ordinals. What's important
         # is that if the same reference appears twice then it's the same hash
         # value for each.
