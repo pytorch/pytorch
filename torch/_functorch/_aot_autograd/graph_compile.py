@@ -1989,6 +1989,10 @@ def maybe_inline_graph_saved_tensors_hooks(
                     )
                 fw_outs_bw_ins_node_names.append(new_node_name)
                 n.meta = copy.copy(_n.meta)
+                if isinstance(n.meta.get("val"), torch.Tensor) and saved_n.meta.get(
+                    "saved_tensor_with_no_vc_check", False
+                ):
+                    n.meta["saved_tensor_with_no_vc_check"] = True
                 _n.replace_all_uses_with(n)
                 fw_g.erase_node(_n)
                 if _n is saved:
@@ -2595,6 +2599,9 @@ def _categorize_saved_tensors_for_backward(
                         len(saved_tensor_is_graph_input) - 1
                     ] = dynamic_dims
             else:
+                # Synthetic or custom-partitioned saved outputs without Tensor val
+                # metadata still occupy a saved-tensor slot; mark as non-input so
+                # saved_tensor_is_graph_input stays aligned with num_tensors_saved_for_bw.
                 saved_tensor_is_graph_input.append(False)
 
     fw_metadata.num_symints_saved_for_bw = num_symints_saved_for_bw

@@ -2779,7 +2779,7 @@ from user code:
             """\
 torch._dynamo hit config.recompile_limit (1)
    function: 'fn' (test_error_messages.py:N)
-   last reason: 0/0: n == 0                                                   # return x + n  # test_error_messages.py:N in fn
+   last reason: 0/0: n == 0                                                   # return x + n  # test_error_messages.py:N in fn (HINT: Dynamo specialized the integer `n` to `0` because unmarked integers are static by default. Use `torch.compile(dynamic=True)`, mark this source with `torch.compiler.config.dynamic_sources` or `torch.compiler.config.unbacked_sources`, or declare a varying integer input with an IntVar/SymInt in `dynamic_shapes` to make it symbolic. Automatic dynamic shapes are disabled for this compile. Use canonical source names from `TORCH_LOGS="guards"` for source lists. If tensor semantics are acceptable, pass a 0-d tensor; when using `dynamic_shapes`, give that input a matching `TensorSpec([])`.)
 To log all recompilation reasons, use TORCH_LOGS="recompiles".
 To diagnose recompilation issues, see https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.recompilation.html""",
         )
