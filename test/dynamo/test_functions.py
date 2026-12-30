@@ -52,9 +52,9 @@ from torch.testing._internal.triton_utils import *  # noqa: F403
 
 
 try:
-    from .utils import make_test
+    from .utils import make_test, WithIndex
 except ImportError:
-    from utils import make_test
+    from utils import make_test, WithIndex
 
 
 T = TypeVar("T")
@@ -165,11 +165,6 @@ class LenRaisesTypeError:
 class LenRaisesTypeErrorNoHint:
     def __len__(self):
         raise TypeError
-
-
-class WithIndex:
-    def __index__(self):
-        return 5
 
 
 class BadIndex:
@@ -415,20 +410,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(cnt.frame_count, 1)
 
     @make_test
-    def test_itertools_product(a, b):
-        v = a
-        for x, i in itertools.product([a, b], [1, 2]):
-            v = v + x * i
-        return v
-
-    def test_itertools_product_args(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(*args, **kwargs):
-            return torch.tensor(list(itertools.product(*args, **kwargs)))
-
-        self.assertRaises(Unsupported, fn, [1, 2, 3], fake_arg=1)
-
-    @make_test
     def test_itertools_product_various_iterators(a, b):
         itertools.product(
             [a, b],
@@ -438,67 +419,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         )
         return a
 
-    @parametrize("backend", ["eager", "aot_eager"])
-    def test_itertools_product_zero_repeat_preserves_inputs(self, backend):
-        def fn(x):
-            first = iter([7, 8])
-            second = iter([9, 10])
-            product = list(itertools.product(first, second, repeat=0))
-            return x + next(first, -1) + next(second, -1), product
-
-        x = torch.tensor(0)
-        compiled = torch.compile(fn, backend=backend, fullgraph=True)
-        self.assertEqual(fn(x), (x + 16, [()]))
-        self.assertEqual(compiled(x), fn(x))
-
-    def test_itertools_product_zero_repeat_does_not_call_iter(self):
-        class Iterable:
-            def __iter__(self):
-                raise AssertionError("repeat=0 must not call iter")
-
-        def fn(x):
-            return x + len(list(itertools.product(Iterable(), repeat=0)))
-
-        x = torch.tensor(0)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    @parametrize("repeat", ["index", "negative", "float", "str", "too_large"])
-    def test_itertools_product_repeat_conversion(self, repeat):
-        r = {
-            "index": WithIndex(),
-            "negative": -1,
-            "float": 1.5,
-            "str": "x",
-            "too_large": 2**80,
-        }[repeat]
-
-        def fn(x):
-            try:
-                return x + len(list(itertools.product([1, 2], repeat=r))), None
-            except (TypeError, ValueError, OverflowError) as e:
-                return x, (type(e).__name__, str(e))
-
-        x = torch.tensor(0)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    def test_itertools_permutations_basic(self):
-        def fn():
-            return torch.tensor(list(itertools.permutations([1, 2, 3], 2)))
-
-        actual = torch.compile(fn, backend="eager", fullgraph=True)()
-        expected = fn()
-        self.assertEqual(actual, expected)
-
-    def test_itertools_permutations_args(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(*args, **kwargs):
-            return torch.tensor(list(itertools.permutations(*args, **kwargs)))
-
-        self.assertRaises(Unsupported, fn)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], 1, 2)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], fake_arg=1)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], -1)
-
     @make_test
     def test_itertools_permutations_various_iterators(a, b):
         itertools.permutations([a, b])
@@ -506,217 +426,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         itertools.permutations(map(lambda x: x, [1, 2]))
         itertools.permutations(filter(lambda x: True, [1, 2]))
         return a
-
-    @make_test
-    def test_itertools_filterfalse_basic(a, b):
-        for x in itertools.filterfalse(lambda x: x > 0, [-0.5, 0, 0.5]):
-            a += x
-        return a
-
-    @make_test
-    def test_itertools_chain(a, b):
-        v = a
-        for x in itertools.chain([a, b], [1, 2]):
-            v = v + x
-        return v
-
-    @make_test
-    def test_itertools_chain_from_iterable(a, b):
-        v = a
-        for x in itertools.chain.from_iterable([[a, b], [1, 2]]):
-            v = v + x
-        return v
-
-    def test_itertools_chain_fullgraph(self):
-        def fn(a, b):
-            result = a
-            for x in itertools.chain([a, b], [1, 2], [3]):
-                result = result + x
-            return result
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        a, b = torch.tensor(1.0), torch.tensor(2.0)
-        self.assertEqual(fn(a, b), opt_fn(a, b))
-
-    def test_itertools_chain_from_iterable_fullgraph(self):
-        def fn(a, b):
-            result = a
-            for x in itertools.chain.from_iterable([[a, b], [1, 2]]):
-                result = result + x
-            return result
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        a, b = torch.tensor(1.0), torch.tensor(2.0)
-        self.assertEqual(fn(a, b), opt_fn(a, b))
-
-    def test_itertools_chain_reconstruct(self):
-        def fn(a):
-            it = itertools.chain([a + 1, a + 2], [a + 3])
-            result = next(it)
-            return it, result
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        a = torch.tensor(0.0)
-        it_ref, r_ref = fn(a)
-        it_opt, r_opt = opt_fn(a)
-        self.assertEqual(r_ref, r_opt)
-        self.assertEqual(list(it_ref), list(it_opt))
-
-    def test_itertools_reconstruct(self):
-        def fn(a):
-            it1 = itertools.repeat(1)
-            it2 = itertools.count(2)
-            for _ in range(3):
-                a += next(it1)
-                a += next(it2)
-            return it1, it2, a
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        i1, i2, a = fn(torch.ones(3, 3))
-        it1, it2, b = opt_fn(torch.ones(3, 3))
-        self.assertEqual(next(i1), next(it1))
-        self.assertEqual(next(i2), next(it2))
-        self.assertEqual(a, b)
-
-    def test_itertools_islice_basic_ops(self):
-        # Test cases taken from the CPython test TestBasicOps.test_islice. That test has a lot of
-        # cases that we can't realistically support, whence we copy the sensible cases here.
-        # fn collects (actual, expected) pairs instead of asserting inline: tracing
-        # TestCase.assertEqual costs seconds and tests nothing about islice.
-        def fn():
-            checks = []
-
-            for args in [  # islice(args) should agree with range(args)
-                (10, 20, 3),
-                (10, 3, 20),
-                (10, 20),
-                (10, 10),
-                (10, 3),
-                (20,),
-            ]:
-                checks.append(
-                    (list(itertools.islice(range(100), *args)), list(range(*args)))
-                )
-
-            for args, tgtargs in [  # Stop when seqn is exhausted
-                ((10, 110, 3), ((10, 100, 3))),
-                ((10, 110), ((10, 100))),
-                ((110,), (100,)),
-            ]:
-                checks.append(
-                    (list(itertools.islice(range(100), *args)), list(range(*tgtargs)))
-                )
-
-            # Test stop=None
-            checks.append((list(itertools.islice(range(10), None)), list(range(10))))
-            checks.append(
-                (list(itertools.islice(range(10), None, None)), list(range(10)))
-            )
-            checks.append(
-                (list(itertools.islice(range(10), None, None, None)), list(range(10)))
-            )
-            checks.append(
-                (list(itertools.islice(range(10), 2, None)), list(range(2, 10)))
-            )
-            checks.append(
-                (list(itertools.islice(range(10), 1, None, 2)), list(range(1, 10, 2)))
-            )
-
-            # Test number of items consumed     SF #1171417
-            it = iter(range(10))
-            checks.append((list(itertools.islice(it, 3)), list(range(3))))
-            checks.append((list(it), list(range(3, 10))))
-
-            it = iter(range(10))
-            checks.append((list(itertools.islice(it, 3, 3)), []))
-            checks.append((list(it), list(range(3, 10))))
-
-            # Issue #10323:  Less islice in a predictable state
-            c = itertools.count()
-            checks.append((list(itertools.islice(c, 1, 3, 50)), [1]))
-            checks.append((next(c), 3))
-
-            return checks
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        for actual, expected in opt_fn():
-            self.assertEqual(actual, expected)
-
-    def test_itertools_islice_intlike(self):
-        # CPython issue #30537: islice can accept integer-like objects as arguments.
-        class IntLike:
-            def __init__(self, val):
-                self.val = val
-
-            def __index__(self):
-                return self.val
-
-        def fn():
-            return (
-                list(itertools.islice(range(100), IntLike(10))),
-                list(itertools.islice(range(100), IntLike(10), IntLike(50))),
-                list(
-                    itertools.islice(range(100), IntLike(10), IntLike(50), IntLike(5))
-                ),
-            )
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(
-            opt_fn(), (list(range(10)), list(range(10, 50)), list(range(10, 50, 5)))
-        )
-
-    @parametrize(
-        "name, args",
-        (
-            subtest(("islice", (1, 2)), name="islice_not_iterable"),
-            subtest(("islice", ([1], -1)), name="islice_negative_stop"),
-            subtest(("islice", ([1], 1.5)), name="islice_float_stop"),
-            subtest(("islice", ([1], -1, 2)), name="islice_negative_start"),
-            subtest(("islice", ([1], 0, 2, 0)), name="islice_zero_step"),
-            subtest(("islice", ([1],)), name="islice_too_few_args"),
-            subtest(("islice", ([1], 0, 1, 2, 3)), name="islice_too_many_args"),
-            subtest(("islice", ([1], 2**100)), name="islice_huge_stop"),
-            subtest(("islice", ([1], 2**100, 5)), name="islice_huge_start"),
-            subtest(("dropwhile", (bool, 1)), name="dropwhile_not_iterable"),
-            subtest(("takewhile", (bool, 1)), name="takewhile_not_iterable"),
-            subtest(("starmap", (bool, 1)), name="starmap_not_iterable"),
-            subtest(("permutations", ([1, 2], 1.5)), name="permutations_float_r"),
-            subtest(("permutations", (1, 1.5)), name="permutations_not_iterable"),
-            subtest(("combinations", ([1, 2], 1.5)), name="combinations_float_r"),
-            subtest(("combinations", (1, 1.5)), name="combinations_float_r_first"),
-            subtest(("combinations", ([1, 2], -1)), name="combinations_negative_r"),
-            subtest(("combinations", (1, -1)), name="combinations_iterable_first"),
-            subtest(
-                ("combinations_with_replacement", ([1, 2], 1.5)), name="cwr_float_r"
-            ),
-            subtest(
-                ("combinations_with_replacement", (1, 1.5)), name="cwr_float_r_first"
-            ),
-            subtest(
-                ("combinations_with_replacement", ([1, 2], -1)), name="cwr_negative_r"
-            ),
-            subtest(
-                ("combinations_with_replacement", (1, -1)), name="cwr_iterable_first"
-            ),
-            subtest(("tee", ([1], -1)), name="tee_negative_n"),
-            subtest(("tee", (1, -1)), name="tee_n_first"),
-            subtest(("tee", ([1], 1.5)), name="tee_float_n"),
-        ),
-    )
-    def test_itertools_invalid_args_raise_at_call(self, name, args):
-        itertools_fn = getattr(itertools, name)
-
-        def fn(x):
-            try:
-                itertools_fn(*args)
-            except (TypeError, ValueError) as exc:
-                return x + 1, type(exc), str(exc)
-            return x, None, None
-
-        expected = fn(torch.zeros(1))
-        self.assertIsNotNone(expected[1])
-        actual = torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(1))
-        self.assertEqual(actual, expected)
 
     @parametrize(
         "bounds",
@@ -776,12 +485,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
         x = torch.tensor(98)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    def test_itertools_tee_zero_does_not_iterate(self):
-        def fn():
-            return itertools.tee(1, 0)
-
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
 
     def test_bin_oct_hex_index(self):
         # bin/oct/hex dispatch through __index__ (CPython PyNumber_ToBase).
@@ -925,36 +628,12 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         return -3
 
     @make_test
-    def test_itertools_combinations(a, b):
-        combs = []
-        for size in itertools.combinations((1, 2, 3, 4), 2):
-            combs.append(torch.ones(size))
-        return combs
-
-    def test_itertools_combinations_args(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(*args, **kwargs):
-            return list(itertools.combinations(*args, **kwargs))
-
-        self.assertRaises(Unsupported, fn)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], 1, 2)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], fake_arg=1)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], -1)
-
-    @make_test
     def test_itertools_combinations_various_iterators(a, b):
         itertools.combinations([a, b], 1)
         itertools.combinations(zip([1, 2], [3, 4]), 1)
         itertools.combinations(map(lambda x: x, [1, 2]), 1)
         itertools.combinations(filter(lambda x: True, [1, 2]), 1)
         return a
-
-    @make_test
-    def test_itertools_combinations_with_replacement(a, b):
-        combs = []
-        for size in itertools.combinations_with_replacement((1, 2, 3, 4), 2):
-            combs.append(torch.ones(size))
-        return combs
 
     if sys.version_info >= (3, 12):
 
@@ -964,29 +643,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             for size in itertools.batched((1, 2, 3, 4, 5), 2):
                 batches.append(torch.ones(size))
             return batches
-
-    @make_test
-    def test_itertools_pairwise(a):
-        pairs = []
-        for size in itertools.pairwise((1, 2, 3, 4)):
-            pairs.append(torch.ones(size))
-        return pairs
-
-    def test_itertools_compress(self):
-        def fn():
-            return itertools.compress("ABCDEF", [1, 0, 1, 0, 1, 1])
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertListEqual(list(opt_fn()), list(fn()))
-
-    def test_itertools_compress_tensors(self):
-        def fn():
-            return itertools.compress(
-                [torch.tensor([0]), torch.tensor([1]), torch.tensor([2])], [1, 0, 1]
-            )
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertListEqual(list(opt_fn()), list(fn()))
 
     @make_test
     def test_np_iinfo(a):
@@ -2143,15 +1799,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             return torch.ones(2, 2)
         return x.sin()
 
-    @make_test
-    def test_zip_longest(x):
-        list1 = [1, 2, 3]
-        list2 = ["a", "b"]
-        list3 = [True, False, True, False]
-        return torch.sin(x + 1), list(
-            itertools.zip_longest(list1, list2, list3, fillvalue=None)
-        )
-
     def test_torch_size_as_dict_key(self):
         def fn(x, cached):
             if x.shape not in cached:
@@ -2955,14 +2602,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
     @make_test
     def test_not_list(a):
         return not [a + 1]
-
-    @make_test
-    def test_islice_chain(a, b):
-        tmp1 = [a + 1, a + 2]
-        tmp2 = [a + 3, a + 4]
-        a, b = list(itertools.islice(itertools.chain(tmp1, tmp2), 1, 3))
-        c = next(itertools.islice(tmp1, 1, None))
-        return a - b / c
 
     @make_test
     def test_slice_eq(a, b):
