@@ -513,12 +513,11 @@ static PyTypeObject THPStreamType = {
     offsetof(THPStream, weakreflist), /* tp_weaklistoffset */
     nullptr, /* tp_iter */
     nullptr, /* tp_iternext */
-    // NOLINTNEXTLINE(*const-cast)
+    // NOLINTBEGIN(*const-cast)
     const_cast<PyMethodDef*>(std::data(THPStream_methods)), /* tp_methods */
-    // NOLINTNEXTLINE(*const-cast)
     const_cast<PyMemberDef*>(std::data(THPStream_members)), /* tp_members */
-    // NOLINTNEXTLINE(*const-cast)
     const_cast<PyGetSetDef*>(std::data(THPStream_properties)), /* tp_getset */
+    // NOLINTEND(*const-cast)
     nullptr, /* tp_base */
     nullptr, /* tp_dict */
     nullptr, /* tp_descr_get */
