@@ -199,7 +199,7 @@ class TuningProcess:
         autotuning_log.debug(
             "Started autotune subprocess %s. Visible devices: %s",
             os.getpid(),
-            os.environ.get(get_visible_devices_env_var()),
+            os.environ.get(_visible_device_env_var_maps.get(get_gpu_type(), "")),
         )
 
         def workloop():
