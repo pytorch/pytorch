@@ -165,7 +165,7 @@ void destroyCublasLtHandle(cublasLtHandle_t handle) {
 using CuBlasLtPoolType = DeviceThreadHandlePool<cublasLtHandle_t, createCublasLtHandle, destroyCublasLtHandle>;
 
 // ugly hack until hipblasSetWorkspace exists
-static hipblasStatus_t rocBLASStatusToHIPStatus(rocblas_status error) {
+hipblasStatus_t rocBLASStatusToHIPStatus(rocblas_status error) {
     switch(error) {
     case rocblas_status_size_unchanged:
     case rocblas_status_size_increased:
@@ -187,7 +187,7 @@ static hipblasStatus_t rocBLASStatusToHIPStatus(rocblas_status error) {
     TORCH_CHECK(false, "HIPBLAS_STATUS_INVALID_ENUM");
 }
 
-static hipblasStatus_t hipblasSetWorkspace_replacement(hipblasHandle_t handle, void* addr, size_t size) {
+hipblasStatus_t hipblasSetWorkspace_replacement(hipblasHandle_t handle, void* addr, size_t size) {
     return rocBLASStatusToHIPStatus(rocblas_set_workspace((rocblas_handle)handle, addr, size));
 }
 
