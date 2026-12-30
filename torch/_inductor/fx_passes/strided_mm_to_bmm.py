@@ -24,6 +24,7 @@ from torch._dynamo.utils import counters
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from .. import config
+from ..codegen.common import BackendFeature, has_backend_feature
 from ..lowering import fallbacks as lowering_fallbacks
 from ..pattern_matcher import (
     CallFunction,
@@ -34,7 +35,7 @@ from ..pattern_matcher import (
     PatternMatcherPass,
     register_graph_pattern,
 )
-from ..utils import _use_autotune_backend, is_view
+from ..utils import _use_autotune_backend, is_big_gpu, is_view
 
 
 aten = torch.ops.aten
@@ -71,26 +72,14 @@ _CUDA_COST_MODEL = _CostModel(
     addmm_bias_cost=ADDMM_BIAS_COST,
     allow_col_col=True,
 )
-# XPU default lowering dispatches to oneDNN aten.bmm / aten.baddbmm (BMG sweep):
-# - col-major A @ col-major B (e.g. F.linear on x.transpose(1, 2)) hits a 1.8x (bf16/fp16),
-#   2.6x (fp32 IEEE) or 6.5x (fp32 TF32) slower oneDNN kernel than row-major mm, so skip it;
-# - BMG's smaller LLC (18 MB) tightens the weight re-read break-even to M / R < 8;
-# - aten.baddbmm does not fuse a 1D bias post-op (broadcast write + beta=1 readback of [B, R, M]),
-#   costing a full 2.0 * R * M in HBM traffic.
-# TODO(XPU): Re-enable allow_col_col once oneDNN fixes the Xe2/BMG jit:gemm:any performance
-# regression for acb x cab -> abc batched matmul with broadcast weight (1.8x on bf16/fp16,
-# 6.8x on f32+tf32).
-# TODO(XPU): Lower addmm_bias_cost (or drop the bias penalty) once aten/src/ATen/native/mkldnn/
-# xpu/Blas.cpp integrates native oneDNN bias fusion in baddbmm_out (matching addmm_out).
+# XPU thresholds fitted on BMG (Xe2): oneDNN bmm regresses on col-major A @ col-major B and leaves
+# 1D baddbmm bias unfused, while Triton templates handle both natively.
 _XPU_DEFAULT_COST_MODEL = _CostModel(
     min_batch_rows=MIN_BATCH_ROWS,
     weight_reread_c=8,
     addmm_bias_cost=2.0,
     allow_col_col=False,
 )
-# Under max-autotune (with TRITON backend) or native_matmul, XPU lowers bf16/fp16 bmm/baddbmm
-# through Triton / XPU descriptor templates, which handle col-major A @ col-major B natively and
-# fuse the 1D bias in the epilogue.
 _XPU_TRITON_COST_MODEL = _CostModel(
     min_batch_rows=MIN_BATCH_ROWS,
     weight_reread_c=WEIGHT_REREAD_C,
@@ -99,12 +88,18 @@ _XPU_TRITON_COST_MODEL = _CostModel(
 )
 
 
-def _cost_model(device_type: str, dtype: torch.dtype) -> _CostModel:
-    if device_type == "xpu":
-        triton_bmm = config.triton.native_matmul or (
-            dtype in (torch.bfloat16, torch.float16)
-            and (config.max_autotune or config.max_autotune_gemm)
-            and _use_autotune_backend("TRITON")
+def _cost_model(device: torch.device, dtype: torch.dtype) -> _CostModel:
+    if device.type == "xpu":
+        has_triton = has_backend_feature(device, BackendFeature.TRITON_TEMPLATES)
+        triton_bmm = has_triton and (
+            config.triton.native_matmul
+            or (
+                dtype in (torch.bfloat16, torch.float16)
+                and (config.max_autotune or config.max_autotune_gemm)
+                and _use_autotune_backend("TRITON")
+                and not torch.are_deterministic_algorithms_enabled()
+                and is_big_gpu(device)
+            )
         )
         return _XPU_TRITON_COST_MODEL if triton_bmm else _XPU_DEFAULT_COST_MODEL
     return _CUDA_COST_MODEL
@@ -143,13 +138,13 @@ def should_rewrite(match: Match) -> bool:
     if split is None:
         return False
     R, a_col_major = split
-    model = _cost_model(device_type, clone_val.dtype)
+    model = _cost_model(clone_val.device, clone_val.dtype)
     if R < model.min_batch_rows:
         return False
     if not model.allow_col_col and a_col_major:
         known = statically_known_true
-        for gemm, _ in gemms:
-            ws0, ws1 = gemm.args[-1].meta["val"].stride()
+        for _, w, _ in gemms:
+            ws0, ws1 = w.meta["val"].stride()
             if known(ws0 == 1) and not known(ws1 == 1):
                 return False
     tf32 = get_interface_for_device(device_type).allow_tf32()
@@ -162,7 +157,7 @@ def should_rewrite(match: Match) -> bool:
     # Each GEMM is matched on its own, but the gate sums over all GEMMs on the copy, so a group is
     # rewritten all or nothing: once one passes, the rest see a smaller cost and pass too.
     cost = 0.0
-    for gemm, M in gemms:
+    for gemm, _, M in gemms:
         cost += 2 * K * M / model.weight_reread_c
         if gemm.target is aten.addmm.default:
             cost += model.addmm_bias_cost * R * M
@@ -223,8 +218,8 @@ def strided_addmm_to_baddbmm(match: Match, *, bias, src, w):
 
 def _gemms_on_copy(
     clone: torch.fx.Node, K: int
-) -> list[tuple[torch.fx.Node, int]] | None:
-    """(gemm, M) for each mm / addmm reading clone as its [P, K] activation; None if the copy has other uses."""
+) -> list[tuple[torch.fx.Node, torch.fx.Node, int]] | None:
+    """(gemm, w, M) for each mm / addmm reading clone as its [P, K] activation; None if the copy has other uses."""
     dtype = clone.meta["val"].dtype
     gemms = []
     for view in clone.users:
@@ -273,7 +268,7 @@ def _gemms_on_copy(
                     and (len(bshape) == 1 or known(bshape[0] == 1))
                 ):
                     return None
-            gemms.append((gemm, M))
+            gemms.append((gemm, w, M))
     return gemms
 
 

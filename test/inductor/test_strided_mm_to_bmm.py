@@ -1,4 +1,6 @@
 # Owner(s): ["module: inductor"]
+import contextlib
+import unittest
 from unittest import mock
 
 import torch
@@ -6,6 +8,7 @@ import torch._inductor.fx_passes.post_grad as post_grad
 import torch._inductor.fx_passes.strided_mm_to_bmm as strided_mm_to_bmm
 import torch.nn.functional as F
 from torch import nn
+from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._inductor import config
@@ -24,6 +27,10 @@ from torch.testing._internal.common_utils import (
     parametrize,
     subtest,
 )
+from torch.testing._internal.inductor_utils import IS_BIG_GPU
+
+
+_ORIG_COST_MODEL = strided_mm_to_bmm._cost_model
 
 
 B, N, D, M = 4, 40, 64, 24
@@ -245,6 +252,7 @@ class TestStridedMmToBmm(TestCase):
         self.assertIn(f"extern_kernels.{op}(", code)
         self.assertNotIn("extern_kernels.mm(", code)
 
+    @unittest.skipIf(not IS_BIG_GPU, "templates require a big GPU")
     @config.patch(max_autotune_gemm=True, max_autotune_gemm_backends="TRITON")
     @parametrize("dtype", [torch.bfloat16, torch.float16])
     def test_max_autotune_col_col_and_addmm(self, device, dtype):
@@ -256,7 +264,10 @@ class TestStridedMmToBmm(TestCase):
         def fn(x, w, b):
             return torch.addmm(b, x.transpose(1, 2).contiguous().view(-1, k), w.t())
 
-        code = self.check(fn, x, w, b, rewrites=1, dtype=dtype)
+        # Restore the real _cost_model so XPU exercises _XPU_TRITON_COST_MODEL end to end
+        # (at r = k = m = 64, _XPU_DEFAULT_COST_MODEL would reject both col-col and bias cost).
+        with mock.patch.object(strided_mm_to_bmm, "_cost_model", _ORIG_COST_MODEL):
+            code = self.check(fn, x, w, b, rewrites=1, dtype=dtype)
         self.assertIn("triton_tem_fused_baddbmm", code)
         self.assertNotIn("extern_kernels", code)
 
@@ -406,6 +417,7 @@ class TestStridedMmToBmm(TestCase):
 
         self.check(fn, x, w, b, w2, rewrites=2)
 
+    # XPU enables batch_linear_lhs by default, which fuses the two mms before this pass runs
     @config.patch(post_grad_fusion_options={})
     def test_two_linears_share_copy(self, device):
         x, w, _ = self.inputs(device)
@@ -469,10 +481,17 @@ class TestStridedMmToBmm(TestCase):
     def test_fp32_cuda_core_rows(self, device, tf32):
         # Without TF32 an fp32 site needs R to be a multiple of the 64-wide CUDA-core GEMM tile
         x, w, _ = self.inputs(device, d=96)
-        with (
-            tf32_on(self) if tf32 else tf32_off(),
-            torch.backends.mkldnn.flags(allow_tf32=tf32),
-        ):
+        mkldnn_ctx = (
+            torch.backends.mkldnn.flags(
+                enabled=None,
+                deterministic=None,
+                allow_tf32=tf32,
+                fp32_precision=None,
+            )
+            if torch.backends.mkldnn.allow_tf32 is not None
+            else contextlib.nullcontext()
+        )
+        with tf32_on(self) if tf32 else tf32_off(), mkldnn_ctx:
             self.check(token_linear, x, w, rewrites=int(tf32), tol=TOL[torch.float16])
 
     def test_views_alias_rewritten_storage(self, device):
@@ -506,7 +525,7 @@ class TestStridedMmToBmm(TestCase):
 class TestStridedMmToBmmGates(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    def _apply(self, fn, make_inputs, target_device="xpu", cfg=None):
+    def _apply(self, fn, make_inputs, target_device="xpu", cfg=None, big_gpu=True):
         counters.clear()
         with FakeTensorMode():
             args = make_inputs()
@@ -515,7 +534,10 @@ class TestStridedMmToBmmGates(TestCase):
         for n in gm.graph.nodes:
             if isinstance(n.meta.get("val"), torch.Tensor):
                 n.meta["val"].fake_device = torch.device(target_device)
-        with config.patch({"strided_mm_to_bmm": True, **(cfg or {})}):
+        with (
+            mock.patch.object(strided_mm_to_bmm, "is_big_gpu", return_value=big_gpu),
+            config.patch({"strided_mm_to_bmm": True, **(cfg or {})}),
+        ):
             strided_mm_to_bmm.patterns.apply(gm)
         return counters["inductor"]["strided_mm_to_bmm"]
 
@@ -613,6 +635,41 @@ class TestStridedMmToBmmGates(TestCase):
                 ),
                 name="max_autotune_aten_only_skips_col_col",
             ),
+            # Small XPUs (< 16 Xe cores) and deterministic mode do not use Triton GEMM templates
+            subtest(
+                (
+                    "col_col",
+                    torch.bfloat16,
+                    64,
+                    N,
+                    M,
+                    False,
+                    {
+                        "max_autotune_gemm": True,
+                        "max_autotune_gemm_backends": "TRITON",
+                        "_big_gpu": False,
+                    },
+                    0,
+                ),
+                name="max_autotune_small_gpu_skips_col_col",
+            ),
+            subtest(
+                (
+                    "col_col",
+                    torch.bfloat16,
+                    64,
+                    N,
+                    M,
+                    False,
+                    {
+                        "max_autotune_gemm": True,
+                        "max_autotune_gemm_backends": "TRITON",
+                        "_deterministic": True,
+                    },
+                    0,
+                ),
+                name="max_autotune_deterministic_skips_col_col",
+            ),
             # XPU descriptor BMM templates are bf16/fp16 only; fp32 col-col stays skipped
             subtest(
                 (
@@ -685,8 +742,24 @@ class TestStridedMmToBmmGates(TestCase):
                 b, x.transpose(1, 2).contiguous().view(-1, k), w.t()
             ),
         }
-        with torch.backends.mkldnn.flags(allow_tf32=tf32):
-            actual = self._apply(fns[kind], make_inputs, target_device="xpu", cfg=cfg)
+        cfg = dict(cfg)
+        big_gpu = cfg.pop("_big_gpu", True)
+        deterministic = cfg.pop("_deterministic", False)
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        torch.use_deterministic_algorithms(deterministic)
+        try:
+            with mock.patch.object(
+                get_interface_for_device("xpu"), "allow_tf32", return_value=tf32
+            ):
+                actual = self._apply(
+                    fns[kind],
+                    make_inputs,
+                    target_device="xpu",
+                    cfg=cfg,
+                    big_gpu=big_gpu,
+                )
+        finally:
+            torch.use_deterministic_algorithms(prev_det)
         self.assertEqual(actual, expected)
 
 
