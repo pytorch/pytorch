@@ -383,6 +383,7 @@ void CacheEntry::rebuildActiveCallbacks() {
       // `sampling_countdown_` to rebuild when it is time for this callback to
       // execute.
       sampling_countdown_ = std::min(sampling_countdown_, i.tries_left_);
+      continue;
     }
     active_callbacks_.needs_inputs_ |= i.callback_.needsInputs();
     active_callbacks_.needs_outputs_ |= i.callback_.needsOutputs();

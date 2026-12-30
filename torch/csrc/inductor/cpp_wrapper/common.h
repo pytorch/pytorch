@@ -96,10 +96,11 @@ using namespace torch::aot_inductor;
 //
 // Inductor-generated wrappers cannot always link the libtorch_python THP
 // symbols directly (notably in fbcode, where libtorch_python symbols are absent
-// from the executable's dynamic symbol table; see torch_c_dynamo_guards_init in
-// torch/csrc/dynamo/guards.cpp). Instead we resolve the corresponding
-// _torchinductor_* function pointers from the guards module at runtime, lazily
-// on first use, and expose typed torch_python_* wrappers around them.
+// from the executable's dynamic symbol table; see add_inductor_runtime_helpers
+// in torch/csrc/dynamo/inductor_runtime_helpers.cpp). Instead we resolve the
+// corresponding _torchinductor_* function pointers from the guards module at
+// runtime, lazily on first use, and expose typed torch_python_* wrappers around
+// them.
 
 // Forward-declared rather than including the heavy <ATen/Tensor.h>:
 // at::TensorBase is used below only in reference parameters and
