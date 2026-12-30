@@ -15084,6 +15084,9 @@ class TestConsistency(TestCaseMPS):
         # and CPU diverge by ~1e-5 like the rest of this list; complex64 outputs
         # of magnitude e^||A|| also need rtol rather than a tight atol.
         'matrix_exp',
+        # Jacobi rounding grows with n; the eigenvalue gradient at n = 97 is
+        # off by ~3e-5 on M4 Pro
+        'linalg.eigh', 'linalg.eigvalsh',
         'addbmm',
         # Accumulates sigmoid + log + weighted sum rounding; CPU and MPS
         # end up within ~3e-5 of fp64 but differ from each other by more
