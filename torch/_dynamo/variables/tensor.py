@@ -2219,7 +2219,7 @@ class TensorVariable(VariableTracker):
                 else:
                     return None
             elif (
-                isinstance(item, variables.BaseListVariable)
+                isinstance(item, (variables.ListVariable, variables.TupleVariable))
                 and type(item)
                 in (variables.ListVariable, variables.TupleVariable, SizeVariable)
                 and all(
