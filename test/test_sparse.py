@@ -808,6 +808,17 @@ class TestSparse(TestSparseBase):
         t = torch.sparse_coo_tensor(torch.zeros(1, 4096, dtype=torch.long), torch.ones(4096, dtype=dtype), (2,), device=device)
         self.assertEqual(t.coalesce()._values(), torch.tensor([4096], dtype=dtype, device=device))
 
+    @onlyAccelerator
+    @dtypes(torch.float32)
+    @dtypesIfMPS(torch.float16, torch.bfloat16, torch.complex32)
+    def test_dense_add_accumulates_in_float(self, device, dtype):
+        # Few indices per row, as index_add_ already upcasts when there are 16 or more
+        t = torch.sparse_coo_tensor(torch.zeros(1, 4096, dtype=torch.long), torch.ones(4096, dtype=dtype), (1024,), device=device)
+        expected = torch.zeros(1024, dtype=dtype, device=device)
+        expected[0] = 4096
+        self.assertEqual(t.to_dense(), expected)
+        self.assertEqual(torch.zeros_like(expected).add_(t, alpha=0.5), expected * 0.5)
+
     @dtypes(torch.float32)
     @expectedFailureMPS
     @skipIfCrossRef

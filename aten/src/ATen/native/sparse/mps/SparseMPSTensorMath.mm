@@ -2,6 +2,7 @@
 #include <ATen/native/SparseTensorUtils.h>
 #include <ATen/SparseCsrTensorUtils.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/OpMathType.h>
 #include <ATen/WrapDimUtilsMulti.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/LinearAlgebraUtils.h>
@@ -698,22 +699,25 @@ static Tensor& add_out_dense_sparse_mps(
   TORCH_CHECK(canCast(commonDtype, out.scalar_type()),
               "Can't convert result type ", commonDtype, " to output ", out.scalar_type());
 
+  // Duplicate indices are summed in an unspecified order, so round only once
+  const auto accDtype = sparse.is_coalesced() ? commonDtype : at::toOpMathType(commonDtype);
+
   Tensor r;
-  const bool need_separate_buffer = out.is_same(dense) || (out.scalar_type() != commonDtype);
+  const bool need_separate_buffer = out.is_same(dense) || (out.scalar_type() != accDtype);
   if (need_separate_buffer) {
-    r = at::empty(dense.sizes(), out.options().dtype(commonDtype));
+    r = at::empty(dense.sizes(), out.options().dtype(accDtype));
   } else {
     r = out;
     r.resize_as_(dense);
   }
 
-  Tensor dense_buffer = dense.to(commonDtype);
+  Tensor dense_buffer = dense.to(accDtype);
   if (!r.is_same(dense_buffer)) {
     r.copy_(dense_buffer);
   }
 
   Tensor indices = sparse._indices();
-  Tensor values  = sparse._values().to(commonDtype);
+  Tensor values  = sparse._values().to(accDtype);
   if (values.numel() == 0) {
     if (!out.is_same(r)) {
       out.resize_as_(dense);
