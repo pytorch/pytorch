@@ -329,7 +329,7 @@ static void check_single_result(
       !Py_IsNone(_original),
       "can't replace a None gradient with a non-None value");
 
-  if (!PyObject_IsInstance(_result, THPVariableClass)) {
+  if (!THPVariable_Check(_result)) {
     PyErr_Format(
         PyExc_TypeError,
         "expected Variable, but hook returned '%s'",
