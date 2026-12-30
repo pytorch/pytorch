@@ -34,14 +34,7 @@ from .graph_capture_wrappers import (
     fn_prepped_for_autograd,
     handle_effect_tokens_fn,
 )
-from .schemas import (
-    AOTConfig,
-    FxValue,
-    MutationType,
-    SubclassMeta,
-    TraceFn,
-    ViewAndMutationMeta,
-)
+from .schemas import AOTConfig, FxValue, SubclassMeta, TraceFn, ViewAndMutationMeta
 from .streams import (
     assign_backward_streams,
     assign_epilogue_copy_streams,
@@ -390,24 +383,11 @@ def aot_dispatch_base_graph(
                 mutated_buffers = True
             i += 1
         if mutated_buffers:
-            fw_metadata.mutated_inp_runtime_indices = [
-                idx
-                for idx, m in enumerate(fw_metadata.input_info)
-                if m.mutation_type == MutationType.MUTATED_OUT_GRAPH
-            ]
-            fw_metadata.num_mutated_inp_runtime_indices = len(
-                fw_metadata.mutated_inp_runtime_indices
-            )
-            fw_metadata.num_forward_returns = (
-                fw_metadata.num_mutated_inp_runtime_indices
-                + fw_metadata.num_outputs
-                + fw_metadata.num_intermediate_bases
-            )
-            fw_metadata.num_forward = (
-                fw_metadata.num_forward_returns + fw_metadata.num_outputs_rng_offset
-            )
+            fw_metadata._recompute_mutated_inp_counts()
 
         # We add nodes corresponding to buffer assignments as output nodes in the graph.
+        # Prepending in assigned_buffers iteration order matches existing export output
+        # ordering; keep desc and output_stack_traces aligned with output_node.args[0].
         add_nodes: list[torch.fx.Node] = []
         add_descs: list[InputMutationAOTOutput] = []
         output_node = list(fw_module.graph.nodes)[-1]
@@ -433,6 +413,14 @@ def aot_dispatch_base_graph(
                 output_node.meta["desc"] = [*add_descs, *old_desc]
             else:
                 output_node.meta.pop("desc", None)
+            old_traces = output_node.meta.get("output_stack_traces")
+            if isinstance(old_traces, list) and len(old_traces) == len(old_out_args):
+                output_node.meta["output_stack_traces"] = [
+                    *(n.meta.get("stack_trace") for n in add_nodes),
+                    *old_traces,
+                ]
+            else:
+                output_node.meta.pop("output_stack_traces", None)
 
     # As long as we opted to remove input mutations, then
     # there should be *NO* mutating ops in the graph at this point.

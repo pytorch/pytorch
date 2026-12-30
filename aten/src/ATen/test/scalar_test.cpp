@@ -177,6 +177,65 @@ TEST(TestScalar, TestEqual) {
   ASSERT_TRUE(Scalar(2).equal(2.0));
 }
 
+TEST(TestScalar, TestScalarTensorStatic) {
+  auto t_long = at::detail::scalar_tensor_static(int64_t{-42}, kLong, kCPU);
+  ASSERT_EQ(t_long.scalar_type(), kLong);
+  ASSERT_EQ(t_long.dim(), 0);
+  ASSERT_EQ(t_long.item<int64_t>(), -42);
+
+  auto t_double = at::detail::scalar_tensor_static(-0.0, kDouble, kCPU);
+  ASSERT_EQ(t_double.scalar_type(), kDouble);
+  ASSERT_TRUE(std::signbit(t_double.item<double>()));
+
+  auto t_nan = at::detail::scalar_tensor_static(
+      std::numeric_limits<double>::quiet_NaN(), kDouble, kCPU);
+  ASSERT_TRUE(std::isnan(t_nan.item<double>()));
+
+  auto t_bool = at::detail::scalar_tensor_static(true, kBool, kCPU);
+  ASSERT_EQ(t_bool.scalar_type(), kBool);
+  ASSERT_TRUE(t_bool.item<bool>());
+
+  // Check dtype conversion results across mismatched fast-path dtypes,
+  // unsigned 64-bit, complex, half, and the default dtype.
+  auto t_i2d = at::detail::scalar_tensor_static(int64_t{3}, kDouble, kCPU);
+  ASSERT_EQ(t_i2d.scalar_type(), kDouble);
+  ASSERT_DOUBLE_EQ(t_i2d.item<double>(), 3.0);
+
+  auto t_d2i = at::detail::scalar_tensor_static(2.5, kLong, kCPU);
+  ASSERT_EQ(t_d2i.scalar_type(), kLong);
+  ASSERT_EQ(t_d2i.item<int64_t>(), 2);
+
+  auto t_d2b = at::detail::scalar_tensor_static(2.5, kBool, kCPU);
+  ASSERT_EQ(t_d2b.scalar_type(), kBool);
+  ASSERT_TRUE(t_d2b.item<bool>());
+
+  auto t_default = at::detail::scalar_tensor_static(1.5, std::nullopt, kCPU);
+  ASSERT_EQ(t_default.scalar_type(), typeMetaToScalarType(get_default_dtype()));
+  ASSERT_DOUBLE_EQ(t_default.item<double>(), 1.5);
+
+  const uint64_t big_u64 = (uint64_t{1} << 63) + 7;
+  auto t_u64 = at::detail::scalar_tensor_static(Scalar(big_u64), kUInt64, kCPU);
+  ASSERT_EQ(t_u64.scalar_type(), kUInt64);
+  ASSERT_EQ(*t_u64.const_data_ptr<uint64_t>(), big_u64);
+
+  auto t_cplx = at::detail::scalar_tensor_static(
+      c10::complex<double>(1.5, -2.5), kComplexDouble, kCPU);
+  ASSERT_EQ(t_cplx.scalar_type(), kComplexDouble);
+  ASSERT_EQ(t_cplx.item<c10::complex<double>>(), c10::complex<double>(1.5, -2.5));
+
+  auto t_half = at::detail::scalar_tensor_static(3.25, kHalf, kCPU);
+  ASSERT_EQ(t_half.scalar_type(), kHalf);
+  ASSERT_FLOAT_EQ(static_cast<float>(t_half.item<at::Half>()), 3.25f);
+
+  // Smoke check that InferenceMode TLS still marks the allocated tensor.
+  {
+    c10::InferenceMode guard;
+    auto t_inf = at::detail::scalar_tensor_static(int64_t{7}, kLong, kCPU);
+    ASSERT_TRUE(t_inf.is_inference());
+    ASSERT_EQ(t_inf.item<int64_t>(), 7);
+  }
+}
+
 TEST(TestScalar, TestFormatting) {
   auto format = [] (Scalar a) {
     std::ostringstream str;
