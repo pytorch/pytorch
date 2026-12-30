@@ -59,7 +59,8 @@ class ComptimeTests(torch._dynamo.test_case.TestCase):
         f(torch.randn(2))
         self.assertEqual(cnt.frame_count, 1)
         self.assertExpectedInline(
-            FILE.getvalue().strip(),
+            # The set's repr depends on the process hash seed.
+            FILE.getvalue().strip().replace(repr({"a", "b"}), "<set repr>"),
             """\
 Tensor(shape=(s77,), dtype=torch.float32)
 2
@@ -70,7 +71,7 @@ range(1, 3)
 Employee(name='foo', id=2)
 [1, 2]
 set()
-{'a', 'b'}
+<set repr>
 s77""",
         )
 
