@@ -292,7 +292,8 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
   if (globalContext().deterministicAlgorithms()) {
     torch::List<std::optional<Tensor>> indices;
     indices.resize(dim + 1);
-    indices.set(dim, index.to(at::kLong));
+    // index_put_ drops the indexed dim for a 0-dim index
+    indices.set(dim, index.reshape(-1));
     result.index_put_(indices, source, /*accumulate=*/false);
     return;
   }

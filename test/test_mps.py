@@ -8540,6 +8540,15 @@ for dtype, tol in {tols}.items():
         for args in test_cases:
             helper(*args)
 
+    def test_index_copy_deterministic_scalar_index(self):
+        for dim, source_shape in ((0, (1, 4)), (1, (3, 1))):
+            source = torch.randn(source_shape)
+            x_cpu, x_mps = torch.zeros(3, 4), torch.zeros(3, 4, device="mps")
+            with DeterministicGuard(True):
+                x_cpu.index_copy_(dim, torch.tensor(1), source)
+                x_mps.index_copy_(dim, torch.tensor(1, device="mps"), source.to("mps"))
+            self.assertEqual(x_mps, x_cpu)
+
     def test_index_select_scalar(self):
         def helper(value, dim, index, idx_dtype=torch.int32):
             cpu_x = torch.tensor(value, device='cpu', dtype=torch.float, requires_grad=False)
