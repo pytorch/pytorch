@@ -20,6 +20,7 @@ try:
         test_functions,
         test_functions_math,
         test_functions_partial,
+        test_functions_wrappers,
         test_global,
         test_guards,
         test_hooks,
@@ -54,6 +55,7 @@ except ImportError:
     import test_functions
     import test_functions_math
     import test_functions_partial
+    import test_functions_wrappers
     import test_global
     import test_guards
     import test_hooks
@@ -116,6 +118,7 @@ tests = [
     test_functions.DefaultsTests,
     test_functions_math.FunctionMathTests,
     test_functions_partial.FunctionPartialTests,
+    test_functions_wrappers.FunctionWrapperTests,
     test_global.TestGlobals,
     test_guards.GuardTests,
     test_hooks.HooksTests,
