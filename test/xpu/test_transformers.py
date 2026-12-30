@@ -1,5 +1,6 @@
 # Owner(s): ["module: intel"]
 
+import contextlib
 from collections import namedtuple
 
 import torch
@@ -11,6 +12,17 @@ from torch.testing._internal.common_utils import parametrize, run_tests
 
 
 Tolerances = namedtuple("Tolerances", ["atol", "rtol"])
+
+
+@contextlib.contextmanager
+def _use_deterministic_algorithms(mode: bool, warn_only: bool = False):
+    prev_mode = torch.are_deterministic_algorithms_enabled()
+    prev_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(mode, warn_only=warn_only)
+        yield
+    finally:
+        torch.use_deterministic_algorithms(prev_mode, warn_only=prev_warn_only)
 
 
 class TestSDPAXpuOnly(NNTestCase):
@@ -317,6 +329,128 @@ class TestSDPAXpuOnly(NNTestCase):
         self.assertEqual(k_cow, k_copy)
         self.assertEqual(v_cow, v_copy)
         self.assertEqual(mask_cow, mask_copy)
+
+    @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+    @parametrize("warn_only", [True, False])
+    def test_onednn_attention_deterministic_choice(self, device, dtype, warn_only):
+        shape = (1, 4, 64, 64)
+        q = torch.randn(shape, device=device, dtype=dtype)
+        k = torch.randn(shape, device=device, dtype=dtype)
+        v = torch.randn(shape, device=device, dtype=dtype)
+
+        with _use_deterministic_algorithms(True, warn_only=warn_only):
+            with sdpa_kernel(backends=[SDPBackend.OVERRIDEABLE, SDPBackend.MATH]):
+                self.assertEqual(
+                    torch._fused_sdp_choice(q, k, v),
+                    SDPBackend.OVERRIDEABLE.value,
+                )
+
+        with torch.backends.mkldnn.flags(deterministic=True):
+            with sdpa_kernel(backends=[SDPBackend.OVERRIDEABLE, SDPBackend.MATH]):
+                self.assertEqual(
+                    torch._fused_sdp_choice(q, k, v),
+                    SDPBackend.OVERRIDEABLE.value,
+                )
+
+    @parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+    @parametrize("is_causal", [False, True])
+    def test_onednn_attention_determinism(self, device, dtype, is_causal):
+        tol = Tolerances(1e-4, 1e-4)
+        if dtype is torch.float16:
+            tol = Tolerances(1e-2, 1e-2)
+        elif dtype is torch.bfloat16:
+            tol = Tolerances(5e-2, 5e-2)
+
+        torch.manual_seed(0)
+        shape = (1, 2, 1024, 64)
+        q = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+        grad_out = torch.randn(shape, device=device, dtype=dtype)
+
+        with sdpa_kernel(backends=[SDPBackend.OVERRIDEABLE]), _use_deterministic_algorithms(
+            True, warn_only=False
+        ):
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+            grads = torch.autograd.grad(out, (q, k, v), grad_out)
+            for _ in range(3):
+                out_repeat = F.scaled_dot_product_attention(
+                    q, k, v, is_causal=is_causal
+                )
+                grads_repeat = torch.autograd.grad(out_repeat, (q, k, v), grad_out)
+                self.assertEqual(out_repeat, out, atol=0, rtol=0)
+                self.assertEqual(grads_repeat, grads, atol=0, rtol=0)
+
+        q_ref = q.detach().float().requires_grad_(True)
+        k_ref = k.detach().float().requires_grad_(True)
+        v_ref = v.detach().float().requires_grad_(True)
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            out_ref = F.scaled_dot_product_attention(
+                q_ref, k_ref, v_ref, is_causal=is_causal
+            )
+            grads_ref = torch.autograd.grad(
+                out_ref, (q_ref, k_ref, v_ref), grad_out.float()
+            )
+        self.assertEqual(out.float(), out_ref, atol=tol.atol, rtol=tol.rtol)
+        for actual, expected in zip(grads, grads_ref):
+            self.assertEqual(actual.float(), expected, atol=tol.atol, rtol=tol.rtol)
+
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_onednn_attention_deterministic_gqa_and_mask(self, device, dtype):
+        tol = Tolerances(1e-2, 1e-2)
+        if dtype is torch.bfloat16:
+            tol = Tolerances(5e-2, 5e-2)
+
+        torch.manual_seed(0)
+        batch, num_heads, num_kv_heads, seq_len, head_dim = 2, 8, 2, 128, 64
+        q = torch.randn(
+            batch, num_heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True
+        )
+        k = torch.randn(
+            batch, num_kv_heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True
+        )
+        v = torch.randn(
+            batch, num_kv_heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True
+        )
+        attn_mask = torch.randn(
+            batch, 1, seq_len, seq_len, device=device, dtype=dtype
+        )
+        grad_out = torch.randn(
+            batch, num_heads, seq_len, head_dim, device=device, dtype=dtype
+        )
+
+        with sdpa_kernel(backends=[SDPBackend.OVERRIDEABLE]), _use_deterministic_algorithms(
+            True, warn_only=False
+        ):
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, enable_gqa=True
+            )
+            grads = torch.autograd.grad(out, (q, k, v), grad_out)
+            for _ in range(3):
+                out_repeat = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=attn_mask, enable_gqa=True
+                )
+                grads_repeat = torch.autograd.grad(out_repeat, (q, k, v), grad_out)
+                self.assertEqual(out_repeat, out, atol=0, rtol=0)
+                self.assertEqual(grads_repeat, grads, atol=0, rtol=0)
+
+        q_ref = q.detach().float().requires_grad_(True)
+        k_ref = k.detach().float().requires_grad_(True)
+        v_ref = v.detach().float().requires_grad_(True)
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            out_ref = F.scaled_dot_product_attention(
+                q_ref,
+                k_ref,
+                v_ref,
+                attn_mask=attn_mask.float(),
+                enable_gqa=True,
+            )
+            grads_ref = torch.autograd.grad(
+                out_ref, (q_ref, k_ref, v_ref), grad_out.float()
+            )
+        self.assertEqual(out.float(), out_ref, atol=tol.atol, rtol=tol.rtol)
+        for actual, expected in zip(grads, grads_ref):
+            self.assertEqual(actual.float(), expected, atol=tol.atol, rtol=tol.rtol)
 
 
 instantiate_device_type_tests(

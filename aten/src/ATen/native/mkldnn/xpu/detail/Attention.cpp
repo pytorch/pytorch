@@ -26,6 +26,26 @@ inline data_type to_logical_tensor_data_type(c10::ScalarType scalar_type) {
                                                  : data_type::undef;
 }
 
+void execute_with_scratchpad(
+    const dnnl::graph::compiled_partition& compiled_partition,
+    dnnl::engine& eng,
+    dnnl::stream& strm,
+    const std::vector<dnnl::graph::tensor>& inputs,
+    const std::vector<dnnl::graph::tensor>& outputs,
+    const at::TensorOptions& options) {
+  auto scratchpad_lt = compiled_partition.get_scratchpad_logical_tensor();
+  const size_t scratchpad_size = scratchpad_lt.get_mem_size();
+  at::Tensor scratchpad_tensor;
+  dnnl::graph::tensor scratchpad_ts;
+  if (scratchpad_size > 0) {
+    scratchpad_tensor = at::empty(
+        {static_cast<int64_t>(scratchpad_size)}, options.dtype(at::kByte));
+    scratchpad_ts = dnnl::graph::tensor(
+        scratchpad_lt, eng, scratchpad_tensor.mutable_data_ptr());
+  }
+  compiled_partition.execute(strm, inputs, outputs, scratchpad_ts);
+}
+
 namespace sdpa_forward {
 
 struct SDPALogicalParams {
@@ -59,6 +79,7 @@ struct SDPALogicalParams {
   bool is_causal;
   bool compute_logsumexp;
   bool enable_dropout;
+  bool deterministic;
 
   SDPALogicalParams(
       const at::Tensor& query_,
@@ -76,10 +97,12 @@ struct SDPALogicalParams {
       int head_dim_v,
       bool is_causal_,
       bool compute_logsumexp_,
-      bool enable_dropout_)
+      bool enable_dropout_,
+      bool deterministic_)
       : is_causal(is_causal_),
         compute_logsumexp(compute_logsumexp_),
-        enable_dropout(enable_dropout_) {
+        enable_dropout(enable_dropout_),
+        deterministic(deterministic_) {
     const data_type dtype = to_logical_tensor_data_type(query_.scalar_type());
     TORCH_INTERNAL_ASSERT(
         (dtype != data_type::undef),
@@ -370,6 +393,9 @@ partition create_sdpa_graph_partition(const SDPALogicalParams& params) {
 
   constexpr auto ekind = dnnl::engine::kind::gpu;
   dnnl::graph::graph g(ekind);
+  if (params.deterministic) {
+    g.set_deterministic(true);
+  }
   g.add_op(matmul_qk);
   g.add_op(scale_mul);
   if (mask_add.has_value()) {
@@ -423,6 +449,8 @@ partition& find_or_create_graph_partition(const SDPALogicalParams& params) {
   patternID.set(pos++, params.compute_logsumexp);
   // enable_dropout
   patternID.set(pos++, params.enable_dropout);
+  // deterministic
+  patternID.set(pos++, params.deterministic);
 
   auto partition_ = cache.find_partition(patternID);
   if (!partition_.has_value()) {
@@ -476,6 +504,7 @@ struct SDPABackwardLogicalParams {
   bool is_causal;
   bool is_gqa;
   bool enable_dropout;
+  bool deterministic;
 
   SDPABackwardLogicalParams(
       const at::Tensor& grad_out_,
@@ -496,10 +525,12 @@ struct SDPABackwardLogicalParams {
       int head_dim_qk,
       int head_dim_v,
       bool is_causal_,
-      bool enable_dropout_)
+      bool enable_dropout_,
+      bool deterministic_)
       : is_causal(is_causal_),
         is_gqa(num_head_q != num_head_kv),
-        enable_dropout(enable_dropout_) {
+        enable_dropout(enable_dropout_),
+        deterministic(deterministic_) {
     const data_type dtype = to_logical_tensor_data_type(query_.scalar_type());
     TORCH_INTERNAL_ASSERT(
         (dtype != data_type::undef),
@@ -920,6 +951,9 @@ partition create_sdpa_backward_graph_partition(
 
   constexpr auto ekind = dnnl::engine::kind::gpu;
   dnnl::graph::graph g(ekind);
+  if (params.deterministic) {
+    g.set_deterministic(true);
+  }
   g.add_op(matmul_qk);
   g.add_op(scale_mul);
   if (mask_add.has_value()) {
@@ -989,6 +1023,7 @@ partition& find_or_create_backward_graph_partition(
   patternID.set(pos++, params.is_causal);
   patternID.set(pos++, params.is_gqa);
   patternID.set(pos++, params.enable_dropout);
+  patternID.set(pos++, params.deterministic);
 
   auto partition_ = cache.find_partition(patternID);
   if (!partition_.has_value()) {
@@ -1038,7 +1073,8 @@ void sdpa(
     const Tensor& logsumexp,
     float dropout_probability,
     const Tensor& philox_seed,
-    const Tensor& philox_offset) {
+    const Tensor& philox_offset,
+    bool deterministic) {
   auto& eng = GpuEngineManager::Instance().get_engine();
   auto& strm = GpuStreamManager::Instance().get_stream();
 
@@ -1091,7 +1127,8 @@ void sdpa(
       head_dim_v,
       is_causal,
       compute_logsumexp,
-      enable_dropout);
+      enable_dropout,
+      deterministic);
   auto& partition =
       sdpa_forward::find_or_create_graph_partition(logical_params);
   l_inputs = logical_params.get_input();
@@ -1136,7 +1173,8 @@ void sdpa(
   ADD_INPUT(value_aligned);
 #undef ADD_INPUT
 
-  compiled_partition->execute(strm, inputs, outputs);
+  execute_with_scratchpad(
+      *compiled_partition, eng, strm, inputs, outputs, query_aligned.options());
 }
 
 void sdpa_backward(
@@ -1161,7 +1199,8 @@ void sdpa_backward(
     Tensor& grad_value,
     float dropout_probability,
     const Tensor& philox_seed,
-    const Tensor& philox_offset) {
+    const Tensor& philox_offset,
+    bool deterministic) {
   auto& eng = GpuEngineManager::Instance().get_engine();
   auto& strm = GpuStreamManager::Instance().get_stream();
 
@@ -1230,7 +1269,8 @@ void sdpa_backward(
       head_dim_qk,
       head_dim_v,
       is_causal,
-      enable_dropout);
+      enable_dropout,
+      deterministic);
   auto& partition =
       sdpa_backward::find_or_create_backward_graph_partition(logical_params);
   l_inputs = logical_params.get_input();
@@ -1277,6 +1317,7 @@ void sdpa_backward(
   }
 #undef ADD_INPUT
 
-  compiled_partition->execute(strm, inputs, outputs);
+  execute_with_scratchpad(
+      *compiled_partition, eng, strm, inputs, outputs, query_aligned.options());
 }
 } // namespace at::native::onednn
