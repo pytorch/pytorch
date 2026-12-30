@@ -733,8 +733,22 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         _, actual = self.assert_fallback(fn, torch.ones(1), partial(dict, **{key: 1}))
         self.assertIs(actual, key)
 
+    @parametrize("via_partial", [False, True])
+    def test_unrelated_keywords(self, via_partial):
+        def fn(x, cfg):
+            norm = torch.nn.functional.layer_norm
+            if via_partial:
+                y = partial(norm, weight=cfg["weight"])(x, (3,))
+            else:
+                y = norm(x, (3,), **cfg)
+            return frozendict(weight=y)["weight"] + 1
+
+        args = torch.randn(3), {"weight": torch.randn(3)}
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+
     @parametrize("factory", ["direct", "call", "partial", "wrapped"])
-    def test_duplicate_proxy_keyword(self, factory):
+    def test_expanded_proxy_keyword_fallback(self, factory):
         make = {
             "direct": frozendict,
             "call": frozendict.__call__,
@@ -749,7 +763,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 return x - 1
 
         x = torch.ones(1)
-        self.assert_fallback(fn, x, dict(a=x))
+        reason = (
+            "partial of frozendict"
+            if factory in ("partial", "wrapped")
+            else "keyword names without a runtime key source"
+        )
+        self.assert_fallback(fn, x, dict(a=x), reason=reason)
 
     @parametrize_mapping_type
     def test_lazy_member_alias(self, mapping_type):
@@ -1019,25 +1038,18 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(a, [2])
 
     @parametrize(
-        "op",
+        "op,reason",
         [
-            hash,
-            repr,
-            set,
-            frozenset,
-            subtest(lambda d: tuple(reversed(d)), name="reversed"),
+            subtest((hash, "hash"), name="hash"),
+            subtest((repr, "repr"), name="repr"),
+            subtest((set, "set operation on a frozendict"), name="set"),
+            subtest((frozenset, "set operation on a frozendict"), name="frozenset"),
+            subtest((lambda d: tuple(reversed(d)), "__reversed__"), name="reversed"),
         ],
-        name_fn=lambda op: op.__name__,
     )
     @parametrize_mapping_type
-    def test_unsupported_operations(self, mapping_type, op):
+    def test_unsupported_operations(self, mapping_type, op, reason):
         d = mapping_type(a=torch.ones(2), b=2)
-        reason = {
-            hash: "hash",
-            repr: "repr",
-            set: "set operation on a frozendict",
-            frozenset: "set operation on a frozendict",
-        }.get(op, "__reversed__")
         self.assert_fallback(
             lambda x, d: (x + 1, op(frozendict(d))), torch.ones(1), d, reason=reason
         )
