@@ -2488,6 +2488,42 @@ class GraphModule(torch.nn.Module):
 """,
             )
 
+    def test_bwd_partitioning_extra_fw(self):
+        # The output of the second call does not require grad, so autograd
+        # never runs its backward. Its forward has no bw HOP of its own, but
+        # must call the partitioned forward subgraph like the first call.
+        @nested_compile_region
+        def gn(x, y):
+            return torch.sin(x) * torch.cos(y)
+
+        def fn(x, y):
+            a = gn(x, y)
+            return a, gn(a, y).detach()
+
+        backend = AotEagerAndRecordGraphs()
+        x = torch.randn(8, 8, requires_grad=True)
+        y = torch.randn(8, 8, requires_grad=True)
+        x_clone = x.detach().clone().requires_grad_(True)
+        y_clone = y.detach().clone().requires_grad_(True)
+
+        ref = fn(x, y)
+        res = torch.compile(fn, backend=backend, fullgraph=True)(x_clone, y_clone)
+        ref[0].sum().backward()
+        res[0].sum().backward()
+
+        self.assertEqual(ref, res)
+        self.assertEqual(x.grad, x_clone.grad)
+        self.assertEqual(y.grad, y_clone.grad)
+
+        fw_graph = backend.fw_graphs[0].graph
+        hops = fw_graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.invoke_subgraph
+        )
+        self.assertEqual(
+            [hop.args[1] for hop in hops],
+            ["partitioned_fw_subgraph_0_0", "partitioned_fw_subgraph_0_0"],
+        )
+
     def test_const_tensor(self):
         @nested_compile_region
         def gn(x):
