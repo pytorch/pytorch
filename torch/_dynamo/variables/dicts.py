@@ -1910,7 +1910,7 @@ if torch._has_frozendict:
                     cls.unsupported("frozendict iterable")
                 if not isinstance(other, FrozenDictVariable):
                     cls.check_key_sources(tx, items)
-            if any(id(name) in tx.output.untracked_keyword_ids for name in kwargs):
+            if kwargs and kwargs is not tx.literal_kwargs:
                 cls.unsupported("keyword names without a runtime key source")
             for name, value in kwargs.items():
                 items[HashableTracker(ConstantVariable.create(name))] = value
