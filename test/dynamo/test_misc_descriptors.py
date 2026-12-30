@@ -1,6 +1,5 @@
 # Owner(s): ["module: dynamo"]
 import collections
-import collections.abc
 
 import torch
 import torch._dynamo.testing
