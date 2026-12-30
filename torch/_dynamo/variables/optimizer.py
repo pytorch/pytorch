@@ -23,7 +23,7 @@ optimizer-specific optimizations and safety guarantees.
 import logging
 import weakref
 from collections.abc import Iterable
-from typing import Any, cast, TYPE_CHECKING
+from typing import Any, cast, NoReturn, TYPE_CHECKING
 
 import torch
 from torch._dynamo.variables.tensor import TensorVariable
@@ -237,7 +237,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 arg for arg in args if isinstance(arg, dict) and "params" in arg
             ] or groups
 
-        def graph_break(reason: str, hint: str) -> None:
+        def graph_break(reason: str, hint: str) -> NoReturn:
             unimplemented(
                 gb_type="optimizer: cannot safely initialize parameter groups or state",
                 context=f"optimizer: {type(self.value).__name__}",
@@ -290,6 +290,11 @@ class OptimizerVariable(UserDefinedObjectVariable):
                             if type(key) is str
                             else "a tensor option"
                         )
+                        if self._tracked_state_in_eager_init:
+                            graph_break(
+                                f"Dynamo cannot rule out a write to {option} between parameter groups.",
+                                "Move updates outside the compiled function. If groups can be updated independently, give each its own tensor.",
+                            )
                         graph_break(
                             f"An earlier operation used {option} or an alias. Before the first group initializes, even a read requires a graph break.",
                             "Move operations on this tensor outside the compiled function, or move reads after step() if you don't need the earlier value.",

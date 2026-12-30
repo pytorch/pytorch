@@ -457,9 +457,9 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         def fn():
             opt._init_group(opt.param_groups[0], [], [], [], [], [])
             if write_lr:
-                torch.mul(other, other, out=lr)
+                torch.ops.aten.mul.out(other, other, out=lr)
             else:
-                other.div_(other=lr)
+                torch.ops.aten.div_.Tensor(other, other=lr)
             step(opt)
 
         with torch.no_grad():
@@ -510,11 +510,12 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         p = Parameter(torch.ones(2))
         p.grad = torch.ones_like(p)
         lr = torch.tensor([0.125])
-        opt = torch.optim.Rprop([p], lr=lr, foreach=False)
+        opt = torch.optim.Rprop([{"params": []}, {"params": [p]}], lr=lr, foreach=False)
         step = opt.step.__wrapped__.__wrapped__
 
         @torch.compile(backend="eager")
         def fn(x):
+            opt._init_group(opt.param_groups[0], [], [], [], [], [])
             torch.ops.aten.instance_norm.default(
                 x,
                 None,
@@ -536,14 +537,15 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         p = Parameter(torch.ones(2))
         p.grad = torch.ones_like(p)
         lr = torch.tensor(0.125)
-        opt = torch.optim.Rprop([p], lr=lr, foreach=False)
+        opt = torch.optim.Rprop([{"params": []}, {"params": [p]}], lr=lr, foreach=False)
         step = opt.step.__wrapped__.__wrapped__
         counter = torch._dynamo.testing.CompileCounter()
 
         @torch.compile(backend=counter)
         def fn():
+            opt._init_group(opt.param_groups[0], [], [], [], [], [])
             # The schema doesn't say that this result can alias lr.
-            view = torch.ops.aten.atleast_1d.default(lr)
+            view = torch.ops.aten._unsafe_view.default(lr, [1])
             torch._foreach_mul_([view], 2.0)
             step(opt)
 
