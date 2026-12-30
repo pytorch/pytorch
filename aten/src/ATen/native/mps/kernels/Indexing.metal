@@ -254,7 +254,7 @@ kernel void index_put_offsets(
     constant int64_t* index_strides,
     constant uint4& ndim_nindices_numel,
     device ErrorMessages* error_buffer,
-    device int64_t* offsets,
+    device int64_t* offsets, // bound by explicit index 11 on the host
     uint thread_index [[thread_position_in_grid]]) {
   const auto offs = index_get_offsets(
       sizes,
@@ -275,7 +275,7 @@ kernel void index_put_offsets(
   offsets[thread_index] = error ? -1 : int64_t(output_offs);
 }
 
-template <typename T, bool one_dimensional>
+template <typename T>
 kernel void index_put_accumulate_grouped(
     device T* output,
     device const char* input,
@@ -290,6 +290,8 @@ kernel void index_put_accumulate_grouped(
     return;
   }
   // Each group is serial, so the largest group limits parallelism.
+  // Accumulate in the storage type, so half/bfloat round on every add like CPU
+  // (CUDA accumulates in opmath instead).
   T result = output[offset / sizeof(T)];
   uint i = thread_index;
   constexpr uint batch_size = 8;
@@ -299,11 +301,9 @@ kernel void index_put_accumulate_grouped(
     T values[batch_size];
 #pragma unroll
     for (uint j = 0; j < batch_size; ++j) {
-      const auto input_offs = one_dimensional
-          ? int(order[i + j]) * int(input_strides[0])
-          : offsets_from_thread_index(
-                int(order[i + j]), sizes, ndim_numel.x, input_strides)[0];
-      values[j] = *reinterpret_cast<device const T*>(input + input_offs);
+      const auto input_offs = offsets_from_thread_index(
+          int(order[i + j]), sizes, ndim_numel.x, input_strides)[0];
+      values[j] = val_at_offs<T>(input, input_offs);
     }
 #pragma unroll
     for (uint j = 0; j < batch_size; ++j) {
@@ -311,19 +311,16 @@ kernel void index_put_accumulate_grouped(
     }
   }
   for (; i < ndim_numel.y && offsets[i] == offset; ++i) {
-    const auto input_offs = one_dimensional
-        ? int(order[i]) * int(input_strides[0])
-        : offsets_from_thread_index(
-              int(order[i]), sizes, ndim_numel.x, input_strides)[0];
-    const auto value = *reinterpret_cast<device const T*>(input + input_offs);
-    result += value;
+    const auto input_offs = offsets_from_thread_index(
+        int(order[i]), sizes, ndim_numel.x, input_strides)[0];
+    result += val_at_offs<T>(input, input_offs);
   }
   output[offset / sizeof(T)] = result;
 }
 
-#define REGISTER_INDEX_ACCUMULATE_GROUPED(SUFFIX, DTYPE, ONE_DIMENSIONAL)     \
+#define REGISTER_INDEX_ACCUMULATE_GROUPED(SUFFIX, DTYPE)                      \
   template [[host_name("index_put_accumulate_grouped_" #SUFFIX)]] kernel void \
-  index_put_accumulate_grouped<DTYPE, ONE_DIMENSIONAL>(                       \
+  index_put_accumulate_grouped<DTYPE>(                                        \
       device DTYPE*,                                                          \
       device const char*,                                                     \
       device const int64_t*,                                                  \
@@ -333,16 +330,11 @@ kernel void index_put_accumulate_grouped(
       constant uint2&,                                                        \
       uint thread_index [[thread_position_in_grid]])
 
-REGISTER_INDEX_ACCUMULATE_GROUPED(float, float, false);
-REGISTER_INDEX_ACCUMULATE_GROUPED(half, half, false);
-REGISTER_INDEX_ACCUMULATE_GROUPED(bfloat, bfloat, false);
-REGISTER_INDEX_ACCUMULATE_GROUPED(float2, float2, false);
-REGISTER_INDEX_ACCUMULATE_GROUPED(half2, half2, false);
-REGISTER_INDEX_ACCUMULATE_GROUPED(float_1d, float, true);
-REGISTER_INDEX_ACCUMULATE_GROUPED(half_1d, half, true);
-REGISTER_INDEX_ACCUMULATE_GROUPED(bfloat_1d, bfloat, true);
-REGISTER_INDEX_ACCUMULATE_GROUPED(float2_1d, float2, true);
-REGISTER_INDEX_ACCUMULATE_GROUPED(half2_1d, half2, true);
+REGISTER_INDEX_ACCUMULATE_GROUPED(float, float);
+REGISTER_INDEX_ACCUMULATE_GROUPED(half, half);
+REGISTER_INDEX_ACCUMULATE_GROUPED(bfloat, bfloat);
+REGISTER_INDEX_ACCUMULATE_GROUPED(float2, float2);
+REGISTER_INDEX_ACCUMULATE_GROUPED(half2, half2);
 
 #define REGISTER_INDEX_OP(OP_NAME, SUFFIX, DTYPE)                   \
   template [[host_name("index_" #OP_NAME "_" #SUFFIX)]] kernel void \

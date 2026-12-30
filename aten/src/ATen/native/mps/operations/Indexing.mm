@@ -145,6 +145,7 @@ static void dispatch_index_kernel(TensorIteratorBase& iter,
                    ndim_nindiees,
                    mpsStream->getErrorBuffer());
     if (offsets.defined()) {
+      // Slot right after error_buffer in the index_put_offsets kernel
       mtl_setArgs<11>(computeEncoder, offsets);
     }
     mtl_dispatch1DJob(computeEncoder, indexSelectPSO, serial ? 1 : iter.numel());
@@ -173,9 +174,8 @@ static void index_put_accumulate_deterministic(TensorIterator& iter, IntArrayRef
   auto stream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     auto encoder = stream->commandEncoder();
-    auto pso = lib.getPipelineStateForFunc(fmt::format("index_put_accumulate_grouped_{}{}",
-                                                       scalarToMetalTypeString(iter.tensor_base(0)),
-                                                       iter.ndim() == 1 ? "_1d" : ""));
+    auto pso = lib.getPipelineStateForFunc(
+        fmt::format("index_put_accumulate_grouped_{}", scalarToMetalTypeString(iter.tensor_base(0))));
     [encoder setComputePipelineState:pso];
     bind_iter_tensors(encoder, iter, 2);
     const std::array<uint32_t, 2> ndim_numel = {static_cast<uint32_t>(iter.ndim()),
