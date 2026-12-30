@@ -32,6 +32,15 @@ def scm_root() -> str:
 
 PYTORCH_ROOT = scm_root()
 
+# clang-tidy is single threaded, so spare workers run these groups of checks
+# separately. Checks that match no group run in every shard and are deduplicated.
+CHECK_SHARDS: list[list[str]] = [
+    ["clang-analyzer-*"],
+    ["bugprone-*"],
+    ["cppcoreguidelines-*", "misc-*"],
+    ["modernize-*", "performance-*", "readability-*"],
+]
+
 
 def _default_num_workers() -> int | None:
     # clang-tidy is memory hungry, so respect MAX_JOBS to cap parallelism.
@@ -157,6 +166,7 @@ def check_file(
     binary: str,
     build_dir: Path,
     std: str | None,
+    excluded_checks: list[str],
 ) -> list[LintMessage]:
     # Explicitly pass include path for linters that only check headers.
     # build/aten/src covers generated <ATen/...> headers (Functions.h etc.).
@@ -172,6 +182,9 @@ def check_file(
         *build_include_args,
         filename,
     ]
+    if excluded_checks:
+        # Appended to the checks from .clang-tidy, so this only removes checks.
+        cmd += ["--checks=" + ",".join(f"-{check}" for check in excluded_checks)]
     # Only add -- and -std flag if std is explicitly specified
     if std is not None:
         cmd.extend(["--", f"-std={std}"])
@@ -193,33 +206,25 @@ def check_file(
             )
         ]
     lint_messages = []
-    try:
-        # Change the current working directory to the build directory, since
-        # clang-tidy will report files relative to the build directory.
-        saved_cwd = os.getcwd()
-        os.chdir(build_dir)
-
-        for match in RESULTS_RE.finditer(proc.stdout.decode()):
-            # Convert the reported path to an absolute path.
-            abs_path = str(Path(match["file"]).resolve())
-            if not abs_path.startswith(PYTORCH_ROOT):
-                continue
-            message = LintMessage(
-                path=abs_path,
-                name=match["code"],
-                description=match["message"],
-                line=int(match["line"]),
-                char=int(match["column"])
-                if match["column"] is not None and not match["column"].startswith("-")
-                else None,
-                code="CLANGTIDY",
-                severity=severities.get(match["severity"], LintSeverity.ERROR),
-                original=None,
-                replacement=None,
-            )
-            lint_messages.append(message)
-    finally:
-        os.chdir(saved_cwd)
+    for match in RESULTS_RE.finditer(proc.stdout.decode()):
+        # clang-tidy reports files relative to the build directory.
+        abs_path = str((build_dir / match["file"]).resolve())
+        if not abs_path.startswith(PYTORCH_ROOT):
+            continue
+        message = LintMessage(
+            path=abs_path,
+            name=match["code"],
+            description=match["message"],
+            line=int(match["line"]),
+            char=int(match["column"])
+            if match["column"] is not None and not match["column"].startswith("-")
+            else None,
+            code="CLANGTIDY",
+            severity=severities.get(match["severity"], LintSeverity.ERROR),
+            original=None,
+            replacement=None,
+        )
+        lint_messages.append(message)
 
     return lint_messages
 
@@ -306,32 +311,34 @@ def main() -> None:
 
     abs_build_dir = Path(args.build_dir).resolve()
 
-    # Get the absolute path to clang-tidy and use this instead of the relative
-    # path such as .lintbin/clang-tidy. The problem here is that os.chdir is
-    # per process, and the linter uses it to move between the current directory
-    # and the build folder. And there is no .lintbin directory in the latter.
-    # When it happens in a race condition, the linter command will fails with
-    # the following no such file or directory error: '.lintbin/clang-tidy'
-    binary_path = os.path.abspath(args.binary)
-
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=num_workers,
         thread_name_prefix="Thread",
     ) as executor:
+        # Splitting repeats the parsing, so only do it for otherwise idle workers.
+        split = len(args.filenames) * len(CHECK_SHARDS) <= (num_workers or 1)
+        shards = CHECK_SHARDS if split else [[]]
         futures = {
             executor.submit(
                 check_file,
                 filename,
-                binary_path,
+                args.binary,
                 abs_build_dir,
                 args.std,
+                [c for other in shards if other is not shard for c in other],
             ): filename
             for filename in args.filenames
+            for shard in shards
         }
+        seen = set()
         for future in concurrent.futures.as_completed(futures):
             try:
                 for lint_message in future.result():
-                    print(json.dumps(lint_message._asdict()), flush=True)
+                    # Aliased checks in different shards differ only in name.
+                    key = lint_message._replace(name="")
+                    if key not in seen:
+                        seen.add(key)
+                        print(json.dumps(lint_message._asdict()), flush=True)
             except Exception:
                 logging.critical('Failed at "%s".', futures[future])
                 raise
