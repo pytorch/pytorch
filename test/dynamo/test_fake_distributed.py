@@ -625,6 +625,51 @@ class TestFakeDistributedP2PSubgroup(DynamoTestCase):
 
 
     @torch._dynamo.config.patch(enable_p2p_compilation=True)
+    def test_compiled_batch_isend_irecv_ops_argument_group_guard(self):
+        # Build the P2POp list outside the compiled function and pass it
+        # in, so the only thing that changes between calls is the ops'
+        # process group. A missing group guard would silently reuse the
+        # first graph (with the first group baked in) for the other
+        # group, and for a mixed-group list that eager rejects.
+        other_group = dist.new_group([0, 1])
+        backend = EagerAndRecordGraphs()
+
+        @torch.compile(fullgraph=True, backend=backend)
+        def fn(ops):
+            for w in dist.batch_isend_irecv(ops):
+                w.wait()
+
+        def make_ops(first_group, second_group):
+            return [
+                dist.P2POp(
+                    dist.isend, torch.ones(10), group_peer=1, group=first_group
+                ),
+                dist.P2POp(
+                    dist.irecv, torch.zeros(10), group_peer=1, group=second_group
+                ),
+            ]
+
+        counters = torch._dynamo.utils.counters
+        graphs_before = counters["stats"]["unique_graphs"]
+
+        fn(make_ops(self.subgroup, self.subgroup))
+        self.assertEqual(len(backend.graphs), 1)
+        self.assertEqual(counters["stats"]["unique_graphs"], graphs_before + 1)
+
+        # Same ops shape, different group: must recompile, not reuse.
+        fn(make_ops(other_group, other_group))
+        self.assertEqual(len(backend.graphs), 2)
+        self.assertEqual(counters["stats"]["unique_graphs"], graphs_before + 2)
+        self.assertNotEqual(backend.graphs[0].code, backend.graphs[1].code)
+
+        # Mixed groups must raise like eager, not reuse a cached graph.
+        with self.assertRaisesRegex(
+            ValueError, "All ops need to use the same group"
+        ):
+            fn(make_ops(self.subgroup, other_group))
+        self.assertEqual(len(backend.graphs), 2)
+
+    @torch._dynamo.config.patch(enable_p2p_compilation=True)
     def test_compiled_batch_isend_irecv_mixed_and_matching_orders(self):
         # A mixed-group call must not poison a later matching call,
         # and a matching call must not let a later mixed call reuse
