@@ -410,16 +410,36 @@ def _concat_chunked_outputs(
     return flat_output
 
 
-def _save_cuda_states(
-    states: list[tuple[torch.Generator, torch.Generator]], stack: contextlib.ExitStack
-) -> None:
+def _save_cuda_states(states: dict[torch.Generator, torch.Generator]) -> None:
+    from torch._prims.rng_prims import _graphsafe_rng_access
+
     # Even reading RNG state uses a generator slot during graph capture.
     if not torch.cuda.is_current_stream_capturing():
         for gen in torch.cuda.default_generators:
-            # Keep the original state live for the first chunk, including any
-            # one-time cuDNN dropout seed draw. Only replay on private copies.
-            stack.callback(gen.graphsafe_set_state, gen.graphsafe_get_state())
-            states.append((gen, gen.clone_state()))
+            with _graphsafe_rng_access(gen) as available:
+                if available:
+                    states[gen] = gen.clone_state()
+
+
+def _restore_cuda_state(
+    gen: torch.Generator, target: torch.Generator
+) -> torch.Generator | None:
+    from torch._prims.rng_prims import _graphsafe_rng_access
+
+    with _graphsafe_rng_access(gen) as available:
+        if not available:
+            return None
+        current = gen.clone_state()
+        if current.initial_seed() != target.initial_seed():
+            gen.set_state(target.get_state())
+        elif current.get_offset() != target.get_offset():
+            # Graphs retain the state object. Move its offset in place without
+            # resetting cuDNN's dropout cache as set_offset would. Outside
+            # capture, Philox advances modulo 2**64 in multiples of four.
+            gen.philox_state((target.get_offset() - current.get_offset()) % 2**64)
+        else:
+            return None
+        return current
 
 
 # Applies vmap on chunked_input and returns concatenated output over the chunks.
@@ -434,12 +454,12 @@ def _chunked_vmap(
 ) -> Any:
     chunks_output: list[Any] = []
     rs = torch.get_rng_state() if randomness == "same" else None
-    cuda_states: list[tuple[torch.Generator, torch.Generator]] = []
+    cuda_states: dict[torch.Generator, torch.Generator] = {}
     # The first CUDA operation may be inside func, even for CPU inputs.
     with contextlib.ExitStack() as stack:
         if rs is not None:
             stack.enter_context(
-                torch.cuda._on_init(partial(_save_cuda_states, cuda_states, stack))
+                torch.cuda._on_init(partial(_save_cuda_states, cuda_states))
             )
         for flat_args_tuple in chunks_flat_args:
             flat_args = list(flat_args_tuple)
@@ -461,8 +481,15 @@ def _chunked_vmap(
             if rs is not None:
                 torch.set_rng_state(rs)
                 if chunks_output:
-                    for gen, start in cuda_states:
-                        gen.graphsafe_set_state(start.clone_state())
+                    for gen, start in list(cuda_states.items()):
+                        end = _restore_cuda_state(gen, start)
+                        if len(chunks_output) == 1:
+                            # Only the first chunk may draw a cuDNN dropout
+                            # seed. Preserve its progress, including on error.
+                            if end is None:
+                                del cuda_states[gen]
+                            else:
+                                stack.callback(_restore_cuda_state, gen, end)
             chunks_output.append(
                 _flat_vmap(
                     func,

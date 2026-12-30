@@ -13,10 +13,12 @@ import os
 import random
 import subprocess
 import sys
+import threading
 import types
 import unittest
 import warnings
 from collections import namedtuple, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 from common_utils import (
     check_vmap_fallback,
@@ -78,6 +80,7 @@ from torch.testing._internal.common_utils import (
     skipIfCppFakeTensor,
     skipIfTorchDynamo,
     subtest,
+    TEST_CUDA_GRAPH,
     TEST_WITH_ROCM,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
@@ -5740,6 +5743,67 @@ class TestRandomnessDevice(TestCase):
             return y, z, state, torch.rand(64, device=device)
 
         self.assertEqual(run(chunk_size), run(None), atol=0, rtol=0)
+
+    @onlyCUDA
+    @unittest.skipIf(not TEST_CUDA_GRAPH, "Requires CUDA graph support")
+    def test_chunked_same_cuda_graph_replay(self, device):
+        with torch.cuda.device(device):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = torch.rand(64, device=device)
+
+            def draw(_):
+                graph.replay()
+                return captured.clone(), torch.rand_like(captured)
+
+            def run(size):
+                torch.manual_seed(27)
+                torch.rand(64, device=device)  # Start at a nonzero offset.
+                result = torch.vmap(draw, randomness="same", chunk_size=size)(
+                    torch.ones(5)
+                )
+                state = torch.cuda.get_rng_state(device)
+                return result, state, torch.rand_like(captured)
+
+            self.assertEqual(run(2), run(None), atol=0, rtol=0)
+
+    @onlyCUDA
+    def test_chunked_same_cuda_borrowed_state(self, device):
+        from torch._prims.rng_prims import graphsafe_run_with_rng_state
+
+        x = torch.ones(1, device=device)
+        torch.manual_seed(27)
+        original = torch.cuda.get_rng_state(device)
+        private = torch.Generator(device=device).manual_seed(27)
+        private.set_offset(4)
+        expected = private.get_state()
+        start = threading.Event()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def borrow(_):
+            entered.set()
+            self.assertTrue(release.wait(30))
+            return torch.cuda.get_rng_state(device)
+
+        def worker():
+            self.assertTrue(start.wait(30))
+            return graphsafe_run_with_rng_state(borrow, x, rng_state=private)
+
+        def negate(row):
+            start.set()
+            self.assertTrue(entered.wait(30))
+            return -row
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(worker)
+            try:
+                torch.vmap(negate, randomness="same", chunk_size=2)(torch.ones(5))
+            finally:
+                release.set()
+            self.assertEqual(future.result(), expected)
+        self.assertEqual(private.get_state(), expected)
+        self.assertEqual(torch.cuda.get_rng_state(device), original)
 
     @onlyCUDA
     @unittest.skipIf(IS_FBCODE, "can't subprocess in fbcode")

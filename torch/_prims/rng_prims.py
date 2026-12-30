@@ -1,4 +1,6 @@
 # mypy: allow-untyped-defs
+import threading
+from contextlib import contextmanager
 from typing import cast
 
 import torch
@@ -312,6 +314,19 @@ run_and_save_rng_state = register_run_and_save_rng_state_op()
 run_with_rng_state = register_run_with_rng_state_op()
 
 
+# A borrowed state can have the same seed and offset as the original. Serialize
+# only the handoff with chunked vmap's snapshots and rewinds, never the user op.
+_graphsafe_rng_lock = threading.RLock()
+_graphsafe_rng_owners: dict[torch.Generator, dict[object, int]] = {}
+
+
+@contextmanager
+def _graphsafe_rng_access(generator):
+    with _graphsafe_rng_lock:
+        owners = _graphsafe_rng_owners.get(generator)
+        yield not owners or next(reversed(owners.values())) == threading.get_ident()
+
+
 def _impl_graphsafe_rng(op, *args, rng_state=None, **kwargs):
     # pyrefly: ignore [missing-attribute]
     device_idx = rng_state.device.index
@@ -323,13 +338,20 @@ def _impl_graphsafe_rng(op, *args, rng_state=None, **kwargs):
             f"(no torch.{device_type}.default_generators)"
         )
     generator = device_mod.default_generators[device_idx]
-    current_state = generator.graphsafe_get_state()
-
-    generator.graphsafe_set_state(rng_state)
+    token = object()
+    with _graphsafe_rng_lock:
+        current_state = generator.graphsafe_get_state()
+        generator.graphsafe_set_state(rng_state)
+        owners = _graphsafe_rng_owners.setdefault(generator, {})
+        owners[token] = threading.get_ident()
     try:
         return op(*args, **kwargs)
     finally:
-        generator.graphsafe_set_state(current_state)
+        with _graphsafe_rng_lock:
+            del owners[token]
+            if not owners:
+                del _graphsafe_rng_owners[generator]
+            generator.graphsafe_set_state(current_state)
 
 
 def register_graphsafe_run_with_rng_state_op():

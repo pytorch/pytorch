@@ -110,6 +110,10 @@ def vmap(
             If not None, then compute the vmap :attr:`chunk_size` samples at a time.
             Note that :attr:`chunk_size=1` is equivalent to computing the vmap with a for-loop.
             If you run into memory issues computing the vmap, please try a non-None chunk_size.
+            When ``chunk_size`` is not ``None`` and ``randomness="same"``, other threads
+            must not use the default CUDA generators or temporarily swap their
+            states during the call, even for CPU inputs. Restoring RNG state
+            between chunks can cause random draws to be repeated or lost.
 
     Returns:
         Returns a new "batched" function. It takes the same inputs as
