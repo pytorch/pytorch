@@ -31,6 +31,7 @@ from torch._decomp.decompositions import (
     hardswish as decomp_hardswish,
     hardswish_backward as decomp_hardswish_backward,
     mish_backward as decomp_mish_backward,
+    pw_cast_for_int_to_real,
     pw_cast_for_opmath,
     sigmoid_backward as decomp_sigmoid_backward,
     silu_backward as decomp_silu_backward,
@@ -58,6 +59,7 @@ from torch._refs import (
     roll as decomp_roll,
 )
 from torch._refs.nn.functional import gelu as decomp_gelu, softplus as decomp_softplus
+from torch._refs.special import logit as decomp_logit
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     optimization_hint,
@@ -157,6 +159,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.hardsigmoid_backward.default,
     aten.mish_backward.default,
     aten.logaddexp2.default,
+    aten.logit.default,
     aten.sigmoid_backward.default,
     aten.silu_backward.default,
     aten.softplus.default,
@@ -595,6 +598,21 @@ def logaddexp2(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     if any(is_strict_cuda_triton(t.device) for t in (a, b)):
         return NotImplemented  # strict numerics lowers it in opmath
     return decomp_logaddexp2(a, b)
+
+
+@register_decomposition(aten.logit.default)
+@pw_cast_for_int_to_real
+def logit(self: torch.Tensor, eps: float | None = None) -> torch.Tensor:
+    if not is_strict_cuda_triton(self.device):
+        return decomp_logit(self, eps)
+    # CUDA tests the sign after converting epsilon to opmath precision.
+    lo = torch.ones((), dtype=self.dtype, device=self.device) * (
+        -1.0 if eps is None else eps
+    )
+    hi = 1.0 - lo
+    clipped = torch.where(self < lo, lo, torch.where(self > hi, hi, self))
+    value = torch.where(lo < 0, self, clipped)
+    return torch.log(value / (1.0 - value))
 
 
 @register_decomposition(aten.gelu_backward.default)
