@@ -10,6 +10,7 @@ import typing
 import unittest
 import weakref
 from functools import cache
+from unittest import mock
 
 import numpy as np
 
@@ -28,6 +29,7 @@ from torch._dynamo.types import FrameAction, FrameExecStrategy
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    subtest,
 )
 from torch.testing._internal.logging_utils import kwargs_to_settings, log_settings
 from torch.utils._ordered_set import OrderedSet
@@ -962,6 +964,59 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             reasons[0],
         )
         self.assertIn("Even empty views can have different offsets", reasons[0])
+
+    @parametrize(
+        "use_classmethod,guard_code,hint",
+        [
+            subtest(
+                (
+                    False,
+                    "type(obj).__mro__[1].SCALE == 2",
+                    "(HINT: Dynamo read 'SCALE' through super() as a constant and used its value in the compiled code. It guards that 'type(obj).__mro__[1].SCALE' still has the same type and value, so changing either one recompiles.)",
+                ),
+                name="instance",
+            ),
+            subtest(
+                (
+                    True,
+                    "obj.__mro__[1].SCALE == 2",
+                    "(HINT: Dynamo read 'SCALE' through super() as a constant and used its value in the compiled code. It guards that 'obj.__mro__[1].SCALE' still has the same type and value, so changing either one recompiles.)",
+                ),
+                name="classmethod",
+            ),
+        ],
+    )
+    def test_super_constant_recompile_hint(self, use_classmethod, guard_code, hint):
+        reasons = []
+
+        class Base:
+            SCALE = 2
+
+        class Child(Base):
+            SCALE = 10
+
+            def scale(self, x):
+                return x * super().SCALE
+
+            @classmethod
+            def scale_cls(cls, x):
+                return x * super().SCALE
+
+        def fn(x, obj):
+            return obj.scale_cls(x) if use_classmethod else obj.scale(x)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.ones(3)
+        obj = Child if use_classmethod else Child()
+        self.assertEqual(compiled(x, obj), fn(x, obj))
+        with mock.patch.object(Base, "SCALE", 3):
+            self.assertEqual(compiled(x, obj), fn(x, obj))
+
+        self.assertEqual(len(reasons), 1)
+        self.assertIn(guard_code, reasons[0])
+        self.assertIn(hint, reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_bytes_constant_recompile_hint(self):

@@ -53,7 +53,7 @@ from ..exc import (
     raise_value_error,
     unimplemented,
 )
-from ..guards import _has_tangent, GuardBuilder, install_guard
+from ..guards import _has_tangent, GuardBuilder, install_guard, strip_local_scope
 from ..mutation_guard import unpatched_nn_module_init
 from ..source import (
     AttrSource,
@@ -278,7 +278,15 @@ class SuperVariable(VariableTracker):
         if not variables.ConstantVariable.is_literal(value):
             return GetAttrVariable(self, name, py_type=type(value))
         if source:
-            install_guard(source.make_guard(GuardBuilder.CONSTANT_MATCH))
+            install_guard(
+                source.make_guard(GuardBuilder.CONSTANT_MATCH),
+                recompile_hint=(
+                    f"Dynamo read {name!r} through super() as a constant and used "
+                    "its value in the compiled code. It guards that "
+                    f"{strip_local_scope(source.name)!r} still has the same type "
+                    "and value, so changing either one recompiles."
+                ),
+            )
         return variables.ConstantVariable.create(value, source=source)
 
     def call_method(
