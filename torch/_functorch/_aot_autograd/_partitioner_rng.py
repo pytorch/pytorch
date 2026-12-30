@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import itertools
 import operator
+from dataclasses import replace
 from typing import cast
 
 import torch
@@ -15,6 +16,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import config
 from ._partitioner_utils import must_recompute
+from .descriptors import SavedForBackwardsAOTOutput, SavedForBackwardsNoVcCheckAOTOutput
 from .utils import get_default_generator, get_device_rng_state, supports_graphsafe_rng
 
 
@@ -330,6 +332,9 @@ def functionalize_rng_ops(
                     kwargs={},
                 )
                 state.meta["val"] = get_sample_rng_state(device)
+                # The runtime takes the last saved tensors as the ones it must not
+                # version-check. A state is never mutated, so it can join them.
+                state.meta["saved_tensor_with_no_vc_check"] = True
 
                 rng_output = fw_graph.create_node(
                     "call_function",
@@ -376,13 +381,23 @@ def functionalize_rng_ops(
         fw_output_node = next(iter(fw_module.graph.find_nodes(op="output")))
         fw_outputs = fw_output_node.args[0]
         sym_node_start_idx = len(fw_outputs) - num_sym_nodes
-        outputs = (
+        fw_output_node.args = (
             fw_outputs[:sym_node_start_idx]
             + tuple(fw_rng_state_outputs)
-            + fw_outputs[sym_node_start_idx:]
+            + fw_outputs[sym_node_start_idx:],
         )
-        fw_module.graph.output(outputs)
-        fw_module.graph.erase_node(fw_output_node)
+        # Keep the per-output metadata aligned with the outputs.
+        n = len(fw_rng_state_outputs)
+        if (descs := fw_output_node.meta.get("desc")) is not None:
+            saved = (SavedForBackwardsAOTOutput, SavedForBackwardsNoVcCheckAOTOutput)
+            head = descs[:sym_node_start_idx]
+            idx = sum(isinstance(d, saved) for d in head)
+            states = [SavedForBackwardsNoVcCheckAOTOutput(idx + i) for i in range(n)]
+            syms = [replace(d, idx=d.idx + n) for d in descs[sym_node_start_idx:]]
+            fw_output_node.meta["desc"] = head + states + syms
+        if (traces := fw_output_node.meta.get("output_stack_traces")) is not None:
+            head, tail = traces[:sym_node_start_idx], traces[sym_node_start_idx:]
+            fw_output_node.meta["output_stack_traces"] = head + [None] * n + tail
     fw_module.recompile()
     bw_module.recompile()
     return fw_module, bw_module

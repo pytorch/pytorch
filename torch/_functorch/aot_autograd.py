@@ -1509,6 +1509,11 @@ def aot_compile_joint_with_descriptors(
     Note: We do NOT instantiate the module; this gives you the flexibility to subclass it and
     customize its behavior without having to worry about FQN rebinding.
 
+    Note: A recomputed RNG op (e.g. dropout under activation checkpointing) saves the
+    device's RNG state in the forward graph and restores it in the backward graph, also
+    on devices with graphsafe RNG, whose Generator inputs have no descriptor. Inductor
+    runs these ops outside of CUDA graphs.
+
     Args:
         serializable: If True, configures the compilation to produce a serializable
             callable by leveraging AOTAutogradCache machinery. This sets up the
@@ -1559,7 +1564,9 @@ def aot_compile_joint_with_descriptors(
     else:
         tracing_ctx = nullcontext()
 
-    with cache_ctx, tracing_ctx:
+    # The descriptor export path exposes partitioned graphs to user compilers,
+    # but graphsafe RNG adds internal Generator inputs without descriptors.
+    with cache_ctx, tracing_ctx, config.patch(graphsafe_rng_functionalization=False):
         compiled_fn, _ = aot_stage2_compile(
             jd._aot_state,
             jd._aot_graph_capture,
