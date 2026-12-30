@@ -469,6 +469,21 @@ class MPSBasicTests(TestCase):
         self.assertEqual(out, x * 2 + 1)
         self.assertIn("uint xindex [[thread_position_in_grid]]", "\n".join(codes))
 
+    @parametrize("use_32bit", [True, False])
+    def test_dynamic_index_divisors(self, use_32bit):
+        def fn(x, n):
+            return x.transpose(1, 2).contiguous() + n
+
+        x = torch.randint(100, (1, 7, 31, 16), device=self.device)
+        n = 2**40 + 1  # Data scalars must stay wide even with 32-bit indexing.
+        with contextlib.nullcontext() if use_32bit else force_grid_stride():
+            out, (code,) = run_and_get_code(torch.compile(fn, dynamic=True), x, n)
+        self.assertEqual(out, fn(x, n))
+        divisor = "static_cast<int>(ks" if use_32bit else "ks"
+        self.assertIn(f"/ ({divisor}", code)
+        self.assertIn(f"% ({divisor}", code)
+        self.assertIn(f"floor_divide(xindex, {divisor}", code)
+
     def test_argmax_bf16(self):
         def fn(x):
             return x.argmax(-1)
