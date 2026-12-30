@@ -85,6 +85,12 @@ from ..utils import (
     tensortype_to_dtype,
     unpack_iterable,
 )
+from ._builtin_binops import (
+    _HandlerCallback,
+    _OPERATOR_TO_DUNDER,
+    _TrackersType,
+    binop_handlers,
+)
 from .base import (
     AsPythonConstantNotImplementedError,
     GetSet,
@@ -199,20 +205,6 @@ IN_PLACE_DESUGARING_MAP = {
     operator.ior: operator.or_,
     operator.ixor: operator.xor,
 }
-
-_HandlerCallback = Callable[
-    ["InstructionTranslatorBase", typing.Any, typing.Any], VariableTracker | None
-]
-_TrackersType = type[VariableTracker] | tuple[type[VariableTracker], ...]
-_OPERATOR_TO_DUNDER: dict[Callable[..., Any], str] = {
-    operator.eq: "__eq__",
-    operator.ne: "__ne__",
-    operator.lt: "__lt__",
-    operator.le: "__le__",
-    operator.gt: "__gt__",
-    operator.ge: "__ge__",
-}
-
 
 bin_ops = (
     operator.pow,
@@ -1028,206 +1020,10 @@ class BuiltinVariable(TypeVariable):
         return fns  # type: ignore[return-value]
 
     @staticmethod
-    @functools.cache
-    def _binop_handlers() -> dict[
-        Callable[..., object],
-        list[
-            tuple[
-                tuple[
-                    type[VariableTracker],
-                    _TrackersType,
-                ],
-                _HandlerCallback,
-            ]
-        ],
-    ]:
-        # Multiple dispatch mechanism defining custom binop behavior for certain type
-        # combinations. Handlers are attempted in order, and will be used if the type checks
-        # match. They are expected to have the signature:
-        # fn(tx, arg0: VariableTracker, arg1: VariableTracker) -> VariableTracker
-        from .builder import SourcelessBuilder
-        from .functions import BaseUserFunctionVariable
-        from .nn_module import NNModuleVariable
-        from .tensor import supported_const_comparison_ops
-        from .torch import BaseTorchVariable
-
-        # Override table contains: op_fn -> [list of handlers]
-        op_handlers: dict[Any, list[Any]] = {}
-
-        # Comparison ops - prefer these over constant folding
-
-        def create_cmp_op_handlers(
-            op: Callable[..., Any],
-        ) -> list[tuple[tuple[_TrackersType, _TrackersType], _HandlerCallback]]:
-            def compare_by_value(
-                tx: "InstructionTranslatorBase", a: VariableTracker, b: VariableTracker
-            ) -> VariableTracker:
-                try:
-                    return VariableTracker.build(tx, op(a.value, b.value))  # type: ignore[attr-defined]
-                except TypeError as exc:
-                    raise_observed_exception(
-                        type(exc),
-                        tx,
-                        args=list(exc.args),
-                    )
-
-            result: list[
-                tuple[
-                    tuple[
-                        _TrackersType,
-                        _TrackersType,
-                    ],
-                    _HandlerCallback,
-                ]
-            ] = [((ConstantVariable, ConstantVariable), compare_by_value)]
-
-            if op in _OPERATOR_TO_DUNDER:
-                # For constants, speedup the comparison instead of going
-                # through generic_richcompare. Removing this line causes
-                # major regression for pr time benchmark - add_loop_eager.
-                # Instances of int/str/... subclasses are ConstantVariables
-                # too, but their class may override the dunder, so they take
-                # the generic path below.
-                dunder = _OPERATOR_TO_DUNDER[op]
-
-                def compare_constants(
-                    tx: "InstructionTranslatorBase",
-                    a: VariableTracker,
-                    b: VariableTracker,
-                ) -> VariableTracker:
-                    if isinstance(a, UserDefinedConstantVariable) or isinstance(
-                        b, UserDefinedConstantVariable
-                    ):
-                        return generic_richcompare(tx, a, b, dunder)
-                    return compare_by_value(tx, a, b)
-
-                result = [((ConstantVariable, ConstantVariable), compare_constants)]
-
-                op_var = SourcelessBuilder.create_internal_builtin(op)
-                # Special handling of SymNode variable
-                result.extend(
-                    [
-                        (
-                            (SymNodeVariable, VariableTracker),
-                            op_var._comparison_with_symnode,
-                        ),
-                        (
-                            (VariableTracker, SymNodeVariable),
-                            op_var._comparison_with_symnode,
-                        ),
-                    ]
-                )
-
-                # COMPARE_OP (a == b) dispatches through generic_richcompare,
-                # which implements do_richcompare via tp_richcompare_impl slots.
-                # See object_protocol.py for details.
-                def handler(
-                    tx: "InstructionTranslatorBase",
-                    a: VariableTracker,
-                    b: VariableTracker,
-                ) -> VariableTracker:
-                    return generic_richcompare(tx, a, b, dunder)
-
-                result.append(((VariableTracker, VariableTracker), handler))
-                return result
-
-            result = [((ConstantVariable, ConstantVariable), compare_by_value)]
-
-            if op in supported_const_comparison_ops.values() and op.__name__.startswith(
-                "is_"
-            ):
-                # Tensor is None, List is not None, etc
-                none_result = op(object(), None)
-
-                def never(
-                    tx: "InstructionTranslatorBase",
-                    a: VariableTracker,
-                    b: VariableTracker,
-                ) -> VariableTracker:
-                    return VariableTracker.build(tx, none_result)
-
-                obj_op_none = never
-                none_op_obj = never
-
-                types_that_are_never_none = (
-                    TensorVariable,
-                    SymNodeVariable,
-                    NNModuleVariable,
-                    ListVariable,
-                    TupleVariable,
-                    DequeVariable,
-                    RangeVariable,
-                    UserDefinedVariable,
-                    BaseUserFunctionVariable,
-                    ConstDictVariable,
-                    BaseTorchVariable,
-                )
-                result.extend(
-                    [
-                        (
-                            (types_that_are_never_none, ConstantVariable),
-                            obj_op_none,
-                        ),
-                        (
-                            (ConstantVariable, types_that_are_never_none),
-                            none_op_obj,
-                        ),
-                    ]
-                )
-
-                op_var = SourcelessBuilder.create_internal_builtin(op)
-                result.extend(
-                    [
-                        (
-                            (TensorVariable, VariableTracker),
-                            op_var._comparison_with_tensor,
-                        ),
-                        (
-                            (VariableTracker, TensorVariable),
-                            op_var._comparison_with_tensor,
-                        ),
-                        (
-                            (SymNodeVariable, VariableTracker),
-                            op_var._comparison_with_symnode,
-                        ),
-                        (
-                            (VariableTracker, SymNodeVariable),
-                            op_var._comparison_with_symnode,
-                        ),
-                    ]
-                )
-
-                def handle_is(
-                    tx: "InstructionTranslatorBase",
-                    left: VariableTracker,
-                    right: VariableTracker,
-                ) -> VariableTracker | None:
-                    result = vt_identity_compare(left, right)
-                    if result is None:
-                        return None
-                    is_same = result.as_python_constant()
-                    return VariableTracker.build(
-                        tx, is_same if op.__name__ == "is_" else not is_same
-                    )
-
-                result.append(((VariableTracker, VariableTracker), handle_is))  # type: ignore[arg-type]
-
-            return result
-
-        for op in supported_comparison_ops.values():
-            if not callable(op):
-                raise AssertionError(f"comparison op {op} is not callable")
-            if op in op_handlers:
-                raise AssertionError(f"duplicate handler for op {op}")
-            op_handlers[op] = create_cmp_op_handlers(op)
-
-        return op_handlers
-
-    @staticmethod
     def _find_binop_handler(
         op: Callable[..., Any], a_type: type[VariableTracker], b_type: type
     ) -> list[_HandlerCallback] | None:
-        handlers = BuiltinVariable._binop_handlers().get(op)
+        handlers = binop_handlers().get(op)
         if handlers is None:
             return None
 
@@ -4138,3 +3934,15 @@ def dynamo_disable_grad(tx: "InstructionTranslatorBase") -> typing.Iterator[None
         yield
     finally:
         gmv.exit(tx)
+
+
+# Not used in this file, but kept importable from it.
+_REEXPORTS = (
+    DequeVariable,
+    RangeVariable,
+    supported_comparison_ops,
+    _TrackersType,
+    UserDefinedConstantVariable,
+    UserDefinedVariable,
+    vt_identity_compare,
+)
