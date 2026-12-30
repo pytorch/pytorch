@@ -1,5 +1,6 @@
 //  Copyright © 2022 Apple Inc.
 
+#include <ATen/mps/MPSActivityProfiler.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <c10/util/Exception.h>
 #include <c10/util/env.h>
@@ -362,6 +363,18 @@ void MPSProfiler::beginProfileGPUInterval(const void* handle) {
 }
 
 void MPSProfiler::endProfileKernel(const void* handle, MPSStream* stream, SyncType syncType) {
+#ifdef USE_KINETO
+  stream = stream ? stream : getDefaultMPSStream();
+  if (recordMPSKernel(handle, stream)) {
+    if (syncType != SyncType::COMMIT_AND_WAIT) {
+      syncType = SyncType::COMMIT;
+    }
+    if (!isOperationProfilingEnabled()) {
+      stream->synchronize(syncType);
+      return;
+    }
+  }
+#endif
   // only do profiling if operation execution profiling or logging are enabled
   if (!isOperationProfilingEnabled()) {
     return;
