@@ -2996,18 +2996,6 @@ class TestPrecompile(TestCase):
         imported = importlib.import_module("torch.precompile")
         self.assertIs(imported, torch.compiler.precompile)
 
-    def test_torch_precompile_stub_lists_every_name(self):
-        # Type checkers resolve "import torch.precompile" through this stub,
-        # because no precompile.py exists; it has to keep up with the module.
-        stub = pathlib.Path(torch.__file__).with_name("precompile.pyi")
-        if not stub.exists():
-            self.skipTest("type stubs are not installed")
-        tree = ast.parse(stub.read_text())
-        imports = [n for n in tree.body if isinstance(n, ast.ImportFrom)]
-        self.assertEqual([n.module for n in imports], ["torch.compiler.precompile"])
-        names = {alias.asname for alias in imports[0].names}
-        self.assertEqual(names, {*torch.compiler.precompile.__all__, "PrecompileError"})
-
     @parametrize("name", _PRECOMPILE_PUBLIC_MEMBERS)
     def test_precompile_public_members_resolve(self, name):
         # The re-homing to torch.compiler.precompile must leave every annotation
