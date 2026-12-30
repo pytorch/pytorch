@@ -118,7 +118,7 @@ class TestClipGradNorm(FSDPTestContinuous):
             DEVICEInitMode.DEVICE_BEFORE,
             deterministic=True,
         )
-        ddp_model = DDP(local_model, device_ids=[next(local_model.parameters()).device])
+        ddp_model = DDP(local_model, device_ids=[self.rank])
         fsdp_kwargs = {
             "cpu_offload": CPUOffload(offload_params=offload_params),
             "use_orig_params": use_orig_params,
