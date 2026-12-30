@@ -43,7 +43,6 @@ on:
         default: 240
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
@@ -71,7 +70,6 @@ jobs:
       SHA1: ${{ github.event.pull_request.head.sha || github.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
     permissions:
-      id-token: write
       contents: read
     steps:
       - name: Configure git safe directory
