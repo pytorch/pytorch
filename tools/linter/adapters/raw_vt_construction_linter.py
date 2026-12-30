@@ -48,6 +48,7 @@ _BUILDER_FILES = frozenset(
         "_builder_callables.py",
         "_builder_containers.py",
         "_builder_numpy.py",
+        "_builder_scalars.py",
         "_builder_torch_objects.py",
         "_builder_triton.py",
         "_builder_types.py",
