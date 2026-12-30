@@ -4238,6 +4238,41 @@ class TestGuardsExpressions(TestCase):
             self.assertEqual(produce(), ([], 5))
         self.assertIn("Skipping guard L['x'].size()[0] == 4", "\n".join(logs.output))
 
+    def test_equality_guard_of_produce_guards_points_at_its_caller(self):
+        import os
+
+        from torch._dynamo.source import (
+            LocalSource,
+            TensorProperty,
+            TensorPropertySource,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import EqualityConstraint
+
+        shape_env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=shape_env)
+        context = StatelessSymbolicContext(dynamic_sizes=[DimDynamic.DYNAMIC])
+        sources = [LocalSource("x"), LocalSource("y")]
+        x, y = (
+            mode.from_tensor(torch.randn(4), symbolic_context=context, source=s)
+            for s in sources
+        )
+        sizes = [TensorPropertySource(s, TensorProperty.SIZE, 0) for s in sources]
+        equalities = EqualityConstraint(
+            source_pairs=[(sizes[0], sizes[1])],
+            derived_equalities=[],
+            phantom_symbols=[],
+            relaxed_sources=set(),
+            warn_only=False,
+        )
+        shape_env.produce_guards([x, y], sources, equalities_inputs=equalities)
+        # The guard that produce_guards adds for the equality is blamed on the
+        # frame that called it, not on a frame of the ShapeEnv implementation.
+        (guard,) = shape_env.guards
+        self.assertIsInstance(guard.expr, sympy.Eq)
+        filename = guard.sloc.framework_loc.filename
+        self.assertEqual(os.path.basename(filename), os.path.basename(__file__))
+
     def test_guards_gt_lt(self):
         shape_env = ShapeEnv()
         s0 = create_symint(shape_env, 6)
