@@ -237,7 +237,7 @@ def create_synthetic_base_metadata(
     # generate the requires_grad info on those same mutated inputs, but after constructing synthetic bases.
     # pyrefly: ignore [implicit-any]
     input_infos = []
-    for outer_indices in synthetic_base_to_indices.values():
+    for inner_idx, outer_indices in synthetic_base_to_indices.items():
         # leaf-ness should be all-or-nothing for aliased tensor.
         # (aka if "a" and "b" are views, then a.is_leaf == b.is_leaf)
         any_leaf = any(m.input_info[x].is_leaf for x in outer_indices)
@@ -299,7 +299,9 @@ def create_synthetic_base_metadata(
             ),
             mutations_under_no_grad_or_inference_mode=mutations_under_no_grad_or_inference_mode,
             mutation_inductor_storage_resize=mutation_inductor_storage_resize,
-            is_leaf=any_leaf,
+            is_leaf=inner_args[inner_idx].is_leaf
+            if isinstance(synthetic_base_info[outer_indices[0]], tuple)
+            else any_leaf,
             requires_grad=requires_grad,
             keep_input_mutations=m.keep_input_mutations,
         )
