@@ -4231,7 +4231,6 @@ class FunctoolsPartialVariable(VariableTracker):
                 and target.descriptor.__objclass__ is torch._frozendict
             ):
                 variables.FrozenDictVariable.unsupported("partial of frozendict")
-            tx.output.untracked_keyword_ids.update(map(id, self.keywords))
         merged_args = self.args + args
         merged_kwargs = {**self.keywords, **kwargs}
         return self.func.call_function(tx, merged_args, merged_kwargs)
@@ -4273,8 +4272,6 @@ class FunctoolsPartialVariable(VariableTracker):
 
     def _get_keywords(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         source = self.source and AttrSource(self.source, "keywords")
-        if torch._has_frozendict and self.keywords:
-            tx.output.untracked_keyword_ids.update(map(id, self.keywords))
         items = {VariableTracker.build(tx, k): v for k, v in self.keywords.items()}
         return variables.ConstDictVariable(items, source=source)
 
