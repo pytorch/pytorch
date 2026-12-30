@@ -43,12 +43,13 @@ inline bool jacobi_rotation(
   return true;
 }
 
-// Largest |re| or |im|, with NaN as Inf. Unlike |a|^2 it cannot overflow
+// Largest |re| or |im|; unlike |a|^2 it cannot overflow. The max reductions
+// over it use the c10::metal versions, since ::metal::max drops NaN
 inline float eigh_max_abs(float v) {
-  return isnan(v) ? INFINITY : ::metal::fabs(v);
+  return ::metal::fabs(v);
 }
 inline float eigh_max_abs(float2 v) {
-  return max(eigh_max_abs(v.x), eigh_max_abs(v.y));
+  return c10::metal::max(::metal::fabs(v.x), ::metal::fabs(v.y));
 }
 
 // Exponent e such that A * 2^-e has its largest entry amax near 1, so |a|^2
@@ -124,7 +125,7 @@ kernel void eigh_jacobi(
 
   float amax = 0.0f;
   for (uint32_t i = tid; i < n * n; i += group_size) {
-    amax = max(amax, eigh_max_abs(Aw[i]));
+    amax = c10::metal::max(amax, eigh_max_abs(Aw[i]));
   }
   amax = c10::metal::simd_max(amax);
   if (simd_lane == 0) {
@@ -132,7 +133,7 @@ kernel void eigh_jacobi(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint32_t s = 0; s < num_sg; ++s) {
-    amax = max(amax, red_diag[s]);
+    amax = c10::metal::max(amax, red_diag[s]);
   }
   // A NaN or Inf entry fails the matrix rather than returning garbage
   const bool finite = isfinite(amax);
@@ -372,7 +373,7 @@ kernel void eigh_block_init(
   if (params.compute_v) {
     Qw[off] = r == c ? svd_one(T(0)) : T(0);
   }
-  // Non-negative floats, Inf included, order like their bits
+  // Non-negative floats order like their bits, with Inf and then NaN last
   const float amax = c10::metal::simd_max(eigh_max_abs(v));
   if (simd_is_first()) {
     atomic_fetch_max_explicit(
