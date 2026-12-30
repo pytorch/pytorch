@@ -139,12 +139,6 @@ def skip_on_cpu(test_func):
     return decorated_func
 
 
-def skip_on_xpu(test_func):
-    """Decorator to skip tests that are not supported on Intel GPU."""
-    decorated_func = skipXPUIf(True, "Not supported on Intel GPU")(test_func)
-    return decorated_func
-
-
 def create_attention(score_mod, block_mask, enable_gqa=False, kernel_options=None):
     return functools.partial(
         flex_attention,
@@ -153,13 +147,6 @@ def create_attention(score_mod, block_mask, enable_gqa=False, kernel_options=Non
         enable_gqa=enable_gqa,
         kernel_options=kernel_options,
     )
-
-
-def create_block_mask_test(score_mod, query, key):
-    block_mask = create_block_mask(
-        score_mod, 1, 1, query.shape[-2], key.shape[-2], query.device
-    )
-    return block_mask
 
 
 # --------- Useful score mod functions for testing ---------
@@ -242,19 +229,6 @@ def _head_offset(dtype: torch.dtype, device: str):
         return score * head_offset[h]
 
     return score_mod
-
-
-def _trig(score, b, h, m, n):
-    """Joint graph needed for correctness"""
-    return torch.sin(torch.cos(score)) + torch.tan(b)
-
-
-def _trig2(score, b, h, m, n):
-    """Branching joint graph"""
-    cos_score = torch.cos(score)
-    sin_score = torch.sin(score)
-    z = cos_score * sin_score + torch.tan(b)
-    return z
 
 
 test_score_mods = [
