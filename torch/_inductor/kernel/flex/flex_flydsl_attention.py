@@ -13,9 +13,8 @@ from ...lowering import empty_strided, full
 from ...select_algorithm import autotune_select_algorithm
 from ...virtualized import ops, V
 from .common import (
+    block_mask_input_gen_fns,
     construct_strides,
-    create_indices_fake,
-    create_num_blocks_fake_generator,
     freeze_irnodes,
     get_fwd_subgraph_outputs,
     infer_dense_strides,
@@ -599,12 +598,7 @@ def create_flydsl_flex_attention_kernel(
             *mask_mod_other_buffers,
         ],
         layout,
-        input_gen_fns={
-            5: create_num_blocks_fake_generator(kv_indices),
-            6: create_indices_fake,
-            7: create_num_blocks_fake_generator(full_kv_indices),
-            8: create_indices_fake,
-        },
+        input_gen_fns=block_mask_input_gen_fns(5, [kv_indices, full_kv_indices]),
     )
     out.data.data.subgraph_inps = list(score_mod_other_buffers) + list(
         mask_mod_other_buffers
