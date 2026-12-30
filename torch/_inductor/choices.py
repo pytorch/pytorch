@@ -815,6 +815,27 @@ class InductorChoices:
             features.reduction_numel, threshold
         )  # type: ignore[arg-types]
 
+    @staticmethod
+    def should_alternate_reduction_loop_order(
+        features: SIMDKernelFeatures,
+    ) -> bool:
+        """
+        Heuristic to decide whether a looped Triton reduction kernel should
+        alternate reduction loop traversal direction across consecutive
+        ``codegen_body()`` passes (defaulting to
+        ``config.triton.alternate_reduction_loop_order``).
+
+        This hook runs during kernel codegen, so it sees only what is known at
+        codegen time (the kernel's ``SIMDKernelFeatures``—nodes/ops, sizes or
+        their hints, dtypes—and device via ``V.graph``), not the ``R0_BLOCK``
+        and ``num_warps`` choices that autotuning picks afterwards. Because
+        those autotuner parameters can determine whether reversal helps or
+        regresses a workload, this hook is intended for workload-specific
+        overrides rather than a general heuristic. Correctness and
+        determinism/batch-invariance gates remain enforced in ``TritonKernel``.
+        """
+        return config.triton.alternate_reduction_loop_order
+
     def _inner_reduction_no_split_threshold(
         self,
         props: DeviceProperties,
