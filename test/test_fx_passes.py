@@ -437,6 +437,50 @@ class TestFXGraphPasses(JitTestCase):
         result = fused_graph(*args)
         torch.testing.assert_close(expected_result, result)
 
+    def test_partitioner_bitset_matches_set_viewer(self):
+        import random
+
+        from torch.fx.passes.infra.partitioner import (
+            _BitsetDependencyViewer,
+            _DependencyViewer,
+        )
+
+        class SetPartitioner(CapabilityBasedPartitioner):
+            def propose_partitions(self):
+                return super().propose_partitions()
+
+        def ordered(partitioner):
+            return [(p.id, list(p.nodes.items())) for p in partitioner.propose_partitions()]
+
+        rng = random.Random(123)
+        for trial in range(25):
+            graph = torch.fx.Graph()
+            pool = [graph.placeholder("x")]
+            for _ in range(40):
+                a = rng.choice(pool[-8:])
+                b = rng.choice(pool[-8:])
+                op = operator.add if rng.random() < 0.65 else operator.mul
+                pool.append(graph.call_function(op, (a, b)))
+            graph.output(tuple(pool[-3:]))
+            gm = torch.fx.GraphModule({}, graph)
+            for skip_hf in (False, True):
+                with self.subTest(trial=trial, skip_horizontal_fusion=skip_hf):
+                    options = {
+                        "allows_single_node_partition": True,
+                        "skip_horizontal_fusion": skip_hf,
+                    }
+                    support = MockOperatorSupport()
+                    bits = CapabilityBasedPartitioner(gm, support, **options)
+                    sets = SetPartitioner(gm, support, **options)
+                    self.assertIsInstance(bits.dependency_viewer, _BitsetDependencyViewer)
+                    self.assertIsInstance(sets.dependency_viewer, _DependencyViewer)
+                    self.assertEqual(ordered(bits), ordered(sets))
+                    for node in graph.nodes:
+                        self.assertEqual(
+                            bits.dependency_viewer.downstreams_of(node),
+                            sets.dependency_viewer.downstreams_of(node),
+                        )
+
     @parametrize("partition", [
         [['add', 'add_1'], ['add_5', 'add_6']],
         [['add', 'add_1', 'add_2']],  # vertical fusion
