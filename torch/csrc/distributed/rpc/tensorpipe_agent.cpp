@@ -1247,11 +1247,8 @@ void TensorPipeAgent::updateGroupMembership(
         nodeAddrData.size());
     workerNameToURL_.insert({name, nodeAddrStr});
 
-    for (const auto& it : reverseDeviceMaps) {
-      if (!reverseDeviceMaps_.contains(it.first)) {
-        reverseDeviceMaps_[it.first] = it.second;
-      }
-    }
+    reverseDeviceMaps_.insert(
+        reverseDeviceMaps.begin(), reverseDeviceMaps.end());
     // TODO: clean up mutex for devices_ usage
     // Add devices that have not been added yet
     for (const auto& it : devices) {

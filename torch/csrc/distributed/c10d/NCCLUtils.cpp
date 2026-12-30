@@ -545,7 +545,7 @@ ncclResult_t NCCLComm::registerSegment(
 ncclResult_t NCCLComm::deregisterSegment(void* ptr, bool window /*false*/) {
   LockType lock(mutex_);
   TORCH_CHECK(
-      registeredSegmentHandles_.count(ptr) == 1,
+      registeredSegmentHandles_.contains(ptr),
       "Segment with ptr ",
       ptr,
       " is not registered on ncclComm_ ",
