@@ -2,7 +2,7 @@
 import bisect
 import contextlib
 import functools
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any, overload, TypeVar
@@ -33,6 +33,7 @@ from torch._subclasses.functional_tensor import (
     FunctionalTensor,
 )
 from torch.fx.experimental.proxy_tensor import (
+    _DecompositionTable,
     _temp_remove_metadata_torch_function_mode,
     disable_proxy_modes_tracing,
     make_fx,
@@ -1553,7 +1554,7 @@ def materialize_as_graph(
     include_key_set: torch._C.DispatchKeySet | None = None,
     exclude_key_set: torch._C.DispatchKeySet | None = None,
     force_enable_grad=False,
-    subgraph_decomp_table: Mapping[OpOverload, Callable] | None = None,
+    subgraph_decomp_table: _DecompositionTable | None = None,
 ) -> torch.fx.GraphModule:
     if include_key_set is None:
         include_key_set = torch._C._dispatch_tls_local_include_set()
