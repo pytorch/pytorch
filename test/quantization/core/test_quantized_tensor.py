@@ -650,6 +650,87 @@ class TestQuantizedTensor(TestCase):
         self.assertEqual(quantized_decomposed_X.dtype, torch.uint8)
         self.assertEqual(quantized_X.int_repr(), quantized_decomposed_X)
 
+    def test_decomposed_quantize_per_tensor_invalid_scale(self):
+        # register the ops
+        import torch.ao.quantization.fx._decomposed
+        from torch.ao.quantization.fx._decomposed import quantize_per_tensor
+
+        x = torch.tensor([0.0, 1.0, -1.0, 2.5], dtype=torch.float32)
+        # Valid scales, including tiny positive ones, are unchanged.
+        self.assertEqual(
+            quantize_per_tensor(x, 0.5, 0, 0, 255, torch.uint8).tolist(),
+            [0, 2, 0, 5],
+        )
+        self.assertEqual(
+            quantize_per_tensor(x, 0.5, 10, 0, 255, torch.uint8).tolist(),
+            [10, 12, 8, 15],
+        )
+        self.assertEqual(
+            quantize_per_tensor(x, 0.25, 0, 0, 255, torch.uint8).tolist(),
+            [0, 4, 0, 10],
+        )
+        self.assertEqual(
+            quantize_per_tensor(x, 1e-12, 0, 0, 255, torch.uint8).tolist(),
+            [0, 255, 0, 255],
+        )
+        self.assertEqual(
+            quantize_per_tensor(x, 1e-30, 7, 0, 255, torch.uint8).tolist(),
+            [7, 255, 0, 255],
+        )
+        self.assertEqual(math.copysign(1.0, -0.0), -1.0)
+        invalid_scales = [0.0, -0.0, -0.5, float("nan"), float("inf"), float("-inf")]
+        for scale in invalid_scales:
+            with self.subTest(scale=scale):
+                with self.assertRaisesRegex(
+                    ValueError, "scale must be positive and finite"
+                ):
+                    quantize_per_tensor(x, scale, 0, 0, 255, torch.uint8)
+                with self.assertRaisesRegex(
+                    ValueError, "scale must be positive and finite"
+                ):
+                    torch.ops.quantized_decomposed.quantize_per_tensor.tensor(
+                        x,
+                        torch.tensor(scale, dtype=torch.float32),
+                        torch.tensor(0, dtype=torch.int32),
+                        0,
+                        255,
+                        torch.uint8,
+                    )
+                with self.assertRaisesRegex(
+                    ValueError, "scale must be positive and finite"
+                ):
+                    torch.ops.quantized_decomposed.quantize_per_tensor.tensor2(
+                        x,
+                        torch.tensor(scale, dtype=torch.float32),
+                        torch.tensor(0, dtype=torch.int32),
+                        torch.tensor(0, dtype=torch.int32),
+                        torch.tensor(255, dtype=torch.int32),
+                        torch.uint8,
+                    )
+        # The tensor overloads also keep valid-scale results unchanged.
+        self.assertEqual(
+            torch.ops.quantized_decomposed.quantize_per_tensor.tensor(
+                x,
+                torch.tensor(0.5, dtype=torch.float32),
+                torch.tensor(0, dtype=torch.int32),
+                0,
+                255,
+                torch.uint8,
+            ).tolist(),
+            [0, 2, 0, 5],
+        )
+        self.assertEqual(
+            torch.ops.quantized_decomposed.quantize_per_tensor.tensor2(
+                x,
+                torch.tensor(1e-12, dtype=torch.float32),
+                torch.tensor(0, dtype=torch.int32),
+                torch.tensor(0, dtype=torch.int32),
+                torch.tensor(255, dtype=torch.int32),
+                torch.uint8,
+            ).tolist(),
+            [0, 255, 0, 255],
+        )
+
     def test_decomposed_dequantize_per_tensor(self):
         import torch.ao.quantization.fx._decomposed
         X = torch.randn(5, 10)
