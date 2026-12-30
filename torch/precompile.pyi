@@ -11,3 +11,14 @@ from torch.compiler.precompile import (
     PrecompileError as PrecompileError,
     PrecompileSummary as PrecompileSummary,
 )
+
+__all__ = [
+    "capture",
+    "load",
+    "no_compilation",
+    "Capture",
+    "DynamoTracer",
+    "MakeFxTracer",
+    "PrecompiledRunnable",
+    "PrecompileSummary",
+]

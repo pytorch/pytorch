@@ -63,6 +63,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
     instantiate_parametrized_tests,
+    IS_FBCODE,
     IS_MACOS,
     IS_WINDOWS,
     parametrize,
@@ -2996,18 +2997,24 @@ class TestPrecompile(TestCase):
         imported = importlib.import_module("torch.precompile")
         self.assertIs(imported, torch.compiler.precompile)
 
-    def test_torch_precompile_stub_lists_every_name(self):
+    def test_torch_precompile_stub_matches_the_module(self):
         # Type checkers resolve "import torch.precompile" through this stub,
         # because no precompile.py exists; it has to keep up with the module.
         stub = pathlib.Path(torch.__file__).with_name("precompile.pyi")
-        if not stub.exists():
-            self.skipTest("type stubs are not installed")
-        tree = ast.parse(stub.read_text())
-        imports = [n for n in tree.body if isinstance(n, ast.ImportFrom)]
-        self.assertEqual([n.module for n in imports], ["torch.compiler.precompile"])
-        reexports = {(alias.name, alias.asname) for alias in imports[0].names}
+        if IS_FBCODE and not stub.exists():
+            self.skipTest("this build does not package type stubs")
+        # Only the re-exports and __all__: the stub declares nothing of its own.
+        body = ast.parse(stub.read_text()).body
+        self.assertEqual([type(node) for node in body], [ast.ImportFrom, ast.Assign])
+        imports, exported = body
+        self.assertEqual(imports.module, "torch.compiler.precompile")
+        reexports = {(alias.name, alias.asname) for alias in imports.names}
         names = (*torch.compiler.precompile.__all__, "PrecompileError")
         self.assertEqual(reexports, {(name, name) for name in names})
+        # PrecompileError stays out of __all__, as it does at runtime.
+        self.assertEqual(ast.unparse(exported.targets[0]), "__all__")
+        public = ast.literal_eval(exported.value)
+        self.assertEqual(public, torch.compiler.precompile.__all__)
 
     @parametrize("name", _PRECOMPILE_PUBLIC_MEMBERS)
     def test_precompile_public_members_resolve(self, name):
