@@ -249,7 +249,7 @@ static inline void updateCtxToDeviceId(
 // Insert a CUDA event record into waitEventMap(), keeping the per-key vector
 // sorted by correlationId so getWaitEventInfo() can binary-search it.
 static inline void updateWaitEventMap(const CUpti_ActivityCudaEventType* act) {
-  auto key = CtxEventPair{act->contextId, act->eventId};
+  auto key = CtxEventPair{.ctx = act->contextId, .eventId = act->eventId};
   std::vector<WaitEventInfo>& vec = waitEventMap()[key];
   auto pos = std::lower_bound(
       vec.begin(),
@@ -258,7 +258,10 @@ static inline void updateWaitEventMap(const CUpti_ActivityCudaEventType* act) {
       [](const WaitEventInfo& info, uint32_t val) {
         return info.correlationId < val;
       });
-  vec.insert(pos, WaitEventInfo{act->streamId, act->correlationId});
+  vec.insert(
+      pos,
+      WaitEventInfo{
+          .stream = act->streamId, .correlationId = act->correlationId});
 }
 
 void CuptiActivityProfiler::buildProcessingState(
@@ -392,7 +395,7 @@ static std::optional<WaitEventInfo> getWaitEventInfo(
     uint32_t ctx,
     uint32_t eventId,
     uint32_t queryCorrelationId) {
-  auto key = CtxEventPair{ctx, eventId};
+  auto key = CtxEventPair{.ctx = ctx, .eventId = eventId};
   auto it = waitEventMap().find(key);
   if (it != waitEventMap().end()) {
     // Records are sorted by correlationId. Find the most recent record
@@ -523,7 +526,8 @@ void CuptiActivityProfiler::logDeferredEvents() {
   // there was some GPU kernel/memcopy/memset observed on it in the trace
   // window.
   for (const auto& entry : logQueue_) {
-    if (!seenDeviceStreams_.contains({entry.device, entry.stream})) {
+    if (!seenDeviceStreams_.contains(
+            {.ctx = entry.device, .stream = entry.stream})) {
       VLOG(2) << "Skipping Stream Wait Event on unseen stream = "
               << entry.stream;
     } else {

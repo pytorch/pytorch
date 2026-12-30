@@ -276,133 +276,157 @@ static PyObject* THPIInfo_str(THPIInfo* self) {
 }
 
 static const std::initializer_list<PyGetSetDef> THPFInfo_properties = {
-    {"bits",
-     reinterpret_cast<getter>(THPDTypeInfo_bits),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"eps", reinterpret_cast<getter>(THPFInfo_eps), nullptr, nullptr, nullptr},
-    {"max", reinterpret_cast<getter>(THPFInfo_max), nullptr, nullptr, nullptr},
-    {"min", reinterpret_cast<getter>(THPFInfo_min), nullptr, nullptr, nullptr},
-    {"smallest_normal",
-     reinterpret_cast<getter>(THPFInfo_smallest_normal),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"tiny",
-     reinterpret_cast<getter>(THPFInfo_tiny),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"resolution",
-     reinterpret_cast<getter>(THPFInfo_resolution),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"dtype",
-     reinterpret_cast<getter>(THPFInfo_dtype),
-     nullptr,
-     nullptr,
-     nullptr},
-    {nullptr}};
+    {.name = "bits",
+     .get = reinterpret_cast<getter>(THPDTypeInfo_bits),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "eps",
+     .get = reinterpret_cast<getter>(THPFInfo_eps),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "max",
+     .get = reinterpret_cast<getter>(THPFInfo_max),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "min",
+     .get = reinterpret_cast<getter>(THPFInfo_min),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "smallest_normal",
+     .get = reinterpret_cast<getter>(THPFInfo_smallest_normal),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "tiny",
+     .get = reinterpret_cast<getter>(THPFInfo_tiny),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "resolution",
+     .get = reinterpret_cast<getter>(THPFInfo_resolution),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "dtype",
+     .get = reinterpret_cast<getter>(THPFInfo_dtype),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 PyTypeObject THPFInfoType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch.finfo", /* tp_name */
-    sizeof(THPFInfo), /* tp_basicsize */
-    0, /* tp_itemsize */
-    nullptr, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    reinterpret_cast<reprfunc>(THPFInfo_str), /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    reinterpret_cast<hashfunc>(THPDTypeInfo_hash), /* tp_hash */
-    nullptr, /* tp_call */
-    reinterpret_cast<reprfunc>(THPFInfo_str), /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    reinterpret_cast<richcmpfunc>(THPDTypeInfo_compare), /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    nullptr, /* tp_methods */
-    nullptr, /* tp_members */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch.finfo", /* tp_name */
+    .tp_basicsize = sizeof(THPFInfo), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = nullptr, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = reinterpret_cast<reprfunc>(THPFInfo_str), /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = reinterpret_cast<hashfunc>(THPDTypeInfo_hash), /* tp_hash */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = reinterpret_cast<reprfunc>(THPFInfo_str), /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = reinterpret_cast<richcmpfunc>(
+        THPDTypeInfo_compare), /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = nullptr, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
     // NOLINTNEXTLINE(*const-cast)
-    const_cast<PyGetSetDef*>(std::data(THPFInfo_properties)), /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    THPFInfo_pynew, /* tp_new */
+    .tp_getset = const_cast<PyGetSetDef*>(
+        std::data(THPFInfo_properties)), /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = THPFInfo_pynew, /* tp_new */
 };
 
 static const std::initializer_list<PyGetSetDef> THPIInfo_properties = {
-    {"bits",
-     reinterpret_cast<getter>(THPDTypeInfo_bits),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"max", reinterpret_cast<getter>(THPIInfo_max), nullptr, nullptr, nullptr},
-    {"min", reinterpret_cast<getter>(THPIInfo_min), nullptr, nullptr, nullptr},
-    {"dtype",
-     reinterpret_cast<getter>(THPIInfo_dtype),
-     nullptr,
-     nullptr,
-     nullptr},
-    {nullptr}};
+    {.name = "bits",
+     .get = reinterpret_cast<getter>(THPDTypeInfo_bits),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "max",
+     .get = reinterpret_cast<getter>(THPIInfo_max),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "min",
+     .get = reinterpret_cast<getter>(THPIInfo_min),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "dtype",
+     .get = reinterpret_cast<getter>(THPIInfo_dtype),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 PyTypeObject THPIInfoType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch.iinfo", /* tp_name */
-    sizeof(THPIInfo), /* tp_basicsize */
-    0, /* tp_itemsize */
-    nullptr, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    reinterpret_cast<reprfunc>(THPIInfo_str), /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    reinterpret_cast<hashfunc>(THPDTypeInfo_hash), /* tp_hash */
-    nullptr, /* tp_call */
-    reinterpret_cast<reprfunc>(THPIInfo_str), /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    reinterpret_cast<richcmpfunc>(THPDTypeInfo_compare), /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    nullptr, /* tp_methods */
-    nullptr, /* tp_members */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch.iinfo", /* tp_name */
+    .tp_basicsize = sizeof(THPIInfo), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = nullptr, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = reinterpret_cast<reprfunc>(THPIInfo_str), /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = reinterpret_cast<hashfunc>(THPDTypeInfo_hash), /* tp_hash */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = reinterpret_cast<reprfunc>(THPIInfo_str), /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = reinterpret_cast<richcmpfunc>(
+        THPDTypeInfo_compare), /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = nullptr, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
     // NOLINTNEXTLINE(*const-cast)
-    const_cast<PyGetSetDef*>(std::data(THPIInfo_properties)), /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    THPIInfo_pynew, /* tp_new */
+    .tp_getset = const_cast<PyGetSetDef*>(
+        std::data(THPIInfo_properties)), /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = THPIInfo_pynew, /* tp_new */
 };
 
 void THPDTypeInfo_init(PyObject* module) {

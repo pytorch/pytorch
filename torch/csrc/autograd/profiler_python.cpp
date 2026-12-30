@@ -373,16 +373,18 @@ void ValueCache::store<CallType::PyCall>(
   auto& locations = std::get<CallType::PyCall>(state_);
   if (locations.find(key) == locations.end()) [[unlikely]] {
     locations[key] = {
-        key.line_number_,
-        at::StringView(std::string(key.filename_)),
-        at::StringView(std::string(key.name_))};
+        .line_no_ = key.line_number_,
+        .filename_ = at::StringView(std::string(key.filename_)),
+        .funcname_ = at::StringView(std::string(key.name_))};
   }
 }
 
 template <>
 ExtraFields<EventType::PyCall>::args_t ValueCache::load<CallType::PyCall>(
     const PyCallKey& key) const {
-  return {std::get<CallType::PyCall>(state_).at(key), std::nullopt};
+  return {
+      .frame_state_ = std::get<CallType::PyCall>(state_).at(key),
+      .module_info_ = std::nullopt};
 }
 
 template <>
@@ -400,12 +402,14 @@ void ValueCache::store<CallType::PyModuleCall>(
       auto* p = it.second.ptr();
       if (py::isinstance<py::str>(it.first) && THPVariable_CheckExact(p)) {
         params_.push_back(
-            {it.first.cast<std::string>(),
-             toTensorMetadata(p),
-             recordIfTensor(py::getattr(it.second, "grad", py::none()))});
+            {.name_ = it.first.cast<std::string>(),
+             .metadata_ = toTensorMetadata(p),
+             .grad_metadata_ =
+                 recordIfTensor(py::getattr(it.second, "grad", py::none()))});
       }
     }
-    cache.cls_and_parameters_[key] = {cls, std::move(params_)};
+    cache.cls_and_parameters_[key] = {
+        .cls_ = cls, .parameters_ = std::move(params_)};
   }
 }
 
@@ -417,11 +421,15 @@ ExtraFields<EventType::PyCall>::args_t ValueCache::load<CallType::PyModuleCall>(
   const auto& cls_and_parameters = cache.cls_and_parameters_.at(key);
   const auto& cls = cls_and_parameters.cls_;
   NNModuleInfo info{
-      key, cls, cache.cls_names_.at(cls), cls_and_parameters.parameters_};
+      .self_ = key,
+      .cls_ = cls,
+      .cls_name_ = cache.cls_names_.at(cls),
+      .parameters_ = cls_and_parameters.parameters_};
   return {
-      /*frame_state_=*/std::get<CallType::PyCall>(state_).at(*cache.location_),
-      /*module_info_=*/std::move(info),
-      /*optimizer_info_=*/std::nullopt};
+      /*frame_state_=*/.frame_state_ =
+          std::get<CallType::PyCall>(state_).at(*cache.location_),
+      /*module_info_=*/.module_info_ = std::move(info),
+      /*optimizer_info_=*/.optimizer_info_ = std::nullopt};
 }
 
 template <>
@@ -443,15 +451,17 @@ void ValueCache::store<CallType::PyOptimizerCall>(
           // the state in question is tied to particular parameters. We can
           // relax this assumption if the need arises.
           params.push_back(
-              {toTensorMetadata(param.ptr()),
-               recordIfTensor(py::getattr(param, "grad", py::none())),
-               unpackTensorMap(py::cast<py::dict>(self.attr("state"))
-                                   .attr("get")(param, py::dict()))});
+              {.metadata_ = toTensorMetadata(param.ptr()),
+               .grad_metadata_ =
+                   recordIfTensor(py::getattr(param, "grad", py::none())),
+               .state_ = unpackTensorMap(py::cast<py::dict>(self.attr("state"))
+                                             .attr("get")(param, py::dict()))});
         }
       }
     }
 
-    cache.cls_and_parameters_[key] = {cls, std::move(params)};
+    cache.cls_and_parameters_[key] = {
+        .cls_ = cls, .parameters_ = std::move(params)};
   }
 }
 
@@ -462,13 +472,16 @@ ExtraFields<EventType::PyCall>::args_t ValueCache::load<
   const auto& cls_and_parameters = cache.cls_and_parameters_.at(key);
   auto cls = cls_and_parameters.cls_;
   OptimizerInfo info{
-      key, cls, cache.cls_names_.at(cls), cls_and_parameters.parameters_};
+      .self_ = key,
+      .cls_ = cls,
+      .cls_name_ = cache.cls_names_.at(cls),
+      .parameters_ = cls_and_parameters.parameters_};
   return {
-      /*frame_state_=*/std::get<CallType::PyCall>(state_).at(
+      /*frame_state_=*/.frame_state_ = std::get<CallType::PyCall>(state_).at(
           // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
           cache.location_.value()),
-      /*module_info_=*/std::nullopt,
-      /*optimizer_info_=*/std::move(info)};
+      /*module_info_=*/.module_info_ = std::nullopt,
+      /*optimizer_info_=*/.optimizer_info_ = std::move(info)};
 }
 
 template <>
@@ -562,46 +575,46 @@ struct TraceContext {
 
 // CPython boilerplate to define `TraceContext` as a proper python object.
 PyTypeObject TraceContextType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "TraceContext", /* tp_name */
-    sizeof(TraceContext), /* tp_basicsize */
-    0, /* tp_itemsize */
-    nullptr, /* tp_dealloc */
-    0,
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "TraceContext", /* tp_name */
+    .tp_basicsize = sizeof(TraceContext), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = nullptr, /* tp_dealloc */
+    .tp_vectorcall_offset = 0,
     /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT, /* tp_flags */
-    "Python tracer TLS", /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    nullptr, /* tp_methods */
-    nullptr, /* tp_members */
-    nullptr, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    PyType_GenericNew, /* tp_new */
-    nullptr /* tp_free */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT, /* tp_flags */
+    .tp_doc = "Python tracer TLS", /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = nullptr, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = nullptr, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = PyType_GenericNew, /* tp_new */
+    .tp_free = nullptr /* tp_free */
 };
 
 #if IS_PYTHON_3_14_PLUS
@@ -1155,10 +1168,10 @@ void PythonTracer::register_gc_callback() {
       c10::make_scope_exit([callbacks]() { Py_DECREF(callbacks); });
 
   static PyMethodDef method_def = {
-      "gc_event_callback",
-      (PyCFunction)gc_event_callback,
-      METH_VARARGS,
-      nullptr};
+      .ml_name = "gc_event_callback",
+      .ml_meth = (PyCFunction)gc_event_callback,
+      .ml_flags = METH_VARARGS,
+      .ml_doc = nullptr};
   PyObject* capsule = PyCapsule_New(this, nullptr, nullptr);
   py_gc_callback = PyCFunction_New(&method_def, capsule);
   Py_DECREF(capsule); // PyCFunction_New increments refcount
@@ -1278,8 +1291,9 @@ void PythonTracer::recordPyCall(
     }
   }();
   const auto time = c10::getApproximateTime();
-  is_startup_frame ? start_frames_.push_back({key, time})
-                   : queue_->getSubqueue()->emplace_py_call(key, time);
+  is_startup_frame
+      ? start_frames_.push_back({.trace_key_ = key, .start_time = time})
+      : queue_->getSubqueue()->emplace_py_call(key, time);
   ++tls.active_frames_;
 }
 
@@ -1339,10 +1353,10 @@ class PostProcess {
       std::vector<python_tracer::CompressedEvent>& enters) {
     for (const auto& frame : start_frames) {
       enters.push_back(
-          {frame.trace_key_,
-           NoTID, // Allows us to detect unhandled start frames
-           {},
-           time_converter_(frame.start_time)});
+          {.key_ = frame.trace_key_,
+           .system_tid_ = NoTID, // Allows us to detect unhandled start frames
+           .kineto_info_ = {},
+           .enter_t_ = time_converter_(frame.start_time)});
     }
   }
 

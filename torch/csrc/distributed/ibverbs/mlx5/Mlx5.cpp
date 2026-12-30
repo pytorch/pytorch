@@ -71,7 +71,12 @@ uint64_t addr(const void* p) {
 }
 
 CqInfo cqInfo(const abi::mlx5dv_cq& cq) {
-  return CqInfo{addr(cq.buf), addr(cq.dbrec), cq.cqe_cnt, cq.cqe_size, cq.cqn};
+  return CqInfo{
+      .buf = addr(cq.buf),
+      .dbrec = addr(cq.dbrec),
+      .cqeCnt = cq.cqe_cnt,
+      .cqeSize = cq.cqe_size,
+      .cqn = cq.cqn};
 }
 
 constexpr uint8_t kCqeInvalidOpOwn = (0xFu << 4) | 1u;
@@ -263,19 +268,19 @@ c10::intrusive_ptr<ExportedQueue> exportQueue(
         qp->deviceName(),
         ": mlx5dv_init_obj returned incomplete queue addresses");
     info = QueueInfo{
-        q->qp_num,
-        addr(dvQp.sq.buf),
-        dvQp.sq.wqe_cnt,
-        dvQp.sq.stride,
-        addr(dvQp.rq.buf),
-        dvQp.rq.wqe_cnt,
-        dvQp.rq.stride,
-        addr(dvQp.dbrec + abi::MLX5_SND_DBR),
-        addr(dvQp.dbrec + abi::MLX5_RCV_DBR),
-        addr(dvQp.bf.reg),
-        dvQp.bf.size,
-        cqInfo(dvSend),
-        cqInfo(dvRecv)};
+        .qpn = q->qp_num,
+        .sqBuf = addr(dvQp.sq.buf),
+        .sqWqeCnt = dvQp.sq.wqe_cnt,
+        .sqStride = dvQp.sq.stride,
+        .rqBuf = addr(dvQp.rq.buf),
+        .rqWqeCnt = dvQp.rq.wqe_cnt,
+        .rqStride = dvQp.rq.stride,
+        .sqDbrec = addr(dvQp.dbrec + abi::MLX5_SND_DBR),
+        .rqDbrec = addr(dvQp.dbrec + abi::MLX5_RCV_DBR),
+        .bfReg = addr(dvQp.bf.reg),
+        .bfSize = dvQp.bf.size,
+        .sendCq = cqInfo(dvSend),
+        .recvCq = cqInfo(dvRecv)};
   });
   std::string deviceName = qp->deviceName();
   return c10::intrusive_ptr<ExportedQueue>::unsafe_steal_from_new(

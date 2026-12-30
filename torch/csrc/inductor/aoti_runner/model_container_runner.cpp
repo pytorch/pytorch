@@ -136,8 +136,9 @@ AOTIModelContainerRunner::AOTIModelContainerRunner(
   entries.reserve(constants.size());
   for (auto& [name, tensor] : constants) {
     entries.push_back(
-        {name.c_str(),
-         torch::aot_inductor::tensor_pointer_to_tensor_handle(&tensor)});
+        {.name = name.c_str(),
+         .handle =
+             torch::aot_inductor::tensor_pointer_to_tensor_handle(&tensor)});
   }
   AOTI_RUNTIME_ERROR_CODE_CHECK(create_with_external_constants_func_(
       &container_handle_,

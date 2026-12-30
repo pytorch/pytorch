@@ -439,93 +439,122 @@ static PyObject* THPStream_richcompare(
 }
 
 static const std::initializer_list<PyMemberDef> THPStream_members = {
-    {"stream_id",
-     T_LONGLONG,
-     offsetof(THPStream, stream_id),
-     READONLY,
-     nullptr},
-    {"device_index",
-     T_LONGLONG,
-     offsetof(THPStream, device_index),
-     READONLY,
-     nullptr},
-    {"device_type",
-     T_LONGLONG,
-     offsetof(THPStream, device_type),
-     READONLY,
-     nullptr},
-    {nullptr}};
+    {.name = "stream_id",
+     .type = T_LONGLONG,
+     .offset = offsetof(THPStream, stream_id),
+     .flags = READONLY,
+     .doc = nullptr},
+    {.name = "device_index",
+     .type = T_LONGLONG,
+     .offset = offsetof(THPStream, device_index),
+     .flags = READONLY,
+     .doc = nullptr},
+    {.name = "device_type",
+     .type = T_LONGLONG,
+     .offset = offsetof(THPStream, device_type),
+     .flags = READONLY,
+     .doc = nullptr},
+    {.name = nullptr}};
 
 static const std::initializer_list<PyGetSetDef> THPStream_properties = {
-    {"device",
-     reinterpret_cast<getter>(THPStream_get_device),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"native_handle",
-     reinterpret_cast<getter>(THPStream_get_native_handle),
-     nullptr,
-     nullptr,
-     nullptr},
-    {nullptr}};
+    {.name = "device",
+     .get = reinterpret_cast<getter>(THPStream_get_device),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "native_handle",
+     .get = reinterpret_cast<getter>(THPStream_get_native_handle),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 static const std::initializer_list<PyMethodDef> THPStream_methods = {
-    {"query", THPStream_query, METH_NOARGS, nullptr},
-    {"synchronize", THPStream_synchronize, METH_NOARGS, nullptr},
-    {"is_capturing", THPStream_is_capturing, METH_NOARGS, nullptr},
-    {"wait_event", THPStream_wait_event, METH_O, nullptr},
-    {"wait_stream", THPStream_wait_stream, METH_O, nullptr},
-    {"record_event",
-     castPyCFunctionWithKeywords(THPStream_record_event),
-     METH_VARARGS | METH_KEYWORDS,
-     nullptr},
-    {"__eq__", reinterpret_cast<PyCFunction>(THPStream_eq), METH_O, nullptr},
-    {"__enter__", THPStream_enter, METH_NOARGS, nullptr},
-    {"__exit__", THPStream_exit, METH_VARARGS, nullptr},
-    {nullptr}};
+    {.ml_name = "query",
+     .ml_meth = THPStream_query,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "synchronize",
+     .ml_meth = THPStream_synchronize,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "is_capturing",
+     .ml_meth = THPStream_is_capturing,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "wait_event",
+     .ml_meth = THPStream_wait_event,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "wait_stream",
+     .ml_meth = THPStream_wait_stream,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "record_event",
+     .ml_meth = castPyCFunctionWithKeywords(THPStream_record_event),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
+    {.ml_name = "__eq__",
+     .ml_meth = reinterpret_cast<PyCFunction>(THPStream_eq),
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "__enter__",
+     .ml_meth = THPStream_enter,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "__exit__",
+     .ml_meth = THPStream_exit,
+     .ml_flags = METH_VARARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr}};
 
 static PyTypeObject THPStreamType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch.Stream", /* tp_name */
-    sizeof(THPStream), /* tp_basicsize */
-    0, /* tp_itemsize */
-    reinterpret_cast<destructor>(THPStream_dealloc), /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    reinterpret_cast<reprfunc>(THPStream_repr), /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    reinterpret_cast<hashfunc>(THPStream_hash), /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch.Stream", /* tp_name */
+    .tp_basicsize = sizeof(THPStream), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc =
+        reinterpret_cast<destructor>(THPStream_dealloc), /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = reinterpret_cast<reprfunc>(THPStream_repr), /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = reinterpret_cast<hashfunc>(THPStream_hash), /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
     // NOLINTNEXTLINE(misc-redundant-expression)
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    THPStream_richcompare, /* tp_richcompare */
-    offsetof(THPStream, weakreflist), /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = THPStream_richcompare, /* tp_richcompare */
+    .tp_weaklistoffset =
+        offsetof(THPStream, weakreflist), /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
     // NOLINTBEGIN(*const-cast)
-    const_cast<PyMethodDef*>(std::data(THPStream_methods)), /* tp_methods */
-    const_cast<PyMemberDef*>(std::data(THPStream_members)), /* tp_members */
-    const_cast<PyGetSetDef*>(std::data(THPStream_properties)), /* tp_getset */
+    .tp_methods =
+        const_cast<PyMethodDef*>(std::data(THPStream_methods)), /* tp_methods */
+    .tp_members =
+        const_cast<PyMemberDef*>(std::data(THPStream_members)), /* tp_members */
+    .tp_getset = const_cast<PyGetSetDef*>(
+        std::data(THPStream_properties)), /* tp_getset */
     // NOLINTEND(*const-cast)
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    THPStream_pynew, /* tp_new */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = THPStream_pynew, /* tp_new */
 };
 
 void THPStream_init(PyObject* module) {

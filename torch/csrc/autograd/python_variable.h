@@ -140,7 +140,8 @@ PythonKernelArgSplit splitPythonKernelArgs(
   while (num_positional > 0 && is_default(num_positional - 1)) {
     --num_positional;
   }
-  return {num_positional, kwarg_only_start};
+  return {
+      .num_positional = num_positional, .kwarg_only_start = kwarg_only_start};
 }
 
 void pushPyOutToStack(

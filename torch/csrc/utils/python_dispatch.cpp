@@ -571,7 +571,7 @@ static py::object pyobject_dispatch_key_set_object(
       // Releasing the old object can run Python (e.g. a weakref callback) that
       // reenters this; drop it after updating the slot and releasing the lock.
       old = slot.obj;
-      slot = {raw_repr, Py_NewRef(obj.ptr())};
+      slot = {.raw_repr = raw_repr, .obj = Py_NewRef(obj.ptr())};
     }
 #ifdef Py_GIL_DISABLED
     PyMutex_Unlock(&cache_mutex);
@@ -1849,11 +1849,11 @@ static void pyobject_redispatch_dealloc(PyObjectRedispatchFunc* self) {
 }
 
 static PyTypeObject PyObjectDispatchFuncType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
 };
 
 static PyTypeObject PyObjectRedispatchFuncType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
 };
 
 static PyObject* make_pyobject_dispatch_func(
@@ -1991,16 +1991,19 @@ static PyObject* auto_dispatch_below_autograd_exit(
 }
 
 static std::array<PyMethodDef, 3> auto_dispatch_below_autograd_methods = {{
-    {"__enter__", auto_dispatch_below_autograd_enter, METH_NOARGS, nullptr},
-    {"__exit__",
-     castPyCFunctionFast(auto_dispatch_below_autograd_exit),
-     METH_FASTCALL,
-     nullptr},
-    {nullptr, nullptr, 0, nullptr},
+    {.ml_name = "__enter__",
+     .ml_meth = auto_dispatch_below_autograd_enter,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "__exit__",
+     .ml_meth = castPyCFunctionFast(auto_dispatch_below_autograd_exit),
+     .ml_flags = METH_FASTCALL,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr},
 }};
 
 static PyTypeObject PyAutoDispatchBelowAutogradType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
 };
 
 // A small RAII guard that lets you explicitly *remove* a key from the TLS
@@ -2794,15 +2797,18 @@ void initDispatchBindings(PyObject* module) {
     return impl->key_set();
   });
   static auto dynamo_dispatch_key_set_methods = std::to_array<PyMethodDef>({
-      {"_dynamo_save_local_dispatch_key_set",
-       dynamo_save_local_dispatch_key_set,
-       METH_NOARGS,
-       nullptr},
-      {"_dynamo_restore_local_dispatch_key_set",
-       dynamo_restore_local_dispatch_key_set,
-       METH_NOARGS,
-       nullptr},
-      {nullptr, nullptr, 0, nullptr},
+      {.ml_name = "_dynamo_save_local_dispatch_key_set",
+       .ml_meth = dynamo_save_local_dispatch_key_set,
+       .ml_flags = METH_NOARGS,
+       .ml_doc = nullptr},
+      {.ml_name = "_dynamo_restore_local_dispatch_key_set",
+       .ml_meth = dynamo_restore_local_dispatch_key_set,
+       .ml_flags = METH_NOARGS,
+       .ml_doc = nullptr},
+      {.ml_name = nullptr,
+       .ml_meth = nullptr,
+       .ml_flags = 0,
+       .ml_doc = nullptr},
   });
   TORCH_CHECK(
       PyModule_AddFunctions(module, dynamo_dispatch_key_set_methods.data()) ==

@@ -202,8 +202,10 @@ class AllocFailReclaimHookTest : public ::testing::Test {
   static Usage usage() {
     const auto stats = alloc::getDeviceStats(0);
     return Usage{
-        static_cast<size_t>(stats.reserved_bytes[kAggregate].current),
-        static_cast<size_t>(stats.allocated_bytes[kAggregate].current)};
+        .reserved =
+            static_cast<size_t>(stats.reserved_bytes[kAggregate].current),
+        .allocated =
+            static_cast<size_t>(stats.allocated_bytes[kAggregate].current)};
   }
 
   static int64_t retries() {
@@ -227,10 +229,12 @@ class AllocFailReclaimHookTest : public ::testing::Test {
             const ReclaimContext& ctx,
             c10::ArrayRef<ReclaimCandidate> candidates) {
           calls_.push_back(HookCall{
-              ctx,
-              ctx.stats ? ctx.stats->reserved_bytes[kAggregate].current : -1,
-              ctx.stats ? ctx.stats->max_split_size : 0,
-              std::vector<ReclaimCandidate>(
+              .context = ctx,
+              .stats_reserved = ctx.stats
+                  ? ctx.stats->reserved_bytes[kAggregate].current
+                  : -1,
+              .stats_max_split_size = ctx.stats ? ctx.stats->max_split_size : 0,
+              .candidates = std::vector<ReclaimCandidate>(
                   candidates.begin(), candidates.end())});
           return policy(ctx, candidates);
         });
@@ -255,7 +259,7 @@ class AllocFailReclaimHookTest : public ::testing::Test {
   MissResult requestPages(size_t pages) {
     const int64_t before = retries();
     allocate(pages);
-    return MissResult{retries() - before, usage()};
+    return MissResult{.retries = retries() - before, .usage = usage()};
   }
 
   size_t page_{0};

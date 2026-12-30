@@ -376,14 +376,14 @@ std::unique_ptr<KinetoObserverContext> ThreadLocalSubqueue::begin_op(
       : "";
   auto [event, corr_id] = torch_ops_.op_events_.emplace_back(
       torch::profiler::impl::TorchOpBasicFields{
-          fn.seqNr(),
-          fn.forwardThreadId(),
-          fn.scope(),
-          fn.isAsync(),
-          fn.handle(),
-          fn.debugHandle(),
-          fn.name(),
-          overload_name});
+          .sequence_number_ = fn.seqNr(),
+          .forward_tid_ = fn.forwardThreadId(),
+          .scope_ = fn.scope(),
+          .is_async_ = fn.isAsync(),
+          .record_function_id_ = fn.handle(),
+          .debug_handle_ = fn.debugHandle(),
+          .name_ = fn.name(),
+          .overload_name_ = overload_name});
   if (config_.report_input_shapes) {
     torch_ops_.inputs_outputs_.push(fn.inputs(), config_.profile_memory);
     auto kwinputs = fn.kwinputs();
@@ -586,7 +586,7 @@ struct SubQueueThreadCache {
 // does not match the RecordQueue's *unique* `id_` it will evict
 // `sub_queue_cache_` and fall back to a different mechanism.
 std::atomic<uint32_t> queue_id_{0};
-thread_local SubQueueThreadCache sub_queue_cache_{0, nullptr};
+thread_local SubQueueThreadCache sub_queue_cache_{.key_ = 0, .ref_ = nullptr};
 
 std::string toString(const ExtraFields<EventType::PyCall>& e) {
   if (e.module_.has_value()) {
@@ -771,7 +771,7 @@ ThreadLocalSubqueue* RecordQueue::getSubqueue() {
              .first;
   }
 
-  sub_queue_cache_ = SubQueueThreadCache{id_, it->second.get()};
+  sub_queue_cache_ = SubQueueThreadCache{.key_ = id_, .ref_ = it->second.get()};
   return it->second.get();
 }
 
@@ -1174,21 +1174,22 @@ class TransferEvents {
 
     // Kineto is inconsistent with types, so we have to cast to int32.
     torch::profiler::impl::kineto::DeviceAndResource device_and_resource{
-        static_cast<int32_t>(activity->deviceId()),
-        static_cast<int32_t>(activity->resourceId())};
+        .device = static_cast<int32_t>(activity->deviceId()),
+        .resource = static_cast<int32_t>(activity->resourceId())};
 
     auto event = Result::create(
         activity->timestamp(),
         noTID, // Placeholder
         device_and_resource,
         ExtraFields<EventType::Kineto>{
-            activity->name(),
-            activity->duration(),
-            static_cast<uint64_t>(activity->correlationId()),
-            activity->type(),
-            {/*id=*/static_cast<uint32_t>(activity->flowId()),
-             /*type=*/static_cast<uint32_t>(activity->flowType()),
-             /*start=*/activity->flowStart()}});
+            .name_ = activity->name(),
+            .duration_ns_ = activity->duration(),
+            .correlation_id_ = static_cast<uint64_t>(activity->correlationId()),
+            .activity_type_ = activity->type(),
+            .flow = {
+                /*id=*/.id = static_cast<uint32_t>(activity->flowId()),
+                /*type=*/.type = static_cast<uint32_t>(activity->flowType()),
+                /*start=*/.start = activity->flowStart()}});
     event->hidden_ = isHiddenEvent(activity);
     // NB: It's tempting to set `event->kineto_activity_`; however we can only
     // guarantee that the events we passed to Kineto are of type
@@ -1237,9 +1238,9 @@ class TransferEvents {
         e->visit(c10::overloaded(
             [&](ExtraFields<EventType::TorchOp>& i) {
               i.flow = {
-                  /*id=*/static_cast<uint32_t>(activity->flowId()),
-                  /*type=*/static_cast<uint32_t>(activity->flowType()),
-                  /*start=*/activity->flowStart()};
+                  /*id=*/.id = static_cast<uint32_t>(activity->flowId()),
+                  /*type=*/.type = static_cast<uint32_t>(activity->flowType()),
+                  /*start=*/.start = activity->flowStart()};
             },
             [](auto&) {}));
         if (config_.get().experimental_config.expose_kineto_event_metadata) {
@@ -1736,7 +1737,10 @@ RecordQueue::getRecords(
 
     for (auto& i : queue.py_calls_) {
       python_enters.push_back(
-          {i.first, queue.tid(), queue.kineto_info(), converter(i.second)});
+          {.key_ = i.first,
+           .system_tid_ = queue.tid(),
+           .kineto_info_ = queue.kineto_info(),
+           .enter_t_ = converter(i.second)});
     }
   }
 

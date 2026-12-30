@@ -363,13 +363,14 @@ struct Symbolizer {
     }
     auto maybe_library = libraryFor(addr);
     if (!maybe_library) {
-      frame_map_[addr] = Frame{"??", "<unwind unsupported>", 0};
+      frame_map_[addr] = Frame{
+          .filename = "??", .funcname = "<unwind unsupported>", .lineno = 0};
       return;
     }
     has_pending_results_ = true;
     // placeholder so repeated addresses in this batch are not re-queried
     // before the pending results have been read back
-    frame_map_[addr] = Frame{"??", "??", 0};
+    frame_map_[addr] = Frame{.filename = "??", .funcname = "??", .lineno = 0};
     auto& entry = getOrCreate(maybe_library->first);
     entry.queried.push_back(addr);
     auto libaddress = maybe_library->second - 1;
@@ -420,9 +421,9 @@ struct Symbolizer {
                .insert_or_assign(
                    name,
                    Entry{
-                       std::make_unique<Communicate>(
+                       .comm = std::make_unique<Communicate>(
                            addr2line_binary_.c_str(), args),
-                       {}})
+                       .queried = {}})
                .first;
     }
     return it->second;
@@ -460,7 +461,8 @@ static std::vector<Frame> symbolize_fast(
       auto it = frame_map.find(f);
       if (it == frame_map.end()) {
         indices_to_lookup.push_back(i);
-        results.emplace_back(Frame{"??", "??", 0});
+        results.emplace_back(
+            Frame{.filename = "??", .funcname = "??", .lineno = 0});
       } else {
         results.emplace_back(it->second);
       }
@@ -477,7 +479,10 @@ static std::vector<Frame> symbolize_fast(
         if (mode == Mode::fast) {
           f = symbolizer.symbolize(library->first, library->second - 1);
         } else {
-          f = Frame{library->first, "??", library->second - 1};
+          f = Frame{
+              .filename = library->first,
+              .funcname = "??",
+              .lineno = library->second - 1};
         }
       }
       if (f.funcname == "??") {

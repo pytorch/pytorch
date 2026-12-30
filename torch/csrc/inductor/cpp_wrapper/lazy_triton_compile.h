@@ -95,11 +95,11 @@ getTmaDescriptorMetadataListAttr(PyObject* obj, const char* attr) {
     PyObject* item = PyList_GetItem(val, i);
     AOTI_TORCH_CHECK(item, "Failed to get TMA descriptor metadata");
     result.push_back({
-        getIntListAttr(item, "block_size"),
-        getIntAttr(item, "elem_size"),
-        getIntAttr(item, "elem_type"),
-        getIntAttr(item, "swizzle"),
-        getBoolAttr(item, "fp4_padded"),
+        .block_size = getIntListAttr(item, "block_size"),
+        .elem_size = getIntAttr(item, "elem_size"),
+        .elem_type = getIntAttr(item, "elem_type"),
+        .swizzle = getIntAttr(item, "swizzle"),
+        .fp4_padded = getBoolAttr(item, "fp4_padded"),
     });
   }
   return result;

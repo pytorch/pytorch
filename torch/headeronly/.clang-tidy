@@ -2,6 +2,7 @@
 # These headers must build as C++17, so checks that suggest C++20 are disabled.
 InheritParentConfig: true
 Checks: '
+-modernize-use-designated-initializers,
 -modernize-use-starts-ends-with,
 -modernize-use-std-bit,
 -readability-container-contains,

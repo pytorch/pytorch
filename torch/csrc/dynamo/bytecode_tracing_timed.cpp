@@ -154,14 +154,16 @@ PyObject* Timings_flush(Timings* self, PyObject* /*unused*/) {
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
 PyMethodDef Timings_methods[] = {
-    {"flush",
-     reinterpret_cast<PyCFunction>(Timings_flush),
-     METH_NOARGS,
-     "Return {timer name: ns} for the nonzero timers and reset them."},
-    {nullptr, nullptr, 0, nullptr},
+    {.ml_name = "flush",
+     .ml_meth = reinterpret_cast<PyCFunction>(Timings_flush),
+     .ml_flags = METH_NOARGS,
+     .ml_doc =
+         "Return {timer name: ns} for the nonzero timers and reset them."},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr},
 };
 
-PyTypeObject TimingsType = {PyVarObject_HEAD_INIT(nullptr, 0)
+PyTypeObject TimingsType = {
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
 };
 
 // The Timings of the tracing pass in progress on this thread, or nullptr.
@@ -228,7 +230,7 @@ PyObject* Timed_vectorcall(
   }
 
   size_t depth = stack.size();
-  stack.push_back({key, 0});
+  stack.push_back({.key = key, .nested_ns = 0});
   int64_t start = now_ns();
   PyObject* result = PyObject_Vectorcall(self->fn, args, nargsf, kwnames);
   int64_t elapsed = now_ns() - start;
@@ -334,33 +336,42 @@ PyObject* Timed_descr_get(PyObject* self, PyObject* obj, PyObject* /*type*/) {
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
 PyGetSetDef Timed_getset[] = {
-    {"__dict__",
-     PyObject_GenericGetDict,
-     PyObject_GenericSetDict,
-     nullptr,
-     nullptr},
-    {nullptr, nullptr, nullptr, nullptr, nullptr},
+    {.name = "__dict__",
+     .get = PyObject_GenericGetDict,
+     .set = PyObject_GenericSetDict,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr,
+     .get = nullptr,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
 };
 
-PyTypeObject TimedType = {PyVarObject_HEAD_INIT(nullptr, 0)
+PyTypeObject TimedType = {
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
 };
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
 PyMethodDef module_methods[] = {
-    {"set_active",
-     set_active,
-     METH_O,
-     "Make timings (or None) the active Timings; return the previous one."},
-    {"get_active", get_active, METH_NOARGS, "Return the active Timings."},
-    {nullptr, nullptr, 0, nullptr},
+    {.ml_name = "set_active",
+     .ml_meth = set_active,
+     .ml_flags = METH_O,
+     .ml_doc =
+         "Make timings (or None) the active Timings; return the previous one."},
+    {.ml_name = "get_active",
+     .ml_meth = get_active,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = "Return the active Timings."},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr},
 };
 
 PyModuleDef module_def = {
-    PyModuleDef_HEAD_INIT,
-    "torch._C._dynamo.bytecode_tracing_timed",
-    "C implementation of torch._dynamo.utils.bytecode_tracing_timed.",
-    -1,
-    module_methods};
+    .m_base = PyModuleDef_HEAD_INIT,
+    .m_name = "torch._C._dynamo.bytecode_tracing_timed",
+    .m_doc = "C implementation of torch._dynamo.utils.bytecode_tracing_timed.",
+    .m_size = -1,
+    .m_methods = module_methods};
 
 } // namespace
 

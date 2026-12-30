@@ -201,10 +201,10 @@ std::unique_ptr<libkineto::IActivityProfilerSession> CuptiPMSamplingProfiler::
   }
 
   const CuptiPMSamplingConfig pmConfig{
-      deviceId,
-      metricNames,
-      config.performanceMetricsSamplingInterval(),
-      config.performanceMetricsLookbackWindow()};
+      .deviceId = deviceId,
+      .metricNames = metricNames,
+      .samplingInterval = config.performanceMetricsSamplingInterval(),
+      .lookbackWindow = config.performanceMetricsLookbackWindow()};
   auto session = std::make_unique<CuptiPMSamplingSession>(pmConfig);
   if (!session->prepare()) {
     return nullptr;

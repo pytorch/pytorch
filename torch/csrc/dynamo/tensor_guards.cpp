@@ -299,18 +299,19 @@ static PyObject* TensorGuards_check_verbose(
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
 static PyMethodDef TensorGuards_methods[] = {
-    {"check",
-     (PyCFunction)(void (*)())TensorGuards_check,
-     METH_VARARGS | METH_KEYWORDS,
-     ""},
-    {"check_verbose",
-     (PyCFunction)(void (*)())TensorGuards_check_verbose,
-     METH_VARARGS | METH_KEYWORDS,
-     "verbose fail reasons for failed checks"},
-    {nullptr} /* Sentinel */
+    {.ml_name = "check",
+     .ml_meth = (PyCFunction)(void (*)())TensorGuards_check,
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = ""},
+    {.ml_name = "check_verbose",
+     .ml_meth = (PyCFunction)(void (*)())TensorGuards_check_verbose,
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = "verbose fail reasons for failed checks"},
+    {.ml_name = nullptr} /* Sentinel */
 };
 
-static PyTypeObject TensorGuardsType = {PyVarObject_HEAD_INIT(nullptr, 0)
+static PyTypeObject TensorGuardsType = {
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
 };
 
 bool add_tensor_guards_type(PyObject* module) {

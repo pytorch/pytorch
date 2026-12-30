@@ -7,6 +7,7 @@ InheritParentConfig: true
 Checks: '
 google-global-names-in-headers,
 misc-definitions-in-headers,
+-modernize-use-designated-initializers,
 -modernize-use-starts-ends-with,
 -modernize-use-std-bit,
 -readability-container-contains,

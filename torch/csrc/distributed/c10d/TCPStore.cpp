@@ -168,7 +168,7 @@ class TCPClient {
 
  private:
   SocketIO io() const {
-    return SocketIO{socket_.handle(), tls_.get()};
+    return SocketIO{.socket = socket_.handle(), .tls = tls_.get()};
   }
 
   Socket socket_;
@@ -282,7 +282,7 @@ using detail::Socket;
 // of TCPStore.
 TCPStore::TCPStore(std::string host, const TCPStoreOptions& opts)
     : Store{opts.timeout},
-      addr_{std::move(host)},
+      addr_{.host = std::move(host)},
       numWorkers_{opts.numWorkers} {
   STATIC_SCOPED_WAIT_COUNTER(pytorch.wait_counter.TCPStore__init);
 
@@ -310,13 +310,13 @@ TCPStore::TCPStore(std::string host, const TCPStoreOptions& opts)
     return value.empty() ? std::nullopt : std::make_optional(value);
   };
   tls_ = {
-      optional(tls.cert),
-      optional(tls.key),
-      optional(tls.ca),
-      optional(tls.psk),
-      optional(tls.peerCert.oid),
-      optional(tls.peerCert.value),
-      optional(tls.peerCert.prefix)};
+      .cert = optional(tls.cert),
+      .key = optional(tls.key),
+      .ca = optional(tls.ca),
+      .psk = optional(tls.psk),
+      .peerCertOid = optional(tls.peerCert.oid),
+      .peerCertValue = optional(tls.peerCert.value),
+      .peerCertPrefix = optional(tls.peerCert.prefix)};
   if (!tls.enabled()) {
     // Preserve disabled TLS even if the environment changes.
     tls_.cert = "";

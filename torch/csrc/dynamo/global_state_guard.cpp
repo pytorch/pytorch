@@ -52,24 +52,25 @@ static PyObject* GlobalStateGuard_load(
 
 // NOLINTNEXTLINE(*array*)
 static PyMethodDef GlobalStateGuard_methods[] = {
-    {"check",
-     (PyCFunction)(void (*)())GlobalStateGuard_check,
-     METH_NOARGS,
-     "Return true if global state was the same as at creation time"},
-    {"reason",
-     (PyCFunction)(void (*)())GlobalStateGuard_reason,
-     METH_NOARGS,
-     "Return string reason for guard check failing"},
-    {"__getstate__",
-     (PyCFunction)(void (*)())GlobalStateGuard_dump,
-     METH_NOARGS,
-     "Return serialized json format"},
-    {"__setstate__",
-     (PyCFunction)(void (*)())GlobalStateGuard_load,
-     METH_VARARGS,
-     "Parse serialized json format"},
-    {nullptr}};
-PyTypeObject GlobalStateGuardType = {PyVarObject_HEAD_INIT(nullptr, 0)
+    {.ml_name = "check",
+     .ml_meth = (PyCFunction)(void (*)())GlobalStateGuard_check,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = "Return true if global state was the same as at creation time"},
+    {.ml_name = "reason",
+     .ml_meth = (PyCFunction)(void (*)())GlobalStateGuard_reason,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = "Return string reason for guard check failing"},
+    {.ml_name = "__getstate__",
+     .ml_meth = (PyCFunction)(void (*)())GlobalStateGuard_dump,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = "Return serialized json format"},
+    {.ml_name = "__setstate__",
+     .ml_meth = (PyCFunction)(void (*)())GlobalStateGuard_load,
+     .ml_flags = METH_VARARGS,
+     .ml_doc = "Parse serialized json format"},
+    {.ml_name = nullptr}};
+PyTypeObject GlobalStateGuardType = {
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
 };
 
 bool add_global_state_guard_type(PyObject* module) {

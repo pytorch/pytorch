@@ -61,7 +61,7 @@ Symbol InternedStrings::_symbol(const std::string& s) {
 
   Symbol sym(sym_to_info_.size());
   string_to_sym_[s] = sym;
-  sym_to_info_.push_back({ns, s, s.substr(pos + strlen("::"))});
+  sym_to_info_.push_back({.ns=ns, .qual_name=s, .unqual_name=s.substr(pos + strlen("::"))});
   return sym;
 }
 

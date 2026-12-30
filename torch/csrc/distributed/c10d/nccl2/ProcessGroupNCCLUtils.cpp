@@ -732,7 +732,9 @@ void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
   // The collective NCCL_WIN_COLL_SYMMETRIC upgrade, if any, happens in
   // ensureSymmetricWindow(), keyed by the base recorded here.
   memoryRegistrationHandles_.emplace(
-      addr, RegistrationHandle{handle, nullptr, len});
+      addr,
+      RegistrationHandle{
+          .regHandle = handle, .winHandle = nullptr, .len = len});
 }
 
 void ProcessGroupNCCL::register_address(

@@ -239,12 +239,12 @@ PyObject* THPCppFunction_input_metadata(PyObject* self, void* /*closure*/) {
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables,modernize-avoid-c-arrays)
 static struct PyMethodDef default_methods[] = {
     THP_FUNCTION_DEFAULT_METHODS,
-    {nullptr}};
+    {.ml_name = nullptr}};
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables,modernize-avoid-c-arrays)
 static struct PyGetSetDef default_properties[] = {
     THP_FUNCTION_DEFAULT_PROPERTIES,
-    {nullptr}};
+    {.name = nullptr}};
 
 PyTypeObject* _initFunctionPyTypeObject(
     PyTypeObject& type,
@@ -252,8 +252,8 @@ PyTypeObject* _initFunctionPyTypeObject(
     PyGetSetDef* function_properties,
     PyMethodDef* function_methods) {
   type.ob_base = {
-    PyObject_HEAD_INIT(nullptr)
-      0};
+      .ob_base =PyObject_HEAD_INIT(nullptr)
+      .ob_size = 0};
   // NOLINTNEXTLINE(misc-redundant-expression)
   type.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC;
   type.tp_name = name;

@@ -193,7 +193,7 @@ void CUDAGraph::capture_begin(MempoolId_t pool/*={0,0}*/, cudaStreamCaptureMode 
     for (int64_t i = 0; i < num_rng_states_; ++i) {
       auto state = c10::make_intrusive<at::CUDAGeneratorCaptureState>();
       state->initialize(capture_dev_);
-      captured_generator_states_.push_back({std::move(state), nullptr});
+      captured_generator_states_.push_back({.capture_state=std::move(state), .generator_state=nullptr});
     }
   }
 
@@ -272,7 +272,7 @@ void CUDAGraph::capture_begin(MempoolId_t pool/*={0,0}*/, cudaStreamCaptureMode 
   c10::cuda::CUDAGraphMemory::markCaptureBegin(
       capture_dev_,
       c10::cuda::CUDAGraphMemory::CaptureRegistration{
-          capture_id_, std::nullopt});
+          .capture_id=capture_id_, .parent_capture_id=std::nullopt});
 
   {
     std::lock_guard<std::mutex> lock(_currently_capturing_graphs_mutex);
@@ -811,7 +811,7 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
         }
       }
     }
-  } rollback{this};
+  } rollback{.self=this};
 
   c10::cuda::CUDACachingAllocator::endAllocateToPool(capture_dev_, mempool_id_);
   at::getHostAllocator(at::kCUDA)->end_allocate_to_pool(mempool_id_);
@@ -834,10 +834,10 @@ getCurrentCUDAStream(), &cond_node, nullptr, 1, cudaStreamSetCaptureDependencies
   c10::cuda::CUDAGraphMemory::markCaptureBegin(
       capture_dev_,
       c10::cuda::CUDAGraphMemory::CaptureRegistration{
-          conditional_graph_capture_ids_.top(),
-          parent_capture_id,
-          child_stream.stream(),
-          parent_dependency_stream.stream()});
+          .capture_id=conditional_graph_capture_ids_.top(),
+          .parent_capture_id=parent_capture_id,
+          .primary_stream=child_stream.stream(),
+          .parent_dependency_stream=parent_dependency_stream.stream()});
 
   conditional_node_streams_.emplace(child_stream);
   rollback.committed = true;

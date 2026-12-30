@@ -54,10 +54,10 @@ inline GroupedScaleSpec make_grouped_scale_spec(
       //   wei: mask=(1<<0)|(1<<2)=0x5 -> scale vary along 0th and 2nd
       //   dimensions, shape [G, N]
       return {
-          is_src ? 0x1 : 0x5,
-          {},
-          dnnl::memory::data_type::f32,
-          /*use_mask_only=*/true};
+          .mask = is_src ? 0x1 : 0x5,
+          .groups = {},
+          .dtype = dnnl::memory::data_type::f32,
+          /*use_mask_only=*/.use_mask_only = true};
     case at::blas::ScalingType::BlockWise1x32:
       // For MxFP8/MxFP4 blockwise scaling, use mask and groups to configure the
       // scales.
@@ -69,16 +69,18 @@ inline GroupedScaleSpec make_grouped_scale_spec(
       //        group shape=[1, 32, 1] but OneDNN only accepts 2D group shapes
       //        now so uses [32, 1].
       return {
-          is_src ? 0x3 : 0x7,
-          is_src ? dnnl::memory::dims{1, 32} : dnnl::memory::dims{32, 1},
-          dnnl::memory::data_type::e8m0,
-          /*use_mask_only=*/false};
+          .mask = is_src ? 0x3 : 0x7,
+          .groups =
+              is_src ? dnnl::memory::dims{1, 32} : dnnl::memory::dims{32, 1},
+          .dtype = dnnl::memory::data_type::e8m0,
+          /*use_mask_only=*/.use_mask_only = false};
     case at::blas::ScalingType::BlockWise1x16:
       return {
-          is_src ? 0x3 : 0x7,
-          is_src ? dnnl::memory::dims{1, 16} : dnnl::memory::dims{16, 1},
-          dnnl::memory::data_type::f8_e4m3,
-          /*use_mask_only=*/false};
+          .mask = is_src ? 0x3 : 0x7,
+          .groups =
+              is_src ? dnnl::memory::dims{1, 16} : dnnl::memory::dims{16, 1},
+          .dtype = dnnl::memory::data_type::f8_e4m3,
+          /*use_mask_only=*/.use_mask_only = false};
     default:
       TORCH_CHECK(
           false, "Unknown scaling_type: ", static_cast<int>(scaling_type));

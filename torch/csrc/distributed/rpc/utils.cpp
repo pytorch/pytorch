@@ -363,7 +363,8 @@ std::string wireSerialize(
   std::vector<at::Tensor> tensorData;
 
   if (!payload.empty()) {
-    entries.push_back({kPayload, payload.data(), payload.size()});
+    entries.push_back(
+        {.name = kPayload, .data = payload.data(), .size = payload.size()});
   }
 
   if (!tensors.empty()) {
@@ -375,7 +376,8 @@ std::string wireSerialize(
     pickler.pushIValue(cloneSparseTensors(tensors));
     pickler.stop();
     tensorData = pickler.tensorData();
-    entries.push_back({kMeta, metaEntry.data(), metaEntry.size()});
+    entries.push_back(
+        {.name = kMeta, .data = metaEntry.data(), .size = metaEntry.size()});
     for (const auto i : c10::irange(tensorData.size())) {
       // Construct WritableTensorData for each tensor in the pickler tensorData
       // Since tensorData is in function scope, and getWritableTensorData just
@@ -386,9 +388,9 @@ std::string wireSerialize(
       // out of scope of this loop.
       auto writeableTensorData = jit::getWriteableTensorData(tensorData[i]);
       entries.push_back(
-          {std::to_string(i),
-           writeableTensorData.data(),
-           writeableTensorData.sizeInBytes()});
+          {.name = std::to_string(i),
+           .data = writeableTensorData.data(),
+           .size = writeableTensorData.sizeInBytes()});
     }
   }
 

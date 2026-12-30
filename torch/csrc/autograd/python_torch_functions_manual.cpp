@@ -403,67 +403,71 @@ static PyObject* THPVariable_numel(
 // being registered through native_functions.yaml, and be tagged cpp / JIT
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
 static PyMethodDef torch_functions_manual[] = {
-    {"asarray",
-     castPyCFunctionWithKeywords(THPVariable_asarray),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"as_tensor",
-     castPyCFunctionWithKeywords(THPVariable_as_tensor),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"from_numpy", THPVariable_from_numpy, METH_STATIC | METH_O, nullptr},
-    {"_from_blob",
-     castPyCFunctionWithKeywords(THPVariable__from_blob),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"frombuffer",
-     castPyCFunctionWithKeywords(THPVariable_frombuffer),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"nonzero",
-     castPyCFunctionWithKeywords(THPVariable_nonzero),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"range",
-     castPyCFunctionWithKeywords(THPVariable_range),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"sparse_coo_tensor",
-     castPyCFunctionWithKeywords(THPVariable_sparse_coo_tensor),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"sparse_compressed_tensor",
-     castPyCFunctionWithKeywords(THPVariable_sparse_compressed_tensor),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"sparse_csr_tensor",
-     castPyCFunctionWithKeywords(THPVariable_sparse_csr_tensor),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"sparse_csc_tensor",
-     castPyCFunctionWithKeywords(THPVariable_sparse_csc_tensor),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"sparse_bsr_tensor",
-     castPyCFunctionWithKeywords(THPVariable_sparse_bsr_tensor),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"sparse_bsc_tensor",
-     castPyCFunctionWithKeywords(THPVariable_sparse_bsc_tensor),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"tensor",
-     castPyCFunctionWithKeywords(THPVariable_tensor),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"get_device",
-     castPyCFunctionWithKeywords(THPVariable_get_device),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
-    {"numel",
-     castPyCFunctionWithKeywords(THPVariable_numel),
-     METH_VARARGS | METH_KEYWORDS | METH_STATIC,
-     nullptr},
+    {.ml_name = "asarray",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_asarray),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "as_tensor",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_as_tensor),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "from_numpy",
+     .ml_meth = THPVariable_from_numpy,
+     .ml_flags = METH_STATIC | METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "_from_blob",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable__from_blob),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "frombuffer",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_frombuffer),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "nonzero",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_nonzero),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "range",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_range),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "sparse_coo_tensor",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_sparse_coo_tensor),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "sparse_compressed_tensor",
+     .ml_meth =
+         castPyCFunctionWithKeywords(THPVariable_sparse_compressed_tensor),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "sparse_csr_tensor",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_sparse_csr_tensor),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "sparse_csc_tensor",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_sparse_csc_tensor),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "sparse_bsr_tensor",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_sparse_bsr_tensor),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "sparse_bsc_tensor",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_sparse_bsc_tensor),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "tensor",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_tensor),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "get_device",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_get_device),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
+    {.ml_name = "numel",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_numel),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS | METH_STATIC,
+     .ml_doc = nullptr},
 };
 
 static PyObject* THPVariable_nonzero(
@@ -572,49 +576,49 @@ static void gatherTorchFunctions(std::vector<PyMethodDef>& torch_functions) {
     torch_functions.push_back(alias_def);
   }
 
-  torch_functions.push_back({nullptr});
+  torch_functions.push_back({.ml_name = nullptr});
   torch_functions.shrink_to_fit();
 }
 
 static PyTypeObject THPVariableFunctions = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C._VariableFunctionsClass", /* tp_name */
-    0, /* tp_basicsize */
-    0, /* tp_itemsize */
-    nullptr, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    nullptr, /* tp_methods */
-    nullptr, /* tp_members */
-    nullptr, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    nullptr /* tp_new */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C._VariableFunctionsClass", /* tp_name */
+    .tp_basicsize = 0, /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = nullptr, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = nullptr, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = nullptr, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = nullptr /* tp_new */
 };
 
 void initTorchFunctions(PyObject* module) {
