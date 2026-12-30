@@ -174,20 +174,9 @@ if(INTERN_BUILD_ATEN_OPS)
   endif()
 
   set(CUSTOM_BUILD_FLAGS)
-  if(INTERN_BUILD_MOBILE)
-    if(USE_VULKAN)
-      list(APPEND CUSTOM_BUILD_FLAGS --backend_whitelist CPU QuantizedCPU Vulkan)
-    else()
-      list(APPEND CUSTOM_BUILD_FLAGS --backend_whitelist CPU QuantizedCPU)
-    endif()
-  endif()
 
   if(SELECTED_OP_LIST)
-    if(TRACING_BASED)
-      message(STATUS "Running tracing-based selective build given operator list: ${SELECTED_OP_LIST}")
-      list(APPEND CUSTOM_BUILD_FLAGS
-        --op_selection_yaml_path ${SELECTED_OP_LIST})
-    elseif(NOT STATIC_DISPATCH_BACKEND)
+    if(NOT STATIC_DISPATCH_BACKEND)
       message(WARNING
         "You have to run tracing-based selective build with dynamic dispatch.\n"
         "Switching to STATIC_DISPATCH_BACKEND=CPU."
@@ -398,7 +387,7 @@ if(INTERN_BUILD_ATEN_OPS)
     else(MSVC)
       list(APPEND CPU_CAPABILITY_FLAGS "${OPT_FLAG} -mavx512f -mavx512bw -mavx512vl -mavx512dq -mfma")
     endif(MSVC)
-  endif(CXX_AVX512_FOUND)
+  endif()
 
   if(CXX_AVX2_FOUND AND NOT "$ENV{USE_CPU_VECTORIZATION}" STREQUAL "0")
     add_compile_definitions("HAVE_AVX2_CPU_DEFINITION")
@@ -434,7 +423,7 @@ if(INTERN_BUILD_ATEN_OPS)
         list(APPEND CPU_CAPABILITY_FLAGS "${OPT_FLAG} -mavx2 -mfma -mf16c ${CPU_NO_AVX256_SPLIT_FLAGS}")
       endif(MSVC)
     endif()
-  endif(CXX_AVX2_FOUND)
+  endif()
 
   if(CXX_VSX_FOUND AND NOT "$ENV{USE_CPU_VECTORIZATION}" STREQUAL "0")
     add_compile_definitions("HAVE_VSX_CPU_DEFINITION")

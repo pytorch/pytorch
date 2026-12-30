@@ -1,6 +1,7 @@
 # Owner(s): ["module: __torch_dispatch__"]
 # ruff: noqa: F841
 
+import contextlib
 import gc
 import pickle
 import sys
@@ -8,14 +9,15 @@ import tempfile
 import unittest
 import weakref
 from copy import deepcopy
+from unittest.mock import patch
 
 import torch
 import torch._dynamo
 from torch import SymInt
 from torch._C import DispatchKey, DispatchKeySet
 from torch._subclasses.fake_tensor import (
-    CppFakeTensorMode,
     FakeTensorMode,
+    maybe_get_fake_mode,
     unset_fake_temporarily,
 )
 from torch.cuda.jiterator import _create_jit_fn
@@ -29,7 +31,6 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
-    fake_tensor_modes,
     first_sample,
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -38,6 +39,7 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     TEST_CUDA,
     TEST_WITH_ROCM,
+    TEST_WITH_TORCHDYNAMO,
     TestCase,
 )
 from torch.testing._internal.custom_op_db import custom_op_db
@@ -321,6 +323,57 @@ class TestPythonRegistration(TestCase):
             pass
         after = torch._C._dispatch_tls_local_exclude_set().raw_repr()
         self.assertEqual(before, after)
+
+    @skipIfTorchDynamo("relies on del destroying the guard right away")
+    def test_auto_dispatch_below_autograd_restores_tls(self) -> None:
+        def exclude_set():
+            return torch._C._dispatch_tls_local_exclude_set().raw_repr()
+
+        def autograd_excluded():
+            return torch._C._dispatch_tls_is_dispatch_key_excluded(
+                torch.DispatchKey.AutogradOther
+            )
+
+        with torch._C._PreserveDispatchKeyGuard():
+            before = exclude_set()
+            self.assertFalse(autograd_excluded())
+            # Creating it takes the guard; __exit__ releases it, while the object
+            # is still alive.
+            guard = torch._C._AutoDispatchBelowAutograd()
+            try:
+                self.assertTrue(autograd_excluded())
+                with guard:
+                    self.assertTrue(autograd_excluded())
+                self.assertEqual(exclude_set(), before)
+                # Released once: destroying it doesn't restore again, which would
+                # undo a guard taken since.
+                autograd_cpu = torch._C.DispatchKeySet(torch.DispatchKey.AutogradCPU)
+                with torch._C._ExcludeDispatchKeyGuard(autograd_cpu):
+                    del guard
+                    self.assertTrue(
+                        torch._C._dispatch_tls_is_dispatch_key_excluded(
+                            torch.DispatchKey.AutogradCPU
+                        )
+                    )
+            finally:
+                guard = None
+            self.assertEqual(exclude_set(), before)
+            # __exit__ releases it after an exception too, while it's still alive.
+            guard = torch._C._AutoDispatchBelowAutograd()
+            try:
+                with self.assertRaisesRegex(ValueError, "boom"):
+                    with guard:
+                        raise ValueError("boom")
+                self.assertEqual(exclude_set(), before)
+            finally:
+                guard = None
+            # Destroying it releases the guard if __exit__ didn't.
+            guard = torch._C._AutoDispatchBelowAutograd()
+            try:
+                self.assertTrue(autograd_excluded())
+            finally:
+                del guard
+            self.assertEqual(exclude_set(), before)
 
     def test_dispatchkeyset_pickle(self) -> None:
         keyset = torch._C.DispatchKeySet(torch._C.DispatchKey.AutogradCPU)
@@ -1923,9 +1976,23 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
         self.assertFalse(all_same_mode([x, None]))
         self.assertFalse(all_same_mode([x, y]))
 
-    @parametrize("mode_type", ["infra", "python_fake", "cpp_fake"])
-    @torch._dynamo.config.patch(use_cpp_fake_tensor=False)
-    def test_mode_detection(self, mode_type):
+    @parametrize(
+        "mode_type,dispatch",
+        [
+            ("infra", "direct"),
+            ("fake", "direct"),
+            ("fake", "python_cia"),
+            ("fake", "native_cia"),
+        ],
+    )
+    @parametrize("active", [False, True])
+    @parametrize("raises", [False, True])
+    def test_mode_detection(self, mode_type, dispatch, active, raises):
+        from torch.utils._python_dispatch import _cpp_fake_mode_tls
+
+        if dispatch != "direct" and TEST_WITH_TORCHDYNAMO:
+            self.skipTest("tests dispatch callbacks without Dynamo")
+
         class InfraMode(TorchDispatchMode):
             @classmethod
             def is_infra_mode(cls):
@@ -1936,10 +2003,26 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
 
         mode_cls = {
             "infra": InfraMode,
-            "python_fake": FakeTensorMode,
-            "cpp_fake": CppFakeTensorMode,
+            "fake": FakeTensorMode,
         }[mode_type]
-        with mode_cls() as mode:
+        mode = mode_cls()
+        seen = []
+
+        def state():
+            return (
+                torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE),
+                torch._C._dispatch_tls_is_dispatch_key_included(DispatchKey.Fake),
+                list(_cpp_fake_mode_tls.stack),
+                torch._C._only_lift_cpu_tensors(),
+                is_in_torch_dispatch_mode(),
+            )
+
+        def check_mode(t=None):
+            seen.append(True)
+            if t is not None:
+                self.assertIs(torch._guards.active_fake_mode(), mode)
+                self.assertFalse(t.is_meta)
+                self.assertTrue(torch._C._only_lift_cpu_tensors())
             self.assertTrue(is_in_torch_dispatch_mode())
             self.assertFalse(is_in_torch_dispatch_mode(include_infra_modes=False))
             with mode:
@@ -1962,21 +2045,53 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
                 self.assertTrue(is_in_torch_dispatch_mode())
                 self.assertFalse(is_in_torch_dispatch_mode(include_infra_modes=False))
             with self.assertRaisesRegex(ValueError, "nested mode"):
-                with mode_cls():
+                with mode_cls() as inner:
+                    if t is not None:
+                        self.assertIs(torch._guards.active_fake_mode(), inner)
                     raise ValueError("nested mode")
             self.assertTrue(is_in_torch_dispatch_mode())
+            if t is not None:
+                self.assertIs(torch._guards.active_fake_mode(), mode)
+            if raises:
+                raise ValueError("outer mode")
+            if t is not None:
+                return t.sin()
 
+        before = state()
+        with (
+            patch.object(type(mode), "avoid_device_init", True)
+            if mode_type != "infra"
+            else contextlib.nullcontext(),
+            _scoped_library("_test_mode_detection", "DEF") as lib,
+            torch.inference_mode(),
+        ):
+            call, args = check_mode, ()
+            if dispatch != "direct":
+                args = (mode.from_tensor(torch.randn(2, 3)),)
+                lib.define("probe(Tensor x) -> Tensor")
+                call = torch.ops._test_mode_detection.probe.default
+                if dispatch == "python_cia":
+                    call.py_impl(DispatchKey.CompositeImplicitAutograd)(check_mode)
+                else:
+                    lib.impl("probe", check_mode, "CompositeImplicitAutograd")
+            with mode if active or dispatch == "direct" else contextlib.nullcontext():
+                installed = state()
+                if raises:
+                    with self.assertRaisesRegex(ValueError, "outer mode"):
+                        call(*args)
+                else:
+                    result = call(*args)
+                    if dispatch != "direct":
+                        self.assertIs(maybe_get_fake_mode(result), mode)
+                self.assertEqual(state(), installed)
+
+        self.assertEqual(seen, [True])
+        self.assertEqual(state(), before)
         self.assertFalse(is_in_torch_dispatch_mode())
         self.assertFalse(is_in_torch_dispatch_mode(include_infra_modes=False))
-        with self.assertRaisesRegex(ValueError, "outer mode"):
-            with mode:
-                raise ValueError("outer mode")
-        self.assertFalse(is_in_torch_dispatch_mode())
 
-    @fake_tensor_modes
-    @torch._dynamo.config.patch(use_cpp_fake_tensor=False)
-    def test_mode_detection_without_enter(self, mode_cls):
-        mode = mode_cls()
+    def test_mode_detection_without_enter(self):
+        mode = FakeTensorMode()
         fake_key = torch._C._TorchDispatchModeKey.FAKE
         self.assertFalse(is_in_torch_dispatch_mode())
         torch._C._set_dispatch_mode(mode)
@@ -1996,15 +2111,13 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
         self.assertFalse(is_in_torch_dispatch_mode())
 
     @skipIfTorchDynamo("uses torch.compile")
-    @fake_tensor_modes
-    @torch._dynamo.config.patch(use_cpp_fake_tensor=False)
-    def test_mode_detection_compiles(self, mode_cls):
+    def test_mode_detection_compiles(self):
         @torch.compile(backend="eager", fullgraph=True)
         def f():
             return is_in_torch_dispatch_mode()
 
         self.assertFalse(f())
-        with mode_cls():
+        with FakeTensorMode():
             self.assertTrue(f())
             with torch._dynamo.config.patch(error_on_recompile=True):
                 self.assertTrue(f())
@@ -2724,9 +2837,8 @@ $0: f32[] = torch._ops.aten.empty.memory_format([], device=device(type='cpu'), p
             fx_g.code.strip(),
             """\
 def forward(self, x_1):
-    sym_size_int = torch.ops.aten.sym_size.int(x_1, 0)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(x_1, 1);  x_1 = None
-    return ((sym_size_int, sym_size_int_1), (sym_size_int, sym_size_int_1))""",
+    sym_size_int = torch.ops.aten.sym_size.int(x_1, 0);  x_1 = None
+    return ((sym_size_int, sym_size_int), (sym_size_int, sym_size_int))""",
         )
 
     def test_data_ptr_respects_numel_slow_path(self):
@@ -3020,6 +3132,7 @@ class TestWrapperSubclassAliasingDevice(TestCase):
 instantiate_device_type_tests(
     TestWrapperSubclassAliasingDevice, globals(), allow_xpu=True
 )
+
 
 if __name__ == "__main__":
     run_tests()

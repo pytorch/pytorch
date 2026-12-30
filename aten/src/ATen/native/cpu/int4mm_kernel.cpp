@@ -477,7 +477,7 @@ inline void tinygemm_kernel(
     int BLOCK_K) {
   tinygemm_kernel_<BLOCK_M, BLOCK_N>(A, B, ScaleAndZeros, C, lda, ldb, ldc, K, BLOCK_K);
 }
-#endif
+#else
 
 template<int BLOCK_N>
 inline float convert_int4_to_float(const uint8_t* b, int n) {
@@ -551,6 +551,7 @@ inline void tinygemm_kernel(
     }
   }
 }
+#endif // !defined(C10_MOBILE) && defined(__aarch64__)
 
 
 #define LAUNCH_TINYGEMM_KERNEL(MB_SIZE, NB_SIZE)                 \

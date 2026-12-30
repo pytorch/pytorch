@@ -133,6 +133,35 @@ void check_lstm_sizes_proj(
 
 struct RNNTest : torch::test::SeedingFixture {};
 
+namespace {
+// By default cuDNN RNNs run float32 math in TF32 on Ampere and later GPUs. That
+// makes CPU-vs-CUDA outputs differ by ~1e-5 to 1e-4 (observed on GB300, sm103),
+// which says nothing about correctness, so these comparisons run in full
+// float32.
+class ScopedDisableCuDNNRNNTF32 {
+ public:
+  ScopedDisableCuDNNRNNTF32()
+      : prev_(at::globalContext().rawFloat32Precision(
+            at::Float32Backend::CUDA,
+            at::Float32Op::RNN)) {
+    at::globalContext().setFloat32Precision(
+        at::Float32Backend::CUDA,
+        at::Float32Op::RNN,
+        at::Float32Precision::IEEE);
+  }
+  ~ScopedDisableCuDNNRNNTF32() {
+    at::globalContext().setFloat32Precision(
+        at::Float32Backend::CUDA, at::Float32Op::RNN, prev_);
+  }
+  ScopedDisableCuDNNRNNTF32(const ScopedDisableCuDNNRNNTF32&) = delete;
+  ScopedDisableCuDNNRNNTF32& operator=(const ScopedDisableCuDNNRNNTF32&) =
+      delete;
+
+ private:
+  at::Float32Precision prev_;
+};
+} // namespace
+
 TEST_F(RNNTest, CheckOutputSizes) {
   LSTM model(LSTMOptions(128, 64).num_layers(3).dropout(0.2));
   // Input size is: sequence length, batch size, input size
@@ -560,6 +589,7 @@ TEST_F(RNNTest, BidirectionalLSTMReverseForward_CUDA) {
 }
 
 TEST_F(RNNTest, BidirectionalMultilayerGRU_CPU_vs_CUDA) {
+  ScopedDisableCuDNNRNNTF32 disable_tf32;
 #ifdef USE_CUDA
   // Get device properties
   const auto prop = at::cuda::getCurrentDeviceProperties();
@@ -624,6 +654,7 @@ TEST_F(RNNTest, BidirectionalMultilayerGRU_CPU_vs_CUDA) {
 }
 
 TEST_F(RNNTest, BidirectionalMultilayerLSTM_CPU_vs_CUDA) {
+  ScopedDisableCuDNNRNNTF32 disable_tf32;
 #ifdef USE_CUDA
   // Get device properties
   const auto prop = at::cuda::getCurrentDeviceProperties();
@@ -687,6 +718,7 @@ TEST_F(RNNTest, BidirectionalMultilayerLSTM_CPU_vs_CUDA) {
 }
 
 TEST_F(RNNTest, BidirectionalMultilayerLSTMProj_CPU_vs_CUDA) {
+  ScopedDisableCuDNNRNNTF32 disable_tf32;
 #ifdef USE_CUDA
   // Get device properties
   const auto prop = at::cuda::getCurrentDeviceProperties();
