@@ -210,8 +210,6 @@ counters: collections.defaultdict[str, Counter[str]] = collections.defaultdict(
 )
 optimus_scuba_log: dict[str, Any] = {}
 troubleshooting_url = "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.recompilation.html"
-nnmodule_doc_url = "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_nn_module.html"
-nnmodule_doc_url_msg = f"See {nnmodule_doc_url} for more information and limitations."
 log = logging.getLogger(__name__)
 
 # profiling compilation time by function
@@ -221,8 +219,6 @@ compilation_time_metrics: dict[str, list[float]] = {}
 # across the process for any "phase" populated by dynamo_timed. Reset if
 # reset_frame_count() is called.
 cumulative_time_spent_ns: dict[str, float] = collections.defaultdict(float)
-
-timer_counter = itertools.count()
 
 
 class ReinplaceCounters:
@@ -1066,18 +1062,6 @@ def add_file_handler() -> contextlib.ExitStack:
     return exitstack
 
 
-def setup_log_file() -> contextlib.ExitStack:
-    exitstack = contextlib.ExitStack()
-    if config.log_file_name is not None:
-        log_file_handler = logging.FileHandler(config.log_file_name)
-        for logger in torch._logging._internal.get_loggers():
-            logger.addHandler(log_file_handler)
-            exitstack.callback(lambda: logger.removeHandler(log_file_handler))
-        return exitstack
-
-    return exitstack
-
-
 def gen_record_file_name(exc: Exception, code: CodeType) -> str:
     return f"{get_debug_dir()}/error_recordings/\
 {code.co_name}_{type(exc).__name__}_{code.co_firstlineno}.rec"
@@ -1514,16 +1498,6 @@ cmp_name_to_op_mapping = {
 }
 
 
-cmp_name_to_op_str_mapping = {
-    "__eq__": "==",
-    "__ne__": "!=",
-    "__lt__": "<",
-    "__le__": "<=",
-    "__gt__": ">",
-    "__ge__": ">=",
-}
-
-
 def tracked_repr(tx: InstructionTranslatorBase, vt: VariableTracker) -> str:
     from .variables.object_protocol import generic_repr
 
@@ -1613,10 +1587,6 @@ def proxy_args_kwargs(args: Any, kwargs: Any) -> tuple[tuple[Any, ...], dict[str
             hints=[],
             from_exc=e,
         )
-
-
-def to_int_ms(v: float | None) -> int | None:
-    return None if v is None else int(v * 1000)
 
 
 # float64 timestamp has a quarter microsecond precision in 2024, so while
@@ -2628,10 +2598,6 @@ def timed(
     return result, t1 - t0  # type: ignore[possibly-undefined]
 
 
-def check_is_cuda(gm: torch.fx.GraphModule, example_inputs: Iterable[Any]) -> bool:
-    return all(x.is_cuda for x in itertools.chain(example_inputs, gm.parameters(True)))
-
-
 common_constant_types: set[type] = {
     int,
     float,
@@ -2857,7 +2823,6 @@ deque_rev_iterator = type(reversed(collections.deque()))
 list_reverseiterator = type(reversed([]))
 list_reverseiterator_len = list_reverseiterator.__length_hint__  # type: ignore[attr-defined]
 object_new = object.__new__
-dict_new = dict.__new__
 dict_methods = {
     method
     for method in itertools.chain(dict.__dict__.values(), OrderedDict.__dict__.values())
@@ -2875,9 +2840,6 @@ frozenset_methods = {
 base_exception_methods = {
     method for method in BaseException.__dict__.values() if callable(method)
 }
-exception_methods = {
-    method for method in Exception.__dict__.values() if callable(method)
-}
 
 
 tuple_new = tuple.__new__
@@ -2893,11 +2855,6 @@ str_methods = {method for method in str.__dict__.values() if callable(method)}
 int_methods = {method for method in int.__dict__.values() if callable(method)}
 float_methods = {method for method in float.__dict__.values() if callable(method)}
 complex_methods = {method for method in complex.__dict__.values() if callable(method)}
-
-# EnumType is the metaclass for Enum classes
-enum_type_methods = {
-    method for method in type(enum.Enum).__dict__.values() if callable(method)
-}
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -3059,16 +3016,6 @@ def set_getitem(s: set[T], n: int) -> T:
         raise IndexError("set index out of range") from None
 
 
-def enum_repr(value: Any, local: bool) -> str:
-    # enum class can override __str__ method. Use __class__ and name attribute
-    # to extract the class name and key name.
-    name = value.__class__.__name__
-    val = value.name
-    scope = "L" if local else "G"
-    local_name = f'{scope}["{name}"].{val}'
-    return local_name
-
-
 def set_example_value(node: torch.fx.Node, example_value: Any) -> None:
     # NB: example_value is a bit of a misnomer, because this is always a fake
     # tensor of some sort.  Furthermore, these example values serve as the
@@ -3088,26 +3035,6 @@ def set_example_value(node: torch.fx.Node, example_value: Any) -> None:
         )
     ):
         node.meta["unbacked_bindings"] = symbol_to_path
-
-
-def _get_fake_tensor(vt: VariableTracker) -> Any:
-    fake_tensor = vt.as_proxy().node.meta.get("example_value")
-    if not is_fake(fake_tensor):
-        from . import graph_break_hints
-        from .exc import unimplemented
-
-        unimplemented(
-            gb_type="Cannot check Tensor object identity without its fake value",
-            context=str(fake_tensor),
-            explanation="TensorVariable is missing a fake example_value.",
-            hints=[*graph_break_hints.DYNAMO_BUG],
-        )
-    return fake_tensor
-
-
-def slice_length(s: slice, seq_len: int) -> int:
-    start, stop, step = s.indices(seq_len)
-    return max(0, (stop - start + (step - (1 if step > 0 else -1))) // step)
 
 
 def raise_args_mismatch(
@@ -3242,45 +3169,6 @@ def key_is_id(
 
 def key_to_id(value: Any) -> list[Any]:
     return [id(k) if key_is_id(k) else k for k in value]
-
-
-def const_repr(x: Any, *, local: Any) -> str:
-    from .trace_rules import is_builtin_callable
-
-    if isinstance(x, (list, tuple)):
-        elems_repr = ",".join(const_repr(s, local=local) for s in x)
-        if isinstance(x, list):
-            return f"[{elems_repr}]"
-        else:
-            if not isinstance(x, tuple):
-                raise AssertionError(f"Expected x to be a tuple, got {type(x)}")
-            if len(x) == 1:
-                return f"({elems_repr},)"
-            else:
-                return f"({elems_repr})"
-    elif isinstance(x, enum.Enum):
-        # To workaround repr(Enum) returning invalid global reference before python 3.11
-        # by calling enum_repr and removing quotes to render enum in guard code.
-        return enum_repr(x, local=local).replace("'", "")
-    elif is_builtin_callable(x):
-        return x.__name__
-    elif isinstance(x, type):
-
-        def fullname(o: Any) -> str:
-            klass = o.__class__
-            module = klass.__module__
-            if module == "builtins":
-                return klass.__qualname__  # avoid outputs like 'builtins.str'
-            return module + "." + klass.__qualname__
-
-        return fullname(x)
-    else:
-        return f"{x!r}"
-
-
-def dict_keys_repr(const_keys: Any, *, local: Any) -> str:
-    keys_str = ",".join(const_repr(s, local=local) for s in const_keys)
-    return "[" + keys_str + "]"
 
 
 GLOBAL_KEY_PREFIX = "__dict_key"
@@ -3771,10 +3659,6 @@ guard_failures: collections.defaultdict[Any, list[Any]] = collections.defaultdic
 # Keep a record of graph break reasons for logging
 graph_break_reasons: list[torch._dynamo.output_graph.GraphCompileReason] = []
 
-# keep record of compiled code, if we are in "error if recompile"
-# to track code that dynamo has compiled previously
-seen_code_map = ExactWeakKeyDictionary()
-
 
 # return same dir unless user changes config between calls
 @functools.cache
@@ -3926,7 +3810,6 @@ state_dict_hook_names = [
     "_load_state_dict_pre_hooks",
     "_load_state_dict_post_hooks",
 ]
-all_hook_names = forward_hook_names + backward_hook_names + state_dict_hook_names
 
 
 def nn_module_has_global_hooks() -> bool:
@@ -4265,35 +4148,6 @@ def get_static_address_type(t: Any) -> StaticInputType | None:
     return None
 
 
-def is_rng_state_getter_or_setter(value: object) -> bool:
-    getters = (
-        # The following two functions are not identical, so don't remove anyone!
-        torch._C.Generator.get_state,
-        torch.default_generator.get_state,
-        torch.get_rng_state,
-        torch.cuda.get_rng_state,
-    )
-    setters = (
-        torch._C.Generator.set_state,
-        torch.default_generator.set_state,
-        torch.set_rng_state,
-        torch.cuda.set_rng_state,
-    )
-    return value in (*setters, *getters)
-
-
-def is_tensor_getset_descriptor(name: str) -> bool:
-    try:
-        attr = inspect.getattr_static(torch.Tensor, name)
-        return type(attr) is types.GetSetDescriptorType
-    except AttributeError:
-        return False
-
-
-def is_torch_function_object(value: object) -> bool:
-    return hasattr(value, "__torch_function__")
-
-
 def has_torch_function(vt: VariableTracker) -> bool:
     # This emulates
     # https://github.com/pytorch/pytorch/blob/8d81806211bc3c0ee6c2ef235017bacf1d775a85/torch/csrc/utils/disable_torch_function.cpp#L315-L323
@@ -4496,12 +4350,6 @@ def warn_once(msg: str, stacklevel: int = 1) -> None:
     warnings.warn(msg, stacklevel=stacklevel + 1)
 
 
-def strip_color_from_string(text: str) -> str:
-    # This regular expression matches ANSI escape codes
-    ansi_escape = re.compile(r"\x1B[@-_][0-?]*[ -/]*[@-~]")
-    return ansi_escape.sub("", text)
-
-
 @contextlib.contextmanager
 def _disable_saved_tensors_hooks_during_tracing() -> Generator[None, None, None]:
     # See NOTE: [Deferring tensor pack/unpack hooks until runtime]
@@ -4578,15 +4426,6 @@ def verify_guard_fn_signature(value: Any) -> None:
         raise InternalTorchDynamoError(
             "Tensor subclass method __metadata_guard__ must be a classmethod"
         )
-
-
-def does_not_override_dict_iter_methods(user_cls: Any) -> bool:
-    return (
-        user_cls.items in (dict.items, OrderedDict.items)
-        and user_cls.values in (dict.values, OrderedDict.values)
-        and user_cls.keys in (dict.keys, OrderedDict.keys)
-        and user_cls.__iter__ in (dict.__iter__, OrderedDict.__iter__)
-    )
 
 
 # Helper functions below are to prevent TorchDynamo to prevent tracing of
