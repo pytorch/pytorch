@@ -479,19 +479,8 @@ class UserDefinedVariable(VariableTracker):
     value: object
 
     def _maybe_get_baseclass_method(self, name: str) -> Any:
-        """Get method from the base class if not overridden in value's __dict__."""
-        # Not getattr: that runs a user __getattr__ on a __slots__ object.
-        instance_dict: dict[str, Any] = {}
-        try:
-            instance_dict = object.__getattribute__(self.value, "__dict__")
-        except AttributeError:
-            pass
-        if name not in instance_dict:
-            try:
-                return inspect.getattr_static(type(self.value), name)
-            except AttributeError:
-                pass
-        return None
+        """Get the method from the type, as CPython does for special methods."""
+        return inspect.getattr_static(type(self.value), name, None)
 
 
 class UserDefinedClassVariable(UserDefinedVariable):
@@ -2520,17 +2509,10 @@ def build_mro_method(
     fn_source: Source | None,
     im_self: VariableTracker,
 ) -> VariableTracker:
-    """func_descr_get for fn, the function found as `name` on im_self's class MRO.
+    """func_descr_get for fn, found as `name` on im_self's class MRO.
 
-    fn_source is normally the function's entry in the defining class's __dict__
-    (type_attr_source), which lets bind_args track the function's closure cells.
-    Guard the function's code through it, so that rebinding it on the class
-    recompiles instead of replaying the traced body. Any other source is not
-    guarded: a GetAttr accessor off TypeSource is not tag-safe.
-
-    The method has no source for an object constructed during tracing, so
-    reconstructing the method can never rebuild the unbound function in its
-    place.
+    The function's code is guarded only through a class __dict__ source: a
+    GetAttr accessor off TypeSource is not tag-safe.
     """
     from .. import trace_rules
     from ..mutation_guard import unpatched_nn_module_init
@@ -2538,18 +2520,18 @@ def build_mro_method(
 
     if fn is torch.nn.Module.__init__:
         fn = unpatched_nn_module_init
+    method_source = im_self.source and AttrSource(im_self.source, name)
 
-    # A torch.compile wrapper is traced through its _torchdynamo_inline target,
-    # whose closure is not the wrapper's, so it gets a wrapper VT.
+    # torch.compile wrapper: trace its _torchdynamo_inline target.
     if inspect.getattr_static(fn, "_torchdynamo_inline", False):
         wrapper_vt = VariableBuilder.create_internal_wrapper_user_function(
-            fn, "_torchdynamo_inline", source=fn_source, attr_name=name
+            fn, "_torchdynamo_inline", source=fn_source
         )
         owner = variables.ConstantVariable.create(None)
-        return wrapper_vt.tp_descr_get_impl(tx, im_self, owner)
+        method_vt = wrapper_vt.tp_descr_get_impl(tx, im_self, owner)
+        return method_vt.clone(source=method_source)
 
-    # A.m and a.m.__func__ must share one VT, so that a write to
-    # A.m.__defaults__ is seen by a.m, before or after a.m is read.
+    # A.m and a.m.__func__ share one VT, so that both see a function write.
     se = tx.output.side_effects
     if fn_source and fn in se:
         fn_vt = VariableTracker.build(tx, fn, fn_source)
@@ -2560,13 +2542,11 @@ def build_mro_method(
             fn_vt = variables.UserFunctionVariable.create_with_source(fn, fn_source)
         else:
             fn_vt = VariableBuilder.create_internal_user_function(fn, source=fn_source)
-        # Track only what the builder would build too, or a later
-        # global read of an allow_in_graph function inlines it.
+        # Tracking an allow_in_graph function would inline its later reads.
         if fn_source and trace_rules.lookup_callable(fn) is None:
             fn_vt = se.track_object_existing(fn, fn_vt)
     if not isinstance(fn_vt, variables.BaseUserFunctionVariable):
         raise AssertionError(f"expected a function VT for {fn}, got {fn_vt}")
-    method_source = im_self.source and AttrSource(im_self.source, name)
     return variables.UserMethodVariable(fn_vt, im_self, source=method_source)
 
 
@@ -3115,8 +3095,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 f"Cannot trace Cython function {name} on user-defined type {self.python_type_name()}"
             )
         if torch._C._dynamo.utils.is_instancemethod(type_attr):  # type: ignore[attr-defined]
-            # instancemethod_descr_get. The GetAttrVariable that
-            # _resolve_descriptor_get returns would call back into this slot.
+            # The GetAttrVariable from _resolve_descriptor_get would recurse here.
             bound = type_attr.__get__(self.value, type(self.value))  # type: ignore[attr-defined]
             return VariableTracker.build(tx, bound, source)
         return _resolve_descriptor_get(tx, type_attr, self, None, name)
@@ -3683,7 +3662,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     ) -> VariableTracker:
         from .. import trace_rules
 
-        method = self._maybe_get_baseclass_method(name)
+        # obj.name(...) is an attribute read, so the instance __dict__ wins.
+        in_instance_dict = type_has_instance_dict(
+            self.value_type
+        ) and name in object_get_dict(self.value)
+        method = None if in_instance_dict else self._maybe_get_baseclass_method(name)
         if method is not None:
             if method is object.__init__:
                 return VariableTracker.tp_init_impl(self, tx, args, kwargs)
@@ -4103,10 +4086,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def _get_class(self, tx: "InstructionTranslatorBase") -> VariableTracker | None:
         if not self._class_is_object_getset():
             return None
-        # An instance built during tracing has no source of its own, but its
-        # class can still be sourced (see cls_source in __init__). Keeping
-        # that provenance is what makes constructing from `obj.__class__`
-        # (e.g. dataclasses.replace) traceable.
+        # cls_source keeps `obj.__class__` traceable for an object built during
+        # tracing, e.g. in dataclasses.replace.
         source = (
             AttrSource(self.source, "__class__") if self.source else self.cls_source
         )
@@ -4182,12 +4163,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         try:
             if not is_python_getattribute:
                 return object_generic_getattr(tx, self, name)
-            # Keep this off VariableTracker.build. The builder installs a guard
-            # on the accessor eagerly; constructing directly records the source
-            # and leaves the guard to whoever consumes it. This path is generic,
-            # but an nn.Module reaching it with an eager guard here made the
-            # guard manager tag-unsafe (test/dynamo/test_guard_manager.py,
-            # test_nn_module_tag_overridden_getattr_safe).
+            # VariableTracker.build would guard the accessor eagerly, which is
+            # not tag-safe for an nn.Module.
             source = self.source and AttrSource(self.source, "__getattribute__")
             fn_vt = VariableBuilder.create_internal_user_function(
                 getattribute, source=source and AttrSource(source, "__func__")
@@ -4195,10 +4172,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             method_vt = variables.UserMethodVariable(fn_vt, self, source=source)
             return method_vt.call_function(tx, [VariableTracker.build(tx, name)], {})
         except ObservedAttributeError:
-            # The type's own C tp_getattro can find more than the generic lookup,
-            # e.g. a threading.local subclass has a per-thread dict that
-            # object_get_dict does not find. Pending writes supersede the live
-            # object, and an AttributeError from a descriptor's __get__ is final.
+            # A C tp_getattro can find more, e.g. on a threading.local subclass.
             se = tx.output.side_effects
             if (
                 not is_python_getattribute
@@ -4240,9 +4214,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             and isinstance(self, variables.UnspecializedNNModuleVariable)
             and name not in object_get_dict(self.value)
         ):
-            # A pending deletion in the traced code can reach here with the
-            # name still in the live dict; guarding absence then would fail
-            # on the frame it was created.
             install_not_in_instance_dict_guard(self.source, name)
         return result
 
@@ -5924,9 +5895,7 @@ class StructSequenceVariable(UserDefinedTupleVariable):
     """
 
     def lookup_tp_getset_member(self, name: str) -> GetSet | Member | None:
-        # PyStructSequence_InitType makes one READONLY PyMemberDef per field, so
-        # the fields depend on the class. They read the tracked items, as
-        # self.value may be underpopulated.
+        # Fields read the tracked items: self.value may be underpopulated.
         if isinstance(self.lookup_class_mro_attr(name), types.MemberDescriptorType):
             fields = namedtuple_fields(self.tuple_cls)
             if name in fields:

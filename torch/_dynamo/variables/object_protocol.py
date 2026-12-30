@@ -217,9 +217,7 @@ Py_TPFLAGS_HEAPTYPE = 1 << 9
 
 
 def type_has_instance_dict(obj_type: type) -> bool:
-    """Whether _PyObject_GetDictPtr finds a __dict__ slot on instances. The
-    flag alone is not enough: Exception subclasses, functions and modules keep
-    their __dict__ at tp_dictoffset.
+    """Whether _PyObject_GetDictPtr finds a __dict__ slot on instances.
 
     https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1417-L1433
     """
@@ -2632,12 +2630,7 @@ def mro_attr_source(
 def type_attr_source(
     tx: "InstructionTranslatorBase", obj: VariableTracker | None, name: str
 ) -> "DictGetItemSource | None":
-    """Source naming the raw attribute *name* resolves to on type(obj)'s MRO.
-
-    An object built during tracing has no source, but its class may
-    (cls_source). Returns None when the class has no source, on a miss, or for
-    a NULL obj.
-    """
+    """Source of the raw attribute *name* on type(obj)'s MRO, if any."""
     if obj is None:
         return None
     if hasattr(obj, "cls_source"):
@@ -2652,8 +2645,7 @@ def type_attr_source(
     if type_attr is NO_SUCH_SUBOBJ:
         return None
 
-    # Guard that the instance __dict__ does not shadow the class attribute.
-    # Not needed for a data descriptor, which wins over the instance __dict__.
+    # Guard that the instance __dict__ does not shadow a non-data descriptor.
     if (
         obj.source
         and type_has_instance_dict(py_type)
@@ -2744,14 +2736,11 @@ def _resolve_descriptor_get(
     class_vt: VariableTracker | None,
     name: str,
 ) -> "VariableTracker | None":
-    """tp_descr_get of an attribute found on the type MRO, or the attribute
-    itself when its type has no __get__. obj is None for access through class_vt
-    itself (C NULL). class_vt is None for type(obj), which is then built only if
-    a descriptor needs it.
+    """tp_descr_get of a type attribute, or the attribute itself if it has none.
 
-    Returns None only for a class or metaclass lookup, when type_attr is not a
-    descriptor with a dedicated VT: type_getattro callers have their own
-    fallback.
+    obj is None for access through class_vt (C NULL). class_vt is None for
+    type(obj), built on demand. Returns None only for a class or metaclass
+    lookup, where the caller has its own fallback.
     """
     from .builder import VariableBuilder
     from .user_defined import (
@@ -2786,10 +2775,11 @@ def _resolve_descriptor_get(
     if is_lru_cache_wrapped_function(type_attr) and not is_class_lookup:
         fn_source = source or type_attr_source(tx, obj, name)
         fn_vt = VariableBuilder.create_internal_wrapper_user_function(
-            type_attr, "__wrapped__", source=fn_source, attr_name=name
+            type_attr, "__wrapped__", source=fn_source
         )
         owner = ConstantVariable.create(None)
-        return fn_vt.tp_descr_get_impl(tx, obj, owner)
+        method_vt = fn_vt.tp_descr_get_impl(tx, obj, owner)
+        return method_vt.clone(source=source)
 
     if class_vt is None:
         cls_source = getattr(obj, "cls_source", None)
@@ -2849,8 +2839,7 @@ def _resolve_descriptor_get(
             descr_vt = VariableTracker.build(tx, type_attr, descr_source, realize=True)
         return descr_vt.tp_descr_get_impl(tx, obj, class_vt)
     if is_data_descriptor(type_attr):
-        # A C data descriptor with no VT (a pybind property, a Cython attribute):
-        # call its getter on the real object.
+        # C data descriptor with no VT, e.g. a pybind property.
         value = obj.get_real_python_backed_value()
         if value is NO_SUCH_SUBOBJ:
             raise _UnhandledDescriptorError(f"unhandled {type(type_attr)} for {name}")
@@ -2899,9 +2888,7 @@ def object_generic_getattr(
     obj: VariableTracker,
     name: str,
 ) -> VariableTracker:
-    """PyObject_GenericGetAttr, i.e. object.__getattribute__. It does not call
-    a user __getattr__: that is up to slot_tp_getattr_hook
-    (UserDefinedObjectVariable.tp_getattro_impl).
+    """PyObject_GenericGetAttr. Does not call a user __getattr__.
 
     https://github.com/python/cpython/blob/e76aa128fe/Objects/object.c#L1611-L1683
     """
@@ -2922,14 +2909,9 @@ def object_generic_getattr(
         return result
 
     if type_attr is not NO_SUCH_SUBOBJ:
-        # If the VT dispatches this method through call_method (a hand-written
-        # override or a tp_methods entry), return a CallMethodVariable that
-        # dispatches through call_method instead of inlining the resolved
-        # method directly.  This preserves custom tracing logic (side effects,
-        # graph nodes, suppression) that MRO-based resolution via
-        # UserMethodVariable would bypass. A tp_methods entry also wins over a
-        # method that Dynamo replaced (Optimizer._init_group is wrapped with
-        # torch.compiler.disable).
+        # Keep the custom tracing logic of a VT that overrides call_method. A
+        # tp_methods entry also wins over a method that Dynamo disabled, e.g.
+        # Optimizer._init_group.
         is_method = _is_method_type(type_attr)
         if obj.lookup_tp_method(name) is not None:
             disabled = getattr(type_attr, "_torchdynamo_disable", False)
@@ -2948,14 +2930,11 @@ def object_generic_getattr(
         return result
 
     if not isinstance(obj, variables.UserDefinedObjectVariable):
-        # Not a user __getattr__: the hook of a VT that raises its own
-        # AttributeError.
+        # Not a user __getattr__: a VT that raises its own AttributeError.
         result = obj.call_getattr_fallback(tx, name)
         if result is not None:
             return result
-        # Such a VT models no instance __dict__, so the miss is CPython's
-        # AttributeError only with generic tp_getattro, no instance __dict__
-        # and no __getattr__; otherwise signal the caller to fall back.
+        # The miss is real only if nothing else could provide the attribute.
         py_type = obj.python_type()
         if (
             type_has_instance_dict(py_type)
@@ -2989,8 +2968,7 @@ def generic_getattr(
     if obj.is_tensor() and name == "_grad":
         name = "grad"
 
-    # Side effects: check for pending attribute mutations. A user object checks
-    # them itself, after its __getattribute__ and the type MRO.
+    # Pending attribute mutations. A user object checks them itself.
     if not isinstance(
         obj, variables.UserDefinedObjectVariable
     ) and tx.output.side_effects.has_pending_mutation_of_attr(obj, name):

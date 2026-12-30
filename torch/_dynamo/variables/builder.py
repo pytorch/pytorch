@@ -911,7 +911,6 @@ class VariableBuilder:
         wrapper_obj: Any,
         attr_to_trace: str,
         source: Source | None = None,
-        attr_name: str | None = None,
     ) -> WrapperUserFunctionVariable:
         """Create a wrapper function without applying trace-rule overrides."""
         if not (
@@ -927,7 +926,7 @@ class VariableBuilder:
             wrapper_cls = FunctionWrapperVariable
         else:
             wrapper_cls = WrapperUserFunctionVariable
-        return wrapper_cls(wrapper_obj, attr_to_trace, attr_name, source=source)
+        return wrapper_cls(wrapper_obj, attr_to_trace, source=source)
 
     @staticmethod
     def create_internal_torch_function_mode_stack_entry(
