@@ -95,8 +95,8 @@ skipIfCPicklerOverflowCrashes = unittest.skipIf(
 
 
 class AOTCompileTestCase(torch._inductor.test_case.TestCase):
-    """Base of the test_aot_compile*.py classes: a fresh Dynamo for every test and a
-    package path of its own."""
+    """Base of the AOT compile tests that compile and save: a fresh Dynamo for every
+    test and a package path of its own. Subclasses turn on enable_aot_compile."""
 
     def path(self):
         path = os.path.join(cache_dir(), f"package_{self.id()}")
