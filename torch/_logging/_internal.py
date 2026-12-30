@@ -252,6 +252,7 @@ def set_logs(
     export: int | None = None,
     modules: dict[str, int | bool] | None = None,
     cudagraphs: bool = False,
+    breakable_cuda_graphs: bool = False,
     sym_node: bool = False,
     compiled_autograd: bool = False,
     compiled_autograd_verbose: bool = False,
@@ -458,6 +459,10 @@ def set_logs(
         cudagraphs (:class:`bool`):
             Whether to emit debug info from wrapping Inductor generated code with CUDA graphs. Default: ``False``
 
+        breakable_cuda_graphs (:class:`bool`):
+            Whether to log :class:`torch.cuda.breakable_graph` capture steps. Enables
+            GPU tracing for the rest of the process. Default: ``False``
+
         cudagraph_static_inputs (:class:`bool`):
             Whether to emit debug info for cudagraph static input detection. Default: ``False``
 
@@ -603,6 +608,7 @@ def set_logs(
         sym_node=sym_node,
         export=export,
         cudagraphs=cudagraphs,
+        breakable_cuda_graphs=breakable_cuda_graphs,
         compiled_autograd=compiled_autograd,
         compiled_autograd_verbose=compiled_autograd_verbose,
         cudagraph_static_inputs=cudagraph_static_inputs,
