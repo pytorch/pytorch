@@ -576,6 +576,103 @@ class TestFakeDistributedP2PSubgroup(DynamoTestCase):
         self.assertIn("['isend', 'irecv'], [1, 1],", graph)
         self.assertNotIn("[2, 2]", graph)
 
+    @torch._dynamo.config.patch(enable_p2p_compilation=True)
+    def test_compiled_batch_isend_irecv_mixed_groups_rejected(self):
+        # Regression test for #210180: eager batch_isend_irecv raises
+        # ValueError("All ops need to use the same group.") for mixed
+        # groups; the compiled rewrite must not silently lower all ops
+        # under the first op's group.
+        other_group = dist.new_group([0, 1])
+        @torch.compile(fullgraph=True, backend="eager")
+        def fn(send_tensor, recv_tensor):
+            ops = [
+                dist.P2POp(dist.isend, send_tensor, group_peer=1, group=other_group),
+                dist.P2POp(dist.irecv, recv_tensor, group_peer=1, group=self.subgroup),
+            ]
+            for w in dist.batch_isend_irecv(ops):
+                w.wait()
+        with self.assertRaisesRegex(Exception, "All ops need to use the same group"):
+            fn(torch.ones(10), torch.zeros(10))
+
+
+    @torch._dynamo.config.patch(enable_p2p_compilation=True)
+    def test_compiled_batch_isend_irecv_mixed_groups_both_orders(self):
+        # Mixed groups must be rejected regardless of which op's group
+        # comes first.
+        other_group = dist.new_group([0, 1])
+        for first, second in [
+            (other_group, self.subgroup),
+            (self.subgroup, other_group),
+        ]:
+
+            @torch.compile(fullgraph=True, backend="eager")
+            def fn(send_tensor, recv_tensor, first, second):
+                ops = [
+                    dist.P2POp(
+                        dist.isend, send_tensor, group_peer=1, group=first
+                    ),
+                    dist.P2POp(
+                        dist.irecv, recv_tensor, group_peer=1, group=second
+                    ),
+                ]
+                for w in dist.batch_isend_irecv(ops):
+                    w.wait()
+
+            with self.assertRaisesRegex(
+                Exception, "All ops need to use the same group"
+            ):
+                fn(torch.ones(10), torch.zeros(10), first, second)
+
+
+    @torch._dynamo.config.patch(enable_p2p_compilation=True)
+    def test_compiled_batch_isend_irecv_mixed_and_matching_orders(self):
+        # A mixed-group call must not poison a later matching call,
+        # and a matching call must not let a later mixed call reuse
+        # its graph; check both orders.
+        other_group = dist.new_group([0, 1])
+        for mixed_first in (True, False):
+            backend = EagerAndRecordGraphs()
+
+            @torch.compile(fullgraph=True, backend=backend)
+            def fn(send_tensor, recv_tensor, first, second):
+                ops = [
+                    dist.P2POp(
+                        dist.isend, send_tensor, group_peer=1, group=first
+                    ),
+                    dist.P2POp(
+                        dist.irecv, recv_tensor, group_peer=1, group=second
+                    ),
+                ]
+                for w in dist.batch_isend_irecv(ops):
+                    w.wait()
+
+            def mixed_call():
+                with self.assertRaisesRegex(
+                    Exception, "All ops need to use the same group"
+                ):
+                    fn(
+                        torch.ones(10),
+                        torch.zeros(10),
+                        other_group,
+                        self.subgroup,
+                    )
+
+            def matching_call():
+                fn(
+                    torch.ones(10),
+                    torch.zeros(10),
+                    self.subgroup,
+                    self.subgroup,
+                )
+
+            if mixed_first:
+                mixed_call()
+                matching_call()
+            else:
+                matching_call()
+                mixed_call()
+            self.assertEqual(len(backend.graphs), 1)
+
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
