@@ -158,6 +158,16 @@ def _mutated_input_desc(desc: AOTOutput | None) -> AOTInput | None:
     return None
 
 
+def _pin_mutable_input_read(node: fx.Node) -> bool:
+    results = _tensor_results(node)
+    if any(n.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE for n in results):
+        return False
+    for pinned in results:
+        pinned.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+        pinned.meta["reads_fw_mutated_input"] = True
+    return True
+
+
 def force_save_fw_mutated_input_readers(joint_module: fx.GraphModule) -> None:
     # Recomputing a read of an input the forward mutates is not equivalent to
     # saving that read. Example, where x requires grad and buf does not:
@@ -275,17 +285,8 @@ def force_save_fw_mutated_input_readers(joint_module: fx.GraphModule) -> None:
                 if user not in tainted:
                     tainted.add(user)
                     stack.append(user)
-            else:
-                results = _tensor_results(user)
-                if any(
-                    n.meta.get("recompute") == CheckpointPolicy.MUST_RECOMPUTE
-                    for n in results
-                ):
-                    honored.append(user)
-                    continue
-                for pinned in results:
-                    pinned.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-                    pinned.meta["reads_fw_mutated_input"] = True
+            elif not _pin_mutable_input_read(user):
+                honored.append(user)
     if honored:
         warning_once(
             log,

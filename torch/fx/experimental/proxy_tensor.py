@@ -20,6 +20,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import _GeneratorContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass, field
+from types import MethodWrapperType
 from typing import (
     Any,
     cast,
@@ -553,7 +554,7 @@ def _get_proxies(t: torch.Tensor | TraceableWrapperSubclass) -> list[Proxy]:
             t_inner = torch._from_functional_tensor(t_inner.elem)
         if not isinstance(t_inner, torch.Tensor):
             continue
-        proxy_tensor = get_proxy_slot(t_inner, tracer)
+        proxy_tensor = get_proxy_slot(t_inner, tracer, None)
         if proxy_tensor is not None:
             proxies.append(proxy_tensor.proxy)
     return proxies
@@ -2154,6 +2155,9 @@ def set_original_aten_op(
         yield
 
 
+_TENSOR_DATA_DESCRIPTOR = inspect.getattr_static(Tensor, "data")
+
+
 class TorchFunctionMetadataMode(TorchFunctionMode):
     def __init__(self, tracer: _ProxyTracer) -> None:
         self.tracer = tracer
@@ -2176,7 +2180,16 @@ class TorchFunctionMetadataMode(TorchFunctionMode):
             and any(isinstance(s, py_sym_types) for s in args[0].size())
         ):
             return torch.ops.aten.sym_size.default(*args, **kwargs)
-        return func(*args, **kwargs)
+        out = func(*args, **kwargs)
+        # Without Dynamo, .data and detach() lower to the same ATen op.
+        if (
+            type(func) is MethodWrapperType
+            and func.__self__ is _TENSOR_DATA_DESCRIPTOR
+            and isinstance(out, FunctionalTensor)
+        ):
+            for proxy in _get_proxies(out):
+                proxy.node.meta["saved_tensor_from_data_alias"] = True
+        return out
 
 
 _temp_remove_metadata_torch_function_mode = _make_temp_remove_mode_context_manager(

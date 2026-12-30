@@ -69,7 +69,7 @@ def rewire_bwd_graph_outputs(
     bwd_graph: torch.fx.Graph,
     bwd_freevars: dict[Proxy, Proxy],
     orig_fwd_args: list[VariableTracker],
-) -> None:
+) -> list[int]:
     # ---------------------------------------------------------------------
     # Forward–Backward Input/Output Alignment
     #
@@ -173,6 +173,7 @@ def rewire_bwd_graph_outputs(
         return bwd_freevars.get(vt.proxy, vt.proxy).node  # type: ignore[attr-defined]
 
     tensor_args_seen: list[Any] = []
+    outer_fwd_proxy_to_bwd_node: dict[Proxy, torch.fx.Node | None] = {}
     for arg in orig_fwd_args:
         if arg.is_tensor():
             fake_tensor = _get_fake_value(arg)
@@ -187,10 +188,9 @@ def rewire_bwd_graph_outputs(
                     ],
                 )
             tensor_args_seen.append(fake_tensor)
+            outer_fwd_proxy_to_bwd_node[arg.as_proxy()] = None
 
     # Find the mapping between orig_fwd_args and bwd_out
-    # pyrefly: ignore [implicit-any]
-    outer_fwd_proxy_to_bwd_node = {}
     if isinstance(bwd_out, (ListVariable, TupleVariable)):
         bwd_outs = bwd_out.items
         for idx, fwd_arg in enumerate(orig_fwd_args):
@@ -212,8 +212,6 @@ def rewire_bwd_graph_outputs(
                         raise AssertionError(
                             "Expected backward output ConstantVariable to have value None"
                         )
-                    # type: ignore[attr-defined]
-                    outer_fwd_proxy_to_bwd_node[fwd_arg.proxy] = None
 
     elif bwd_out.is_tensor():
         # type: ignore[attr-defined]
@@ -223,15 +221,24 @@ def rewire_bwd_graph_outputs(
     # can instead walk through the fwd_freevars, which is a insertion sorted
     # dictionary and therefore represents the outer_proxies for the
     # placeholder in the same order as that as placeholders.
-    rewired_bwd_outputs = [
-        outer_fwd_proxy_to_bwd_node.get(fwd_proxy) for fwd_proxy in fwd_freevars
-    ]
+    # Only direct tensor arguments create autograd edges. A direct argument
+    # with a None gradient still differs from padding for a lifted capture.
+    rewired_bwd_outputs = []
+    captured_input_idx = []
+    for i, proxy in enumerate(fwd_freevars):
+        if proxy in outer_fwd_proxy_to_bwd_node:
+            rewired_bwd_outputs.append(outer_fwd_proxy_to_bwd_node[proxy])
+        else:
+            rewired_bwd_outputs.append(None)
+            if isinstance(_get_fake_value(proxy), torch.Tensor):
+                captured_input_idx.append(i)
 
     for node in bwd_graph.find_nodes(op="output"):
         bwd_graph.erase_node(node)
         break
     bwd_graph.output(tuple(rewired_bwd_outputs))
     bwd_graph.lint()
+    return captured_input_idx
 
 
 def handle_saved_tensors_wiring(
@@ -241,6 +248,7 @@ def handle_saved_tensors_wiring(
     fwd_graph_body_outputs: list[VariableTracker],
     bwd_graph: torch.fx.Graph,
     bwd_freevars: dict[Proxy, Proxy],
+    fwd_only: list[torch.fx.Node],
 ) -> tuple[torch.fx.Graph, torch.fx.Graph]:
     # ---------------------------------------------------------------------
     # Rewiring Forward Outputs to Backward Inputs (and Handling Saved Tensors)
@@ -372,7 +380,7 @@ def handle_saved_tensors_wiring(
     # To address Problem (2), we must incorporate any tensors that were saved
     # (or otherwise smuggled) from the forward pass into the backward graph.
     #
-    # Fortunately, these are easy to identify: they appear in `bwd_freevars`.
+    # Values with uses in the backward graph appear in `bwd_freevars`.
     # `bwd_freevars` maps outer-graph lifted proxies to inner-graph placeholder
     # proxies. Because the backward graph is traced using proxies originating
     # from `fwd_out`, any value lifted into the backward graph represents a
@@ -402,11 +410,9 @@ def handle_saved_tensors_wiring(
         fwd_graph.erase_node(node)
         break
 
-    # The signature is now ((*existing_outputs), (*extra_outputs)). Please
-    # take a look at AutogradFunctionApply where we take the saved_tensors
-    # out in the forward method to save for backward.
-    new_fwd_graph_outputs = (fwd_output_nodes, tuple(extra_fwd_output_nodes))
-    fwd_graph.output(new_fwd_graph_outputs)
+    # AutogradFunctionApply retains only the second result for backward.
+    # Expose the remaining saves to its forward interpreter for alias tracking.
+    fwd_graph.output((fwd_output_nodes, tuple(extra_fwd_output_nodes), *fwd_only))
     fwd_graph.lint()
 
     # Now lets change the bwd graph. Gradients are named grad_<fwd output>

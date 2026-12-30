@@ -116,7 +116,13 @@ def remove_no_ops(
     Ops are kept when removing them would create a user-visible input-output
     or output-output alias (see "Altering Aliasing" in fx_passes/README.md).
     """
-    from .post_grad import _aliased_by_writing_op, _UserVisibleAliasTracker
+    from torch._functorch.partitioners import _pin_mutable_input_read
+
+    from .post_grad import (
+        _aliased_by_writing_op,
+        _input_copy_used_in_backward,
+        _UserVisibleAliasTracker,
+    )
 
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
@@ -198,6 +204,9 @@ def remove_no_ops(
                     return
 
             if _aliased_by_writing_op(node, [replacement]):
+                return
+            if _input_copy_used_in_backward(node, replacement):
+                _pin_mutable_input_read(node)
                 return
 
             node.replace_all_uses_with(replacement)

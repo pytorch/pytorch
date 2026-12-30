@@ -10,7 +10,7 @@ import functools
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, NewType, Protocol, TYPE_CHECKING, TypeAlias, TypeVar
+from typing import Any, Literal, NewType, Protocol, TYPE_CHECKING, TypeAlias, TypeVar
 from typing_extensions import ParamSpec
 
 import torch
@@ -51,6 +51,7 @@ zip = strict_zip
 
 ActInputPath: TypeAlias = tuple[int, tuple[str, ...]]
 ActInputPaths: TypeAlias = Sequence[ActInputPath]
+SavedTensorInputAlias: TypeAlias = int | Literal["data"] | None
 
 
 OutputType = Enum(
@@ -562,6 +563,18 @@ class ViewAndMutationMeta:
     # that case can still lose the write under cudagraphs, and graphs with
     # AsyncCollectiveTensor inputs are left out.
     saved_tensor_inputs_mutated_in_bw: dict[int, int] = field(default_factory=dict)
+    # For a checked save, the flat index of its version counter owner,
+    # "data" for an independent counter, or None to keep the backend's counter.
+    # For a live stash, the index identifies the input itself or the base
+    # of a view, distinguished by saved_tensor_is_graph_input.
+    # Indices count unwrapped subclass inputs and exclude effect tokens and RNG.
+    saved_tensor_input_alias_indices: list[SavedTensorInputAlias] = field(
+        default_factory=list
+    )
+    # For each prunable save, the input and output gradients that can require
+    # its version check. Bits index CompiledFunction's arguments and returns.
+    # Zero means that dimension cannot be used to omit the check.
+    saved_tensor_grad_masks: dict[int, tuple[int, int]] = field(default_factory=dict)
     # The grad_enabled mutation that will be emitted in the runtime_wrapper epilogue
     # NOTE: AOTAutograd will assume that the ambient `is_grad_enabled` is the grad mode
     # that is intended to be in effect prior to running the graph, in keeping with

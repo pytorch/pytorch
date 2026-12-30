@@ -153,11 +153,33 @@ class AutogradFunctionApplyVariable(VariableTracker):
             self.trace_forward_graph(tx, ctx, fwd_tracer, args, kwargs)
         )
 
+        # Only unpacking ctx.saved_tensors in backward checks their versions.
+        if ctx.saved_tensors is not None:
+            ctx.saved_tensors.unpacked = False
         bwd_args, bwd_out, bwd_graph, bwd_freevars, bwd_graph_output_vts = (
             self.trace_backward_graph(tx, ctx, fwd_tracer, fwd_out, fwd_fn)
         )
 
-        rewire_bwd_graph_outputs(fwd_freevars, bwd_out, bwd_graph, bwd_freevars, args)
+        # See Note [Activations with no version counter checks in eager].
+        # A tensor unpacked only for its shape may not appear in bwd_freevars.
+        saved_for_backward_idx: list[int] = []
+        fwd_only: list[torch.fx.Node] = []
+        if ctx.saved_tensors is not None and ctx.saved_tensors.unpacked:
+            saved = OrderedSet(
+                t.as_proxy() for t in ctx.saved_tensors.tensors if t.is_tensor()
+            )
+            saved_for_backward_idx = [
+                i for i, p in enumerate(bwd_freevars) if p in saved
+            ]
+            fwd_only = [
+                fwd_tracer.maybe_lift_tracked_freevar_to_input(p).node
+                for p in saved
+                if p not in bwd_freevars
+            ]
+
+        captured_input_idx = rewire_bwd_graph_outputs(
+            fwd_freevars, bwd_out, bwd_graph, bwd_freevars, args
+        )
 
         fwd_graph, bwd_graph = handle_saved_tensors_wiring(
             fwd_out,
@@ -166,6 +188,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
             fwd_graph_output_vts,  # type: ignore[arg-type]
             bwd_graph,
             bwd_freevars,
+            fwd_only,
         )
 
         # If users call ctx.mark_non_differentiable, we should capture these output tensors who
@@ -213,25 +236,6 @@ class AutogradFunctionApplyVariable(VariableTracker):
                     ],
                 )
 
-        # See Note [Activations with no version counter checks in eager]
-        # Compute which tensors in bwd_freevars came from ctx.save_for_backward.
-        # This allows AOT autograd to distinguish between tensors saved via
-        # save_for_backward vs those stashed directly on ctx (e.g., ctx.x = x).
-        saved_for_backward_idx = []
-        if ctx.saved_tensors is not None and len(ctx.saved_tensors.tensors) > 0:
-            # Build a set of proxies that were passed to save_for_backward
-            saved_tensor_proxies = OrderedSet()
-            for tensor_vt in ctx.saved_tensors.tensors:
-                if tensor_vt.is_tensor():
-                    saved_tensor_proxies.add(tensor_vt.as_proxy())
-
-            # bwd_freevars is a dict of outer-graph proxy -> inner-graph proxy
-            # for all tensors passed from fwd to bwd. Find which indices
-            # correspond to save_for_backward tensors.
-            for i, fwd_proxy in enumerate(bwd_freevars.keys()):
-                if fwd_proxy in saved_tensor_proxies:
-                    saved_for_backward_idx.append(i)
-
         # Store fwd_body
         fwd_nn_modules = tx.output.tracing_context.module_context.copy_graphstate()
         fwd_name = tx.output.install_subgraph(
@@ -257,6 +261,8 @@ class AutogradFunctionApplyVariable(VariableTracker):
             "non_differentiable_idx": non_differentiable_idx,
             "saved_for_backward_idx": saved_for_backward_idx,
         }
+        if captured_input_idx:
+            kwargs_for_fn["captured_input_idx"] = captured_input_idx
         # Preserve the existing HOP call shape for the common no-mark_dirty case.
         if dirty_idx:
             kwargs_for_fn["dirty_idx"] = dirty_idx
