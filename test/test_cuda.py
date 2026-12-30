@@ -6993,6 +6993,39 @@ torch._C._cuda_setCheckpointPoolState(device, state, [], [])
         g.reset()
         self.assertEqual(g_default_pool.use_count(), 1)
 
+    @unittest.skipIf(not EXPANDABLE_SEGMENTS, "requires expandable_segments")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH or TEST_CUDAMALLOCASYNC, "requires native CUDA graphs"
+    )
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    def test_graph_pool_survives_partial_unmap(self):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            # Reuse half of one mapping, leaving a whole page free to unmap.
+            scratch = torch.empty(2 * LARGE_BUFFER, dtype=torch.uint8, device="cuda")
+            del scratch
+            out = int8_cuda(LARGE_BUFFER)
+
+        pool = graph.pool()
+        device = out.device.index
+        graph.replay()
+        torch.cuda.synchronize()
+        graph.reset()
+
+        def mapped_bytes():
+            segments = torch.cuda.memory_snapshot(mempool_id=pool, include_traces=False)
+            return sum(s["total_size"] for s in segments if s["segment_type"] == "large")
+
+        self.assertEqual(mapped_bytes(), 2 * LARGE_BUFFER)
+        torch.cuda.empty_cache()
+        self.assertEqual(mapped_bytes(), LARGE_BUFFER)
+        self.assertEqual(out[0].item(), 1)
+
+        del out
+        torch.cuda.empty_cache()
+        with self.assertRaisesRegex(RuntimeError, "Could not find pool of id"):
+            torch._C._cuda_checkPoolLiveAllocations(device, pool, set())
+
     @unittest.skipIf(
         (not TEST_CUDA_GRAPH) or TEST_CUDAMALLOCASYNC,
         "CUDA >= 11.0 or ROCM >= 5.3 required for graphs",
