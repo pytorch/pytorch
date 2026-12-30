@@ -3154,6 +3154,35 @@ class TestReductionsDevice(TestCase):
                                  (False, True),):
             self._compare_std_var_with_numpy('std', device, dtype, *test_case)
 
+    @dtypes(torch.double, torch.float)
+    @skipIfMPS
+    def test_std_var_out_dtype_precision(self, device, dtype):
+        if dtype == torch.double:
+            x = torch.tensor([[1766000000., 1.], [1766000010., 2.], [1766000020., 3.]],
+                             device=device, dtype=dtype)
+            out_dtype = torch.float
+        else:
+            x = torch.tensor([[70000., 1.], [70002., 2.], [70004., 3.]],
+                             device=device, dtype=dtype)
+            out_dtype = torch.half
+        for op in (torch.std, torch.var):
+            for t, dim in ((x, 0), (x.t(), 1), (x[:, 0], 0)):
+                expected = op(t, dim=dim).to(out_dtype)
+                out = torch.empty_like(expected)
+                self.assertEqual(op(t, dim=dim, out=out), expected)
+                self.assertEqual(out, expected)
+
+    @dtypes(torch.cdouble)
+    @skipIfMPS
+    def test_std_var_complex_out_dtype_precision(self, device, dtype):
+        x = torch.tensor([[1766000000. + 1j, 1. + 1j],
+                          [1766000010. + 2j, 2. + 2j],
+                          [1766000020. + 3j, 3. + 3j]], device=device, dtype=dtype)
+        for op in (torch.std, torch.var):
+            expected = op(x, dim=0).float()
+            out = torch.empty_like(expected)
+            self.assertEqual(op(x, dim=0, out=out), expected)
+
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
     @skipIfMPS
     def test_var_correction_vs_numpy(self, device, dtype):
