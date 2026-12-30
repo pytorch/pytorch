@@ -1267,7 +1267,7 @@ class TestAOTAutogradLayouts(TestCase):
     def test_partitioner_fw_graphsafe_rng_before_seed_offset(self):
         from unittest.mock import patch
 
-        from torch._functorch.partitioners import (
+        from torch._functorch._aot_autograd._partitioner_rng import (
             _find_fw_graphsafe_rng_insert_after,
             apply_graphsafe_rng_functionalization,
             thread_graphsafe_rng_from_hops,
@@ -1349,7 +1349,7 @@ class TestAOTAutogradLayouts(TestCase):
             clone_state=lambda: torch.empty(0, dtype=torch.uint8)
         )
         with patch(
-            "torch._functorch.partitioners.get_default_generator",
+            "torch._functorch._aot_autograd._partitioner_rng.get_default_generator",
             return_value=dummy_gen,
         ):
             last_fw_in, last_bw_in = apply_graphsafe_rng_functionalization(
