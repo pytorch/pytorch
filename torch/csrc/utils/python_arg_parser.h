@@ -327,7 +327,7 @@ struct TORCH_PYTHON_API PythonArgs {
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members)
   const FunctionSignature& signature;
   PyObject** args;
-  // Non-owning view into the caller's immutable METH_FASTCALL args array when
+  // Borrowed view into the caller's immutable METH_FASTCALL args array when
   // param 0 bound a varargs int/SymInt list. Unlike the METH_VARARGS path
   // (where args[0] holds the args tuple), fastcall stores args[0] = items[0]
   // only to keep isNone(0) false; callers must use the intlist*/symintlist*
