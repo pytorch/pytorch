@@ -25,6 +25,7 @@
 #include <ATen/core/TensorBody.h>
 #include <ATen/core/function_schema.h>
 #include <ATen/record_function.h>
+#include <c10/util/Unicode.h>
 #include <c10/util/env.h>
 #include <c10/util/irange.h>
 #include <torch/csrc/profiler/standalone/execution_trace_observer.h>
@@ -225,7 +226,12 @@ struct FunctionCallContext : public ObserverContext { // NOLINT
 // Opens the json file to write the execution trace.
 static std::ofstream openOutputFile(const std::string& name) {
   std::ofstream stream;
+#ifdef _WIN32
+  // The narrow overload reads the name in the ANSI code page, not UTF-8.
+  stream.open(c10::u8u16(name), std::ofstream::out | std::ofstream::trunc);
+#else
   stream.open(name, std::ofstream::out | std::ofstream::trunc);
+#endif
   if (!stream) {
     LOG(ERROR) << "Failed to open '" << name << '\'';
   } else {
@@ -393,7 +399,13 @@ static void dumpTensorData2File(
     std::string& tensor_dump_file_name,
     at::Tensor& tensor_on_host) {
   std::fstream fs;
+#ifdef _WIN32
+  fs.open(
+      c10::u8u16(tensor_dump_file_name),
+      std::fstream::out | std::fstream::binary);
+#else
   fs.open(tensor_dump_file_name, std::fstream::out | std::fstream::binary);
+#endif
   if (fs.is_open()) {
     auto* tensor_impl = tensor_on_host.unsafeGetTensorImpl();
     size_t tensor_offset = tensor_impl->storage_offset();
