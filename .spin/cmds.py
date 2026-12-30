@@ -442,33 +442,33 @@ def lint(ctx, *, lintrunner_args, apply_patches, **kwargs):
     )
     ctx.invoke(lazy_setup_lint, take=take, skip=skip)
     all_files = has_all_files or not has_paths
+    all_files_linters = VERY_FAST_LINTERS | FAST_LINTERS
+    changed_files_linters = SLOW_LINTERS
+    write_json_output = bool(tee_file)
+    lint_found_all, json_output_all = _run_lintrunner(
+        all_files_linters,
+        take=take,
+        skip=skip,
+        apply_patches=apply_patches,
+        all_files=all_files,
+        lintrunner_args=lintrunner_args,
+        return_json_output=write_json_output,
+    )
     # Slow linters default to changed files only so a bare `spin lint` stays
     # fast locally, but must honor an explicit --all-files (e.g. trunk CI) so
     # they continuously check the whole tree rather than just the merge-base diff.
-    groups = [
-        (VERY_FAST_LINTERS | FAST_LINTERS, all_files),
-        (SLOW_LINTERS, has_all_files),
-    ]
-    # If both groups cover the same files, let lintrunner run them in parallel.
-    # Patches are still applied one group at a time.
-    patching = apply_patches or {"-a", "--apply-patches"} & {*lintrunner_args}
-    if all_files == has_all_files and not patching:
-        groups = [(ALL_LINTERS, all_files)]
-    results = [
-        _run_lintrunner(
-            linters,
-            take=take,
-            skip=skip,
-            apply_patches=apply_patches,
-            all_files=group_all_files,
-            lintrunner_args=lintrunner_args,
-            return_json_output=bool(tee_file),
-        )
-        for linters, group_all_files in groups
-    ]
-    lint_found = any(found for found, _ in results)
-    if tee_file:
-        Path(tee_file).write_text("".join(output for _, output in results))
+    lint_found_changed, json_output_changed = _run_lintrunner(
+        changed_files_linters,
+        take=take,
+        skip=skip,
+        apply_patches=apply_patches,
+        all_files=has_all_files,
+        lintrunner_args=lintrunner_args,
+        return_json_output=write_json_output,
+    )
+    lint_found = lint_found_all or lint_found_changed
+    if write_json_output:
+        Path(tee_file).write_text(json_output_all + json_output_changed)
     if lint_found:
         click.secho("Lint failed!", fg="red")
         raise SystemExit(1)
