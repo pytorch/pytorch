@@ -2984,12 +2984,17 @@ class TestPrecompile(TestCase):
         members = set(_PRECOMPILE_PUBLIC_MEMBERS)
         self.assertEqual(set(torch.compiler.precompile.__all__), exported)
         self.assertEqual(members, exported | {"PrecompileError"})
-        # A public API under the compiler namespace, deliberately NOT a top-level
-        # torch.* verb. __all__ membership and the attribute are independent, so pin
-        # both: re-adding the re-export alone would resurrect torch.precompile.
         self.assertIn("precompile", torch.compiler.__all__)
+
+    def test_torch_precompile_is_torch_compiler_precompile(self):
+        # One module under two names, not a copy. It is a namespace like
+        # torch.compiler, so it stays out of torch.__all__.
+        self.assertIs(torch.precompile, torch.compiler.precompile)
         self.assertNotIn("precompile", torch.__all__)
-        self.assertFalse(hasattr(torch, "precompile"))
+        # "import torch.precompile" and "from torch.precompile import ..." go
+        # through sys.modules, which the attribute alone does not fill.
+        imported = importlib.import_module("torch.precompile")
+        self.assertIs(imported, torch.compiler.precompile)
 
     @parametrize("name", _PRECOMPILE_PUBLIC_MEMBERS)
     def test_precompile_public_members_resolve(self, name):
@@ -9676,6 +9681,7 @@ class TestPrecompileRuntimeCache(TestCase):
         self.assertEqual(owner.triton_kernels, {})
         self.assertIsNone(reference())
 
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
     def test_capture_ships_late_native_dependency(self):
         from pathlib import Path
 
