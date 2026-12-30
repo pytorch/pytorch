@@ -1706,6 +1706,33 @@ class ScheduleTest(TestCase):
         finally:
             torch.distributed.destroy_process_group()
 
+    def test_check_inputs_rejects_uneven_microbatch_shapes(self):
+        # Issue #210361: receive buffers are sized from microbatch 0, so uneven
+        # microbatches must be rejected before any P2P communication.
+        stage = MockPipelineStage(num_stages=1, group_size=1, group_rank=0)
+        stage.stage_index = 0
+        schedule = ScheduleGPipe(stage, n_microbatches=2)
+        even = [torch.ones(2, 4), torch.ones(2, 4)]
+        uneven = [torch.ones(2, 4), torch.ones(1, 4)]
+
+        # batch_size=3 split by the schedule itself into (2, 4) and (1, 4)
+        args_split, kwargs_split = schedule._split_inputs((torch.ones(3, 4),))
+        with self.assertRaisesRegex(ValueError, r"arg_mbs\[1\] has tensor shapes"):
+            schedule._check_inputs(args_split, kwargs_split)
+
+        # pre-split inputs, keyword inputs and targets
+        with self.assertRaisesRegex(ValueError, r"arg_mbs\[1\]"):
+            schedule._check_inputs(arg_mbs=[(x,) for x in uneven])
+        with self.assertRaisesRegex(ValueError, r"kwarg_mbs\[1\]"):
+            schedule._check_inputs(kwarg_mbs=[{"x": x} for x in uneven])
+        with self.assertRaisesRegex(ValueError, r"target_mbs\[1\]"):
+            schedule._check_inputs(arg_mbs=[(x,) for x in even], target_mbs=uneven)
+
+        # equal shapes and empty middle-stage inputs are accepted
+        schedule._check_inputs(arg_mbs=[(x,) for x in even], target_mbs=even)
+        schedule._check_inputs(*schedule._split_inputs((torch.ones(4, 4),)))
+        schedule._check_inputs(*schedule._split_inputs(()))
+
 
 instantiate_parametrized_tests(ScheduleTest)
 
