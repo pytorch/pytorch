@@ -79,29 +79,8 @@ struct TORCH_API MPSHooksInterface : AcceleratorHooksInterface {
   virtual void profilerStopTrace() const {
     FAIL_MPSHOOKS_FUNC(__func__);
   }
-  virtual uint32_t acquireEvent(bool /*enable_timing*/) const {
-    FAIL_MPSHOOKS_FUNC(__func__);
-  }
   Device getDeviceFromPtr(void* /*data*/) const override {
     TORCH_CHECK(false, "Cannot get device of pointer on MPS without ATen_mps library. ");
-  }
-  virtual void releaseEvent(uint32_t /*event_id*/) const {
-    FAIL_MPSHOOKS_FUNC(__func__);
-  }
-  virtual void recordEvent(uint32_t event_id, int64_t stream_id) const {
-    FAIL_MPSHOOKS_FUNC(__func__);
-  }
-  virtual void waitForEvent(uint32_t event_id, int64_t stream_id) const {
-    FAIL_MPSHOOKS_FUNC(__func__);
-  }
-  virtual void synchronizeEvent(uint32_t /*event_id*/) const {
-    FAIL_MPSHOOKS_FUNC(__func__);
-  }
-  virtual bool queryEvent(uint32_t /*event_id*/) const {
-    FAIL_MPSHOOKS_FUNC(__func__);
-  }
-  virtual double elapsedTimeOfEvents(uint32_t /*start_event_id*/, uint32_t /*end_event_id*/) const {
-    FAIL_MPSHOOKS_FUNC(__func__);
   }
   bool hasPrimaryContext(DeviceIndex /*device_index*/) const override {
     FAIL_MPSHOOKS_FUNC(__func__);
