@@ -3793,15 +3793,8 @@ def forward(self, p_linear_weight, p_linear_bias, obj_lifted_custom_0, x):
 
     @unittest.skipIf(not dist.is_available(), "requires distributed")
     def test_fake_script_object_process_group_pybind(self):
-        """FakeScriptObject wrapping ProcessGroup must be unwrapped in the
-        pybind toIValue before casting to c10::intrusive_ptr<ProcessGroup>.
-
-        During Dynamo tracing with CooR, mesh_get_process_group returns a
-        FakeScriptObject-wrapped ProcessGroup. When that flows into a C++
-        custom op, toIValue needs to unwrap real_obj before the pybind
-        cast. This test exercises that path by calling
-        mesh_get_process_group (which returns a wrapped PG during tracing)
-        and passing it to another op that consumes the ProcessGroup."""
+        """pybind hands an op the FakeScriptObject of a ProcessGroup as is, so
+        a C++ kernel that runs on one has to unwrap it."""
         from torch.distributed.device_mesh import (
             _register_distributed_opaque_types,
             DeviceMesh,
@@ -3826,6 +3819,10 @@ def forward(self, p_linear_weight, p_linear_bias, obj_lifted_custom_0, x):
             result = compiled_f(mesh, x)
             expected = f(mesh, x)
             self.assertEqual(result, expected)
+
+            fake_pg = maybe_to_fake_obj(FakeTensorMode(), mesh.get_group())
+            reduced = torch.ops._c10d_functional.all_reduce(x, "sum", fake_pg)
+            self.assertEqual(torch.ops._c10d_functional.wait_tensor(reduced), x)
         finally:
             dist.destroy_process_group()
             if already_initialized:
