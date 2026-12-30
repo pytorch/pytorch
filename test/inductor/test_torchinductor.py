@@ -25365,7 +25365,7 @@ if RUN_GPU:
         @parametrize(
             "version,split", [("3.2.0", False), ("3.3.0", True), ("3.10.0", True)]
         )
-        @config.patch(fx_graph_cache=False)
+        @config.patch(fx_graph_cache=False, compile_threads=1)
         def test_split_scan_triton_version(self, version, split):
             # On ROCm, split scan needs Triton >= 3.3. As strings, "3.10.0" < "3.3.0".
             import triton
