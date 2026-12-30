@@ -16,15 +16,15 @@ using namespace c10d::symmetric_memory;
 // __torch__.torch.classes.c10d.SymmetricMemory. Note: SymmetricMemory is
 // abstract; instances are produced by backend rendezvous and may be of a
 // derived type stored behind an intrusive_ptr.
-static auto symm_mem_torchbind_class =
+auto symm_mem_torchbind_class =
     torch::class_<SymmetricMemory>("c10d", "SymmetricMemory");
 
-static bool is_finalizing_ = false;
+bool is_finalizing_ = false;
 
 // Signal pad size configuration - uses default if not explicitly set.
 // A value of 0 indicates "not set" (use default).
 // Using std::atomic for thread safety when accessed from C++ without GIL.
-static std::atomic<size_t> configured_signal_pad_size_{0};
+std::atomic<size_t> configured_signal_pad_size_{0};
 
 // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class AllocatorMap {
@@ -122,16 +122,16 @@ class AllocatorMap {
   bool in_use_ = false;
 };
 
-static std::mutex group_info_mutex;
-static std::unordered_map<std::string, GroupInfo> group_info_map{};
+std::mutex group_info_mutex;
+std::unordered_map<std::string, GroupInfo> group_info_map{};
 
 // Data structures for tracking persistent allocations
-static std::mutex persistent_alloc_mutex;
-static std::unordered_map<uint64_t, void*> alloc_id_to_dev_ptr{};
-static std::unordered_map<uint64_t, c10::weak_intrusive_ptr<c10::StorageImpl>>
+std::mutex persistent_alloc_mutex;
+std::unordered_map<uint64_t, void*> alloc_id_to_dev_ptr{};
+std::unordered_map<uint64_t, c10::weak_intrusive_ptr<c10::StorageImpl>>
     alloc_id_to_storage{};
 
-static at::Tensor empty_strided_p2p_persistent(
+at::Tensor empty_strided_p2p_persistent(
     c10::IntArrayRef size,
     c10::IntArrayRef stride,
     c10::ScalarType dtype,
