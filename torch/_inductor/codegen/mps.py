@@ -23,7 +23,13 @@ from torch.utils._sympy.value_ranges import ValueRanges
 from .. import config
 from ..codecache import code_hash, get_path
 from ..scheduler import WhyNoFuse
-from ..utils import ceildiv, get_bounds_index_expr, get_kernel_metadata, Placeholder
+from ..utils import (
+    ceildiv,
+    get_bounds_index_expr,
+    get_kernel_metadata,
+    Placeholder,
+    sympy_subs,
+)
 from ..virtualized import ops, OpsWrapper, V
 from .common import (
     CSEVariable,
@@ -1023,7 +1029,19 @@ class MetalKernel(SIMDKernel):
         raise NotImplementedError(reduction_type)
 
     def codegen_iteration_ranges_entry(self, entry: IterationRangesEntry) -> None:
+        """Map the linear thread or reduction index to a coordinate in this range."""
         index_expr = self.rename_indexing(entry.expr)
+        if self.index_dtype == "int" and index_expr.args:
+            # Divisors and moduli divide the guarded iteration space, so they
+            # fit in int32. Other uses of the same arguments may need 64 bits.
+            index_expr = sympy_subs(
+                index_expr,
+                {
+                    arg: f"static_cast<int>({arg})"
+                    for arg in index_expr.args[1:]
+                    if isinstance(arg, sympy.Symbol)
+                },
+            )
         index_str = self.sexpr(index_expr)  # type: ignore[misc]
 
         if not entry.is_reduction or (
