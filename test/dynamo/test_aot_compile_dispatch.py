@@ -20,6 +20,7 @@ try:
         _ACCEPTED_IN_THE_REPORT,
         aot_compile_forward,
         AOTCompileTestCase,
+        compile_with_guard_filter,
         keep_global_guards,
         make_scaling_forward,
         RaisingTree,
@@ -30,6 +31,7 @@ except ImportError:
         _ACCEPTED_IN_THE_REPORT,
         aot_compile_forward,
         AOTCompileTestCase,
+        compile_with_guard_filter,
         keep_global_guards,
         make_scaling_forward,
         RaisingTree,
@@ -455,12 +457,7 @@ class TestAOTCompileDispatch(AOTCompileTestCase):
     def _aot_compile_mode_branches(self):
         self._hide_leaked_dynamo_globals()
         mod = ModeBranchGlobalModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(mod, keep_global_guards)
         x = torch.randn(3, 3)
         model._aot_compile(
             [
