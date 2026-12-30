@@ -563,6 +563,9 @@ class DeferredTritonCallWrapper:
                 return f"const {name}_type_& {name}_arg_"
             return f"const {name}_type_& {name}"
         elif issubclass(arg_type, (SymbolicCallArg, sympy.Expr, int)):
+            # A float symbol, e.g. from `.item()`: int64_t would truncate it.
+            if signature and signature.get(name) in ("fp32", "fp64"):
+                return f"double {name}"
             return f"int64_t {name}"
         elif arg_type is float:
             return f"float {name}"
