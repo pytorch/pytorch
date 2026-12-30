@@ -845,22 +845,37 @@ def helper(x):
             from triton.language import maximum as tl_maximum
         """
         module_name = transitive_triton_alias_kernel.fn.__module__
-        source_modules = user_defined_triton_kernel_transitive_closure(
-            transitive_triton_alias_kernel
-        )
-        source_modules = [
-            source_module
-            for source_module in source_modules
-            if source_module.module_name != module_name
-        ]
-        source = f"from {module_name} import maximum\n"
-        source += render_user_defined_triton_kernel_transitive_closure(source_modules)
-        rendered_globals: dict[str, object] = {}
-        exec(source, rendered_globals)
 
-        # The aliased Triton import must not replace the user-defined helper.
-        self.assertIs(rendered_globals["tl_maximum"], triton.language.maximum)
-        self.assertIs(rendered_globals["maximum"], transitive_user_maximum)
+        def check_bindings(expected):
+            sources = user_defined_triton_kernel_transitive_closure(
+                transitive_triton_alias_kernel
+            )
+            source = render_user_defined_triton_kernel_transitive_closure(
+                sources, imported_modules=(module_name,)
+            )
+            rendered_globals: dict[str, object] = {}
+            exec(f"from {module_name} import maximum\n" + source, rendered_globals)
+            self.assertIs(rendered_globals["maximum"], transitive_user_maximum)
+            self.assertIs(rendered_globals["tl_maximum"], expected)
+
+        check_bindings(tl.maximum)
+        with patch.dict(transitive_user_maximum.fn.__globals__, tl_maximum=tl.minimum):
+            check_bindings(tl.minimum)
+
+    @unittest.skipUnless(has_triton_package(), "requires Triton")
+    def test_user_defined_triton_kernel_unhashable_code(self):
+        def kernel(n):
+            return triton_alias.cdiv(n, 2)
+
+        # Keep the instructions intact while making the code object unhashable.
+        code = kernel.__code__
+        kernel.__code__ = code.replace(co_consts=(*code.co_consts, []))
+        source = user_defined_triton_kernel_transitive_closure_source_code(
+            triton.jit(kernel)
+        )
+        namespace: dict[str, object] = {}
+        exec(source, namespace)
+        self.assertIs(namespace["triton_alias"], triton)
 
     def test_persistent_reduction_choice_two_arg_override(self):
         seen_scores = []
