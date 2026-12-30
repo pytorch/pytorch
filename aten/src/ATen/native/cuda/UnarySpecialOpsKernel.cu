@@ -154,11 +154,11 @@ void sigmoid_kernel_cuda(TensorIteratorBase& iter) {
     #endif
   } else {
     AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, common_dtype, "sigmoid_cuda", [&]() {
-      gpu_kernel(iter, []GPU_LAMBDA(scalar_t a) -> scalar_t {
+      gpu_kernel(iter, vectorize_inner_dim([]GPU_LAMBDA(scalar_t a) -> scalar_t {
         using opmath_t = at::opmath_type<scalar_t>;
         const auto one = opmath_t{1};
         return static_cast<scalar_t>(one/(one + std::exp(-opmath_t{a})));
-      });
+      }));
     });
   }
 }

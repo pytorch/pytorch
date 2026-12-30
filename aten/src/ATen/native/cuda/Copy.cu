@@ -442,7 +442,7 @@ void direct_copy_kernel_cuda(TensorIteratorBase &iter) {
   } else {
     AT_DISPATCH_V2(
         dtype, "copy_", AT_WRAP([&] {
-          gpu_kernel(iter, [] GPU_LAMBDA(scalar_t x) { return x; });
+          gpu_kernel(iter, vectorize_inner_dim([] GPU_LAMBDA(scalar_t x) { return x; }));
     }), AT_EXPAND(AT_ALL_TYPES_AND_COMPLEX), kHalf, kBool, kBFloat16, kComplexHalf, kBComplex32, AT_EXPAND(AT_BAREBONES_UNSIGNED_TYPES));
   }
 }
@@ -912,6 +912,8 @@ bool maybe_tiled_transpose_copy(TensorIterator& iter) {
 }
 
 // Below 4 MiB the generic kernel is as fast or faster for fp32 and small permutes (measured on GB300).
+// From 4 MiB the types that gpu_kernel vectorizes would run up to 1.26x faster there on B200, but as
+// slow as 0.86x on H100.
 constexpr int64_t kStridedCopyMinBytes = int64_t(4) << 20;
 
 // Copies whose innermost dim is contiguous in both tensors but that are not contiguous overall
