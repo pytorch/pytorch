@@ -532,17 +532,23 @@ def patch_lowering(lowering_overrides):
     """
     import torch._inductor.lowering as inductor_lowering
 
-    with unittest.mock.patch.dict(inductor_lowering.lowerings):
-        for op, (fn, broadcast, type_promotion_kind, convert_input_to_bool) in lowering_overrides.items():
-            inductor_lowering._register_lowering(
-                op,
-                fn,
-                broadcast=broadcast,
-                type_promotion_kind=type_promotion_kind,
-                convert_input_to_bool=convert_input_to_bool,
-                lowering_dict=inductor_lowering.lowerings,
-            )
-        yield
+    symint_lowerings = inductor_lowering.symint_lowerings
+    saved_symint_lowerings = symint_lowerings.copy()
+    try:
+        with unittest.mock.patch.dict(inductor_lowering.lowerings):
+            for op, (fn, broadcast, type_promotion_kind, convert_input_to_bool) in lowering_overrides.items():
+                inductor_lowering._register_lowering(
+                    op,
+                    fn,
+                    broadcast=broadcast,
+                    type_promotion_kind=type_promotion_kind,
+                    convert_input_to_bool=convert_input_to_bool,
+                    lowering_dict=inductor_lowering.lowerings,
+                )
+            yield
+    finally:
+        symint_lowerings.clear()
+        symint_lowerings.update(saved_symint_lowerings)
 
 
 class MockExternalTemplateBuffer(ir.TemplateBuffer):

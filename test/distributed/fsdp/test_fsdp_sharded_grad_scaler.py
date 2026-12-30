@@ -4,13 +4,11 @@ import copy
 import functools
 import itertools
 import sys
-import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 from torch import distributed as dist
-from torch.cuda.amp.common import amp_definitely_not_available
 from torch.distributed.fsdp import CPUOffload, MixedPrecision
 from torch.distributed.fsdp.fully_sharded_data_parallel import (
     FullyShardedDataParallel as FSDP,
@@ -23,6 +21,10 @@ from torch.distributed.fsdp.sharded_grad_scaler import (
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn import TransformerDecoderLayer, TransformerEncoderLayer
 from torch.nn.parallel.distributed import DistributedDataParallel as DDP
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
@@ -35,12 +37,11 @@ from torch.testing._internal.common_fsdp import (
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    device_sleep,
+    HardwareClassification,
     parametrize,
     run_tests,
-    TEST_CUDA,
     TEST_WITH_DEV_DBG_ASAN,
-    TEST_XPU,
     TestCase,
 )
 
@@ -56,9 +57,6 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-
 
 params = "cpu_offload,sharding_strategy,mixed_precision,use_orig_params"
 cpu_offload_config = [CPUOffload(offload_params=True), CPUOffload(offload_params=False)]
@@ -83,14 +81,12 @@ subtest_name = functools.partial(subtest_name, test_name_mapping)
 
 
 class TestShardGradScaler(TestCase):
-    @unittest.skipIf(
-        amp_definitely_not_available() and not TEST_XPU,
-        "no supported device (cuda, xla, xpu) found",
-    )
+    hw_classification = HardwareClassification.GENERIC
+
     def test_grad_scaling(self):
         pg = DummyProcessGroup(0, 1)
         scaler = ShardedGradScaler(
-            device=device_type, init_scale=2.0, process_group=pg, enabled=True
+            device="cpu", init_scale=2.0, process_group=pg, enabled=True
         )
         t0 = torch.full((1,), 4.0, dtype=torch.float32, device="cpu")
         t1 = torch.full((1,), 8.0, dtype=torch.float32, device="cpu")
@@ -102,14 +98,10 @@ class TestShardGradScaler(TestCase):
         self.assertTrue(outputs[2][0] == 8.0 and outputs[2][1] == 16.0)
         self.assertTrue(scaler._scale.device == t1.device)
 
-    @unittest.skipIf(
-        amp_definitely_not_available() and not TEST_XPU,
-        "no supported device (cuda, xla, xpu) found",
-    )
     def test_scaling_unscaling_sparse(self):
         pg = DummyProcessGroup(0, 1)
         scaler = ShardedGradScaler(
-            device=device_type, init_scale=2.0, process_group=pg, enabled=True
+            device="cpu", init_scale=2.0, process_group=pg, enabled=True
         )
         inv_scale = torch.full((1,), 0.5, dtype=torch.float, device="cpu")
         found_inf = torch.full((1,), 0, dtype=torch.float, device="cpu")
@@ -149,40 +141,6 @@ class TestShardGradScaler(TestCase):
         found_inf.zero_()
         found_inf = scaler._unscale_grads_(opt, inv_scale, found_inf)[s1.device]
         self.assertEqual(found_inf, 1.0)
-
-    @unittest.skipIf(
-        amp_definitely_not_available() and not TEST_XPU,
-        "no supported device (cuda, xla, xpu) found",
-    )
-    def test_inf_gradients_skip_optim_step(self):
-        pg = DummyProcessGroup(0, 1)
-        scaler = ShardedGradScaler(
-            device=device_type, init_scale=2.0, process_group=pg, enabled=True
-        )
-        loss = torch.full((1,), 4.0, dtype=torch.float32, device="cpu")
-        t0 = torch.tensor([float("inf")], dtype=torch.float32, device="cpu")
-        t0.grad = t0.clone()
-        opt = torch.optim.SGD([t0], lr=1.0)
-        scaler.scale(loss)
-        ret_val = scaler.step(opt)
-        self.assertTrue(ret_val is None)
-
-    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
-    def test_unscale_cpu_grads_while_device_busy(self):
-        pg = DummyProcessGroup(0, 1)
-        scaler = ShardedGradScaler(device="cuda", init_scale=2.0, process_group=pg)
-        inv_scale = torch.full((1,), 0.5, device="cuda")
-        found_inf = torch.zeros(1, device="cuda")
-        param = torch.zeros(4)
-        param.grad = torch.tensor([2.0, 4.0, 8.0, float("inf")])
-        opt = torch.optim.SGD([param], lr=1.0)
-        # Keep the stream busy so that a non-blocking copy of inv_scale and
-        # found_inf to the CPU would land after the CPU unscale kernel.
-        torch.cuda._sleep(1 << 24)
-        found_inf_per_device = scaler._unscale_grads_(opt, inv_scale, found_inf)
-        torch.cuda.synchronize()
-        self.assertEqual(found_inf_per_device[torch.device("cpu")], 1.0)
-        self.assertEqual(param.grad[:3], torch.tensor([1.0, 2.0, 4.0]))
 
     def test_infer_default_device_fallbacks(self):
         # Test the inference helper directly so the check is deterministic on
@@ -268,16 +226,66 @@ class TestShardGradScaler(TestCase):
         probe.assert_not_called()
         self.assertEqual(scaler._device, "cuda")
 
-    @unittest.skipIf(
-        amp_definitely_not_available() and not TEST_XPU,
-        "no supported device (cuda, xla, xpu) found",
-    )
-    def test_update_growth_and_backoff(self):
+    def test_update_new_scale_rejects_device_mismatch(self):
         pg = DummyProcessGroup(0, 1)
-        # No device= passed: on the hosts where this test runs (AMP-capable
-        # CI), the fused update path is exercised through the inferred
-        # default device, which resolves to device_type there.
+        # "xpu" has no disable branch in the base scaler, so this stays
+        # enabled even where XPU is unavailable, and the lazy init runs on
+        # the CPU tensors below: the device-mismatch branch of update() is
+        # exercised on every host.
+        scaler = ShardedGradScaler(device="xpu", process_group=pg)
+        scaler.scale(torch.full((), 1.0, dtype=torch.float32, device="cpu"))
+        mismatched = torch.full((), 2.0, dtype=torch.float32, device="cpu")
+        with self.assertRaisesRegex(
+            AssertionError, r"torch tensor on xpu with requires_grad"
+        ):
+            scaler.update(new_scale=mismatched)
+
+
+class TestShardGradScalerDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    def test_unscale_cpu_grads_while_device_busy(self, device):
+        device = torch.device(device)
+        if not hasattr(torch.get_device_module(device), "_sleep"):
+            self.skipTest(f"{device.type} does not support device_sleep")
+
+        pg = DummyProcessGroup(0, 1)
+        scaler = ShardedGradScaler(device=device.type, init_scale=2.0, process_group=pg)
+        inv_scale = torch.full((1,), 0.5, device=device)
+        found_inf = torch.zeros(1, device=device)
+        param = torch.zeros(4, device="cpu")
+        param.grad = param.new_tensor([2.0, 4.0, 8.0, float("inf")])
+        opt = torch.optim.SGD([param], lr=1.0)
+        # Keep the stream busy so that a non-blocking copy of inv_scale and
+        # found_inf to the CPU would land after the CPU unscale kernel.
+        with torch.accelerator.device_index(device.index):
+            device_sleep(device.type, 1 << 24)
+            found_inf_per_device = scaler._unscale_grads_(opt, inv_scale, found_inf)
+            torch.accelerator.synchronize()
+        self.assertEqual(found_inf_per_device[torch.device("cpu")], 1.0)
+        self.assertEqual(param.grad[:3], torch.tensor([1.0, 2.0, 4.0]))
+
+    def test_inf_gradients_skip_optim_step(self, device):
+        pg = DummyProcessGroup(0, 1)
         scaler = ShardedGradScaler(
+            device=torch.device(device).type,
+            init_scale=2.0,
+            process_group=pg,
+            enabled=True,
+        )
+        loss = torch.full((1,), 4.0, dtype=torch.float32, device="cpu")
+        t0 = torch.tensor([float("inf")], dtype=torch.float32, device="cpu")
+        t0.grad = t0.clone()
+        opt = torch.optim.SGD([t0], lr=1.0)
+        scaler.scale(loss)
+        ret_val = scaler.step(opt)
+        self.assertTrue(ret_val is None)
+
+    def test_update_growth_and_backoff(self, device):
+        pg = DummyProcessGroup(0, 1)
+        scaler = ShardedGradScaler(
+            device=torch.device(device).type,
             init_scale=2.0,
             growth_factor=2.0,
             backoff_factor=0.5,
@@ -286,7 +294,7 @@ class TestShardGradScaler(TestCase):
             enabled=True,
         )
         param = torch.full(
-            (1,), 4.0, dtype=torch.float32, device=device_type, requires_grad=True
+            (1,), 4.0, dtype=torch.float32, device=device, requires_grad=True
         )
         opt = torch.optim.SGD([param], lr=1.0)
 
@@ -308,39 +316,24 @@ class TestShardGradScaler(TestCase):
         scaler.update()
         self.assertEqual(scaler.get_scale(), 2.0)
 
-    @unittest.skipIf(
-        device_type != "cpu" and amp_definitely_not_available() and not TEST_XPU,
-        "no supported device (cuda, xla, xpu) found",
-    )
-    def test_update_new_scale_rejects_requires_grad_tensor(self):
+    def test_update_new_scale_rejects_requires_grad_tensor(self, device):
+        device_type = torch.device(device).type
         pg = DummyProcessGroup(0, 1)
         scaler = ShardedGradScaler(device=device_type, process_group=pg)
         # Force lazy init: update() requires _scale/_growth_tracker to exist.
-        scaler.scale(torch.full((), 1.0, dtype=torch.float32, device=device_type))
+        scaler.scale(torch.full((), 1.0, dtype=torch.float32, device=device))
         bad = torch.full(
-            (), 2.0, dtype=torch.float32, device=device_type, requires_grad=True
+            (), 2.0, dtype=torch.float32, device=device, requires_grad=True
         )
         with self.assertRaisesRegex(
             AssertionError, rf"torch tensor on {device_type} with requires_grad"
         ):
             scaler.update(new_scale=bad)
 
-    def test_update_new_scale_rejects_device_mismatch(self):
-        pg = DummyProcessGroup(0, 1)
-        # "xpu" has no disable branch in the base scaler, so this stays
-        # enabled even where XPU is unavailable, and the lazy init runs on
-        # the CPU tensors below: the device-mismatch branch of update() is
-        # exercised on every host.
-        scaler = ShardedGradScaler(device="xpu", process_group=pg)
-        scaler.scale(torch.full((), 1.0, dtype=torch.float32, device="cpu"))
-        mismatched = torch.full((), 2.0, dtype=torch.float32, device="cpu")
-        with self.assertRaisesRegex(
-            AssertionError, r"torch tensor on xpu with requires_grad"
-        ):
-            scaler.update(new_scale=mismatched)
-
 
 class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _get_init_modes_for_test(self, cpu_offload):
         modes = [DEVICEInitMode.DEVICE_AFTER, DEVICEInitMode.DEVICE_BEFORE]
         # Note that DEVICEInitMode.DEVICE_NEVER works currently only with CPU
@@ -356,6 +349,7 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
     @parametrize(params, configs, subtest_name)
     def test_fsdp_ddp_parity_with_grad_scaler(
         self,
+        device,
         cpu_offload: CPUOffload,
         sharding_strategy: ShardingStrategy | None,
         mixed_precision: str | None,
@@ -373,14 +367,16 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
         )
         # the ``NonUniformReqGradNWM`` model requires we set `init_scale`
         # more conservatively than default to avoid infs with the initial steps
+        sharded_grad_scaler_kwargs: dict[str, str | float] = {
+            "device": torch.device(device).type
+        }
         if use_orig_params == "enable_use_orig_params":
             use_orig = True
             model_cls = NonUniformReqGradNWM
-            sharded_grad_scaler_kwargs = {"init_scale": 2.0**11}
+            sharded_grad_scaler_kwargs["init_scale"] = 2.0**11
         else:
             use_orig = False
             model_cls = NestedWrappedModule  # type: ignore[assignment]
-            sharded_grad_scaler_kwargs = None
         for device_init_mode in init_modes:
             self._test_fsdp_parity(
                 model_cls,
@@ -405,10 +401,7 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
             DEVICEInitMode.DEVICE_BEFORE,
             deterministic=True,
         )
-        ref_model = DDP(
-            copy.deepcopy(model),
-            device_ids=[self.rank],
-        )
+        ref_model = DDP(copy.deepcopy(model))
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         fsdp_kwargs = {
             "use_orig_params": use_orig_params,
@@ -419,14 +412,13 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
                     TransformerDecoderLayer,
                 },
             ),
-            "device_id": self.rank,
         }
         model = FSDP(model, **fsdp_kwargs)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         return model, optim, ref_model, ref_optim
 
     @skip_if_lt_x_gpu(2)
-    def test_sharded_grad_scaler_found_inf(self):
+    def test_sharded_grad_scaler_found_inf(self, device):
         self.run_subtests(
             {
                 "use_orig_params": [False, True],
@@ -436,10 +428,12 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
                 ],
             },
             self._test_sharded_grad_scaler_found_inf,
+            device=torch.device(device).type,
         )
 
     def _test_sharded_grad_scaler_found_inf(
         self,
+        device,
         use_orig_params: bool,
         cpu_offload: CPUOffload,
     ):
@@ -447,10 +441,9 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
             cpu_offload=cpu_offload,
             use_orig_params=use_orig_params,
         )
-        grad_scaler = ShardedGradScaler(device=device_type, init_scale=2.0)
-        ref_grad_scaler = torch.amp.GradScaler(device=device_type, init_scale=2.0)
+        grad_scaler = ShardedGradScaler(device=device, init_scale=2.0)
+        ref_grad_scaler = torch.amp.GradScaler(device=device, init_scale=2.0)
         scaled_losses: list[torch.Tensor] = []
-        device = torch.device(device_type)
         torch.manual_seed(42 + self.rank + 1)
 
         for iter in range(10):
@@ -533,8 +526,10 @@ class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
             )
 
 
-instantiate_parametrized_tests(TestShardGradScaler)
-instantiate_parametrized_tests(TestShardedGradScalerParityWithDDP)
+instantiate_device_type_tests(TestShardGradScalerDevice, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestShardedGradScalerParityWithDDP, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import builtins
+import concurrent.futures
 import contextlib
 import contextvars
 import copy
@@ -533,6 +534,28 @@ def read_autotune_cache(
     return configs, autotune_cache_info
 
 
+# Set by compile workers that load a kernel only to compile one given config.
+_skip_autotune_cache: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_skip_autotune_cache", default=False
+)
+
+
+@contextlib.contextmanager
+def skip_autotune_cache() -> Generator[None, None, None]:
+    """Make `check_autotune_cache` skip the cache, for kernels loaded in this context.
+
+    Example:
+
+        with skip_autotune_cache():
+            module = _reload_python_module(...)  # no AutotuneCache.create or read
+    """
+    token = _skip_autotune_cache.set(True)
+    try:
+        yield
+    finally:
+        _skip_autotune_cache.reset(token)
+
+
 def check_autotune_cache(
     configs: list[Config],
     filename: str | None,
@@ -543,6 +566,9 @@ def check_autotune_cache(
     """
     Given a list of configs, checks autotune cache and return metadata
     """
+    if _skip_autotune_cache.get():
+        return configs, None, {}
+
     autotune_cache = None
     autotune_cache_info = {}
     disabled = inductor_meta.get("force_disable_caches", False)
@@ -2089,9 +2115,9 @@ class CachingAutotuner(KernelInterface):
             device=self.device_props.type,
             **benchmark_kwargs,  # type: ignore[arg-type]
         )
-        # benchmarker.benchmark() only returns float("inf") when catching an
-        # "invalid configuration" exception - all other exceptions are re-raised.
-        # Therefore, if result is inf here, it must be due to invalid config.
+        # benchmarker.benchmark() returns float("inf") when catching an
+        # "invalid configuration" exception (all other exceptions are re-raised)
+        # or when no timing sample was positive; both are counted as invalid config.
         if result == float("inf"):
             self.benchmark_failure_reasons[launcher] = (
                 BenchmarkFailureReason.INVALID_CONFIG
@@ -2951,9 +2977,60 @@ class CachingAutotuner(KernelInterface):
             raise AssertionError(
                 "Coordinate descent tuner relies on the assumption that persistent reduction's triton config does not have R0_BLOCK"
             )
+
+        from torch._inductor.async_compile import AsyncCompile, get_compile_threads
+        from torch.compiler._no_compile import is_compilation_forbidden
+
+        # Compile the candidates in the subprocess workers, which load kernel_path. Their
+        # binary matches ours only if that file is the kernel's own module: Triton's cache
+        # key has the def's line, and a wrapper run as a script defines its own copy of
+        # the kernel. Otherwise coordesc compiles in this process.
+        kernel_path = self.fn.fn.__code__.co_filename
+        compile_ahead: Callable[[list[Config]], None] | None = None
+        compile_ahead_batch_size = None
+        skip_reason = None
+        if not self.inductor_meta.get("coordinate_descent_compile_ahead"):
+            skip_reason = "coordinate_descent_compile_ahead is off"
+        # Compare the paths under one cache dir: force_disable_caches compiles the kernel
+        # in a temporary one, and _ensure_kernel_loaded reloads it from the usual one.
+        #     self.filename:  <cache dir>/tmp1234/ab/<key>.py
+        #     kernel_path:    <cache dir>/ab/<key>.py
+        elif self.filename is None or (
+            relocate_to_cache_dir(kernel_path) != relocate_to_cache_dir(self.filename)
+        ):
+            skip_reason = f"{kernel_path} is not the kernel's module {self.filename}"
+        elif is_compilation_forbidden():
+            skip_reason = "compilation is forbidden"
+        elif AsyncCompile.should_use_thread_workers():
+            skip_reason = "the compile workers are threads"
+        elif not AsyncCompile.is_process_pool_ready():
+            skip_reason = "the compile worker pool is not ready"
+
+        if skip_reason is not None:
+            log.debug("Coordesc compiles in this process: %s", skip_reason)
+        else:
+            # After the pool breaks, the rest of this tuning compiles in this process.
+            workers_usable = True
+
+            def compile_ahead_in_workers(configs: list[Config]) -> None:
+                nonlocal workers_usable
+                if workers_usable:
+                    workers_usable = self._compile_ahead_in_workers(
+                        kernel_path, configs
+                    )
+
+            compile_ahead = compile_ahead_in_workers
+            # One round of the workers: a larger batch makes this field wait longer
+            # for configs that the next fields may never try.
+            compile_ahead_batch_size = get_compile_threads()
+
         start_time = time.time_ns()
         best_config = self.coordesc_tuner.autotune(
-            benchmark_one_config, launcher.config, None
+            benchmark_one_config,
+            launcher.config,
+            None,
+            compile_ahead=compile_ahead,
+            compile_ahead_batch_size=compile_ahead_batch_size,
         )
         coordesc_time_taken_ns = time.time_ns() - start_time
         best_config.found_by_coordesc = True
@@ -2981,6 +3058,71 @@ class CachingAutotuner(KernelInterface):
         )
         log.debug("Function hash %s has best config %s", fn_hash, best_config)
         return winner
+
+    def _compile_ahead_in_workers(
+        self, kernel_path: str, configs: list[Config]
+    ) -> bool:
+        """Compile `configs` in parallel in the compile workers, and wait for all.
+        Return False if the pool is closed or broken.
+
+        Per config:
+            worker:        load kernel_path, _precompile_config -> Triton's disk cache
+            this process:  _precompile_config -> cache hit (fails again if it failed)
+        """
+        from torch._inductor.async_compile import (
+            _prepare_triton_compile_env,
+            AsyncCompile,
+        )
+
+        from .compile_tasks import _worker_compile_triton_config
+
+        extra_env = _prepare_triton_compile_env()
+        pool = AsyncCompile.process_pool()
+        futures: list[concurrent.futures.Future[None]] = []
+        pool_usable = True
+
+        try:
+            for config in configs:
+                futures.append(
+                    pool.submit(
+                        _worker_compile_triton_config,
+                        kernel_path,
+                        self.fn.__name__,
+                        config,
+                        extra_env,
+                    )
+                )
+        except (RuntimeError, OSError) as e:
+            # Closed or broken pool: BrokenProcessPool is a RuntimeError, and the pipe
+            # of a sidecar that just died raises BrokenPipeError, an OSError.
+            torch._logging.warning_once(
+                log,
+                "Compile workers unusable, coordesc compiles in this process: %s",
+                repr(e),
+            )
+            pool_usable = False
+
+        counters["inductor"]["coordesc_tuning_precompile"] += len(futures)
+
+        # Wait for every submitted job, so no worker compile overlaps a benchmark.
+        # The timeout is per job, as config.compile_worker_wait_timeout documents.
+        timeout = torch._inductor.config.compile_worker_wait_timeout or None
+        for config, future in zip(configs, futures):
+            try:
+                future.result(timeout=timeout)
+            except concurrent.futures.TimeoutError as e:
+                raise RuntimeError(
+                    f"The coordesc compile-worker job for {self.fn.__name__} with "
+                    f"{config} did not complete within {timeout}s. Override with "
+                    "TORCHINDUCTOR_COMPILE_WORKER_WAIT_TIMEOUT=<seconds>."
+                ) from e
+            except Exception as error:
+                # A failed job only loses its speedup: this process compiles the
+                # config again.
+                counters["inductor"]["coordesc_tuning_precompile_failed"] += 1
+                log.debug("Coordesc compile worker failed on %s: %r", config, error)
+
+        return pool_usable
 
     def get_profiler_kwargs(self, stream, launcher):
         kernel_kwargs_str = ",".join(
@@ -5766,6 +5908,7 @@ def filter_reduction_configs_for_determinism(
     configs: list[Config],
     *,
     device_props: DeviceProperties | None = None,
+    is_native_matmul: bool = False,
 ) -> list[Config]:
     """
     Filter configs for reduction so the numerics can be deterministic.
@@ -5774,9 +5917,10 @@ def filter_reduction_configs_for_determinism(
     - skip reduction configs with too small RBLOCK
     - skip reduction configs with XBLOCK==1 if we are confident it will not perform well
     - if there is a tie, pick the config with second largest RBLOCK
-    - for non-INNER persistent reductions on non-HIP devices, break remaining
-      ties by second largest XBLOCK, then second largest num_warps (see
-      Note [Persistent reduction determinism tie-breaking])
+    - for non-INNER, non-native-matmul persistent reductions on non-HIP devices,
+      break remaining ties by second largest output tile size (product of
+      pointwise block sizes, e.g. XBLOCK * YBLOCK * Z0_BLOCK), then second
+      largest num_warps (see Note [Persistent reduction determinism tie-breaking])
     - otherwise, break remaining ties by second largest num_warps, then second
       largest XBLOCK
     """
@@ -5824,6 +5968,16 @@ def filter_reduction_configs_for_determinism(
     def _xblock(c):
         return c.kwargs.get("XBLOCK", -1)
 
+    def _tile_elements(c):
+        prefixes = get_pointwise_prefixes(
+            block_to_prefix(k) for k in c.kwargs if k.endswith("BLOCK")
+        )
+        return (
+            math.prod(c.kwargs[f"{p.upper()}BLOCK"] for p in prefixes)
+            if prefixes
+            else -1
+        )
+
     def _num_warps(c):
         return c.num_warps
 
@@ -5840,21 +5994,27 @@ def filter_reduction_configs_for_determinism(
     # Note [Persistent reduction determinism tie-breaking]
     # Persistent reductions fix the reduction block at codegen time (no
     # R0_BLOCK), and for non-INNER hints num_warps is derived from
-    # XBLOCK * rnumel and clamped (e.g. to [2, 8] on CUDA). Breaking ties on
-    # num_warps before XBLOCK therefore ranks a coarsened XBLOCK, which can
-    # collapse to XBLOCK=1 (e.g. CUDA DEFAULT at rnumel=32 or 128) or pick
-    # suboptimal narrow tiles (e.g. XBLOCK=8 vs 32 at rnumel=8). Order XBLOCK
-    # before num_warps directly for non-INNER persistent reductions.
-    # HIP/ROCm keeps the existing num_warps-first order until ROCm
-    # persistent-reduction picks are benchmarked.
+    # tile_elements * rnumel and clamped (e.g. to [2, 8] on CUDA). Breaking
+    # ties on num_warps first therefore ranks a coarsened tile size, which can
+    # collapse to tile_elements=1 (e.g. CUDA DEFAULT at rnumel=32 or 128) or
+    # pick suboptimal narrow tiles (e.g. XBLOCK=8 vs 32 at rnumel=8). Keying
+    # on output elements per tile (product of pointwise blocks: XBLOCK, YBLOCK,
+    # Z*_BLOCK) rather than XBLOCK alone preserves 2D picks while also ranking
+    # multi-dimensional tiled persistent reductions whose XBLOCK saturates at a
+    # narrow x dimension (so growth moves into YBLOCK / Z*_BLOCK).
+    # native_matmul persistent kernels use hand-picked matmul tile tables
+    # rather than tile_elements * rnumel-derived warps, and HIP/ROCm keeps the
+    # existing num_warps-first order until ROCm persistent-reduction picks are
+    # benchmarked.
     is_hip = (
         device_props.type == "hip" or bool(inductor_meta.get("is_hip"))
         if device_props is not None
         else bool(inductor_meta.get("is_hip") or torch.version.hip)
     )
-    use_xblock_before_num_warps = (
+    use_tile_elements_before_num_warps = (
         bool(inductor_meta.get("persistent_reduction"))
         and inductor_meta.get("reduction_hint") != ReductionHint.INNER
+        and not is_native_matmul
         and not is_hip
     )
 
@@ -5864,8 +6024,8 @@ def filter_reduction_configs_for_determinism(
             return configs[0]
 
         tie_break_order = (
-            (_r0_block, _xblock, _num_warps)
-            if use_xblock_before_num_warps
+            (_r0_block, _tile_elements, _num_warps)
+            if use_tile_elements_before_num_warps
             else (_r0_block, _num_warps, _xblock)
         )
         for accessor in tie_break_order:
@@ -5964,8 +6124,14 @@ def _filter_reduction_configs(
         )
 
     device_props = triton_meta["device"] if triton_meta is not None else None
+    is_native_matmul = (
+        bool(triton_meta.get("native_matmul")) if triton_meta is not None else False
+    )
     configs = filter_reduction_configs_for_determinism(
-        filter_meta, configs, device_props=device_props
+        filter_meta,
+        configs,
+        device_props=device_props,
+        is_native_matmul=is_native_matmul,
     )
     if heuristic_type == HeuristicType.REDUCTION:
         strict_rblock = inductor_meta.get("strict_reduction_rblock")

@@ -43,7 +43,7 @@ from torch._dynamo.testing import (
 from torch._dynamo.utils import counters, ifdynstaticdefault, range_iterator, same
 from torch._dynamo.variables import ConstantVariable, SkipFunctionVariable
 from torch._dynamo.variables.functions import WrappedMethodDescriptorVariable
-from torch._dynamo.variables.lists import RangeVariable
+from torch._dynamo.variables.ranges import RangeVariable
 from torch.nn import functional as F
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -4384,6 +4384,33 @@ partial_fn = functools.partial(fn, scale=2)
         opt = torch.compile(func, backend="eager", fullgraph=True)
         self.assertEqual(opt(x), func(x))
 
+    def test_math_integer_functions_constant_fold(self):
+        def func(x):
+            ints = math.gcd(12, 18), math.lcm(4, 6), math.isqrt(17)
+            return x + 1, ints, math.comb(5, 2), math.perm(5, 2), math.factorial(5)
+
+        x = torch.rand(10)
+        opt = torch.compile(func, backend="eager", fullgraph=True)
+        self.assertEqual(opt(x), func(x))
+
+    @parametrize("name", ("gcd", "lcm"))
+    def test_math_gcd_lcm_index_objects(self, name):
+        class IndexLike:
+            def __init__(self, value):
+                self.value = value
+
+            def __index__(self):
+                return self.value
+
+        fn = getattr(math, name)
+
+        def func(x):
+            return x + 1, fn(IndexLike(12), 18), fn(IndexLike(4), IndexLike(6), 10)
+
+        x = torch.rand(10)
+        opt = torch.compile(func, backend="eager", fullgraph=True)
+        self.assertEqual(opt(x), func(x))
+
     def test_math_ceil_floor_trunc_unchanged(self):
         @torch.compile(backend="eager", fullgraph=True)
         def constant(x):
@@ -6350,6 +6377,16 @@ class GraphModule(torch.nn.Module):
             args = self.gen_random_range_args()
             print("testing :", args)
             test(*args)
+
+    def test_call_star_range(self):
+        def g(*args):
+            return args
+
+        def fn(x):
+            return x + 1, g(*range(2, 9, 3))
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_indexed_range(self):
         def test(range, index, expected=None):
@@ -8569,6 +8606,15 @@ class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
 class FunctionTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def test_full_with_tensor_fill_value_default_device(self, device):
+        fill_value = torch.tensor(3.5, device=device)
+
+        def func():
+            return torch.full((5,), fill_value)
+
+        result = torch.compile(func, backend="eager", fullgraph=True)()
+        self.assertEqual(result, func(), exact_device=True)
+
     def test_torch_get_device_module(self, device):
         def f():
             explicit = torch.get_device_module(torch.device(device))
@@ -10724,6 +10770,21 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
                 )
                 self.assertEqual(result, expected)
                 self.assertEqual(result.dtype, expected.dtype)
+
+    @parametrize("device", (None, "meta"))
+    def test_full_with_meta_tensor_fill_value_raises(self, device):
+        def func(fill_value, x):
+            try:
+                torch.full((2,), fill_value, device=device)
+            except RuntimeError as exc:
+                return x + 1, str(exc)
+            return x - 1, ""
+
+        fill_value = torch.empty((), device="meta")
+        x = torch.ones(2)
+        result = torch.compile(func, backend="eager", fullgraph=True)(fill_value, x)
+        self.assertEqual(result, func(fill_value, x))
+        self.assertIn("cannot be called on meta tensors", result[1])
 
     def test_full_with_parameter_fill_value_raises(self):
         class Mod(torch.nn.Module):
