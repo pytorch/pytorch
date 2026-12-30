@@ -3172,6 +3172,7 @@ class ForeachFuncInfo(OpInfo):
     """
 
     supports_alpha_param: bool = False
+    supports_scalarlist_alpha: bool = False
     supports_scalar_self_arg: bool = False
     backward_requires_result: bool = False
 
