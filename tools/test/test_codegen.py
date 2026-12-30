@@ -993,26 +993,153 @@ DEFAULT_NATIVE_FUNCTION, _ = NativeFunction.from_yaml(
 
 class TestEmitFastPath(unittest.TestCase):
     def test_emit_fast_path_add_and_view(self) -> None:
-        loc = Location(__file__, 1)
+        loc, gpf = Location(__file__, 1), gen_python_functions
 
         def pair(func: str, m: bool) -> PythonSignatureNativeFunctionPair:
             f, _ = NativeFunction.from_yaml({"func": func}, loc=loc, valid_tags=set())
             return PythonSignatureNativeFunctionPair(signature(f, method=m), f)
 
-        s_base = "add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor"
-        s_out = "add.out(Tensor self, Tensor other, *, Scalar alpha=1, Tensor(a!) out) -> Tensor(a!)"
-        g_add = PythonSignatureGroup.from_pairs(pair(s_base, False), pair(s_out, False))
-        code = gen_python_functions.emit_fast_path([g_add], {}, method=False)
-        self.assertIn("can_use_fast_path(nullptr)", code)
-        self.assertIn("TensorOrNumberArg, torch::fast_parse::TensorOrNumberArg", code)
-        self.assertIn("kw_out", code)
-        self.assertIn("!_fk1.defined()", code)
-
-        s_view = "view(Tensor(a) self, SymInt[] size) -> Tensor(a)"
-        g_view = PythonSignatureGroup.from_pairs(pair(s_view, True), None)
-        vcode = gen_python_functions.emit_fast_path([g_view], {}, method=True)
+        s0 = "add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor"
+        s1 = "add.out(Tensor self, Tensor other, *, Scalar alpha=1, Tensor(a!) out) -> Tensor(a!)"
+        g_add = PythonSignatureGroup.from_pairs(pair(s0, False), pair(s1, False))
+        code = gpf.emit_fast_path([g_add], {}, method=False)
+        for s in (
+            "can_use_fast_path(nullptr)",
+            "TensorOrNumberArg, torch::fast_parse::TensorOrNumberArg",
+            "kw_out",
+            "!_fk1.defined()",
+        ):
+            self.assertIn(s, code)
+        sv = "view(Tensor(a) self, SymInt[] size) -> Tensor(a)"
+        vcode = gpf.emit_fast_path(
+            [PythonSignatureGroup.from_pairs(pair(sv, True), None)], {}, method=True
+        )
         self.assertIn("can_use_fast_path(self_)", vcode)
         self.assertIn("try_parse_varargs_ints<c10::SymInt>", vcode)
+
+        # Non-allow_numbers op uses plain TensorArg, not TensorOrNumberArg.
+        g_atan2 = PythonSignatureGroup.from_pairs(
+            pair("atan2(Tensor self, Tensor other) -> Tensor", False), None
+        )
+        acode = gpf.emit_fast_path([g_atan2], {}, method=False)
+        self.assertIn("TensorArg, torch::fast_parse::TensorArg", acode)
+        self.assertNotIn("TensorOrNumberArg", acode)
+
+        # eq.Tensor + eq.Scalar emits 2 disjoint branches including ScalarArg.
+        g_eq_t = PythonSignatureGroup.from_pairs(
+            pair("eq.Tensor(Tensor self, Tensor other) -> Tensor", False), None
+        )
+        g_eq_s = PythonSignatureGroup.from_pairs(
+            pair("eq.Scalar(Tensor self, Scalar other) -> Tensor", False), None
+        )
+        eq_code = gpf.emit_fast_path([g_eq_t, g_eq_s], {}, method=False)
+        self.assertIn("TensorArg, torch::fast_parse::TensorArg", eq_code)
+        self.assertIn("TensorArg, torch::fast_parse::ScalarArg", eq_code)
+
+        # Overlapping Scalar-before-Tensor emits only 1 branch (Scalar accepts 0-d Tensor).
+        overlap_code = gpf.emit_fast_path([g_eq_s, g_eq_t], {}, method=False)
+        self.assertIn("TensorArg, torch::fast_parse::ScalarArg", overlap_code)
+        self.assertNotIn("TensorArg, torch::fast_parse::TensorArg", overlap_code)
+
+        # pow emits all 3 disjoint branches: (Tensor,Tensor), (Scalar,Tensor), (Tensor,Scalar).
+        g_pow = [
+            PythonSignatureGroup.from_pairs(pair(sig, False), None)
+            for sig in (
+                "pow.Tensor_Tensor(Tensor self, Tensor exponent) -> Tensor",
+                "pow.Scalar(Scalar self, Tensor exponent) -> Tensor",
+                "pow.Tensor_Scalar(Tensor self, Scalar exponent) -> Tensor",
+            )
+        ]
+        pow_code = gpf.emit_fast_path(g_pow, {}, method=False)
+        self.assertIn("TensorArg, torch::fast_parse::TensorArg", pow_code)
+        self.assertIn("ScalarArg, torch::fast_parse::TensorArg", pow_code)
+        self.assertIn("TensorArg, torch::fast_parse::ScalarArg", pow_code)
+
+    def test_emit_fast_path_all_native_functions_disjoint(self) -> None:
+        from pathlib import Path
+
+        from torchgen.gen import parse_native_yaml
+        from torchgen.model import BaseTy, BaseType, ListType, OptionalType, Variant
+
+        gpf = gen_python_functions
+        nat = Path(__file__).resolve().parents[2] / "aten/src/ATen/native"
+        fns = parse_native_yaml(
+            str(nat / "native_functions.yaml"), str(nat / "tags.yaml")
+        )
+        t_dt, t_ten, t_sca = (
+            BaseType(BaseTy.ScalarType),
+            BaseType(BaseTy.Tensor),
+            BaseType(BaseTy.Scalar),
+        )
+        int_tys = (BaseType(BaseTy.SymInt), BaseType(BaseTy.int))
+        dt_disj = (t_ten, t_sca, *int_tys)
+
+        def is_varint(args: typing.Sequence[typing.Any]) -> bool:
+            if len(args) != 1:
+                return False
+            t = (
+                args[0].type.elem
+                if isinstance(args[0].type, OptionalType)
+                else args[0].type
+            )
+            return isinstance(t, ListType) and t.elem in int_tys
+
+        def req(args: typing.Sequence[typing.Any]) -> int:
+            return sum(1 for a in args if a.default is None and a.default_init is None)
+
+        emitted, multi = 0, 0
+        for m, v in ((False, Variant.function), (True, Variant.method)):
+            by_name: dict[str, list[PythonSignatureNativeFunctionPair]] = defaultdict(
+                list
+            )
+            for f in fns.native_functions:
+                if gpf.should_generate_py_binding(f) and v in f.variants:
+                    ps = signature(f, method=m)
+                    by_name[ps.name].append(PythonSignatureNativeFunctionPair(ps, f))
+            for name, pairs in by_name.items():
+                groups = gpf.group_overloads(pairs)
+                code = gpf.emit_fast_path(groups, {}, method=m)
+                if not code:
+                    continue
+                emitted += 1
+                active = [g for g in groups if not g.signature.deprecated]
+                allow_num = name in gpf._ALLOW_NUMBERS_AS_TENSORS
+                branch_count = 0
+                for idx, g in enumerate(active):
+                    br = gpf._try_emit_fast_path_branch(
+                        g, method=m, symint=True, allow_numbers=(idx == 0 and allow_num)
+                    )
+                    if not br or br not in code:
+                        continue
+                    branch_count += 1
+                    if idx == 0:
+                        continue
+                    ta, t_min = g.signature.input_args, req(g.signature.input_args)
+                    for e in active[:idx]:
+                        ea = e.signature.input_args
+                        if is_varint(ta):
+                            ok = len(ea) == 1 and ea[0].type == t_dt
+                        else:
+                            n = min(req(ea), t_min)
+                            ok = (not is_varint(ea) and len(ea) < t_min) or any(
+                                (ea[i].type == t_dt and ta[i].type in dt_disj)
+                                or (
+                                    not allow_num
+                                    and ea[i].type == t_ten
+                                    and ta[i].type == t_sca
+                                )
+                                for i in range(n)
+                            )
+                        self.assertTrue(
+                            ok,
+                            f"{name}({m=}): {g.signature.signature_str()} vs {e.signature.signature_str()}",
+                        )
+                if branch_count >= 2:
+                    multi += 1
+                if not m and name == "pow":
+                    self.assertEqual(branch_count, 3)
+        self.assertGreater(emitted, 1300)
+        self.assertGreaterEqual(multi, 130)
 
     def test_allow_numbers_as_tensors_sync(self) -> None:
         from pathlib import Path

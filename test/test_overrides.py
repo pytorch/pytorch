@@ -1026,7 +1026,6 @@ class TestTorchFunctionOverride(TestCase):
     def test_fast_path_parameter_subclass(self):
         p = torch.nn.Parameter(torch.ones(3))
         self.assertEqual(torch.add(p, p), torch.full((3,), 2.0))
-
         seen = []
 
         class ParamSub(torch.nn.Parameter):
@@ -1057,22 +1056,6 @@ class TestTorchFunctionOverride(TestCase):
         self.assertEqual(torch.add(1, s).as_subclass(torch.Tensor), torch.full((3,), 2.0))
         self.assertEqual((s == 1).shape, (3,))
         self.assertEqual(seen, ["add", "__eq__"])
-
-        mode_seen = []
-
-        class Mode(torch.overrides.TorchFunctionMode):
-            def __torch_function__(self, func, types, args=(), kwargs=None):
-                mode_seen.append(func.__name__)
-                return func(*args, **(kwargs or {}))
-
-        a = torch.tensor([1.0, 2.0])
-        # Outside Mode: redispatch_function exercises !peek_skip_next() on scalar fast path.
-        self.assertEqual(torch.overrides.redispatch_function(torch.Tensor.__eq__, (), (a, 1), {}), torch.tensor([True, False]))
-        with Mode():
-            _ = a + 1
-            _ = a == 1
-            _ = a > 1
-        self.assertEqual(mode_seen, ["add", "__eq__", "gt"])
 
     @skipIfTorchDynamo("Dynamo does not trace custom __torch_function__ returning tuples/strings or TorchRefsMode")
     def test_pow_ipow_floordiv_c_dunder_torch_function(self):
@@ -2300,17 +2283,35 @@ class TestTorchFunctionRedispatch(TestCase):
                 mode_seen.append(func.__name__)
                 return func(*args, **(kwargs or {}))
 
-        a = torch.arange(3, dtype=torch.float32)
-        b = torch.ones(3, dtype=torch.float32)
+        a, b = torch.arange(3, dtype=torch.float32), torch.ones(3, dtype=torch.float32)
         # Outside Mode: directly exercises can_use_fast_path's !peek_skip_next() guard.
-        r0 = torch.overrides.redispatch_function(torch.add, (), (a, b), {})
-        self.assertEqual(r0, a + b)
+        self.assertEqual(torch.overrides.redispatch_function(torch.add, (), (a, b), {}), a + b)
         with Mode():
             r1 = torch.add(a, b)
             r2 = torch.overrides.redispatch_function(torch.add, (), (a, b), {})
-        self.assertEqual(r1, a + b)
-        self.assertEqual(r2, a + b)
+        self.assertEqual((r1, r2), (a + b, a + b))
         self.assertEqual(mode_seen, ["add"])
+
+    @skipIfTorchDynamo("tests exact eager __torch_function__ redispatch on scalar fast paths")
+    def test_scalar_fast_path_redispatch_consumes_skip_next(self):
+        mode_seen = []
+
+        class Mode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                mode_seen.append(func.__name__)
+                return func(*args, **(kwargs or {}))
+
+        a = torch.tensor([1.0, 2.0])
+        # Outside Mode: redispatch_function exercises !peek_skip_next() on scalar fast path.
+        self.assertEqual(
+            torch.overrides.redispatch_function(torch.Tensor.__eq__, (), (a, 1), {}),
+            torch.tensor([True, False]),
+        )
+        with Mode():
+            _ = a + 1
+            _ = a == 1
+            _ = a > 1
+        self.assertEqual(mode_seen, ["add", "__eq__", "gt"])
 
     def test_simple(self):
         call_log = []

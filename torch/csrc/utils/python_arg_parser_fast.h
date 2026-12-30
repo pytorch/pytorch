@@ -12,6 +12,7 @@
 #include <c10/util/SmallVector.h>
 #include <torch/csrc/Dtype.h>
 #include <torch/csrc/Exceptions.h>
+#include <torch/csrc/Export.h>
 #include <torch/csrc/Layout.h>
 #include <torch/csrc/MemoryFormat.h>
 #include <torch/csrc/Size.h>
@@ -19,11 +20,14 @@
 #include <torch/csrc/python_headers.h>
 #include <torch/csrc/utils/python_arg_parser.h>
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <utility>
 
 namespace torch::fast_parse {
+
+TORCH_PYTHON_API extern std::atomic<bool> g_fast_parse_enabled;
 
 // Pass the bound Tensor for Tensor methods and nullptr for module functions
 // (never a module object, or THPVariable_CheckExact will always reject it).
@@ -33,6 +37,9 @@ namespace torch::fast_parse {
 // callers must fall through to PythonArgParser on false so it consumes the
 // one-hop skip flag.
 inline bool can_use_fast_path(PyObject* self) {
+  if (C10_UNLIKELY(!g_fast_parse_enabled.load(std::memory_order_relaxed))) {
+    return false;
+  }
   if (self != nullptr && !THPVariable_CheckExact(self)) {
     return false;
   }

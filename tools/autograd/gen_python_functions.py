@@ -993,21 +993,9 @@ def method_impl(
 # Exact-type only (no Python callbacks); failed fast-path locals are
 # block-scoped and discarded before PythonArgParser fallback.
 _FAST_KW_NAMES = frozenset(
-    {
-        "out",
-        "alpha",
-        "beta",
-        "dtype",
-        "dim",
-        "keepdim",
-        "memory_format",
-        "layout",
-        "pin_memory",
-        "requires_grad",
-        "implicit",
-        "value",
-        "diagonal",
-    }
+    {"out", "alpha", "beta", "dtype", "dim", "keepdim", "memory_format"}
+) | frozenset(
+    {"layout", "pin_memory", "requires_grad", "implicit", "value", "diagonal"}
 )
 _NULL_DEFAULTS = frozenset({"None", "::std::nullopt", "std::nullopt"})
 _INT_RE = re.compile(r"^-?\d+$")
@@ -1053,8 +1041,9 @@ _ALLOW_NUMBERS_AS_TENSORS: frozenset[str] = frozenset(
         "_conj",
     }
 )
-# Cap emitted fast-path branches per binding to bound generated binary size.
-_MAX_FAST_OVERLOAD_BRANCHES = 2
+# Cap emitted fast-path branches per binding (4 covers Tensor/Scalar combinations
+# like pow, remainder, bitwise_*, linspace, and where without blowing up .text).
+_MAX_FAST_OVERLOAD_BRANCHES = 4
 
 
 def _fast_arg_spec(
@@ -1068,31 +1057,29 @@ def _fast_arg_spec(
     """Map a PythonArgument to (FastArg tag or None, C++ decl or None, dispatch expr)."""
     t, default = a.type, a.default
     if a.default_init is not None:
-        if isinstance(t, OptionalType) and t.elem == BaseType(BaseTy.Device):
-            return (None, None, a.default_init)
-        return None
+        ok = isinstance(t, OptionalType) and t.elem == BaseType(BaseTy.Device)
+        return (None, None, a.default_init) if ok else None
     if is_out:
-        if t in (BaseType(BaseTy.Tensor), OptionalType(BaseType(BaseTy.Tensor))):
-            return ("OptionalTensorArg", f"at::Tensor {var};", var)
-        return None
+        ok = t in (BaseType(BaseTy.Tensor), OptionalType(BaseType(BaseTy.Tensor)))
+        return ("OptionalTensorArg", f"at::Tensor {var};", var) if ok else None
 
     if isinstance(t, BaseType):
         tn = t.name
         if tn == BaseTy.Tensor and default is None:
             tag = "TensorOrNumberArg" if allow_numbers else "TensorArg"
             return (tag, f"at::Tensor {var};", var)
-        if tn in (BaseTy.int, BaseTy.DeviceIndex) or (
+        is_int = tn in (BaseTy.int, BaseTy.DeviceIndex) or (
             tn == BaseTy.SymInt and not symint
-        ):
-            if default is None or _INT_RE.match(default):
-                return ("Int64Arg", f"int64_t {var} = {default or '0'};", var)
-        elif tn == BaseTy.SymInt and (default is None or _INT_RE.match(default)):
+        )
+        if is_int and (default is None or _INT_RE.match(default)):
+            return ("Int64Arg", f"int64_t {var} = {default or '0'};", var)
+        if tn == BaseTy.SymInt and (default is None or _INT_RE.match(default)):
             return ("SymIntArg", f"c10::SymInt {var}({default or '0'});", var)
-        elif tn == BaseTy.float and (default is None or _FLOAT_RE.match(default)):
+        if tn == BaseTy.float and (default is None or _FLOAT_RE.match(default)):
             return ("DoubleArg", f"double {var} = {default or '0.0'};", var)
-        elif tn == BaseTy.bool and (default is None or default in ("True", "False")):
+        if tn == BaseTy.bool and (default is None or default in ("True", "False")):
             return ("BoolArg", f"bool {var} = {(default or 'false').lower()};", var)
-        elif tn == BaseTy.Scalar:
+        if tn == BaseTy.Scalar:
             if default is None:
                 return ("ScalarArg", f"at::Scalar {var};", var)
             if _INT_RE.match(default) or _FLOAT_RE.match(default):
@@ -1104,14 +1091,11 @@ def _fast_arg_spec(
         if en == BaseTy.Tensor and (
             default is None or default in (*_NULL_DEFAULTS, "{}")
         ):
-            opt_expr = (
-                f"({var}.defined() ? std::optional<at::Tensor>({var}) : std::nullopt)"
-            )
-            return ("OptionalTensorArg", f"at::Tensor {var};", opt_expr)
-        if en == BaseTy.Generator and default in _NULL_DEFAULTS:
-            return (None, None, "std::optional<at::Generator>(std::nullopt)")
-        if en == BaseTy.Device and default in _NULL_DEFAULTS:
-            return (None, None, "std::optional<at::Device>(std::nullopt)")
+            opt = f"({var}.defined() ? std::optional<at::Tensor>({var}) : std::nullopt)"
+            return ("OptionalTensorArg", f"at::Tensor {var};", opt)
+        if en in (BaseTy.Generator, BaseTy.Device) and default in _NULL_DEFAULTS:
+            ty = "at::Generator" if en == BaseTy.Generator else "at::Device"
+            return (None, None, f"std::optional<{ty}>(std::nullopt)")
         if en == BaseTy.bool and default in ("True", "False"):
             return (
                 "OptionalBoolWithDefaultArg",
@@ -1223,26 +1207,19 @@ def _emit_fast_dispatch_call(
 ) -> str | None:
     @with_native_function
     def go(f: NativeFunction) -> str | None:
-        lambda_return = dispatch_lambda_return_str(f)
-        if lambda_return == "void":
-            return None
+        ret = dispatch_lambda_return_str(f)
         largs = dispatch_lambda_args(ps, f, symint=symint)
-        call_exprs: list[str] = []
-        for la in largs:
-            expr = expr_map.get(la.name)
-            if expr is None:
-                return None
-            call_exprs.append(expr)
-        name = cpp.name(f.func)
+        if ret == "void" or any(la.name not in expr_map for la in largs):
+            return None
+        name, callee = cpp.name(f.func), cpp_dispatch_target(f)
         formals = ", ".join(f"{a.type_str} {a.name}" for a in largs)
-        callee = cpp_dispatch_target(f)
         dargs = ", ".join(cpp_dispatch_exprs(f, python_signature=ps))
+        cargs = ", ".join(expr_map[la.name] for la in largs)
         return (
-            f"auto dispatch_{name} = []({formals}) -> {lambda_return} {{\n"
+            f"auto dispatch_{name} = []({formals}) -> {ret} {{\n"
             f"  pybind11::gil_scoped_release no_gil;\n"
-            f"  return {callee}({dargs});\n"
-            f"}};\n"
-            f"return wrap(dispatch_{name}({', '.join(call_exprs)}));"
+            f"  return {callee}({dargs});\n}};\n"
+            f"return wrap(dispatch_{name}({cargs}));"
         )
 
     return go(f)
@@ -1300,21 +1277,19 @@ def _try_emit_fast_path_branch(
     ps = g.signature
     f_base, f_out = g.base, g.outplace
     has_toptions = has_tensor_options(f_base)
-    if ps.tensor_options_args and not has_toptions:
-        return ""
-    if ps.method and any(a.name == "requires_grad" for a in ps.arguments()):
-        return ""
-    if f_out is not None and (
-        ps.output_args is None or len(ps.output_args.outputs) != 1
+    if (
+        (ps.tensor_options_args and not has_toptions)
+        or (ps.method and any(a.name == "requires_grad" for a in ps.arguments()))
+        or (
+            f_out is not None
+            and (ps.output_args is None or len(ps.output_args.outputs) != 1)
+        )
     ):
         return ""
 
-    decls: list[str] = []
-    pos_tags: list[str] = []
-    pos_vars: list[str] = []
+    decls, pos_tags, pos_vars = [], [], []
     kw_entries: list[tuple[str, str, str, int | None]] = []
     expr_map: dict[str, str] = {"self": "self"} if method else {}
-    varargs_elem: str | None = None
     min_pos = 0
     for idx, a in enumerate(ps.input_args):
         var = f"_fa{idx}"
@@ -1335,19 +1310,20 @@ def _try_emit_fast_path_branch(
         elif a.name in _FAST_KW_NAMES:
             kw_entries.append((a.name, tag, var, idx))
 
-    if (
-        len(ps.input_args) == 1
+    varargs_elem = (
+        ("c10::SymInt" if pos_tags[0] == "SymIntListArg" else "int64_t")
+        if len(ps.input_args) == 1
         and min_pos == 1
         and pos_tags[0] in ("SymIntListArg", "IntListArg")
-    ):
-        varargs_elem = "c10::SymInt" if pos_tags[0] == "SymIntListArg" else "int64_t"
+        else None
+    )
 
     out_var: str | None = None
-    kw_args: list[tuple[PythonArgument, bool]] = [(a, False) for a in ps.input_kwargs]
-    if ps.output_args is not None:
-        kw_args.append((ps.output_args, True))
-    kw_args.extend((a, False) for a in ps.tensor_options_args)
-
+    kw_args = (
+        [(a, False) for a in ps.input_kwargs]
+        + ([(ps.output_args, True)] if ps.output_args is not None else [])
+        + [(a, False) for a in ps.tensor_options_args]
+    )
     for kidx, (a, is_out) in enumerate(kw_args):
         if a.default is None and a.default_init is None:
             return ""
@@ -1356,42 +1332,33 @@ def _try_emit_fast_path_branch(
         if spec is None:
             return ""
         tag, decl, use_expr = spec
-        use_fast_out = (
-            is_out
-            and not has_toptions
-            and f_out is not None
-            and tag is not None
-            and a.name in _FAST_KW_NAMES
-        )
-        if decl is not None and (not is_out or use_fast_out):
-            decls.append(decl)
+        in_fast_kw = tag is not None and a.name in _FAST_KW_NAMES
+        use_fast_out = is_out and not has_toptions and f_out is not None and in_fast_kw
         if not is_out or use_fast_out:
+            if decl is not None:
+                decls.append(decl)
             expr_map[a.name] = use_expr
-        if use_fast_out and tag is not None:
-            out_var = var
-            kw_entries.append((a.name, tag, var, None))
-        elif not is_out and tag is not None and a.name in _FAST_KW_NAMES:
+        if tag is not None and (use_fast_out or (not is_out and in_fast_kw)):
+            if use_fast_out:
+                out_var = var
             kw_entries.append((a.name, tag, var, None))
 
-    inits: list[str] = []
+    topt_init = ""
     if has_toptions:
-        if any(req not in expr_map for req in TENSOR_OPTIONS_FIELDS):
+        # Methods with TensorOptions/requires_grad exited above; no method guard needed.
+        if ps.method or any(req not in expr_map for req in TENSOR_OPTIONS_FIELDS):
             return ""
-        inits.append(
-            f"const auto options = TensorOptions()\n"
-            f"    .dtype({expr_map['dtype']})\n"
-            f"    .device({expr_map['device']})\n"
-            f"    .layout({expr_map['layout']})\n"
-            f"    .requires_grad({expr_map['requires_grad']})\n"
-            f"    .pinned_memory({expr_map['pin_memory']});\n"
-            f"torch::utils::maybe_initialize_device(options);"
+        topt_init = (
+            f"const auto options = TensorOptions().dtype({expr_map['dtype']})"
+            f".device({expr_map['device']}).layout({expr_map['layout']})"
+            f".requires_grad({expr_map['requires_grad']}).pinned_memory({expr_map['pin_memory']});\n"
+            f"torch::utils::maybe_initialize_device(options);\n"
         )
         expr_map["options"] = "options"
 
     base_call = _emit_fast_dispatch_call(ps, f_base, expr_map, symint=symint)
     if base_call is None:
         return ""
-
     if out_var is not None and f_out is not None:
         out_call = _emit_fast_dispatch_call(ps, f_out, expr_map, symint=symint)
         if out_call is None:
@@ -1401,37 +1368,31 @@ def _try_emit_fast_path_branch(
         )
     else:
         body = base_call
-
-    if inits:
-        body = "\n".join(inits) + "\n" + body
+    body = topt_init + body
 
     fp = "torch::fast_parse"
+    tlist = ", ".join(f"{fp}::{t}" for t in pos_tags)
     if varargs_elem is not None:
         pos_check = (
             f"{fp}::try_parse_varargs_ints<{varargs_elem}>(args, nargs, {pos_vars[0]})"
         )
     elif min_pos == len(pos_tags):
-        tlist = ", ".join(f"{fp}::{t}" for t in pos_tags)
         vlist = (", " + ", ".join(pos_vars)) if pos_vars else ""
         pos_check = f"{fp}::try_parse_pos<{tlist}>(args, nargs{vlist})"
     else:
-        tlist = ", ".join(f"{fp}::{t}" for t in pos_tags)
-        vlist = ", " + ", ".join(pos_vars)
-        pos_check = f"{fp}::try_parse_pos_range<{min_pos}, {tlist}>(args, nargs{vlist})"
+        pos_check = f"{fp}::try_parse_pos_range<{min_pos}, {tlist}>(args, nargs, {', '.join(pos_vars)})"
 
     if kw_entries:
-        seen_terms = [
+        terms = [
             f"(nargs > {i} ? {1 << b}u : 0u)"
             for b, (_, _, _, i) in enumerate(kw_entries)
             if i is not None
         ]
-        seen_expr = " | ".join(seen_terms) if seen_terms else "0u"
-        kw_args_str = ", ".join(
+        seen = " | ".join(terms) or "0u"
+        kws = ", ".join(
             f"{fp}::kw<{fp}::{t}, &{fp}::kw_{k}>({v})" for k, t, v, _ in kw_entries
         )
-        kw_check = (
-            f"{fp}::try_parse_kwargs(args, nargs, kwnames, {seen_expr}, {kw_args_str})"
-        )
+        kw_check = f"{fp}::try_parse_kwargs(args, nargs, kwnames, {seen}, {kws})"
     else:
         kw_check = "kwnames == nullptr"
 
