@@ -6869,6 +6869,16 @@ PyObject* torch_c_dynamo_guards_init() {
            py::object>())
       .def("__call__", &ORDERED_DICT_ORDER_MATCH::check);
   py_m.def("ordered_dict_keys", ordered_dict_keys);
+  py_m.def(
+      "maybe_get_generic_dict",
+      [](py::handle obj) -> std::optional<py::object> {
+        PyObject* dict = PyObject_GenericGetDict(obj.ptr(), nullptr); // new ref
+        if (dict == nullptr) {
+          PyErr_Clear();
+          return std::nullopt;
+        }
+        return py::reinterpret_steal<py::object>(dict);
+      });
   py::class_<TYPE_MATCH, LeafGuard, std::shared_ptr<TYPE_MATCH>>(
       py_m, "TYPE_MATCH")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
