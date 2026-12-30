@@ -8549,6 +8549,15 @@ for dtype, tol in {tols}.items():
                 x_mps.index_copy_(dim, torch.tensor(1, device="mps"), source.to("mps"))
             self.assertEqual(x_mps, x_cpu)
 
+    def test_index_add_deterministic_scalar_index(self):
+        for dim, source_shape in ((0, (1, 4)), (1, (3, 1))):
+            source = torch.randn(source_shape)
+            x_cpu, x_mps = torch.ones(3, 4), torch.ones(3, 4, device="mps")
+            with DeterministicGuard(True):
+                x_cpu.index_add_(dim, torch.tensor(1), source)
+                x_mps.index_add_(dim, torch.tensor(1, device="mps"), source.to("mps"))
+            self.assertEqual(x_mps, x_cpu)
+
     def test_index_copy_deterministic_duplicates_and_bounds(self):
         index = torch.tensor([1, 1, 0, 1])
         with DeterministicGuard(True):

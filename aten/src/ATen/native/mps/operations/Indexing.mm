@@ -663,7 +663,8 @@ TORCH_IMPL_FUNC(index_add_mps_out)
     for (const auto i : c10::irange(dim)) {
       indices.emplace_back();
     }
-    indices.emplace_back(index.to(at::kLong));
+    // index_put_ drops the indexed dim for a 0-dim index
+    indices.emplace_back(index.to(at::kLong).reshape(-1));
     const Tensor result_ = (result.dim() == 0) ? result.view(1) : result;
     const Tensor source_ = (source.dim() == 0) ? source.view(1) : source;
     result_.index_put_(indices, source_.mul(alpha), true);
