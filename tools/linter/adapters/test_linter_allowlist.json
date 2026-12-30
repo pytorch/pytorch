@@ -77,7 +77,6 @@
       "test/distributed/fsdp/test_fsdp_meta.py",
       "test/distributed/fsdp/test_fsdp_misc.py",
       "test/distributed/fsdp/test_fsdp_mixed_precision.py",
-      "test/distributed/fsdp/test_fsdp_overlap.py",
       "test/distributed/fsdp/test_fsdp_tp_integration.py",
       "test/distributed/fsdp/test_fsdp_traversal.py",
       "test/distributed/fsdp/test_fsdp_unshard_params.py",
