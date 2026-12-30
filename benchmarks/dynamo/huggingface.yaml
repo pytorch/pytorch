@@ -87,6 +87,13 @@ tolerance:
   higher_inference_cpu:
     - GPT2ForSequenceClassification
 
+  # bf16 inference. The output is 2 logits, and same() allows
+  # 10 * eager's error + tol / 10. When eager's bf16 logits happen to land on the
+  # fp64 ones, compiled logits one bf16 rounding step away (0.0078 for |x| < 2)
+  # fail with 4e-3. 8e-2 allows 0.008 even when eager's error is 0.
+  higher_inference_bf16:
+    - GPT2ForSequenceClassification
+
   cosine: []
 
 

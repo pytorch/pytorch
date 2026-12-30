@@ -1,22 +1,28 @@
 # Owner(s): ["module: tests"]
 
 import sys
+import time
+import unittest
 
 import torch
 from torch.testing._internal.common_device_type import (
     expectedFailureMPS,
     expectedFailureXPU,
     instantiate_device_type_tests,
+    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
+    get_cycles_per_ms,
     HardwareClassification,
     NoTest,
     parametrize,
     run_tests,
     skipCUDANonDefaultStreamIf,
     TEST_ACCELERATOR,
+    TEST_CUDA,
     TestCase,
 )
+from torch.testing._internal.common_xpu import Xe2_Or_Later
 
 
 if not TEST_ACCELERATOR:
@@ -24,6 +30,10 @@ if not TEST_ACCELERATOR:
     TestCase = NoTest
     # Skip because failing when run on cuda build with no GPU, see #150059 for example
     sys.exit()
+
+TEST_CUDAMALLOCASYNC = TEST_CUDA and (
+    torch.cuda.get_allocator_backend() == "cudaMallocAsync"
+)
 
 
 class TestStream(TestCase):
@@ -96,8 +106,6 @@ class TestStream(TestCase):
         m.current_stream().record_event(e)
         self.assertTrue(f"torch.{self.device_type}.Event" in str(e))
 
-    # torch.mps.Stream.query is not supported yet
-    @expectedFailureMPS
     @skipCUDANonDefaultStreamIf(True)
     def test_stream_query(self, device):
         m = torch.get_device_module(device)
@@ -108,6 +116,84 @@ class TestStream(TestCase):
         current_stream.synchronize()
         self.assertTrue(current_stream.query())
         del tensor1
+
+    # Check that `query` is False when the device is busy. A device-side sleep
+    # for 200 ms should give the host plenty of time to query.
+    @skipCUDANonDefaultStreamIf(True)
+    @skipXPUIf(not Xe2_Or_Later, "torch.xpu._sleep is not supported")
+    def test_stream_query_device_busy(self, device):
+        m = torch.get_device_module(device)
+        m._sleep(int(200 * get_cycles_per_ms(device)))
+        self.assertFalse(m.current_stream().query())
+        m.current_stream().synchronize()
+        self.assertTrue(m.current_stream().query())
+
+    # Makes the current stream wait on an event that is recorded after a short
+    # device-side sleep on another stream
+    def _wait_on_busy_stream(device):
+        if torch.device(device).type == "xpu" and not Xe2_Or_Later:
+            raise unittest.SkipTest("torch.xpu._sleep is not supported")
+        m = torch.get_device_module(device)
+        s = m.Stream()
+        with m.stream(s):
+            m._sleep(int(50 * get_cycles_per_ms(device)))
+            e = s.record_event()
+        m.current_stream().wait_event(e)
+        return s, e
+
+    # Check that `query` is True when the device finishes work, even if
+    # `synchronize` has not been called yet.
+    @skipCUDANonDefaultStreamIf(True)
+    @parametrize(
+        "case",
+        [
+            # Test querying for several different types of small workloads.
+            # (init_fn, case_fn)
+            (lambda device: [torch.randn(1, device=device)], lambda x: x + 1),
+            (
+                lambda device: [
+                    torch.randn(8, 8, device=device),
+                    torch.randn(8, 8, device=device),
+                ],
+                torch.mm,
+            ),
+            # Host-to-device copy
+            (
+                lambda device: [torch.randn(1024, device="cpu"), device],
+                lambda x, device: x.to(device, non_blocking=True),
+            ),
+            # Wait on an event that has not yet been signaled
+            (lambda device: [device], _wait_on_busy_stream),
+        ],
+    )
+    def test_stream_query_no_sync(self, device, case):
+        m = torch.get_device_module(device)
+        init_fn, case_fn = case
+        init_state = init_fn(device)
+
+        m.current_stream().synchronize()
+        final_state = case_fn(*init_state)
+
+        # Poll instead of waiting a fixed time: device sleeps are sized in clock
+        # cycles calibrated once per process, so they run longer if the GPU
+        # clock drops afterwards.
+        done = m.current_stream().query()
+        deadline = time.monotonic() + 30
+        while not done and time.monotonic() < deadline:
+            time.sleep(0.01)
+            done = m.current_stream().query()
+        self.assertTrue(done)
+        del final_state
+
+    def test_stream_query_after_event_sync(self, device):
+        m = torch.get_device_module(device)
+        e = m.Event()
+        x = torch.randn(1, device=device)
+        y = x + 1
+        e.record()
+        e.synchronize()
+        self.assertTrue(m.current_stream().query())
+        del y
 
     # Check that the stream is reset correctly if an exception is raised within
     # another stream's context.
@@ -195,6 +281,47 @@ class TestStream(TestCase):
 
         self.assertEqual(r1, r1_check)
         self.assertEqual(r2, r2_check)
+
+    @skipXPUIf(not Xe2_Or_Later, "torch.xpu._sleep is not supported")
+    def test_record_stream(self, device):
+        m = torch.get_device_module(device)
+        cycles_per_ms = get_cycles_per_ms(device)
+
+        t = torch.tensor([1, 2, 3, 4], dtype=torch.float).pin_memory()
+        result = torch.empty(t.size(), dtype=torch.float, device=device)
+        stream = m.Stream()
+        ptr = [None]
+
+        # Performs the CPU->GPU copy in a background stream
+        def perform_copy():
+            with m.stream(stream):
+                tmp = t.to(device=device, non_blocking=True)
+                ptr[0] = tmp.data_ptr()
+            m.current_stream().wait_stream(stream)
+            tmp.record_stream(m.current_stream())
+            m._sleep(int(50 * cycles_per_ms))  # delay the copy
+            result.copy_(tmp)
+
+        perform_copy()
+        with m.stream(stream):
+            tmp2 = torch.empty(t.size(), dtype=torch.float, device=device)
+            tmp2.zero_()
+            self.assertNotEqual(
+                tmp2.data_ptr(), ptr[0], msg="allocation reused to soon"
+            )
+
+        self.assertEqual(result.tolist(), [1, 2, 3, 4])
+
+        if (
+            self.device_type == "cuda" and not TEST_CUDAMALLOCASYNC
+        ) or self.device_type == "mps":
+            # In the native CUDA allocator and MPS allocator, we expect "tmp"'s
+            # side-stream-tagged block will be reused in that side stream after
+            # result.copy_(tmp) in the main stream finishes.
+            m.current_stream().synchronize()
+            with m.stream(stream):
+                tmp3 = torch.empty(t.size(), dtype=torch.float, device=device)
+                self.assertEqual(tmp3.data_ptr(), ptr[0], msg="allocation not reused")
 
 
 instantiate_device_type_tests(
