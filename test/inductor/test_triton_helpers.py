@@ -35,7 +35,6 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
-    onlyAccelerator,
 )
 from torch.testing._internal.common_dtype import floating_types
 from torch.testing._internal.common_utils import HardwareClassification, parametrize
@@ -235,7 +234,6 @@ if HAS_TRITON:
 class RoundingToIntTest(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @onlyAccelerator
     @dtypes(torch.int32, torch.int64, torch.float32, torch.float64)
     @parametrize("rounding_type", ["ceil", "floor", "trunc"])
     def test_integer_and_float_inputs(self, device, dtype, rounding_type) -> None:
@@ -248,7 +246,6 @@ class RoundingToIntTest(TestCase):
         )
         self.assertEqual(result, rounding_fn(x).to(torch.int64))
 
-    @onlyAccelerator
     @dtypes(torch.int32, torch.int64, torch.float32)
     def test_trunc_to_float_integer_and_float_inputs(self, device, dtype) -> None:
         values = [-3.75, -2.0, -1.0, -0.0, 0.0, 1.0, 2.0, 3.75]
@@ -332,7 +329,6 @@ class ExclusiveScanDecoupledLookback64Test(TestCase):
 
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @onlyAccelerator
     def test_flag_2_branch_with_int64_index(self, device) -> None:
         """Test `if flag == 2` branch with int64 index."""
 
@@ -355,7 +351,6 @@ class ExclusiveScanDecoupledLookback64Test(TestCase):
         expected = torch.tensor([10.0], dtype=torch.float64, device=device)
         torch.testing.assert_close(result, expected)
 
-    @onlyAccelerator
     def test_flag_2_branch_with_int32_index(self, device) -> None:
         """Test `if flag == 2` branch with int32 index."""
 
@@ -404,22 +399,18 @@ class SelectOneTest(TestCase):
         expected = torch.tensor([3.0], dtype=dtype, device=device)
         torch.testing.assert_close(result, expected)
 
-    @onlyAccelerator
     def test_select_one_bfloat16(self, device) -> None:
         """Test select_one with bfloat16 (16-bit) — triggers the bitcast fix."""
         self._run_select_one(device, torch.bfloat16)
 
-    @onlyAccelerator
     def test_select_one_float16(self, device) -> None:
         """Test select_one with float16 (16-bit) — triggers the bitcast fix."""
         self._run_select_one(device, torch.float16)
 
-    @onlyAccelerator
     def test_select_one_float32(self, device) -> None:
         """Test select_one with float32 (32-bit) — baseline that always worked."""
         self._run_select_one(device, torch.float32)
 
-    @onlyAccelerator
     def test_select_one_float64(self, device) -> None:
         """Test select_one with float64 (64-bit) — baseline that always worked."""
         self._run_select_one(device, torch.float64)
@@ -445,27 +436,21 @@ class Random4xTest(TestCase):
 
         torch.testing.assert_close(helper_result, expected_result, atol=0, rtol=0)
 
-    @onlyAccelerator
     def test_rand4x_order(self, device) -> None:
         self._run_random_4x_order(device, normal=False, block_size=16)
 
-    @onlyAccelerator
     def test_randn4x_order(self, device) -> None:
         self._run_random_4x_order(device, normal=True, block_size=16)
 
-    @onlyAccelerator
     def test_rand4x_order_quarter_block_size_2(self, device) -> None:
         self._run_random_4x_order(device, normal=False, block_size=8)
 
-    @onlyAccelerator
     def test_randn4x_order_quarter_block_size_2(self, device) -> None:
         self._run_random_4x_order(device, normal=True, block_size=8)
 
-    @onlyAccelerator
     def test_rand4x_fallback_block_size_2(self, device) -> None:
         self._run_random_4x_order(device, normal=False, block_size=2)
 
-    @onlyAccelerator
     def test_randn4x_fallback_block_size_2(self, device) -> None:
         self._run_random_4x_order(device, normal=True, block_size=2)
 
@@ -493,15 +478,12 @@ class Random4xTest(TestCase):
 
         torch.testing.assert_close(small_block_result, large_block_result)
 
-    @onlyAccelerator
     def test_rand4x_block_size_stability(self, device) -> None:
         self._run_random_4x_block_size_stability(device, normal=False)
 
-    @onlyAccelerator
     def test_randn4x_block_size_stability(self, device) -> None:
         self._run_random_4x_block_size_stability(device, normal=True)
 
-    @onlyAccelerator
     def test_rand4x_distribution(self, device) -> None:
         block_size = 1024
         num_blocks = 128
@@ -524,7 +506,6 @@ class Random4xTest(TestCase):
         max_bucket_error = (bins - sample_count / 10).abs().max().item()
         self.assertLess(max_bucket_error / (sample_count / 10), 0.08)
 
-    @onlyAccelerator
     def test_randn4x_distribution(self, device) -> None:
         block_size = 1024
         num_blocks = 128
@@ -673,16 +654,19 @@ class MinimumMaximumTest(TestCase):
 instantiate_device_type_tests(
     ExclusiveScanDecoupledLookback64Test,
     globals(),
+    except_for=("cpu",),
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     SelectOneTest,
     globals(),
+    except_for=("cpu",),
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     Random4xTest,
     globals(),
+    except_for=("cpu",),
     allow_xpu=True,
 )
 
