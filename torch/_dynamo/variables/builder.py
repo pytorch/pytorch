@@ -127,7 +127,13 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard, make_dupe_guard, strip_local_scope
+from ..guards import (
+    _ignore_readonly_numpy_warning,
+    GuardBuilder,
+    install_guard,
+    make_dupe_guard,
+    strip_local_scope,
+)
 from ..pgo import (
     auto_dynamic,
     auto_unset,
@@ -4582,20 +4588,18 @@ class VariableBuilder:
         from torch._numpy import _util
 
         readonly = not value.flags.writeable
-        if readonly:
-            try:
-                value.flags.writeable = True
-            except ValueError:
-                # One can not easily make nditer elements writable,
-                # but warning is not the end of the world
-                if not isinstance(value.base, np.nditer):
-                    raise AssertionError(
-                        f"Expected np.nditer base, got {type(value.base)}"
-                    ) from None
         tensor_value = None
         with torch_function_mode_stack_state_mgr.temp_restore_stack():
             try:
-                tensor_value = _util._try_convert_to_tensor(value)
+                # Consume the one-shot non-writable UserWarning quietly during
+                # tracing, then clone_preserve_strides below so tracing never
+                # writes through to the caller's read-only buffer.
+                with (
+                    _ignore_readonly_numpy_warning(always=True)
+                    if readonly
+                    else contextlib.nullcontext()
+                ):
+                    tensor_value = _util._try_convert_to_tensor(value)
                 if readonly:
                     from torch._prims_common import clone_preserve_strides
 

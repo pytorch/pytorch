@@ -1430,7 +1430,11 @@ class NumpyTensorSource(ChainedSource):
         return "___from_numpy({0})"
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.add_push_null(lambda: codegen.load_import_from("torch", "as_tensor"))
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(
+                "torch._dynamo.guards", "as_tensor_from_numpy"
+            )
+        )
         codegen(self.base)
         codegen.extend_output(create_call_function(1, False))
 
