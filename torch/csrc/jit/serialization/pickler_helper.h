@@ -243,7 +243,7 @@ inline void TensorBackendMetaRegistry(
   // we allow the serialization extension to be registered for backendmeta data.
   const auto& DeviceTypeAllowlist = GetBackendMetaAllowlist();
   TORCH_CHECK(
-      DeviceTypeAllowlist.find(t) != DeviceTypeAllowlist.end(),
+      DeviceTypeAllowlist.contains(t),
       "It is not allowed to register the serialization method ",
       "of backendMeta data for PrivateUse1. ",
       "If you have related serialization requirements, ",

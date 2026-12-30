@@ -236,7 +236,7 @@ void set_group_info(
     int world_size,
     c10::intrusive_ptr<Store> store) {
   std::lock_guard<std::mutex> lock(group_info_mutex);
-  TORCH_CHECK(group_info_map.find(group_name) == group_info_map.end());
+  TORCH_CHECK(!group_info_map.contains(group_name));
   GroupInfo group_info;
   group_info.rank = rank;
   group_info.world_size = world_size;
@@ -247,7 +247,7 @@ void set_group_info(
 GroupInfo& get_group_info(const std::string& group_name) {
   std::lock_guard<std::mutex> lock(group_info_mutex);
   TORCH_CHECK(
-      group_info_map.find(group_name) != group_info_map.end(),
+      group_info_map.contains(group_name),
       "get_group_info: no group info associated with the group name ",
       group_name);
   return group_info_map[group_name];

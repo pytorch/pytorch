@@ -479,8 +479,7 @@ c10::intrusive_ptr<c10::ivalue::Future> DistEngine::executeSendFunctionAsync(
   }
 
   std::unique_lock<std::mutex> lock(initializedContextIdsLock_);
-  if (initializedContextIds_.find(autogradContext->contextId()) ==
-      initializedContextIds_.end()) {
+  if (!initializedContextIds_.contains(autogradContext->contextId())) {
     edge_list outputEdges;
     // Pass in a dummy graphRoot since all send functions are the roots.
     auto dummyRoot =
@@ -584,8 +583,7 @@ void DistEngine::execute(
     std::lock_guard<std::mutex> guard(initializedContextIdsLock_);
     // Context should not have been initialized already.
     TORCH_INTERNAL_ASSERT(
-        initializedContextIds_.find(autogradContext->contextId()) ==
-        initializedContextIds_.end());
+        !initializedContextIds_.contains(autogradContext->contextId()));
 
     computeDependencies(
         autogradContext, rootEdges, grads, graphRoot, outputEdges, retainGraph);

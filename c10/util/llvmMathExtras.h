@@ -480,11 +480,13 @@ constexpr inline bool isShiftedMask_64(uint64_t Value) {
 /// Return true if the argument is a power of two > 0.
 /// Ex. isPowerOf2_32(0x00100000U) == true (32 bit edition.)
 constexpr inline bool isPowerOf2_32(uint32_t Value) {
+  // NOLINTNEXTLINE(modernize-use-std-bit): must build as C++17
   return Value && !(Value & (Value - 1));
 }
 
 /// Return true if the argument is a power of two > 0 (64 bit edition.)
 constexpr inline bool isPowerOf2_64(uint64_t Value) {
+  // NOLINTNEXTLINE(modernize-use-std-bit): must build as C++17
   return Value && !(Value & (Value - 1));
 }
 
