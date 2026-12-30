@@ -251,11 +251,8 @@ def add_call_function(
 
     if fn is torch._higher_order_ops.invoke_subgraph:
         subgraph = tx.output.nn_modules.get(args[1])
-        if isinstance(subgraph, torch.fx.GraphModule) and subgraph.meta.get(
-            "traced_without_ambient_mempool"
-        ):
-            # See Note [CUDA MemPool inheritance in subgraphs].
-            proxy.node.meta["traced_without_ambient_mempool"] = True
+        if isinstance(subgraph, torch.fx.GraphModule):
+            torch.fx.traceback._copy_mempool_trace_flag(proxy.node.meta, subgraph.meta)
 
     # Store the invocation as a call
     flat_variable = wrap_fx_proxy(

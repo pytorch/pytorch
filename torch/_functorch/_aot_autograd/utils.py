@@ -844,7 +844,7 @@ def copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
         if isinstance(submod, torch.fx.GraphModule):
             local_nodes = (
                 local_fwd_nodes.setdefault(submod, {})
-                if submod.meta.get("traced_without_ambient_mempool")
+                if submod.meta.get(torch.fx.traceback.MEMPOOL_TRACE_FLAG)
                 else None
             )
             _collect_fwd_nodes_from_subgraph(submod, fwd_seq_nr_to_node, local_nodes)
