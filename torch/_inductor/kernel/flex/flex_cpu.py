@@ -11,11 +11,12 @@ import sympy
 import torch
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._pytree import tree_map_only
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.value_ranges import ValueRanges
 
 from ...codegen.cpp_flex_attention_template import CppFlexAttentionTemplate
-from ...ir import Buffer, ExternKernel, FixedLayout, TensorBox
+from ...ir import Buffer, ExternKernel, FixedLayout, IRNode, TensorBox
 from ...select_algorithm import autotune_select_algorithm
 from .common import (
     build_subgraph_buffer,
@@ -231,9 +232,6 @@ def lower_cpu(
         if isinstance(item, TensorBox):
             fake_buffers.append(item.data.data)  # type: ignore[attr-defined]
 
-    # CPU kernel requires last dim to be contiguous
-    query, key, value = map(contiguous_last_dim, [query, key, value])
-
     (
         query,
         key,
@@ -262,11 +260,28 @@ def lower_cpu(
         ]
     )
 
-    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
-    kv_indices = contiguous_last_dim(kv_indices)
-    if full_kv_num_blocks is not None:
-        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
-        full_kv_indices = contiguous_last_dim(full_kv_indices)
+    # CPU kernel requires last dim to be contiguous
+    (
+        query,
+        key,
+        value,
+        kv_num_blocks,
+        kv_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+    ) = tree_map_only(
+        IRNode,
+        contiguous_last_dim,
+        [
+            query,
+            key,
+            value,
+            kv_num_blocks,
+            kv_indices,
+            full_kv_num_blocks,
+            full_kv_indices,
+        ],
+    )
 
     query, key, value = _realize_duplicate_buffer_inputs([query, key, value])
     if query.get_dtype() not in [torch.float, torch.bfloat16, torch.float16]:
