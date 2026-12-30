@@ -199,7 +199,7 @@ static void _process_forward_mode_AD(
       // At this point, outputs[i] cannot be one of the input (raw_outputs[i]
       // might be but was changed by the backward code)
       TORCH_INTERNAL_ASSERT(
-          inputs_mapping.count(out.unsafeGetTensorImpl()) == 0);
+          !inputs_mapping.contains(out.unsafeGetTensorImpl()));
 
       if (out.is_view() && impl::get_view_autograd_meta(out)->has_fw_view()) {
         // If the output is a view
@@ -483,7 +483,7 @@ static optional_variable_list _process_backward_mode_ad(
   if (maybe_output_impls) {
     for (auto& dirty_input : dirty_inputs) {
       TORCH_CHECK(
-          maybe_output_impls->count(dirty_input) > 0,
+          maybe_output_impls->contains(dirty_input),
           "Some elements marked as dirty during the forward method were not returned as output. The"
           " inputs that are modified inplace must all be outputs of the Function.");
     }

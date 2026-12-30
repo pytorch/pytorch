@@ -488,7 +488,7 @@ class WorkRegistry {
   std::mutex lock_;
 };
 
-static WorkRegistry process_registry;
+WorkRegistry process_registry;
 
 } // namespace
 
