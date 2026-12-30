@@ -10,6 +10,7 @@
 #include <ATen/WrapDimUtils.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/native/BinaryOps.h>
+#include <ATen/native/ElementBytes.h>
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/TensorCompare.h>
@@ -727,7 +728,18 @@ Tensor& where_self_out(
                   .add_const_input(self_)
                   .add_const_input(other_)
                   .build();
-  where_kernel(iter.device_type(), iter);
+  if (hasNonPowerOfTwoElementSize(result_type)) {
+    // Validate and resize the output with the original operands above: byte
+    // views would hide that out is also an input from TensorIterator.
+    auto out_bytes = as_element_bytes(out);
+    at::where_out(
+        out_bytes,
+        condition_.unsqueeze(-1),
+        as_element_bytes(self_),
+        as_element_bytes(other_));
+  } else {
+    where_kernel(iter.device_type(), iter);
+  }
   return out;
 }
 
