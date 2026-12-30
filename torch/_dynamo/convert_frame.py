@@ -1307,6 +1307,7 @@ def _fullgraph_capture_frame(
         failed_tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
         if failed_tracer_output is not None:
             failed_tracer_output._cleanup_output_graph()
+            e._torch_dynamo_tracer_output = None  # type: ignore[attr-defined]
         if isinstance(e, (Unsupported, UncapturedHigherOrderOpError, UserError)):
             augment_exc_message(e)
             if config.verbose:

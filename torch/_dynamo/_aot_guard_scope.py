@@ -78,21 +78,116 @@ def _guard_source_globals(output_graph: "OutputGraphGuardsState") -> set[str]:
 
 
 def _recorded_guard_globals(guards_state: "GuardsState") -> set[str]:
-    """Every global name the kept guards read at check time."""
-    # Wider than their originating_sources: the serialized global_scope is the
-    # serializer's own record of the names the kept guards resolve, so it also
-    # carries a DUPLICATE_INPUT's source_b and a cpp-form SHAPE_ENV guard's
-    # shape_env_sources. A SHAPE_ENV guard installed as a Python lambda reads
-    # its G['NAME'] operands from the same scope, and none of them reaches
-    # global_scope -- shape_env_sources is filled from the cpp code parts alone
-    # -- so they are recovered from the lambda's own text.
-    # A filter that drops SHAPE_ENV drops them too: the builder records
-    # shape_code_parts on the save pass only, which runs over the kept guards.
+    """Every global name recorded in the serialized guard state.
+
+    Includes ``output_graph.global_scope`` (kept-guard roots, ``DUPLICATE_INPUT``
+    ``source_b``, cpp-form ``SHAPE_ENV`` ``shape_env_sources``, build-time
+    ``guard_on_key_order`` entries, and the unconditionally serialized builtins
+    key) plus any ``G['NAME']`` operands from Python-fallback shape guards.
+    """
+    # A SHAPE_ENV guard installed as a Python lambda reads its G['NAME']
+    # operands from the same scope, and none of them reaches global_scope --
+    # shape_env_sources is filled from the cpp code parts alone -- so they are
+    # recovered from the lambda's own text. A filter that drops SHAPE_ENV drops
+    # them too: the builder records shape_code_parts on the save pass only,
+    # which runs over the kept guards.
     names = set(guards_state.output_graph.global_scope)
     shape_code_parts = guards_state.shape_code_parts
     if shape_code_parts is not None and shape_code_parts.python_fallback:
         for expr in shape_code_parts.python_code_parts.exprs:
             names.update(_SHAPE_GUARD_GLOBAL_RE.findall(expr))
+    return names
+
+
+def _check_time_guard_globals(guards_state: "GuardsState") -> set[str]:
+    """Global names read by kept guards at check time.
+
+    Unlike ``_recorded_guard_globals``, excludes names serialized solely for
+    build-time ``guard_on_key_order`` lookups and the unconditionally
+    serialized ``builtins_key`` unless a kept guard actually roots at it.
+    """
+    import functools
+
+    from torch._guards import (
+        ChainedSource,
+        DuplicateInputs,
+        Source,
+        StorageOverlap,
+        StorageOverlapPartition,
+    )
+
+    from .guards import GuardBuilder
+    from .source import (
+        GlobalSource,
+        GlobalWeakRefSource,
+        is_from_optimizer_source,
+        is_from_skip_guard_source,
+        ShapeEnvSource,
+    )
+
+    def _root_global_name(source: Source | None) -> str | None:
+        while isinstance(source, ChainedSource):
+            source = source.base
+        if isinstance(source, (GlobalSource, GlobalWeakRefSource)):
+            return source.global_name
+        return None
+
+    output_graph = guards_state.output_graph
+    names: set[str] = set()
+    for guard in output_graph.guards:
+        if isinstance(guard.originating_source, ShapeEnvSource):
+            shape_code_parts = guards_state.shape_code_parts
+            if shape_code_parts is not None:
+                for source in shape_code_parts.shape_env_sources:
+                    if (name := _root_global_name(source)) is not None:
+                        names.add(name)
+                if shape_code_parts.python_fallback:
+                    for expr in shape_code_parts.python_code_parts.exprs:
+                        names.update(_SHAPE_GUARD_GLOBAL_RE.findall(expr))
+            continue
+
+        create_fn = guard.create_fn
+        if (
+            isinstance(create_fn, functools.partial)
+            and create_fn.func is GuardBuilder.DUPLICATE_INPUT
+        ):
+            source_b = create_fn.keywords.get("source_b")
+            if source_b is None and create_fn.args:
+                source_b = create_fn.args[0]
+            if (
+                isinstance(source_b, Source)
+                and not is_from_skip_guard_source(guard.originating_source)
+                and not is_from_skip_guard_source(source_b)
+                and not is_from_optimizer_source(guard.originating_source)
+                and not is_from_optimizer_source(source_b)
+            ):
+                for source in (guard.originating_source, source_b):
+                    if (name := _root_global_name(source)) is not None:
+                        names.add(name)
+            continue
+
+        if (name := _root_global_name(guard.originating_source)) is not None:
+            names.add(name)
+
+    for aot_guard in output_graph.aotautograd_guards:
+        if isinstance(aot_guard, DuplicateInputs):
+            sources: tuple[Source, ...] = (
+                aot_guard.input_source_a,
+                aot_guard.input_source_b,
+            )
+        elif isinstance(aot_guard, StorageOverlap):
+            sources = (
+                *aot_guard.overlapping_sources,
+                *aot_guard.non_overlapping_sources,
+            )
+        elif isinstance(aot_guard, StorageOverlapPartition):
+            sources = tuple(aot_guard.input_sources)
+        else:
+            continue
+        for source in sources:
+            if (name := _root_global_name(source)) is not None:
+                names.add(name)
+
     return names
 
 

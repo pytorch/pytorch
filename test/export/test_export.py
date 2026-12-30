@@ -19315,11 +19315,60 @@ def forward(self, q, k, v):
             m = M()
             mod_ref = weakref.ref(m)
             weight_ref = weakref.ref(m.linear.weight)
-            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "graph_break"):
+            with self.assertRaisesRegex(
+                torch._dynamo.exc.Unsupported, "graph_break"
+            ) as ctx:
                 export(m, (torch.randn(2, 16),), strict=True)
+            saved_exc = ctx.exception.with_traceback(None)
+            return mod_ref, weight_ref, saved_exc
+
+        mod_ref, weight_ref, saved_exc = fail_once()
+        gc.collect()
+        self.assertIsNone(getattr(saved_exc, "_torch_dynamo_tracer_output", None))
+        self.assertIsNone(mod_ref())
+        self.assertIsNone(weight_ref())
+        self.assertEqual(
+            {k for k in vars(fe) if k.startswith(prefixes)} - before_fe,
+            set(),
+        )
+        self.assertEqual(
+            {k for k in globals() if k.startswith(prefixes)} - before_globals,
+            set(),
+        )
+
+    def test_strict_export_init_failure_releases_globals(self):
+        import torch._dynamo.functional_export as fe
+        from torch._dynamo.utils import _cleanup_owners, CleanupManager
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(16, 16)
+
+            def forward(self, x):
+                return self.linear(x)
+
+        prefixes = ("__compiled_fn", "__builtins_dict__", "___unnamed_scope")
+        gc.collect()
+        before_fe = {k for k in vars(fe) if k.startswith(prefixes)}
+        before_globals = {k for k in globals() if k.startswith(prefixes)}
+        before_owners = len(_cleanup_owners)
+        before_count = CleanupManager.count
+
+        def fail_in_init():
+            m = M()
+            mod_ref = weakref.ref(m)
+            weight_ref = weakref.ref(m.linear.weight)
+            with self.assertRaises(torch._dynamo.exc.UserError):
+                export(
+                    m,
+                    (torch.randn(2, 16),),
+                    dynamic_shapes={"x": {0: Dim("d", min=4)}},
+                    strict=True,
+                )
             return mod_ref, weight_ref
 
-        mod_ref, weight_ref = fail_once()
+        mod_ref, weight_ref = fail_in_init()
         gc.collect()
         self.assertIsNone(mod_ref())
         self.assertIsNone(weight_ref())
@@ -19331,6 +19380,8 @@ def forward(self, q, k, v):
             {k for k in globals() if k.startswith(prefixes)} - before_globals,
             set(),
         )
+        self.assertEqual(len(_cleanup_owners), before_owners)
+        self.assertEqual(CleanupManager.count, before_count)
 
 
 @instantiate_parametrized_tests
