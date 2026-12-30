@@ -218,11 +218,6 @@ _REEXPORTS = (
 REPR_ADDRESS_PLACEHOLDER = "0x..."
 
 
-_RICHCOMPARE_OPS = frozenset(
-    {"__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"}
-)
-
-
 if TYPE_CHECKING:
     from torch._guards import Guard
     from torch.fx.proxy import Node
@@ -2201,9 +2196,6 @@ def typestr(*objs: object) -> str:
 
 
 instancecheck = type.__instancecheck__
-
-
-_CPYTHON_BASE_URL = "https://github.com/python/cpython/blob/v3.13.0/"
 
 
 def print_cpython_to_vt_mapping() -> None:
