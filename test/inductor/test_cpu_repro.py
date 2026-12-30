@@ -8293,6 +8293,20 @@ class CPUReproTests(TestCase):
             self.common(fn_bitwise_bool, (a, b))
 
 
+def test_masked_non_contiguous_load_uninit_tmpbuf(self):
+    # Regression test for gh-211687: a masked vectorized non-contiguous
+    # load read uninitialized tmpbuf lanes, silently producing wrong
+    # results on CPU.
+    def fn(x, y):
+        return x + F.pad(y.flip(0), (1, 1))
+
+    x = torch.tensor([1.0, 2.0, 4.0, 8.0], dtype=torch.float32)
+    y = torch.tensor([64.0, 128.0], dtype=torch.float32)
+
+    compiled = torch.compile(fn, backend="inductor")
+    self.assertEqual(compiled(x, y), fn(x, y))
+    
+
 class CPUReproTestsDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
