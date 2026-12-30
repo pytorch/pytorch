@@ -1050,9 +1050,12 @@ def load_compiled_function(
     """
     Load an aot-compiled function from a file.
 
-    .. warning::
-
-        This API is currently experimental and subject to change.
+    .. deprecated:: 2.17
+        ``load_compiled_function`` and ``torch.compile(...).aot_compile()`` will be
+        removed in 2.19. Use :func:`torch.compiler.precompile.capture` and
+        :func:`torch.compiler.precompile.load` instead (``torch.precompile`` for
+        short); :ref:`torch.compiler_precompile_migrating` maps each call to its
+        replacement.
 
     When ``f_globals`` is passed and a global is itself the source of a kept
     guard, the returned callable re-reads that global from it before every call,
@@ -1114,8 +1117,9 @@ def load_compiled_function(
     Returns:
         A torch-compiled function with compilation preloaded from disk.
     """
-    from torch._dynamo.aot_compile import AOTCompiledFunction
+    from torch._dynamo.aot_compile import _warn_deprecated, AOTCompiledFunction
 
+    _warn_deprecated("torch.compiler.load_compiled_function()")
     data = file.read()
     return AOTCompiledFunction.deserialize(
         data, f_globals, external_data, guard_globals=f_globals
