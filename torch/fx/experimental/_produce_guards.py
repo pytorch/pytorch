@@ -15,16 +15,14 @@ from torch._dynamo.source import TensorProperty, TensorPropertySource
 from torch._guards import Source
 from torch._logging import LazyString
 from torch._subclasses.meta_utils import is_sparse_any
-from torch.fx.experimental._shape_guard_printers import (
-    _ShapeGuardCppPrinter,
-    ShapeGuardPythonPrinter,
-)
 from torch.fx.experimental.recording import FakeTensorMeta
 from torch.fx.experimental.symbolic_shapes import (
+    _ShapeGuardCppPrinter,
     ConstraintViolationError,
     is_symbolic,
     log,
     RelaxedUnspecConstraint,
+    ShapeGuardPythonPrinter,
     StrictMinMaxConstraint,
     SubclassSymbolicContext,
 )
@@ -37,8 +35,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from torch._subclasses.fake_tensor import FakeTensor
-    from torch.fx.experimental._shape_guard_printers import _ShapeGuardPrinter
     from torch.fx.experimental.symbolic_shapes import (
+        _ShapeGuardPrinter,
         Constraint,
         DimConstraint,
         EqualityConstraint,
