@@ -757,8 +757,22 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         _, actual = self.assert_fallback(fn, torch.ones(1), partial(dict, **{key: 1}))
         self.assertIs(actual, key)
 
+    @parametrize("via_partial", [False, True])
+    def test_unrelated_keywords(self, via_partial):
+        def fn(x, cfg):
+            norm = torch.nn.functional.layer_norm
+            if via_partial:
+                y = partial(norm, weight=cfg["weight"])(x, (3,))
+            else:
+                y = norm(x, (3,), **cfg)
+            return frozendict(weight=y)["weight"] + 1
+
+        args = torch.randn(3), {"weight": torch.randn(3)}
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+
     @parametrize_mapping_type
-    def test_duplicate_proxy_keyword(self, mapping_type):
+    def test_expanded_proxy_keyword_fallback(self, mapping_type):
         make = frozendict if mapping_type is dict else dict
 
         def fn(x, d):
@@ -769,7 +783,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         reason = (
-            "expanding frozendict entries"
+            "dict merge from frozen keys"
             if make is dict
             else "keyword names without a runtime key source"
         )
