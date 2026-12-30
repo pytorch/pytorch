@@ -310,6 +310,54 @@ class TestFakePG(TestCase):
         group.allreduce(tensor).wait()
         self.assertEqual(tensor, torch.ones(2))
 
+    def test_c10d_ops_have_mps_kernels(self):
+        # Ops.cpp registers these for MPS on every build, so this runs without a
+        # Mac.
+        ops = (
+            "send",
+            "recv_",
+            "recv_any_source_",
+            "reduce_",
+            "broadcast_",
+            "allreduce_",
+            "allreduce_coalesced_",
+            "allgather_",
+            "_allgather_base_",
+            "allgather_coalesced_",
+            "allgather_into_tensor_coalesced_",
+            "reduce_scatter_",
+            "_reduce_scatter_base_",
+            "reduce_scatter_tensor_coalesced_",
+            "gather_",
+            "gather_into_tensor_",
+            "scatter_",
+            "alltoall_",
+            "alltoall_base_",
+            "barrier",
+        )
+        for op in ops:
+            has_kernel = torch._C._dispatch_has_kernel_for_dispatch_key
+            self.assertTrue(has_kernel(f"c10d::{op}", "MPS"), op)
+
+    @skipIfHpu
+    def test_c10d_ops_on_accelerator(self):
+        # A ProcessGroup reaches its backends through the c10d ops, which
+        # Ops.cpp registers per dispatch key.
+        acc = torch.accelerator.current_accelerator(check_available=True)
+        if acc is None:
+            self.skipTest("No accelerator")
+        group = dist.ProcessGroup(FakeStore(), 0, 2)
+        opts = FakeProcessGroup.Options()
+        opts.simulate_uniform_ranks = True
+        backend = FakeProcessGroup._create_internal(0, 2, opts)
+        group._register_backend(acc, dist.ProcessGroup.BackendType.CUSTOM, backend)
+        group._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
+        tensor = torch.ones(2, device=acc)
+        group.allreduce(tensor).wait()
+        self.assertEqual(tensor, torch.full((2,), 2.0, device=acc))
+        group.broadcast(tensor, 0).wait()
+        self.assertEqual(tensor, torch.full((2,), 2.0, device=acc))
+
     def test_split_group_options(self):
         dist.init_process_group(backend="fake", rank=0, world_size=4, store=FakeStore())
         parent = dist.distributed_c10d._get_default_group()

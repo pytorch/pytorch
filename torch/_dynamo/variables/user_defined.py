@@ -43,6 +43,7 @@ import torch._dynamo.config
 import torch.nn
 from torch._C._dynamo import PyNumberSlots
 from torch._guards import Source, TracingContext
+from torch._library.custom_ops import _CUSTOM_OP_DEF_CALL, CustomOpDef
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass_type
 from torch.utils._pytree import GetAttrKey, is_structseq_class
@@ -90,6 +91,7 @@ from ..utils import (
     deque_methods,
     deque_rev_iterator,
     dict_methods,
+    fast_getattr_static,
     float_methods,
     frozenset_methods,
     get_custom_getattr,
@@ -139,11 +141,13 @@ from .constant import (
     IntConstantVariable,
     StrConstantVariable,
 )
+from .deques import DequeVariable
 from .dicts import ConstDictVariable, OrderedDictVariable
 from .exception import ExceptionVariable
 from .hashable import HashableTracker
-from .lists import DequeVariable, ListVariable, TupleVariable
+from .lists import ListVariable
 from .object_protocol import (
+    _pynumber_index,
     _resolve_descriptor_get,
     generic_is_true,
     guard_mro_absent,
@@ -153,7 +157,6 @@ from .object_protocol import (
     mro_lookup,
     pydict_check,
     pynumber_as_ssize_t,
-    pynumber_index,
     raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
@@ -161,6 +164,7 @@ from .object_protocol import (
     type_implements_sq_inplace_concat,
 )
 from .sets import FrozensetVariable, SetVariable
+from .tuples import TupleVariable
 
 
 try:
@@ -1417,6 +1421,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
         frozenset,
         list,
         object,
+        int,
+        float,
+        str,
+        complex,
     }
 
     @staticmethod
@@ -1796,8 +1804,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if "maxlen" in bound_args.arguments:
                 maxlen = bound_args.arguments["maxlen"]
 
-            maxlen = variables.lists.DequeVariable.validate_maxlen(tx, maxlen)
-            return variables.lists.DequeVariable(
+            maxlen = variables.deques.DequeVariable.validate_maxlen(tx, maxlen)
+            return variables.deques.DequeVariable(
                 items, maxlen=maxlen, mutation_type=ValueMutationNew()
             )
         elif self.value in (
@@ -1815,7 +1823,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 deque_arg, index = deque_iterator_sig(*args, **kwargs)
             except TypeError:
                 raise_args_mismatch(tx, name)
-            if not isinstance(deque_arg, variables.lists.DequeVariable):
+            if not isinstance(deque_arg, variables.deques.DequeVariable):
                 raise_type_error(
                     tx,
                     f"{name}() argument 1 must be collections.deque, "
@@ -1824,10 +1832,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if not isinstance(index, int):
                 index = index.as_python_constant()
             if self.value is deque_rev_iterator:
-                cls = variables.lists.DequeReverseIteratorVariable
+                cls = variables.deques.DequeReverseIteratorVariable
                 snapshot = list(reversed(deque_arg.items))
             else:
-                cls = variables.lists.DequeIteratorVariable
+                cls = variables.deques.DequeIteratorVariable
                 snapshot = list(deque_arg.items)
             return cls(
                 snapshot,
@@ -2082,7 +2090,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 )
         elif self.value is torch.Size:
             # This simulates `THPSize_pynew`, the C impl for `Size.__new__`.
-            from .lists import SizeVariable
+            from .tuples import SizeVariable
 
             tup = SourcelessBuilder.create(tx, tuple).call_function(tx, args, kwargs)
             return SizeVariable(tup.items)  # type: ignore[missing-attribute]
@@ -2103,7 +2111,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
         ):
             # torch.LongTensor cannot accept a list of FakeTensors.
             # So we stack the list of FakeTensors instead.
-            from .lists import ListVariable, SizeVariable
+            from .lists import ListVariable
+            from .tuples import SizeVariable
 
             if (
                 self.value is torch.Tensor
@@ -2138,7 +2147,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 args = [stacked]
 
             if issubclass(self.value, torch.Stream):
-                from .lists import TupleVariable
+                from .tuples import TupleVariable
 
                 if _coor_enabled():
                     # As with device contexts, an explicit index names a GPU that
@@ -2237,7 +2246,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     current_device=current_device,
                 )
             elif issubclass(self.value, torch.Event):
-                from .lists import TupleVariable
+                from .tuples import TupleVariable
 
                 # Register newly created event for reconstruction
                 var_kwargs = ConstDictVariable(
@@ -3771,7 +3780,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if isinstance(res, variables.SymNodeVariable):
             return res
 
-        res = pynumber_index(tx, res)
+        res = _pynumber_index(tx, res)
         if res.as_python_constant() < 0:
             raise_observed_exception(
                 ValueError,
@@ -3877,6 +3886,22 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             obj_src = AttrSource(self.source, "__self__")
             obj_var = VariableTracker.build(tx, obj, obj_src)
             return func_var.call_function(tx, [obj_var] + args, kwargs)  # type: ignore[arg-type]
+        elif (
+            isinstance(self.value, CustomOpDef)
+            and type(self.value).__call__ is _CUSTOM_OP_DEF_CALL
+        ):
+            # CustomOpDef.__call__ hands the call to its OpOverload from C. A
+            # subclass or patched class with its own __call__ is traced as written.
+            if self.source:
+                if self.cls_source is None:
+                    raise AssertionError(
+                        "cls_source must not be None for CustomOpDef with source"
+                    )
+                source_attr = AttrSource(self.cls_source, "__call__")
+                install_guard(source_attr.make_guard(GuardBuilder.TYPE_MATCH))
+            source = self.source and AttrSource(self.source, "_opoverload")
+            op = VariableTracker.build(tx, self.value._opoverload, source)
+            return op.call_function(tx, args, kwargs)
         elif callable(self.value):
             if self.source:
                 if self.cls_source is None:
@@ -4048,7 +4073,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         )
 
     def _class_vt(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self.source:
+        # type(obj); obj.__class__ names it only when __class__ is object's getset.
+        if self.source and self._class_is_object_getset():
             cls_source: Source | None = AttrSource(self.source, "__class__")
         else:
             # An instance built during tracing has no source of its own, but its
@@ -4057,6 +4083,15 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # (e.g. dataclasses.replace) traceable.
             cls_source = self.cls_source
         return VariableTracker.build(tx, self.python_type(), cls_source)
+
+    def _class_is_object_getset(self) -> bool:
+        # A class body may define __class__ itself (e.g. a property, as proxy
+        # and mock classes do); _PyType_Lookup then finds it before object's
+        # getset, so the modeled getset must decline.
+        return self.lookup_class_mro_attr("__class__") is object.__dict__["__class__"]
+
+    def _get_class(self, tx: "InstructionTranslatorBase") -> VariableTracker | None:
+        return self._class_vt(tx) if self._class_is_object_getset() else None
 
     def _dict_is_c_descriptor(self) -> bool:
         # A class body may define __dict__ itself (e.g. as a property). type_ready
@@ -4110,7 +4145,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         return ConstantVariable.create(None)
 
     tp_getset = {
-        "__class__": GetSet(_class_vt, unmodeled_setter),
+        "__class__": GetSet(_get_class, unmodeled_setter),
         "__dict__": GetSet(_get_dict, _set_dict),
     }
 
@@ -4138,10 +4173,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # TODO(anijain2305) - Investigate if we need specialization for more
         # dunder attrs. inspect.getattr_static does not return correct value for
         # them.
-        if name == "__class__":
+        if name == "__class__" and self._class_is_object_getset():
             return self._class_vt(tx)
-
-        from ..mutation_guard import unpatched_nn_module_init
 
         # ---- CPython attribute lookup algorithm ----
         # Mirror object.__getattribute__ (PyObject_GenericGetAttr):
@@ -4162,6 +4195,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Dynamo patches nn.Module.__init__ at import time to inject tracing
         # hooks.  Undo that here so the unpatched original is traced instead.
         if type_attr is torch.nn.Module.__init__:
+            from ..mutation_guard import unpatched_nn_module_init
+
             type_attr = unpatched_nn_module_init
 
         try:
@@ -4246,9 +4281,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
-        from .builder import VariableBuilder
-
         if self._object_has_getattribute:
+            from .builder import VariableBuilder
+
             getattribute_fn = inspect.getattr_static(
                 type(self.value), "__getattribute__"
             )
@@ -4297,9 +4332,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if self.cls_source is not None:
                 source = self.get_source_by_walking_mro(tx, name)
             prop_vt = variables.PropertyVariable.create(type_attr, source)
-            return prop_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return prop_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
         if isinstance(type_attr, types.MemberDescriptorType):
             if tx.output.side_effects.has_pending_mutation_of_attr(
                 self, name, AttrMutationKind.GENERIC_SETATTR
@@ -4315,9 +4348,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     )
                 return result
             md_vt = variables.MemberDescriptorVariable.create(type_attr, source)
-            return md_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return md_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
 
         if isinstance(type_attr, types.GetSetDescriptorType):
             if tx.output.side_effects.has_pending_mutation_of_attr(
@@ -4334,15 +4365,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     )
                 return result
             gs_vt = variables.GetSetDescriptorVariable.create(type_attr, source)
-            return gs_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return gs_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
 
         if isinstance(type_attr, _collections._tuplegetter):
             tg_vt = variables.TupleGetterVariable.create(type_attr, source)
-            return tg_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return tg_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
 
         get_fn = inspect.getattr_static(type(type_attr), "__get__", None)
         if isinstance(get_fn, types.FunctionType):
@@ -4405,9 +4432,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             sm_vt = variables.StaticMethodVariable.from_descriptor(
                 tx, type_attr, source=source
             )
-            return sm_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return sm_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
         elif isinstance(type_attr, classmethod):
             # Source points to the descriptor in the class __dict__ via MRO
             # walk, not via AttrSource(cls, name) which would trigger the
@@ -4417,22 +4442,18 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             cm_vt = variables.ClassMethodVariable.from_descriptor(
                 tx, type_attr, name, source=source
             )
-            return cm_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return cm_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
         elif isinstance(type_attr, types.ClassMethodDescriptorType):
             cmd_vt = variables.ClassMethodDescriptorVariable.create(type_attr, source)
-            return cmd_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return cmd_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
         elif isinstance(type_attr, types.WrapperDescriptorType):
-            class_vt = self.tp_getattro_impl(tx, "__class__")
+            class_vt = self._class_vt(tx)
             wd_vt = VariableBuilder.create_internal_wrapper_descriptor(
                 type_attr, owner=class_vt, source=source
             )
             return wd_vt.tp_descr_get_impl(tx, self, class_vt)
         elif isinstance(type_attr, types.MethodDescriptorType):
-            class_vt = self.tp_getattro_impl(tx, "__class__")
+            class_vt = self._class_vt(tx)
             md_vt = VariableBuilder.create_internal_method_descriptor(
                 type_attr, owner=class_vt, source=source
             )
@@ -4450,7 +4471,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 fn_vt, self, source=source
             )
         elif isinstance(type_attr, types.FunctionType):
-            if inspect.getattr_static(type_attr, "_torchdynamo_inline", False):
+            if fast_getattr_static(type_attr, "_torchdynamo_inline", False):
                 # Only the wrapper function gets the MRO source (the unbound
                 # Cls.__dict__[name]). The bound method keeps the attribute
                 # source, which is None for an object constructed during
@@ -4831,6 +4852,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     ):
                         return resolved.call_function(tx, [other], {})
                 break
+
+            # wrapperdescr_call rejects a slot wrapper taken from an unrelated
+            # class, e.g. `__eq__ = str.__eq__` on an int subclass (bpo-37619).
+            if isinstance(method, types.WrapperDescriptorType) and not isinstance(
+                self.value, method.__objclass__
+            ):
+                raise_type_error(
+                    tx,
+                    f"descriptor '{op}' requires a '{method.__objclass__.__name__}' object but received a '{obj_type.__name__}'",
+                )
 
             # C comparison method. For a builtin-container subclass (multiple
             # inheritance) the base VT already implements this type's C-level
@@ -5988,7 +6019,7 @@ class UserDefinedListVariable(UserDefinedObjectVariable, ListVariable):
         mutation_type: MutationType | None = None,
     ) -> "ListVariable":
         # A slice of a list subclass is a plain list in CPython, not the
-        # subclass. Also avoids BaseListVariable._new_list's type(self)(items),
+        # subclass. Also avoids ListVariable._new_list's type(self)(items),
         # which would misfire on this class's (value, items) constructor.
         return ListVariable(list(items), mutation_type=ValueMutationNew())
 
@@ -6069,14 +6100,14 @@ class UserDefinedTupleVariable(UserDefinedObjectVariable, TupleVariable):
         self.tuple_cls = type(value)
         self._base_methods = tuple_methods
 
-    def _new_list(
+    def _new_tuple(
         self,
         items: list[VariableTracker],
         mutation_type: MutationType | None = None,
     ) -> "TupleVariable":
         # A slice of a tuple subclass (including namedtuple, structseq) is a
         # plain tuple in CPython, not the subclass. Also avoids
-        # BaseListVariable._new_list's type(self)(items), which would misfire
+        # TupleVariable._new_tuple's type(self)(items), which would misfire
         # on this class's (value, items) constructor.
         return TupleVariable(list(items), mutation_type=ValueMutationNew())
 
