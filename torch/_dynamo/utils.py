@@ -27,8 +27,6 @@ import gc
 import importlib
 import inspect
 import itertools
-import json
-import linecache
 import logging
 import math
 import operator
@@ -36,13 +34,10 @@ import os
 import re
 import struct
 import sys
-import textwrap
 import threading
 import time
-import traceback
 import types
 import typing
-import unicodedata
 import uuid
 import warnings
 import weakref
@@ -79,6 +74,7 @@ from torch._C._dynamo.utils import get_current_stream  # noqa: F401
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.metrics_context import MetricsContext, RuntimeMetricsContext
 from torch._guards import CompileId, Source, TracingContext
+from torch._higher_order_ops.reinplace_trigger import ReInplaceTrigger
 from torch._subclasses.meta_utils import is_sparse_compressed
 from torch._utils_internal import (
     justknobs_check,
@@ -96,6 +92,13 @@ from torch.utils._triton import has_triton, has_triton_package
 from torch.utils.hooks import RemovableHandle
 
 from . import config
+from ._compilation_record import (
+    _compiler_config_for_logging,
+    _functorch_config_for_logging,
+    _get_dynamo_config_for_logging,
+    _scrubbed_inductor_config_for_logging,
+    CompilationMetrics,
+)
 from .graph_utils import _get_flat_args
 
 
@@ -113,18 +116,22 @@ if typing.TYPE_CHECKING:
         ValuesView,
     )
 
-    from torch._dynamo.bytecode_transformation import Instruction
     from torch._dynamo.replay_record import ExecutionRecord
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch._dynamo.variables.base import VariableTracker
     from torch._prims_common import DeviceLikeType
-    from torch._subclasses import FakeTensorMode
+    from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
 
 
 try:
     import numpy as np
 except ModuleNotFoundError:
     np = None  # type: ignore[assignment]
+
+try:
+    import tabulate as _tabulate
+except ImportError:
+    _tabulate = None  # type: ignore[assignment]
 
 try:
     import torch._logging
@@ -195,13 +202,6 @@ cumulative_time_spent_ns: dict[str, float] = collections.defaultdict(float)
 timer_counter = itertools.count()
 
 
-# Abstraction on top of counters.
-class ReInplaceTrigger(enum.Enum):
-    AUTO_FUNC_V1 = 1
-    AUTO_FUNC_V2 = 2
-    TRITON_OPS = 3
-
-
 class ReinplaceCounters:
     _values: collections.defaultdict[str, int] = collections.defaultdict(int)
 
@@ -246,14 +246,11 @@ def tabulate(
     rows: list[tuple[str, Any]] | list[list[Any]],
     headers: tuple[str, ...] | list[str],
 ) -> str:
-    try:
-        import tabulate
-
-        return tabulate.tabulate(rows, headers=headers)
-    except ImportError:
-        return "\n".join(
-            ", ".join(map(str, row)) for row in itertools.chain([headers], rows)
-        )
+    if _tabulate is not None:
+        return _tabulate.tabulate(rows, headers=headers)
+    return "\n".join(
+        ", ".join(map(str, row)) for row in itertools.chain([headers], rows)
+    )
 
 
 curr_frame = 0
@@ -357,23 +354,12 @@ def print_time_report() -> None:
 #        with dynamo_timed("metric", dynamo_compile_column_us="metric_us")
 #            ...
 #
-_metrics_context_tls = threading.local()
-
-
 def get_metrics_context() -> MetricsContext:
-    if not hasattr(_metrics_context_tls, "metrics_context"):
-        _metrics_context_tls.metrics_context = MetricsContext(
-            on_exit=record_compilation_metrics
-        )
-    return _metrics_context_tls.metrics_context
+    return _compile_metrics_tls.metrics_context
 
 
 def get_runtime_metrics_context() -> RuntimeMetricsContext:
-    if not hasattr(_metrics_context_tls, "runtime_metrics_context"):
-        _metrics_context_tls.runtime_metrics_context = RuntimeMetricsContext(
-            on_exit=record_compilation_metrics
-        )
-    return _metrics_context_tls.runtime_metrics_context
+    return _compile_metrics_tls.runtime_metrics_context
 
 
 class CompileEventLogLevel(enum.Enum):
@@ -438,6 +424,30 @@ class CompileEventLogger:
         )
 
     @staticmethod
+    def _get_metrics_context_for(
+        event_name: str, log_level: CompileEventLogLevel, toplevel_method: str
+    ) -> MetricsContext:
+        """
+        The metrics context to update when logging to event_name at level COMPILATION_METRIC
+        """
+        if log_level != CompileEventLogLevel.COMPILATION_METRIC:
+            raise AssertionError(
+                f"Expected log_level to be COMPILATION_METRIC, got {log_level}"
+            )
+        if event_name != get_chromium_event_logger().get_outermost_event():
+            raise RuntimeError(
+                "Log level is COMPILATION_METRIC, but event_name isn't the toplevel event. "
+                "CompilationMetrics must be logged to the toplevel event. "
+                f"Consider using `{toplevel_method}` directly."
+            )
+        metrics_context = get_metrics_context()
+        if not metrics_context.in_progress():
+            raise RuntimeError(
+                "No metrics context is in progress. Please only call this function within a metrics context/dynamo_timed."
+            )
+        return metrics_context
+
+    @staticmethod
     def add_data(
         event_name: str,
         log_level: CompileEventLogLevel,
@@ -450,7 +460,6 @@ class CompileEventLogger:
         depending on log level.
         """
         chromium_log = get_chromium_event_logger()
-        pt2_compile_substack = chromium_log.get_pt2_compile_substack()
 
         if log_level == CompileEventLogLevel.CHROMIUM:
             chromium_log.add_event_data(event_name, **metadata)
@@ -458,30 +467,15 @@ class CompileEventLogger:
             pt2_compile_substack = chromium_log.get_pt2_compile_substack()
             if event_name not in pt2_compile_substack:
                 raise RuntimeError(
-                    "Error: specified log level PT2_COMPILE, but the event %s"
+                    f"Error: specified log level PT2_COMPILE, but the event {event_name}"
                     " is not logged to pt2_compile_events. Make sure the event is active and you passed "
-                    "log_pt2_compile_event=True to dynamo_timed",
-                    event_name,
+                    "log_pt2_compile_event=True to dynamo_timed"
                 )
             chromium_log.add_event_data(event_name, **metadata)
         else:
-            if log_level != CompileEventLogLevel.COMPILATION_METRIC:
-                raise AssertionError(
-                    f"Expected log_level to be COMPILATION_METRIC, got {log_level}"
-                )
-            top_event = chromium_log.get_outermost_event()
-
-            if event_name != top_event:
-                raise RuntimeError(
-                    "Log level is COMPILATION_METRIC, but event_name isn't the toplevel event. "
-                    "CompilationMetrics must be logged to the toplevel event. Consider using `log_toplevel_event_data` directly."
-                )
-            metrics_context = get_metrics_context()
-            if not metrics_context.in_progress():
-                raise RuntimeError(
-                    "No metrics context is in progress. Please only call this function within a metrics context."
-                )
-
+            metrics_context = CompileEventLogger._get_metrics_context_for(
+                event_name, log_level, "add_toplevel"
+            )
             # TODO: should we assert that the keys of metadata are in CompilationMetrics?
             metrics_context.update(metadata, overwrite)
             chromium_log.add_event_data(event_name, **metadata)
@@ -514,23 +508,9 @@ class CompileEventLogger:
         ):
             chromium_log.increment(event_name, key, value)
         else:
-            if log_level != CompileEventLogLevel.COMPILATION_METRIC:
-                raise AssertionError(
-                    f"Expected log_level to be COMPILATION_METRIC, got {log_level}"
-                )
-            top_event = chromium_log.get_outermost_event()
-            if event_name != top_event:
-                raise RuntimeError(
-                    "Log level is COMPILATION_METRIC, but event_name isn't the toplevel event. "
-                    "CompilationMetrics must be logged to the toplevel event. Consider using `increment_toplevel` directly."
-                )
-
-            metrics_context = get_metrics_context()
-            if not metrics_context.in_progress():
-                raise RuntimeError(
-                    "No metrics context is in progress. Please only call this function within a metrics context/dynamo_timed."
-                )
-
+            metrics_context = CompileEventLogger._get_metrics_context_for(
+                event_name, log_level, "increment_toplevel"
+            )
             metrics_context.increment(key, value)
             chromium_log.increment(event_name, key, value)
 
@@ -565,23 +545,9 @@ class CompileEventLogger:
         ):
             chromium_log.add_to_set(event_name, key, value)
         else:
-            if log_level != CompileEventLogLevel.COMPILATION_METRIC:
-                raise AssertionError(
-                    f"Expected log_level to be COMPILATION_METRIC, got {log_level}"
-                )
-            top_event = chromium_log.get_outermost_event()
-            if event_name != top_event:
-                raise RuntimeError(
-                    "Log level is COMPILATION_METRIC, but event_name isn't the toplevel event. "
-                    "CompilationMetrics must be logged to the toplevel event. Consider using `add_to_set_metric` directly."
-                )
-
-            metrics_context = get_metrics_context()
-            if not metrics_context.in_progress():
-                raise RuntimeError(
-                    "No metrics context is in progress. Please only call this function within a metrics context/dynamo_timed."
-                )
-
+            metrics_context = CompileEventLogger._get_metrics_context_for(
+                event_name, log_level, "add_to_set_toplevel"
+            )
             metrics_context.add_to_set(key, value)
             chromium_log.add_to_set(event_name, key, value)
 
@@ -696,9 +662,6 @@ class CompileEventLogger:
         method_fn(*args, **kwargs)
 
 
-_dynamo_timed_tls = threading.local()
-
-
 @contextmanager
 def compile_time_record_function(name: str) -> Generator[Any, None, None]:
     """
@@ -724,7 +687,7 @@ def compile_time_record_function(name: str) -> Generator[Any, None, None]:
 
 
 # Global rather than the thread-local this file uses for other depth counters
-# (see _dynamo_timed_tls): gc.set_threshold is process-wide, so a per-thread
+# (see _CompileMetricsState): gc.set_threshold is process-wide, so a per-thread
 # depth would let a second thread save the already-raised value as its
 # "original" and restore that permanently when it exits.
 _gc_threshold_lock = threading.Lock()
@@ -760,6 +723,38 @@ def deferred_full_gc() -> Generator[None, None, None]:
             if _gc_threshold_depth == 0 and _gc_threshold_saved is not None:
                 gc.set_threshold(*_gc_threshold_saved)
                 _gc_threshold_saved = None
+
+
+def bytecode_tracing_timed(
+    name: str,
+    *,
+    exclusive: bool = False,
+    name_inside: dict[str, str] | None = None,
+) -> Callable[[Callable[_P, T]], Callable[_P, T]]:
+    """
+    Add the wall time of every call to the decorated function to the timer
+    ``name`` of the frame whose bytecode Dynamo is tracing. The totals go to
+    compilation_time_metrics when bytecode tracing stops, one entry per tracing
+    pass. Calls made while Dynamo is not tracing bytecode are not timed.
+
+    Unlike dynamo_timed, this is cheap enough for functions called thousands of
+    times per frame: the wrapper is implemented in C
+    (torch/csrc/dynamo/bytecode_tracing_timed.cpp) and adds ~60 ns per call,
+    with no chromium event and no record_function per call.
+
+    exclusive: leave out the time of timed calls nested inside this one.
+    name_inside: {enclosing timer: name}. When the call is nested inside one of
+        these timers, record it under the given name instead, so that it
+        doesn't overlap a sibling of the enclosing timer.
+    """
+
+    def decorator(fn: Callable[_P, T]) -> Callable[_P, T]:
+        timed = torch._C._dynamo.bytecode_tracing_timed.Timed(
+            fn, name, exclusive=exclusive, name_inside=name_inside
+        )
+        return cast("Callable[_P, T]", functools.update_wrapper(timed, fn))
+
+    return decorator
 
 
 @contextmanager
@@ -856,12 +851,10 @@ def dynamo_timed(
 
         # Track nested dynamo_timed calls that update CompilationMetrics so we can
         # bump a total duration only for the outermost metric.
-        if not hasattr(_dynamo_timed_tls, "depth"):
-            _dynamo_timed_tls.depth = 0
-        _dynamo_timed_tls.depth += 1
+        _compile_metrics_tls.dynamo_timed_depth += 1
 
         # The corresponding WaitCounters that we bump for all overheads
-        if _dynamo_timed_tls.depth == 1:
+        if _compile_metrics_tls.dynamo_timed_depth == 1:
             cx_mgrs.append(_WaitCounter("pytorch.wait_counter.dynamo_compile").guard())
             if not is_compile_time:
                 runtime_wc = "pytorch.wait_counter.compile_runtime_overheads"
@@ -888,8 +881,8 @@ def dynamo_timed(
             cumulative_time_spent_ns[event_name] += time_spent_ns
 
             # Bump the total duration for every outer event.
-            _dynamo_timed_tls.depth -= 1
-            is_outer_event = _dynamo_timed_tls.depth == 0
+            _compile_metrics_tls.dynamo_timed_depth -= 1
+            is_outer_event = _compile_metrics_tls.dynamo_timed_depth == 0
 
             duration_us = time_spent_ns // 1000
             if is_compile_time:
@@ -1434,8 +1427,7 @@ def lazily_unpack(
     tx: InstructionTranslatorBase,
     iterable: VariableTracker,
 ):
-    from .exc import handle_observed_exception, ObservedUserStopIteration
-    from .variables.object_protocol import generic_getiter, pyiter_next
+    from .variables.object_protocol import generic_getiter, pyiter_next_or_none
 
     iterable = iterable.realize()
     if istype(iterable, _unpack_fast_types()):
@@ -1445,15 +1437,13 @@ def lazily_unpack(
     iterator = generic_getiter(tx, iterable)  # type: ignore[bad-argument-type]
     disable_ngb = config.patch(nested_graph_breaks=False)
     while True:
-        try:
-            # This host-side iteration has no resumable frame. Compute the item
-            # before yielding so the config patch does not leak to the caller.
-            with disable_ngb:
-                item = pyiter_next(tx, iterator)  # type: ignore[bad-argument-type]
-            yield item
-        except ObservedUserStopIteration:
-            handle_observed_exception(tx)
+        # This host-side iteration has no resumable frame. Compute the item
+        # before yielding so the config patch does not leak to the caller.
+        with disable_ngb:
+            item = pyiter_next_or_none(tx, iterator)  # type: ignore[bad-argument-type]
+        if item is None:
             break
+        yield item
 
 
 @overload
@@ -1510,8 +1500,9 @@ def is_function_or_wrapper(
 def is_function(
     value: object,
 ) -> TypeIs[_FuncTypes]:
-    return isinstance(
-        value,
+    # Classify the actual type without invoking an instance's __class__ property.
+    return issubclass(
+        type(value),
         (
             types.FunctionType,
             types.BuiltinFunctionType,
@@ -1519,6 +1510,14 @@ def is_function(
             types.WrapperDescriptorType,
         ),
     )
+
+
+def fast_getattr_static(obj: Any, name: str, default: Any = None) -> Any:
+    """inspect.getattr_static, for the attributes that Dynamo sets on functions."""
+    # Function types can't be subclassed, so getattr runs no user code for them
+    if is_function(obj):
+        return getattr(obj, name, default)
+    return inspect.getattr_static(obj, name, default)
 
 
 cmp_name_to_op_mapping = {
@@ -1586,12 +1585,9 @@ def unwrap_if_wrapper(fn: Any) -> Any:
 def unwrap_with_attr_name_if_wrapper(fn: Any) -> tuple[Any, str | None]:
     # TODO(anijain2305) - Investigate if we can get rid of this function
     # unpack @torch._dynamo.optimize()(fn) wrapped function
-    if is_function(fn) and inspect.getattr_static(fn, "_torchdynamo_inline", False):
-        fn = inspect.getattr_static(fn, "_torchdynamo_inline", fn)
-        attr_name = "_torchdynamo_inline"
-    else:
-        attr_name = None
-    return fn, attr_name
+    if is_function(fn) and (inner := fast_getattr_static(fn, "_torchdynamo_inline")):
+        return inner, "_torchdynamo_inline"
+    return fn, None
 
 
 def is_numpy_ndarray(value: object) -> TypeGuard[np.ndarray]:  # type: ignore[type-arg]
@@ -1671,214 +1667,6 @@ def to_int_us(v: float | None) -> int | None:
     return None if v is None else int(v * 1_000_000)
 
 
-# Version field added to every log. Increment to make it easier to distinguish new
-# vs. old entries when you make a substantive change to how the logs are populated.
-LOG_FORMAT_VERSION = 3
-
-
-@dataclasses.dataclass
-class CompilationMetrics:
-    compile_id: str | None = None
-    frame_key: str | None = None
-    co_name: str | None = None
-    co_filename: str | None = None
-    co_firstlineno: int | None = None
-    cache_size: int | None = None
-    accumulated_cache_size: int | None = None
-    guard_count: int | None = None
-    shape_env_guard_count: int | None = None
-    graph_op_count: int | None = None
-    graph_node_count: int | None = None
-    graph_input_count: int | None = None
-    start_time: float | None = None
-    entire_frame_compile_time_s: float | None = None
-    backend_compile_time_s: float | None = None
-    inductor_compile_time_s: float | None = None
-    code_gen_time_s: float | None = None
-    fail_type: str | None = None
-    fail_reason: str | None = None
-    fail_user_frame_filename: str | None = None
-    fail_user_frame_lineno: int | None = None
-    non_compliant_ops: set[str] | None = None
-    compliant_custom_ops: set[str] | None = None
-    restart_reasons: set[str] | None = None
-    dynamo_time_before_restart_s: float | None = None
-    stack_trace: list[str] | None = None
-    exception_stack_trace: list[str] | None = None
-    graph_node_shapes: str | None = None
-    # Sometimes, we will finish analyzing a frame but conclude we don't want
-    # to install any guarded code.  True means we actually decided to install
-    # a compiled frame
-    has_guarded_code: bool | None = None
-    remote_cache_time_saved_s: float | None = None
-    structured_logging_overhead_s: float | None = None
-    config_suppress_errors: bool | None = None
-    config_inline_inbuilt_nn_modules: bool | None = None
-    specialize_float: bool | None = None
-    dynamo_config: str | None = None
-    compiler_config: str | None = None
-    is_forward: bool | None = None
-    num_triton_bundles: int | None = None
-    remote_fx_graph_cache_get_time_ms: int | None = None
-    remote_fx_graph_cache_put_time_ms: int | None = None
-    start_time_us: int | None = None
-    duration_us: int | None = None
-    dynamo_cumulative_compile_time_us: int | None = None
-    aot_autograd_cumulative_compile_time_us: int | None = None
-    inductor_cumulative_compile_time_us: int | None = None
-    inductor_code_gen_cumulative_compile_time_us: int | None = None
-    triton_compile_time_us: int | None = None
-    runtime_cudagraphify_time_us: int | None = None
-    runtime_triton_autotune_time_us: int | None = None
-    dynamo_compile_time_before_restart_us: int | None = None
-    distributed_ephemeral_timeout_us: int | None = None
-    structured_logging_overhead_us: int | None = None
-    remote_fx_graph_cache_get_time_us: int | None = None
-    remote_fx_graph_cache_put_time_us: int | None = None
-    backward_cumulative_compile_time_us: int | None = None
-    end_time_us: int | None = None
-    pre_grad_pass_time_us: int | None = None
-    post_grad_pass_time_us: int | None = None
-    joint_graph_pass_time_us: int | None = None
-    log_format_version: int = LOG_FORMAT_VERSION
-    inductor_config: str | None = None
-    remote_cache_version: int | None = None
-    inductor_fx_remote_cache_hit_count: int | None = 0
-    inductor_fx_remote_cache_miss_count: int | None = 0
-    inductor_fx_remote_cache_backend_type: str | None = None
-    inductor_fx_remote_cache_hit_keys: str | None = None
-    inductor_fx_remote_cache_miss_keys: str | None = None
-    inductor_fx_local_cache_hit_count: int | None = 0
-    inductor_fx_local_cache_miss_count: int | None = 0
-    aotautograd_remote_cache_hit_count: int | None = 0
-    aotautograd_remote_cache_miss_count: int | None = 0
-    aotautograd_local_cache_hit_count: int | None = 0
-    aotautograd_local_cache_miss_count: int | None = 0
-    cuda_version: str | None = None
-    triton_version: str | None = None
-    feature_usage: dict[str, bool] | None = None
-    compile_time_autotune_time_us: int | None = None
-    is_runtime: bool | None = False
-    gc_time_us: int | None = None
-    tensorify_float_attempt: bool | None = None
-    tensorify_float_success: bool | None = None
-    tensorify_float_failure: set[str] | None = None
-    guard_latency_us: float | None = None
-    recompile_reason: str | None = None
-    num_graph_breaks: int | None = None
-    triton_kernel_compile_times_us: str | None = None
-    ir_count: int | None = None
-    cudagraph_skip_reason: str | None = None
-    python_version: str | None = None
-    pgo_put_remote_code_state_time_us: int | None = None
-    pgo_get_remote_code_state_time_us: int | None = None
-    # The number of elements within parameters. This is classically what people
-    # think of when they think of parameters in a ML model.
-    param_numel: int | None = None
-    # The number of elements counted by bytes - i.e. a float32 is 4 bytes
-    # per element.
-    param_bytes: int | None = None
-    # The number of parameters counted by fields. This is mostly a proxy for
-    # the number of distinct type of params.
-    param_count: int | None = None
-    recompile_user_contexts: set[str] | None = None
-    inline_inbuilt_nn_modules_candidate: bool | None = False
-    pytorch_version: str | None = None
-    inductor_provenance: set[str] | None = None
-    functorch_config: str | None = None
-
-    @classmethod
-    def create(cls, metrics: dict[str, object]) -> CompilationMetrics:
-        """
-        Factory method to create a CompilationMetrics from a dict of fields.
-        Includes the logic to add legacy fields and any pre-processing, e.g.,
-        we transform some fields to comma-separated strings for scuba logging.
-        """
-
-        def us_to_s(metric: int | None) -> float | None:
-            return metric / 1e6 if metric is not None else None
-
-        def us_to_ms(metric: int | None) -> int | None:
-            return metric // 1000 if metric is not None else None
-
-        def collection_to_str(metric: object | None) -> str | None:
-            def safe_str(item: object) -> str:
-                try:
-                    return str(item)
-                except Exception:
-                    return "<unknown>"
-
-            if metric is None:
-                return None
-
-            if not isinstance(metric, (set, list)):
-                return "<unknown>"
-
-            return ",".join(safe_str(item) for item in sorted(metric))
-
-        def collection_to_json_str(metric: object | None) -> str | None:
-            if metric is None:
-                return None
-            try:
-                return json.dumps(list(cast("Iterable[object]", metric)))
-            except Exception:
-                return "<unknown>"
-
-        # TODO: The following are legacy fields, populated from the fields that replace
-        # them. Remove these when we decide we can really deprecate them.
-        legacy_metrics = {
-            "start_time": us_to_s(cast("int | None", metrics.get("start_time_us"))),
-            "entire_frame_compile_time_s": us_to_s(
-                cast("int | None", metrics.get("dynamo_cumulative_compile_time_us"))
-            ),
-            "backend_compile_time_s": us_to_s(
-                cast(
-                    "int | None",
-                    metrics.get("aot_autograd_cumulative_compile_time_us"),
-                )
-            ),
-            "inductor_compile_time_s": us_to_s(
-                cast("int | None", metrics.get("inductor_cumulative_compile_time_us"))
-            ),
-            "code_gen_time_s": us_to_s(
-                cast(
-                    "int | None",
-                    metrics.get("inductor_code_gen_cumulative_compile_time_us"),
-                )
-            ),
-            "remote_cache_time_saved_s": us_to_s(
-                cast("int | None", metrics.get("distributed_ephemeral_timeout_us"))
-            ),
-            "remote_fx_graph_cache_get_time_ms": us_to_ms(
-                cast("int | None", metrics.get("remote_fx_graph_cache_get_time_us"))
-            ),
-            "remote_fx_graph_cache_put_time_ms": us_to_ms(
-                cast("int | None", metrics.get("remote_fx_graph_cache_put_time_us"))
-            ),
-            "structured_logging_overhead_s": us_to_s(
-                cast("int | None", metrics.get("structured_logging_overhead_us"))
-            ),
-        }
-
-        all_metrics = {**legacy_metrics, **metrics}
-
-        # Processing before logging:
-        all_metrics["inductor_fx_remote_cache_hit_keys"] = collection_to_str(
-            all_metrics.get("inductor_fx_remote_cache_hit_keys")
-        )
-        all_metrics["inductor_fx_remote_cache_miss_keys"] = collection_to_str(
-            all_metrics.get("inductor_fx_remote_cache_miss_keys")
-        )
-        all_metrics["triton_kernel_compile_times_us"] = collection_to_json_str(
-            all_metrics.get("triton_kernel_compile_times_us")
-        )
-        compile_id = all_metrics.get("compile_id")
-        all_metrics["compile_id"] = str(compile_id) if compile_id else None
-
-        # pyrefly: ignore [bad-argument-type]
-        return cls(**all_metrics)
-
-
 DEFAULT_COMPILATION_METRICS_LIMIT = 64
 
 
@@ -1933,145 +1721,6 @@ def add_compilation_metrics_to_chromium(c: CompilationMetrics) -> None:
         has_guarded_code=c.has_guarded_code,
         dynamo_config=c.dynamo_config,
     )
-
-
-def _get_dynamo_config_for_logging() -> str | None:
-    def clean_for_json(d: dict[str, Any]) -> dict[str, Any]:
-        blocklist = {
-            "TYPE_CHECKING",
-            "log_file_name",
-            "verbose",
-            "repro_after",
-            "repro_level",
-            "repro_forward_only",
-            "repro_tolerance",
-            "repro_ignore_non_fp",
-            "same_two_models_use_fp64",
-            "base_dir",
-            "debug_dir_root",
-            "_save_config_ignore",
-            "log_compilation_metrics",
-            "inject_BUILD_SET_unimplemented_TESTING_ONLY",
-            "_autograd_backward_strict_mode_banned_ops",
-            "reorderable_logging_functions",
-            "ignore_logger_methods",
-            "ignore_logging_functions",
-            "traceable_tensor_subclasses",
-            "nontraceable_tensor_subclasses",
-            "_custom_ops_profile",
-        }
-
-        return {
-            key: (
-                sorted(value)
-                if isinstance(value, set)
-                else value.to_jsonable()
-                if hasattr(value, "to_jsonable")
-                else value
-            )
-            for key, value in d.items()
-            if key not in blocklist
-        }
-
-    config_dict = clean_for_json(config.get_config_copy())
-    return json.dumps(config_dict, sort_keys=True)
-
-
-def _compiler_config_for_logging() -> str | None:
-    def clean_for_json(d: dict[str, Any]) -> dict[str, Any]:
-        blocklist = {
-            "TYPE_CHECKING",
-        }
-
-        return {
-            key: sorted(value) if isinstance(value, set) else value
-            for key, value in d.items()
-            if key not in blocklist
-        }
-
-    if not torch.compiler.config:
-        return None
-
-    try:
-        compiler_config_copy = torch.compiler.config.get_config_copy()  # type: ignore[attr-defined]
-    except (TypeError, AttributeError):
-        return "Compiler Config cannot be pickled"
-
-    config_dict = clean_for_json(compiler_config_copy)
-    return json.dumps(config_dict, sort_keys=True)
-
-
-def _scrubbed_inductor_config_for_logging() -> str | None:
-    """
-    Method to parse and scrub uninteresting configs from inductor config
-    """
-
-    # TypeSafeSerializer for json.dumps()
-    # Skips complex types as values in config dict
-    class TypeSafeSerializer(json.JSONEncoder):
-        def default(self, o: Any) -> Any:
-            try:
-                return super().default(o)
-            except Exception:
-                return "Value is not JSON serializable"
-
-    keys_to_scrub: set[Any] = set()
-    inductor_conf_str = None
-    inductor_config_copy = None
-
-    if torch._inductor.config:
-        try:
-            inductor_config_copy = torch._inductor.config.get_config_copy()
-        except (TypeError, AttributeError, RuntimeError, AssertionError):
-            inductor_conf_str = "Inductor Config cannot be pickled"
-
-    if inductor_config_copy is not None:
-        try:
-            for key, val in inductor_config_copy.items():
-                if not isinstance(key, str):
-                    keys_to_scrub.add(key)
-                # Convert set() to list for json.dumps()
-                if isinstance(val, set):
-                    inductor_config_copy[key] = list(val)
-            # Evict unwanted keys
-            for key in keys_to_scrub:
-                del inductor_config_copy[key]
-            # Stringify Inductor config
-            inductor_conf_str = json.dumps(
-                inductor_config_copy,
-                cls=TypeSafeSerializer,
-                skipkeys=True,
-                sort_keys=True,
-            )
-        except Exception:
-            # Don't crash because of runtime logging errors
-            inductor_conf_str = "Inductor Config is not JSON serializable"
-    return inductor_conf_str
-
-
-def _functorch_config_for_logging() -> str | None:
-    """Serialize functorch config (AOT autograd settings) for Scuba logging."""
-    if not justknobs_check("pytorch/dynamo:log_functorch_config"):
-        return None
-
-    try:
-        functorch_config_copy = torch._functorch.config.get_config_copy()
-    except (TypeError, AttributeError, RuntimeError, AssertionError):
-        return None
-
-    try:
-        blocklist = {
-            "TYPE_CHECKING",
-            "_save_config_ignore",
-        }
-        clean = {
-            k: (list(v) if isinstance(v, set) else v)
-            for k, v in functorch_config_copy.items()
-            if k not in blocklist and isinstance(k, str)
-        }
-        return json.dumps(clean, sort_keys=True, default=str)
-    except Exception:
-        return "Functorch Config is not JSON serializable"
 
 
 def record_compilation_metrics(
@@ -2157,6 +1806,21 @@ def record_compilation_metrics(
         log_compilation_event(compilation_metrics)
 
 
+class _CompileMetricsState(threading.local):
+    """Runs __init__ in each thread that uses it."""
+
+    def __init__(self) -> None:
+        self.metrics_context = MetricsContext(on_exit=record_compilation_metrics)
+        self.runtime_metrics_context = RuntimeMetricsContext(
+            on_exit=record_compilation_metrics
+        )
+        # How many nested dynamo_timed calls that update CompilationMetrics are active
+        self.dynamo_timed_depth = 0
+
+
+_compile_metrics_tls = _CompileMetricsState()
+
+
 def set_compilation_metrics_limit(new_size: int) -> None:
     global _compilation_metrics
     while len(_compilation_metrics) > new_size:
@@ -2174,6 +1838,16 @@ def get_compilation_metrics() -> list[CompilationMetrics]:
     return list(_compilation_metrics)
 
 
+class _ActiveChromiumEvents(threading.local):
+    """The events of a ChromiumEventLogger that are in progress in the current thread."""
+
+    def __init__(self) -> None:
+        self.stack: list[str] = []
+        self.pt2_compile_substack: list[str] = []
+        self.event_data: dict[str, Any] = {}
+        self.record_functions: dict[str, AbstractContextManager[None]] = {}
+
+
 class ChromiumEventLogger:
     """Logs chromium events to structured logs. tlparse will concatenate these into a perfetto UI link.
 
@@ -2188,11 +1862,7 @@ class ChromiumEventLogger:
         The main event stack, with every chromium event.
         Logged to tlparse.
         """
-        if hasattr(self.tls, "stack"):
-            return self.tls.stack
-        else:
-            self.tls.stack = []
-            return self.tls.stack
+        return self.tls.stack
 
     def get_outermost_event(self) -> str | None:
         """
@@ -2207,24 +1877,16 @@ class ChromiumEventLogger:
         A smaller subset of the main stack that gets used to log
         PT2 Compile Events internally.
         """
-        if hasattr(self.tls, "pt2_compile_substack"):
-            return self.tls.pt2_compile_substack
-        else:
-            self.tls.pt2_compile_substack = []
-            return self.tls.pt2_compile_substack
+        return self.tls.pt2_compile_substack
 
     def get_event_data(self) -> dict[str, Any]:
-        if not hasattr(self.tls, "event_data"):
-            self.tls.event_data = {}
         return self.tls.event_data
 
     def get_record_functions(self) -> dict[str, AbstractContextManager[None]]:
-        if not hasattr(self.tls, "record_functions"):
-            self.tls.record_functions = {}
         return self.tls.record_functions
 
     def __init__(self) -> None:
-        self.tls = threading.local()
+        self.tls = _ActiveChromiumEvents()
 
         from . import config
 
@@ -2237,6 +1899,15 @@ class ChromiumEventLogger:
 
         # TODO: log to init/id tlparse after I add support for it
         log.info("ChromiumEventLogger initialized with id %s", self.id_)
+
+    def _get_data_of_active_event(self, event_name: str) -> dict[str, Any]:
+        if event_name not in self.get_stack():
+            raise RuntimeError(
+                f"Event {repr(event_name)} not in {self.get_stack()}. "
+                "Cannot add metadata to events that aren't in progress. "
+                "Please make sure the event has started and hasn't ended."
+            )
+        return self.get_event_data().setdefault(event_name, {})
 
     def try_add_event_data(self, event_name: str, **kwargs: Any) -> None:
         """
@@ -2255,34 +1926,14 @@ class ChromiumEventLogger:
         Adds additional metadata info to an in-progress event
         This metadata is recorded in the END event
         """
-        if event_name not in self.get_stack():
-            raise RuntimeError(
-                f"Event {repr(event_name)} not in {self.get_stack()}. "
-                "Cannot add metadata to events that aren't in progress. "
-                "Please make sure the event has started and hasn't ended."
-            )
-        event_data = self.get_event_data()
-        if event_name not in event_data:
-            event_data[event_name] = {}
-        event_data[event_name].update(kwargs)
+        self._get_data_of_active_event(event_name).update(kwargs)
 
     def increment(self, event_name: str, key: str, value: int) -> None:
         """
         Increment an integer event data field by the given amount
         """
-        if event_name not in self.get_stack():
-            raise RuntimeError(
-                f"Event {repr(event_name)} not in {self.get_stack()}. "
-                "Cannot add metadata to events that aren't in progress. "
-                "Please make sure the event has started and hasn't ended."
-            )
-
-        event_data = self.get_event_data()
-        if event_name not in event_data:
-            event_data[event_name] = {}
-        if key not in event_data[event_name]:
-            event_data[event_name][key] = 0
-        event_data[event_name][key] += value
+        event_data = self._get_data_of_active_event(event_name)
+        event_data[key] = event_data.get(key, 0) + value
 
     def add_to_set(
         self,
@@ -2293,18 +1944,8 @@ class ChromiumEventLogger:
         """
         Add a value to a set within a event_name's metadata if it exists
         """
-        if event_name not in self.get_stack():
-            raise RuntimeError(
-                f"Event {repr(event_name)} not in {self.get_stack()}. "
-                "Cannot add metadata to events that aren't in progress. "
-                "Please make sure the event has started and hasn't ended."
-            )
-        event_data = self.get_event_data()
-        if event_name not in event_data:
-            event_data[event_name] = {}
-        if key not in event_data[event_name]:
-            event_data[event_name][key] = set()
-        event_data[event_name][key].add(value)
+        event_data = self._get_data_of_active_event(event_name)
+        event_data.setdefault(key, set()).add(value)
 
     def log_event_start(
         self,
@@ -2824,25 +2465,50 @@ def skip_frame_if_in_functorch_mode(val: torch.Tensor) -> None:
 
 
 @contextmanager
-def preserve_rng_state() -> Generator[None, None, None]:
+def preserve_rng_state(
+    device_type: str | None = None, device_index: int | None = None
+) -> Generator[None, None, None]:
+    """Preserve CPU and accelerator RNG state across the context.
+
+    With no device type, retain the existing CUDA/XPU behavior. When a device
+    type is provided, preserve only that accelerator's RNG state.
+    The device module must accept ``device_index`` in ``get_rng_state`` and
+    ``set_rng_state``.
+    """
     disable_functorch = torch._C._DisableFuncTorch
     disable_current_modes = torch.utils._python_dispatch._disable_current_modes
+    device_module = None
+    device_rng_state = None
+    device: str | int | None = None
     with disable_current_modes(), disable_functorch():
         rng_state = torch.clone(torch.random.get_rng_state())
         skip_frame_if_in_functorch_mode(rng_state)
-        if torch.cuda.is_available():
-            cuda_rng_state = torch.clone(torch.cuda.get_rng_state())
-        if torch.xpu.is_available():
-            xpu_rng_state = torch.clone(torch.xpu.get_rng_state())
+        if device_type is None:
+            if torch.cuda.is_available():
+                cuda_rng_state = torch.clone(torch.cuda.get_rng_state())
+            if torch.xpu.is_available():
+                xpu_rng_state = torch.clone(torch.xpu.get_rng_state())
+        else:
+            device_module = torch.get_device_module(device_type)
+            if device_module.is_available():
+                device = device_type if device_index is None else device_index
+                device_rng_state = torch.clone(device_module.get_rng_state(device))
     try:
         yield
     finally:
         with torch.utils._python_dispatch._disable_current_modes():
             torch.random.set_rng_state(rng_state)
-            if torch.cuda.is_available():
-                torch.cuda.set_rng_state(cuda_rng_state)  # type: ignore[possibly-undefined]
-            if torch.xpu.is_available():
-                torch.xpu.set_rng_state(xpu_rng_state)  # type: ignore[possibly-undefined]
+            if device_type is None:
+                if torch.cuda.is_available():
+                    torch.cuda.set_rng_state(cuda_rng_state)  # type: ignore[possibly-undefined]
+                if torch.xpu.is_available():
+                    torch.xpu.set_rng_state(xpu_rng_state)  # type: ignore[possibly-undefined]
+            elif (
+                device_module is not None
+                and device_rng_state is not None
+                and device is not None
+            ):
+                device_module.set_rng_state(device_rng_state, device)
 
 
 def is_jit_model(
@@ -2870,10 +2536,10 @@ def torchscript(model: Any, example_inputs: Any, verbose: bool = False) -> Any:
         return model
 
     try:
-        return torch.jit.trace(model, example_inputs)
+        return torch.jit._trace.trace(model, example_inputs)
     except Exception:
         try:
-            return torch.jit.script(model)
+            return torch.jit._script.script(model)
         except Exception:
             if verbose:
                 log.exception("jit error")
@@ -3028,6 +2694,7 @@ common_constant_types: set[type] = {
     torch.iinfo,
     torch.nn.attention.SDPBackend,
     torch.cuda._CudaDeviceProperties,
+    torch.xpu._XpuDeviceProperties,
     # Pytree key types (frozen dataclasses used in tree_map_with_path)
     torch.utils._pytree.SequenceKey,
     torch.utils._pytree.MappingKey,
@@ -3063,6 +2730,32 @@ def is_safe_constant(v: object) -> bool:
         v,
         common_constant_types | {slice},
     )
+
+
+def is_safe_constant_for_reconstruction(value: object) -> bool:
+    """Check constant metadata without invoking value or metaclass hooks."""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        cls = type(current)
+        if cls is tuple or cls is frozenset:
+            pending.extend(cast(tuple[object, ...] | frozenset[object], current))
+        elif not (
+            any(cls is literal for literal in common_constant_types)
+            or any(
+                cls is literal
+                for literal in (
+                    slice,
+                    type,
+                    torch.Size,
+                    typing._GenericAlias,  # type: ignore[attr-defined]
+                    types.GenericAlias,
+                )
+            )
+            or (type(cls) is enum.EnumType and type.__subclasscheck__(enum.Enum, cls))
+        ):
+            return False
+    return True
 
 
 @functools.cache
@@ -3239,6 +2932,9 @@ deque_methods = {
 }
 
 str_methods = {method for method in str.__dict__.values() if callable(method)}
+int_methods = {method for method in int.__dict__.values() if callable(method)}
+float_methods = {method for method in float.__dict__.values() if callable(method)}
+complex_methods = {method for method in complex.__dict__.values() if callable(method)}
 
 # EnumType is the metaclass for Enum classes
 enum_type_methods = {
@@ -3268,10 +2964,14 @@ def get_items_from_dict(obj: dict[K, V]) -> Iterable[tuple[K, V | Any]]:
         # GC time) on that same dict mid-iteration, which a live view would turn
         # into "dictionary changed size during iteration".
         return list(obj.items())
-    elif isinstance(obj, OrderedDict):
+    elif issubclass(type(obj), OrderedDict):
         return [(k, OrderedDict.__getitem__(obj, k)) for k in OrderedDict.keys(obj)]
     else:
         return [(k, dict.__getitem__(obj, k)) for k in dict.keys(obj)]
+
+
+class InvalidOrderedDict(ValueError):
+    """An OrderedDict's storage and linked keys cannot form one snapshot."""
 
 
 def enumerate_items_with_dict_position(
@@ -3285,10 +2985,19 @@ def enumerate_items_with_dict_position(
     dict.keys() position so that ConstDictKeySource indices stay consistent
     with PyDict_Next / C++ DictGuardManager.
     """
+    if issubclass(cast(type[dict[K, V]], type(obj)), OrderedDict):
+        items = list(dict.items(obj))
+        keys = torch._C._dynamo.guards.ordered_dict_keys(obj)
+        positions = {id(key): (i, key, value) for i, (key, value) in enumerate(items)}
+        if (
+            keys is None
+            or len(positions) != len(items)
+            or len(keys) != len(items)
+            or {id(key) for key in keys} != positions.keys()
+        ):
+            raise InvalidOrderedDict("OrderedDict storage differs from linked keys")
+        return (positions[id(key)] for key in keys)
     items = get_items_from_dict(obj)
-    if isinstance(obj, OrderedDict):
-        key_to_pos = {k: i for i, k in enumerate(dict.keys(obj))}
-        return ((key_to_pos[k], k, v) for k, v in items)
     return ((i, k, v) for i, (k, v) in enumerate(items))
 
 
@@ -3491,6 +3200,18 @@ def check_positional(
         )
 
 
+def check_num_args(
+    tx: InstructionTranslatorBase, args: list[VariableTracker], n: int
+) -> None:
+    # Mirrors CPython check_num_args (Objects/typeobject.c), used by the
+    # slot wrappers (wrap_binaryfunc, wrap_delitem, ...).
+    from torch._dynamo.exc import raise_type_error
+
+    if len(args) != n:
+        s = "" if n == 1 else "s"
+        raise_type_error(tx, f"expected {n} argument{s}, got {len(args)}")
+
+
 def no_positional(
     tx: InstructionTranslatorBase, funcname: str, args: list[VariableTracker]
 ) -> None:
@@ -3663,7 +3384,7 @@ def wrap_fake_exception(fn: Callable[[], Any]) -> Any:
 
 
 def deepcopy_to_fake_tensor(
-    obj: Any, fake_mode: torch._subclasses.fake_tensor.FakeTensorMode
+    obj: Any, fake_mode: FakeTensorMode | CppFakeTensorMode
 ) -> Any:
     with torch._subclasses.fake_tensor.FakeCopyMode(fake_mode):
         return wrap_fake_exception(lambda: copy.deepcopy(obj))
@@ -4144,7 +3865,9 @@ def get_fake_values_from_nodes(
     return torch.fx.node.map_arg(nodes, visit)
 
 
-def get_concrete_sizes_from_symints(msg: str, fake_mode: FakeTensorMode | None) -> str:
+def get_concrete_sizes_from_symints(
+    msg: str, fake_mode: FakeTensorMode | CppFakeTensorMode | None
+) -> str:
     """
     Replace symbolic size expressions (like 's0', 's94') in error messages
     with their concrete runtime values for better readability.
@@ -4239,19 +3962,33 @@ def _record_graph_break_op(
         log.debug("precompile: dropped a graph-break op record", exc_info=True)
 
 
+def _is_subclass_data_ptr_error_in_custom_op(
+    node: torch.fx.Node, cause: BaseException, args: Any, kwargs: Any
+) -> bool:
+    from torch._library.utils import parse_namespace
+    from torch._subclasses.fake_impls import _is_builtin_namespaces
+
+    target = node.target
+    if isinstance(target, torch._ops.OpOverloadPacket):
+        namespace = parse_namespace(target._qualified_op_name)[0]
+    elif isinstance(target, torch._ops.OpOverload):
+        namespace = target.namespace
+    else:
+        return False
+    return (
+        node.op == "call_function"
+        and namespace not in _is_builtin_namespaces
+        # Message from throwNullDataPtrError in c10/core/StorageImpl.cpp. The
+        # "(e.g." suffix excludes the "doesn't have storage" variant.
+        and str(cause).startswith("Cannot access data pointer of Tensor (e.g.")
+        and any(
+            is_traceable_wrapper_subclass(t) for t in pytree.tree_leaves((args, kwargs))
+        )
+    )
+
+
+@bytecode_tracing_timed("get_fake_value")
 def get_fake_value(
-    node: torch.fx.Node,
-    tx: InstructionTranslatorBase,
-    allow_non_graph_fake: bool = False,
-) -> Any:
-    _t0 = time.time_ns()
-    try:
-        return _get_fake_value_impl(node, tx, allow_non_graph_fake)
-    finally:
-        tx.output.bytecode_tracing_timings.get_fake_value_ns += time.time_ns() - _t0
-
-
-def _get_fake_value_impl(
     node: torch.fx.Node,
     tx: InstructionTranslatorBase,
     allow_non_graph_fake: bool = False,
@@ -4279,10 +4016,7 @@ def _get_fake_value_impl(
         tx, (node.args, node.kwargs), allow_non_graph_fake
     )
 
-    if (
-        torch._dynamo.config.use_graph_deduplication
-        or torch._dynamo.config.track_nodes_for_deduplication
-    ):
+    if tx.output.track_nodes_for_deduplication:
         flat_args_kwargs = get_fake_values_from_nodes(
             tx, _get_flat_args(node, {}), allow_non_graph_fake
         )
@@ -4505,6 +4239,26 @@ def _get_fake_value_impl(
                 hints=[*graph_break_hints.SUPPORTABLE],
                 from_exc=cause,
             )
+        elif _is_subclass_data_ptr_error_in_custom_op(node, cause, args, kwargs):
+            # Stay a hard error: the data pointer may have been read by the
+            # op's own fake impl, which an eager fallback would hide.
+            _wrap_graph_break_with_torch_runtime_err(
+                lambda: unimplemented(
+                    gb_type="Custom op accessed a data pointer with a Tensor subclass input",
+                    context=f"{node.target}",
+                    explanation="A custom op accessed a data pointer while one of its inputs is a Tensor subclass wrapping FakeTensors. "
+                    "Either the subclass's `__torch_dispatch__` passed the op through, so the op's own implementation ran on fake data "
+                    "instead of its registered fake implementation, or the fake implementation itself accessed a data pointer. "
+                    "Tensor subclasses are desugared into plain tensors only in the compiled graph, not while Dynamo traces the op.",
+                    hints=[
+                        "Register a rule for this op and subclass with `torch.library.register_torch_dispatch` that unwraps the subclass, so the fake implementation runs. The rule also runs in eager mode. Rewrap outputs if needed.",
+                        "Alternatively, make the subclass's `__torch_dispatch__` unwrap its inputs for this op.",
+                        "If the fake implementation accesses a data pointer, remove that access: fake implementations must not read data.",
+                    ],
+                    from_exc=cause,
+                )
+            )
+            raise AssertionError("should not be reachable") from None
         msg = get_concrete_sizes_from_symints(str(e), fake_mode)
         from .exc import (
             FakeTensorObservedException,
@@ -4526,10 +4280,7 @@ def _get_fake_value_impl(
             ret_val,  # type: ignore[unbound-name]
         )
 
-    if (
-        torch._dynamo.config.use_graph_deduplication
-        or torch._dynamo.config.track_nodes_for_deduplication
-    ):
+    if tx.output.track_nodes_for_deduplication:
         tx.output.region_tracker.track_node_mutations(
             node,
             flat_args_kwargs,
@@ -4747,11 +4498,9 @@ def object_has_getattribute(value: object) -> bool:
     return class_has_getattribute(type(value))
 
 
-def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
-    # Mirror the instance-dict update path in _PyObject_GenericSetAttrWithDict:
-    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
+def object_get_dict(obj: Any) -> dict[str, Any]:
     try:
-        d = object.__getattribute__(obj, "__dict__")
+        return object.__getattribute__(obj, "__dict__")
     except AttributeError:
         if not isinstance(obj, threading.local):
             raise
@@ -4759,20 +4508,19 @@ def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
         # object.__getattribute__ cannot see. CPython passes that dict directly
         # to _PyObject_GenericSetAttrWithDict:
         # https://github.com/python/cpython/blob/v3.13.0/Modules/_threadmodule.c#L1707-L1730
-        d = threading.local.__getattribute__(obj, "__dict__")
-    d[name] = value
+        return threading.local.__getattribute__(obj, "__dict__")
+
+
+def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
+    # Mirror the instance-dict update path in _PyObject_GenericSetAttrWithDict:
+    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
+    object_get_dict(obj)[name] = value
 
 
 def object_delattr_ignore_descriptor(obj: Any, name: str) -> None:
     # Same path as object_setattr_ignore_descriptor with a NULL value.
     # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
-    try:
-        d = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        if not isinstance(obj, threading.local):
-            raise
-        d = threading.local.__getattribute__(obj, "__dict__")
-    del d[name]
+    del object_get_dict(obj)[name]
 
 
 def class_has_getattribute(cls: type) -> bool:
@@ -4852,9 +4600,7 @@ def tensor_always_has_static_shape(
 
 def lazy_format_graph_tabular(fn_name: str, gm: torch.fx.GraphModule) -> Any:
     def inner() -> str:
-        try:
-            from tabulate import tabulate  # TODO: Check that this is installed
-        except ImportError:
+        if _tabulate is None:
             return (
                 "Tabulate module missing, please install tabulate to log the graph in tabular format, logging code instead:\n"
                 + str(lazy_format_graph_code(fn_name, gm))
@@ -4863,7 +4609,7 @@ def lazy_format_graph_tabular(fn_name: str, gm: torch.fx.GraphModule) -> Any:
         node_specs = [
             [n.op, n.name, n.target, n.args, n.kwargs] for n in gm.graph.nodes
         ]
-        graph_str = tabulate(
+        graph_str = _tabulate.tabulate(
             node_specs, headers=["opcode", "name", "target", "args", "kwargs"]
         )
         return _format_graph_code(fn_name, gm.forward.__code__.co_filename, graph_str)
@@ -5217,384 +4963,6 @@ def is_compile_supported(device_type: DeviceLikeType) -> Any:
 is_compile_supported._dynamo_marked_constant = True  # type: ignore[attr-defined]
 
 
-# The following 3.11 source code functions are adapted from
-# https://github.com/python/cpython/blob/v3.11.4/Lib/traceback.py
-# in order to output source code corresponding to bytecode in 3.11+.
-# We need our own versions since we want to support multiline expressions.
-def _fix_offset(str: str, offset: int) -> int:
-    """
-    Convert byte offset `offset` of `str` into character offset.
-    Byte offset is used for 3.11+ instruction column data.
-    Takes things like unicode characters into consideration.
-
-    Unchanged from CPython implementation.
-    """
-    as_utf8 = str.encode("utf-8")
-    return len(as_utf8[:offset].decode("utf-8", errors="replace"))
-
-
-def _expand_source_and_marker(source: str, marker: str) -> tuple[str, str]:
-    expanded_source: list[str] = []
-    expanded_marker: list[str] = []
-    column = 0
-    for index, char in enumerate(source):
-        if char == "\t":
-            width = 8 - column % 8
-            expanded_source.append(" " * width)
-        elif unicodedata.category(char) in {"Mn", "Me", "Cf"}:
-            # Combining marks, variation selectors, and format characters
-            # render in zero columns.
-            width = 0
-            expanded_source.append(char)
-        else:
-            width = 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
-            expanded_source.append(char)
-        if index < len(marker):
-            expanded_marker.append(marker[index] * width)
-        column += width
-    return "".join(expanded_source), "".join(expanded_marker)
-
-
-@dataclasses.dataclass
-class _Anchors:
-    # inclusive
-    left_end_lineno: int
-    left_end_offset: int
-    right_start_lineno: int
-    # exclusive
-    right_start_offset: int
-
-
-def _extract_anchors_from_expr(segment: str) -> _Anchors | None:
-    """
-    Given source code `segment` corresponding to a bytecode
-    instruction, determine:
-        - for binary ops, the location of the binary op
-        - for indexing, the location of the brackets.
-    `segment` is expected to be a valid Python expression
-    """
-    import ast
-
-    tree: Any | None = None
-    try:
-        # Without brackets, `segment` is parsed as a statement.
-        # We expect an expression, so wrap `segment` in
-        # brackets to handle multi-line expressions.
-        tree = ast.parse("(\n" + segment + "\n)")
-    except SyntaxError:
-        return None
-    if tree is None:
-        raise AssertionError("ast.parse returned None unexpectedly")
-
-    if len(tree.body) != 1:
-        return None
-
-    lines = segment.split("\n")
-
-    # get character index given byte offset
-    def normalize(lineno: int, offset: int) -> int:
-        return _fix_offset(lines[lineno], offset)
-
-    # Gets the next valid character index in `lines`, if
-    # the current location is not valid. Handles empty lines.
-    def next_valid_char(lineno: int, col: int) -> tuple[int, int]:
-        while lineno < len(lines) and col >= len(lines[lineno]):
-            col = 0
-            lineno += 1
-        if lineno >= len(lines):
-            raise AssertionError(
-                f"lineno {lineno} out of range (len(lines)={len(lines)})"
-            )
-        if col >= len(lines[lineno]):
-            raise AssertionError(
-                f"col {col} out of range (len(lines[{lineno}])={len(lines[lineno])})"
-            )
-        return lineno, col
-
-    # Get the next valid character index in `lines`.
-    def increment(lineno: int, col: int) -> tuple[int, int]:
-        col += 1
-        lineno, col = next_valid_char(lineno, col)
-        if lineno >= len(lines):
-            raise AssertionError(
-                f"lineno {lineno} out of range (len(lines)={len(lines)})"
-            )
-        if col >= len(lines[lineno]):
-            raise AssertionError(
-                f"col {col} out of range (len(lines[{lineno}])={len(lines[lineno])})"
-            )
-        return lineno, col
-
-    # Get the next valid character at least on the next line
-    def nextline(lineno: int, col: int) -> tuple[int, int]:
-        col = 0
-        lineno += 1
-        lineno, col = next_valid_char(lineno, col)
-        if lineno >= len(lines):
-            raise AssertionError(
-                f"lineno {lineno} out of range (len(lines)={len(lines)})"
-            )
-        if col >= len(lines[lineno]):
-            raise AssertionError(
-                f"col {col} out of range (len(lines[{lineno}])={len(lines[lineno])})"
-            )
-        return lineno, col
-
-    statement = tree.body[0]
-    if isinstance(statement, ast.Expr):
-        expr = statement.value
-        if isinstance(expr, ast.BinOp):
-            # ast gives locations for BinOp subexpressions, e.g.
-            # ( left_expr ) + ( right_expr )
-            #   left^^^^^       right^^^^^
-            # -2 since end_lineno is 1-indexed and because we added an extra
-            # bracket to `segment` when calling ast.parse
-            cur_lineno = cast(int, expr.left.end_lineno) - 2
-            if expr.left.end_col_offset is None:
-                raise AssertionError("expr.left.end_col_offset must not be None")
-            cur_col = normalize(cur_lineno, expr.left.end_col_offset)
-            cur_lineno, cur_col = next_valid_char(cur_lineno, cur_col)
-
-            # Heuristic to find the operator character.
-            # The original CPython implementation did not look for ), \, or #,
-            # leading to incorrect anchor location, e.g.
-            # (x) + (y)
-            # ~~^~~~~~~
-            while (ch := lines[cur_lineno][cur_col]).isspace() or ch in ")\\#":
-                if ch in "\\#":
-                    cur_lineno, cur_col = nextline(cur_lineno, cur_col)
-                else:
-                    cur_lineno, cur_col = increment(cur_lineno, cur_col)
-
-            # binary op is 1 or 2 characters long, on the same line
-            right_col = cur_col + 1
-            if (
-                right_col < len(lines[cur_lineno])
-                and not (ch := lines[cur_lineno][right_col]).isspace()
-                and ch not in "\\#"
-            ):
-                right_col += 1
-            # right_col can be invalid since it is exclusive
-
-            return _Anchors(cur_lineno, cur_col, cur_lineno, right_col)
-        elif isinstance(expr, ast.Subscript):
-            # ast gives locations for value and slice subexpressions, e.g.
-            # ( value_expr ) [ slice_expr ]
-            #   value^^^^^     slice^^^^^
-            # subscript^^^^^^^^^^^^^^^^^^^^
-            # find left bracket (first '[' after value)
-            left_lineno = cast(int, expr.value.end_lineno) - 2
-            if expr.value.end_col_offset is None:
-                raise AssertionError("expr.value.end_col_offset must not be None")
-            left_col = normalize(left_lineno, expr.value.end_col_offset)
-            left_lineno, left_col = next_valid_char(left_lineno, left_col)
-            while lines[left_lineno][left_col] != "[":
-                left_lineno, left_col = increment(left_lineno, left_col)
-            # find right bracket (final character of expression)
-            right_lineno = cast(int, expr.end_lineno) - 2
-            if expr.end_col_offset is None:
-                raise AssertionError("expr.end_col_offset must not be None")
-            right_col = normalize(right_lineno, expr.end_col_offset)
-            return _Anchors(left_lineno, left_col, right_lineno, right_col)
-        elif isinstance(expr, ast.Call):
-            # ( func_expr ) (args, kwargs)
-            #   func^^^^^
-            # call^^^^^^^^^^^^^^^^^^^^^^^^
-            # find left bracket (first '(' after func)
-            left_lineno = cast(int, expr.func.end_lineno) - 2
-            if expr.func.end_col_offset is None:
-                raise AssertionError("expr.func.end_col_offset must not be None")
-            left_col = normalize(left_lineno, expr.func.end_col_offset)
-            left_lineno, left_col = next_valid_char(left_lineno, left_col)
-            while lines[left_lineno][left_col] != "(":
-                left_lineno, left_col = increment(left_lineno, left_col)
-            # find right bracket (final character of expression)
-            right_lineno = cast(int, expr.end_lineno) - 2
-            if expr.end_col_offset is None:
-                raise AssertionError("expr.end_col_offset must not be None")
-            right_col = normalize(right_lineno, expr.end_col_offset)
-            return _Anchors(left_lineno, left_col, right_lineno, right_col)
-
-    return None
-
-
-def _is_expression_range(
-    source_lines: list[str], col_offset: int, end_col_offset: int
-) -> bool:
-    import ast
-
-    first = source_lines[0][_fix_offset(source_lines[0], col_offset) :]
-    last = source_lines[-1][: _fix_offset(source_lines[-1], end_col_offset)]
-    # Wrap in parentheses so continuation lines, comments, and indentation
-    # inside a multiline expression do not trip the parser.
-    segment = "\n".join([first, *source_lines[1:-1], last])
-    try:
-        ast.parse(f"({segment}\n)", mode="eval")
-    except SyntaxError:
-        return False
-    return True
-
-
-def format_source_range(
-    filename: str,
-    lineno: int | None,
-    end_lineno: int | None = None,
-    col_offset: int | None = None,
-    end_col_offset: int | None = None,
-    *,
-    function_name: str = "<unknown>",
-) -> str:
-    if lineno is None:
-        return ""
-
-    last_lineno = end_lineno if end_lineno is not None else lineno
-    source_lines = [
-        linecache.getline(filename, current_lineno).rstrip()
-        for current_lineno in range(lineno, last_lineno + 1)
-    ]
-    if not any(source_lines):
-        return ""
-
-    if (
-        end_lineno is not None
-        and end_lineno != lineno
-        and col_offset is not None
-        and end_col_offset is not None
-        and not _is_expression_range(source_lines, col_offset, end_col_offset)
-    ):
-        # Python 3.11 gives statement-level instructions such as FOR_ITER a
-        # range spanning the whole statement body. Only multiline expressions
-        # are rendered as ranges.
-        return source_lines[0]
-
-    if (
-        sys.version_info >= (3, 13)
-        and end_lineno is not None
-        and end_lineno != lineno
-        and col_offset is not None
-        and end_col_offset is not None
-        and not any("\t" in line for line in source_lines)
-    ):
-        # Keep single-line ranges on Dynamo's manual path. The stdlib traceback
-        # formatter is useful for multiline spans on 3.13+, but for single-line
-        # spans it can emit version-specific mixed `~`/`^` markers or omit the
-        # marker line entirely for comments.
-        frame_summary = traceback.FrameSummary(
-            filename,
-            lineno,
-            function_name,
-            end_lineno=end_lineno,
-            colno=col_offset,
-            end_colno=end_col_offset,
-        )
-        result = traceback.format_list([frame_summary])[0]
-        result = "\n".join(result.splitlines()[1:])
-        source_lines_dedent = textwrap.dedent("\n".join(source_lines)).splitlines()
-        if not source_lines_dedent:
-            return result
-        indent_len = len(source_lines[0]) - len(source_lines_dedent[0])
-        indent = source_lines[0][:indent_len]
-        return textwrap.indent(textwrap.dedent(result), indent)
-
-    first_line = source_lines[0]
-    if end_lineno is None or col_offset is None or end_col_offset is None:
-        return first_line
-
-    start_offset = _fix_offset(first_line, col_offset)
-    segment = ""
-    markers: list[str] = []
-
-    if end_lineno == lineno:
-        end_offset = _fix_offset(first_line, end_col_offset)
-        segment = first_line[start_offset:end_offset]
-        markers.append(" " * start_offset + "~" * (end_offset - start_offset))
-    else:
-        segment = first_line[start_offset:] + "\n"
-        markers.append(" " * start_offset + "~" * (len(first_line) - start_offset))
-        last_line = source_lines[-1]
-        end_offset = _fix_offset(last_line, end_col_offset)
-        for line in source_lines[1:-1]:
-            segment += line + "\n"
-            num_spaces = len(line) - len(line.lstrip())
-            markers.append(" " * num_spaces + "~" * (len(line) - num_spaces))
-        segment += last_line[:end_offset]
-        num_spaces = len(last_line) - len(last_line.lstrip())
-        markers.append(" " * num_spaces + "~" * (end_offset - num_spaces))
-
-    anchors: _Anchors | None = None
-    try:
-        anchors = _extract_anchors_from_expr(segment)
-    except AssertionError:
-        pass
-
-    if anchors is None:
-        markers = [marker.replace("~", "^") for marker in markers]
-    else:
-        mutable_markers: list[list[str]] = [list(marker) for marker in markers]
-
-        if anchors.left_end_lineno == 0:
-            anchors.left_end_offset += start_offset
-        if anchors.right_start_lineno == 0:
-            anchors.right_start_offset += start_offset
-
-        for marker_lineno in range(len(markers)):
-            for col in range(len(mutable_markers[marker_lineno])):
-                if marker_lineno < anchors.left_end_lineno:
-                    continue
-                if (
-                    marker_lineno == anchors.left_end_lineno
-                    and col < anchors.left_end_offset
-                ):
-                    continue
-                if (
-                    marker_lineno == anchors.right_start_lineno
-                    and col >= anchors.right_start_offset
-                ):
-                    continue
-                if marker_lineno > anchors.right_start_lineno:
-                    continue
-                if mutable_markers[marker_lineno][col] == "~":
-                    mutable_markers[marker_lineno][col] = "^"
-
-        markers = ["".join(marker) for marker in mutable_markers]
-
-    result = ""
-    for line, marker in zip(source_lines, markers):
-        line, marker = _expand_source_and_marker(line, marker)
-        result += line + "\n"
-        result += marker + "\n"
-    return result
-
-
-def get_instruction_source_311(code: types.CodeType, inst: Instruction) -> str:
-    """
-    Python 3.11+ only. Returns lines of source code (from code object `code`)
-    corresponding to `inst`'s location data, and underlines relevant code to `inst`.
-
-    Example: CALL on `g`:
-    f(g(
-      ^^
-        h(x)))
-        ^^^^^
-
-    We need our own implementation in < 3.13 since `format_frame_summary` in
-    Python's `traceback` module doesn't handle multi-line expressions
-    (and their anchor extraction code is not completely correct).
-    """
-    if not hasattr(inst, "positions"):
-        raise AssertionError("inst must have a 'positions' attribute")
-    if inst.positions is None:
-        raise AssertionError("inst.positions must not be None")
-    return format_source_range(
-        code.co_filename,
-        inst.positions.lineno,
-        inst.positions.end_lineno,
-        inst.positions.col_offset,
-        inst.positions.end_col_offset,
-        function_name=code.co_name,
-    )
-
-
 # The two flavors of mark_static_address: "guarded" recompiles when the data_ptr
 # changes, "unguarded" re-records cudagraphs instead. Set in decorators.py.
 StaticInputType = Literal["guarded", "unguarded"]
@@ -5641,12 +5009,85 @@ def is_tensor_getset_descriptor(name: str) -> bool:
         return False
 
 
+def get_type_name_no_user_code(cls: type) -> str:
+    return type.__dict__["__name__"].__get__(cls, type(cls))
+
+
 def get_type_dict_no_user_code(cls: type) -> Mapping[str, object]:
     return type.__dict__["__dict__"].__get__(cls, type(cls))
 
 
 def get_type_mro_no_user_code(cls: type) -> tuple[type, ...]:
     return type.__dict__["__mro__"].__get__(cls, type(cls))
+
+
+def get_display_name_no_user_code(value: object) -> str:
+    """Return a concise display name without invoking user code."""
+    if isinstance(value, types.ModuleType):
+        return get_module_name_no_user_code(value)
+    if isinstance(value, enum.Enum):
+        return get_enum_name_no_user_code(value)
+    if type(value) in (
+        types.FunctionType,
+        types.BuiltinFunctionType,
+        types.MethodType,
+        types.MethodDescriptorType,
+        types.WrapperDescriptorType,
+        types.ClassMethodDescriptorType,
+        types.MethodWrapperType,
+    ):
+        return get_callable_name_no_user_code(value)
+    if isinstance(value, type):
+        return get_type_name_no_user_code(value)
+    return get_type_name_no_user_code(type(value))
+
+
+def get_module_name_no_user_code(module: types.ModuleType) -> str:
+    """Return a module display name without invoking module hooks."""
+    name = module.__dict__.get("__name__")
+    return name if type(name) is str else get_type_name_no_user_code(type(module))
+
+
+def get_enum_name_no_user_code(value: enum.Enum) -> str:
+    """Return an enum display name without invoking enum hooks."""
+    name = inspect.getattr_static(value, "_name_", None)
+    type_name = get_type_name_no_user_code(type(value))
+    return f"{type_name}.{name}" if type(name) is str else type_name
+
+
+def get_callable_name_no_user_code(value: object) -> str:
+    """Return a callable display name without invoking user code."""
+    if isinstance(value, (types.FunctionType, types.BuiltinFunctionType)):
+        name = getattr(value, "__qualname__", None)
+        module = getattr(value, "__module__", None)
+        if type(name) is str and type(module) is str:
+            return f"{module}.{name}" if module != "builtins" else name
+        return get_type_name_no_user_code(type(value))
+    if isinstance(value, types.MethodType):
+        return (
+            f"{get_callable_name_no_user_code(value.__func__)} "
+            f"bound to {get_display_name_no_user_code(value.__self__)}"
+        )
+    if isinstance(
+        value,
+        (
+            types.MethodDescriptorType,
+            types.WrapperDescriptorType,
+            types.ClassMethodDescriptorType,
+        ),
+    ):
+        name = getattr(value, "__name__", None)
+        owner = getattr(value, "__objclass__", None)
+        if type(name) is str and owner is not None:
+            return f"{get_display_name_no_user_code(owner)}.{name}"
+        return get_type_name_no_user_code(type(value))
+    if isinstance(value, types.MethodWrapperType):
+        name = getattr(value, "__name__", None)
+        receiver = getattr(value, "__self__", None)
+        if type(name) is str and receiver is not None:
+            return f"{get_display_name_no_user_code(receiver)}.{name}"
+        return get_type_name_no_user_code(type(value))
+    return get_type_name_no_user_code(type(value))
 
 
 def iter_mro_static_dicts(cls: type) -> Iterator[tuple[type, Mapping[str, object]]]:
@@ -5660,6 +5101,18 @@ def iter_mro_static_attrs(cls: type, name: str) -> Iterator[object]:
     for _, namespace in iter_mro_static_dicts(cls):
         if name in namespace:
             yield namespace[name]
+
+
+def has_custom_metaclass_accessor(klass: type, name: str) -> bool:
+    """Whether class metadata has a non-wrapper getter or a replaced descriptor."""
+    metacls = type(klass)
+    if metacls is type:
+        return False
+    getattribute = next(iter_mro_static_attrs(metacls, "__getattribute__"), None)
+    return (
+        type(getattribute) is not types.WrapperDescriptorType
+        or next(iter_mro_static_attrs(metacls, name), None) is not type.__dict__[name]
+    )
 
 
 def find_bound_builtin_method_descriptor(value: object) -> object | None:
@@ -5744,7 +5197,7 @@ def has_torch_function(vt: VariableTracker) -> bool:
 
 # see note [Tensor Fakification and Symbol Caching]
 def to_fake_tensor(
-    t: torch.Tensor, fake_mode: torch._subclasses.fake_tensor.FakeTensorMode
+    t: torch.Tensor, fake_mode: FakeTensorMode | CppFakeTensorMode
 ) -> Any:
     symbolic_context = None
     source = None
@@ -6056,12 +5509,18 @@ def _extract_tensor_dict(t: torch.Tensor) -> dict[str, Any]:
     return tensor_dict
 
 
-def build_stream(args: tuple[Any], kwargs: dict[Any, Any]) -> torch.Stream:
-    return torch._C.Stream(*args, **kwargs)
+def build_stream(
+    args: tuple[Any],
+    kwargs: dict[Any, Any],
+    stream_cls: type[torch.Stream] = torch.Stream,
+) -> torch.Stream:
+    return stream_cls(*args, **kwargs)
 
 
-def build_event(args: tuple[Any], kwargs: dict[Any, Any]) -> torch.Event:
-    return torch._C.Event(*args, **kwargs)
+def build_event(
+    args: tuple[Any], kwargs: dict[Any, Any], event_cls: type[torch.Event] = torch.Event
+) -> torch.Event:
+    return event_cls(*args, **kwargs)
 
 
 class FrameState(enum.Enum):

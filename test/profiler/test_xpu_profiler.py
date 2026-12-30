@@ -9,7 +9,12 @@ from collections import defaultdict
 
 import torch
 from torch.profiler import DeviceType
-from torch.testing._internal.common_utils import run_tests, TEST_XPU, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TEST_XPU,
+    TestCase,
+)
 
 
 Verbose = False
@@ -42,6 +47,8 @@ def find_ac2g_flow_finishes_off_device(events):
 
 
 class XpuProfilerTest(TestCase):
+    hw_classification = HardwareClassification.XPU
+
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler(self):
         t = torch.empty(1000, dtype=torch.int, device="xpu")
@@ -133,6 +140,7 @@ class XpuProfilerTest(TestCase):
                 args = e.get("args", {})
                 self.assertIn("overhead cost", args)
                 self.assertIn("overhead count", args)
+                self.assertIn("overhead api id", args)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler_xpu_driver(self):
@@ -199,7 +207,12 @@ class XpuProfilerTest(TestCase):
 
         self.assertTrue(sync_events, "no xpu_sync events captured")
         for e in sync_events:
-            self.assertIn("Type", e.get("args", {}))
+            sync_type = e.get("args", {}).get("Type")
+            self.assertIsNotNone(sync_type, e["name"])
+            # xpupti's fallback for a PTI synchronization type it has no name for.
+            self.assertFalse(
+                sync_type.startswith("404: Not found"), f"{e['name']}: {sync_type}"
+            )
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_xpu_sync_selectable_by_name(self):
@@ -254,6 +267,34 @@ class XpuProfilerTest(TestCase):
         self.assertTrue(sync_events, "no xpu_sync events captured")
         for event in sync_events:
             self.assertEqual(event.device_type, DeviceType.XPU)
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_profiler_xpu_filter_excludes_driver(self):
+        # A bare ProfilerActivity.CPU must not add back the XPU_DRIVER records
+        # that the XPU dict leaves out.
+        a = torch.rand([8, 16], device="xpu")
+        b = torch.rand([16, 32], device="xpu")
+        with torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                {
+                    torch.profiler.ProfilerActivity.XPU: [
+                        "CONCURRENT_KERNEL",
+                        "XPU_RUNTIME",
+                    ]
+                },
+            ],
+        ) as p:
+            torch.matmul(a, b)
+            torch.xpu.synchronize()
+
+        categories = self.complete_event_categories(self.trace_events(p))
+        if Verbose:
+            print(f"{categories = }")
+
+        self.assertIn("kernel", categories)
+        self.assertIn("xpu_runtime", categories)
+        self.assertNotIn("xpu_driver", categories)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_ac2g_flows_end_on_device(self):

@@ -16,6 +16,7 @@
 #include <ATen/core/enum_tag.h>
 
 #include <array>
+#include <atomic>
 #include <list>
 #include <optional>
 
@@ -86,6 +87,9 @@ class TORCH_API OperatorEntry final {
   }
   bool hasSchema() const {
     return schema_.has_value();
+  }
+  uint64_t schemaGeneration() const {
+    return schema_generation_.load(std::memory_order_acquire);
   }
 
   bool isObserved() const {
@@ -173,7 +177,7 @@ class TORCH_API OperatorEntry final {
 
   const KernelFunction& lookup(DispatchKeySet ks) const {
     const auto idx = ks.getDispatchTableIndexForDispatchKeySet();
-    if (C10_UNLIKELY(idx == -1)) {
+    if (idx == -1) [[unlikely]] {
       reportError(ks.highestPriorityTypeId());
     }
     const auto& kernel = dispatchTable_[idx];
@@ -183,7 +187,7 @@ class TORCH_API OperatorEntry final {
     // should have an unboxed kernel. Checking the unboxed kernel
     // first will allow us to avoid touching the boxed kernel at all
     // in the common case.
-    if (C10_UNLIKELY(!kernel.isValidUnboxed())) {
+    if (!kernel.isValidUnboxed()) [[unlikely]] {
       if (!kernel.isValid()) {
         reportError(ks.highestPriorityTypeId());
       }
@@ -226,6 +230,9 @@ class TORCH_API OperatorEntry final {
   std::vector<at::Tag> tags_;
   std::array<KernelFunction, c10::num_runtime_entries> dispatchTable_;
   DispatchKeyExtractor dispatchKeyExtractor_;
+  // Incremented on schema registration and deregistration so cached schema
+  // metadata (e.g. PyObject dispatch) can detect schema replacement or removal.
+  std::atomic<uint64_t> schema_generation_{0};
   // Pointer to the torch.ops.ns.op.overload object for speed
   c10::PyHandleCache py_cache_;
 

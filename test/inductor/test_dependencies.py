@@ -7,7 +7,12 @@ import sympy
 
 import torch
 from torch._inductor.codegen.cpp_utils import CppCSEVariable
-from torch._inductor.dependencies import MemoryDep
+from torch._inductor.dependencies import (
+    extract_read_writes,
+    MemoryDep,
+    ReadWrites,
+    without_deps,
+)
 from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import (
     Buffer,
@@ -19,17 +24,21 @@ from torch._inductor.ir import (
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import sympy_index_symbol
 from torch._inductor.virtualized import ops, V
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_CPU, HAS_GPU
+from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.inductor_utils import HAS_CPU
+from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.symbol import make_symbol, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
 
 
 class TestDependencies(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _create_buffer(self, name, shape, dtype=torch.float32):
         return Buffer(
             name=name,
-            layout=FixedLayout(torch.device(GPU_TYPE), dtype=dtype, size=shape),
+            layout=FixedLayout(torch.device("cpu"), dtype=dtype, size=shape),
         )
 
     def setUp(self):
@@ -68,7 +77,7 @@ class TestDependencies(InductorTestCase):
             )
 
         pointwise = Pointwise.create(
-            device=torch.device(GPU_TYPE),
+            device=torch.device("cpu"),
             dtype=torch.int32,
             inner_fn=inner_fn,
             ranges=[1024 * 4],
@@ -101,7 +110,7 @@ class TestDependencies(InductorTestCase):
             )
 
         pointwise = Pointwise.create(
-            device=torch.device(GPU_TYPE),
+            device=torch.device("cpu"),
             dtype=torch.int32,
             inner_fn=inner_fn,
             ranges=[1024 * 4],
@@ -184,6 +193,40 @@ class TestDependencies(InductorTestCase):
                 self.assertFalse(
                     MemoryDep("buf", index, (row, col), (3, 12)).is_non_overlapping()
                 )
+
+    def test_read_writes_free_symbols_include_index_exprs(self):
+        # s0 is only used as a value via ops.index_expr, not in any load or store
+        # address; it must still be reported as a symbol use.
+        s0 = make_symbol(SymT.SIZE, 0, integer=True, positive=True)
+        buf = self._create_buffer("buf", (8,), torch.int64)
+
+        def fn(index):
+            value = ops.index_expr(index[0] + s0, torch.int64)
+            ops.store(buf.get_name(), index[0], value)
+
+        read_writes = extract_read_writes(fn, [sympy.Integer(8)])
+        self.assertIn(s0, read_writes.get_free_symbol_uses())
+
+    def test_merge_read_writes(self):
+        x = sympy_index_symbol("x")
+        deps = [
+            MemoryDep(name, index, (x,), (4,))
+            for name in ("a", "b", "c")
+            for index in (x, x + 1, 2 * x)
+        ]
+        sets = [OrderedSet(deps[i::step]) for step in (1, 2, 3, 4) for i in range(step)]
+        sets.append(OrderedSet())
+        for reads, writes in itertools.product(sets, repeat=2):
+            expected = [dep for dep in reads if dep not in writes]
+            self.assertEqual(list(without_deps(reads, writes)), expected)
+
+        # A foreach kernel takes in its consumers one at a time.
+        pairs = itertools.pairwise(sets)
+        parts = [ReadWrites(r - w, w, OrderedSet()) for r, w in pairs]
+        merged = parts[0]
+        for part in parts[1:]:
+            merged = ReadWrites.merge_list([merged, part])
+        self.assertEqual(merged, ReadWrites.merge_list(parts))
 
     def test_get_offset(self):
         x = sympy_index_symbol("x")
@@ -306,5 +349,5 @@ class TestDependencies(InductorTestCase):
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
-    if HAS_CPU and HAS_GPU:
+    if HAS_CPU:
         run_tests("sympy")
