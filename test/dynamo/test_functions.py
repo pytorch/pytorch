@@ -58,6 +58,12 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.triton_utils import *  # noqa: F403
 
 
+try:
+    from .utils import make_test
+except ImportError:
+    from utils import make_test
+
+
 T = TypeVar("T")
 
 d = torch.ones(10, 10)
@@ -113,23 +119,6 @@ def update_global_ctx(x):
 def func_with_default(a, b, some_default_arg=True):
     if some_default_arg:
         return a - b
-
-
-def make_test(fn=None, expected_frame_count=1):
-    if fn is None:
-        return lambda fn: make_test(fn, expected_frame_count=expected_frame_count)
-
-    nargs = len(inspect.signature(fn).parameters)
-
-    def test_fn(self):
-        return torch._dynamo.testing.standard_test(
-            self,
-            fn=fn,
-            nargs=nargs,
-            expected_frame_count=expected_frame_count,
-        )
-
-    return test_fn
 
 
 class MyCls:
