@@ -993,26 +993,76 @@ DEFAULT_NATIVE_FUNCTION, _ = NativeFunction.from_yaml(
 
 class TestEmitFastPath(unittest.TestCase):
     def test_emit_fast_path_add_and_view(self) -> None:
-        loc = Location(__file__, 1)
+        loc, gpf = Location(__file__, 1), gen_python_functions
 
         def pair(func: str, m: bool) -> PythonSignatureNativeFunctionPair:
             f, _ = NativeFunction.from_yaml({"func": func}, loc=loc, valid_tags=set())
             return PythonSignatureNativeFunctionPair(signature(f, method=m), f)
 
-        s_base = "add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor"
-        s_out = "add.out(Tensor self, Tensor other, *, Scalar alpha=1, Tensor(a!) out) -> Tensor(a!)"
-        g_add = PythonSignatureGroup.from_pairs(pair(s_base, False), pair(s_out, False))
-        code = gen_python_functions.emit_fast_path([g_add], {}, method=False)
-        self.assertIn("can_use_fast_path(nullptr)", code)
-        self.assertIn("TensorArg, torch::fast_parse::TensorArg", code)
-        self.assertIn("kw_out", code)
-        self.assertIn("!_fk1.defined()", code)
-
-        s_view = "view(Tensor(a) self, SymInt[] size) -> Tensor(a)"
-        g_view = PythonSignatureGroup.from_pairs(pair(s_view, True), None)
-        vcode = gen_python_functions.emit_fast_path([g_view], {}, method=True)
+        s0 = "add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor"
+        s1 = "add.out(Tensor self, Tensor other, *, Scalar alpha=1, Tensor(a!) out) -> Tensor(a!)"
+        g_add = PythonSignatureGroup.from_pairs(pair(s0, False), pair(s1, False))
+        code = gpf.emit_fast_path([g_add], {}, method=False)
+        for s in (
+            "can_use_fast_path(nullptr)",
+            "TensorArg, torch::fast_parse::TensorArg",
+            "kw_out",
+            "!_fk1.defined()",
+        ):
+            self.assertIn(s, code)
+        sv = "view(Tensor(a) self, SymInt[] size) -> Tensor(a)"
+        vcode = gpf.emit_fast_path(
+            [PythonSignatureGroup.from_pairs(pair(sv, True), None)], {}, method=True
+        )
         self.assertIn("can_use_fast_path(self_)", vcode)
         self.assertIn("try_parse_varargs_ints<c10::SymInt>", vcode)
+
+    def test_emit_fast_path_all_native_functions_disjoint(self) -> None:
+        from pathlib import Path
+
+        from torchgen.gen import parse_native_yaml
+        from torchgen.model import BaseTy, BaseType, ListType, Variant
+
+        gpf = gen_python_functions
+        nat = Path(__file__).resolve().parents[2] / "aten/src/ATen/native"
+        fns = parse_native_yaml(
+            str(nat / "native_functions.yaml"), str(nat / "tags.yaml")
+        )
+        t_dt = BaseType(BaseTy.ScalarType)
+        int_tys = (BaseType(BaseTy.SymInt), BaseType(BaseTy.int))
+        emitted = 0
+        for m, v in ((False, Variant.function), (True, Variant.method)):
+            by_name: dict[str, list[PythonSignatureNativeFunctionPair]] = defaultdict(
+                list
+            )
+            for f in fns.native_functions:
+                if gpf.should_generate_py_binding(f) and v in f.variants:
+                    ps = signature(f, method=m)
+                    by_name[ps.name].append(PythonSignatureNativeFunctionPair(ps, f))
+            for name, pairs in by_name.items():
+                groups = gpf.group_overloads(pairs)
+                code = gpf.emit_fast_path(groups, {}, method=m)
+                if not code:
+                    continue
+                emitted += 1
+                active = [g for g in groups if not g.signature.deprecated]
+                for idx, g in enumerate(active[1:], 1):
+                    br = gpf._try_emit_fast_path_branch(g, method=m, symint=True)
+                    if not br or br not in code:
+                        continue
+                    ta = g.signature.input_args
+                    ok = (
+                        len(ta) == 1
+                        and isinstance(ta[0].type, ListType)
+                        and ta[0].type.elem in int_tys
+                    )
+                    ok = ok and all(
+                        len(e.signature.input_args) == 1
+                        and e.signature.input_args[0].type == t_dt
+                        for e in active[:idx]
+                    )
+                    self.assertTrue(ok, f"{name}({m=}): {g.signature.signature_str()}")
+        self.assertGreater(emitted, 1000)
 
 
 if __name__ == "__main__":

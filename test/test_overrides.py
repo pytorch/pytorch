@@ -1026,7 +1026,6 @@ class TestTorchFunctionOverride(TestCase):
     def test_fast_path_parameter_subclass(self):
         p = torch.nn.Parameter(torch.ones(3))
         self.assertEqual(torch.add(p, p), torch.full((3,), 2.0))
-
         seen = []
 
         class ParamSub(torch.nn.Parameter):
@@ -2181,16 +2180,13 @@ class TestTorchFunctionRedispatch(TestCase):
                 mode_seen.append(func.__name__)
                 return func(*args, **(kwargs or {}))
 
-        a = torch.arange(3, dtype=torch.float32)
-        b = torch.ones(3, dtype=torch.float32)
+        a, b = torch.arange(3, dtype=torch.float32), torch.ones(3, dtype=torch.float32)
         # Outside Mode: directly exercises can_use_fast_path's !peek_skip_next() guard.
-        r0 = torch.overrides.redispatch_function(torch.add, (), (a, b), {})
-        self.assertEqual(r0, a + b)
+        self.assertEqual(torch.overrides.redispatch_function(torch.add, (), (a, b), {}), a + b)
         with Mode():
             r1 = torch.add(a, b)
             r2 = torch.overrides.redispatch_function(torch.add, (), (a, b), {})
-        self.assertEqual(r1, a + b)
-        self.assertEqual(r2, a + b)
+        self.assertEqual((r1, r2), (a + b, a + b))
         self.assertEqual(mode_seen, ["add"])
 
     def test_simple(self):

@@ -3,6 +3,7 @@
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/Layout.h>
 #include <torch/csrc/MemoryFormat.h>
+#include <torch/csrc/Size.h>
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/invalid_arguments.h>
@@ -1726,7 +1727,8 @@ bool FunctionSignature::parse_impl(
       (params[0].type_ == ParameterType::INT_LIST ||
        params[0].type_ == ParameterType::SYM_INT_LIST) &&
       !(nargs == 1 &&
-        (PyTuple_CheckExact(pos_args[0]) || PyList_CheckExact(pos_args[0])))) {
+        (PyTuple_CheckExact(pos_args[0]) || PyList_CheckExact(pos_args[0]) ||
+         THPSize_Check(pos_args[0])))) {
     allow_varargs_intlist = is_int_or_symint_slice(
         pos_args, nargs, /*failed_item=*/nullptr, &overloaded_args);
   }
