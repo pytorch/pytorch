@@ -257,7 +257,7 @@ class NbIntTests(TestCase):
 
     def test_user_defined_instancemethod_int(self):
         # __int__ as a PyInstanceMethod (the type pybind11 emits for
-        # C-defined dunders, e.g. py::enum_ members). resolve_type_attr
+        # C-defined dunders, e.g. py::enum_ members). _resolve_descriptor_get
         # must not route this back through nb_int_impl (infinite recursion).
         def _to_int(self):
             return 0

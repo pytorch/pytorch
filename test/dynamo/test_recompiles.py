@@ -1129,7 +1129,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
     @parametrize("mutation", ("code", "rebind"))
     def test_nn_module_method_mutation_recompiles(self, mutation, method):
         # forward is short-circuited past _call_impl, a user __call__ is inlined
-        # directly, and helper goes through resolve_type_attr; all must guard
+        # directly, and helper goes through _resolve_descriptor_get; all must guard
         # the class function's __code__.
         def two(self, x):
             return x * 2.0
