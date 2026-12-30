@@ -71,6 +71,7 @@ from trymerge import (
     _AUTHORIZED_WITHOUT_GREENLIGHT,
     _find_non_matching_files,
     _revlist_to_prs,
+    add_workflow_conclusions,
     can_skip_internal_checks,
     categorize_checks,
     check_greenlight_reviewed_head_sha,
@@ -84,6 +85,7 @@ from trymerge import (
     ensure_mergeable_labels,
     find_matching_merge_rule,
     format_failure_comment,
+    get_check_run_name_prefix,
     get_classifications,
     get_docker_build_checks,
     get_drci_classifications,
@@ -128,6 +130,7 @@ from trymerge import (
     validate_revert,
     waited_note,
     with_waiting_reasons,
+    WORKFLOW_PATH_TO_NAME,
 )
 
 
@@ -2224,6 +2227,163 @@ class TestDockerCiGates(TestCase):
             skip_all_rule_checks=True,
             ghstack_prs=ghstack_prs,
         )
+
+
+class TestPathNamedWorkflows(TestCase):
+    """GitHub can report a workflow by its file path instead of its `name:`."""
+
+    LINT_PATH = ".github/workflows/lint.yml"
+    BC_LINT_PATH = ".github/workflows/lint-bc.yml"
+    GREENLIGHT_PATH = ".github/workflows/greenlight-config-check.yml"
+
+    def _suite(
+        self,
+        workflow: str,
+        jobs: dict[str, str | None],
+        *,
+        conclusion: str | None = "SUCCESS",
+        run_id: int = 1,
+        workflow_id: int = 1,
+    ) -> dict[str, Any]:
+        return {
+            "node": {
+                "workflowRun": {
+                    "databaseId": run_id,
+                    "url": f"https://github.com/pytorch/pytorch/actions/runs/{run_id}",
+                    "workflow": {"name": workflow, "databaseId": workflow_id},
+                },
+                "conclusion": conclusion,
+                "checkRuns": {
+                    "nodes": [
+                        {
+                            "name": name,
+                            "detailsUrl": "",
+                            "conclusion": status,
+                            "databaseId": run_id * 100 + i,
+                            "title": None,
+                            "summary": None,
+                        }
+                        for i, (name, status) in enumerate(jobs.items())
+                    ],
+                    "pageInfo": {"hasNextPage": False},
+                },
+            }
+        }
+
+    def _checks(self, *suites: dict[str, Any]) -> dict[str, JobCheckState]:
+        return add_workflow_conclusions(
+            {"edges": list(suites), "pageInfo": {"hasNextPage": False}},
+            mock.Mock(side_effect=AssertionError),
+            mock.Mock(side_effect=AssertionError),
+        )
+
+    def _statuses(self, *suites: dict[str, Any]) -> dict[str, str | None]:
+        return {name: check.status for name, check in self._checks(*suites).items()}
+
+    def _find_rule(self, required: list[str], *suites: dict[str, Any]) -> MergeRule:
+        rule = MergeRule("rule", ["*"], [], required)
+        pr = mock.MagicMock(spec=GitHubPR)
+        pr.org, pr.project, pr.pr_num = "pytorch", "pytorch", 1
+        pr.get_changed_files.return_value = ["torch/foo.py"]
+        pr.get_approved_by.return_value = ["user"]
+        pr.last_commit_sha.return_value = "sha"
+        pr.has_internal_changes.return_value = False
+        pr.get_checkrun_conclusions.return_value = self._checks(*suites)
+        with (
+            mock.patch("trymerge.read_merge_rules", return_value=[rule]),
+            mock.patch("trymerge.get_drci_classifications", return_value={}),
+        ):
+            return find_matching_merge_rule(pr)[0]
+
+    def test_gating_paths_get_their_display_name(self) -> None:
+        for path, name in WORKFLOW_PATH_TO_NAME.items():
+            for reported in (path, name):
+                with self.subTest(reported=reported):
+                    self.assertEqual(
+                        self._statuses(self._suite(reported, {"job": "SUCCESS"})),
+                        {f"{name} / job": "SUCCESS"},
+                    )
+
+    def test_other_names_are_unchanged(self) -> None:
+        for name in ("BC Lint", self.BC_LINT_PATH, ".github/workflows/trunk.yml"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    get_check_run_name_prefix({"workflow": {"name": name}}),
+                    f"{name} / ",
+                )
+        self.assertEqual(get_check_run_name_prefix(None), "")
+
+    def test_startup_failure_without_jobs(self) -> None:
+        self.assertEqual(
+            self._statuses(
+                self._suite(self.LINT_PATH, {}, conclusion="STARTUP_FAILURE")
+            ),
+            {"Lint": "STARTUP_FAILURE"},
+        )
+
+    def test_latest_run_wins_in_any_order(self) -> None:
+        older = self._suite("Lint", {"job": "SUCCESS"}, run_id=1)
+        cases: list[
+            tuple[str, dict[str, str | None], str | None, dict[str, str | None]]
+        ] = [
+            ("failure", {"job": "FAILURE"}, "FAILURE", {"Lint / job": "FAILURE"}),
+            ("pending", {"job": None}, None, {"Lint / job": None}),
+            ("no jobs", {}, "STARTUP_FAILURE", {"Lint": "STARTUP_FAILURE"}),
+        ]
+        for name, jobs, conclusion, expected in cases:
+            newer = self._suite(self.LINT_PATH, jobs, conclusion=conclusion, run_id=2)
+            for suites in ((older, newer), (newer, older)):
+                with self.subTest(name, newer_first=suites[0] is newer):
+                    self.assertEqual(self._statuses(*suites), expected)
+
+    def test_suites_of_one_run_are_merged(self) -> None:
+        self.assertEqual(
+            self._statuses(
+                self._suite("Lint", {"a": "SUCCESS"}),
+                self._suite("Lint", {"b": "FAILURE"}),
+            ),
+            {"Lint / a": "SUCCESS", "Lint / b": "FAILURE"},
+        )
+
+    def test_mandatory_lint_passes(self) -> None:
+        self._find_rule(["Lint"], self._suite(self.LINT_PATH, {"job": "SUCCESS"}))
+
+    def test_mandatory_lint_failure_still_blocks(self) -> None:
+        with self.assertRaisesRegex(MergeRuleFailedError, "Lint / job"):
+            self._find_rule(
+                ["Lint"],
+                self._suite(self.LINT_PATH, {"job": "FAILURE"}, conclusion="FAILURE"),
+            )
+
+    def test_bc_lint_does_not_stand_in_for_lint(self) -> None:
+        with self.assertRaises(MandatoryChecksMissingError):
+            self._find_rule(
+                ["Lint"], self._suite(self.BC_LINT_PATH, {"job": "SUCCESS"})
+            )
+
+    def test_mandatory_greenlight_jobs_pass(self) -> None:
+        self._find_rule(
+            [
+                "greenlight-config-check / check",
+                "greenlight-config-check / get-label-type",
+            ],
+            self._suite(
+                self.GREENLIGHT_PATH, {"check": "SUCCESS", "get-label-type": "SUCCESS"}
+            ),
+        )
+
+    def test_cancelled_job_matches_its_drci_failure(self) -> None:
+        checks = self._checks(
+            self._suite(
+                ".github/workflows/pull.yml",
+                {"job": "CANCELLED"},
+                conclusion="CANCELLED",
+            )
+        )
+        drci = {"FAILED": [{"id": 999, "name": "pull / job"}]}
+        with mock.patch("trymerge.get_drci_classifications", return_value=drci):
+            classified = get_classifications(1, "pytorch", checks, None)
+        self.assertIsNone(classified["pull / job"].classification)
 
 
 @mock.patch("trymerge.gh_graphql", side_effect=mocked_gh_graphql)
