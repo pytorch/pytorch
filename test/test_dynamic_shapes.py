@@ -2,10 +2,12 @@
 # ruff: noqa: F841
 import contextlib
 import copy
+import functools
 import itertools
 import math
 import operator
 import unittest
+import weakref
 from unittest import mock
 
 import numpy as np
@@ -28,6 +30,7 @@ from torch.fx.experimental._size_hinting import consistent_hints, ConsistentHint
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.sym_node import method_to_operator, SymNode, to_node
 from torch.fx.experimental.symbolic_shapes import (
+    _axiom_free_symbols,
     _constrain_range_for_size,
     _iterate_exprs,
     canonicalize_bool_expr,
@@ -48,6 +51,7 @@ from torch.fx.experimental.symbolic_shapes import (
     StatelessSymbolicContext,
     statically_known_false,
     statically_known_true,
+    sym_or,
     SYMPY_INTERP,
 )
 from torch.testing._internal.common_device_type import (
@@ -1997,6 +2001,36 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
         if not a0:
             raise AssertionError("expected a0 to be truthy")
         self.assertEqual(len(shape_env.guards), 0)
+
+    def test_symint_proxy_in_size(self):
+        sym = ShapeEnv().create_unbacked_symint()
+        proxy = weakref.proxy(sym)
+        size = torch.Size([proxy, 3])
+        self.assertIs(size[0], proxy)
+        self.assertEqual(repr(size), f"torch.Size([{sym}, 3])")
+
+    @parametrize(
+        "make_sym",
+        [
+            ShapeEnv.create_unbacked_symint,
+            ShapeEnv.create_unbacked_symfloat,
+            ShapeEnv.create_unbacked_symbool,
+        ],
+        name_fn=lambda fn: fn.__name__,
+    )
+    def test_symbolic_scalar_proxy(self, make_sym):
+        class CaptureAlpha(TorchDispatchMode):
+            alpha: SymInt | SymFloat | SymBool
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.alpha = kwargs["alpha"]
+                return args[0]
+
+        sym = make_sym(ShapeEnv())
+        x = torch.ones(1)
+        with CaptureAlpha() as mode:
+            torch.add(x, x, alpha=weakref.proxy(sym))
+        self.assertIs(mode.alpha.node, sym.node)
 
     def test_symint_as_scalar(self):
         shape_env = ShapeEnv()
@@ -4181,6 +4215,29 @@ class TestGuardsExpressions(TestCase):
 
     hw_classification = HardwareClassification.GENERIC
 
+    def test_skipped_guards_are_only_formatted_for_the_log(self):
+        from torch._dynamo.source import LocalSource
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        shape_env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=shape_env)
+        x = mode.from_tensor(torch.randn(4, 3), static_shapes=True)
+
+        def produce():
+            refs = []
+
+            def source_ref(source):
+                refs.append(source)
+                return source.name
+
+            guards = shape_env.produce_guards([x], [LocalSource("x")], source_ref)
+            return guards, len(refs)
+
+        self.assertEqual(produce(), ([], 0))
+        with self.assertLogs("torch.fx.experimental.symbolic_shapes", "DEBUG") as logs:
+            self.assertEqual(produce(), ([], 5))
+        self.assertIn("Skipping guard L['x'].size()[0] == 4", "\n".join(logs.output))
+
     def test_guards_gt_lt(self):
         shape_env = ShapeEnv()
         s0 = create_symint(shape_env, 6)
@@ -4201,6 +4258,54 @@ class TestGuardsExpressions(TestCase):
         self.assertFalse(
             shape_env.evaluate_guards_expression(guards, [guarding_hint_or_throw(s2)])
         )
+
+    def test_guards_or_precedence(self):
+        shape_env = ShapeEnv()
+        a = create_symint(shape_env, 120, duck=False)
+        b = create_symint(shape_env, 5, duck=False)
+
+        guard_bool(a == 120)
+        guard_bool(sym_or(b == 1, b == 5))
+
+        guards = shape_env.produce_guards_expression([a, b])
+        self.assertTrue(shape_env.evaluate_guards_expression(guards, [120, 5]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [70, 5]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [120, 1]))
+
+    def test_guards_trailing_or_precedence(self):
+        shape_env = ShapeEnv()
+        a = create_symint(shape_env, 10, duck=False)
+        b = create_symint(shape_env, 3, duck=False)
+        c = create_symint(shape_env, 4, duck=False)
+
+        guard_bool(a == 10)
+        guard_bool(sym_or(b != 5, c != 6))
+
+        guards = shape_env.produce_guards_expression([a, b, c])
+        self.assertIn("(L['t1'] != 5 or L['t2'] != 6)", guards)
+        self.assertTrue(shape_env.evaluate_guards_expression(guards, [10, 3, 4]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [99, 3, 4]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [10, 5, 6]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [10, 3, 1]))
+
+    def test_guards_single_or_and_only_no_redundant_parens(self):
+        shape_env = ShapeEnv()
+        a = create_symint(shape_env, 5, duck=False)
+        with mock.patch.object(
+            shape_env,
+            "produce_guards",
+            return_value=["L['t0'] == 1 or L['t0'] == 5"],
+        ):
+            guards_single = shape_env.produce_guards_expression([a])
+        self.assertEqual(guards_single, "L['t0'] == 1 or L['t0'] == 5")
+
+        with mock.patch.object(
+            shape_env,
+            "produce_guards",
+            return_value=["L['t0'] > 5", "L['t0'] < 7"],
+        ):
+            guards_and = shape_env.produce_guards_expression([a])
+        self.assertEqual(guards_and, "L['t0'] > 5 and L['t0'] < 7")
 
     def test_guards_float_print(self):
         shape_env = ShapeEnv()
@@ -4765,6 +4870,26 @@ class TestUnbacked(TestCase):
 
         # empty dict
         self.assertEqual(list(_iterate_exprs({})), [])
+
+    def test_maybe_as_int_after_learning_the_value(self):
+        shape_env = ShapeEnv()
+        u0, u1 = (shape_env.create_unbacked_symint() for _ in range(2))
+        total = u0 + u1
+        for s in (u0, u1, total):
+            self.assertIsNone(s.node.maybe_as_int())
+        torch._check(u0 == 3)
+        self.assertEqual(u0.node.maybe_as_int(), 3)
+        self.assertIsNone(total.node.maybe_as_int())
+        torch._check(u1 == 4)
+        self.assertEqual(total.node.maybe_as_int(), 7)
+
+    def test_iterate_exprs_sequence(self):
+        a, b = sympy.symbols("a b")
+        nested = [1, a, (2, b, True), 2.5, None, "s", torch.Size([3, 4]), [a + b, 0]]
+        self.assertEqual(list(_iterate_exprs(nested)), [a, b, a + b])
+        self.assertEqual(list(_iterate_exprs((3, 4))), [])
+        with self.assertRaisesRegex(AssertionError, "cannot extract sympy expressions"):
+            list(_iterate_exprs([1, object()]))
 
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
@@ -7924,6 +8049,18 @@ instantiate_parametrized_tests(ShapeEnvReplacementCacheTest)
 
 class ShapeEnvAxiomCacheInvalidationTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_explicit_axioms_free_symbols_computed_once(self):
+        shape_env = ShapeEnv()
+        a, b, c = (create_symint(shape_env, v, duck=False).node.expr for v in (8, 5, 9))
+        axioms = (sympy.Ge(a, b), sympy.Ge(c, b))
+        evaluate = functools.partial(shape_env._maybe_evaluate_static, axioms=axioms)
+        _axiom_free_symbols.cache_clear()
+        self.assertEqual(evaluate(sympy.Ge(a, b)), sympy.true)
+        self.assertEqual(evaluate(sympy.Ge(c, b)), sympy.true)
+        self.assertIsNone(evaluate(sympy.Ge(a, c)))
+        info = _axiom_free_symbols.cache_info()
+        self.assertEqual((info.misses, info.hits), (2, 4))
 
     def test_explicit_axioms_preserve_pending_floor_div_resimplification(self):
         for axioms in ((), (sympy.true,)):

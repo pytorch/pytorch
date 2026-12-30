@@ -13,8 +13,8 @@ tree, so a submodule would pull ~100k files the build never compiles.
 
 ## Version
 
-- Perfetto **v60.0** (`canary` branch, `PERFETTO_VERSION_STRING() == "v60.0-c89e7fd16"`,
-  upstream commit `c89e7fd166599eb98b9b568a06197b3f2a9d648d`).
+- Perfetto **v60.0** (`PERFETTO_VERSION_STRING() == "v60.0-94182a3dc"`,
+  upstream commit `94182a3dcb832f85f16f14f5788e9e93e4b5425e`).
 
 ## Updating
 
