@@ -8,7 +8,6 @@
 // GCC has __builtin_mul_overflow from before it supported __has_builtin
 #ifdef _MSC_VER
 #define C10_HAS_BUILTIN_OVERFLOW() (0)
-#include <c10/util/llvmMathExtras.h>
 #include <intrin.h>
 #else
 #define C10_HAS_BUILTIN_OVERFLOW() (1)
@@ -67,9 +66,12 @@ C10_ALWAYS_INLINE bool mul_overflows(T a, T b, T* out) {
     // For unsigned types, use leading zeros approach
     // This test isn't exact, but avoids doing integer division
     *out = a * b;
-    constexpr size_t bits = sizeof(T) * 8;
-    return (c10::llvm::countLeadingZeros(a) + c10::llvm::countLeadingZeros(b)) <
-        bits;
+    // std::countl_zero needs C++20, but this header must build as C++17
+    constexpr unsigned long bits = sizeof(T) * 8;
+    unsigned long msb_a = 0;
+    unsigned long msb_b = 0;
+    return _BitScanReverse64(&msb_a, a) && _BitScanReverse64(&msb_b, b) &&
+        msb_a + msb_b > bits - 2;
   }
 #endif
 }
