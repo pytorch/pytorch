@@ -1883,6 +1883,11 @@ class DispatchCacheInfo:
     size: int
 
 
+# Returned by FakeTensorMode._constant_prop_constant_inputs when the outputs of
+# an op cannot all be constants; None is a valid output.
+_NO_CONSTANT_OUTPUT = object()
+
+
 # We keep one instantiation of `fake_tensor_converter` active
 # for the duration of `with FakeTensorMode()`.
 # This allows accurate storage aliasing across invocation of
@@ -3048,24 +3053,11 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
             and not flat_arg_fake_tensors
             and not device_conversion_skip_const_prop
         ):
-            if not all(t.constant is not None for t in flat_arg_fake_tensors):
-                raise AssertionError(
-                    f"{func} should not have fake inputs without constants"
-                )
-            const_flat_args = [
-                a.constant if self.is_our_fake(a) else a for a in flat_args
-            ]
-            const_args, const_kwargs = pytree.tree_unflatten(const_flat_args, args_spec)
-            out = func(*const_args, **const_kwargs)
-            if type(out) is Tensor and self.may_turn_const(out):
-                # NB: not in_kernel_invocation_manager because we're doing real
-                # compute here
-                # NB: no_dispatch() here is VERY DANGEROUS (like, segfault
-                # dangerous) if this is actually a wrapper subclass tensor,
-                # therefore the exact type test above
-                with no_dispatch():
-                    out = out.clone()
-                return converter.from_real_tensor(self, out, make_constant=True)
+            out = self._constant_prop_without_fake_inputs(
+                func, flat_args, args_spec, flat_arg_fake_tensors
+            )
+            if out is not None:
+                return out
 
         # if we are in the dispatch mode, we will enter this function even if the inputs
         # are not FakeTensors. For now, throw if any non-Fake Tensor inputs
@@ -3116,31 +3108,9 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
             and not avoiding_device_init
             and func is not aten._nested_tensor_from_tensor_list.default
         ):
-            const_flat_args = [
-                a.constant if self.is_our_fake(a) else a for a in flat_args
-            ]
-            const_args, const_kwargs = pytree.tree_unflatten(const_flat_args, args_spec)
-
-            # NB: not in_kernel_invocation_manager(self) as we want to do REAL
-            # compute
-            with no_dispatch():
-                out = func(*const_args, **const_kwargs)
-
-            flat_out = pytree.tree_leaves(out)
-            flat_out_tensors = [t for t in flat_out if isinstance(t, Tensor)]
-            all_constant = all(self.may_turn_const(t) for t in flat_out_tensors)
-
-            if all_constant:
-                return pytree.tree_map_only(
-                    Tensor,
-                    lambda t: converter.from_real_tensor(self, t, make_constant=True),
-                    out,
-                )
-
-            # we weren't able to turn outputs to constants,
-            # so invalidate all constants that might be aliases of the outputs
-            for ten in flat_out_tensors:
-                converter.invalidate_constant_aliases(ten)
+            out = self._constant_prop_constant_inputs(func, flat_args, args_spec)
+            if out is not _NO_CONSTANT_OUTPUT:
+                return out
 
         # we are falling through to running non constant tensors, any input constant that
         # is written to must be invalidated
@@ -3171,6 +3141,67 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
             flat_arg_fake_tensors,
             has_symbolic_sizes,
         )
+
+    # Runs func for real if it has no fake tensor inputs, and returns the output
+    # as a constant FakeTensor, or None if it cannot be one.
+    def _constant_prop_without_fake_inputs(
+        self,
+        func: OpOverload,
+        flat_args: list[object],
+        args_spec: TreeSpec,
+        flat_arg_fake_tensors: list[FakeTensor],
+    ) -> FakeTensor | None:
+        converter = self.fake_tensor_converter
+        if not all(t.constant is not None for t in flat_arg_fake_tensors):
+            raise AssertionError(
+                f"{func} should not have fake inputs without constants"
+            )
+        const_flat_args = [a.constant if self.is_our_fake(a) else a for a in flat_args]
+        const_args, const_kwargs = pytree.tree_unflatten(const_flat_args, args_spec)
+        out = func(*const_args, **const_kwargs)
+        if type(out) is Tensor and self.may_turn_const(out):
+            # NB: not in_kernel_invocation_manager because we're doing real
+            # compute here
+            # NB: no_dispatch() here is VERY DANGEROUS (like, segfault
+            # dangerous) if this is actually a wrapper subclass tensor,
+            # therefore the exact type test above
+            with no_dispatch():
+                out = out.clone()
+            return converter.from_real_tensor(self, out, make_constant=True)
+        return None
+
+    # Runs func for real on the constants of its fake tensor inputs, and returns
+    # its outputs as constant FakeTensors. If they cannot all be constants,
+    # invalidates the constants that may alias them and returns
+    # _NO_CONSTANT_OUTPUT.
+    def _constant_prop_constant_inputs(
+        self, func: OpOverload, flat_args: list[object], args_spec: TreeSpec
+    ) -> PyTree:
+        converter = self.fake_tensor_converter
+        const_flat_args = [a.constant if self.is_our_fake(a) else a for a in flat_args]
+        const_args, const_kwargs = pytree.tree_unflatten(const_flat_args, args_spec)
+
+        # NB: not in_kernel_invocation_manager(self) as we want to do REAL
+        # compute
+        with no_dispatch():
+            out = func(*const_args, **const_kwargs)
+
+        flat_out = pytree.tree_leaves(out)
+        flat_out_tensors = [t for t in flat_out if isinstance(t, Tensor)]
+        all_constant = all(self.may_turn_const(t) for t in flat_out_tensors)
+
+        if all_constant:
+            return pytree.tree_map_only(
+                Tensor,
+                lambda t: converter.from_real_tensor(self, t, make_constant=True),
+                out,
+            )
+
+        # we weren't able to turn outputs to constants,
+        # so invalidate all constants that might be aliases of the outputs
+        for ten in flat_out_tensors:
+            converter.invalidate_constant_aliases(ten)
+        return _NO_CONSTANT_OUTPUT
 
     def _dispatch_impl_after_validation(
         self: Any,
