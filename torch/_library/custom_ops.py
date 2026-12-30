@@ -2,12 +2,13 @@
 import collections
 import inspect
 import logging
+import operator
 import threading
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
-from typing import Any, overload, TypeAlias, Union
+from typing import Any, overload, TYPE_CHECKING, TypeAlias, Union
 
 import torch
 from torch import _C, _ops, Tensor
@@ -254,11 +255,11 @@ def custom_op(
             schema_str = _resolve_opaque_type_names_in_schema(schema)
 
         namespace, opname = name.split("::")
-        result = CustomOpDef(namespace, opname, schema_str, fn, normalized_tags)
+        cpp_schema = _C.parse_schema(opname + schema_str)
         if schema is not None:
             # Check that schema's alias annotations match those of `mutates_args`.
             expected = set()
-            for arg in result._opoverload._schema.arguments:
+            for arg in cpp_schema.arguments:
                 if arg.alias_info is not None and arg.alias_info.is_write:
                     expected.add(arg.name)
             if expected != set(mutates_args):
@@ -268,18 +269,37 @@ def custom_op(
                     f"which is different from what was provided to us in `mutates_args`. "
                     f"Please make these consistent."
                 )
-        result.register_kernel(device_types)(fn)
-        # The op's own kernel, not one the module running custom_op overrides it with.
-        if isinstance(module := getattr(fn, "__module__", None), str):
-            result._backend_fn_callers = dict.fromkeys(
-                result._backend_fn_callers, module
-            )
-        result._opoverload._enable_pyobj_dispatch(True)
+        opdef_cls = (
+            _TorchBindCustomOpDef
+            if _ops._has_script_object_arg(cpp_schema)
+            else CustomOpDef
+        )
+        result = opdef_cls(namespace, opname, schema_str, fn, normalized_tags)
+        try:
+            result.register_kernel(device_types)(fn)
+            # The op's own kernel, not one the module running custom_op overrides it with.
+            if isinstance(module := getattr(fn, "__module__", None), str):
+                result._backend_fn_callers = dict.fromkeys(
+                    result._backend_fn_callers, module
+                )
+            result._opoverload._enable_pyobj_dispatch(True)
+        except Exception:
+            result._rollback_registration()
+            raise
         return result
 
     if fn is None:
         return inner
     return inner(fn)
+
+
+_CUSTOM_OP_DEF_SIGNATURE = inspect.Signature(
+    [
+        inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL),
+        inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD),
+    ]
+)
+_CUSTOM_OP_DEF_CALL = property(operator.attrgetter("_opoverload._op"))
 
 
 class CustomOpDef:
@@ -307,6 +327,11 @@ class CustomOpDef:
         self._tags = _normalize_tags(tags)
 
         self._init_fn = fn
+        # Without PyObject dispatch, _opoverload._op is a pybind11 builtin with
+        # no __text_signature__, so inspect.signature(op) raises ValueError.
+        # Keep this on the instance so inspect.signature(CustomOpDef) still
+        # reflects __init__.
+        self.__signature__ = _CUSTOM_OP_DEF_SIGNATURE
         # Runs instead of a kernel disabled with set_kernel_enabled. The lambda
         # keeps _disable_dynamo from unwrapping fn or setting attributes on it.
         self._init_fn_without_dynamo: Callable[..., object] = torch._disable_dynamo(
@@ -329,11 +354,45 @@ class CustomOpDef:
         self._is_out = False
         self._out_kwarg_names: tuple[str, ...] = ()
 
+        schema_str = self._name + self._schema
+        cpp_schema = _C.parse_schema(schema_str)
+        self._validate_schema(cpp_schema, schema_str)
         self._lib = get_library_allowing_overwrite(self._namespace, self._name)
-        self._register_to_dispatcher(self._tags)
+        try:
+            self._register_to_dispatcher(schema_str, self._tags)
+        except Exception:
+            self._rollback_registration()
+            raise
         self._disabled_kernel: set = set()
         self._used_triton_kernels: list[Any] = list()
         OPDEFS[self._qualname] = self
+        # Rebind any live CustomOpDefs previously created for this qualname so
+        # callers still holding them use the new OpOverload instead of one
+        # whose OperatorDef was destroyed by get_library_allowing_overwrite.
+        all_opdefs = _ALL_OPDEFS.setdefault(self._qualname, weakref.WeakSet())
+        for old in list(all_opdefs):
+            old._opoverload = self._opoverload
+            if (
+                type(old) is not type(self)
+                and type(old) in (CustomOpDef, _TorchBindCustomOpDef)
+                and type(self) in (CustomOpDef, _TorchBindCustomOpDef)
+            ):
+                old.__class__ = type(self)
+        all_opdefs.add(self)
+
+    def _rollback_registration(self) -> None:
+        self._lib._destroy()
+        if OPDEF_TO_LIB.get(self._qualname) is self._lib:
+            del OPDEF_TO_LIB[self._qualname]
+        OPDEFS.pop(self._qualname, None)
+        existing = _ALL_OPDEFS.get(self._qualname)
+        if existing is not None:
+            existing.discard(self)
+            destroyed = _DestroyedOpOverload(self._qualname)
+            for old in list(existing):
+                old._opoverload = destroyed  # type: ignore[assignment]
+            if not existing:
+                _ALL_OPDEFS.pop(self._qualname, None)
 
     @property
     def _qualname(self) -> str:
@@ -793,10 +852,7 @@ class CustomOpDef:
         self._backward_fn = backward
         self._setup_context_fn = setup_context
 
-    def _register_to_dispatcher(self, tags: Sequence[_C.Tag]) -> None:
-        schema_str = self._name + self._schema
-        cpp_schema = _C.parse_schema(schema_str)
-        self._validate_schema(cpp_schema, schema_str)
+    def _register_to_dispatcher(self, schema_str: str, tags: Sequence[_C.Tag]) -> None:
         self._define_dispatcher_op(schema_str, tags)
         self._is_inplace = utils.is_inplace(self._opoverload)
         self._is_out = utils.is_out(self._opoverload)
@@ -859,22 +915,23 @@ class CustomOpDef:
         if not (schema._is_view_op() or schema.is_mutable):
             return
 
+        if not schema._is_view_op():
+            # Bumps the version of each mutated argument, then redispatches
+            # past ADInplaceOrView, in C++.
+            self._lib.m.register_mutation_version_bump(self._name)  # type: ignore[union-attr]
+            return
+
         self._lib.m.register_ad_inplace_or_view_fallback(self._name)  # type: ignore[union-attr]
 
         if schema.is_mutable:
-            self._register_mutation_version_bump(schema)
+            self._register_view_mutation_version_bump(schema)
 
-    def _register_mutation_version_bump(self, schema: _C.FunctionSchema) -> None:
+    def _register_view_mutation_version_bump(self, schema: _C.FunctionSchema) -> None:
+        # For a mutable view op; see _register_adinplaceorview_dispatcher_impl.
         mutated_idxs, mutated_keys = utils.mutated_args_kwargs(schema)
-
-        is_view = schema._is_view_op()
-        if is_view:
-            original_kernel = torch._C._dispatch_get_computed_kernel_for_dispatch_key(
-                f"{self._lib.ns}::{self._name}", "ADInplaceOrView"
-            )
-        else:
-            op = self._opoverload
-            after_ADInplaceOrView_keyset = _C._after_ADInplaceOrView_keyset
+        original_kernel = torch._C._dispatch_get_computed_kernel_for_dispatch_key(
+            f"{self._lib.ns}::{self._name}", "ADInplaceOrView"
+        )
 
         def adinplaceorview_impl(keyset, *args, **kwargs):
             # The dispatcher normalizes non-keyword-only arguments into args.
@@ -885,12 +942,8 @@ class CustomOpDef:
             for key in mutated_keys:
                 if key in kwargs:
                     increment_version(kwargs[key])
-            if is_view:
-                # View ops need the C++ fallback for aliasing tracking
-                return original_kernel.call_boxed(keyset, *args, **kwargs)
-            # Non-view mutable ops: increment_version is sufficient,
-            # redispatch directly past ADInplaceOrView to the backend.
-            return op.redispatch(keyset & after_ADInplaceOrView_keyset, *args, **kwargs)
+            # View ops need the C++ fallback for aliasing tracking
+            return original_kernel.call_boxed(keyset, *args, **kwargs)
 
         with warnings.catch_warnings():
             warnings.filterwarnings(
@@ -942,8 +995,18 @@ class CustomOpDef:
 
         self._lib.impl(self._name, backend_select, "BackendSelect", with_keyset=True)
 
-    def __call__(self, *args, **kwargs):
-        return self._opoverload(*args, **kwargs)
+    if TYPE_CHECKING:
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+    else:
+        # Python looks up __call__ on the type. With a C getter, calling a
+        # CustomOpDef calls the OpOverload's _op (the PyObject dispatch fast
+        # path) with the caller's arguments, without a Python frame.
+        # OpOverload.__call__ only calls _op; TorchBindOpOverload's doesn't (see
+        # _TorchBindCustomOpDef). Dynamo traces the call as a call to the
+        # OpOverload (see UserDefinedObjectVariable.call_function).
+        __call__ = _CUSTOM_OP_DEF_CALL
 
     def register_vmap(
         self,
@@ -1117,6 +1180,26 @@ class CustomOpDef:
         return kernel
 
 
+class _DestroyedOpOverload:
+    def __init__(self, qualname: str) -> None:
+        self._qualname = qualname
+
+    def _op(self, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(
+            f"Operator '{self._qualname}' doesn't have a schema registered"
+        )
+
+    __call__ = _op
+
+
+class _TorchBindCustomOpDef(CustomOpDef):
+    # An op with a torchbind object argument has a TorchBindOpOverload, whose
+    # __call__ dispatches FakeScriptObject arguments in Python; the C++
+    # Dispatcher can't take them.
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._opoverload(*args, **kwargs)
+
+
 # TODO: Merge this function with torch.amp.autocast_mode._cast, and refactor it
 # into a utility function once custom ops support arbitrary input types.
 def _cast(value, device_type: str, dtype: _dtype):
@@ -1173,6 +1256,7 @@ def increment_version(val: Any) -> None:
 
 OPDEF_TO_LIB: dict[str, "torch.library.Library"] = {}
 OPDEFS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_ALL_OPDEFS: dict[str, weakref.WeakSet["CustomOpDef"]] = {}
 
 
 def get_library_allowing_overwrite(

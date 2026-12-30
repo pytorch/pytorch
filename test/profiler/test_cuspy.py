@@ -150,6 +150,7 @@ def _pftrace_render_stage_extra(packets):
 class TestCuspyRecordsCUDA(TestCase):
     """Pure Cuspy + metadata unit tests (no GPU)."""
 
+    # Needs a CUDA build (cupti stubs) but no device; GENERIC would drop GPU-lane coverage.
     hw_classification = HardwareClassification.CUDA
 
     def setUp(self):
@@ -3738,6 +3739,8 @@ class TestWindowFinalizer(TestCase):
 
 
 class TestCuspyTraceExport(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_cuspy_zstd_perfetto_rejected(self):
         prof = profile(activities=[ProfilerActivity.CPU])
         prof.profiler = MagicMock()
@@ -3745,6 +3748,18 @@ class TestCuspyTraceExport(TestCase):
         with self.assertRaisesRegex(ValueError, "only supported for Chrome JSON"):
             prof.export_chrome_trace("trace.pftrace.zst")
         prof.profiler.export_chrome_trace.assert_not_called()
+
+    def test_cuspy_async_export_requires_backend(self):
+        # cuspy_async_export is a cuspy-only option: setting it without
+        # the backend is a misconfiguration, not a silent no-op. (Pure config
+        # validation -- raises at construction, no CUDA/cupti needed.)
+        with self.assertRaisesRegex(ValueError, "cuspy_async_export"):
+            profile(
+                activities=[ProfilerActivity.CPU],
+                experimental_config=_ExperimentalConfig(
+                    custom_profiler_config='{"cuspy_async_export":false}'
+                ),
+            )
 
 
 @unittest.skipIf(IS_WINDOWS, "Test is flaky on Windows")
@@ -3757,10 +3772,6 @@ class TestCuspyProfilerCUDA(TestCase):
 
     def setUp(self):
         # Cuspy is a process-wide singleton; drop it so each test builds a fresh one.
-        # The class also hosts CUPTI-free config-validation tests, so Cuspy module
-        # (which needs cupti-python) may be unimportable; there is nothing to reset then.
-        if not TEST_CUPTI_PYTHON:
-            return
         from torch.profiler._cuspy import core as cuspy_core
 
         cuspy_core._reset_for_test()
@@ -4265,18 +4276,6 @@ cuspy_core.enable_hes_early()
             prof.wait_for_exports()
             self.assertTrue(
                 os.path.exists(trace_path + ".gz") or os.path.exists(trace_path)
-            )
-
-    def test_cuspy_async_export_requires_backend(self):
-        # cuspy_async_export is a cuspy-only option: setting it without
-        # the backend is a misconfiguration, not a silent no-op. (Pure config
-        # validation -- raises at construction, no CUDA/cupti needed.)
-        with self.assertRaisesRegex(ValueError, "cuspy_async_export"):
-            profile(
-                activities=[ProfilerActivity.CPU],
-                experimental_config=_ExperimentalConfig(
-                    custom_profiler_config='{"cuspy_async_export":false}'
-                ),
             )
 
     @unittest.skipIf(not TEST_CUPTI_V13_5, "requires CUDA >= 13.5 + libcupti >= 13.5")
@@ -5788,6 +5787,7 @@ class TestCuspyClockCUDA(TestCase):
     the native clock through an injected callable), so no CUDA / live CUPTI session is needed;
     a lambda returning CLOCK_REALTIME stands in for cuptiGetTimestamp."""
 
+    # Needs a CUDA build (cupti stubs) but no device; GENERIC would drop GPU-lane coverage.
     hw_classification = HardwareClassification.CUDA
 
     @staticmethod
