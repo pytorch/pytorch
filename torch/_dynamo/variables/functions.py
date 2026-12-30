@@ -3438,62 +3438,7 @@ class CollectiveFunctionRewriteVariable(UserFunctionVariable):
                     ],
                 )
 
-            p2p_ops = kwargs["p2p_op_list"]
-            if not isinstance(p2p_ops, variables.ListVariable):
-                raise torch._dynamo.exc.InternalTorchDynamoError(
-                    "`P2POp` used incorrectly"
-                )
-
-            ops: list[VariableTracker] = list()
-            peers = list()
-            tags = list()
-            tensors = list()
-            group_var: VariableTracker | None = None
-
-            for item in p2p_ops.items:
-                if item.python_type() is not dist.P2POp:
-                    raise torch._dynamo.exc.InternalTorchDynamoError(
-                        "`P2POp` used incorrectly"
-                    )
-
-                op_var = item.tp_getattro_impl(tx, "op")
-                if op_var.is_python_constant():
-                    op = op_var.as_python_constant()
-                    if op not in (dist.isend, dist.irecv):
-                        raise torch._dynamo.exc.InternalTorchDynamoError(
-                            f"unexpected P2POp op {op}"
-                        )
-                    op_var = variables.ConstantVariable.create(op.__name__)
-                elif hasattr(op_var, "get_name"):
-                    op_var = variables.ConstantVariable.create(op_var.get_name())
-                else:
-                    raise torch._dynamo.exc.InternalTorchDynamoError(
-                        f"unexpected P2POp op variable {op_var}"
-                    )
-
-                ops.append(op_var)
-                tensors.append(item.tp_getattro_impl(tx, "tensor"))
-                # batch_p2p_ops expects a group-local rank, which is what
-                # P2POp.group_peer provides.
-                peers.append(item.tp_getattro_impl(tx, "group_peer"))
-                tags.append(item.tp_getattro_impl(tx, "tag"))
-                if group_var is None:
-                    group_var = item.tp_getattro_impl(tx, "group")
-
-            if group_var is None:
-                raise AssertionError("group_var must be set from P2POp items")
-            new_args: list[VariableTracker] = []
-            new_kwargs: dict[str, VariableTracker] = {
-                "op_list": variables.ListVariable(ops),
-                "peer_list": variables.ListVariable(peers),
-                "tag_list": variables.ListVariable(tags),
-                "tensors": variables.ListVariable(tensors),
-                "group_name": group_var,
-            }
-            result = self.replacement_var.call_function(tx, new_args, new_kwargs)
-            if _fuse_batch_p2p_waits not in tx.output.register_finalizer_fns:
-                tx.output.add_graph_finalizer(_fuse_batch_p2p_waits)
-            return result
+            return self._call_batch_isend_irecv(tx, kwargs)
 
         if self.fn in (dist.isend, dist.irecv):
             if not config.enable_p2p_compilation:
@@ -3526,6 +3471,69 @@ class CollectiveFunctionRewriteVariable(UserFunctionVariable):
                 raise ValueError(f"Unsupported all_reduce op: {reduce_op}")
             kwargs["op"] = VariableTracker.build(tx, REDUCE_OP_TO_STR[reduce_op])
         return self.replacement_var.call_function(tx, args, kwargs)
+
+    def _call_batch_isend_irecv(
+        self,
+        tx: "InstructionTranslatorBase",
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # Calls batch_p2p_ops with the fields of each P2POp as one list each.
+        import torch.distributed as dist
+
+        p2p_ops = kwargs["p2p_op_list"]
+        if not isinstance(p2p_ops, variables.ListVariable):
+            raise torch._dynamo.exc.InternalTorchDynamoError("`P2POp` used incorrectly")
+
+        ops: list[VariableTracker] = list()
+        peers = list()
+        tags = list()
+        tensors = list()
+        group_var: VariableTracker | None = None
+
+        for item in p2p_ops.items:
+            if item.python_type() is not dist.P2POp:
+                raise torch._dynamo.exc.InternalTorchDynamoError(
+                    "`P2POp` used incorrectly"
+                )
+
+            op_var = item.tp_getattro_impl(tx, "op")
+            if op_var.is_python_constant():
+                op = op_var.as_python_constant()
+                if op not in (dist.isend, dist.irecv):
+                    raise torch._dynamo.exc.InternalTorchDynamoError(
+                        f"unexpected P2POp op {op}"
+                    )
+                op_var = variables.ConstantVariable.create(op.__name__)
+            elif hasattr(op_var, "get_name"):
+                op_var = variables.ConstantVariable.create(op_var.get_name())
+            else:
+                raise torch._dynamo.exc.InternalTorchDynamoError(
+                    f"unexpected P2POp op variable {op_var}"
+                )
+
+            ops.append(op_var)
+            tensors.append(item.tp_getattro_impl(tx, "tensor"))
+            # batch_p2p_ops expects a group-local rank, which is what
+            # P2POp.group_peer provides.
+            peers.append(item.tp_getattro_impl(tx, "group_peer"))
+            tags.append(item.tp_getattro_impl(tx, "tag"))
+            if group_var is None:
+                group_var = item.tp_getattro_impl(tx, "group")
+
+        if group_var is None:
+            raise AssertionError("group_var must be set from P2POp items")
+        new_args: list[VariableTracker] = []
+        new_kwargs: dict[str, VariableTracker] = {
+            "op_list": variables.ListVariable(ops),
+            "peer_list": variables.ListVariable(peers),
+            "tag_list": variables.ListVariable(tags),
+            "tensors": variables.ListVariable(tensors),
+            "group_name": group_var,
+        }
+        result = self.replacement_var.call_function(tx, new_args, new_kwargs)
+        if _fuse_batch_p2p_waits not in tx.output.register_finalizer_fns:
+            tx.output.add_graph_finalizer(_fuse_batch_p2p_waits)
+        return result
 
 
 class CollectionsNamedTupleFunction(UserFunctionVariable):
