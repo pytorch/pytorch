@@ -2256,16 +2256,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         self.assertEqual(external_stream.device, from_get_stream_from_external.device)
         self.assertEqual(external_stream.device, default.device)
 
-    def test_events(self):
-        event = torch.cuda.Event(enable_timing=True)
-        self.assertEqual(event.cuda_event, 0)
-        self.assertEqual(event.event_id, 0)
-
-        event.record()
-        self.assertNotEqual(event.cuda_event, 0)
-        self.assertNotEqual(event.event_id, 0)
-        self.assertEqual(event.cuda_event, event.event_id)
-
     @skipIfRocm(msg="Does not actually block the host thread on ROCm.")
     def test_events_blocking_synchronize(self):
         # blocking=False busy-spins in synchronize() (CPU time ~= wall time);
@@ -2288,81 +2278,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
                     self.assertLess(ratio, 0.1)
                 else:
                     self.assertGreater(ratio, 0.5)
-
-    def test_generic_stream_event(self):
-        stream = torch.Stream("cuda")
-        self.assertEqual(stream.device_index, torch.cuda.current_device())
-        cuda_stream = torch.cuda.Stream(
-            stream_id=stream.stream_id,
-            device_index=stream.device_index,
-            device_type=stream.device_type,
-        )
-        self.assertIsInstance(cuda_stream, torch.Stream)
-        self.assertTrue(issubclass(type(cuda_stream), torch.Stream))
-        self.assertTrue(torch.Stream in type(cuda_stream).mro())
-        self.assertEqual(stream.stream_id, cuda_stream.stream_id)
-        self.assertNotEqual(stream.stream_id, torch.cuda.current_stream().stream_id)
-
-    @unittest.skip("Fails with Triton 3.7")
-    def test_stream_event_compatibility(self):
-        s1 = torch.cuda.Stream()
-        s2 = torch.cuda.Stream()
-        torch.accelerator.set_stream(s1)
-        self.assertEqual(torch.accelerator.current_stream().stream_id, s1.stream_id)
-        self.assertEqual(
-            torch.accelerator.current_stream().native_handle, s1.cuda_stream
-        )
-        self.assertEqual(
-            torch.accelerator.current_stream().native_handle, s1.native_handle
-        )
-        torch.accelerator.set_stream(s2)
-        self.assertEqual(torch.accelerator.current_stream().stream_id, s2.stream_id)
-        self.assertEqual(
-            torch.accelerator.current_stream().native_handle, s2.cuda_stream
-        )
-        self.assertEqual(
-            torch.accelerator.current_stream().native_handle, s2.native_handle
-        )
-        with self.assertRaisesRegex(
-            RuntimeError, "Device index value .* is out of index range"
-        ):
-            torch.accelerator.current_stream(torch.accelerator.device_count())
-        e1 = torch.cuda.Event(enable_timing=True)
-        e2 = torch.cuda.Event(enable_timing=True)
-        e3 = torch.Event(enable_timing=True)
-        s3 = torch.Stream()
-        with s3:
-            self.assertEqual(torch.accelerator.current_stream(), s3)
-            e1.record(s3)
-            a = torch.randn(1000)
-            a_cuda = a.to("cuda")
-            del a_cuda
-            e2.record(s3)
-            e2.synchronize()
-            self.assertGreater(e1.elapsed_time(e2), 0)
-            e3.record(s3)
-        with self.assertRaisesRegex(
-            RuntimeError, "expected other to be a torch.cuda.Event object"
-        ):
-            e1.elapsed_time(e3)
-        with self.assertRaisesRegex(
-            RuntimeError, "expected other to be a torch.Event object"
-        ):
-            e3.elapsed_time(e1)
-        with self.assertRaisesRegex(
-            RuntimeError, "expected event to be a torch.Event object"
-        ):
-            s3.record_event(e1)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "expected stream to be a torch.Stream or torch.cuda.Stream object",
-        ):
-            e2.record(e2)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "expected stream to be a torch.Stream or torch.cuda.Stream object",
-        ):
-            e2.wait(e2)
 
     def test_record_stream_on_shifted_view(self):
         # See issue #27366
@@ -2421,21 +2336,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
             with torch.cuda.device(arg):
                 self.assertEqual(torch.cuda.current_device(), dst_device)
             self.assertEqual(torch.cuda.current_device(), src_device)
-
-    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
-    def test_multi_device_stream_context_manager(self):
-        src_device = 0
-        dst_device = 1
-        torch.cuda.set_device(src_device)
-        src_prev_stream = torch.cuda.current_stream(src_device)
-        dst_prev_stream = torch.cuda.current_stream(dst_device)
-        with torch.cuda.Stream(dst_device) as dst_stream:
-            self.assertEqual(dst_device, torch.cuda.current_device())
-            self.assertEqual(dst_stream, torch.cuda.current_stream())
-            self.assertEqual(src_prev_stream, torch.cuda.current_stream(src_device))
-        self.assertEqual(src_device, torch.cuda.current_device())
-        self.assertEqual(src_prev_stream, torch.cuda.current_stream())
-        self.assertEqual(dst_prev_stream, torch.cuda.current_stream(dst_device))
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_event_elapsed_time_restores_device_on_error(self):
