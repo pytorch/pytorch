@@ -609,6 +609,7 @@ class TritonTemplateKernel(TritonKernel):
         call_sizes,
         num_consumer_groups=0,
         num_buffers_warp_spec=0,
+        num_ctas=1,
         use_jit=False,
         tma_store=False,
         tma_load_for_template_epilogue=False,
@@ -687,6 +688,7 @@ class TritonTemplateKernel(TritonKernel):
         )
         self.num_stages = num_stages
         self.num_warps = num_warps
+        self.num_ctas = num_ctas
         self.num_consumer_groups = num_consumer_groups
         self.num_buffers_warp_spec = num_buffers_warp_spec
         self.grid_fn = grid_fn
@@ -1027,10 +1029,16 @@ class TritonTemplateKernel(TritonKernel):
                 fixed_blocks[block_name] = int(val)
         return fixed_blocks
 
+    def _jit_decorator(self):
+        return "@triton.jit"
+
+    def _constexpr(self):
+        return "tl.constexpr"
+
     def jit_lines(self):
         """Render decorators and metadata for the generated Triton template."""
         if self.use_jit:
-            return "@triton.jit"
+            return self._jit_decorator()
 
         argdefs, _, signature, _ = self.args.python_argdefs()
         triton_meta: TritonMeta = {
@@ -1098,6 +1106,7 @@ class TritonTemplateKernel(TritonKernel):
         template_args = f"""
             num_stages={self.num_stages},
             num_warps={self.num_warps},
+            num_ctas={self.num_ctas},
             triton_meta={self.triton_meta!r},
             inductor_meta={inductor_meta!r},
         """
@@ -1135,7 +1144,7 @@ class TritonTemplateKernel(TritonKernel):
             {host_tma_note}@triton_heuristics.template(
                 {template_args}
             )
-            @triton.jit
+            {self._jit_decorator()}
         """
 
     def gen_argdefs(self):
@@ -1148,6 +1157,22 @@ class TritonTemplateKernel(TritonKernel):
 
     def gen_defines(self):
         return self.defines
+
+    def get_output(self):
+        """Get the output buffer variable name for use in templates."""
+        if self.output_node is None:
+            raise ValueError("No output node available")
+        return self.args.output(self.output_node.get_name())
+
+    def _output_stride_expr(self, index):
+        if self.output_node is None:
+            raise ValueError("No output node available")
+        val = self.output_node.get_stride()
+        return texpr(self.rename_indexing(val[index]))
+
+    def output_stride(self, index):
+        """Get the stride of the output buffer at the given index."""
+        return self._output_stride_expr(index)
 
     def def_kernel(self, *argnames):
         """
@@ -1235,13 +1260,7 @@ class TritonTemplateKernel(TritonKernel):
 
         return self._register_hook("<DEF_KERNEL>", hook)
 
-    def size(self, name: str | None, index: int):
-        """
-        Hook called from template code to get the size of an arg.
-        Will add needed args to pass it in if it is dynamic.
-        Automatically wraps with tl.full([], ..., dtype=INDEX_DTYPE) when
-        int64 indexing is needed to prevent overflow in size arithmetic.
-        """
+    def _size_expr(self, name: str | None, index: int):
         if not isinstance(index, int):
             raise AssertionError(f"expected index to be int, got {type(index)}")
         if name is None:
@@ -1250,16 +1269,23 @@ class TritonTemplateKernel(TritonKernel):
             if not isinstance(name, str):
                 raise AssertionError(f"expected name to be str, got {type(name)}")
             val = self.named_input_nodes[name].get_size()[index]
-        result = texpr(self.rename_indexing(val))
-        if self.index_dtype == "tl.int64":
-            return f"tl.full([], {result}, dtype=INDEX_DTYPE)"
-        return result
+        return texpr(self.rename_indexing(val))
 
-    def stride(self, name, index=None):
+    def _index_expr(self, expr: str):
+        if self.index_dtype == "tl.int64":
+            return f"tl.full([], {expr}, dtype=INDEX_DTYPE)"
+        return expr
+
+    def size(self, name: str | None, index: int):
         """
-        Hook called from template code to get the stride of an arg.
+        Hook called from template code to get the size of an arg.
         Will add needed args to pass it in if it is dynamic.
+        Automatically wraps with tl.full([], ..., dtype=INDEX_DTYPE) when
+        int64 indexing is needed to prevent overflow in size arithmetic.
         """
+        return self._index_expr(self._size_expr(name, index))
+
+    def _stride_expr(self, name, index=None):
         if name is None:
             val = self.output_node.get_stride()
         else:
@@ -1270,6 +1296,13 @@ class TritonTemplateKernel(TritonKernel):
         if isinstance(index, int):
             return texpr(self.rename_indexing(val[index]))
         return ", ".join([texpr(self.rename_indexing(i)) for i in val])
+
+    def stride(self, name, index=None):
+        """
+        Hook called from template code to get the stride of an arg.
+        Will add needed args to pass it in if it is dynamic.
+        """
+        return self._stride_expr(name, index)
 
     def tma_descriptor(
         self,
@@ -1792,7 +1825,9 @@ class TritonTemplateKernel(TritonKernel):
                     )
             else:
                 self.prologue_cache[block_name] = block_size
-                self.prologue.writeline(f"{block_name}: tl.constexpr = {block_size}")
+                self.prologue.writeline(
+                    f"{block_name}: {self._constexpr()} = {block_size}"
+                )
         else:
             block_name = block_size
         line0 = f"{offset_name} = {texpr(tma_index)}"
@@ -2203,6 +2238,8 @@ class TritonTemplateKernel(TritonKernel):
                 self.gen_argdefs,
                 self.gen_defines,
                 self.tma_descriptor,
+                self.get_output,
+                self.output_stride,
                 *self.extra_template_env_fns,
             ]
         }
@@ -3153,6 +3190,7 @@ class GeneratedCodeCache:
         index_dtype: str,
         hint_override: int | None = None,
         triton_meta: TritonMeta | None = None,
+        num_ctas: int = 1,
     ) -> str | None:
         def layout_key(layout: ir.Layout) -> str:
             if isinstance(layout, ir.FlexibleLayout):
@@ -3222,6 +3260,7 @@ class GeneratedCodeCache:
                 "layout": layout_key(layout),
                 "num_consumer_groups": num_consumer_groups,
                 "num_buffers_warp_spec": num_buffers_warp_spec,
+                "num_ctas": num_ctas,
                 "epilogue_fn_hash": epilogue_fn_hash,
                 "tma_store": tma_store,
                 "tma_load_for_template_epilogue": tma_load_for_template_epilogue,
@@ -3279,6 +3318,7 @@ class TritonTemplate(KernelTemplate):
         cache_codegen_enabled_for_template=False,
         prologue_loads_all_named_inputs=False,
         always_freeze_layout: bool = False,
+        kernel_name_prefix: str = "triton_",
     ) -> None:
         super().__init__(name, hash=hashlib.sha256(source.encode("utf-8")).hexdigest())
         self.grid = grid
@@ -3292,6 +3332,7 @@ class TritonTemplate(KernelTemplate):
             raise AssertionError("duplicate template name")
         TritonTemplate.all_templates[name] = self
         self.debug = debug
+        self.kernel_name_prefix = kernel_name_prefix
         self._cache_codegen_enabled_for_template = cache_codegen_enabled_for_template
         self._generated_code_cache: GeneratedCodeCache = GeneratedCodeCache()
         clear_on_fresh_cache(self._generated_code_cache)
@@ -3311,6 +3352,12 @@ class TritonTemplate(KernelTemplate):
     def uid(self) -> str:
         # unique by prefixing with triton
         return f"triton::{self.name}"
+
+    def _constexpr(self):
+        return "tl.constexpr"
+
+    def _index_dtype_expr(self, dtype: str):
+        return dtype
 
     def maybe_append_choice(
         self, choices: list[Any], **kwargs: Any
@@ -3361,6 +3408,7 @@ class TritonTemplate(KernelTemplate):
         tma_load_for_template_epilogue: bool = False,
         transpose_discontiguous_tensor_descriptors_override: bool | None = None,
         triton_meta: TritonMeta | None = None,
+        num_ctas: int = 1,
     ) -> GenerateAndLoadResult | None:
         """Generate the python code and load it into the current process"""
         caching_enabled = (
@@ -3369,7 +3417,7 @@ class TritonTemplate(KernelTemplate):
         )
 
         fake_out = ir.Buffer(name="buf_out", layout=layout)
-        kernel_name = f"triton_{self.name}"
+        kernel_name = f"{self.kernel_name_prefix}{self.name}"
 
         numel = sympy_product(layout.size)
         buffers = itertools.chain(
@@ -3406,6 +3454,7 @@ class TritonTemplate(KernelTemplate):
                 index_dtype,
                 hint_override,
                 triton_meta,
+                num_ctas,
             )
 
         if not self.template:
@@ -3413,10 +3462,12 @@ class TritonTemplate(KernelTemplate):
         defines = StringIO()
 
         for name, val in kwargs.items():
-            defines.write(f"{name} : tl.constexpr = {val}\n")
+            defines.write(f"{name} : {self._constexpr()} = {val}\n")
 
         # Add index dtype to defines so it's available in the template
-        defines.write(f"INDEX_DTYPE : tl.constexpr = {index_dtype}\n")
+        defines.write(
+            f"INDEX_DTYPE : {self._constexpr()} = {self._index_dtype_expr(index_dtype)}\n"
+        )
         defines = defines.getvalue()
 
         kernel_options = {
@@ -3424,6 +3475,7 @@ class TritonTemplate(KernelTemplate):
             "defines": defines,
             "num_stages": num_stages,
             "num_warps": num_warps,
+            "num_ctas": num_ctas,
             "grid_fn": self.grid,
             "meta": kwargs,
             "call_sizes": call_sizes,
@@ -3471,6 +3523,8 @@ class TritonTemplate(KernelTemplate):
                         f"num_warps={num_warps}",
                     ]
                 )
+                if num_ctas != 1:
+                    extra_parts.append(f"num_ctas={num_ctas}")
                 if HAS_WARP_SPEC:
                     extra_parts.extend(
                         [
@@ -3585,6 +3639,7 @@ class TritonTemplate(KernelTemplate):
         num_warps: int,
         num_consumer_groups: int = 0,
         num_buffers_warp_spec: int = 0,
+        num_ctas: int = 1,
         prefix_args: int = 0,
         suffix_args: int = 0,
         prefix_inputs_fusion_indices: tuple[int, ...] = (),
@@ -3658,6 +3713,7 @@ class TritonTemplate(KernelTemplate):
             kwargs,
             generate_with_caching and self._cache_codegen_enabled_for_template,
             hint_override=hint_override,
+            num_ctas=num_ctas,
             tma_store=tma_store,
             tma_load_for_template_epilogue=tma_load_for_template_epilogue,
             transpose_discontiguous_tensor_descriptors_override=transpose_discontiguous_tensor_descriptors_override,
@@ -3699,7 +3755,9 @@ class TritonTemplate(KernelTemplate):
             for e in result.kernel_args_sizevars_keys
         )
 
-        kernel_hash_name = f"triton_{self.name}_{next(self.index_counter)}"
+        kernel_hash_name = (
+            f"{self.kernel_name_prefix}{self.name}_{next(self.index_counter)}"
+        )
 
         # Extract workspace metadata for async autotuning (don't create tensor here
         # as it can't be pickled for subprocess communication)
@@ -3782,7 +3840,7 @@ class TritonTemplate(KernelTemplate):
         bmreq = bmreq_cls(
             module_path=result.mod.__file__,
             module_cache_key=result.mod.key,
-            kernel_name=f"triton_{self.name}",
+            kernel_name=f"{self.kernel_name_prefix}{self.name}",
             extra_args=[*extra_args, *workspace_placeholders, *grid],
             num_stages=num_stages,
             num_warps=num_warps,
@@ -5910,19 +5968,29 @@ class AlgorithmSelectorCache(PersistentCache):
     ) -> AutotuneArgs:
         """
         Factory method to create AutotuneArgs from a list of ChoiceCallers.
+
+        input_gen_fns[i] returns the tensor that input_nodes[i] holds at runtime,
+        which layout-preserving choices take as is. Other choices take the
+        buffer under a view input, so that tensor is unwrapped for them when it
+        is a view over such a buffer (see benchmark_example_buffer).
         """
         if input_gen_fns is None:
             input_gen_fns = {}
 
         # de-duplicate args
-        unique_example_inputs = {
-            x.get_name(): input_gen_fns.get(
-                i,
-                lambda x: cls.benchmark_example_value(x, hint_override=hint_override),
+        unique_example_inputs: dict[str, torch.Tensor] = {}
+        unique_example_buffers: dict[str, torch.Tensor] = {}
+        for i, x in enumerate(input_nodes):
+            if i in input_gen_fns:
                 # pyrefly: ignore [bad-argument-type]
-            )(x)
-            for i, x in enumerate(input_nodes)
-        }
+                value = input_gen_fns[i](x)
+                buffer = cls.benchmark_example_buffer(x, value, hint_override)
+            else:
+                value = buffer = cls.benchmark_example_value(
+                    x, hint_override=hint_override
+                )
+            unique_example_inputs[x.get_name()] = value
+            unique_example_buffers[x.get_name()] = buffer
 
         def addmm_unique_example_inputs_extern():
             additional_example_inputs = {}
@@ -5970,7 +6038,7 @@ class AlgorithmSelectorCache(PersistentCache):
             if cls._is_extern(extern_choice) and extern_choice.name == "addmm":
                 unique_example_inputs_extern = addmm_unique_example_inputs_extern()
 
-        example_inputs = list(unique_example_inputs.values())
+        example_inputs = list(unique_example_buffers.values())
         example_inputs_extern = []
         for i, input_node in enumerate(extern_input_nodes):
             input_tensor = unique_example_inputs_extern[input_node.get_name()]
@@ -6106,13 +6174,17 @@ class AlgorithmSelectorCache(PersistentCache):
         """Return whether benchmark inputs must preserve their original layout.
 
         In-process template benchmarks use these tensors when generated kernels
-        consume runtime layout metadata. Subprocess reconstruction currently
+        consume runtime layout metadata: CuteDSL and FlyDSL kernels are called
+        with the view tensors themselves. Subprocess reconstruction currently
         preserves sizes and strides, but not nonzero storage offsets.
         """
+        from torch._inductor.codegen.cutedsl.cutedsl_template import (
+            CuteDSLTemplateCaller,
+        )
         from torch._inductor.codegen.flydsl.flydsl_template import FlyDSLTemplateCaller
 
         return AlgorithmSelectorCache._is_extern(choice) or isinstance(
-            choice, FlyDSLTemplateCaller
+            choice, (CuteDSLTemplateCaller, FlyDSLTemplateCaller)
         )
 
     @classmethod
@@ -7081,6 +7153,67 @@ class AlgorithmSelectorCache(PersistentCache):
         if result.dtype != original_dtype:
             result = result.view(original_dtype)
         return result
+
+    @staticmethod
+    def benchmark_example_view(
+        node: ir.IRNode, example: torch.Tensor, hint_override: int | None = None
+    ) -> torch.Tensor:
+        """Return node's logical view over example, its benchmark_example_value.
+
+        benchmark_example_value returns the buffer under node's views, which is
+        what Triton templates take: they add node's layout offset themselves.
+        Kernels that are called with the tensors as given need this view.
+        """
+        sizevars = V.graph.sizevars
+        return example.as_strided(
+            sizevars.optimization_hints_with_override(
+                node.get_size(), hint_override=hint_override
+            ),
+            sizevars.optimization_hints_with_override(
+                get_strides_with_layout_constraints(node), hint_override=hint_override
+            ),
+            example.storage_offset()
+            + sizevars.optimization_hint_with_override(
+                node.get_layout().offset, hint_override=hint_override
+            ),
+        )
+
+    @staticmethod
+    def benchmark_example_buffer(
+        node: ir.IRNode, value: torch.Tensor, hint_override: int | None = None
+    ) -> torch.Tensor:
+        """Return the buffer under view node in value's storage, given node's value.
+
+        Inverse of benchmark_example_view. Returns value itself when node is not
+        a view or value does not sit inside such a buffer (e.g. a freshly
+        allocated tensor), since its storage then holds nothing else.
+        """
+        if not isinstance(node, ir.BaseView) or value.is_mkldnn:
+            return value
+        sizevars = V.graph.sizevars
+        buffer = node.unwrap_view()
+        size = sizevars.optimization_hints_with_override(
+            buffer.get_size(), hint_override=hint_override
+        )
+        stride = sizevars.optimization_hints_with_override(
+            get_strides_with_layout_constraints(buffer), hint_override=hint_override
+        )
+        storage_offset = cast(int, value.storage_offset()) - (
+            sizevars.optimization_hint_with_override(
+                node.get_layout().offset, hint_override=hint_override
+            )
+        )
+        storage_size = value.untyped_storage().nbytes() // value.element_size()
+        if (
+            buffer.get_dtype() != value.dtype
+            or storage_offset < 0
+            or torch._prims_common.compute_required_storage_length(
+                size, stride, storage_offset
+            )
+            > storage_size
+        ):
+            return value
+        return value.as_strided(size, stride, storage_offset)
 
     @staticmethod
     def generate_example_value(
