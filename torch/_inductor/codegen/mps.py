@@ -20,7 +20,7 @@ from torch.utils._sympy.functions import Min
 from torch.utils._sympy.printers import CppPrinter, ExprPrinter as ExprPrinter_
 from torch.utils._sympy.value_ranges import ValueRanges
 
-from .. import config
+from .. import config, ir
 from ..codecache import code_hash, get_path
 from ..scheduler import WhyNoFuse
 from ..utils import (
@@ -485,7 +485,14 @@ class MetalOverrides(OpOverrides):
 
     @staticmethod
     def floordiv(a: CSEVariable, b: CSEVariable) -> str:
-        # a and b must be of integer type
+        int_max = torch.iinfo(torch.int32).max
+        # After promotion, a and b share a dtype, so checking a for int64 is enough.
+        if (
+            a.dtype == torch.int64
+            and a.bounds.issubset(ValueRanges(0, int_max))
+            and b.bounds.issubset(ValueRanges(1, int_max))
+        ):
+            return f"long(c10::metal::floor_divide(int({a}), int({b})))"
         return f"c10::metal::floor_divide({a}, {b})"
 
     @staticmethod
@@ -718,6 +725,7 @@ class MetalKernel(SIMDKernel):
         index = self.prepare_indexing(index)
         dtype = V.graph.get_dtype(name)
         line = f"{var}[{self.index_to_str(index)}]"
+        bounds = ValueRanges.unknown()
         if dtype in LOW_PRECISION_TYPES:
             # TODO(NS): Figure out the right balance between optype casts
             # op_math_t for half-precision floats should be float32
@@ -726,7 +734,18 @@ class MetalKernel(SIMDKernel):
             cast = "c10::metal::cast_to" if dtype in FP8_METAL_NAMES else "static_cast"
             line = f"{cast}<float>({line})"
             dtype = torch.float32
-        return self.cse.generate(self.loads, line, dtype=dtype)
+        elif dtype == torch.int64 and self.index_dtype == "int":
+            buf = V.graph.try_get_buffer(name)
+            if (
+                isinstance(buf, ir.MultiOutput)
+                and buf.indices == [(tuple, 1)]
+                and isinstance(buf.inputs[0], ir.FallbackKernel)
+                and buf.inputs[0].op_overload == torch.ops.aten.sort.stable
+                and name not in V.graph.mutated_buffers
+            ):
+                # Sort indices are bounded by the length of the guarded sort output.
+                bounds = ValueRanges(0, torch.iinfo(torch.int32).max)
+        return self.cse.generate(self.loads, line, dtype=dtype, bounds=bounds)
 
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
