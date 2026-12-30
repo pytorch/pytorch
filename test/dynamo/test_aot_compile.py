@@ -79,6 +79,7 @@ try:
         Accepts,
         AOTCompileTestCase,
         BottomlessReduce,
+        compile_with_guard_filter,
         DictBranchModule,
         keep_global_guards,
         RaisesOnCompare,
@@ -92,6 +93,7 @@ except ImportError:
         Accepts,
         AOTCompileTestCase,
         BottomlessReduce,
+        compile_with_guard_filter,
         DictBranchModule,
         keep_global_guards,
         RaisesOnCompare,
@@ -957,12 +959,7 @@ def _subprocess_save_child_module_artifact(path, guard_filter_fn):
 
     with config.patch(enable_aot_compile=True):
         mod = ParentWithChildModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": guard_filter_fn},
-        )
+        model = compile_with_guard_filter(mod, guard_filter_fn)
         model._aot_compile(
             [ModelInput(args=(torch.randn(4, 4),), kwargs={}, contexts=[])]
         )
@@ -1098,10 +1095,7 @@ class TestAOTCompile(AOTCompileTestCase):
         compiled = torch.compile(fn, fullgraph=True, backend="aot_eager").aot_compile(
             ((x,), {})
         )
-        compiled.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled)
         self.assertEqual(loaded(x), fn(x))
 
     def test_aot_compile_rebuilt_wrapper_keeps_its_own_module_scope(self):
@@ -1136,18 +1130,14 @@ class TestAOTCompile(AOTCompileTestCase):
         compiled = torch.compile(fn, fullgraph=True, backend="aot_eager").aot_compile(
             ((x,), {})
         )
-        compiled.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled)
         self.assertEqual(loaded(x)[1](1), (1 + 1) * 100)
 
-    def test_aot_compile_basic_fn(self):
+    def _check_add_round_trip(self, backend):
+        # fn compiled with `backend` matches eager, and so does its artifact,
+        # saved and loaded back without a recompile.
         def fn(x, y):
             return x + y
-
-        def backend(gm, example_inputs):
-            return CustomCompiledFunction(gm, example_inputs)
 
         compiled_fn = torch.compile(fn, fullgraph=True, backend=backend).aot_compile(
             ((torch.randn(3, 4), torch.randn(3, 4)), {})
@@ -1156,13 +1146,16 @@ class TestAOTCompile(AOTCompileTestCase):
         expected = fn(*inputs)
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             actual = compiled_fn(*inputs)
             self.assertEqual(expected, actual)
+
+    def test_aot_compile_basic_fn(self):
+        def backend(gm, example_inputs):
+            return CustomCompiledFunction(gm, example_inputs)
+
+        self._check_add_round_trip(backend)
 
     def test_aot_compile_reloads_a_returned_iterator(self):
         # The bytecode rebuilds the iterator by calling builtins, which it
@@ -1174,11 +1167,8 @@ class TestAOTCompile(AOTCompileTestCase):
         compiled_fn = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
             ((x,), {})
         )
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             y, steps = compiled_fn(x)
         self.assertEqual(y, x + 1)
         self.assertEqual(list(steps), [0, 1, 2])
@@ -1220,11 +1210,8 @@ class TestAOTCompile(AOTCompileTestCase):
         compiled_fn = torch.compile(fn, fullgraph=True, backend=backend).aot_compile(
             (inputs, {})
         )
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             self.assertEqual(expected, compiled_fn(*inputs))
         (cell,) = compiled_fn._artifacts.runtime_env.closure
         loaded = cell.cell_contents
@@ -1264,8 +1251,7 @@ class TestAOTCompile(AOTCompileTestCase):
         self.assertIn("helper.lock (lock) from the artifact", line)
         torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f)
+            loaded = self.load_saved()
             self.assertEqual(loaded(*inputs), expected)
         (cell,) = loaded._artifacts.runtime_env.closure
         self.assertEqual(cell.cell_contents.__dict__, {"tag": 2.0})
@@ -1331,11 +1317,8 @@ class TestAOTCompile(AOTCompileTestCase):
         expected = fn(*inputs)
         compiled_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
         compiled_fn = compiled_fn.aot_compile((inputs, {}))
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f)
+            loaded = self.save_and_load(compiled_fn)
             self.assertEqual(loaded(*inputs), expected)
         (cell,) = loaded._artifacts.runtime_env.closure
         self.assertEqual(
@@ -1547,8 +1530,7 @@ class TestAOTCompile(AOTCompileTestCase):
         self.assertTrue(any("helper.lock (lock)" in l for l in logs.output))
         self.assertTrue(any("base.lock (lock)" in l for l in logs.output))
         self.assertTrue(any("build.<locals>.helper.lock" in l for l in logs.output))
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.load_saved()
         self.assertEqual(loaded(*inputs), expected)
         (cell,) = loaded._artifacts.runtime_env.closure
         rebuilt = cell.cell_contents
@@ -1619,10 +1601,7 @@ class TestAOTCompile(AOTCompileTestCase):
             expected = fn(x)
             self.assertEqual(expected, compiled_fn(x))
 
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.save_and_load(compiled_fn)
         with torch.amp.autocast("cpu", dtype=torch.bfloat16):
             actual = compiled_fn(x)
         self.assertEqual(expected, actual)
@@ -1642,11 +1621,8 @@ class TestAOTCompile(AOTCompileTestCase):
         expected = mod(*inputs)
         actual = compiled_fn(mod, *inputs)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             actual = compiled_fn(mod, *inputs)
             self.assertEqual(expected, actual)
 
@@ -1670,11 +1646,8 @@ class TestAOTCompile(AOTCompileTestCase):
         expected = mod(*inputs)
         actual = compiled_fn(mod, *inputs)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             actual = compiled_fn(mod, *inputs)
             self.assertEqual(expected, actual)
 
@@ -1726,42 +1699,10 @@ class TestAOTCompile(AOTCompileTestCase):
             self.assertEqual(expected, actual)
 
     def test_eager_backend(self):
-        def fn(x, y):
-            return x + y
-
-        compiled_fn = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
-            ((torch.randn(3, 4), torch.randn(3, 4)), {})
-        )
-        inputs = (torch.randn(3, 4), torch.randn(3, 4))
-        expected = fn(*inputs)
-        actual = compiled_fn(*inputs)
-        self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
-            actual = compiled_fn(*inputs)
-            self.assertEqual(expected, actual)
+        self._check_add_round_trip("eager")
 
     def test_aot_eager_backend(self):
-        def fn(x, y):
-            return x + y
-
-        compiled_fn = torch.compile(
-            fn, fullgraph=True, backend="aot_eager"
-        ).aot_compile(((torch.randn(3, 4), torch.randn(3, 4)), {}))
-        inputs = (torch.randn(3, 4), torch.randn(3, 4))
-        expected = fn(*inputs)
-        actual = compiled_fn(*inputs)
-        self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
-            actual = compiled_fn(*inputs)
-            self.assertEqual(expected, actual)
+        self._check_add_round_trip("aot_eager")
 
     def test_decorated_function_with_functools_wrap_aot(self):
         def check_inputs(fn):
@@ -1818,11 +1759,8 @@ class TestAOTCompile(AOTCompileTestCase):
         expected = batched_grad(x)
         actual = compiled_fn(x)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                loaded_fn = torch.compiler.load_compiled_function(f)
+            loaded_fn = self.save_and_load(compiled_fn)
             actual = loaded_fn(x)
             self.assertEqual(expected, actual)
 
@@ -1841,8 +1779,7 @@ class TestAOTCompile(AOTCompileTestCase):
         self.assertEqual(len(source_info.inlined_sources), 2)
         self.assertEqual(next(iter(source_info.inlined_sources)).module, __name__)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         source_info = compiled_fn.source_info()
         self.assertIsInstance(source_info, SourceInfo)
         self.assertEqual(len(source_info.inlined_sources), 2)
@@ -1872,8 +1809,7 @@ class TestAOTCompile(AOTCompileTestCase):
         self.assertEqual(compiled_fn(*test_inputs), fn(*test_inputs))
         compiled_fn(*test_inputs).sum().backward()
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
 
         self.assertEqual(compiled_fn(*test_inputs), fn(*test_inputs))
         compiled_fn(*test_inputs).sum().backward()
@@ -1941,10 +1877,7 @@ from user code:
                     ]
                 },
             ).aot_compile((example_inputs, {}))
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled_fn)
         self.assertEqual(loaded(*example_inputs), expected)
 
     def test_guard_filter_override_aot_refuses_a_function_no_module_owns(self):
@@ -1990,10 +1923,7 @@ from user code:
             backend=backend,
             options={"guard_filter_fn": torch.compiler.skip_guard_on_globals_unsafe},
         ).aot_compile(((obj, x), {}))
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled_fn)
         self.assertEqual(loaded(obj, x), fn(obj, x))
 
         original = MethodHolder.scale.__code__
@@ -2005,23 +1935,7 @@ from user code:
             MethodHolder.scale.__code__ = original
 
     def test_aot_compile_basic_fn_inductor(self):
-        def fn(x, y):
-            return x + y
-
-        compiled_fn = torch.compile(fn, fullgraph=True, backend="inductor").aot_compile(
-            ((torch.randn(3, 4), torch.randn(3, 4)), {})
-        )
-        inputs = (torch.randn(3, 4), torch.randn(3, 4))
-        expected = fn(*inputs)
-        actual = compiled_fn(*inputs)
-        self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
-            actual = compiled_fn(*inputs)
-            self.assertEqual(expected, actual)
+        self._check_add_round_trip("inductor")
 
     def test_aot_compile_loaded_graph_does_not_rerun_inlined_saved_tensors_hooks(self):
         def fn(x, w):
@@ -2045,11 +1959,8 @@ from user code:
         with torch.autograd.graph.saved_tensors_hooks(*hooks):
             compiled_fn = compiled.aot_compile((example_args, {}))
         expected = grads(compiled_fn)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f)
+            loaded = self.save_and_load(compiled_fn)
             self.assertEqual(grads(loaded), expected)
 
     def test_aot_compile_module(self):
@@ -2249,12 +2160,7 @@ from user code:
         loaded = AOTCompiledModel.deserialize(
             GlobalConfigModule(), self._two_input_global_guard_artifact(x)
         )
-        captured = torch.compile(
-            GlobalConfigModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        captured = compile_with_guard_filter(GlobalConfigModule(), keep_global_guards)
         captured._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         results = captured.forward.compiled_results + loaded.compiled_results[:1]
         self.assertEqual(
@@ -2354,12 +2260,7 @@ from user code:
         # test_module_dispatch_rechecks_an_opted_out_result_whose_tree_accepts
         # covers the false-rejection variant.
         mod = GlobalConfigModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(mod, keep_global_guards)
         x = torch.randn(4, 8)
         expected = {}
         for mode in ("sum", "mean"):
@@ -2400,12 +2301,7 @@ from user code:
         # dispatch -- which is what the two assertions at the end measure.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -2457,12 +2353,7 @@ from user code:
         # defining the name in the wrapper's namespace restores nothing.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -2515,12 +2406,7 @@ from user code:
         # hint sends the reader, is what serves the call.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -2638,12 +2524,7 @@ from user code:
     def test_no_match_report_resolves_forward_only_for_a_supplied_scope(self):
         # A count, not the wording: the CAPTURED hint never names forward.
         self._hide_leaked_dynamo_globals()
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         x = torch.randn(3, 3)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         self.assertIs(
@@ -2725,12 +2606,7 @@ from user code:
         loaded = AOTCompiledModel.deserialize(
             GlobalConfigModule(), self._two_input_global_guard_artifact(x)
         )
-        captured = torch.compile(
-            GlobalConfigModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        captured = compile_with_guard_filter(GlobalConfigModule(), keep_global_guards)
         captured._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         results = captured.forward.compiled_results + loaded.compiled_results[:1]
         self.assertEqual(
@@ -2756,12 +2632,7 @@ from user code:
         # A count, not the wording: both entries read alike whether [1] re-ran.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            RaisingReprModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(RaisingReprModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -2805,12 +2676,7 @@ from user code:
         # arrive anyway, worded for a scope no forward resolves to.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            RaisingReprModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(RaisingReprModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -3096,12 +2962,7 @@ from user code:
         # leaves either, so the raise is served over and warned about.
         self._hide_leaked_dynamo_globals()
         mod = GlobalConfigModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(mod, keep_global_guards)
         x = torch.randn(4, 8)
         with _set_pooling("mean"):
             expected = mod(x)
@@ -3221,10 +3082,7 @@ from user code:
         compiled_fn = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
             ((torch.randn(3, 3),), {})
         )
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled_fn)
         # The same tree the module test throws out of: TENSOR_MATCH reading a
         # strided nested tensor's strides fires a TORCH_CHECK.
         nested = torch.nested.nested_tensor(
@@ -3310,12 +3168,7 @@ from user code:
 
         self._hide_leaked_dynamo_globals()
         mod = HermeticModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(mod, keep_global_guards)
         x = torch.randn(3, 3)
         captured = mod(x)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
@@ -3332,12 +3185,7 @@ from user code:
             AOT_HERMETIC_WEIGHT = saved * 2
             live = HermeticModule()(x)
             self.assertNotEqual(captured.tolist(), live.tolist())
-            reloaded = torch.compile(
-                HermeticModule(),
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
-            )
+            reloaded = compile_with_guard_filter(HermeticModule(), keep_global_guards)
             reloaded._load_aot_compiled_module(data)
             self.assertEqual(reloaded(x), live)
             # The scope is re-read before every call, not once at load, so a
@@ -3370,12 +3218,7 @@ from user code:
         from torch._dynamo.source import get_global_source_name
 
         self._hide_leaked_dynamo_globals()
-        model = torch.compile(
-            GlobalRebindModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(GlobalRebindModule(), keep_global_guards)
         model._aot_compile(
             [ModelInput(args=(torch.randn(4, 8),), kwargs={}, contexts=[])]
         )
@@ -3398,12 +3241,7 @@ from user code:
     def _two_input_global_guard_artifact(self, x):
         # A module artifact with a kept global guard and one compiled graph per
         # pooling mode, saved and reset so a load has to resolve a scope.
-        model = torch.compile(
-            GlobalConfigModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(GlobalConfigModule(), keep_global_guards)
         model._aot_compile(
             [
                 ModelInput(args=(x,), kwargs={}, contexts=[_set_pooling(mode)])
@@ -3566,12 +3404,7 @@ from user code:
         # an alias and at nothing else, so warning here would predict a no-match
         # report for an artifact that loads and answers.
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -3628,16 +3461,10 @@ from user code:
         # lifted", was false for this shape, which lifts none at all.
         self.assertNotIn("holds only the globals", message)
 
-        fn = torch.compile(
-            global_config_fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        fn = compile_with_guard_filter(
+            global_config_fn, keep_global_guards
         ).aot_compile(((x,), {}))
-        fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(fn)
         self.assertIs(loaded._guard_scope, _GuardScope.RECONSTRUCTED)
         with self.assertRaises(RuntimeError) as ctx:
             loaded(x)
@@ -3673,12 +3500,7 @@ from user code:
         # alias, so the load really does write a name into whichever scope it
         # resolved.
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -3782,12 +3604,7 @@ from user code:
 
         x = torch.randn(3)
         keep_tensors = torch.compiler.keep_tensor_guards_unsafe
-        model = torch.compile(
-            TwoGlobalsModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_tensors},
-        )
+        model = compile_with_guard_filter(TwoGlobalsModule(), keep_tensors)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -3797,12 +3614,7 @@ from user code:
         # substituting the whole live namespace would silently change the output.
         EPS = torch.tensor(2.0)
         AOT_UNGUARDED_PARAM = torch.nn.Parameter(torch.ones(3, dtype=torch.float64))
-        reloaded = torch.compile(
-            TwoGlobalsModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_tensors},
-        )
+        reloaded = compile_with_guard_filter(TwoGlobalsModule(), keep_tensors)
         reloaded._load_aot_compiled_module(data)
         actual = reloaded(x)
         self.assertEqual(actual.dtype, torch.float32)
@@ -3820,12 +3632,7 @@ from user code:
 
         self.addCleanup(globals().__setitem__, "EPS", EPS)
         x = torch.randn(4, 8)
-        model = torch.compile(
-            UnnamedScopeModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(UnnamedScopeModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         (captured,) = model.forward.compiled_results
         output_graph = load_guards_state(captured._artifacts.guards_state).output_graph
@@ -3881,12 +3688,7 @@ from user code:
         # artifact fails with KeyError on G['___unnamed_scope_...'] at its first
         # call after that collection.
         x = torch.randn(4, 8)
-        model = torch.compile(
-            UnnamedScopeModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(UnnamedScopeModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         (captured,) = model.forward.compiled_results
         output_graph = load_guards_state(captured._artifacts.guards_state).output_graph
@@ -3926,12 +3728,7 @@ from user code:
 
         x = torch.randn(3)
         keep_tensors = torch.compiler.keep_tensor_guards_unsafe
-        model = torch.compile(
-            NestedGlobalModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_tensors},
-        )
+        model = compile_with_guard_filter(NestedGlobalModule(), keep_tensors)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         (captured,) = model.forward.compiled_results
         output_graph = load_guards_state(captured._artifacts.guards_state).output_graph
@@ -3954,12 +3751,7 @@ from user code:
             "a": torch.randn(3),
             "b": torch.nn.Parameter(torch.ones(3, dtype=torch.float64)),
         }
-        reloaded = torch.compile(
-            NestedGlobalModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_tensors},
-        )
+        reloaded = compile_with_guard_filter(NestedGlobalModule(), keep_tensors)
         reloaded._load_aot_compiled_module(data)
         (result,) = reloaded.forward.compiled_results
         self.assertIs(result._guard_scope, _GuardScope.SUPPLIED)
@@ -4641,12 +4433,7 @@ from user code:
         self.assertIn(f"rebuilt because {reason}, or pass", message)
 
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -4753,11 +4540,8 @@ from user code:
                 return torch.relu(x) + 1
 
         x = torch.randn(4)
-        model = torch.compile(
-            torch.fx.symbolic_trace(Tiny()),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        model = compile_with_guard_filter(
+            torch.fx.symbolic_trace(Tiny()), keep_global_guards
         )
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
@@ -4826,12 +4610,7 @@ from user code:
         # module itself, which the hop reaches as an nn.Module. ParentWithChildModule
         # roots a kept guard at an __import_* alias, which a resolution would seed.
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -5086,12 +4865,7 @@ from user code:
         # guard at an __import_* alias, which makes the seeding observable: the
         # alias has to land in the supplied dict and nowhere else.
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -5134,12 +4908,7 @@ from user code:
 
         x = torch.ones(3)
         skip_guards = torch.compiler.skip_all_guards_unsafe
-        model = torch.compile(
-            ParentWithOrigMod(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": skip_guards},
-        )
+        model = compile_with_guard_filter(ParentWithOrigMod(), skip_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -5168,18 +4937,14 @@ from user code:
         # builtins-dict key.
         self._hide_leaked_dynamo_globals()
         with _set_pool_mode("sum"):
-            compiled_fn = torch.compile(
-                global_rebind_fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
+            compiled_fn = compile_with_guard_filter(
+                global_rebind_fn, keep_global_guards
             ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
         torch._dynamo.reset()
         with _set_pool_mode("sum"):
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f, f_globals=globals())
+            loaded = self.load_saved(f_globals=globals())
             self.assertEqual(loaded(x), expected["sum"])
         with _set_pool_mode("mean"):
             with self.assertRaisesRegex(RuntimeError, "AOT_POOL_MODE"):
@@ -5199,18 +4964,14 @@ from user code:
 
         x = torch.randn(3, 4)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
         scope = {"EPS": EPS.clone()}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded(x), x * EPS)
 
         param = torch.nn.Parameter(EPS.clone(), requires_grad=False)
@@ -5243,14 +5004,12 @@ from user code:
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
-        with open(self.path(), "rb") as f:
-            omitted = torch.compiler.load_compiled_function(f, f_globals={})
+        omitted = self.load_saved(f_globals={})
         self.assertEqual(omitted(x), x * EPS)
 
         live = torch.tensor(2.0)
         scope = {"EPS": live}
-        with open(self.path(), "rb") as f:
-            bound = torch.compiler.load_compiled_function(f, f_globals=scope)
+        bound = self.load_saved(f_globals=scope)
         self.assertEqual(bound._live_global_names, ())
         self.assertEqual(bound(x), x * live)
         scope["EPS"] = torch.tensor(3.0)
@@ -5270,22 +5029,17 @@ from user code:
 
         x = torch.randn(3, 4)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
-        with open(self.path(), "rb") as f:
-            omitted = torch.compiler.load_compiled_function(f)
+        omitted = self.load_saved()
         self.assertEqual(omitted(x), x * EPS)
 
         scope: dict[str, object] = {}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         with self.assertRaisesRegex(RuntimeError, r"KeyError on G\['EPS'\]"):
             loaded(x)
         scope["EPS"] = EPS
@@ -5332,8 +5086,7 @@ from user code:
         torch._dynamo.reset()
 
         scope: dict[str, object] = {}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         with self.assertRaisesRegex(
             RuntimeError, r"KeyError on G\['AOT_CPP_SHAPE_GLOBAL'\]"
         ):
@@ -5354,12 +5107,9 @@ from user code:
             return x
 
         x = torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((x,), {})
+        )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
         self.assertTrue(builtins_key)
@@ -5368,8 +5118,7 @@ from user code:
         torch._dynamo.reset()
         scope: dict[str, object] = {"__name__": "caller_module"}
         before = set(scope)
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(set(scope) - before, {builtins_key, "__builtins__"})
         self.assertEqual(loaded(x), fn(x))
 
@@ -5419,8 +5168,7 @@ from user code:
         # so the first call could not tell the scope's value from the serialized.
         load_time = torch.tensor(3.0)
         scope = {"EPS": load_time, "AOT_UNGUARDED_PARAM": load_time_param}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded(x), x * load_time + load_time_param)
 
         rebound = torch.tensor(5.0)
@@ -5456,20 +5204,16 @@ from user code:
 
         x = torch.randn(3, 4)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
         # Not EPS.clone(): doubling 1e-7 stays inside assertEqual's tolerance.
         load_time = torch.tensor(3.0)
         scope = {"EPS": load_time}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded._live_global_names, ("EPS",))
         self.assertEqual(loaded(x), x * load_time)
         # The store landed in the bytecode's globals and left the scope alone.
@@ -5528,8 +5272,7 @@ from user code:
         load_time_eps = torch.tensor(3.0)
         load_time = {"a": torch.randn(3), "b": torch.nn.Parameter(torch.ones(3))}
         scope = {"EPS": load_time_eps, "AOT_NESTED_GLOBAL": load_time}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded._live_global_names, ("EPS",))
         expected = x * load_time_eps + load_time["a"] + load_time["b"]
         self.assertEqual(loaded(x), expected)
@@ -5566,20 +5309,16 @@ from user code:
 
         x = torch.randn(3, 4)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
         # Not EPS.clone(): see test_..._f_globals_accepted_rebind_is_served.
         load_time = torch.tensor(3.0)
         scope = {"EPS": load_time}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded(x), x * load_time)
 
         rebound = torch.nn.Parameter(torch.tensor(5.0), requires_grad=False)
@@ -5610,17 +5349,13 @@ from user code:
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
         with _set_pool_mode("sum"):
-            compiled_fn = torch.compile(
-                global_rebind_fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
+            compiled_fn = compile_with_guard_filter(
+                global_rebind_fn, keep_global_guards
             ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
         torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.load_saved()
         self.assertIs(loaded._guard_scope, _GuardScope.RECONSTRUCTED)
         with self.assertRaises(RuntimeError) as ctx:
             loaded(x)
@@ -5647,11 +5382,8 @@ from user code:
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
         with _set_pool_mode("sum"):
-            compiled_fn = torch.compile(
-                global_rebind_fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
+            compiled_fn = compile_with_guard_filter(
+                global_rebind_fn, keep_global_guards
             ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
         with open(self.path(), "rb") as f:
@@ -5693,11 +5425,8 @@ from user code:
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
         with _set_pool_mode("sum"):
-            compiled_fn = torch.compile(
-                global_rebind_fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
+            compiled_fn = compile_with_guard_filter(
+                global_rebind_fn, keep_global_guards
             ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
@@ -5705,8 +5434,7 @@ from user code:
         g = globals()
         saved = g.pop("AOT_POOL_MODE")
         try:
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f, f_globals=g)
+            loaded = self.load_saved(f_globals=g)
             with self.assertRaises(RuntimeError) as ctx:
                 loaded(x)
             message = str(ctx.exception)
@@ -5723,8 +5451,7 @@ from user code:
         # in it, so this caller gets the advice for a scope they can add the
         # name to rather than being sent to supply the scope they just passed.
         torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            empty_loaded = torch.compiler.load_compiled_function(f, f_globals={})
+        empty_loaded = self.load_saved(f_globals={})
         self.assertIs(empty_loaded._guard_scope, _GuardScope.SUPPLIED)
         with self.assertRaises(RuntimeError) as ctx:
             empty_loaded(x)
@@ -5744,11 +5471,8 @@ from user code:
         # kept global guard is rooted at GLOBAL_POOLING_CONFIG, not at an alias
         # or the builtins-dict key.
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            global_config_fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        compiled_fn = compile_with_guard_filter(
+            global_config_fn, keep_global_guards
         ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
@@ -5756,8 +5480,7 @@ from user code:
         g = globals()
         saved = GLOBAL_POOLING_CONFIG.pop("pooling")
         try:
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f, f_globals=g)
+            loaded = self.load_saved(f_globals=g)
             self.assertIs(loaded._guard_scope, _GuardScope.SUPPLIED)
             with self.assertRaises(RuntimeError) as ctx:
                 loaded(x)
@@ -5778,11 +5501,8 @@ from user code:
         # defined again in that same dict, makes the guard resolve.
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            global_rebind_fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        compiled_fn = compile_with_guard_filter(
+            global_rebind_fn, keep_global_guards
         ).aot_compile(((x,), {}))
         self.assertIs(compiled_fn._guard_scope, _GuardScope.CAPTURED)
         self.assertIsNone(compiled_fn._guard_globals)
@@ -5835,17 +5555,13 @@ from user code:
         # module's vars(), names a scope that cannot hold it.
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            calls_into_an_unnamed_scope,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        compiled_fn = compile_with_guard_filter(
+            calls_into_an_unnamed_scope, keep_global_guards
         ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
         torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.load_saved()
         self.assertIs(loaded._guard_scope, _GuardScope.RECONSTRUCTED)
         with self.assertRaises(RuntimeError) as ctx:
             loaded(x)
@@ -5909,12 +5625,7 @@ from user code:
         # raises.
         x = torch.randn(3, 3)
         self._hide_leaked_dynamo_globals()
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -6119,12 +5830,9 @@ from user code:
             return x
 
         x = torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((x,), {})
+        )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
         self.assertTrue(builtins_key)
@@ -6233,12 +5941,9 @@ from user code:
         x = torch.randn(3, 4)
         expected = fn(x)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         kept = [str(guard) for guard in guards_state.output_graph.guards]
         self.assertTrue(any("G['EPS']" in guard for guard in kept), kept)
@@ -6322,12 +6027,9 @@ from user code:
 
         x = torch.randn(3)
         with torch._dynamo.config.patch(assume_static_by_default=False):
-            compiled_fn = torch.compile(
-                fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
-            ).aot_compile(((x,), {}))
+            compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+                ((x,), {})
+            )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         self.assertTrue(guards_state.shape_code_parts.python_fallback)
         exprs = guards_state.shape_code_parts.python_code_parts.exprs
@@ -6475,12 +6177,9 @@ from user code:
             return x
 
         x = torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((x,), {})
+        )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
         self.assertTrue(builtins_key)
@@ -6529,12 +6228,9 @@ from user code:
             return x, len
 
         x = torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((x,), {})
+        )
         runtime_env = compiled_fn._artifacts.runtime_env
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
@@ -6640,12 +6336,9 @@ from user code:
 
         def save(guard_filter_fn):
             torch._dynamo.reset()
-            compiled_fn = torch.compile(
-                fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": guard_filter_fn},
-            ).aot_compile(((x,), {}))
+            compiled_fn = compile_with_guard_filter(fn, guard_filter_fn).aot_compile(
+                ((x,), {})
+            )
             runtime_env = compiled_fn._artifacts.runtime_env
             guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
             key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
@@ -6728,12 +6421,9 @@ from user code:
             return x, len
 
         lin, x = torch.nn.Linear(3, 3), torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((lin, x), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((lin, x), {})
+        )
         runtime_env = compiled_fn._artifacts.runtime_env
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
@@ -6821,12 +6511,7 @@ from user code:
         self._hide_leaked_dynamo_globals()
         mod = ParentWithChildModule()
         x = torch.randn(4, 4)
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(mod, keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         (result,) = model.forward.compiled_results
@@ -6919,11 +6604,8 @@ from user code:
                 enable_cpp_symbolic_shape_guards=True, assume_static_by_default=False
             ),
         ):
-            compiled_fn = torch.compile(
-                fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_builtin_guards},
+            compiled_fn = compile_with_guard_filter(
+                fn, keep_builtin_guards
             ).aot_compile(((x,), {}))
 
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
@@ -6972,8 +6654,7 @@ from user code:
         actual = compiled_fn(inputs)
         self.assertEqual(expected, actual)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         actual = compiled_fn(inputs)
         self.assertEqual(expected, actual)
 
@@ -7139,8 +6820,7 @@ from user code:
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
 
@@ -7155,8 +6835,7 @@ from user code:
         actual = compiled_fn(fn, *inputs)
         self.assertEqual(expected, actual)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         actual = compiled_fn(fn, *inputs)
         self.assertEqual(expected, actual)
 
@@ -7184,8 +6863,7 @@ from user code:
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
 
@@ -7212,8 +6890,7 @@ from user code:
             actual = compiled_fn(*test_inputs)
             self.assertEqual(expected, actual)
             compiled_fn.save_compiled_function(self.path())
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.load_saved()
             actual = compiled_fn(*test_inputs)
             self.assertEqual(expected, actual)
 
@@ -7288,8 +6965,7 @@ from user code:
             actual = compiled_fn(*test_inputs)
             self.assertEqual(expected, actual)
             compiled_fn.save_compiled_function(self.path())
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.load_saved()
             actual = compiled_fn(*test_inputs)
             self.assertEqual(compiled_fn._artifacts.backend_name, "aotinductor")
             self.assertEqual(expected, actual)
@@ -7319,11 +6995,8 @@ from user code:
             expected = mod(*inputs)
             actual = compiled_fn(mod, *inputs)
             self.assertEqual(expected, actual)
-            compiled_fn.save_compiled_function(self.path())
-            torch._dynamo.reset()
             with torch.compiler.set_stance("fail_on_recompile"):
-                with open(self.path(), "rb") as f:
-                    compiled_fn = torch.compiler.load_compiled_function(f)
+                compiled_fn = self.save_and_load(compiled_fn)
                 actual = compiled_fn(mod, *inputs)
                 self.assertEqual(expected, actual)
         finally:
@@ -7424,11 +7097,8 @@ from user code:
         expected = fn(*inputs)
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             actual = compiled_fn(*inputs)
             self.assertEqual(expected, actual)
 
@@ -7449,13 +7119,9 @@ from user code:
         compiled_fn.save_compiled_function(self.path())
 
         with self.assertRaisesRegex(RuntimeError, "Missing required external ref"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.load_saved()
 
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(
-                f, f_globals=fn.__globals__
-            )
+        compiled_fn = self.load_saved(f_globals=fn.__globals__)
         actual = compiled_fn(*test_inputs)
         self.assertEqual(expected.x, actual.x)
 
@@ -7470,10 +7136,7 @@ from user code:
 
         # Save and reload without f_globals
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            loaded_fn = torch.compiler.load_compiled_function(
-                f, f_globals=fn.__globals__
-            )
+        loaded_fn = self.load_saved(f_globals=fn.__globals__)
 
         expected = fn(x)
         actual = loaded_fn(x)
@@ -7519,8 +7182,7 @@ from user code:
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
-        with open(self.path(), "rb") as f:
-            loaded_fn = torch.compiler.load_compiled_function(f)
+        loaded_fn = self.load_saved()
 
         inputs = (
             torch.randn(3, 4, device=GPU_TYPE, requires_grad=True),
@@ -7566,8 +7228,7 @@ from user code:
                 aot_fn.save_compiled_function(self.path())
                 torch._dynamo.reset()
 
-                with open(self.path(), "rb") as f:
-                    loaded_fn = torch.compiler.load_compiled_function(f)
+                loaded_fn = self.load_saved()
 
                 x, w = torch.randn(2, 4), torch.nn.Parameter(torch.randn(4, 4))
                 self.assertEqual(loaded_fn(x, w), fn(x, w))

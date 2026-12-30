@@ -112,6 +112,16 @@ class AOTCompileTestCase(torch._inductor.test_case.TestCase):
         DynamoCache.clear()
         PrecompileContext.clear()
 
+    def load_saved(self, **kwargs):
+        with open(self.path(), "rb") as f:
+            return torch.compiler.load_compiled_function(f, **kwargs)
+
+    def save_and_load(self, compiled_fn, **kwargs):
+        # Between the two, a fresh Dynamo, as in a new process.
+        compiled_fn.save_compiled_function(self.path())
+        torch._dynamo.reset()
+        return self.load_saved(**kwargs)
+
     def _hide_leaked_dynamo_globals(self):
         # A capture in this process leaks Dynamo's synthetic globals into the
         # module dict of the code it compiles: the test's own module, or this
@@ -257,6 +267,16 @@ def keep_global_guards(guard_entries):
         and not any(d in unsupported for d in g.derived_guard_types)
         for g in guard_entries
     ]
+
+
+def compile_with_guard_filter(fn, guard_filter_fn):
+    """torch.compile for the eager backend, with fullgraph=True and guard_filter_fn."""
+    return torch.compile(
+        fn,
+        fullgraph=True,
+        backend="eager",
+        options={"guard_filter_fn": guard_filter_fn},
+    )
 
 
 class RaisesOnCompare:
