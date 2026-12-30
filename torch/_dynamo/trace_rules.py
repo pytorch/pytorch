@@ -459,7 +459,8 @@ manual_torch_name_rule_map: dict[
     "torch.utils._pytree._get_node_type": PyTreeGetNodeTypeFunctionVariable,
     "torch.utils._pytree.tree_is_leaf": PyTreeTreeIsLeafFunctionVariable,
     # torch.utils._python_dispatch is in MOD_INLINELIST; override so the handler
-    # in variables/torch.py fires instead of graph-breaking on _len_torch_dispatch_stack.
+    # in variables/_torch_handlers_overrides.py fires instead of graph-breaking on
+    # _len_torch_dispatch_stack.
     "torch.utils._python_dispatch._get_current_dispatch_mode_stack": TorchInGraphFunctionVariable,
     "torch._utils_internal.justknobs_check": UserFunctionVariable,
     "inspect.signature": InspectSignatureVariable,
@@ -1154,12 +1155,10 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._log_api_usage_once",
         "torch._C._logging_set_logger",
         "torch._C._meta_in_tls_dispatch_include",
-        "torch._C._mps_acquireEvent",
         "torch._C._mps_currentAllocatedMemory",
         "torch._C._mps_deviceSynchronize",
         "torch._C._mps_driverAllocatedMemory",
         "torch._C._mps_recommendedMaxMemory",
-        "torch._C._mps_elapsedTimeOfEvents",
         "torch._C._mps_emptyCache",
         "torch._C._mps_get_default_generator",
         "torch._C._mps_is_available",
@@ -1167,12 +1166,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._mps_is_on_macos_13_or_newer",
         "torch._C._mps_profilerStartTrace",
         "torch._C._mps_profilerStopTrace",
-        "torch._C._mps_queryEvent",
-        "torch._C._mps_recordEvent",
-        "torch._C._mps_releaseEvent",
         "torch._C._mps_setMemoryFraction",
-        "torch._C._mps_synchronizeEvent",
-        "torch._C._mps_waitForEvent",
         "torch._C._multiprocessing_init",
         "torch._C._nccl_all_gather",
         "torch._C._nccl_all_reduce",
