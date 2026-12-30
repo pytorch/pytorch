@@ -2424,6 +2424,10 @@ class DunderDictVariable(ConstDictVariable):
         # __dict__ escapes.
         self.owner = vt
         self.items = SideEffectsProxyDict(vt, tx)
+        # The entries live in the owner's pending attribute stores. Holding the
+        # owner as a VT field lets VariableTracker.visit reach it, so the dead
+        # object pruning does not drop those stores while this dict is live.
+        self.owner = vt
 
     def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
