@@ -468,11 +468,12 @@ namespace detail {
 // so hasDeviceGuardImpl() stays false and a later registration is not
 // shadowed.
 //
-// Still throws under fake mode for device types without a backend component
-// (no FakeGuardImpl exists for them), and for PrivateUse1: it is the generic
-// out-of-tree slot, and an empty slot there most often means the extension
-// was never imported, which should keep reporting "not linked with support"
-// rather than silently trace as a fake device.
+// Still throws under fake mode for device types not in
+// C10_FORALL_BACKEND_DEVICE_TYPES (no FakeGuardImpl exists for them), and for
+// PrivateUse1: it is the generic out-of-tree slot, and an empty slot there
+// most often means the extension was never imported, which should keep
+// reporting "not linked with support" rather than silently trace as a fake
+// device.
 C10_API const DeviceGuardImplInterface* getDeviceGuardImplSlow(DeviceType type);
 } // namespace detail
 

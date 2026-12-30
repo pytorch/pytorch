@@ -140,6 +140,19 @@ struct UnregisteredGuardImpl {
   const DeviceGuardImplInterface* saved_;
 };
 
+struct ScopedFakeTensorModeState {
+  ScopedFakeTensorModeState() {
+    FakeTensorModeTLS::set_state(
+        std::make_shared<c10::FakeTensorMode>(nullptr, nullptr));
+  }
+  ~ScopedFakeTensorModeState() {
+    FakeTensorModeTLS::reset_state();
+  }
+  ScopedFakeTensorModeState(const ScopedFakeTensorModeState&) = delete;
+  ScopedFakeTensorModeState& operator=(const ScopedFakeTensorModeState&) =
+      delete;
+};
+
 // While a fake tensor mode is active, an unlinked device type gets a fake
 // guard that is not stored in the registry, except PrivateUse1 (see Note
 // [Fake guard for unlinked device types]).
@@ -168,10 +181,8 @@ TEST(GetDeviceGuardImpl, FakeGuardOnlyUnderFakeMode) {
   ASSERT_THROW(getDeviceGuardImpl(type), c10::Error);
   {
     // A C++ fake tensor mode installed on this thread.
-    FakeTensorModeTLS::set_state(
-        std::make_shared<c10::FakeTensorMode>(nullptr, nullptr));
+    ScopedFakeTensorModeState fake_mode;
     expectFakeGuardForUnlinked(type);
-    FakeTensorModeTLS::reset_state();
   }
   ASSERT_THROW(getDeviceGuardImpl(type), c10::Error);
 }
