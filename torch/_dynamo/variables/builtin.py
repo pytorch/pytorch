@@ -719,74 +719,16 @@ class BuiltinVariable(TypeVariable):
         VariableTracker | None,
     ]:
         from .builder import SourcelessBuilder
-        from .lazy import (
-            ComputedLazyConstantVariable,
-            LazyConstantVariable,
-            LazyVariableTracker,
-        )
+        from .lazy import LazyVariableTracker
 
         obj = SourcelessBuilder.create_internal_builtin(fn)
         handlers: list[_HandlerCallback] = []
 
-        lazy_constant_types = (LazyConstantVariable, ComputedLazyConstantVariable)
         lazy_types = [t for t in arg_types if issubclass(t, LazyVariableTracker)]
         if lazy_types:
-            if not all(issubclass(t, lazy_constant_types) for t in lazy_types):
-                # Realize non-constant lazy args and re-dispatch.  Any
-                # lazy constant args are kept and handled on the
-                # second dispatch through the branch below.
-                return lambda tx, args, kwargs: obj.call_function(
-                    tx,
-                    [
-                        a.realize()
-                        if isinstance(a, LazyVariableTracker)
-                        and not isinstance(a, lazy_constant_types)
-                        else a
-                        for a in args
-                    ],
-                    kwargs,
-                )
-
-            # Only lazy constant types.  Install type guards
-            # and resolve the dispatch type.  If the resolved type is
-            # ConstantVariable (the common case), delegate to a handler
-            # built for ConstantVariable.  Otherwise (e.g. specialize_int=
-            # False turned the int into a SymNodeVariable), realize and
-            # re-dispatch so the correct handler is used.
-            inner_handler = BuiltinVariable._make_handler(
-                fn,
-                [
-                    ConstantVariable if issubclass(t, lazy_constant_types) else t
-                    for t in arg_types
-                ],
-                has_kwargs,
+            return BuiltinVariable._make_lazy_handler(
+                fn, obj, arg_types, lazy_types, has_kwargs
             )
-
-            def lazy_constant_handler(
-                tx: "InstructionTranslatorBase",
-                args: list[VariableTracker],
-                kwargs: dict[str, VariableTracker],
-            ) -> VariableTracker | None:
-                if not kwargs:
-                    result = _try_computed_lazy_constant(fn, args)
-                    if result is not None:
-                        return result
-                for a in args:
-                    if isinstance(a, lazy_constant_types):
-                        if a.get_handler_type_for_dispatch() is not ConstantVariable:
-                            return obj.call_function(
-                                tx,
-                                [
-                                    v.realize()
-                                    if isinstance(v, lazy_constant_types)
-                                    else v
-                                    for v in args
-                                ],
-                                kwargs,
-                            )
-                return inner_handler(tx, args, kwargs)
-
-            return lazy_constant_handler
 
         if inspect.isclass(fn) and (
             issubclass(fn, BaseException)
@@ -795,22 +737,7 @@ class BuiltinVariable(TypeVariable):
             # False
             or fn is GeneratorExit
         ):
-
-            def create_exception_class_object(
-                tx: "InstructionTranslatorBase",
-                args: list[VariableTracker],
-                kwargs: dict[str, VariableTracker],
-            ) -> VariableTracker:
-                from ..trace_rules import is_builtin_callable
-
-                # Preserve keyword-aware initializers and exception-group __new__ validation.
-                if is_builtin_callable(fn) and not issubclass(
-                    fn, (ImportError, AttributeError, NameError, BaseExceptionGroup)
-                ):
-                    no_keywords(tx, fn.__name__, kwargs)
-                return variables.ExceptionVariable.create(fn, args, kwargs)
-
-            return create_exception_class_object
+            return BuiltinVariable._make_exception_class_handler(fn)
 
         if obj.can_insert_in_graph() and not (
             fn is operator.getitem
@@ -828,91 +755,226 @@ class BuiltinVariable(TypeVariable):
         # Handle binary ops (e.g. __add__ / __radd__, __iadd__, etc.)
         # NB: Tensor args are handled above and not here
         if len(arg_types) == 2 and not has_kwargs:
-            # Try to find a handler for the arg types; otherwise, fall through to constant handler
-            binop_handlers = BuiltinVariable._find_binop_handler(fn, *arg_types)
-            if not binop_handlers:
-                pass
-            elif len(binop_handlers) == 1:
-                (binop_handler,) = binop_handlers
-                handlers.append(lambda tx, args, _: binop_handler(tx, *args))
-            else:
-
-                def call_binop_handlers(
-                    tx: "InstructionTranslatorBase", args: Any, _: Any
-                ) -> Any:
-                    # pyrefly: ignore [not-iterable]
-                    for fn in binop_handlers:
-                        rv = fn(tx, *args)
-                        if rv:
-                            return rv
-                    return None
-
-                handlers.append(call_binop_handlers)
+            binop_handler = BuiltinVariable._make_binop_handler(fn, arg_types)
+            if binop_handler is not None:
+                handlers.append(binop_handler)
 
         self_handler = getattr(obj, f"call_{fn.__name__}", None)
         if self_handler:
+            handlers.append(BuiltinVariable._make_self_handler(fn, obj, self_handler))
 
-            def call_self_handler(
+        if obj.can_constant_fold_through():
+            handlers.append(
+                BuiltinVariable._make_constant_fold_handler(fn, arg_types, has_kwargs)
+            )
+
+        return BuiltinVariable._dispatch_to_handlers(
+            fn, arg_types, has_kwargs, handlers
+        )
+
+    @staticmethod
+    def _make_lazy_handler(
+        fn: Callable[..., Any],
+        obj: "BuiltinVariable",
+        arg_types: list[type],
+        lazy_types: list[type],
+        has_kwargs: bool,
+    ) -> _HandlerCallback:
+        from .lazy import (
+            ComputedLazyConstantVariable,
+            LazyConstantVariable,
+            LazyVariableTracker,
+        )
+
+        lazy_constant_types = (LazyConstantVariable, ComputedLazyConstantVariable)
+        if not all(issubclass(t, lazy_constant_types) for t in lazy_types):
+            # Realize non-constant lazy args and re-dispatch.  Any
+            # lazy constant args are kept and handled on the
+            # second dispatch through the branch below.
+            return lambda tx, args, kwargs: obj.call_function(
+                tx,
+                [
+                    a.realize()
+                    if isinstance(a, LazyVariableTracker)
+                    and not isinstance(a, lazy_constant_types)
+                    else a
+                    for a in args
+                ],
+                kwargs,
+            )
+
+        # Only lazy constant types.  Install type guards
+        # and resolve the dispatch type.  If the resolved type is
+        # ConstantVariable (the common case), delegate to a handler
+        # built for ConstantVariable.  Otherwise (e.g. specialize_int=
+        # False turned the int into a SymNodeVariable), realize and
+        # re-dispatch so the correct handler is used.
+        inner_handler = BuiltinVariable._make_handler(
+            fn,
+            [
+                ConstantVariable if issubclass(t, lazy_constant_types) else t
+                for t in arg_types
+            ],
+            has_kwargs,
+        )
+
+        def lazy_constant_handler(
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker | None:
+            if not kwargs:
+                result = _try_computed_lazy_constant(fn, args)
+                if result is not None:
+                    return result
+            for a in args:
+                if isinstance(a, lazy_constant_types):
+                    if a.get_handler_type_for_dispatch() is not ConstantVariable:
+                        return obj.call_function(
+                            tx,
+                            [
+                                v.realize() if isinstance(v, lazy_constant_types) else v
+                                for v in args
+                            ],
+                            kwargs,
+                        )
+            return inner_handler(tx, args, kwargs)
+
+        return lazy_constant_handler
+
+    @staticmethod
+    def _make_exception_class_handler(fn: type) -> _HandlerCallback:
+        def create_exception_class_object(
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker:
+            from ..trace_rules import is_builtin_callable
+
+            # Preserve keyword-aware initializers and exception-group __new__ validation.
+            if is_builtin_callable(fn) and not issubclass(
+                fn, (ImportError, AttributeError, NameError, BaseExceptionGroup)
+            ):
+                no_keywords(tx, fn.__name__, kwargs)
+            return variables.ExceptionVariable.create(fn, args, kwargs)
+
+        return create_exception_class_object
+
+    @staticmethod
+    def _make_binop_handler(
+        fn: Callable[..., Any], arg_types: list[type]
+    ) -> _HandlerCallback | None:
+        # Try to find a handler for the arg types; otherwise, fall through to constant handler
+        binop_handlers = BuiltinVariable._find_binop_handler(fn, *arg_types)
+        if not binop_handlers:
+            return None
+        if len(binop_handlers) == 1:
+            (binop_handler,) = binop_handlers
+            return lambda tx, args, _: binop_handler(tx, *args)
+
+        def call_binop_handlers(
+            tx: "InstructionTranslatorBase", args: Any, _: Any
+        ) -> Any:
+            # pyrefly: ignore [not-iterable]
+            for fn in binop_handlers:
+                rv = fn(tx, *args)
+                if rv:
+                    return rv
+            return None
+
+        return call_binop_handlers
+
+    @staticmethod
+    def _make_self_handler(
+        fn: Callable[..., Any],
+        obj: "BuiltinVariable",
+        self_handler: Callable[..., VariableTracker | None],
+    ) -> _HandlerCallback:
+        def call_self_handler(
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker | None:
+            try:
+                # pyrefly: ignore [not-callable]
+                return self_handler(tx, *args, **kwargs)
+            except TypeError:
+                # Check if binding is bad. inspect signature bind is expensive.
+                # So check only when handler call fails.
+                try:
+                    # pyrefly: ignore [bad-argument-type]
+                    inspect.signature(self_handler).bind(tx, *args, **kwargs)
+                except TypeError as e:
+                    has_constant_handler = obj.has_constant_handler(args, kwargs)
+                    if not has_constant_handler:
+                        log.warning(
+                            "incorrect arg count %s %s and no constant handler",
+                            self_handler,
+                            e,
+                        )
+                        raise_args_mismatch(
+                            tx,
+                            fn.__name__,
+                            expect=str(inspect.signature(self_handler)),
+                            actual=f"{args} {kwargs}",
+                        )
+                else:
+                    raise
+            except Unsupported as exc:
+                has_constant_handler = obj.has_constant_handler(args, kwargs)
+                if not has_constant_handler:
+                    raise
+                # Actually, we will handle this just fine
+                exc.remove_from_stats()
+            return None
+
+        return call_self_handler
+
+    @staticmethod
+    def _make_constant_fold_handler(
+        fn: Callable[..., Any], arg_types: list[type], has_kwargs: bool
+    ) -> _HandlerCallback:
+        if all(issubclass(x, ConstantVariable) for x in arg_types) and not has_kwargs:
+
+            def constant_fold_handler(
                 tx: "InstructionTranslatorBase",
                 args: list[VariableTracker],
                 kwargs: dict[str, VariableTracker],
             ) -> VariableTracker | None:
+                # fast path
                 try:
-                    # pyrefly: ignore [not-callable]
-                    return self_handler(tx, *args, **kwargs)
-                except TypeError:
-                    # Check if binding is bad. inspect signature bind is expensive.
-                    # So check only when handler call fails.
-                    try:
-                        # pyrefly: ignore [bad-argument-type]
-                        inspect.signature(self_handler).bind(tx, *args, **kwargs)
-                    except TypeError as e:
-                        has_constant_handler = obj.has_constant_handler(args, kwargs)
-                        if not has_constant_handler:
-                            log.warning(
-                                "incorrect arg count %s %s and no constant handler",
-                                self_handler,
-                                e,
-                            )
-                            raise_args_mismatch(
-                                tx,
-                                fn.__name__,
-                                expect=str(inspect.signature(self_handler)),
-                                actual=f"{args} {kwargs}",
-                            )
-                    else:
-                        raise
-                except Unsupported as exc:
-                    has_constant_handler = obj.has_constant_handler(args, kwargs)
-                    if not has_constant_handler:
-                        raise
-                    # Actually, we will handle this just fine
-                    exc.remove_from_stats()
-                return None
+                    res = fn(
+                        *[x.as_python_constant() for x in args],
+                    )
+                except Exception as exc:
+                    raise_observed_exception(
+                        type(exc),
+                        tx,
+                        args=list(exc.args),
+                    )
+                except AsPythonConstantNotImplementedError as exc:
+                    unimplemented(
+                        gb_type="constant fold exception",
+                        context=f"attempted to run function {fn} with arguments {args}",
+                        explanation="Encountered exception when attempting to constant fold.",
+                        hints=[*graph_break_hints.DYNAMO_BUG],
+                        from_exc=exc,
+                    )
+                return VariableTracker.build(tx, res)
 
-            handlers.append(call_self_handler)
+        else:
 
-        if obj.can_constant_fold_through():
-            if (
-                all(issubclass(x, ConstantVariable) for x in arg_types)
-                and not has_kwargs
-            ):
-
-                def constant_fold_handler(
-                    tx: "InstructionTranslatorBase",
-                    args: list[VariableTracker],
-                    kwargs: dict[str, VariableTracker],
-                ) -> VariableTracker | None:
-                    # fast path
+            def constant_fold_handler(
+                tx: "InstructionTranslatorBase",
+                args: list[VariableTracker],
+                kwargs: dict[str, VariableTracker],
+            ) -> VariableTracker | None:
+                # path with a runtime check
+                if check_unspec_or_constant_args(args, kwargs):
                     try:
                         res = fn(
                             *[x.as_python_constant() for x in args],
-                        )
-                    except Exception as exc:
-                        raise_observed_exception(
-                            type(exc),
-                            tx,
-                            args=list(exc.args),
+                            **{k: v.as_python_constant() for k, v in kwargs.items()},
                         )
                     except AsPythonConstantNotImplementedError as exc:
                         unimplemented(
@@ -922,43 +984,24 @@ class BuiltinVariable(TypeVariable):
                             hints=[*graph_break_hints.DYNAMO_BUG],
                             from_exc=exc,
                         )
+                    except Exception as exc:
+                        raise_observed_exception(
+                            type(exc),
+                            tx,
+                            args=list(exc.args),
+                        )
                     return VariableTracker.build(tx, res)
+                return None
 
-            else:
+        return constant_fold_handler
 
-                def constant_fold_handler(
-                    tx: "InstructionTranslatorBase",
-                    args: list[VariableTracker],
-                    kwargs: dict[str, VariableTracker],
-                ) -> VariableTracker | None:
-                    # path with a runtime check
-                    if check_unspec_or_constant_args(args, kwargs):
-                        try:
-                            res = fn(
-                                *[x.as_python_constant() for x in args],
-                                **{
-                                    k: v.as_python_constant() for k, v in kwargs.items()
-                                },
-                            )
-                        except AsPythonConstantNotImplementedError as exc:
-                            unimplemented(
-                                gb_type="constant fold exception",
-                                context=f"attempted to run function {fn} with arguments {args}",
-                                explanation="Encountered exception when attempting to constant fold.",
-                                hints=[*graph_break_hints.DYNAMO_BUG],
-                                from_exc=exc,
-                            )
-                        except Exception as exc:
-                            raise_observed_exception(
-                                type(exc),
-                                tx,
-                                args=list(exc.args),
-                            )
-                        return VariableTracker.build(tx, res)
-                    return None
-
-            handlers.append(constant_fold_handler)
-
+    @staticmethod
+    def _dispatch_to_handlers(
+        fn: Callable[..., Any],
+        arg_types: list[type],
+        has_kwargs: bool,
+        handlers: list[_HandlerCallback],
+    ) -> _HandlerCallback:
         def call_unimplemented(args: list[VariableTracker]) -> None:
             real_arg_types = [arg.python_type_name() for arg in args]
             unimplemented(
