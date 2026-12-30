@@ -4947,11 +4947,14 @@ class CreateTMADescriptorExperimentalVariable(VariableTracker):
         )
 
 
-def _get_tma_descriptor_import_path(
+def _guard_tma_descriptor_factory(
     tx: "InstructionTranslatorBase",
     descriptor_type: type[Any],
     factory: Callable[..., Any],
-) -> tuple[str, str]:
+) -> tuple[str, str, AttrSource]:
+    """Guard that ``factory`` is the ``from_tensor`` of an importable
+    ``descriptor_type``. Returns the module and name of the class, and the
+    source of the factory's function."""
     descriptor_module = descriptor_type.__module__
     descriptor_class = descriptor_type.__name__
     descriptor_path = f"{descriptor_module}.{descriptor_class}"
@@ -5005,7 +5008,7 @@ def _get_tma_descriptor_import_path(
         factory_source = AttrSource(factory_source, "__func__")
     install_guard(factory_source.make_guard(GuardBuilder.FUNCTION_MATCH))
     install_guard(factory_source.make_guard(GuardBuilder.CLOSURE_MATCH))
-    return descriptor_module, descriptor_class
+    return descriptor_module, descriptor_class, factory_source
 
 
 class CreateTMADescriptorStableVariable(VariableTracker):
@@ -5044,15 +5047,9 @@ class CreateTMADescriptorStableVariable(VariableTracker):
             )
 
         tensor, block_shape, supplied_options = bound_call
-        descriptor_module, descriptor_class = _get_tma_descriptor_import_path(
-            tx, self.descriptor_type, self.factory
+        descriptor_module, descriptor_class, factory_source = (
+            _guard_tma_descriptor_factory(tx, self.descriptor_type, self.factory)
         )
-        factory_source = AttrSource(
-            AttrSource(tx.import_source(descriptor_module), descriptor_class),
-            "from_tensor",
-        )
-        if isinstance(self.factory, types.MethodType):
-            factory_source = AttrSource(factory_source, "__func__")
         if any(default_index is not None for _, default_index in supplied_options):
             install_guard(
                 AttrSource(factory_source, "__defaults__").make_guard(
