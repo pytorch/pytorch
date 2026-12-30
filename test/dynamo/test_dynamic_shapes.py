@@ -16,6 +16,7 @@ try:
         test_dataclasses,
         test_export,
         test_functions,
+        test_functions_iter,
         test_functions_math,
         test_functions_partial,
         test_functions_wrappers,
@@ -46,6 +47,7 @@ except ImportError:
     import test_dataclasses
     import test_export
     import test_functions
+    import test_functions_iter
     import test_functions_math
     import test_functions_partial
     import test_functions_wrappers
@@ -112,6 +114,7 @@ tests = [
     test_functions_math.FunctionMathTests,
     test_functions_partial.FunctionPartialTests,
     test_functions_wrappers.FunctionWrapperTests,
+    test_functions_iter.FunctionIterTests,
     test_guards.GuardTests,
     test_itertools.ItertoolsTests,
     test_list.SequenceTracingTests,
