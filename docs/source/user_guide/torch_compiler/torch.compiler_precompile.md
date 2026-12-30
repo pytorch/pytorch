@@ -288,7 +288,7 @@ deprecated since PyTorch 2.17 and will be removed in 2.19.
 | One compiled graph per `aot_compile` call | One capture holds every variant that its calls compile. |
 | `fullgraph=True` is required | Graph breaks are captured too. |
 | `backend=`, `mode=`, `options=` on `torch.compile` | The same arguments on `capture`. |
-| A custom backend that returns a `SerializableCallable` | Pass the same backend to `capture`. |
+| A custom backend that returns a `SerializableCallable` | Pass the same backend to `capture`. Its class has to be importable where the artifact is loaded. |
 | `dynamic=` on `torch.compile` | `tracer=torch.precompile.DynamoTracer(dynamic=...)`, or calls with two sizes. |
 | `options={"guard_filter_fn": ...}` | `tracer=torch.precompile.DynamoTracer(guard_filter_fn=...)` |
 | `external_data=` when saving and loading, `f_globals=` when loading | Not needed. Globals are read from the function's own module, which the artifact imports. A value that a closure held becomes an argument of the function. |
