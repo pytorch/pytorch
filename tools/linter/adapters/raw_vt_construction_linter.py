@@ -50,6 +50,7 @@ _BUILDER_FILES = frozenset(
         "_builder_numpy.py",
         "_builder_torch_objects.py",
         "_builder_triton.py",
+        "_builder_types.py",
         "builder.py",
     }
 )
