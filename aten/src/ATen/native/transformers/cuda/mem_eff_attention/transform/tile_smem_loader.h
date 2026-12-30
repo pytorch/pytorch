@@ -24,8 +24,8 @@ template <
     int ElementsPerAccess> // thread access width in elements
 class TileSmemLoader {
  public:
-  // Pad each row by 16B to avoid shared-memory bank conflicts when reading bias tiles.
-  static constexpr int kSmemPad = 128 / cutlass::sizeof_bits<scalar_t>::value;
+  // Pad each row by one vector access to reduce shared-memory bank conflicts.
+  static constexpr int kSmemPad = ElementsPerAccess;
   static constexpr int kSmemStride = ThreadblockTileShape::kColumn + kSmemPad;
 
   using SmemTile =
