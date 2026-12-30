@@ -7372,18 +7372,172 @@ for dtype, tol in {tols}.items():
     def test_sort_padding_extremum_indices(self):
         # Regression: bitonic-sort padding slots in the Metal kernel hold the
         # dtype-extremum (True for bool asc, INT_MAX for int asc, NaN for float
-        # asc). Real inputs equal to that extremum tie with padding, unstable
-        # tie-breaks used to let padding's out-of-range index leak into the
-        # output. Every output index must be in [0, size).
+        # asc; False / INT_MIN / -inf for descending). Real inputs equal to that
+        # extremum tie with padding; output indices must form a valid
+        # permutation of [0, size).
         cases = [
             torch.tensor([True, False, True, False, True], device="mps"),
-            torch.tensor([1, torch.iinfo(torch.int32).max, 2], dtype=torch.int32, device="mps"),
-            torch.tensor([1.0, float('nan'), 2.0, float('nan'), 3.0], device="mps"),
+            torch.tensor(
+                [1, torch.iinfo(torch.int32).max, torch.iinfo(torch.int32).min, 2],
+                dtype=torch.int32,
+                device="mps",
+            ),
+            torch.tensor(
+                [1, torch.iinfo(torch.int16).max, torch.iinfo(torch.int16).min, 2],
+                dtype=torch.int16,
+                device="mps",
+            ),
+            torch.tensor(
+                [1.0, float("nan"), float("-inf"), float("inf"), float("nan"), 3.0],
+                device="mps",
+            ),
         ]
-        for t in cases:
-            _, idx = torch.sort(t)
-            self.assertLess(idx.max().item(), t.numel())
-            self.assertEqual(torch.gather(t, 0, idx), torch.sort(t.cpu())[0])
+        for descending in (False, True):
+            for t in cases:
+                mv, idx = torch.sort(t, descending=descending)
+                idx_cpu = idx.cpu()
+                self.assertEqual(idx_cpu.sort(dim=-1).values, torch.arange(t.numel()))
+                self.assertEqual(torch.gather(t, 0, idx), mv)
+                self.assertEqual(
+                    mv.cpu(), torch.sort(t.cpu(), descending=descending)[0]
+                )
+
+        # Multi-block index boundary: n_rows=256 bypasses should_use_radix so
+        # 65535 (padded) & 65536 (full) exercise _u16 multi-block merge and
+        # 65537 exercises the transition back to 32-bit indices.
+        for sz in (65535, 65536, 65537):
+            expected_perm = torch.arange(sz).expand(256, sz)
+            for dtype in (torch.int16, torch.float32):
+                if dtype == torch.int16:
+                    t = torch.full(
+                        (256, sz),
+                        torch.iinfo(torch.int16).max,
+                        dtype=dtype,
+                        device="mps",
+                    )
+                    t[:, ::3] = torch.iinfo(torch.int16).min
+                else:
+                    t = torch.full((256, sz), float("nan"), dtype=dtype, device="mps")
+                    t[:, ::3] = float("-inf")
+                for descending in (False, True):
+                    mv, idx = torch.sort(t, dim=-1, descending=descending)
+                    idx_cpu = idx.cpu()
+                    self.assertEqual(idx_cpu.sort(dim=-1).values, expected_perm)
+                    self.assertEqual(torch.gather(t, -1, idx), mv)
+                    expected_row = torch.sort(t[0].cpu(), descending=descending)[0]
+                    self.assertEqual(mv.cpu(), expected_row.expand_as(mv))
+
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    @parametrize("descending", [False, True])
+    def test_sort_single_block_stable_float_specials(self, dtype, descending):
+        # Exercises the canonicalized keyed single-block stable float path with
+        # interleaved -0.0/+0.0 (preserving relative order and sign bits), NaNs,
+        # infs, padded non-power-of-two sizes, strided views, and in-place
+        # aliasing. n_rows=4 avoids the n_rows<=2 multi-block split, and 2-byte
+        # float sizes stay < 2048 so dispatch stays on single-block rather than
+        # sort_radix.
+        specials = torch.tensor(
+            [
+                0.0,
+                -0.0,
+                float("nan"),
+                -1.5,
+                0.0,
+                -0.0,
+                float("-inf"),
+                float("inf"),
+                float("nan"),
+                1.5,
+            ],
+            dtype=dtype,
+        )
+        sizes = (
+            (5, 127, 129, 2047, 3000, 4096)
+            if dtype == torch.float32
+            else (5, 127, 129, 1024, 2047)
+        )
+        for sz in sizes:
+            reps = (sz + specials.numel() - 1) // specials.numel()
+            cpu = specials.repeat(4, reps)[:, :sz].contiguous()
+            mps = cpu.to("mps")
+            cv, ci = torch.sort(cpu, dim=-1, descending=descending, stable=True)
+            mv, mi = torch.sort(mps, dim=-1, descending=descending, stable=True)
+            self.assertEqual(cv, mv.cpu())
+            self.assertEqual(ci, mi.cpu())
+            gathered = torch.gather(mps, -1, mi)
+            non_nan = ~torch.isnan(mv)
+            self.assertEqual(
+                torch.signbit(mv)[non_nan], torch.signbit(gathered)[non_nan]
+            )
+
+        # Non-contiguous strided view on MPS (slice after .to("mps"))
+        mps_strided = specials.repeat(4, 40).to("mps")[:, ::2]
+        self.assertEqual(mps_strided.stride(-1), 2)
+        cpu_strided = mps_strided.cpu()
+        cv, ci = torch.sort(cpu_strided, dim=-1, descending=descending, stable=True)
+        mv, mi = torch.sort(mps_strided, dim=-1, descending=descending, stable=True)
+        self.assertEqual(cv, mv.cpu())
+        self.assertEqual(ci, mi.cpu())
+        gathered = torch.gather(mps_strided, -1, mi)
+        non_nan = ~torch.isnan(mv)
+        self.assertEqual(torch.signbit(mv)[non_nan], torch.signbit(gathered)[non_nan])
+
+        # In-place out=(x, idx) aliasing
+        orig_inplace = specials.repeat(4, 20)
+        mps_inplace = orig_inplace.to("mps")
+        expected_v, expected_i = torch.sort(
+            orig_inplace, dim=-1, descending=descending, stable=True
+        )
+        out_i = torch.empty_like(expected_i, device="mps")
+        torch.sort(
+            mps_inplace,
+            dim=-1,
+            descending=descending,
+            stable=True,
+            out=(mps_inplace, out_i),
+        )
+        self.assertEqual(expected_v, mps_inplace.cpu())
+        self.assertEqual(expected_i, out_i.cpu())
+        gathered = torch.gather(orig_inplace, -1, expected_i)
+        non_nan = ~torch.isnan(expected_v)
+        self.assertEqual(
+            torch.signbit(mps_inplace.cpu())[non_nan], torch.signbit(gathered)[non_nan]
+        )
+
+    @parametrize("descending", [False, True])
+    def test_sort_multi_block_stable_float(self, descending):
+        # Regression: multi-block stable=True float32 sorts must stay on the
+        # stable merge path rather than mb_sort_block_fkey (which runs with
+        # STABLE=false). All shapes below dispatch to multi-block float32 merge.
+        for rows, sz in ((1, 4096), (1, 2049), (2, 3000), (3, 4097)):
+            cpu = torch.full((rows, sz), 2.0, dtype=torch.float32)
+            cpu[:, :3] = torch.tensor([1.0, 1.0, 0.0], dtype=torch.float32)
+            if descending:
+                cpu.neg_()
+            cv, ci = torch.sort(cpu, dim=-1, descending=descending, stable=True)
+            mv, mi = torch.sort(
+                cpu.to("mps"), dim=-1, descending=descending, stable=True
+            )
+            self.assertEqual(cv, mv.cpu())
+            self.assertEqual(ci, mi.cpu())
+
+        specials = torch.tensor(
+            [0.0, -0.0, float("nan"), 1.0, 1.0, 0.0, -0.0, float("nan")],
+            dtype=torch.float32,
+        )
+        for rows, sz in ((2, 3000), (3, 4097)):
+            reps = (sz + specials.numel() - 1) // specials.numel()
+            cpu = specials.repeat(rows, reps)[:, :sz].contiguous()
+            mps = cpu.to("mps")
+            cv, ci = torch.sort(cpu, dim=-1, descending=descending, stable=True)
+            mv, mi = torch.sort(mps, dim=-1, descending=descending, stable=True)
+            self.assertEqual(cv, mv.cpu())
+            self.assertEqual(ci, mi.cpu())
+            gathered = torch.gather(mps, -1, mi)
+            non_nan = ~torch.isnan(mv)
+            self.assertEqual(
+                torch.signbit(mv)[non_nan], torch.signbit(gathered)[non_nan]
+            )
 
     @parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16, torch.int32, torch.int64])
     @parametrize("descending", [False, True])

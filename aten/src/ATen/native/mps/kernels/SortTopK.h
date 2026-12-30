@@ -18,9 +18,14 @@ kernel void sort_block_topk(
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]]) {
   constexpr int ELEMS_PER_TG = TPTG * TN;
+  static_assert(
+      ELEMS_PER_TG <= 65534, "ushort index requires ELEMS_PER_TG <= 65534");
   threadgroup T tgv[ELEMS_PER_TG];
-  threadgroup uint tgi[ELEMS_PER_TG];
-  sort_block_body<T, TPTG, TN, /*STABLE=*/false>(
+  threadgroup ushort tgi[ELEMS_PER_TG];
+  // Keep STABLE=true so single-block integer median selection preserves CPU's
+  // index tie-breaking on duplicate keys (float topk/kthvalue uses
+  // sort_block_fkey).
+  sort_block_body<T, TPTG, TN, /*STABLE=*/true>(
       inp, tgv, tgi, size, strides.x, strides.y, desc, tid.y, lid.x);
   const int offset = sel.x;
   const int count = sel.y;
@@ -46,16 +51,18 @@ kernel void sort_block_fkey(
     uint3 lid [[thread_position_in_threadgroup]]) {
   using KeyT = typename radix_bits<T>::type;
   constexpr int ELEMS_PER_TG = TPTG * TN;
+  static_assert(
+      ELEMS_PER_TG <= 65534, "ushort index requires ELEMS_PER_TG <= 65534");
   threadgroup KeyT tgv[ELEMS_PER_TG];
-  threadgroup uint tgi[ELEMS_PER_TG];
+  threadgroup ushort tgi[ELEMS_PER_TG];
   const long base_in = long(tid.y) * strides.y;
   for (int i = int(lid.x); i < ELEMS_PER_TG; i += TPTG) {
     tgv[i] = i < size ? KeyT(to_radix_key(inp[base_in + i * strides.x], desc))
                       : sort_init<KeyT>(false);
-    tgi[i] = i < size ? uint(i) : ~uint(0);
+    tgi[i] = i < size ? ushort(i) : ~ushort(0);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  block_merge_sort<KeyT, uint, TPTG, TN, false>(tgv, tgi, lid.x, false);
+  block_merge_sort<KeyT, ushort, TPTG, TN, false>(tgv, tgi, lid.x, false);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const long base_out = long(tid.y) * long(sel.y);
   for (int j = int(lid.x); j < sel.y; j += TPTG) {
