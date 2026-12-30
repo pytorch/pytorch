@@ -1971,13 +1971,13 @@ class VariableTracker(metaclass=VariableTrackerMeta):
                     children.extend(side_effects.store_attr_mutations[cur].values())
             elif istype(cur, (list, tuple)):
                 children = list(cur)
-            elif istype(cur, (dict, collections.OrderedDict)):
+            elif istype(cur, (dict, collections.OrderedDict, set)):
                 # Preserve the existing values-first visitation order, then visit
                 # keys, including VariableTrackers wrapped for hashing.
                 # The local import avoids a base.py <-> hashable.py cycle.
                 from .hashable import HashableTracker
 
-                children = list(cur.values())
+                children = [] if isinstance(cur, set) else list(cur.values())
                 children.extend(
                     key.vt if isinstance(key, HashableTracker) else key for key in cur
                 )

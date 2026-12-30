@@ -258,6 +258,158 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(res, torch.ones(1))
         self.assertEqual(n, 1)
 
+    def test_pop_after_local_reinsert(self):
+        def fn(x):
+            s = set(range(4))
+            s.add(s.pop())
+            return x + s.pop()
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @staticmethod
+    def _set_after_deletions():
+        s = set(range(9))
+        for key in (0, 2, 3, 4, 5, 6, 7):
+            s.remove(key)
+        return s
+
+    def _check_order_guard(self, fn, a, b, *, observes_order=True):
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for s in (a, b, a):
+            self.assertEqual(compiled(x, s), fn(x, s))
+        expected = len({tuple(a), tuple(b)}) if observes_order else 1
+        self.assertEqual(counter.frame_count, expected)
+
+    def test_read_set_after_deletions(self):
+        def read(x, s):
+            return x + next(iter(s)), tuple(s)
+
+        def render(x, s):
+            return x + 1, repr(s)
+
+        for fn in (read, render):
+            self._check_order_guard(fn, self._set_after_deletions(), {1, 8})
+
+    def test_copied_set_order_guard(self):
+        def copy(x, s):
+            return x + next(iter(s.copy()))
+
+        def build(x, s):
+            return x + 1, tuple(set(s))
+
+        def union(x, s):
+            return x + 1, tuple(s.union(set()))
+
+        def fromkeys(x, s):
+            return x + 1, tuple(dict.fromkeys(s))
+
+        def extend(x, s):
+            items = []
+            items.extend(s)
+            return x + items[0], tuple(items)
+
+        def lookup(x, s):
+            copied = s.copy()
+            return x + len(copied), 1 in copied
+
+        a, b = {1, 9}, {9}
+        b.add(1)
+        forward, backward = [3, 11], [11, 3]
+        # Each reader must install its own guard.
+        for fn in (copy, build, union, fromkeys, extend):
+            with self.subTest(fn=fn.__name__):
+                self._check_order_guard(fn, a, b)
+                # Reinserting the keys of these inputs can reverse their order.
+                self._check_order_guard(fn, set(forward), set(backward))
+        self._check_order_guard(lookup, a, b, observes_order=False)
+
+    def test_add_after_deletions(self):
+        def add(x, s):
+            s.add(8)
+            return x + next(iter(s)), tuple(s)
+
+        def read_then_add(x, s):
+            first = next(iter(s))
+            s.add(8)
+            return x + first + next(iter(s)), tuple(s)
+
+        def update(x, s):
+            s.update([8])
+            return x + next(iter(s)), tuple(s)
+
+        def make():
+            s = {1, 2, 3, 4}
+            s.remove(3)
+            s.remove(4)
+            return s
+
+        x = torch.ones(1)
+        for fn in (add, read_then_add, update):
+            with self.subTest(fn=fn.__name__):
+                expected, actual = make(), make()
+                compiled = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(compiled(x, actual), fn(x, expected))
+                self.assertEqual(tuple(actual), tuple(expected))
+
+    def test_return_set_after_reinsert(self):
+        def fn(x, values):
+            s = set(values)
+            s.remove(3)
+            s.add(3)
+            if len(values) == 3:
+                s.remove(11)
+                s.add(11)
+            return x + 1, s
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for values in ([3, 11], [11, 3], [3, 11, 19]):
+            x = torch.ones(1)
+            y, actual = compiled(x, values)
+            ref, expected = fn(x, values)
+            self.assertEqual(y, ref)
+            self.assertEqual(tuple(actual), tuple(expected))
+            self.assertEqual(actual.pop(), expected.pop())
+
+    def test_clear_set_after_deletions(self):
+        def fn(x, s):
+            s.clear()
+            s.add(3)
+            s.add(1)
+            return x + next(iter(s)), tuple(s), repr(s)
+
+        x = torch.ones(1)
+        expected, actual = self._set_after_deletions(), self._set_after_deletions()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, actual), fn(x, expected))
+        self.assertEqual(tuple(actual), tuple(expected))
+
+    def test_pop_after_set_copy(self):
+        def fn(x, values):
+            s = set(values)
+            return x + s.copy().pop(), x + set(s).pop()
+
+        args = torch.ones(1), [3, 11]
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+
+    def test_set_operation_result_order(self):
+        def fn(x, left, middle, right):
+            a = set(left).union({1, 2})
+            b = set(middle).difference({1, 2})
+            c = set(right).symmetric_difference({11})
+            d = set(middle)
+            d -= {1, 2}
+            e = set(middle) - {1, 2}
+            value = x + next(iter(a)) + next(iter(b)) + next(iter(d))
+            return value, tuple(a), tuple(b), tuple(c), tuple(d), tuple(e)
+
+        args = torch.ones(1), [1, 2, 8], [1, 2, 3, 11], [0, 3]
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+
     def test_set_pop_does_not_rehash(self):
         class HashCountingKey:
             def __init__(self):
@@ -2223,6 +2375,10 @@ class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
         fn(ref, torch.ones(1))
         torch.compile(fn, backend="eager", fullgraph=True)(res, torch.ones(1))
         self.assertEqual(list(ref), list(res))
+
+    def test_add_preserves_existing_slots(self):
+        self._check(lambda: {3}, lambda s: s.add(11))
+        self._check(lambda: {0, 11}, lambda s: s.add(3))
 
     def test_explicit_init_removes_elements(self):
         self._check(lambda: {1, 2, 3}, lambda s: s.__init__([1]))

@@ -1246,9 +1246,8 @@ class GuardBuilder(GuardBuilderBase):
             if issubclass(example_type, dict_keys):
                 guard_manager_enum = GuardManagerType.DICT_GUARD_MANAGER
             elif issubclass(example_type, (set, frozenset)):
-                # we don't need to guard on key order for set/frozenset
-                # but the if above will be true for these types as set is
-                # implemented using a dict in Dynamo
+                # Sets use a regular manager. SET_ORDER_MATCH handles iteration
+                # order for literal sets.
                 guard_manager_enum = GuardManagerType.GUARD_MANAGER
             else:
                 if not issubclass(example_type, dict):
@@ -2000,6 +1999,41 @@ class GuardBuilder(GuardBuilderBase):
             guard.user_stack,
         )
         self.already_added_code_parts.add(code)
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "order"),
+        eval_fn=lambda value, order: type(value) is set
+        and len(value) == len(order)
+        and all(
+            type(x) is type(y) and constants_identical(x, y)
+            for x, y in zip(value, order)
+        ),
+    )
+    def SET_ORDER_MATCH(self, guard: Guard, order: tuple[Any, ...]) -> None:
+        # Materialize once. Looking up each index in a set would be quadratic.
+        # Keep the original tuple across serialization: unpickling the set
+        # itself can change its iteration order.
+        ref = f"tuple({self.arg_ref(guard)})"
+        code = [f"{ref} == {order!r}"]
+        self._set_guard_export_info(guard, code)
+        manager = self.get_guard_manager(guard).lambda_manager(
+            python_lambda=tuple,
+            source=ref,
+            example_value=order,
+            guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+        )
+        for i, key in enumerate(order):
+            item = manager.tuple_getitem_manager(
+                key=i,
+                source=f"{ref}[{i}]",
+                example_value=key,
+                guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+            )
+            item.add_equals_match_guard(
+                key,
+                get_verbose_code_parts([f"{ref}[{i}] == {key!r}"], guard),
+                guard.user_stack,
+            )
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "key"),

@@ -557,6 +557,8 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         ):
             # Like CPython, only exact dicts and sets skip __iter__; user
             # subclasses (UserDefinedDict/SetVariable) take the generic path.
+            if type(iterable) is SetVariable:
+                iterable.guard_iteration_order(tx)
             items = [item.vt for item in args[0].items]
             self.items.extend(items)
         elif isinstance(args[0], ConstantVariable):
