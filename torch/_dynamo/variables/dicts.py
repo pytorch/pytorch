@@ -1765,9 +1765,7 @@ if torch._has_frozendict:
             storage = ConstDictVariable({}, mutation_type=ValueMutationNew())
             if args:
                 cls.unsupported("positional frozendict construction")
-            if tx.output.untracked_keyword_ids and any(
-                id(key) in tx.output.untracked_keyword_ids for key in kwargs
-            ):
+            if kwargs and kwargs is not tx.literal_kwargs:
                 cls.unsupported("keyword names without a runtime key source")
             storage.dict_update(tx, [], kwargs)
             return cls(tx, storage.items)
