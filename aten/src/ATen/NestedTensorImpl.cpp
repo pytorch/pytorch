@@ -9,7 +9,6 @@
 #include <c10/util/accumulate.h>
 
 #include <numeric>
-#include <functional>
 #include <utility>
 #include <c10/util/irange.h>
 
