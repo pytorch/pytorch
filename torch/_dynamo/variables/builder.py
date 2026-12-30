@@ -837,7 +837,20 @@ class VariableBuilder:
 
         if self.source != result.source:
             dup_guard = make_dupe_guard(self.source, result.source)
-            if dup_guard is not None:
+            # DUPLICATE_INPUT skips optimizer sources. Reusing a mutable
+            # container still requires both paths to alias during replay.
+            if (
+                isinstance(result, (ListVariable, ConstDictVariable))
+                and result.source is not None
+                and (
+                    is_from_optimizer_source(self.source)
+                    or is_from_optimizer_source(result.source)
+                )
+            ):
+                for source in (self.source, result.source):
+                    if not is_constant_source(source):
+                        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+            elif dup_guard is not None:
                 self.install_guards(
                     dup_guard,
                     recompile_hint=(
