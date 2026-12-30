@@ -457,6 +457,55 @@ def _sfdp_pattern_15_logical_not(query, key, value, attn_mask, inv_scale):
     )
 
 
+def _sfdp_pattern_15_unsqueeze_broadcast(query, key, value, attn_mask, inv_scale):
+    return _sfdp_pattern_15_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        lambda m, bs, k_len, scores: (m == 0).unsqueeze(1).unsqueeze(1),
+    )
+
+
+def _sfdp_pattern_15_logical_not_unsqueeze(query, key, value, attn_mask, inv_scale):
+    return _sfdp_pattern_15_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        lambda m, bs, k_len, scores: torch.logical_not(m)
+        .unsqueeze(1)
+        .unsqueeze(1)
+        .expand_as(scores),
+    )
+
+
+def _sfdp_pattern_15_logical_not_broadcast(query, key, value, attn_mask, inv_scale):
+    return _sfdp_pattern_15_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        lambda m, bs, k_len, scores: torch.logical_not(m).view((bs, 1, 1, k_len)),
+    )
+
+
+def _sfdp_pattern_15_logical_not_unsqueeze_broadcast(
+    query, key, value, attn_mask, inv_scale
+):
+    return _sfdp_pattern_15_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        lambda m, bs, k_len, scores: torch.logical_not(m).unsqueeze(1).unsqueeze(1),
+    )
+
+
 def _sfdp_replacement_15(query, key, value, attn_mask, inv_scale):
     counters["inductor"]["fuse_attention"] += 1
     bs = query.size(0)
@@ -644,7 +693,7 @@ def _sfdp_replacement_19(
     )
 
 
-def _sfdp_pattern_20(query, key, value, attn_mask, inv_scale, dropout_p):
+def _sfdp_pattern_20_common(query, key, value, attn_mask, inv_scale, dropout_p, mask_fn):
     # for DistilBert with dropout transformers==4.44.2
     q = query.permute([0, 2, 1, 3])
     k = key.permute([0, 2, 1, 3])
@@ -654,12 +703,124 @@ def _sfdp_pattern_20(query, key, value, attn_mask, inv_scale, dropout_p):
     q = q.div(inv_scale)
     scores = q @ k.transpose(-2, -1)
     fill_value = torch.full((), -float("inf"), dtype=query.dtype, device=query.device)
-    attn_mask = (attn_mask == 0).view((bs, 1, 1, k_len)).expand_as(scores)
+    attn_mask = mask_fn(attn_mask, bs, k_len, scores)
     return (
         torch.nn.functional.dropout(
             torch.softmax(scores.masked_fill(attn_mask, fill_value), dim=-1), dropout_p
         )
         @ v
+    )
+
+
+def _sfdp_pattern_20(query, key, value, attn_mask, inv_scale, dropout_p):
+    return _sfdp_pattern_20_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        dropout_p,
+        lambda m, bs, k_len, scores: (m == 0).view((bs, 1, 1, k_len)).expand_as(scores),
+    )
+
+
+def _sfdp_pattern_20_unsqueeze(query, key, value, attn_mask, inv_scale, dropout_p):
+    return _sfdp_pattern_20_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        dropout_p,
+        lambda m, bs, k_len, scores: (m == 0)
+        .unsqueeze(1)
+        .unsqueeze(1)
+        .expand_as(scores),
+    )
+
+
+def _sfdp_pattern_20_broadcast(query, key, value, attn_mask, inv_scale, dropout_p):
+    return _sfdp_pattern_20_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        dropout_p,
+        lambda m, bs, k_len, scores: (m == 0).view((bs, 1, 1, k_len)),
+    )
+
+
+def _sfdp_pattern_20_logical_not(query, key, value, attn_mask, inv_scale, dropout_p):
+    return _sfdp_pattern_20_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        dropout_p,
+        lambda m, bs, k_len, scores: torch.logical_not(m)
+        .view((bs, 1, 1, k_len))
+        .expand_as(scores),
+    )
+
+
+def _sfdp_pattern_20_unsqueeze_broadcast(
+    query, key, value, attn_mask, inv_scale, dropout_p
+):
+    return _sfdp_pattern_20_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        dropout_p,
+        lambda m, bs, k_len, scores: (m == 0).unsqueeze(1).unsqueeze(1),
+    )
+
+
+def _sfdp_pattern_20_logical_not_unsqueeze(
+    query, key, value, attn_mask, inv_scale, dropout_p
+):
+    return _sfdp_pattern_20_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        dropout_p,
+        lambda m, bs, k_len, scores: torch.logical_not(m)
+        .unsqueeze(1)
+        .unsqueeze(1)
+        .expand_as(scores),
+    )
+
+
+def _sfdp_pattern_20_logical_not_broadcast(
+    query, key, value, attn_mask, inv_scale, dropout_p
+):
+    return _sfdp_pattern_20_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        dropout_p,
+        lambda m, bs, k_len, scores: torch.logical_not(m).view((bs, 1, 1, k_len)),
+    )
+
+
+def _sfdp_pattern_20_logical_not_unsqueeze_broadcast(
+    query, key, value, attn_mask, inv_scale, dropout_p
+):
+    return _sfdp_pattern_20_common(
+        query,
+        key,
+        value,
+        attn_mask,
+        inv_scale,
+        dropout_p,
+        lambda m, bs, k_len, scores: torch.logical_not(m).unsqueeze(1).unsqueeze(1),
     )
 
 
@@ -1362,6 +1523,34 @@ def _get_sfdp_patterns(device: str):
                 _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
             ),
             (
+                _sfdp_pattern_15_unsqueeze_broadcast,
+                _sfdp_replacement_15,
+                [g(), g(), g(), m_2d(), c()],
+                {},
+                _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_15_logical_not_unsqueeze,
+                _sfdp_replacement_15,
+                [g(), g(), g(), m_2d(), c()],
+                {},
+                _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_15_logical_not_broadcast,
+                _sfdp_replacement_15,
+                [g(), g(), g(), m_2d(), c()],
+                {},
+                _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_15_logical_not_unsqueeze_broadcast,
+                _sfdp_replacement_15,
+                [g(), g(), g(), m_2d(), c()],
+                {},
+                _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
+            ),
+            (
                 _sfdp_pattern_16,
                 _sfdp_replacement_16,
                 [g(), g(), g(), m(), c()],
@@ -1405,6 +1594,55 @@ def _get_sfdp_patterns(device: str):
             ),
             (
                 _sfdp_pattern_20,
+                _sfdp_replacement_20,
+                [g(), g(), g(), m_2d()],
+                sd,
+                _sfdp_extra_check(reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_20_unsqueeze,
+                _sfdp_replacement_20,
+                [g(), g(), g(), m_2d()],
+                sd,
+                _sfdp_extra_check(reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_20_broadcast,
+                _sfdp_replacement_20,
+                [g(), g(), g(), m_2d()],
+                sd,
+                _sfdp_extra_check(reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_20_logical_not,
+                _sfdp_replacement_20,
+                [g(), g(), g(), m_2d()],
+                sd,
+                _sfdp_extra_check(reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_20_unsqueeze_broadcast,
+                _sfdp_replacement_20,
+                [g(), g(), g(), m_2d()],
+                sd,
+                _sfdp_extra_check(reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_20_logical_not_unsqueeze,
+                _sfdp_replacement_20,
+                [g(), g(), g(), m_2d()],
+                sd,
+                _sfdp_extra_check(reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_20_logical_not_broadcast,
+                _sfdp_replacement_20,
+                [g(), g(), g(), m_2d()],
+                sd,
+                _sfdp_extra_check(reject_zero_scale=True),
+            ),
+            (
+                _sfdp_pattern_20_logical_not_unsqueeze_broadcast,
                 _sfdp_replacement_20,
                 [g(), g(), g(), m_2d()],
                 sd,
