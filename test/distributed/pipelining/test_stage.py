@@ -580,11 +580,9 @@ class PipelineStageTestBase(MultiProcContinuousTest):
         device_type = torch.device(device).type
         return dist.get_default_backend_for_device(device_type)
 
-    def _rank_device(self, device: str) -> torch.device:
-        # `device` is the framework-injected primary device ("{type}:0",
-        # rank-0); resolve to this worker's per-rank device for self.rank.
-        device_type = torch.device(device).type
-        return torch.device(device_type, self.rank)
+    def init_pg(self, rank) -> None:
+        if torch.accelerator.is_available():
+            torch.accelerator.set_device_index(rank)
 
 
 class StageTest(PipelineStageTestBase):
@@ -595,11 +593,12 @@ class StageTest(PipelineStageTestBase):
     )
     @parametrize("ModelClass", [ExampleCode, MultiMLP])
     def test_tracer(self, device, ModelClass):
-        rank_device = self._rank_device(device)
+        device_type = torch.device(device).type
+        self.init_pg(self.rank)
         mod = ModelClass(d_hid, self.world_size)
-        mod.to(rank_device)
+        mod.to(device_type)
 
-        x = torch.randn(batch_size, d_hid, device=rank_device)
+        x = torch.randn(batch_size, d_hid, device=device_type)
         x_mb = x.chunk(chunks)[0]
 
         split_spec = mod.split_spec if hasattr(mod, "split_spec") else None
@@ -611,7 +610,7 @@ class StageTest(PipelineStageTestBase):
 
         stage = pipe.build_stage(
             self.rank,
-            rank_device,
+            device_type,
         )
         observed = []
 
@@ -662,12 +661,13 @@ class StageTest(PipelineStageTestBase):
     )
     @parametrize("ModelClass", [ModelWithKwargs])
     def test_tracer_kwargs(self, device, ModelClass):
-        rank_device = self._rank_device(device)
+        device_type = torch.device(device).type
+        self.init_pg(self.rank)
         mod = ModelClass(d_hid, self.world_size)
-        mod.to(rank_device)
+        mod.to(device_type)
 
-        x = torch.randn(batch_size, d_hid, device=rank_device)
-        y = torch.randn(batch_size, d_hid, device=rank_device)
+        x = torch.randn(batch_size, d_hid, device=device_type)
+        y = torch.randn(batch_size, d_hid, device=device_type)
 
         x_mb = x.chunk(chunks)[0]
         y_mb = y.chunk(chunks)[0]
@@ -685,7 +685,7 @@ class StageTest(PipelineStageTestBase):
             stage_mod,
             self.rank,
             pipe.info(),
-            rank_device,
+            device_type,
         )
 
         # Attach to a schedule
@@ -715,18 +715,19 @@ class StageTest(PipelineStageTestBase):
         not TEST_MULTIACCELERATOR, "Test requires 2+ accelerators"
     )
     def test_manual(self, device):
-        rank_device = self._rank_device(device)
+        device_type = torch.device(device).type
+        self.init_pg(self.rank)
         full_mod = MultiMLP(d_hid, n_layers=self.world_size)
-        full_mod.to(rank_device)
+        full_mod.to(device_type)
         stage_mod = full_mod.get_submodule(f"layers.{self.rank}")
 
-        x = torch.randn(batch_size, d_hid, device=rank_device)
+        x = torch.randn(batch_size, d_hid, device=device_type)
 
         stage = PipelineStage(
             stage_mod,
             self.rank,
             self.world_size,
-            rank_device,
+            device_type,
         )
 
         # Attach to a schedule
@@ -750,13 +751,14 @@ class StageTest(PipelineStageTestBase):
     )
     def test_custom_dw_with_fb_schedule(self, device):
         """Tests that separate weight grad function 'dw_runner' gets run under a schedule that's only aware of F/B."""
-        rank_device = self._rank_device(device)
+        device_type = torch.device(device).type
+        self.init_pg(self.rank)
         full_mod = MultiMLP(d_hid, n_layers=self.world_size)
-        full_mod.to(rank_device)
+        full_mod.to(device_type)
         stage_mod = full_mod.get_submodule(f"layers.{self.rank}")
 
-        x = torch.randn(batch_size, d_hid, device=rank_device)
-        target = torch.randn(batch_size, d_hid, device=rank_device)
+        x = torch.randn(batch_size, d_hid, device=device_type)
+        target = torch.randn(batch_size, d_hid, device=device_type)
 
         class CustomState:
             def __init__(self) -> None:
@@ -780,7 +782,7 @@ class StageTest(PipelineStageTestBase):
             stage_mod,
             self.rank,
             self.world_size,
-            rank_device,
+            device_type,
             dw_builder=cs.dw_builder,
         )
 
@@ -812,17 +814,18 @@ class StageTest(PipelineStageTestBase):
     )
     def test_output_chunks_memory_usage(self, device):
         """Test that output_chunks doesn't store memory for non-first stages."""
-        rank_device = self._rank_device(device)
+        device_type = torch.device(device).type
+        self.init_pg(self.rank)
         full_mod = MultiMLP(d_hid, n_layers=self.world_size)
-        full_mod.to(rank_device)
+        full_mod.to(device_type)
         stage_mod = full_mod.get_submodule(f"layers.{self.rank}")
-        x = torch.randn(batch_size, d_hid, device=rank_device)
-        target = torch.randn(batch_size, d_hid, device=rank_device)
+        x = torch.randn(batch_size, d_hid, device=device_type)
+        target = torch.randn(batch_size, d_hid, device=device_type)
         stage = PipelineStage(
             stage_mod,
             self.rank,
             self.world_size,
-            rank_device,
+            device_type,
         )
         self.assertEqual(
             len(stage.output_chunks), 0, "output_chunks should be empty initially"
@@ -871,19 +874,20 @@ class StageTest(PipelineStageTestBase):
     )
     @parametrize("ScheduleClass", [ScheduleGPipe, Schedule1F1B])
     def test_schedule_releases_output_before_backward(self, device, ScheduleClass):
-        rank_device = self._rank_device(device)
-        full_mod = MultiMLP(d_hid, n_layers=self.world_size).to(rank_device)
+        device_type = torch.device(device).type
+        self.init_pg(self.rank)
+        full_mod = MultiMLP(d_hid, n_layers=self.world_size).to(device_type)
         ref_mod = copy.deepcopy(full_mod)
         stage_mod = full_mod.get_submodule(f"layers.{self.rank}")
-        stage = PipelineStage(stage_mod, self.rank, self.world_size, rank_device)
+        stage = PipelineStage(stage_mod, self.rank, self.world_size, device_type)
         schedule = ScheduleClass(
             stage,
             chunks,
             loss_fn=torch.nn.MSELoss(reduction="sum"),
             scale_grads=False,
         )
-        x = torch.randn(batch_size, d_hid, device=rank_device)
-        target = torch.randn(batch_size, d_hid, device=rank_device)
+        x = torch.randn(batch_size, d_hid, device=device_type)
+        target = torch.randn(batch_size, d_hid, device=device_type)
         send_storage_refs = {}
         original_get_fwd_send_ops = stage.get_fwd_send_ops
         original_backward = stage.backward_one_chunk
@@ -943,18 +947,19 @@ class StageNegativeTest(PipelineStageTestBase):
     )
     def test_shape_prop_mismatch(self, device):
         """Tests shape prop errors are raised"""
-        rank_device = self._rank_device(device)
+        device_type = torch.device(device).type
+        self.init_pg(self.rank)
         full_mod = MultiMLP(d_hid, n_layers=self.world_size)
-        full_mod.to(rank_device)
+        full_mod.to(device_type)
         stage_mod = full_mod.get_submodule(f"layers.{self.rank}")
 
-        x = torch.randn(batch_size, d_hid, device=rank_device)
+        x = torch.randn(batch_size, d_hid, device=device_type)
 
         stage = PipelineStage(
             stage_mod,
             self.rank,
             self.world_size,
-            rank_device,
+            device_type,
         )
         stage._runtime_validate = True
 
@@ -972,7 +977,7 @@ class StageNegativeTest(PipelineStageTestBase):
 
         if self.rank == 0:
             with self.assertRaisesRegex(PipeliningMetadataError, "shape mismatch"):
-                _run_step(torch.randn(batch_size + 1, d_hid, device=rank_device))
+                _run_step(torch.randn(batch_size + 1, d_hid, device=device_type))
 
             with self.assertRaisesRegex(PipeliningMetadataError, "dtype mismatch"):
                 _run_step(x.to(torch.int32))
@@ -992,16 +997,17 @@ class StageNegativeTest(PipelineStageTestBase):
     )
     def test_custom_dw_errors(self, device):
         """Tests expected errors are raised"""
-        rank_device = self._rank_device(device)
+        device_type = torch.device(device).type
+        self.init_pg(self.rank)
         full_mod = MultiMLP(d_hid, n_layers=self.world_size)
-        full_mod.to(rank_device)
+        full_mod.to(device_type)
         stage_mod = full_mod.get_submodule(f"layers.{self.rank}")
 
         stage_with_dw_builder = PipelineStage(
             stage_mod,
             self.rank,
             self.world_size,
-            rank_device,
+            device_type,
             dw_builder=lambda: None,
         )
         stage_with_dw_builder._has_backward = True
