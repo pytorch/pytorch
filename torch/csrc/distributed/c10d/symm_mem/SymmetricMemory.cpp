@@ -2,6 +2,7 @@
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
 
 #include <ATen/EmptyTensor.h>
+#include <c10/util/accumulate.h>
 #include <torch/custom_class.h>
 
 #include <atomic>
@@ -16,15 +17,15 @@ using namespace c10d::symmetric_memory;
 // __torch__.torch.classes.c10d.SymmetricMemory. Note: SymmetricMemory is
 // abstract; instances are produced by backend rendezvous and may be of a
 // derived type stored behind an intrusive_ptr.
-static auto symm_mem_torchbind_class =
+auto symm_mem_torchbind_class =
     torch::class_<SymmetricMemory>("c10d", "SymmetricMemory");
 
-static bool is_finalizing_ = false;
+bool is_finalizing_ = false;
 
 // Signal pad size configuration - uses default if not explicitly set.
 // A value of 0 indicates "not set" (use default).
 // Using std::atomic for thread safety when accessed from C++ without GIL.
-static std::atomic<size_t> configured_signal_pad_size_{0};
+std::atomic<size_t> configured_signal_pad_size_{0};
 
 // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class AllocatorMap {
@@ -122,16 +123,16 @@ class AllocatorMap {
   bool in_use_ = false;
 };
 
-static std::mutex group_info_mutex;
-static std::unordered_map<std::string, GroupInfo> group_info_map{};
+std::mutex group_info_mutex;
+std::unordered_map<std::string, GroupInfo> group_info_map{};
 
 // Data structures for tracking persistent allocations
-static std::mutex persistent_alloc_mutex;
-static std::unordered_map<uint64_t, void*> alloc_id_to_dev_ptr{};
-static std::unordered_map<uint64_t, c10::weak_intrusive_ptr<c10::StorageImpl>>
+std::mutex persistent_alloc_mutex;
+std::unordered_map<uint64_t, void*> alloc_id_to_dev_ptr{};
+std::unordered_map<uint64_t, c10::weak_intrusive_ptr<c10::StorageImpl>>
     alloc_id_to_storage{};
 
-static at::Tensor empty_strided_p2p_persistent(
+at::Tensor empty_strided_p2p_persistent(
     c10::IntArrayRef size,
     c10::IntArrayRef stride,
     c10::ScalarType dtype,
@@ -235,7 +236,7 @@ void set_group_info(
     int world_size,
     c10::intrusive_ptr<Store> store) {
   std::lock_guard<std::mutex> lock(group_info_mutex);
-  TORCH_CHECK(group_info_map.find(group_name) == group_info_map.end());
+  TORCH_CHECK(!group_info_map.contains(group_name));
   GroupInfo group_info;
   group_info.rank = rank;
   group_info.world_size = world_size;
@@ -246,7 +247,7 @@ void set_group_info(
 GroupInfo& get_group_info(const std::string& group_name) {
   std::lock_guard<std::mutex> lock(group_info_mutex);
   TORCH_CHECK(
-      group_info_map.find(group_name) != group_info_map.end(),
+      group_info_map.contains(group_name),
       "get_group_info: no group info associated with the group name ",
       group_name);
   return group_info_map[group_name];
@@ -362,8 +363,7 @@ TORCH_API std::shared_ptr<c10::Allocator> get_mempool_allocator(
 // Helper function:
 // Calculate the number of bytes of a tensor given its shape and dtype
 static inline size_t nbytes_of(c10::IntArrayRef sizes, c10::ScalarType dtype) {
-  const auto numel = std::accumulate(
-      sizes.begin(), sizes.end(), static_cast<size_t>(1), std::multiplies<>());
+  const auto numel = c10::multiply_integers(sizes);
   return numel * c10::elementSize(dtype);
 }
 

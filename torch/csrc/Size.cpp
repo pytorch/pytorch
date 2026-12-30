@@ -226,6 +226,12 @@ static Py_hash_t THPSize_hash(PyObject* self) {
   v->ob_hash = sentinel;
   return PyTuple_Type.tp_hash(self);
 }
+// A type that defines tp_hash must also define tp_richcompare.
+static const hashfunc size_hash = &THPSize_hash;
+static const richcmpfunc size_richcompare = PyTuple_Type.tp_richcompare;
+#else
+static const hashfunc size_hash = nullptr;
+static const richcmpfunc size_richcompare = nullptr;
 #endif
 
 static PyMappingMethods THPSize_as_mapping = {
@@ -290,11 +296,7 @@ PyTypeObject THPSizeType = {
     &THPSize_as_number, /* tp_as_number */
     &THPSize_as_sequence, /* tp_as_sequence */
     &THPSize_as_mapping, /* tp_as_mapping */
-#if PY_MAJOR_VERSION >= 3 && PY_MINOR_VERSION >= 14
-    &THPSize_hash, /* tp_hash  */
-#else
-    nullptr, /* tp_hash */
-#endif
+    size_hash, /* tp_hash */
     nullptr, /* tp_call */
     nullptr, /* tp_str */
     nullptr, /* tp_getattro */
@@ -304,12 +306,7 @@ PyTypeObject THPSizeType = {
     nullptr, /* tp_doc */
     nullptr, /* tp_traverse */
     nullptr, /* tp_clear */
-#if PY_MAJOR_VERSION >= 3 && PY_MINOR_VERSION >= 14
-    // if tp_hash is defined, one must also defines tp_richcompare
-    PyTuple_Type.tp_richcompare, /* tp_richcompare */
-#else
-    nullptr, /* tp_richcompare */
-#endif
+    size_richcompare, /* tp_richcompare */
     0, /* tp_weaklistoffset */
     nullptr, /* tp_iter */
     nullptr, /* tp_iternext */

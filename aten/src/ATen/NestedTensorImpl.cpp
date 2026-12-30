@@ -6,6 +6,7 @@
 #include <c10/util/Exception.h>
 #include <c10/core/TensorImpl.h>
 #include <c10/util/Logging.h>
+#include <c10/util/accumulate.h>
 
 #include <numeric>
 #include <functional>
@@ -155,7 +156,7 @@ at::Tensor construct_offsets(const at::Tensor& sizes) {
   const int64_t* sizes_ptr = sizes.const_data_ptr<int64_t>();
   offsets_ptr[0] = 0;
   for (const auto i : c10::irange(ntensors - 1)) {
-    const int64_t row_product = std::accumulate(sizes_ptr, sizes_ptr + orig_dim, 1, std::multiplies());
+    const int64_t row_product = c10::multiply_integers(sizes_ptr, sizes_ptr + orig_dim);
     offsets_ptr[i + 1] = offsets_ptr[i] + row_product;
     sizes_ptr += orig_dim;
   }

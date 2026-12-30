@@ -159,7 +159,7 @@ class AllocFailReclaimHookTest : public ::testing::Test {
     page_ =
         c10::CachingAllocator::AcceleratorAllocatorConfig::large_segment_size();
     alloc::emptyCache();
-    ASSERT_EQ(usage(), (Usage{0, 0}));
+    ASSERT_EQ(usage(), (Usage{.reserved = 0, .allocated = 0}));
   }
 
   void TearDown() override {
@@ -243,7 +243,7 @@ class AllocFailReclaimHookTest : public ::testing::Test {
     allocate(1);
     release(large_free);
     release(small_free);
-    ASSERT_EQ(usage(), (Usage{9 * page_, 2 * page_}));
+    ASSERT_EQ(usage(), (Usage{.reserved = 9 * page_, .allocated = 2 * page_}));
     capAtPages(12);
   }
 
