@@ -14,6 +14,74 @@ running_jobs() {
   jobs -rp | wc -l
 }
 
+# Resolve and collect URLs synchronously: process substitution hides failures
+# from Git and the extraction pipeline from the parent shell's exit status.
+if [ $# -ne 0 ] && [ $# -ne 2 ]; then
+  echo "Usage: $0 [base-ref head-ref]" >&2
+  exit 2
+fi
+
+temp_dir=$(mktemp -d)
+trap 'rm -rf -- "$temp_dir"' EXIT
+pattern='(?!.*@lint-ignore)(?<!git\+)(?<!\$\{)https?://(?![^/]*@)(?![^\s<>\")]*[<>\{\}\$])[[:alnum:]][^[:space:]<>")\[\]\\|]*'
+excludes=(
+  ':(exclude,glob)**/.*'
+  ':(exclude,glob)**/*.lock'
+  ':(exclude,glob)**/*.svg'
+  ':(exclude,glob)**/*.xml'
+  ':(exclude,glob)**/*.gradle*'
+  ':(exclude,glob)**/*gradle*'
+  ':(exclude,glob)**/third-party/**'
+  ':(exclude,glob)**/third_party/**'
+  ':(exclude,glob)torch/_vendor/quack/**'
+  # Upstream CPython tests carry historical/dead links; headers point at
+  # raw.githubusercontent.com tags we already pin in each file.
+  ':(exclude,glob)test/cpython/**'
+  # Sync-check fixtures build headers for files that do not exist upstream.
+  ':(exclude,glob)test/test_cpython_diff_sync.py'
+)
+
+if [ $# -eq 2 ]; then
+  head_sha=$(git rev-parse --verify --end-of-options "$2^{commit}")
+  if [[ "$1" == "0000000000000000000000000000000000000000" ]]; then
+    # A new ref has no previous commit. Reuse reuse-old-whl's merge-base/HEAD^
+    # policy; checkout-pytorch's single-branch fetch may not include origin/main.
+    git fetch --no-tags origin main:refs/remotes/origin/main
+    base_sha=$(git merge-base "$head_sha" refs/remotes/origin/main)
+    if [ "$base_sha" = "$head_sha" ]; then
+      base_sha=$(git rev-parse --verify "$head_sha^")
+    fi
+  else
+    base_sha=$(git rev-parse --verify --end-of-options "$1^{commit}")
+  fi
+  comparison="$base_sha...$head_sha"
+  git diff --name-only -z "$comparison" -- "${excludes[@]}" > "$temp_dir/files"
+  : > "$temp_dir/raw-urls"
+  while IFS= read -r -d '' filename; do
+    git diff --unified=0 "$comparison" -- "$filename" "${excludes[@]}" > "$temp_dir/diff"
+    awk 'substr($0, 1, 1) == "+" && substr($0, 1, 3) != "+++"' "$temp_dir/diff" \
+      | perl -nle 'print for m#'"$pattern"'#g' > "$temp_dir/found-urls"
+    while IFS= read -r url; do
+      printf '%s:%s\n' "$filename" "$url" >> "$temp_dir/raw-urls"
+    done < "$temp_dir/found-urls"
+  done < "$temp_dir/files"
+else
+  # git grep uses 1 for a legitimate no-match result, not for every Git error.
+  if git --no-pager grep --no-color -I -P -o "$pattern" -- . "${excludes[@]}" > "$temp_dir/raw-urls"; then
+    :
+  else
+    rc=$?
+    if [ "$rc" -ne 1 ]; then
+      exit "$rc"
+    fi
+  fi
+fi
+
+# awk, unlike grep, succeeds when all URLs are intentionally filtered out.
+sed -E 's/[^/[:alnum:]]+$//' "$temp_dir/raw-urls" \
+  | awk '!/:\/\/(0\.0\.0\.0|127\.0\.0\.1|localhost)([:\/])/ && !/:\/\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ && !/fwdproxy:8080/' \
+  > "$temp_dir/urls"
+
 while IFS=: read -r filepath url; do
   (
     code=$(curl -k -gsLm30 --retry 3 --retry-delay 3 --retry-connrefused -o /dev/null -w "%{http_code}" -I "$url") || code=000
@@ -68,41 +136,7 @@ while IFS=: read -r filepath url; do
   while [ "$(running_jobs)" -ge "$max_jobs" ]; do
     sleep 1
   done
-done < <(
-  pattern='(?!.*@lint-ignore)(?<!git\+)(?<!\$\{)https?://(?![^/]*@)(?![^\s<>\")]*[<>\{\}\$])[[:alnum:]][^[:space:]<>")\[\]\\|]*'
-  excludes=(
-    ':(exclude,glob)**/.*'
-    ':(exclude,glob)**/*.lock'
-    ':(exclude,glob)**/*.svg'
-    ':(exclude,glob)**/*.xml'
-    ':(exclude,glob)**/*.gradle*'
-    ':(exclude,glob)**/*gradle*'
-    ':(exclude,glob)**/third-party/**'
-    ':(exclude,glob)**/third_party/**'
-    ':(exclude,glob)torch/_vendor/quack/**'
-    # Upstream CPython tests carry historical/dead links; headers point at
-    # raw.githubusercontent.com tags we already pin in each file.
-    ':(exclude,glob)test/cpython/**'
-    # Sync-check fixtures build headers for files that do not exist upstream.
-    ':(exclude,glob)test/test_cpython_diff_sync.py'
-  )
-  if [ $# -eq 2 ]; then
-    for filename in $(git diff --name-only --unified=0 "$1...$2"); do
-      git diff --unified=0 "$1...$2" -- "$filename" "${excludes[@]}" \
-        | grep -E '^\+' \
-        | grep -Ev '^\+\+\+' \
-        | perl -nle 'print for m#'"$pattern"'#g' \
-        | sed 's|^|'"$filename"':|'
-    done
-  else
-    git --no-pager grep --no-color -I -P -o "$pattern" -- . "${excludes[@]}"
-  fi \
-  | sed -E 's/[^/[:alnum:]]+$//' \
-  | grep -Ev '://(0\.0\.0\.0|127\.0\.0\.1|localhost)([:/])' \
-  | grep -Ev '://[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' \
-  | grep -Ev 'fwdproxy:8080' \
-  || true
-)
+done < "$temp_dir/urls"
 
 for pid in "${pids[@]}"; do
   wait "$pid" 2>/dev/null || {
