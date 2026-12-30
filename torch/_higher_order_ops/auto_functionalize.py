@@ -58,6 +58,10 @@ def get_base(tensor):
         return tensor._base
 
 
+def _view_metadata(t: Tensor) -> tuple[torch.dtype, bool, bool]:
+    return t.dtype, t.is_conj(), t.is_neg()
+
+
 class ViewInfo(ABC):
     base_index: int
 
@@ -74,20 +78,47 @@ class AsStridedViewInfo(ViewInfo):
     size: Sequence[int | torch.SymInt]
     stride: Sequence[int | torch.SymInt]
     storage_offset: int
+    view_metadata: tuple[torch.dtype, bool, bool] | None
 
-    def __init__(self, base_index, size, stride, storage_offset):
+    def __init__(self, base_index, size, stride, storage_offset, view_metadata=None):
         super().__init__(base_index)
         self.size = size
         self.stride = stride
         self.storage_offset = storage_offset
+        self.view_metadata = view_metadata
 
     def regenerate_view(self, bases_list: list[Tensor]):
-        return torch.as_strided(
-            bases_list[self.base_index],
-            self.size,
-            self.stride,
-            self.storage_offset,
-        )
+        base = bases_list[self.base_index]
+        if self.view_metadata is None:
+            return torch.as_strided(base, self.size, self.stride, self.storage_offset)
+
+        dtype, is_conj, is_neg = self.view_metadata
+        # Strides and storage offsets are measured in elements of the view's dtype.
+        if base.is_complex() and not dtype.is_complex:
+            # Keep the negative bit on the complex side of the conversion:
+            # Inductor may materialize a real negative view as a pointwise op.
+            if base.is_neg() != is_neg:
+                base = torch._neg_view(base)
+            if base.is_conj():
+                base = base.conj()
+            base = torch.view_as_real(base)
+
+        if dtype.is_complex and not base.is_complex():
+            # The base may be flat, so first reconstruct the real/imag pairs.
+            pairs = torch.as_strided(
+                base,
+                (*self.size, 2),
+                (*(2 * s for s in self.stride), 1),
+                2 * self.storage_offset,
+            )
+            view = torch.view_as_complex(pairs)
+        else:
+            view = torch.as_strided(base, self.size, self.stride, self.storage_offset)
+        if view.is_neg() != is_neg:
+            view = torch._neg_view(view)
+        if view.is_conj() != is_conj:
+            view = view.conj()
+        return view
 
 
 @dataclass
@@ -129,7 +160,7 @@ class NotView(ViewInfo):
 def is_alias(base, tensor):
     from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 
-    return all(
+    return _view_metadata(base) == _view_metadata(tensor) and all(
         statically_known_true(a)
         for a in [
             sym_eq(base.storage_offset(), tensor.storage_offset()),
@@ -142,6 +173,9 @@ def is_alias(base, tensor):
 # return None or (dim, start, end)
 def try_use_slice(base, tensor):
     from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
+
+    if _view_metadata(base) != _view_metadata(tensor):
+        return None
 
     # This condition should never be triggered.
     if is_alias(base, tensor):
@@ -194,6 +228,8 @@ def write_view_information_to_args(
             raise AssertionError(f"{prefix}_stride already in kwargs")
         if f"{prefix}_storage_offset" in kwargs:
             raise AssertionError(f"{prefix}_storage_offset already in kwargs")
+        if f"{prefix}_view_metadata" in kwargs:
+            raise AssertionError(f"{prefix}_view_metadata already in kwargs")
 
         if f"{prefix}_slice_dim" in kwargs:
             raise AssertionError(f"{prefix}_slice_dim already in kwargs")
@@ -230,6 +266,9 @@ def write_view_information_to_args(
                 use_slice(*slice_info)
             else:
                 use_as_strided(tensor)
+                metadata = _view_metadata(tensor)
+                if metadata != _view_metadata(base):
+                    kwargs[f"{prefix}_view_metadata"] = metadata
 
     for arg_name, arg_type in zip(mutable_arg_names, mutable_arg_types):
         arg = kwargs[arg_name]
@@ -284,7 +323,10 @@ def read_view_information_from_args(
             size = get_arg(f"{prefix}_size")
             stride = get_arg(f"{prefix}_stride")
             storage_offset = get_arg(f"{prefix}_storage_offset")
-            return AsStridedViewInfo(base_index, size, stride, storage_offset)
+            view_metadata = kwargs.pop(f"{prefix}_view_metadata", None)
+            return AsStridedViewInfo(
+                base_index, size, stride, storage_offset, view_metadata
+            )
         elif f"{prefix}_slice_dim" in kwargs:
             dim = get_arg(f"{prefix}_slice_dim")
             start = get_arg(f"{prefix}_slice_start")

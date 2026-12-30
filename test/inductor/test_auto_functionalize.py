@@ -407,6 +407,58 @@ def forward(self, arg0_1: "f32[3][1]cpu", arg1_1: "f32[3][1]cpu", arg2_1: "f32[3
                 y = f(x)
                 self.assertEqual(y, x.sin())
 
+    @parametrize("dynamic", [False, True])
+    @parametrize("backend", ["aot_eager", "inductor"])
+    @parametrize(
+        "case, view",
+        [
+            ("as_real", torch.view_as_real),
+            ("as_real_transposed", lambda x: torch.view_as_real(x.t())),
+            ("as_complex", lambda x: torch.view_as_complex(x[2:].view(-1, 2))),
+            ("real", lambda x: x.real),
+            ("imag", lambda x: x.imag),
+            ("conj", lambda x: x.conj()),
+            ("conj_slice", lambda x: x.conj()[1:]),
+            ("conj_imag", lambda x: x.conj().imag),
+            ("neg_slice", lambda x: x._neg_view()[1:]),
+            (
+                "neg_complex",
+                lambda x: torch.view_as_complex(x[2:].view(-1, 2))._neg_view(),
+            ),
+        ],
+        name_fn=lambda case, _: case,
+    )
+    @inductor_config.patch(enable_auto_functionalized_v2=True)
+    def test_auto_functionalize_complex_view(self, backend, dynamic, case, view):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("copy_into(Tensor(a!) dst, Tensor src) -> ()")
+
+            def copy_into(dst, src):
+                dst.copy_(src)
+
+            lib.impl("copy_into", copy_into, "CPU")
+            # Let copy_ handle the view bits on the mutable argument directly.
+            lib.impl("copy_into", torch.library.fallthrough_kernel, "Conjugate")
+            lib.impl("copy_into", torch.library.fallthrough_kernel, "Negative")
+
+            def f(x, src):
+                torch.ops.mylib.copy_into(view(x), src)
+                return x
+
+            if case in ("as_complex", "neg_complex"):
+                x = torch.randn(12)
+            elif case == "as_real_transposed":
+                x = torch.randn(3, 4, dtype=torch.complex128)
+            else:
+                x = torch.randn(5, dtype=torch.complex64)
+            src = torch.randn_like(view(x))
+            expected = f(x.clone(), src)
+            actual = torch.compile(f, backend=backend, fullgraph=True, dynamic=dynamic)(
+                x, src
+            )
+            self.assertEqual(actual, expected)
+            self.assertEqual(x, expected)
+
     @torch._inductor.config.patch(enable_auto_functionalized_v2=False)
     def test_auto_functionalize_optional_old(self):
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
