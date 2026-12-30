@@ -74,6 +74,7 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
 )
 from torch.utils._traceback import CapturedTraceback, format_traceback_short
+from torch.utils._typing_utils import not_none
 
 from . import config, decorators, exc, graph_break_hints, trace_rules
 from ._cprofile import maybe_cprofile
@@ -122,6 +123,7 @@ from .exc import (
     Unsupported,
     UserError,
 )
+from .graph_bytecode_inputs import install_captured_registry
 from .guards import CheckFunctionManager, GuardedCode
 from .hooks import Hooks
 from .output_graph import CodeOptions, DynamoTracerOutput, OutputGraphCommon
@@ -1304,10 +1306,14 @@ def _fullgraph_capture_frame(
 
         raise e.with_traceback(None) from e.__cause__  # User compiler error
 
-    return CaptureOutput(
-        dynamo_output.graph_capture_output(frame.argdefs, frame.kwdefaults),
-        backend_input,
+    graph_capture_output = dynamo_output.graph_capture_output(
+        frame.argdefs, frame.kwdefaults
     )
+    # Callers run the captured graph without the pre-graph bytecode that fills
+    # the user object table, which compilation has just reset.
+    output_graph = not_none(dynamo_output.tracer_output.output_graph)
+    install_captured_registry(output_graph.user_objects)
+    return CaptureOutput(graph_capture_output, backend_input)
 
 
 # Called by eval_frame_cpp.cpp in order to raise an error if Dynamo attempts to compile_frame
@@ -1870,15 +1876,16 @@ def _compile(
                     )
                     raise
 
-        log.debug(
-            "torchdynamo start compiling %s %s:%s, stack (elided %s frames):\n%s",
-            code.co_name,
-            code.co_filename,
-            code.co_firstlineno,
-            skip + 2,
-            # -2: omit current frame, omit contextlib decorator
-            "".join(CapturedTraceback.extract(skip=2 + skip).format()),
-        )
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug(
+                "torchdynamo start compiling %s %s:%s, stack (elided %s frames):\n%s",
+                code.co_name,
+                code.co_filename,
+                code.co_firstlineno,
+                skip + 2,
+                # -2: omit current frame, omit contextlib decorator
+                "".join(CapturedTraceback.extract(skip=2 + skip).format()),
+            )
         # -4: -2 as above, plus trace_structured frames
         #
         # NB: the frame looks like this:
@@ -2354,10 +2361,11 @@ def replay(filename: str) -> None:
 
 
 def first_real_inst_idx(code: CodeType) -> int:
-    for inst in dis.get_instructions(code):
-        if inst.opname == "RESUME":
-            return inst.offset // 2
-    raise RuntimeError("RESUME instruction not found in code")
+    # co_code is a sequence of (opcode, arg) byte pairs
+    idx = code.co_code[::2].find(dis.opmap["RESUME"])
+    if idx == -1:
+        raise RuntimeError("RESUME instruction not found in code")
+    return idx
 
 
 class ConvertFrameProtocol(typing.Protocol):

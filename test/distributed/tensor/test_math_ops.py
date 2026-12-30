@@ -1767,6 +1767,42 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                 self.assertEqual(out.full_tensor(), ref)
 
     @with_comms
+    def test_linalg_pinv_redistributes_tolerance(self):
+        # atol/rtol are keyword-only inputs: they must be redistributed to the
+        # placements the strategy picks, like positional args.
+        mesh = self.build_device_mesh()
+        A, tols = self._pinv_inputs(2 * self.world_size)
+
+        def partial(t):
+            # The pieces sum to t, but each one alone gives a different cutoff.
+            local = map_local_for_rank(
+                self.rank,
+                lambda r: t / self.world_size + (r - (self.world_size - 1) / 2),
+            )
+            return DTensor.from_local(local, mesh, [Partial()], run_check=False)
+
+        def replicate(t):
+            return distribute_tensor(t, mesh, [Replicate()])
+
+        for name, tol in tols.items():
+            scalar = tol[len(tol) // 2]
+            cases = [
+                (A[0], Replicate(), scalar, partial),
+                (A, Shard(0), scalar, partial),
+                (A, Shard(0), tol, partial),
+                (A, Shard(0), tol, replicate),
+            ]
+            for a, a_placement, t, make_tol in cases:
+                ref = torch.linalg.pinv(a, **{name: t})
+                da = distribute_tensor(a, mesh, [a_placement])
+                # The second call hits the sharding cache, which skips building
+                # the full OpSchema.
+                for _ in range(2):
+                    out = torch.linalg.pinv(da, **{name: make_tol(t)})
+                    self.assertEqual(out.placements, (a_placement,))
+                    self.assertEqual(out.full_tensor(), ref)
+
+    @with_comms
     def test_vector_norm(self):
         device_mesh = self.build_device_mesh()
 

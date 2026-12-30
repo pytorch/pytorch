@@ -51,7 +51,7 @@ struct TORCH_API StringCordView {
   std::string str() const {
     std::string result;
     result.reserve(size());
-    for (const auto& s : pieces_) {
+    for (std::string_view s : pieces_) {
       result.append(s);
     }
     return result;

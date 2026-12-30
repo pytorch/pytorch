@@ -93,7 +93,6 @@ size_t StringCordView::find_regex(
 
 StringCordView StringCordView::substr(size_t start, size_t size) const {
   std::vector<std::string_view> pieces;
-  std::vector<std::shared_ptr<std::string>> ownerships;
   if (start >= this->size()) {
     // out of bounds
     return StringCordView();
@@ -123,13 +122,7 @@ StringCordView StringCordView::substr(size_t start, size_t size) const {
     }
   }
 
-  // share ownership
-  std::copy(
-      owned_strings_.begin(),
-      owned_strings_.end(),
-      std::back_inserter(ownerships));
-
-  return StringCordView(std::move(pieces), std::move(ownerships));
+  return StringCordView(std::move(pieces), owned_strings_);
 }
 
 bool StringCordView::operator==(const std::string& rhs) const {

@@ -7,7 +7,6 @@ compilation, including:
 - Built-in functions and methods
 - Wrapped functions (e.g. from decorators)
 - Special function types (e.g. functools.partial)
-- Triton kernels and related function types
 
 These classes are responsible for:
 - Tracking function calls and their arguments
@@ -37,9 +36,9 @@ import time
 import traceback
 import types
 import typing
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from types import CellType, FunctionType
-from typing import Any, cast, Literal, Never, Optional, TYPE_CHECKING, TypeVar
+from typing import Any, cast, Never, TYPE_CHECKING, TypeVar
 from weakref import WeakKeyDictionary
 
 import torch
@@ -49,20 +48,13 @@ from torch._utils import normalize_path_separator
 from torch.utils._pytree import is_namedtuple_class
 
 from .. import config, graph_break_hints, polyfills, variables
-from .._fuse_batch_p2p_waits import _fuse_batch_p2p_waits
-from ..bytecode_transformation import create_call_function, create_rot_n, is_generator
+from ..bytecode_transformation import create_call_function, create_rot_n
 from ..exc import (
     CompileOnOneRankUnsupported,
     format_frame_info,
-    get_dynamo_observed_exception,
-    InfiniteGeneratorError,
-    ObservedException,
-    ObservedGeneratorExit,
-    ObservedUserStopIteration,
     raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
-    raise_value_error,
     StepUnsupported,
     unimplemented,
     Unsupported,
@@ -80,15 +72,13 @@ from ..source import (
 )
 from ..utils import (
     check_constant_args,
-    check_unspec_or_constant_args,
-    FrameState,
+    fast_getattr_static,
     identity,
     is_function,
     is_lru_cache_wrapper_trace_without_warning_allowed,
     is_wrapper_or_member_descriptor,
     istype,
     make_cell,
-    unpack_iterable,
 )
 from .base import (
     AsPythonConstantNotImplementedError,
@@ -99,7 +89,6 @@ from .base import (
     load_pending_mutation,
     maybe_get_python_type,
     Member,
-    Method,
     NO_SUCH_SUBOBJ,
     readonly_setter,
     store_attr_mutation,
@@ -109,7 +98,6 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
-from .exception import FrameVariable
 from .object_protocol import python_constant_repr_impl
 from .user_defined import (
     is_reconstructable_decorator_ctx_manager_clone,
@@ -126,19 +114,10 @@ except ModuleNotFoundError:
 
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
-    from torch._dynamo.symbolic_convert import (
-        InliningGeneratorInstructionTranslator,
-        InliningInstructionTranslator,
-        InstructionTranslatorBase,
-    )
+    from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch._dynamo.variables.ctx_manager import ContextWrappingVariable
-    from torch._higher_order_ops.triton_kernel_wrap import (
-        TritonGridType,
-        TritonKernelType,
-    )
 
     from .descriptors import MethodDescriptorVariable
-    from .lists import BaseListVariable, ListVariable
     from .tensor import TensorVariable
 
 
@@ -531,6 +510,12 @@ class BaseUserFunctionVariable(VariableTracker):
     def get_function(self) -> types.FunctionType:
         raise NotImplementedError
 
+    def is_compiler_disabled(self) -> bool:
+        raise NotImplementedError
+
+    def is_forbidden(self) -> bool:
+        raise NotImplementedError
+
     def bind_args(
         self,
         parent: "InstructionTranslatorBase",
@@ -618,6 +603,9 @@ class BaseUserFunctionVariable(VariableTracker):
     def should_allow_nested_graph_breaks(self) -> bool:
         return True
 
+    def is_dynamo_polyfill(self) -> bool:
+        return False
+
 
 class UserFunctionVariable(BaseUserFunctionVariable):
     """Some unsupported user-defined global function"""
@@ -628,6 +616,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     _nonvar_fields = {
         "fn",
         "is_constant",
+        "is_dynamo_polyfill_function",
         *BaseUserFunctionVariable._nonvar_fields,
     }
 
@@ -649,9 +638,11 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         self,
         fn: types.FunctionType | torch.jit.ScriptFunction,  # type: ignore[type-arg]
         is_constant: bool = False,
+        is_dynamo_polyfill_function: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        self.is_dynamo_polyfill_function = is_dynamo_polyfill_function
         if getattr(fn, "_dynamo_marked_constant", False):
             # This method should be treated as a constant for the purposes of compilation
             self.is_constant = True
@@ -673,7 +664,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         # TODO(anijain2305) - Replace directly calling UserFunctionVariable with
         # VariableBuilder, which handles the wrapping of _torchdynamo_inline.
         # unpack @torch._dynamo.optimize()(fn) wrapped function
-        fn = inspect.getattr_static(fn, "_torchdynamo_inline", fn)
+        fn = fast_getattr_static(fn, "_torchdynamo_inline", fn)
         self.fn = fn
 
     def as_python_constant(self) -> Any:
@@ -703,6 +694,12 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def get_function(self) -> types.FunctionType:
         return self.fn
 
+    def is_compiler_disabled(self) -> bool:
+        return fast_getattr_static(self.fn, "_torchdynamo_disable", False)
+
+    def is_forbidden(self) -> bool:
+        return torch._dynamo.trace_rules.is_forbidden(self.fn)
+
     def get_name(self) -> str:
         # A function's __name__ is a writable attribute (e.g. set by
         # functools.wraps) and can differ from its code object's co_name.
@@ -725,24 +722,23 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     def should_allow_nested_graph_breaks(self) -> bool:
         trace_rules = torch._dynamo.trace_rules
-        _is_builtin_inline_when_called = trace_rules._is_builtin_inline_when_called
-        BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
-        is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
-
         filename = self.get_filename()
-        if _is_builtin_inline_when_called(filename, tuple(BUILTIN_INLINE_WHEN_CALLED)):
-            return False
-        if is_ngb_suppressed_module(filename):
-            return False
-        module = self.fn.__module__
-        qualname = self.fn.__qualname__
-        if (
-            type(module) is str
-            and type(qualname) is str
-            and qualname in trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module, ())
+        if trace_rules._is_builtin_inline_when_called(
+            filename, trace_rules.BUILTIN_INLINE_WHEN_CALLED
         ):
             return False
+        if trace_rules.is_ngb_suppressed_module(filename):
+            return False
+        module = self.fn.__module__
+        if type(module) is str:
+            names = trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module)
+            if names is not None:
+                qualname = self.fn.__qualname__
+                return type(qualname) is not str or qualname not in names
         return True
+
+    def is_dynamo_polyfill(self) -> bool:
+        return self.is_dynamo_polyfill_function
 
     def bind_args(
         self,
@@ -1324,6 +1320,10 @@ class TreeMapOnlyFunctionVariable(BaseUserFunctionVariable):
     def python_type(self) -> type:
         return FunctionType
 
+    def is_forbidden(self) -> bool:
+        # Forwards every call to map_fn; it has no function of its own.
+        return False
+
     def _matches_allowed_type(self, node: VariableTracker) -> bool:
         try:
             node_type = node.python_type()
@@ -1349,527 +1349,20 @@ class TreeMapOnlyFunctionVariable(BaseUserFunctionVariable):
         return leaf
 
 
-class LocalGeneratorObjectVariable(VariableTracker):
-    # PyGen_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/genobject.c#L814
-    _cpython_type = types.GeneratorType
-
-    def __init__(
-        self,
-        code: types.CodeType,
-        f_globals: dict[str, Any],
-        inline_tracer: "InliningGeneratorInstructionTranslator",
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.code = code
-        self.f_globals = f_globals
-        self.inline_tracer = inline_tracer
-        self.remaining_items: list[VariableTracker] = []
-        self.frame = FrameVariable(inline_tracer)  # noqa: RVT001
-        inline_tracer.output.track_generator(self)
-
-    def get_code(self) -> types.CodeType:
-        return self.code
-
-    def get_filename(self) -> str:
-        return self.get_code().co_filename
-
-    def get_name(self) -> str:
-        return self.get_code().co_name
-
-    def get_function(self) -> Never:
-        raise NotImplementedError("get_function")
-
-    def has_self(self) -> bool:
-        return False
-
-    def __name__(self) -> str:
-        return self.get_name()
-
-    def __str__(self) -> str:
-        return f"{self.__class__.__name__}({self.get_name()})"
-
-    __repr__ = __str__
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        from torch._dynamo.side_effects import disallow_side_effects_in_generator
-        from torch._dynamo.symbolic_convert import (
-            save_and_restart_speculation_log,
-            temporarely_allow_writes_to_output_graph,
-        )
-
-        tx = codegen.tx
-        save = save_and_restart_speculation_log(tx)
-        disallow = disallow_side_effects_in_generator(tx)
-        temp = temporarely_allow_writes_to_output_graph(tx)
-
-        with save, disallow, temp:
-            if not self._frame_state_finished():
-                self.remaining_items = unpack_iterable(tx, self)  # type: ignore[bad-argument-type]
-            variables.ListIteratorVariable(self.remaining_items).reconstruct(codegen)
-
-    def get_globals(self) -> dict[str, Any]:
-        return self.f_globals
-
-    def python_type(self) -> type:
-        return types.GeneratorType
-
-    def pygen_yf(self) -> VariableTracker | None:
-        if self.inline_tracer.frame_state == FrameState.FRAME_SUSPENDED_YIELD_FROM:
-            if sys.version_info >= (3, 15):
-                ind = -2
-            else:
-                ind = -1
-            return self.inline_tracer.stack[ind]
-        return None
-
-    def gen_send_ex2(
-        self,
-        tx: "InstructionTranslatorBase",
-        arg: VariableTracker,
-        exc: bool,
-    ) -> VariableTracker:
-        # https://github.com/python/cpython/blob/f31a89bb901067dd105b00cfa90523cf7ffdbbdd/Objects/genobject.c#L259
-        tracer = self.inline_tracer
-
-        if (
-            tracer.frame_state == FrameState.FRAME_CREATED
-            and not arg.is_constant_none()
-        ):
-            raise_type_error(
-                tx,
-                "can't send non-None value to a just-started generator",
-            )
-
-        if tracer.frame_state == FrameState.FRAME_EXECUTING:
-            raise_value_error(tx, "generator already executing")
-
-        if self._frame_state_finished():
-            raise_observed_exception(StopIteration, tx)
-
-        tracer.frame_state = FrameState.FRAME_EXECUTING
-
-        try:
-            # Hierarchically, tx can be seen as the parent of the inline tracer
-            # created on call_function. Any exception needs to be propagated to tx
-            # for Dynamo to behave correctly
-            tracer.push(arg)
-            tracer.exn_vt_stack.push_segment(tracer.gi_exc_state)
-            try:
-                if exc:
-                    self.throw_pending()
-                return tracer.inline_call_()
-            finally:
-                tracer.exn_vt_stack.pop_segment()
-        except ObservedUserStopIteration:
-            # PEP 479: pre-3.12 has no STOPITERATION_ERROR opcode, so convert a
-            # StopIteration that escapes the generator body to RuntimeError here
-            # at the frame boundary. https://github.com/python/cpython/pull/99006
-            # A normal return sets FRAME_CLEARED and raises a synthetic
-            # StopIteration to signal exhaustion; that one must stay a
-            # StopIteration, so only convert when the body was still executing.
-            was_executing = tracer.frame_state == FrameState.FRAME_EXECUTING
-            tracer.frame_state = FrameState.FRAME_COMPLETED
-            if sys.version_info < (3, 12) and was_executing:
-                # Match CPython's _PyErr_FormatFromCause: set __context__ and
-                # __cause__ directly rather than pushing onto the exception
-                # stack (which must stay balanced -- genobject.c pops the
-                # generator's gi_exc_state before the conversion runs, so the
-                # caller's stack is left unchanged). do_raise sets __cause__;
-                # set __context__ first so set_exception_obj's implicit chaining
-                # leaves it untouched.
-                prev = tracer.exn_vt_stack.get_raised_exception()
-                rt = VariableTracker.build(tx, RuntimeError).call_function(
-                    tx,
-                    [VariableTracker.build(tx, "generator raised StopIteration")],
-                    {},
-                )
-                rt.call_method(
-                    tx,
-                    "__setattr__",
-                    [ConstantVariable.create("__context__"), prev],
-                    {},
-                )
-                tx.do_raise(rt, prev)
-            raise
-        except ObservedException:
-            # An exception propagating out of the generator frame finishes it,
-            # mirroring CPython setting gi_frame_state = FRAME_CLEARED.
-            tracer.frame_state = FrameState.FRAME_CLEARED
-            raise
-        except InfiniteGeneratorError:
-            # test/dynamo/test_misc.py::test_iterator_limit
-            unimplemented(
-                gb_type="infinite generator detected",
-                context="",
-                explanation="Dynamo traced the YIELD_VALUE bytecode too many times. This could mean "
-                "that we have attempted to trace an infinite generator.",
-                hints=[
-                    f"If you are sure that your generator is not infinite, please report a bug at {PT2_ISSUE_TRACKER_URL}.",
-                    *graph_break_hints.USER_ERROR,
-                ],
-            )
-        except Unsupported as e:
-            torch._dynamo.eval_frame.skip_code(self.get_code())
-            e.skip_frame = True
-            if not tx.one_graph and not tx.error_on_graph_break:
-                e.msg += "\n\nSkipping frame due to graph break in a generator's next() call."
-            raise
-
-    def gen_send_ex(
-        self,
-        tx: "InstructionTranslatorBase",
-        arg: VariableTracker,
-        exc: bool,
-    ) -> VariableTracker:
-        # rule of thumb for gen_send_ex2:
-        # - PYGEN_RETURN => No exception raised
-        # - PYGEN_ERROR => Exception raised
-        # - PYGEN_NEXT => yielded - frame suspended
-        # gen_send_ex raises StopIteration if gen_send_ex2 returns PYGEN_RETURN
-        result = self.gen_send_ex2(tx, arg, exc)
-        if self._frame_state_suspended():
-            # PYGEN_NEXT
-            return result
-        else:
-            # PYGEN_RETURN
-            if result.is_constant_none():
-                raise_observed_exception(StopIteration, tx)
-            else:
-                raise_observed_exception(StopIteration, tx, args=[result])
-
-    def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/genobject.c#L832
-        return self.gen_send_ex2(tx, ConstantVariable.create(None), False)
-
-    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/genobject.c#L831
-        return self
-
-    # no nested graph breaks in generators
-    def should_allow_nested_graph_breaks(self) -> Literal[False]:
-        return False
-
-    def _setup_exception(
-        self, tx: "InstructionTranslatorBase", exc: VariableTracker
-    ) -> None:
-        # Set up the exception to be raised in the generator frame
-        from torch._dynamo.symbolic_convert import ExceptionTypes, ExceptionVals
-
-        # Instantiate if an exception type was passed (builtin or user-defined).
-        if not isinstance(exc, (ExceptionTypes, ExceptionVals)):
-            raise TypeError(
-                f"Expected an exception type or instance, got {exc.python_type_name()}"
-            )
-        val = tx._create_exception_instance(exc)
-        if not isinstance(val, ExceptionVals):
-            raise AssertionError(f"Expected an exception variable, got {val}")
-        self.inline_tracer.exn_vt_stack.set_raised_exception(val)
-
-    def _frame_state_created(self) -> bool:
-        return self.inline_tracer.frame_state == FrameState.FRAME_CREATED
-
-    def _frame_state_finished(self) -> bool:
-        state = self.inline_tracer.frame_state
-        return state is FrameState.FRAME_COMPLETED or state is FrameState.FRAME_CLEARED
-
-    def _frame_state_suspended(self) -> bool:
-        return self.inline_tracer.frame_state in {
-            FrameState.FRAME_SUSPENDED,
-            FrameState.FRAME_SUSPENDED_YIELD_FROM,
-        }
-
-    def gen_send(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        # Sends a value into the generator function. Returns the next value
-        # yielded by the generator, or raises StopIteration if the generator
-        # exits without yielding another value
-        return self.gen_send_ex(tx, args[0], False)
-
-    def gen_close_iter(
-        self, tx: "InstructionTranslatorBase", yf: VariableTracker
-    ) -> None:
-        # https://github.com/python/cpython/blob/3.13/Objects/genobject.c (gen_close_iter)
-        # Only call yf.close() if it exists; e.g. tuple_iterator has no close().
-        if isinstance(yf, LocalGeneratorObjectVariable):
-            yf.call_method(tx, "close", [], {})
-            return
-        from .object_protocol import generic_getattr
-
-        meth = generic_getattr(tx, yf, "close", default=None)
-        if meth is not None:
-            meth.call_function(tx, [], {})
-
-    def gen_close(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        # * Raises a GeneratorExit at the point where the generator function was paused.
-        # * If the generator function catches the exception and returns a
-        # value, this value is returned from close() - Python 3.13+
-        # * If the generator function is already closed, or raises GeneratorExit
-        # (by not catching the exception), close() returns None.
-        # * If the generator yields a value, a RuntimeError is raised.
-        # * If the generator raises any other exception, it is propagated to the caller.
-        # * If the generator has already exited due to an exception or normal
-        # exit, close() returns None and has no other effect.
-
-        # Return None if close is called on a just-started generator
-        # See test GeneratorCloseCpythonTests::test_close_not_started
-
-        tracer = self.inline_tracer
-        if self._frame_state_created():
-            tracer.frame_state = FrameState.FRAME_COMPLETED
-            return ConstantVariable.create(None)
-
-        if self._frame_state_finished():
-            return ConstantVariable.create(None)
-
-        err = False
-        yf = self.pygen_yf()
-        if yf:
-            with tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
-                try:
-                    self.gen_close_iter(tx, yf)
-                except ObservedException:
-                    err = True
-
-        if err is False:
-            self._setup_exception(tx, VariableTracker.build(tx, GeneratorExit))
-
-        try:
-            self.gen_send_ex(tx, ConstantVariable.create(None), True)
-        except ObservedGeneratorExit as e:
-            # Drop the traceback to break the exception -> traceback -> frame ->
-            # (raised_exception, self) reference cycle. Otherwise the generator's
-            # inline_tracer (and the OutputGraph it points at) survives until
-            # cyclic GC instead of being freed by refcount at frame exit.
-            e.__traceback__ = None
-            return ConstantVariable.create(None)
-        except ObservedUserStopIteration:
-            # generator returned a value while closing. gen_send_ex() raises
-            # StopIteration with the value returned
-            curr_exc = tracer.exn_vt_stack.get_raised_exception()
-            if not isinstance(curr_exc, variables.ExceptionVariable):
-                # make pyrefly happy
-                raise AssertionError(
-                    f"Expected current exception to be an ExceptionVariable, got {curr_exc}"
-                ) from None
-            if curr_exc.args:
-                return curr_exc.args[0]
-        else:
-            # if it reaches here, the generator yielded a value while closing
-            raise_observed_exception(
-                RuntimeError,
-                tx,
-                args=["generator ignored GeneratorExit"],
-            )
-        return ConstantVariable.create(None)
-
-    def throw_pending(self) -> None:
-        tracer = self.inline_tracer
-        curr_exc = tracer.exn_vt_stack.get_raised_exception()
-        observed = get_dynamo_observed_exception(curr_exc.python_type())()
-        curr_type = VariableTracker.build(tracer, curr_exc.exc_type)
-        tracer.set_exception_obj(curr_type, curr_exc)
-        tracer.exception_handler(observed)
-
-    def gen_throw(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        # * Raises an exception at the point where the generator was paused, and
-        # returns the next value yielded by the generator.
-        # * If the generator exits without yielding, raise StopIteration
-        # * If the generator function does not catch the passed-in exception,
-        # or raises a different exception, then that exception propagates to the caller.
-        def throw_here():
-            self._setup_exception(tx, arg)
-            return self.gen_send_ex(tx, ConstantVariable.create(None), True)
-
-        from torch._dynamo._exception_stack import pyerr_given_exception_match
-
-        arg = args[1] if len(args) > 1 else args[0]
-        yf = self.pygen_yf()
-        tracer = self.inline_tracer
-
-        if yf:
-            # CPython has an extra flag for handling async generators
-            if pyerr_given_exception_match(arg, GeneratorExit):
-                try:
-                    with tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
-                        self.gen_close_iter(tx, yf)
-                except ObservedException:
-                    pass
-                return throw_here()
-
-            try:
-                with tracer.temporarily_set_frame_state(FrameState.FRAME_EXECUTING):
-                    return yf.call_method(tx, "throw", [arg], {})
-            except ObservedException:
-                return self.gen_send_ex(tx, ConstantVariable.create(None), True)
-
-        return throw_here()
-
-    def _gen_getframe(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # https://github.com/python/cpython/blob/v3.13.0/Objects/genobject.c#L734
-        if self._frame_state_finished():
-            return ConstantVariable.create(None)
-        return self.frame
-
-    tp_methods = {
-        "send": Method(gen_send),
-        "close": Method(gen_close),
-        "throw": Method(gen_throw),
-    }
-    tp_getset = {"gi_frame": GetSet(_gen_getframe, readonly_setter)}
-
-
-class ContextlibContextManagerLocalGeneratorObjectVariable(
-    LocalGeneratorObjectVariable
-):
-    """
-    .. note::
-
-        This is only used when the function is annotated with @contextlib.contextmanager
-
-        It is a special case of a generator function as we do not allow return a context manager
-        from a torch.compile function.
-    """
-
-
-class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
-    """functions that behaves like iterators
-
-    .. note::
-
-        This is a wrapper around (Nested)UserFunctionVariable
-    """
-
-    @classmethod
-    def create(
-        cls, vt: BaseUserFunctionVariable, **kwargs: Any
-    ) -> "LocalGeneratorFunctionVariable":
-        return cls(vt, **kwargs)
-
-    def python_type(self) -> type:
-        return types.FunctionType
-
-    def __init__(
-        self,
-        vt: BaseUserFunctionVariable,
-        *,
-        generator_cls: type = LocalGeneratorObjectVariable,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.vt = vt
-        self.generator_cls = generator_cls
-
-    def __getattr__(self, name: str) -> Any:
-        if name in self.__class__.__dict__:
-            return getattr(self, name)
-        return getattr(self.vt, name)
-
-    # These need to be explicit so the custom __getattr__ doesn't fall back to the unimplemented base class version
-    def bind_args(
-        self,
-        parent: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> dict[str, VariableTracker]:
-        return self.vt.bind_args(parent, args, kwargs)
-
-    def get_code(self) -> types.CodeType:
-        return self.vt.get_code()
-
-    def get_globals(self) -> dict[str, Any]:
-        return self.vt.get_globals()
-
-    def has_self(self) -> bool:
-        return self.vt.has_self()
-
-    def _build_inline_tracer(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> "InliningInstructionTranslator":
-        from torch._dynamo.symbolic_convert import InliningInstructionTranslator
-
-        return InliningInstructionTranslator.build_inline_tracer(
-            tx,
-            self,
-            args,
-            kwargs,
-        )
-
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        if isinstance(self.vt, SkipFunctionVariable):
-            unimplemented(
-                gb_type="generator function over a skipped function",
-                context=str(self.vt),
-                explanation="Cannot trace a generator whose underlying function is skipped by Dynamo "
-                "(e.g. defined in a skip-listed module), since its body cannot be symbolically traced.",
-                hints=[*graph_break_hints.FUNDAMENTAL],
-            )
-        if not is_generator(self.vt.get_code()):
-            unimplemented(
-                gb_type="non-generator contextlib.contextmanager",
-                context=str(self.vt.get_code()),
-                explanation="Cannot compile function decorated with `@contextlib.contextmanager` that is not a generator"
-                ", i.e. does not use `yield`",
-                hints=[
-                    "Use `yield` in the function body instead of `return`.",
-                    "Remove the `@contextlib.contextmanager` decorator.",
-                ],
-            )
-
-        inline_tracer = self._build_inline_tracer(tx, list(args), kwargs)
-        code = self.vt.get_code()
-        f_globals = self.vt.get_globals()
-
-        inline_tracer.inline_call_()
-        # calling a generator returns a generator object
-        return self.generator_cls(
-            code,
-            f_globals,
-            inline_tracer,  # type: ignore[arg-type]
-            source=self.source,
-        )
-
-    def get_real_python_backed_value(self) -> object:
-        return self.vt.get_real_python_backed_value()
-
-
-class FunctionDecoratedByContextlibContextManagerVariable(
-    LocalGeneratorFunctionVariable
-):
-    """
-    .. note::
-
-        This is only used when the function is annotated with @contextlib.contextmanager
-    """
-
-    def __init__(self, vt: BaseUserFunctionVariable, **kwargs: Any) -> None:
-        super().__init__(
-            vt,
-            generator_cls=ContextlibContextManagerLocalGeneratorObjectVariable,
-            **kwargs,
-        )
+def unimplemented_undecidable_method_receiver(
+    self: VariableTracker, other: VariableTracker, op: str
+) -> Never:
+    # Receiver identity is not decidable at trace time. Returning
+    # NotImplemented would fall back to comparing the method objects by
+    # identity, which is always False for two separate attribute reads, so
+    # break instead of answering wrongly.
+    unimplemented(
+        gb_type="method comparison with undecidable receiver",
+        context=f"{self} {op} {other}",
+        explanation="Dynamo cannot tell at trace time whether the "
+        "two bound methods share a receiver.",
+        hints=[*graph_break_hints.DIFFICULT],
+    )
 
 
 class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
@@ -1900,6 +1393,12 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def get_function(self) -> types.FunctionType:
         return self.im_func.get_function()
 
+    def is_compiler_disabled(self) -> bool:
+        return self.im_func.is_compiler_disabled()
+
+    def is_forbidden(self) -> bool:
+        return self.im_func.is_forbidden()
+
     def get_code(self) -> types.CodeType:
         return self.im_func.get_code()
 
@@ -1922,13 +1421,6 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
     def should_allow_nested_graph_breaks(self) -> bool:
         return self.im_func.should_allow_nested_graph_breaks()
-
-    @property
-    def fn(self) -> types.FunctionType:
-        # Call sites probe `vt.fn` to reach the underlying function (e.g. the
-        # skipped-function message in symbolic_convert); keep that working
-        # without duplicating im_func's state.
-        return self.get_function()
 
     @property
     def is_constant(self) -> bool:
@@ -1971,20 +1463,24 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
             same_self = vt_identity_compare(self.im_self, other.im_self)
             if same_self is None:
-                # Receiver identity is not decidable at trace time. Returning
-                # NotImplemented here would fall back to comparing the method
-                # objects by identity, which is always False for two separate
-                # attribute reads, so break instead of answering wrongly.
-                unimplemented(
-                    gb_type="method comparison with undecidable receiver",
-                    context=f"{self} {op} {other}",
-                    explanation="Dynamo cannot tell at trace time whether the "
-                    "two bound methods share a receiver.",
-                    hints=[*graph_break_hints.DIFFICULT],
-                )
+                unimplemented_undecidable_method_receiver(self, other, op)
             equal = same_self.as_python_constant()
 
         return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
+
+    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # method_repr in CPython Objects/classobject.c: the function's
+        # __qualname__ ("?" if it is not a str) and repr(im_self).
+        from .object_protocol import generic_getattr, generic_repr
+
+        qualname = generic_getattr(tx, self.im_func, "__qualname__")
+        name = (
+            qualname.as_python_constant()
+            if issubclass(maybe_get_python_type(qualname), str)
+            else "?"
+        )
+        self_repr = generic_repr(tx, self.im_self).as_python_constant()
+        return VariableTracker.build(tx, f"<bound method {name} of {self_repr}>")
 
     def self_args(self) -> list[VariableTracker]:
         return [self.im_self]
@@ -2029,6 +1525,10 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # function/method wrapping code paths.
         from ..trace_rules import is_leaf_function, is_nonstrict_trace_callable
         from .builder import SourcelessBuilder
+
+        # A nested function matches none of the special cases below.
+        if isinstance(self.im_func, NestedUserFunctionVariable):
+            return super().call_function(tx, args, kwargs)
 
         func = self.get_function()
 
@@ -2083,6 +1583,16 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             # A function decorated with use_mem_pool: rebuild the context from
             # the decorator's arguments, as for the `with` form.
             args_var = self.im_self.tp_getattro_impl(tx, "_args")
+            no_grow = self.im_self.tp_getattro_impl(tx, "_no_grow")
+            if not (
+                no_grow.is_python_constant() and no_grow.as_python_constant() is False
+            ):
+                unimplemented(
+                    gb_type="torch.cuda.use_mem_pool with no_grow",
+                    context=f"no_grow={no_grow}",
+                    explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+                    hints=["Enter the context outside the compiled region."],
+                )
             use_mem_pool = torch.cuda.use_mem_pool
             ctx = SourcelessBuilder.create_internal_torch_ctx_manager(use_mem_pool)
             return ctx.call_function(tx, args_var.unpack_var_sequence(tx), {})
@@ -2310,6 +1820,7 @@ def invoke_and_store_as_constant(
 class NestedUserFunctionVariable(BaseUserFunctionVariable):
     _nonvar_fields = {
         "f_globals",
+        "is_dynamo_polyfill_function",
         *BaseUserFunctionVariable._nonvar_fields,
     }
 
@@ -2326,6 +1837,7 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
         # `functools.wrap(wrapped_fn)(this_fn)`.
         wrapped_fn: VariableTracker | None = None,
         annotate: VariableTracker | None = None,
+        is_dynamo_polyfill_function: bool = False,
         **kwargs: Any,
     ) -> None:
         if kwargs.get("mutation_type") is None:
@@ -2351,6 +1863,7 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
         self.wrapped_fn: VariableTracker | None = wrapped_fn
         # func_annotate (3.14+); None is the NULL slot.
         self.annotate = annotate
+        self.is_dynamo_polyfill_function = is_dynamo_polyfill_function
 
     def _set_defaults(
         self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
@@ -2534,6 +2047,25 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
     def python_type(self) -> type[types.FunctionType]:
         return types.FunctionType
 
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # func_descr_get, as in UserFunctionVariable.tp_descr_get_impl.
+        if obj is None:
+            return self
+        return UserMethodVariable(self, obj)
+
+    def is_compiler_disabled(self) -> bool:
+        # Created during tracing, so torch.compiler.disable never marked it.
+        return False
+
+    def is_forbidden(self) -> bool:
+        # Created during tracing, so forbid_in_graph never marked it.
+        return False
+
     def get_function(
         self,
         _converting: set[int] | None = None,
@@ -2579,6 +2111,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             cells = []
 
             for cell_var in self.closure.items:  # type: ignore[attr-defined]
+                if tx.output.side_effects.is_deleted_cell(cell_var):
+                    cells.append(types.CellType())
+                    continue
                 # Get the cell contents from side_effects or pre_existing_contents
                 # load_cell will replay the side-effects
                 cell_contents = tx.output.side_effects.load_cell(cell_var)
@@ -2695,6 +2230,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
 
     def has_self(self) -> bool:
         return False
+
+    def is_dynamo_polyfill(self) -> bool:
+        return self.is_dynamo_polyfill_function
 
     def get_globals(self) -> dict[str, Any]:
         return self.f_globals
@@ -2925,7 +2463,7 @@ class SkipFunctionVariable(VariableTracker):
     def create_with_source(cls, value: Any, source: Source) -> "SkipFunctionVariable":
         # Use closure match guard (i.e. guard on __code__ object instead of
         # function id) to avoid guarding on nested functions.
-        if inspect.getattr_static(value, "_torchdynamo_disable", False):
+        if fast_getattr_static(value, "_torchdynamo_disable", False):
             # For torch._dynamo.disable function, ensure that the original
             # function is guarded. Otherwise, the else branch will guard on the
             # _dynamo.disable.__code__
@@ -3007,29 +2545,62 @@ class SkipFunctionVariable(VariableTracker):
                     preserve_skip_frame_after_inline=True,
                 )
 
-        # importlib functions are frozen builtins that Dynamo cannot trace
-        # into.  They are deterministic for a given package name, so
-        # constant-fold them when all args are constants.
-        if self.value in (importlib.util.find_spec, importlib.metadata.version) and all(
-            a.is_python_constant() for a in args
-        ):
-            fn = cast(Callable[..., Any], self.value)
-            return VariableTracker.build(
-                tx, fn(*(a.as_python_constant() for a in args))
-            )
-
+        # The importlib and re functions Dynamo cannot trace into are
+        # deterministic on constant args, so constant-fold them. constant_fold
+        # raises their errors (an unknown package, a bad pattern) as observed
+        # exceptions.
+        importlib_fns = (importlib.util.find_spec, importlib.metadata.version)
         if (
-            self.value in RE_CONSTANT_FOLD_FNS
+            (self.value in importlib_fns or self.value in RE_CONSTANT_FOLD_FNS)
             and all(a.is_python_constant() for a in args)
             and all(v.is_python_constant() for v in kwargs.values())
         ):
-            fold_fn = cast(Callable[..., Any], self.value)
-            result = fold_fn(
-                *(a.as_python_constant() for a in args),
-                **{k: v.as_python_constant() for k, v in kwargs.items()},
-            )
-            return VariableTracker.build(tx, result)
+            from .builtin import constant_fold
 
+            return constant_fold(cast(Callable[..., Any], self.value), tx, args, kwargs)
+
+        self._unimplemented_known_function(tx, args, kwargs)
+        if self.value is types.FunctionType.__get__:
+            # function.__get__(func, obj[, cls]) produces a bound method.
+            # This is called by inspect._descriptor_get when resolving
+            # descriptors during inspect.signature().
+            # Note that function.__get__ does not use the 3rd argument. The
+            # reason it still has the 3rd argument is because descriptors follow
+            # a function signature that takes 3 arguments, and other descriptors
+            # (not function.__get__) can use the 3rd argument.
+            if len(args) in (2, 3) and not kwargs:
+                func_var = args[0]
+                obj_var = args[1]
+                if isinstance(func_var, UserFunctionVariable):
+                    return UserMethodVariable(func_var, obj_var)
+            unimplemented(
+                gb_type="unsupported function.__get__ call",
+                context=f"call_function {self}, args: {args}, kwargs: {kwargs}",
+                explanation="Dynamo only supports function.__get__(func, obj[, cls]) "
+                "where func is a user-defined function.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        if config.dont_skip_tracing:
+            from .. import trace_rules
+
+            # Re-run the trace rules under the patched config. Not
+            # SourcelessBuilder.create: it would return the VT side effects
+            # already track for this function, i.e. this skipped VT.
+            fn = cast(Callable[..., Any], self.value)
+            rule = trace_rules.lookup_callable(fn) or trace_rules.lookup(fn)
+            # if we still get SkipFunctionVariable, then we *really* should skip this function
+            if rule is not None and not issubclass(rule, SkipFunctionVariable):
+                # pyrefly: ignore[bad-argument-count]
+                return rule(self.value).call_function(tx, args, kwargs)
+        self._unimplemented_skipped_function()
+
+    def _unimplemented_known_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> None:
+        # Graph break with a dedicated message for the functions below.
         def unimplemented_direct_disable_call(api_name: str) -> Never:
             # The registry linter keys off this helper name and records concrete
             # entries from the call sites below. Use an alias here so the
@@ -3052,7 +2623,7 @@ class SkipFunctionVariable(VariableTracker):
             unimplemented_direct_disable_call("torch._dynamo.disable")
         elif self.value is torch.compiler.disable:
             unimplemented_direct_disable_call("torch.compiler.disable")
-        elif inspect.getattr_static(self.value, "_torchdynamo_disable", False):
+        elif fast_getattr_static(self.value, "_torchdynamo_disable", False):
             msg = inspect.getattr_static(self.value, "_torchdynamo_disable_msg", None)
             unimplemented(
                 gb_type="Skip calling `torch.compiler.disable()`d function",
@@ -3124,121 +2695,90 @@ class SkipFunctionVariable(VariableTracker):
                 )
             except Unsupported as e:
                 raise StepUnsupported(e.msg) from None
-        elif self.value is types.FunctionType.__get__:
-            # function.__get__(func, obj[, cls]) produces a bound method.
-            # This is called by inspect._descriptor_get when resolving
-            # descriptors during inspect.signature().
-            # Note that function.__get__ does not use the 3rd argument. The
-            # reason it still has the 3rd argument is because descriptors follow
-            # a function signature that takes 3 arguments, and other descriptors
-            # (not function.__get__) can use the 3rd argument.
-            if len(args) in (2, 3) and not kwargs:
-                func_var = args[0]
-                obj_var = args[1]
-                if isinstance(func_var, UserFunctionVariable):
-                    return UserMethodVariable(func_var, obj_var)
-            unimplemented(
-                gb_type="unsupported function.__get__ call",
-                context=f"call_function {self}, args: {args}, kwargs: {kwargs}",
-                explanation="Dynamo only supports function.__get__(func, obj[, cls]) "
-                "where func is a user-defined function.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
-        else:
-            if config.dont_skip_tracing:
-                from .. import trace_rules
 
-                # Re-run the trace rules under the patched config. Not
-                # SourcelessBuilder.create: it would return the VT side effects
-                # already track for this function, i.e. this skipped VT.
-                fn = cast(Callable[..., Any], self.value)
-                rule = trace_rules.lookup_callable(fn) or trace_rules.lookup(fn)
-                # if we still get SkipFunctionVariable, then we *really* should skip this function
-                if rule is not None and not issubclass(rule, SkipFunctionVariable):
-                    # pyrefly: ignore[bad-argument-count]
-                    return rule(self.value).call_function(tx, args, kwargs)
-            qualname = getattr(self.value, "__qualname__", "<unknown qualname>")
-            module_or = getattr(self.value, "__module__", None)
-            module_name = "<unknown module>" if module_or is None else str(module_or)
-            try:
-                path = inspect.getfile(cast(Callable[..., Any], self.value))
+    def _unimplemented_skipped_function(self) -> Never:
+        qualname = getattr(self.value, "__qualname__", "<unknown qualname>")
+        module_or = getattr(self.value, "__module__", None)
+        module_name = "<unknown module>" if module_or is None else str(module_or)
+        try:
+            path = inspect.getfile(cast(Callable[..., Any], self.value))
+            explanation = (
+                f"Dynamo developers have intentionally marked that the function `{qualname}` "
+                f"in file `{path}` should not be traced."
+            )
+            hints = [
+                f"Avoid calling the function `{qualname}`.",
+            ]
+            # TODO improve trace_rules reasoning to provide better hints.
+            # How do we tell that a function/file should NOT be removed from skip files?
+            # Do a very basic check for now.
+            if "_dynamo" not in path:
+                hints += [
+                    f"Apply `@torch._dynamo.dont_skip_tracing` to the function `{qualname}` "
+                    "to force tracing into the function. "
+                    "More graph breaks may occur as a result of attempting to trace into the function.",
+                    "Please file an issue to PyTorch.",
+                ]
+        except TypeError:
+            known_python_builtin_modules = {"_abc", "_warnings"}
+            if module_or in known_python_builtin_modules:
                 explanation = (
-                    f"Dynamo developers have intentionally marked that the function `{qualname}` "
-                    f"in file `{path}` should not be traced."
+                    f"Dynamo does not know how to trace the Python builtin "
+                    f"`{module_name}.{qualname}`."
                 )
                 hints = [
-                    f"Avoid calling the function `{qualname}`.",
+                    "If you are attempting to call a logging function (e.g. `_warnings.warn`), "
+                    "you can try adding it to `torch._dynamo.config.reorderable_logging_functions`.",
+                    "Please file an issue on GitHub "
+                    "so the PyTorch team can add support for it. ",
                 ]
-                # TODO improve trace_rules reasoning to provide better hints.
-                # How do we tell that a function/file should NOT be removed from skip files?
-                # Do a very basic check for now.
-                if "_dynamo" not in path:
-                    hints += [
-                        f"Apply `@torch._dynamo.dont_skip_tracing` to the function `{qualname}` "
-                        "to force tracing into the function. "
-                        "More graph breaks may occur as a result of attempting to trace into the function.",
-                        "Please file an issue to PyTorch.",
-                    ]
-            except TypeError:
-                known_python_builtin_modules = {"_abc", "_warnings"}
-                if module_or in known_python_builtin_modules:
-                    explanation = (
-                        f"Dynamo does not know how to trace the Python builtin "
-                        f"`{module_name}.{qualname}`."
-                    )
-                    hints = [
-                        "If you are attempting to call a logging function (e.g. `_warnings.warn`), "
-                        "you can try adding it to `torch._dynamo.config.reorderable_logging_functions`.",
-                        "Please file an issue on GitHub "
-                        "so the PyTorch team can add support for it. ",
-                    ]
-                elif module_or is not None and module_or.startswith("optree"):
-                    explanation = f"Dynamo cannot trace optree C/C++ function {module_name}.{qualname}."
-                    hints = [
-                        " Consider using torch.utils._pytree - "
-                        "https://github.com/pytorch/pytorch/blob/main/torch/utils/_pytree.py"
-                    ]
-                    # also warn on it because most users won't see the graph break message
-                    torch._dynamo.utils.warn_once(explanation + "\n" + "\n".join(hints))
-                else:
-                    explanation = (
-                        f"Dynamo does not know how to trace the builtin `{module_name}.{qualname}.` "
-                        f"This function is either a Python builtin (e.g. _warnings.warn) "
-                        f"or a third-party C/C++ Python extension (perhaps created with pybind)."
-                    )
-                    hints = [
-                        "If it is a Python builtin, please file an issue on GitHub "
-                        "so the PyTorch team can add support for it and see the next case for a workaround.",
-                        "If it is a third-party C/C++ Python extension, please "
-                        "either wrap it into a PyTorch-understood custom operator "
-                        "(see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html "
-                        "for more details) or, if it is traceable, use "
-                        "`torch.compiler.allow_in_graph`.",
-                    ]
-                    # also warn on it because most users won't see the graph break message
-                    torch._dynamo.utils.warn_once(explanation + "\n" + "\n".join(hints))
-            if qualname == "allow_in_graph":
-                explanation = (
-                    "torch.compiler.allow_in_graph (or torch._dynamo.allow_in_graph) "
-                    "was called inside a compiled region. Dynamically annotating functions "
-                    "inside a compiled region is not supported."
-                )
+            elif module_or is not None and module_or.startswith("optree"):
+                explanation = f"Dynamo cannot trace optree C/C++ function {module_name}.{qualname}."
                 hints = [
-                    "Apply @torch.compiler.allow_in_graph as a decorator before compilation, "
-                    "not inside the compiled function.",
+                    " Consider using torch.utils._pytree - "
+                    "https://github.com/pytorch/pytorch/blob/main/torch/utils/_pytree.py"
                 ]
-            if self.reason:
-                reason = self.reason
+                # also warn on it because most users won't see the graph break message
+                torch._dynamo.utils.warn_once(explanation + "\n" + "\n".join(hints))
             else:
-                from ..trace_rules import get_skip_reason
-
-                reason = get_skip_reason(self.value)
-            unimplemented(
-                gb_type="Attempted to call function marked as skipped",
-                context=f"module: {module_name}, qualname: {qualname}, skip reason: {reason}",
-                explanation=explanation,
-                hints=hints,
+                explanation = (
+                    f"Dynamo does not know how to trace the builtin `{module_name}.{qualname}.` "
+                    f"This function is either a Python builtin (e.g. _warnings.warn) "
+                    f"or a third-party C/C++ Python extension (perhaps created with pybind)."
+                )
+                hints = [
+                    "If it is a Python builtin, please file an issue on GitHub "
+                    "so the PyTorch team can add support for it and see the next case for a workaround.",
+                    "If it is a third-party C/C++ Python extension, please "
+                    "either wrap it into a PyTorch-understood custom operator "
+                    "(see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html "
+                    "for more details) or, if it is traceable, use "
+                    "`torch.compiler.allow_in_graph`.",
+                ]
+                # also warn on it because most users won't see the graph break message
+                torch._dynamo.utils.warn_once(explanation + "\n" + "\n".join(hints))
+        if qualname == "allow_in_graph":
+            explanation = (
+                "torch.compiler.allow_in_graph (or torch._dynamo.allow_in_graph) "
+                "was called inside a compiled region. Dynamically annotating functions "
+                "inside a compiled region is not supported."
             )
+            hints = [
+                "Apply @torch.compiler.allow_in_graph as a decorator before compilation, "
+                "not inside the compiled function.",
+            ]
+        if self.reason:
+            reason = self.reason
+        else:
+            from ..trace_rules import get_skip_reason
+
+            reason = get_skip_reason(self.value)
+        unimplemented(
+            gb_type="Attempted to call function marked as skipped",
+            context=f"module: {module_name}, qualname: {qualname}, skip reason: {reason}",
+            explanation=explanation,
+            hints=hints,
+        )
 
     def reconstruct_pycode(self, codegen):
         if self.source:
@@ -3476,6 +3016,14 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
     def get_function(self):
         return getattr(self.wrapper_obj, self.attr_to_trace)
 
+    def is_compiler_disabled(self) -> bool:
+        return inspect.getattr_static(
+            self.get_function(), "_torchdynamo_disable", False
+        )
+
+    def is_forbidden(self) -> bool:
+        return torch._dynamo.trace_rules.is_forbidden(self.get_function())
+
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
@@ -3668,6 +3216,12 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
     def get_function(self):
         return self.fn.get_function()
 
+    def is_compiler_disabled(self) -> bool:
+        return self.fn.is_compiler_disabled()
+
+    def is_forbidden(self) -> bool:
+        return self.fn.is_forbidden()
+
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> "VariableTracker | None":
@@ -3685,86 +3239,24 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
         return self.fn.get_real_python_backed_value()
 
 
-def _traceable_collective_remaps() -> dict[Any, Any]:
-    # We can't rely on importing from distributed, since it's not always built
-    if torch.distributed.is_available():
-        from torch.distributed._functional_collectives import (
-            traceable_collective_remaps,
-        )
+class MethodTypeVariable(VariableTracker):  # noqa: RVT001
+    """A method created by an explicit types.MethodType(fn, obj) call, where
+    fn can be any callable VT."""
 
-        return traceable_collective_remaps
-    return {}
-
-
-def _traceable_collectives_source(
-    tx: "InstructionTranslatorBase", fn: Callable[..., Any]
-) -> AttrSource:
-    if not torch.distributed.is_available():
-        raise AssertionError("Illegal invocation.")
-    if fn not in _traceable_collective_remaps().values():
-        raise AssertionError(f"{fn} is not a traceable collective remap")
-
-    inner_name = fn.__name__
-    path_source = tx.import_source("torch.distributed._functional_collectives")
-    return AttrSource(path_source, inner_name)
-
-
-class CollectiveFunctionRewriteVariable(UserFunctionVariable):
-    """
-    Some of the torch.distributed.* collective APIs are possible to rewrite to 'traceable' collectives.
-
-    This class provides both a way to check if a function is remappable, and perform the remapping.
-
-    In the case that a function is 'remappable' but only for some combinations of call-time arguments,
-    we check the args at `call_function` time and fall back to graph-breaking if needed.  This is no worse
-    than status-quo as we currently graph-break on all distributed.* collectives.
-    """
+    _cpython_type = types.MethodType
 
     def __init__(
-        self,
-        fn: Callable[..., Any],
-        *,
-        replacement_var: UserFunctionVariable,
-        **kwargs: Any,
+        self, fn: VariableTracker, obj: VariableTracker, **kwargs: Any
     ) -> None:
-        super().__init__(fn, **kwargs)  # type: ignore[arg-type]
-        if not isinstance(replacement_var, UserFunctionVariable):
-            raise AssertionError(
-                f"replacement_var must be a UserFunctionVariable, got {type(replacement_var)}"
-            )
-        self.replacement_var = replacement_var
+        super().__init__(**kwargs)
+        self.fn = fn
+        self.obj = obj
 
-    @staticmethod
-    def create(
-        tx: "InstructionTranslatorBase",
-        old_fn: Callable[..., Any],
-        source: Source,
-        **options: Any,
-    ) -> "CollectiveFunctionRewriteVariable":
-        from .builder import VariableBuilder
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}({self.fn}, {self.obj})"
 
-        new_fn, new_source = CollectiveFunctionRewriteVariable.rewrite(tx, old_fn)
-        return CollectiveFunctionRewriteVariable(
-            old_fn,
-            replacement_var=VariableBuilder.create_internal_user_function(
-                new_fn, source=new_source, **options
-            ),
-            source=source,
-            **options,
-        )
-
-    @staticmethod
-    def can_rewrite(variable: Any) -> bool:
-        return (
-            inspect.isfunction(variable) and variable in _traceable_collective_remaps()
-        )
-
-    @staticmethod
-    def rewrite(
-        tx: "InstructionTranslatorBase", fn: Callable[..., Any]
-    ) -> tuple[Any, AttrSource]:
-        new_fn = _traceable_collective_remaps()[fn]
-        return new_fn, _traceable_collectives_source(tx, new_fn)
+    def python_type(self) -> type:
+        return types.MethodType
 
     def call_function(
         self,
@@ -3772,130 +3264,54 @@ class CollectiveFunctionRewriteVariable(UserFunctionVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # call_function must check any unsupported arguments and graph-break.
-        # It's safe to assume args/kwargs from orig_fn map 1:1 to args/kwargs of remapped_fn,
-        # since that's the contract for putting a mapping in `traceable_collective_remaps`
-        import torch.distributed as dist
-        from torch.distributed._functional_collectives import (
-            _ASYNC_OP_REMAP_ERROR,
-            REDUCE_OP_TO_STR,
-        )
+        return self.fn.call_function(tx, [self.obj, *args], kwargs)
 
-        # Merge args into kwargs so positional and keyword args
-        # can be processed the same way.
-        signature = inspect.signature(self.fn)
-        kwargs = dict(signature.bind(*args, **kwargs).arguments)
-        args = []
+    def tp_getattro_impl(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
+        # Same as UserMethodVariable: method_getattro forwards to __func__.
+        from .object_protocol import generic_getattr
 
-        if "async_op" in kwargs and kwargs["async_op"].as_python_constant():
-            unimplemented(
-                gb_type="async_op=True for distributed collectives",
-                context=f"{self.fn}, {args=}, {kwargs=}",
-                explanation=_ASYNC_OP_REMAP_ERROR,
-                hints=[
-                    *graph_break_hints.SUPPORTABLE,
-                ],
-            )
+        if any(name in t.__dict__ for t in types.MethodType.__mro__):
+            return super().tp_getattro_impl(tx, name)
+        return generic_getattr(tx, self.fn, name)
 
-        if self.fn == dist.batch_isend_irecv:
-            if not config.enable_p2p_compilation:
-                unimplemented(
-                    gb_type="P2P compilation disabled for batch_isend_irecv",
-                    context=f"{self.fn}",
-                    explanation="P2P compilation is disabled.",
-                    hints=[
-                        "Set TORCHDYNAMO_ENABLE_P2P_COMPILATION=1 to enable.",
-                    ],
-                )
+    tp_members = {
+        "__self__": Member(lambda s, _: s.obj, readonly_setter),
+        "__func__": Member(lambda s, _: s.fn, readonly_setter),
+    }
 
-            p2p_ops = kwargs["p2p_op_list"]
-            if not isinstance(p2p_ops, variables.ListVariable):
-                raise torch._dynamo.exc.InternalTorchDynamoError(
-                    "`P2POp` used incorrectly"
-                )
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # method_richcompare (Objects/classobject.c): only == and != against
+        # another method; functions by PyObject_RichCompareBool, then
+        # receivers by identity.
+        if op not in ("__eq__", "__ne__"):
+            return variables.ConstantVariable.create(NotImplemented)
+        if isinstance(other, MethodTypeVariable):
+            other_fn, other_self = other.fn, other.obj
+        elif isinstance(other, UserMethodVariable):
+            other_fn, other_self = other.im_func, other.im_self
+        else:
+            return variables.ConstantVariable.create(NotImplemented)
 
-            ops: list[VariableTracker] = list()
-            peers = list()
-            tags = list()
-            tensors = list()
-            group_var: VariableTracker | None = None
+        from .object_protocol import generic_richcompare_bool, vt_identity_compare
 
-            for item in p2p_ops.items:
-                if item.python_type() is not dist.P2POp:
-                    raise torch._dynamo.exc.InternalTorchDynamoError(
-                        "`P2POp` used incorrectly"
-                    )
+        same_fn = generic_richcompare_bool(tx, self.fn, other_fn, "__eq__")
+        equal = same_fn.as_python_constant()
+        if equal:
+            same_self = vt_identity_compare(self.obj, other_self)
+            if same_self is None:
+                unimplemented_undecidable_method_receiver(self, other, op)
+            equal = same_self.as_python_constant()
+        return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
-                op_var = item.tp_getattro_impl(tx, "op")
-                if op_var.is_python_constant():
-                    op = op_var.as_python_constant()
-                    if op not in (dist.isend, dist.irecv):
-                        raise torch._dynamo.exc.InternalTorchDynamoError(
-                            f"unexpected P2POp op {op}"
-                        )
-                    op_var = variables.ConstantVariable.create(op.__name__)
-                elif hasattr(op_var, "get_name"):
-                    op_var = variables.ConstantVariable.create(op_var.get_name())
-                else:
-                    raise torch._dynamo.exc.InternalTorchDynamoError(
-                        f"unexpected P2POp op variable {op_var}"
-                    )
-
-                ops.append(op_var)
-                tensors.append(item.tp_getattro_impl(tx, "tensor"))
-                # batch_p2p_ops expects a group-local rank, which is what
-                # P2POp.group_peer provides.
-                peers.append(item.tp_getattro_impl(tx, "group_peer"))
-                tags.append(item.tp_getattro_impl(tx, "tag"))
-                if group_var is None:
-                    group_var = item.tp_getattro_impl(tx, "group")
-
-            if group_var is None:
-                raise AssertionError("group_var must be set from P2POp items")
-            new_args: list[VariableTracker] = []
-            new_kwargs: dict[str, VariableTracker] = {
-                "op_list": variables.ListVariable(ops),
-                "peer_list": variables.ListVariable(peers),
-                "tag_list": variables.ListVariable(tags),
-                "tensors": variables.ListVariable(tensors),
-                "group_name": group_var,
-            }
-            result = self.replacement_var.call_function(tx, new_args, new_kwargs)
-            if _fuse_batch_p2p_waits not in tx.output.register_finalizer_fns:
-                tx.output.add_graph_finalizer(_fuse_batch_p2p_waits)
-            return result
-
-        if self.fn in (dist.isend, dist.irecv):
-            if not config.enable_p2p_compilation:
-                unimplemented(
-                    gb_type="P2P compilation disabled for isend/irecv",
-                    context=f"{self.fn}",
-                    explanation="P2P compilation is disabled.",
-                    hints=[
-                        "Set TORCHDYNAMO_ENABLE_P2P_COMPILATION=1 to enable.",
-                    ],
-                )
-
-            return self.replacement_var.call_function(tx, args, kwargs)
-
-        if self.fn in (
-            dist.all_reduce,
-            dist.reduce_scatter,
-            dist.reduce_scatter_single,
-            dist.reduce_scatter_tensor,
-            # pyrefly: ignore [deprecated]
-            dist._reduce_scatter_base,
-        ):
-            reduce_op_var = kwargs.get("op")
-            reduce_op = (
-                reduce_op_var.value  # type: ignore[attr-defined]
-                if reduce_op_var is not None
-                else signature.parameters["op"].default
-            )
-            if reduce_op not in REDUCE_OP_TO_STR:
-                raise ValueError(f"Unsupported all_reduce op: {reduce_op}")
-            kwargs["op"] = VariableTracker.build(tx, REDUCE_OP_TO_STR[reduce_op])
-        return self.replacement_var.call_function(tx, args, kwargs)
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
+        codegen(self.fn)
+        codegen(self.obj)
+        codegen.extend_output(create_call_function(2, False))
 
 
 class CollectionsNamedTupleFunction(UserFunctionVariable):
@@ -4007,6 +3423,19 @@ class FunctoolsPartialVariable(VariableTracker):
         merged_args = self.args + args
         merged_kwargs = {**self.keywords, **kwargs}
         return self.func.call_function(tx, merged_args, merged_kwargs)
+
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # partial_descr_get (3.14+): binds like a function, but a None instance
+        # also returns the partial itself.
+        # https://github.com/python/cpython/blob/v3.14.0/Modules/_functoolsmodule.c
+        if obj is None or obj.is_constant_none():
+            return self
+        return variables.MethodTypeVariable(self, obj)
 
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
@@ -4150,9 +3579,7 @@ class PolyfilledFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if self.can_constant_fold_through() and check_unspec_or_constant_args(
-            args, kwargs
-        ):
+        if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             const_args = [x.as_python_constant() for x in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
             try:
@@ -4194,7 +3621,9 @@ class PolyfilledFunctionVariable(VariableTracker):
                 ),
             )
 
-        traceable_function_variable = VariableTracker.build(tx, self.traceable_fn)
+        traceable_function_variable = UserFunctionVariable(  # noqa: RVT001
+            self.traceable_fn, is_dynamo_polyfill_function=True
+        )
         return tx.inline_user_function_return(
             traceable_function_variable,
             list(args),
@@ -4278,576 +3707,6 @@ class SysFunctionVariable(VariableTracker):
         return self.exception(tx)
 
 
-from torch._higher_order_ops.triton_kernel_wrap import (
-    bind_tma_descriptor_factory_call,
-    create_tma_experimental_metadata,
-    create_tma_stable_metadata,
-    get_importable_tma_descriptor_path,
-    TMADescriptorMetadata,
-    TritonHOPifier,
-)
-
-
-class DynamoTritonHOPifier(TritonHOPifier):
-    def raise_unsupported(self, msg: str) -> Never:
-        unimplemented(
-            gb_type="triton kernel unsupported feature",
-            context="",
-            explanation=f"Encountered triton kernel unsupported feature: {msg}",
-            hints=[],
-        )
-
-    def is_callable(self, maybe_callable: object) -> bool:
-        # functions and methods are both valid triton grid callables
-        return isinstance(
-            maybe_callable,
-            (NestedUserFunctionVariable, UserFunctionVariable, UserMethodVariable),
-        )
-
-    def get_value(self, val: VariableTracker) -> Any:
-        return val.value  # type: ignore[attr-defined]
-
-    def check_grid(self, grid: "BaseListVariable") -> tuple[torch.fx.proxy.Proxy, ...]:
-        from .lists import BaseListVariable
-
-        if isinstance(grid, BaseListVariable):
-            return grid.as_proxy()
-        else:
-            unimplemented(
-                gb_type="unsupported grid type for triton hop check_grid",
-                context=f"grid type = {type(grid)}",
-                explanation="`torch.compile` only supports list-like grid for check_grid",
-                hints=[
-                    *graph_break_hints.SUPPORTABLE,
-                ],
-            )
-
-    def call_grid(
-        self, grid: Any, meta: dict[str, Any], tx: "InstructionTranslatorBase"
-    ) -> Any:
-        meta_var = {VariableTracker.build(tx, k): v for k, v in meta.items()}
-        grid = grid.call_function(tx, [meta_var], {})
-        return grid
-
-    # We use this function to wrap call_prune_configs
-    def call_user_defined_fn(
-        self,
-        user_fn: Callable[..., Any],
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-        tx: Optional["InstructionTranslatorBase"],
-        variable: Any,
-    ) -> VariableTracker:
-        from .builder import SourcelessBuilder
-
-        wrapped_user_function = SourcelessBuilder.create(tx, user_fn)  # type: ignore[arg-type]
-        result = wrapped_user_function.call_function(tx, args, kwargs)
-        return result
-
-    def wrap_user_defined_obj(
-        self,
-        user_obj: Any,
-        tx: Optional["InstructionTranslatorBase"],
-        variable: Any,
-        name: str,
-    ) -> VariableTracker:
-        from .builder import VariableBuilder
-
-        if tx is None:
-            raise AssertionError("tx must not be None")
-        # Route through VariableBuilder.__call__ so already-tracked mutable
-        # objects (for example autotuner config lists) are reused instead of
-        # being registered for mutation twice in the same trace.
-        wrapped_user_obj = VariableBuilder(
-            tx, AttrSource(variable.kernel_source, f"{name}")
-        )(user_obj)
-        return wrapped_user_obj
-
-    def maybe_unpack_configs(
-        self, configs: Any, tx: Optional["InstructionTranslatorBase"]
-    ) -> list[Any]:
-        # unpack the list of configs
-        if tx is None:
-            raise AssertionError("tx must not be None")
-        configs = unpack_iterable(tx, configs)
-
-        # guard_as_python_constant inserts guards for Dynamo to check if the configs object changed.
-        configs = [config.guard_as_python_constant() for config in configs]
-
-        return configs
-
-    def maybe_unpack_heuristic_result(self, result: VariableTracker) -> Any:
-        if not result.is_python_constant():
-            self.raise_unsupported(
-                "@triton.heuristics must return constant values because configs can only contain constant values."
-            )
-
-        return result.guard_as_python_constant()
-
-    # We need to override call_getitem here so that we can add the source in the case
-    # where we call the triton kernel with a grid
-    def call_getitem(  # type: ignore[override]
-        self,
-        variable: "TritonKernelVariable",
-        args: Sequence[Any],
-    ) -> "TritonKernelVariable":
-        # __getitem__ should only be called if we don't already have a grid
-        # Only grid needs to be passed
-        if variable.grid is not None or len(args) != 1:
-            self.raise_unsupported(
-                "Triton kernels should be called with only a single grid"
-            )
-        return type(variable)(
-            kernel=variable.kernel,
-            kernel_idx=variable.kernel_idx,
-            grid=args[0],
-            kernel_source=variable.kernel_source,
-        )
-
-    def call_HOP(
-        self,
-        variable: "TritonKernelVariable",
-        grids: Any,
-        combined_args: dict[str, Any],
-        launch_kwargs: tuple[str, ...],
-        kernel_arg_names: set[str],
-        tx: "InstructionTranslatorBase",
-    ) -> ConstantVariable | None:
-        from .dicts import ConstDictVariable
-
-        # as we can only pass tensors as non-const args in fx graph,
-        # here we replace TMA descriptors
-        # (TMADescriptorExperimentalVariable and TMADescriptorStableVariable
-        # instances) with the underlying tensors, while moving the
-        # TMA descriptor-related metadata to a separate argument,
-        # so that we can reconstruct the TMA descriptors downstream
-        tma_descriptor_metadata: TMADescriptorMetadata = {}
-        for k in list(combined_args.keys()):
-            v = combined_args[k]
-            if isinstance(
-                v, (TMADescriptorExperimentalVariable, TMADescriptorStableVariable)
-            ):
-                tma_descriptor_metadata[k] = v.to_metadata()
-                combined_args[k] = v.get_tensor()
-
-        combined_args_vt = {
-            VariableTracker.build(tx, k): v for k, v in combined_args.items()
-        }
-
-        from torch._higher_order_ops.triton_kernel_wrap import (
-            kernel_side_table,
-            triton_kernel_wrapper_mutation,
-        )
-
-        # Combine args and kwargs and pass as a dict so that if user defined triton
-        # kernel uses variables as 'grid' or 'kernel', it does not conflict with
-        # parameters of the wrapper function
-        constant_args = {
-            k: v.as_python_constant()
-            for k, v in combined_args.items()
-            if isinstance(v, VariableTracker) and v.is_python_constant()
-        }
-        non_constant_args = {
-            k: v
-            for k, v in combined_args_vt.items()
-            if not (isinstance(v, VariableTracker) and v.is_python_constant())
-        }
-        # launch_kwargs records the names passed as kwargs at the Triton launch
-        # site. A non-kernel launch kwarg can only be a compiler option, so it
-        # must be a Python constant before entering the graph. Kernel launch
-        # kwargs may also be compiler options, but that target-specific check
-        # happens in Inductor after the triton backend is determined and
-        # backend.parse_options() is called.
-        non_const_options: list[str] = []
-        for k in launch_kwargs:
-            if k in kernel_arg_names:
-                continue
-            v = combined_args[k]
-            if not (isinstance(v, VariableTracker) and v.is_python_constant()):
-                non_const_options.append(k)
-        if non_const_options:
-            self.raise_unsupported(
-                "Triton backend options must be Python constants: "
-                f"{sorted(non_const_options)!r}."
-            )
-
-        for v in non_constant_args.values():
-            v = v.realize()
-            if not (v.is_tensor() or v.is_symnode_like()):
-                self.raise_unsupported(
-                    f"Unexpected argument type for a Triton kernel: {repr(v)}."
-                )
-
-        constant_args_idx = kernel_side_table.add_constant_args(constant_args)
-        meta = ConstDictVariable(non_constant_args)
-        tx.output.create_proxy(
-            "call_function",
-            triton_kernel_wrapper_mutation,
-            (),
-            {
-                "kernel_idx": variable.kernel_idx,
-                "constant_args_idx": constant_args_idx,
-                "grid": grids,
-                "tma_descriptor_metadata": tma_descriptor_metadata,
-                "kwargs": meta.as_proxy(),
-                "launch_kwargs": launch_kwargs,
-            },
-        )
-
-        return VariableTracker.build(
-            tx,
-            None,
-        )
-
-
-dynamo_triton_hopifier_singleton = DynamoTritonHOPifier()
-
-
-class TritonKernelVariable(VariableTracker):
-    grid: "TritonGridType"
-    kernel: "TritonKernelType"
-    kernel_idx: int | None
-    kernel_source: Source | None
-
-    def __init__(
-        self, kernel: Any, kernel_idx: int | None, grid: Any, **kwargs: Any
-    ) -> None:
-        self.kernel_source = kwargs.pop("kernel_source", kwargs.get("source"))
-        super().__init__(**kwargs)
-        dynamo_triton_hopifier_singleton.init_variable(self, kernel, kernel_idx, grid)
-
-    def python_type(self) -> type:
-        return type(self.kernel)
-
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        return dynamo_triton_hopifier_singleton.call_triton_kernel(  # type: ignore[return-value]
-            self, args, kwargs, tx
-        )
-
-    def mp_subscript_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
-    ) -> VariableTracker:
-        # Triton kernel[grid] — triton-specific, not a CPython slot.
-        return dynamo_triton_hopifier_singleton.call_getitem(self, [key])
-
-    def run(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        return dynamo_triton_hopifier_singleton.call_run(self, args, kwargs, tx)  # type: ignore[return-value]
-
-    def specialize_symbolic(self, arg: Any) -> Any:
-        from .constant import ConstantVariable
-        from .tensor import SymNodeVariable
-
-        # See [Note: Specialize tl.constexpr args in user-defined triton kernels]
-        if isinstance(arg, SymNodeVariable):
-            return ConstantVariable.create(arg.evaluate_expr())
-        return arg
-
-    tp_methods = {"run": Method(run)}
-
-
-class TMADescriptorExperimentalVariable(VariableTracker):
-    def __init__(
-        self,
-        data_ptr: "variables.DataPtrVariable",
-        dims: list[VariableTracker],
-        block_dims: list[VariableTracker],
-        element_size: VariableTracker,
-        **kwargs: Any,
-    ) -> None:
-        if not isinstance(data_ptr, variables.DataPtrVariable):
-            raise AssertionError(
-                f"data_ptr must be a DataPtrVariable, got {type(data_ptr)}"
-            )
-        super().__init__(**kwargs)
-        self.data_ptr = data_ptr
-        self.dims = dims
-        self.block_dims = block_dims
-        self.element_size = element_size
-
-    def to_metadata(self) -> Any:
-        return create_tma_experimental_metadata(
-            [dim.as_proxy() for dim in self.dims],
-            [dim.as_proxy() for dim in self.block_dims],
-            self.element_size.as_proxy(),
-        )
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.add_push_null(
-            lambda: codegen.load_import_from(
-                "triton.tools.experimental_descriptor",
-                f"create_{len(self.dims)}d_tma_descriptor",
-            )
-        )
-        self.data_ptr.reconstruct(codegen)
-        args = [*self.dims, *self.block_dims, self.element_size]
-        codegen.foreach(args)
-        codegen.call_function(len(args) + 1, False)
-
-    def get_tensor(self) -> VariableTracker:
-        return self.data_ptr.from_tensor
-
-
-class TMADescriptorStableVariable(VariableTracker):
-    def __init__(
-        self,
-        tensor: "TensorVariable",
-        block_shape: "ListVariable",
-        descriptor_module: str,
-        descriptor_class: str,
-        **kwargs: Any,
-    ) -> None:
-        if not tensor.is_tensor():
-            raise AssertionError("tensor argument must be a tensor")
-        super().__init__(**kwargs)
-        self.tensor = tensor
-        self.block_shape = block_shape
-        self.descriptor_module = descriptor_module
-        self.descriptor_class = descriptor_class
-
-    def to_metadata(self) -> Any:
-        return create_tma_stable_metadata(
-            self.block_shape.as_proxy(),
-            self.descriptor_module,
-            self.descriptor_class,
-        )
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.load_import_from(
-            self.descriptor_module,
-            self.descriptor_class,
-        )
-        codegen.load_method("from_tensor")
-        codegen(self.tensor)
-        codegen(self.block_shape)
-        codegen.call_method(2)
-
-    def get_tensor(self) -> Any:
-        return self.tensor
-
-
-class CreateTMADescriptorExperimentalVariable(VariableTracker):
-    def __init__(
-        self,
-        rank: int,
-        **kwargs: Any,
-    ) -> None:
-        if rank not in (1, 2):
-            raise AssertionError(f"rank must be 1 or 2, got {rank}")
-        super().__init__(**kwargs)
-        self.rank = rank
-
-    def python_type(self) -> type:
-        return types.FunctionType
-
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        ptr = kwargs["ptr"] if "ptr" in kwargs else args[0]
-
-        if not isinstance(ptr, variables.DataPtrVariable):
-            unimplemented(
-                gb_type="invalid ptr argument for create_tma_descriptor",
-                context=f"args = {args}, kwargs = {kwargs}",
-                explanation=f"Expected `ptr` argument of `create_{self.rank}d_tma_descriptor`"
-                "to be from a `.data_ptr()` call, represented internally by `DataPtrVariable`",
-                hints=[
-                    "`torch.compile` may fail to internally represent result of `.data_ptr()` "
-                    "with `DataPtrVariable` due to a graph break between the `.data_ptr()` call and "
-                    f"`create_{self.rank}d_tma_descriptor`. Please ensure there were no graph breaks "
-                    "between these two calls.",
-                ],
-            )
-
-        if self.rank == 1:
-            if len(args) + len(kwargs) != 4:
-                raise_type_error(
-                    tx,
-                    f"TMA metadata rank=1 requires exactly 4 arguments, got {len(args) + len(kwargs)}",
-                )
-            dims = [
-                kwargs["dim"] if "dim" in kwargs else args[1],
-            ]
-            block_dims = [
-                kwargs["block_dim"] if "block_dim" in kwargs else args[2],
-            ]
-        else:
-            if len(args) + len(kwargs) != 6:
-                raise_type_error(
-                    tx,
-                    f"TMA metadata rank=2 requires exactly 6 arguments, got {len(args) + len(kwargs)}",
-                )
-            dims = [
-                kwargs["dim1"] if "dim1" in kwargs else args[1],
-                kwargs["dim0"] if "dim0" in kwargs else args[2],
-            ]
-            block_dims = [
-                kwargs["block_dim1"] if "block_dim1" in kwargs else args[3],
-                kwargs["block_dim0"] if "block_dim0" in kwargs else args[4],
-            ]
-        element_size = kwargs["element_size"] if "element_size" in kwargs else args[-1]
-
-        # to make pyrefy happy
-        if not isinstance(ptr, variables.DataPtrVariable):
-            raise AssertionError(f"ptr must be a DataPtrVariable, got {type(ptr)}")
-
-        return TMADescriptorExperimentalVariable(  # noqa: RVT001
-            data_ptr=ptr,
-            dims=dims,
-            block_dims=block_dims,
-            element_size=element_size,
-        )
-
-
-def _get_tma_descriptor_import_path(
-    tx: "InstructionTranslatorBase",
-    descriptor_type: type[Any],
-    factory: Callable[..., Any],
-) -> tuple[str, str]:
-    descriptor_module = descriptor_type.__module__
-    descriptor_class = descriptor_type.__name__
-    descriptor_path = f"{descriptor_module}.{descriptor_class}"
-
-    if get_importable_tma_descriptor_path(descriptor_type) is None:
-        unimplemented(
-            gb_type="TMA descriptor class is not importable",
-            context=f"descriptor_type={descriptor_type!r}, path={descriptor_path}",
-            explanation=(
-                f"Triton tensor descriptor class {descriptor_type.__qualname__} must "
-                f"be importable as {descriptor_path} so compiled code can reconstruct it."
-            ),
-            hints=[
-                "Define the descriptor class at module scope and export it under its class name."
-            ],
-        )
-
-    descriptor_source = AttrSource(
-        tx.import_source(descriptor_module), descriptor_class
-    )
-    # The class may already be tracked under another source, so build can reuse it.
-    install_guard(descriptor_source.make_guard(GuardBuilder.ID_MATCH))
-    VariableTracker.build(tx, descriptor_type, descriptor_source).realize()
-
-    reconstruction_factory = descriptor_type.from_tensor
-    reconstruction_function = getattr(
-        reconstruction_factory, "__func__", reconstruction_factory
-    )
-    captured_function = getattr(factory, "__func__", factory)
-    reconstruction_owner = getattr(reconstruction_factory, "__self__", None)
-    captured_owner = getattr(factory, "__self__", None)
-    if (
-        reconstruction_function is not captured_function
-        or reconstruction_owner is not captured_owner
-    ):
-        unimplemented(
-            gb_type="TMA descriptor reconstruction factory mismatch",
-            context=f"descriptor_type={descriptor_type!r}, factory={factory!r}",
-            explanation=(
-                "The captured TMA descriptor factory no longer matches the class's "
-                "from_tensor attribute used to reconstruct compiled descriptors."
-            ),
-            hints=["Use the descriptor class's current from_tensor factory."],
-        )
-
-    factory_source = AttrSource(descriptor_source, "from_tensor")
-    if isinstance(factory, types.MethodType):
-        install_guard(
-            AttrSource(factory_source, "__self__").make_guard(GuardBuilder.ID_MATCH)
-        )
-        factory_source = AttrSource(factory_source, "__func__")
-    install_guard(factory_source.make_guard(GuardBuilder.FUNCTION_MATCH))
-    install_guard(factory_source.make_guard(GuardBuilder.CLOSURE_MATCH))
-    return descriptor_module, descriptor_class
-
-
-class CreateTMADescriptorStableVariable(VariableTracker):
-    def __init__(
-        self,
-        descriptor_type: type[Any],
-        factory: Callable[..., Any],
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.descriptor_type = descriptor_type
-        self.factory = factory
-
-    def python_type(self) -> type:
-        return type(self.factory)
-
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        bound_call = bind_tma_descriptor_factory_call(self.factory, args, kwargs)
-        if bound_call is None:
-            unimplemented(
-                gb_type="Unsupported TMA descriptor factory call",
-                context="from_tensor() arguments must match its signature and defaults",
-                explanation=(
-                    "Dynamo supports stable TMA descriptor factories with tensor and "
-                    "block_shape, plus optional scalar arguments equal to their defaults."
-                ),
-                hints=[
-                    "Call from_tensor(tensor, block_shape) or pass only default values "
-                    "for optional arguments."
-                ],
-            )
-
-        tensor, block_shape, supplied_options = bound_call
-        descriptor_module, descriptor_class = _get_tma_descriptor_import_path(
-            tx, self.descriptor_type, self.factory
-        )
-        factory_source = AttrSource(
-            AttrSource(tx.import_source(descriptor_module), descriptor_class),
-            "from_tensor",
-        )
-        if isinstance(self.factory, types.MethodType):
-            factory_source = AttrSource(factory_source, "__func__")
-        if any(default_index is not None for _, default_index in supplied_options):
-            install_guard(
-                AttrSource(factory_source, "__defaults__").make_guard(
-                    GuardBuilder.SEQUENCE_LENGTH
-                )
-            )
-        for name, default_index in supplied_options:
-            if default_index is None:
-                default_source = DefaultsSource(factory_source, name, is_kw=True)
-            else:
-                default_source = DefaultsSource(factory_source, default_index)
-            install_guard(
-                default_source.make_guard(GuardBuilder.CONSTANT_MATCH),
-                recompile_hint=(
-                    f"Dynamo traced {descriptor_module}.{descriptor_class}.from_tensor "
-                    f"with {name!r} equal to its default. The compiled descriptor is "
-                    "reconstructed by calling from_tensor with only the tensor and "
-                    "block shape, so that default must stay the same. Changing it  "
-                    f"recompiles even when this call explicitly supplies {name!r}."
-                ),
-            )
-        return TMADescriptorStableVariable(  # noqa: RVT001
-            tensor=cast("TensorVariable", tensor),
-            block_shape=cast("ListVariable", block_shape),
-            descriptor_module=descriptor_module,
-            descriptor_class=descriptor_class,
-        )
-
-
 class PyTreeGetNodeTypeFunctionVariable(UserFunctionVariable):
     """
     `torch.utils._pytree._get_node_type` function is very hot function. We want to special case it to reduce Dynamo tracing time.
@@ -4906,7 +3765,10 @@ class PyTreeTreeIsLeafFunctionVariable(UserFunctionVariable):
     ) -> bool:
         if is_leaf is not None and is_leaf(tree):
             return True
-        return _get_node_type(tree) not in SUPPORTED_NODES
+        node_type = type(tree)
+        if node_type in SUPPORTED_NODES:
+            return False
+        return not (issubclass(node_type, tuple) and is_namedtuple_class(node_type))
 
     When is_leaf is None (the common case), we can optimize by not tracing into the function.
     When is_leaf is not None, we fall back to regular tracing since it requires executing user code.
@@ -4932,8 +3794,8 @@ class PyTreeTreeIsLeafFunctionVariable(UserFunctionVariable):
         if not is_leaf.is_constant_none():
             return super().call_function(tx, args, kwargs)
 
-        # Optimize the case where is_leaf is None
-        # return _get_node_type(tree) not in SUPPORTED_NODES
+        # Optimize the case where is_leaf is None. The result is the same as
+        # _get_node_type(tree) not in SUPPORTED_NODES
         tree = args[0]
         from .builder import SourcelessBuilder
 
@@ -5033,38 +3895,35 @@ def emit_noargs_leaf_function_to_graph(
     tx.output.create_proxy("call_function", invoke_leaf_function, invoke_args, {})
 
 
-class TritonSetAllocatorVariable(VariableTracker):
-    """Trace triton.set_allocator as an invoke_leaf_function node in the
-    graph so that it executes at the right point at runtime, ordered by
-    effect tokens."""
+# These modules import from this one, so they can only be imported here.
+from ._collectives import CollectiveFunctionRewriteVariable
+from ._generators import (
+    ContextlibContextManagerLocalGeneratorObjectVariable,
+    FunctionDecoratedByContextlibContextManagerVariable,
+    LocalGeneratorFunctionVariable,
+    LocalGeneratorObjectVariable,
+)
+from ._triton import (
+    CreateTMADescriptorExperimentalVariable,
+    CreateTMADescriptorStableVariable,
+    TMADescriptorExperimentalVariable,
+    TMADescriptorStableVariable,
+    TritonKernelVariable,
+    TritonSetAllocatorVariable,
+)
 
-    def __init__(self, value: object, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.value = value
 
-    def python_type(self) -> type:
-        return type(self.value)
-
-    def call_function(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        if len(args) != 1:
-            raise AssertionError(f"expected exactly 1 arg, got {len(args)}")
-        if kwargs:
-            raise AssertionError("unexpected kwargs")
-        alloc_fn = args[0].as_python_constant()
-
-        # Emit an invoke_leaf_function node so it runs at runtime.
-        # The builder only produces this VT for triton.set_allocator itself.
-        set_allocator = cast(Callable[..., Any], self.value)
-
-        def real_impl():
-            set_allocator(alloc_fn)
-            return None
-
-        emit_noargs_leaf_function_to_graph(tx, real_impl, "set_alloc")
-
-        return ConstantVariable.create(None)
+# Not used in this file, but imported from it elsewhere. An `__all__` would change what `import *` gives.
+_REEXPORTS = (
+    CollectiveFunctionRewriteVariable,
+    ContextlibContextManagerLocalGeneratorObjectVariable,
+    FunctionDecoratedByContextlibContextManagerVariable,
+    LocalGeneratorFunctionVariable,
+    LocalGeneratorObjectVariable,
+    CreateTMADescriptorExperimentalVariable,
+    CreateTMADescriptorStableVariable,
+    TMADescriptorExperimentalVariable,
+    TMADescriptorStableVariable,
+    TritonKernelVariable,
+    TritonSetAllocatorVariable,
+)

@@ -413,6 +413,7 @@ CPU_TEST_FAILURES = {
         is_skip=True
     ),
     "test_cpp_gemm_template_runtime_folded_weight": fail_stack_allocation(is_skip=True),
+    "test_const_graph_autotune_opt_in": fail_stack_allocation(is_skip=True),
     # When running test_seq with test_issue_140766, the process segfaults
     "test_seq": fail_stack_allocation(is_skip=True),
     # Non-dense constant outputs are rejected; see
@@ -428,8 +429,6 @@ CPU_TEST_FAILURES = {
 # Additional failures under lite mode, tracked in
 # https://github.com/pytorch/pytorch/issues/199205
 LITE_MODE_TEST_FAILURES = {
-    # Unsupported return type SymIntType for aten.sym_numel
-    "test_size_with_unbacked_add_expr": fail_stack_allocation(),
     # Runtime assert is not emitted
     "test_aoti_runtime_asserts_backed_symint": fail_stack_allocation(),
     # Profiler and debug printer instrumentation is not emitted for fallbacks
@@ -445,13 +444,6 @@ LITE_MODE_TEST_FAILURES = {
     "test_kernel_profile_scatter_fallback": fail_stack_allocation(),
     "test_kernel_profile_scatter_fallback_arg_order": fail_stack_allocation(),
     "test_kernel_profile_template_kernel": fail_stack_allocation(),
-    # C++ compile error
-    "test_quanatized_int8_linear": fail_stack_allocation(),
-    # Wrong results
-    "test_return_view_constant": fail_stack_allocation(),
-    "test_return_non_dense_view_constant": fail_stack_allocation(),
-    # The constant view is a fallback kernel output, so it is not rejected
-    "test_minimal_arrayref_rejects_non_dense_constant_output": fail_minimal_arrayref_interface(),
     # Expects split/cat merge passes, which lite mode disables
     "test_simple_split": fail_stack_allocation(),
 }

@@ -176,7 +176,11 @@ def stride_at(index: sympy.Expr, var: sympy.Symbol):
         return sympy.S.Zero
     replacement = {var: var + 1}
     new_index = sympy_subs(index, replacement)  # type: ignore[arg-type]
-    return sympy.simplify(new_index - index)
+    delta = new_index - index
+    # sympy.simplify can call .diff() on a nested relational, which raises
+    if delta.has(sympy.Rel):
+        return delta
+    return sympy.simplify(delta)
 
 
 @functools.lru_cache
@@ -342,6 +346,9 @@ class SizeVarAllocator:
         self._simplify_loops = self.make_simplify_loops_cache()
 
     def simplify(self, expr: Expr):
+        if isinstance(expr, (sympy.Integer, sympy.Symbol)):
+            # expand is slow even for these. An int must still become an Integer.
+            return self.replacements.get(expr, expr)
         return sympy.expand(expr).xreplace(self.replacements)
 
     def make_simplify_with_ranges_cache(self) -> SimplifyWithRanges:
@@ -473,12 +480,11 @@ class SizeVarAllocator:
 
             for v in base.free_symbols:
                 if v in var_ranges:
-                    rest = sympy.Wild("_rest", exclude=[v])
-                    m = base.match(v + rest)
-                    if m and v not in m[rest].free_symbols:
-                        gcd = sympy.Abs(safe_gcd(m[rest], divisor))
+                    rest = base - v
+                    if v not in rest.free_symbols:
+                        gcd = sympy.Abs(safe_gcd(rest, divisor))
                         if statically_known(v < gcd):
-                            base = m[rest]
+                            base = rest
             return base
 
         def visit_indexing_div(base, divisor):
@@ -518,23 +524,10 @@ class SizeVarAllocator:
             return ModularIndexing(base, divisor, modulus)
 
         if expr.has(ModularIndexing):
-            expr = expr.replace(
-                ModularIndexing(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                    sympy.Wild("modulus", integer=True),
-                ),
-                visit_modular_indexing,
-            )
+            expr = expr.replace(ModularIndexing, visit_modular_indexing)
 
         if expr.has(FloorDiv):
-            expr = expr.replace(
-                FloorDiv(
-                    sympy.Wild("base", integer=True),
-                    sympy.Wild("divisor", integer=True),
-                ),
-                visit_indexing_div,
-            )
+            expr = expr.replace(FloorDiv, visit_indexing_div)
 
         if expr != original_expr:
             return self._simplify_with_ranges(expr, var_ranges, extra_axioms)
@@ -640,7 +633,33 @@ class SizeVarAllocator:
         """
         Returns a bool indicating if it is sound to optimize as if left and right are equal.
         """
+        # Most sizes are integers, and a sympy.Eq is slow to build.
+        integer = (int, sympy.Integer)
+        if isinstance(left, integer) and isinstance(right, integer):
+            return int(left) == int(right)
+        if self._hints_differ(left, right):
+            return False
         return self.statically_known_true(sympy.Eq(left, right))  # type: ignore[arg-type]
+
+    def _hints_differ(self, left: Expr | int, right: Expr | int) -> bool:
+        """
+        Whether the sizes differ for the example inputs, so they can't always be equal.
+        False if they are the same or not known. Most comparisons of symbolic sizes end
+        here, which is much faster than building and simplifying an Eq.
+        """
+        hints = self.backed_var_to_val
+        try:
+            left, right = (
+                size if isinstance(size, int) else size.xreplace(hints)
+                for size in (left, right)
+            )
+        except Exception:
+            # e.g. a division by zero
+            return False
+        integer = (int, sympy.Integer)
+        if not (isinstance(left, integer) and isinstance(right, integer)):
+            return False
+        return int(left) != int(right)
 
     def statically_known_list_equals(
         self, left: Sequence[Expr], right: Sequence[Expr]
@@ -1073,6 +1092,8 @@ class SizeVarAllocator:
 
         Unbacked symbolic sizes return False without introducing a guard.
         """
+        if isinstance(size, (int, sympy.Integer)):
+            return int(size) == 1
         return self.guard_or_false(sympy.Eq(size, 1))
 
     def evaluate_min(self, left: Expr, right: Expr) -> Expr:
@@ -1701,6 +1722,28 @@ def join_dimensions(expr: Expr) -> Expr:
     return _join_dimensions_cached(expr)
 
 
+def _match_product(
+    term: Expr, scale: Expr, function: Expr
+) -> dict[sympy.Wild, Expr] | None:
+    """
+    term.match(scale * function). Solving for the factors of a product is slow,
+    but most terms are an integer times a ModularIndexing or FloorDiv. A Wild scale
+    must accept any nonzero integer, and must not be part of the function.
+    """
+    term_scale, term_function = term.as_coeff_Mul()
+    if (
+        isinstance(term_scale, sympy.Integer)
+        and isinstance(term_function, (ModularIndexing, FloorDiv))
+        and isinstance(function, (ModularIndexing, FloorDiv))
+        and isinstance(scale, (sympy.Integer, sympy.Wild))
+    ):
+        if isinstance(scale, sympy.Integer):
+            return term_function.match(function) if term_scale == scale else None
+        m = term_function.match(function)
+        return None if m is None else {scale: term_scale, **m}
+    return term.match(scale * function)
+
+
 @functools.lru_cache(256)
 def _join_dimensions_cached(expr: Expr) -> Expr:
     """
@@ -1728,15 +1771,12 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
     modular_terms = [term for term in expr.args if term.has(ModularIndexing)]
     floordiv_terms = [term for term in expr.args if term.has(FloorDiv)]
     for term1 in modular_terms:
-        m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
+        m1 = _match_product(term1, scale, ModularIndexing(base, divisor, mod1))
         if m1:
-            pattern = (
-                m1[scale]
-                * m1[mod1]
-                * ModularIndexing(m1[base], m1[divisor] * m1[mod1], mod2)
-            )
-            for term2 in modular_terms if pattern.has(ModularIndexing) else expr.args:
-                m2 = term2.match(pattern)
+            next_scale = m1[scale] * m1[mod1]
+            next_dim = ModularIndexing(m1[base], m1[divisor] * m1[mod1], mod2)
+            for term2 in modular_terms if next_dim.has(ModularIndexing) else expr.args:
+                m2 = _match_product(term2, next_scale, next_dim)
                 if m2 and term1 != term2:
                     expr = join_dimensions(
                         expr
@@ -1747,11 +1787,12 @@ def _join_dimensions_cached(expr: Expr) -> Expr:
                     )
                     return expr
     for term1 in modular_terms:
-        m1 = term1.match(scale * ModularIndexing(base, divisor, mod1))
+        m1 = _match_product(term1, scale, ModularIndexing(base, divisor, mod1))
         if m1:
-            pattern = m1[scale] * m1[mod1] * FloorDiv(m1[base], m1[divisor] * m1[mod1])
-            for term2 in floordiv_terms if pattern.has(FloorDiv) else expr.args:
-                m2 = term2.match(pattern)
+            next_scale = m1[scale] * m1[mod1]
+            next_dim = FloorDiv(m1[base], m1[divisor] * m1[mod1])
+            for term2 in floordiv_terms if next_dim.has(FloorDiv) else expr.args:
+                m2 = _match_product(term2, next_scale, next_dim)
                 if m2 is not None:  # in case of success we get an empty dict here
                     expr = join_dimensions(
                         expr
