@@ -193,7 +193,7 @@ class NestedCompileRegionOptions:
         )
 
 
-def _traced_without_ambient_mempool(subgraph):
+def _subgraph_meta(subgraph):
     from torch._higher_order_ops.auto_functionalize import (
         FunctionalCallableWithEpilogue,
     )
@@ -205,7 +205,7 @@ def _traced_without_ambient_mempool(subgraph):
             subgraph = subgraph.subgraph
         else:
             subgraph = subgraph.orig_callable
-    return getattr(subgraph, "meta", {}).get("traced_without_ambient_mempool", False)
+    return getattr(subgraph, "meta", {})
 
 
 def _mempool_retrace_context(subgraph):
@@ -213,7 +213,7 @@ def _mempool_retrace_context(subgraph):
     # off nodes created during retracing, such as gradient clones.
     current_meta = torch.fx.traceback.get_current_meta()
     if (
-        _traced_without_ambient_mempool(subgraph)
+        _subgraph_meta(subgraph).get(torch.fx.traceback.MEMPOOL_TRACE_FLAG)
         and torch.fx.traceback._get_mempool_annotation(current_meta) is not None
     ):
         return torch.fx.traceback._annotate_mempool(None)
@@ -1118,9 +1118,9 @@ class InvokeSubgraphAutogradOp(torch.autograd.Function):
                     bw_graph.meta["nested_region_config"] = subgraph.meta[
                         "nested_region_config"
                     ]
-                # See Note [CUDA MemPool inheritance in subgraphs].
-                if _traced_without_ambient_mempool(subgraph):
-                    bw_graph.meta["traced_without_ambient_mempool"] = True
+                torch.fx.traceback._copy_mempool_trace_flag(
+                    bw_graph.meta, _subgraph_meta(subgraph)
+                )
 
         if invoke_subgraph_cache and not cache_hit:
             suffix = invoke_subgraph_cache.add_lazy_bwd_entry(
@@ -1419,9 +1419,9 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
         ):
             graph.meta["nested_region_config"] = subgraph.meta["nested_region_config"]
 
-        # See Note [CUDA MemPool inheritance in subgraphs].
-        if _traced_without_ambient_mempool(subgraph):
-            graph.meta["traced_without_ambient_mempool"] = True
+        torch.fx.traceback._copy_mempool_trace_flag(
+            graph.meta, _subgraph_meta(subgraph)
+        )
 
         from torch._guards import detect_fake_mode
 
@@ -1482,9 +1482,7 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
         "call_function", invoke_subgraph, proxy_args, {}
     )
 
-    # See Note [CUDA MemPool inheritance in subgraphs].
-    if graph.meta.get("traced_without_ambient_mempool"):
-        out_proxy.node.meta["traced_without_ambient_mempool"] = True
+    torch.fx.traceback._copy_mempool_trace_flag(out_proxy.node.meta, graph.meta)
 
     # Propagate nested_region_config to the node metadata so the regional
     # inductor compiler can compile backward invoke_subgraph nodes.

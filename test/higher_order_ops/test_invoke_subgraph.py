@@ -45,7 +45,7 @@ from torch._subclasses.functional_tensor import (
     PythonFunctionalizeAPI,
 )
 from torch.fx.graph import _BoxedCodeGen
-from torch.fx.traceback import annotate, preserve_node_meta
+from torch.fx.traceback import annotate, MEMPOOL_TRACE_FLAG, preserve_node_meta
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -217,7 +217,9 @@ class TestInvokeSubgraph(TestCase):
             self.assertEqual(wrapped(args_list=inputs), 3)
             self.assertEqual(inputs, [])
             self.assertEqual(wrapped(1, 2), 3)
-            with self.assertRaises(TypeError):
+            with self.assertRaisesRegex(
+                TypeError, r"boxed_run\(\) got an unexpected keyword argument 'x'"
+            ):
                 wrapped(x=1, y=2)
 
     def test_mempool_annotations_in_reused_region(self):
@@ -252,8 +254,10 @@ class TestInvokeSubgraph(TestCase):
         self.assertEqual(first.args[1], second.args[1])
         self.assertEqual(pool_annotations(first), pool)
         self.assertEqual(pool_annotations(second), {})
+        self.assertIs(first.meta[MEMPOOL_TRACE_FLAG], True)
+        self.assertIs(second.meta[MEMPOOL_TRACE_FLAG], True)
         body = gm.get_submodule(first.args[0].target)
-        self.assertIs(body.meta["traced_without_ambient_mempool"], True)
+        self.assertIs(body.meta[MEMPOOL_TRACE_FLAG], True)
         (sin,) = body.graph.find_nodes(op="call_method", target="sin")
         (cos,) = body.graph.find_nodes(op="call_method", target="cos")
         self.assertEqual(pool_annotations(sin), {})
@@ -283,7 +287,8 @@ class TestInvokeSubgraph(TestCase):
 
         (call,) = gm.graph.find_nodes(op="call_function", target=hop)
         subgraph = gm.get_submodule(call.args[0].target)
-        self.assertFalse(subgraph.meta.get("traced_without_ambient_mempool"))
+        self.assertNotIn(MEMPOOL_TRACE_FLAG, call.meta)
+        self.assertNotIn(MEMPOOL_TRACE_FLAG, subgraph.meta)
         (sin,) = subgraph.graph.find_nodes(
             op="call_function", target=torch.ops.aten.sin.default
         )
@@ -298,7 +303,7 @@ class TestInvokeSubgraph(TestCase):
 
         x = torch.randn(4)
         original = make_fx(body)(x)
-        original.meta["traced_without_ambient_mempool"] = True
+        original.meta[MEMPOOL_TRACE_FLAG] = True
         (original_cos,) = original.graph.find_nodes(
             op="call_function", target=torch.ops.aten.cos.default
         )
@@ -315,15 +320,11 @@ class TestInvokeSubgraph(TestCase):
             gm = make_fx(fn)(x)
 
         (call,) = gm.graph.find_nodes(op="call_function", target=hop)
-        self.assertIs(call.meta["traced_without_ambient_mempool"], True)
+        self.assertIs(call.meta[MEMPOOL_TRACE_FLAG], True)
         self.assertEqual(call.meta["custom"]["mempool"], 1)
         name = call.args[0].target
         subgraph = gm.get_submodule(name)
-        self.assertIs(subgraph.meta["traced_without_ambient_mempool"], True)
-        (sin,) = subgraph.graph.find_nodes(
-            op="call_function", target=torch.ops.aten.sin.default
-        )
-        self.assertNotIn("mempool", sin.meta.get("custom", {}))
+        self.assertIs(subgraph.meta[MEMPOOL_TRACE_FLAG], True)
         (cos,) = subgraph.graph.find_nodes(
             op="call_function", target=torch.ops.aten.cos.default
         )
@@ -332,8 +333,58 @@ class TestInvokeSubgraph(TestCase):
         rebuilt = torch.fx.GraphModule(subgraph, subgraph.graph)
         setattr(gm, name, rebuilt)
         _propagate_invoke_subgraph_metadata(gm)
-        self.assertIs(rebuilt.meta["traced_without_ambient_mempool"], True)
+        self.assertIs(rebuilt.meta[MEMPOOL_TRACE_FLAG], True)
         self.assertEqual(gm(x), body(x))
+
+    def test_mempool_joint_trace_clears_ambient_pool(self):
+        from torch._functorch.aot_autograd import aot_export_joint_simple
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        x = torch.randn(4, requires_grad=True)
+        y = torch.randn_like(x, requires_grad=True)
+        body = make_fx(lambda x, y: (x.sin() + y,))(x, y)
+        body.meta[MEMPOOL_TRACE_FLAG] = True
+        hop = torch._higher_order_ops.invoke_subgraph
+
+        def fn(x, y):
+            return hop(body, "subgraph_0", x, y)
+
+        pool = {"mempool": 1, "mempool_device": 0, "tag": "keep"}
+        with preserve_node_meta(), annotate(pool):
+            joint = aot_export_joint_simple(fn, (x, y), trace_joint=True)
+
+        # The gradient for y aliases the incoming tangent. Joint tracing
+        # creates a clone for it, so there is no forward node to replay.
+        _, backward = joint.graph.find_nodes(op="call_function", target=hop)
+        self.assertEqual(backward.meta["custom"]["mempool"], 1)
+        subgraph = joint.get_submodule(backward.args[0].target)
+        (clone,) = subgraph.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.clone.default
+        )
+        self.assertEqual(clone.meta["custom"], {"tag": "keep"})
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_mempool_flag_survives_partitioning(self):
+        @nested_compile_region
+        def region(x):
+            return x.sin()
+
+        def fn(x):
+            with annotate({"mempool": 1, "mempool_device": 0}):
+                return region(x)
+
+        backend = AotEagerAndRecordGraphs()
+        x = torch.randn(4, requires_grad=True)
+        torch.compile(fn, backend=backend, fullgraph=True)(x).sum().backward()
+        (fw,) = backend.fw_graphs
+        (bw,) = backend.bw_graphs
+        for graph in (fw, bw):
+            (call,) = graph.graph.find_nodes(
+                op="call_function", target=torch.ops.higher_order.invoke_subgraph
+            )
+            subgraph = graph.get_submodule(call.args[0].target)
+            self.assertIs(call.meta[MEMPOOL_TRACE_FLAG], True)
+            self.assertIs(subgraph.meta[MEMPOOL_TRACE_FLAG], True)
 
     def test_graph_module_pickle_roundtrip(self):
         # Unpickling re-traces the GraphModule with Proxy operands (the path the

@@ -398,6 +398,15 @@ def _replace_custom_annotations(annotations: dict[str, Any]) -> Iterator[None]:
 
 
 _MEMPOOL_ANNOTATION_KEYS = ("mempool", "mempool_device")
+MEMPOOL_TRACE_FLAG = "traced_without_ambient_mempool"
+
+
+def _copy_mempool_trace_flag(dst: dict[str, Any], *sources: dict[str, Any]) -> None:
+    # Only a region, its calls and its partitions share this flag. Adding it
+    # to _COPY_META_FIELDS would also mark unrelated nodes emitted on replay.
+    # See Note [CUDA MemPool inheritance in subgraphs].
+    if any(meta.get(MEMPOOL_TRACE_FLAG) for meta in sources):
+        dst[MEMPOOL_TRACE_FLAG] = True
 
 
 def _get_mempool_annotation(meta: dict[str, Any]) -> tuple[int, int] | None:

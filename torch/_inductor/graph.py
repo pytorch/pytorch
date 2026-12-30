@@ -3461,8 +3461,8 @@ class SubgraphLowering(GraphLowering):
         caller = parent.current_node
         caller_meta = caller.meta if caller is not None else {}
         if not (
-            meta.get("traced_without_ambient_mempool")
-            or caller_meta.get("traced_without_ambient_mempool")
+            meta.get(torch.fx.traceback.MEMPOOL_TRACE_FLAG)
+            or caller_meta.get(torch.fx.traceback.MEMPOOL_TRACE_FLAG)
         ):
             self.inherited_mempool = torch.fx.traceback._get_mempool_annotation(
                 self.graph.output_node().meta

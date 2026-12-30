@@ -699,8 +699,7 @@ def _propagate_invoke_subgraph_metadata(gm: GraphModule) -> None:
         op="call_function", target=torch.ops.higher_order.invoke_subgraph
     ):
         nested_config = node.meta.get("custom", {}).get("nested_region_config")
-        traced_without_ambient_mempool = node.meta.get("traced_without_ambient_mempool")
-        if nested_config is None and not traced_without_ambient_mempool:
+        if nested_config is None and not node.meta.get(fx.traceback.MEMPOOL_TRACE_FLAG):
             continue
         subgraph_node = node.args[0]
         if (
@@ -713,9 +712,7 @@ def _propagate_invoke_subgraph_metadata(gm: GraphModule) -> None:
         if isinstance(subgraph, GraphModule):
             if nested_config is not None:
                 subgraph.meta.setdefault("nested_region_config", nested_config)
-            # See Note [CUDA MemPool inheritance in subgraphs].
-            if traced_without_ambient_mempool:
-                subgraph.meta["traced_without_ambient_mempool"] = True
+            fx.traceback._copy_mempool_trace_flag(subgraph.meta, node.meta)
 
 
 def _recursive_pre_grad_passes(
