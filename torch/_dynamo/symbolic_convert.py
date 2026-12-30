@@ -386,6 +386,15 @@ class SpeculationLog:
     # instead of tracing it. Set when we detect that such an intermediate
     # leaks as a graph output with requires_grad=True.
     graph_break_on_requires_grad_: bool = False
+    # If True, don't hand classes built by __build_class__ alias cells, so the
+    # class statement graph breaks. Set when such a cell is bound to a value
+    # that may differ between calls, is live across a graph break, or is held
+    # by a function that escapes the trace.
+    graph_break_on_cell_alias: bool = False
+    # If True, a class built by __build_class__ graph breaks instead of
+    # getting a copy of a closure cell's contents. Set when such a cell is
+    # stored to after the class is built.
+    graph_break_on_cell_snapshot: bool = False
     # An empty dict indicates recovery from a bytecode reconstruction failure.
     reconstruction_inputs: dict[Source, exc.InputRealizationFailure] | None = None
 
@@ -2224,12 +2233,27 @@ class InstructionTranslatorBase(
             )
         name = inst.argval
         cell = self._cellvar(name)
-        if self.output.side_effects.is_deleted_cell(cell):
+        # Besides a cell deleted by this trace, catch the empty cell a method of
+        # a class built during this trace closes over (see
+        # SideEffects.track_cell_alias), read before it is bound. That cell is
+        # created by this trace and bound (or deleted) in it, so the read is
+        # unbound on every call, like CPython's fresh cell. Other empty cells
+        # keep falling through to load_cell.
+        if self.output.side_effects.is_deleted_cell(cell) or (
+            isinstance(cell, variables.CellVariable)
+            and cell.alias_cell is not None
+            and cell._current_contents(self) is None
+        ):
             # _PyEval_FormatExcUnbound
             if name not in self.freevars():
                 self._raise_unbound_local_error(name)
             msg = f"cannot access free variable '{name}' where it is not associated with a value in enclosing scope"
-            raise_observed_exception(NameError, self, args=[msg])
+            raise_observed_exception(
+                NameError,
+                self,
+                args=[msg],
+                kwargs={"name": ConstantVariable.create(name)},
+            )
         contents_var = self.output.side_effects.load_cell(cell)
         self.push(contents_var)
 
