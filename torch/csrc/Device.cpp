@@ -263,11 +263,11 @@ PyTypeObject THPDeviceType = {
     0, /* tp_weaklistoffset */
     nullptr, /* tp_iter */
     nullptr, /* tp_iternext */
-    // NOLINTNEXTLINE(*const-cast)
+    // NOLINTBEGIN(*const-cast)
     const_cast<PyMethodDef*>(std::data(THPDevice_methods)), /* tp_methods */
     nullptr, /* tp_members */
-    // NOLINTNEXTLINE(*const-cast)
     const_cast<PyGetSetDef*>(std::data(THPDevice_properties)), /* tp_getset */
+    // NOLINTEND(*const-cast)
     nullptr, /* tp_base */
     nullptr, /* tp_dict */
     nullptr, /* tp_descr_get */

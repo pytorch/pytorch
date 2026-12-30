@@ -333,6 +333,7 @@ void ProcessGroupNCCL::checkWorkQueue() {
 }
 
 // Retire completed work and graph states and check for timeouts.
+// NOLINTNEXTLINE(bugprone-exception-escape)
 void ProcessGroupNCCL::timeoutWatchdog() noexcept {
   TC_LOG(INFO, this) << "Timeout thread starting for rank: " << rank_;
 
@@ -743,7 +744,7 @@ void ProcessGroupNCCL::register_address(
     return;
   }
   TORCH_CHECK(
-      !memoryRegistrationHandles_.count(addr),
+      !memoryRegistrationHandles_.contains(addr),
       "Memory already registered with NCCL");
   registerAddressLocked(addr, len);
   if (!pool) {
@@ -979,7 +980,7 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
       // The allocator hook normally registered this segment already; only the
       // ones it could not reach (allocated while the comm was down, or
       // deregistered by an earlier deregisterMemPool) are left to do here.
-      if (!memoryRegistrationHandles_.count(addr)) {
+      if (!memoryRegistrationHandles_.contains(addr)) {
         registerAddressLocked(addr, segment.total_size);
       }
     }

@@ -92,14 +92,12 @@ typename FlightRecorder<EventType>::TraceIdentifier FlightRecorder<EventType>::
   auto traceback =
       torch::CapturedTraceback::gather(true, true, capture_cpp_stack_);
   std::lock_guard<std::mutex> guard(mutex_);
-  if (all_pg_status_.find(pg_id) == all_pg_status_.end()) {
+  if (!all_pg_status_.contains(pg_id)) {
     // Current pg_status is not in FR.
     all_pg_status_[pg_id] = std::move(pg_status);
   }
 
-  TORCH_CHECK(
-      reset_epoch_start_idx_.find(reset_epoch_) !=
-      reset_epoch_start_idx_.end());
+  TORCH_CHECK(reset_epoch_start_idx_.contains(reset_epoch_));
 
   auto te = Entry{
       id_,

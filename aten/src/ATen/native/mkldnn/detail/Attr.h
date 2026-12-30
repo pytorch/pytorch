@@ -78,7 +78,7 @@ struct Attr : public dnnl::primitive_attr {
 
   /// @param arg Parameter argument index, e.g. DNNL_ARG_SRC
   bool has_scales_for(int arg) const {
-    return has_scales() && scales_->count(arg);
+    return has_scales() && scales_->contains(arg);
   }
 
   /// @param arg Parameter argument index, e.g. DNNL_ARG_SRC
@@ -113,7 +113,7 @@ struct Attr : public dnnl::primitive_attr {
 
   /// @param arg Parameter argument index, e.g. DNNL_ARG_SRC
   bool has_zero_points_for(int arg) const {
-    return has_zero_points() && zero_points_->count(arg);
+    return has_zero_points() && zero_points_->contains(arg);
   }
 
   // Helper factory
