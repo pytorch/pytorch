@@ -13787,6 +13787,47 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         ):
             h1(xs, ambiguity_check=True)
 
+    def test_pointwise_singleton_channels_last_stride_branch(self):
+        def relu_stride(x):
+            return x.relu().stride(1)
+
+        def branch(x):
+            if x.relu().stride(1) == 1:
+                return x + 10
+            return x - 10
+
+        def neg_stride(x):
+            return x.neg().stride(1)
+
+        def sin_stride(x):
+            return x.sin().stride(1)
+
+        def clone_stride(x):
+            return x.clone().stride(1)
+
+        x_c1_cl = torch.zeros(2, 1, 2, 3).to(memory_format=torch.channels_last)
+        x_c1_contig = torch.zeros(2, 1, 2, 3)
+        x_c2_cl = torch.zeros(2, 2, 2, 3).to(memory_format=torch.channels_last)
+
+        for x in (x_c1_cl, x_c1_contig, x_c2_cl):
+            for fn in (relu_stride, neg_stride, sin_stride, clone_stride):
+                expected = fn(x)
+                for dynamic in (False, True):
+                    torch._dynamo.reset()
+                    compiled = torch.compile(
+                        fn, backend="eager", fullgraph=True, dynamic=dynamic
+                    )
+                    self.assertEqual(compiled(x), expected)
+
+            expected_branch = branch(x)
+            for backend in ("eager", "aot_eager"):
+                for dynamic in (False, True):
+                    torch._dynamo.reset()
+                    compiled = torch.compile(
+                        branch, backend=backend, fullgraph=True, dynamic=dynamic
+                    )
+                    self.assertEqual(compiled(x), expected_branch)
+
     def test_str_format_assert1(self):
         @torch.compile(backend="eager", fullgraph=True)
         def fn(img):

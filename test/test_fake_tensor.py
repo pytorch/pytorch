@@ -2499,6 +2499,93 @@ def forward(self, x_1):
                 lambda msg: f"{msg}\nFakeTensor upsample output should be contiguous, got strides {fake_out.stride()}",
             )
 
+    def test_pointwise_singleton_channels_last_strides(self):
+        # Ambiguous singleton channels-last tensors are both contiguous and
+        # channels-last. TensorIterator prefers contiguous strides for
+        # elementwise ops, so FakeTensor must match eager strides while
+        # format-preserving ops (clone, *_like) and dim_order preserve the
+        # input layout.
+        ops = (
+            ("relu", torch.relu),
+            ("threshold", lambda t: torch.nn.functional.threshold(t, 0.0, 0.0)),
+            ("neg", torch.neg),
+            ("sin", torch.sin),
+            ("abs", torch.abs),
+            ("exp", torch.exp),
+            ("tanh", torch.tanh),
+            ("sigmoid", torch.sigmoid),
+            ("gelu", torch.nn.functional.gelu),
+            ("silu", torch.nn.functional.silu),
+            ("leaky_relu", torch.nn.functional.leaky_relu),
+            ("elu", torch.nn.functional.elu),
+        )
+        inputs = (
+            torch.randn(2, 1, 2, 3).to(memory_format=torch.channels_last),
+            torch.randn(1, 1, 2, 3).to(memory_format=torch.channels_last),
+            torch.randn(2, 3, 1, 1).to(memory_format=torch.channels_last),
+            torch.randn(1, 3, 1, 1).to(memory_format=torch.channels_last),
+            torch.randn(2, 3, 1, 1, 1).to(memory_format=torch.channels_last_3d),
+            # Controls: non-singleton channels-last, contiguous, transposed
+            torch.randn(2, 2, 2, 3).to(memory_format=torch.channels_last),
+            torch.randn(2, 1, 2, 3),
+            torch.randn(2, 3, 4, 5).transpose(1, 2),
+        )
+
+        for x in inputs:
+            for name, fn in ops:
+                eager_out = fn(x)
+                with FakeTensorMode() as mode:
+                    fake_out = fn(mode.from_tensor(x))
+                self.assertEqual(
+                    fake_out.stride(),
+                    eager_out.stride(),
+                    msg=f"{name} stride mismatch for shape={tuple(x.shape)} in_stride={x.stride()}",
+                )
+
+        # Dynamic symbolic shapes for 4D C=1 channels-last must also produce
+        # contiguous strides (stride(1) == stride(0) == H * W, not 1).
+        x_c1 = torch.randn(2, 1, 2, 3).to(memory_format=torch.channels_last)
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env) as mode:
+            fake_x = mode.from_tensor(
+                x_c1,
+                symbolic_context=StatelessSymbolicContext(
+                    dynamic_sizes=[
+                        DimDynamic.DYNAMIC,
+                        DimDynamic.STATIC,
+                        DimDynamic.DYNAMIC,
+                        DimDynamic.DYNAMIC,
+                    ]
+                ),
+            )
+            for name, fn in ops:
+                fake_out = fn(fake_x)
+                self.assertEqual(
+                    fake_out.stride(1),
+                    fake_out.stride(0),
+                    msg=f"dynamic {name} expected contiguous channel stride",
+                )
+
+        # Controls: format-preserving ops, scalar where, and dim_order keep
+        # matching eager strides/order on ambiguous channels-last inputs.
+        for x in (
+            x_c1,
+            torch.randn(2, 3, 1, 1).to(memory_format=torch.channels_last),
+        ):
+            for fn in (
+                lambda t: t.clone(),
+                torch.empty_like,
+                torch.zeros_like,
+                torch.ones_like,
+                lambda t: torch.full_like(t, 1.0),
+                lambda t: torch.where(torch.le(t, 0), 0, t),
+            ):
+                eager_out = fn(x)
+                with FakeTensorMode() as mode:
+                    fake_out = fn(mode.from_tensor(x))
+                self.assertEqual(fake_out.stride(), eager_out.stride())
+            self.assertEqual(x.dim_order(), (0, 2, 3, 1))
+
     def test_export_numpy(self):
         class MyNumpyModel(torch.nn.Module):
             def forward(self, input):

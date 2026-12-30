@@ -469,7 +469,7 @@ def is_non_overlapping_and_dense_or_false(a: Tensor) -> bool:
 # This is also INCORRECT because it does not model TensorIterator's
 # short-circuit, which can cause different strides.
 def compute_elementwise_output_logical_to_physical_perm(
-    *tensors, _skip_checks=False, ambiguity_check=False
+    *tensors, _skip_checks=False, ambiguity_check=False, prefer_contiguous=False
 ) -> tuple[list[int], bool]:
     from torch.fx.experimental.symbolic_shapes import guard_or_false
 
@@ -515,7 +515,7 @@ def compute_elementwise_output_logical_to_physical_perm(
             )
         )
 
-    if is_contiguous and not is_channels_last:
+    if is_contiguous and (prefer_contiguous or not is_channels_last):
         return list(range(ndim)), False
 
     if is_channels_last and not is_contiguous:
@@ -621,7 +621,7 @@ def compute_elementwise_output_strides(*tensors) -> tuple[int, ...]:
             return empty_like_tensor.stride()
 
     logical_to_physical_perm, _ = compute_elementwise_output_logical_to_physical_perm(
-        *tensors, _skip_checks=True
+        *tensors, _skip_checks=True, prefer_contiguous=True
     )
     permuted_shape = apply_perm(shape, logical_to_physical_perm)  # to physical
 
