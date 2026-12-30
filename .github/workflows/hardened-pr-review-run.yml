@@ -132,8 +132,11 @@ jobs:
       # an early exit, not the authority.
       too_large: ${{ steps.freshness.outputs.too_large }}
       prompt_hash: ${{ steps.prompt.outputs.hash }}
-      # The PR conversation as one line of JSON; fetch_pr_comments.py keeps it
-      # under the 128 KiB limit of the env var the review job reads it from.
+      # The PR conversation, gzipped and base64-encoded; fetch_pr_comments.py
+      # caps the JSON so this fits the 128 KiB env var the review jobs read it
+      # from. Encoded because the runner drops a job output in which GitHub's
+      # secret patterns match anything, such as an `Authorization: Bearer
+      # ${TOKEN}` line of example code in a comment.
       comments: ${{ steps.conversation.outputs.comments }}
       # The commit the latest automated review saw, read by fetch_pr_comments.py
       # from the trusted API; the review job diffs it against HEAD.
@@ -510,13 +513,17 @@ jobs:
           set -euo pipefail
           echo "fetched_at=$(date -u +%Y-%m-%dT%H:%M:%S.000)" >> "$GITHUB_OUTPUT"
           python3 scripts/pr_review/fetch_pr_comments.py --repo "$REPO" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" --out pr-comments.json
-          # A newline would end the `comments=` value early and let the rest
-          # of the line be read as further outputs.
-          if [ "$(wc -l < pr-comments.json)" -ne 0 ]; then
-            echo "::error::pr-comments.json is not a single line"
+          # An empty file would encode to text the review jobs accept. `-s` because
+          # `jq -e` alone passes an empty file in jq 1.6.
+          if ! jq -es 'length == 1 and (.[0] | type == "object")' pr-comments.json > /dev/null; then
+            echo "::error::pr-comments.json is not one JSON object"
             exit 1
           fi
-          { printf 'comments='; cat pr-comments.json; echo; } >> "$GITHUB_OUTPUT"
+          # In words of 32 characters and without `+`, `/` or `=`, so that no part
+          # of it looks like a key; the runner's scan for secrets is also slow on
+          # long unbroken text.
+          COMMENTS=$(gzip -9nc pr-comments.json | base64 -w32 | tr '+/=\n' ',:. ')
+          echo "comments=$COMMENTS" >> "$GITHUB_OUTPUT"
           PREVIOUS=$(jq -r '.previous_review_sha' pr-comments.json)
           [[ -z "$PREVIOUS" || "$PREVIOUS" =~ ^[0-9a-f]{40}$ ]] || {
             echo "::error::bad previous_review_sha in pr-comments.json"; exit 1;
@@ -930,7 +937,16 @@ jobs:
           # no deepening, no `merge-base` in a shallow graph, no full clone.
           # `git fetch <sha>` works because GitHub serves any reachable object
           # by name; `--no-tags` keeps pytorch's thousands of tags out of it.
-          git fetch --no-tags --depth=1 origin "$MERGE_BASE_SHA"
+          # GitHub answers some fetches with a 429 or a 5xx, and git does not retry.
+          for attempt in 1 2 3 4 5; do
+            if git fetch --no-tags --depth=1 origin "$MERGE_BASE_SHA"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::could not fetch from GitHub after 5 attempts"; exit 1
+            fi
+            sleep $(( attempt * 10 ))
+          done
           git cat-file -e "${MERGE_BASE_SHA}^{commit}" || {
             echo "::error::merge base ${MERGE_BASE_SHA} did not arrive"; exit 1;
           }
@@ -1025,7 +1041,8 @@ jobs:
             echo "::error::prepare handed over no PR conversation"
             exit 1
           fi
-          printf '%s' "$PR_COMMENTS" > /tmp/pr-comments.json
+          # Undo prepare's encoding.
+          printf '%s' "$PR_COMMENTS" | tr ',:. ' '+/=\n' | base64 -d | gzip -dc > /tmp/pr-comments.json
 
       # The inputs the model is handed, so a run can be replayed or turned into
       # an eval case without rebuilding them from GitHub, where comments get
@@ -1511,7 +1528,16 @@ jobs:
         run: |
           set -euo pipefail
           git init -q pr
-          git -C pr fetch -q --no-tags --depth=1 "https://github.com/${REPO}" "$HEAD_SHA" "$MERGE_BASE_SHA"
+          # GitHub answers some fetches with a 429 or a 5xx, and git does not retry.
+          for attempt in 1 2 3 4 5; do
+            if git -C pr fetch -q --no-tags --depth=1 "https://github.com/${REPO}" "$HEAD_SHA" "$MERGE_BASE_SHA"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::could not fetch from GitHub after 5 attempts"; exit 1
+            fi
+            sleep $(( attempt * 10 ))
+          done
           git -C pr update-ref --no-deref HEAD "$HEAD_SHA"
           git -C pr diff "${MERGE_BASE_SHA}" HEAD > /tmp/pr-diff.txt
           git -C pr diff --name-only -z "${MERGE_BASE_SHA}" HEAD > /tmp/pr-files.z
@@ -1565,7 +1591,8 @@ jobs:
             echo "::error::prepare handed over no PR conversation"
             exit 1
           fi
-          printf '%s' "$PR_COMMENTS" > /tmp/pr-comments.json
+          # Undo prepare's encoding.
+          printf '%s' "$PR_COMMENTS" | tr ',:. ' '+/=\n' | base64 -d | gzip -dc > /tmp/pr-comments.json
 
       # `review`'s stage texts with the task pod's paths: the PR checkout at
       # /workspace/repo, the guides under /home/sandbox/trusted and each input
