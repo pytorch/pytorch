@@ -53,7 +53,7 @@ from ..exc import (
     raise_value_error,
     unimplemented,
 )
-from ..guards import _has_tangent, GuardBuilder, install_guard
+from ..guards import _has_tangent, GuardBuilder, install_guard, strip_local_scope
 from ..mutation_guard import unpatched_nn_module_init
 from ..source import (
     AttrSource,
@@ -1027,11 +1027,33 @@ class AutogradFunctionVariable(VariableTracker):
             # already live, that every input is still not dual, so a later dual
             # input recompiles instead of reusing a graph that inlined forward()
             # and dropped the jvp.
-            install_guard(GlobalStateSource().make_guard(GuardBuilder.DUAL_LEVEL))
+            cls_name = f"{self.fn_cls.__module__}.{self.fn_cls.__qualname__}"
+            traced = (
+                f"Dynamo traced {cls_name}.apply without its custom jvp because no "
+                "input carried a forward-mode AD tangent."
+            )
+            install_guard(
+                GlobalStateSource().make_guard(GuardBuilder.DUAL_LEVEL),
+                recompile_hint=(
+                    f"{traced} It guards the forward-mode AD level because inputs "
+                    "can carry tangents only while a level is active. Entering or "
+                    "leaving forward-mode AD between calls, for example with "
+                    "torch.autograd.forward_ad.dual_level() or torch.func.jvp, recompiles."
+                ),
+            )
             if tx.output.dual_level >= 0:
                 for source, var in tx.output.input_source_to_var.items():
                     if var.is_tensor():
-                        install_guard(source.make_guard(GuardBuilder.NO_TANGENT_MATCH))
+                        install_guard(
+                            source.make_guard(GuardBuilder.NO_TANGENT_MATCH),
+                            recompile_hint=(
+                                f"{traced} It guards that every tensor input used up "
+                                "to that call still has no tangent. Passing a dual "
+                                f"tensor for {strip_local_scope(source.name)!r} "
+                                "recompiles, even if it is not an argument of that "
+                                "apply() call."
+                            ),
+                        )
 
         if requires_grad and torch.is_grad_enabled():
             source = self.fn_cls_source

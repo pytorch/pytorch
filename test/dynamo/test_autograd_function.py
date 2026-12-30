@@ -1,4 +1,5 @@
 # Owner(s): ["module: dynamo"]
+import contextlib
 import copy
 import math
 import types
@@ -4047,6 +4048,57 @@ class AutogradFunctionFunctorchTests(torch._dynamo.test_case.TestCase):
             actual = fwAD.unpack_dual(opt_fn(fwAD.make_dual(x, dx))).tangent
 
         self.assertEqual(actual, torch.zeros(4))
+
+    @parametrize("trace_inside", [False, True])
+    def test_custom_jvp_dual_level_recompile_hint(self, trace_inside):
+        failures = []
+
+        def fn(x):
+            return SinWithZeroJvp.apply(x)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(2)
+        for inside in (trace_inside, not trace_inside):
+            with fwAD.dual_level() if inside else contextlib.nullcontext():
+                self.assertEqual(compiled(x), fn(x))
+
+        self.assertEqual(len(failures), 1)
+        level = 0 if trace_inside else -1
+        self.assertIn(f"forward_ad._current_level == {level}", failures[0])
+        self.assertIn(
+            f"(HINT: Dynamo traced {__name__}.SinWithZeroJvp.apply without its custom jvp because no input carried a forward-mode AD tangent. It guards the forward-mode AD level because inputs can carry tangents only while a level is active. Entering or leaving forward-mode AD between calls, for example with torch.autograd.forward_ad.dual_level() or torch.func.jvp, recompiles.)",
+            failures[0],
+        )
+
+    @parametrize("dual_arg", ["x", "y"])
+    def test_custom_jvp_dual_input_recompile_hint(self, dual_arg):
+        failures = []
+
+        def fn(x, y):
+            y = y * 2
+            return SinWithZeroJvp.apply(x) + y
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        plain = torch.ones(2)
+        with fwAD.dual_level():
+            args = {"x": plain, "y": plain.clone()}
+            self.assertEqual(compiled(**args), fn(**args))
+            args[dual_arg] = fwAD.make_dual(plain, torch.ones(2))
+            actual = fwAD.unpack_dual(compiled(**args))
+            expected = fwAD.unpack_dual(fn(**args))
+            self.assertEqual(actual.primal, expected.primal)
+            self.assertEqual(actual.tangent, expected.tangent)
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn(f"___has_no_tangent({dual_arg})", failures[0])
+        self.assertIn(
+            f"(HINT: Dynamo traced {__name__}.SinWithZeroJvp.apply without its custom jvp because no input carried a forward-mode AD tangent. It guards that every tensor input used up to that call still has no tangent. Passing a dual tensor for '{dual_arg}' recompiles, even if it is not an argument of that apply() call.)",
+            failures[0],
+        )
 
     def test_enter_dual_level_custom_jvp_matches_eager(self):
         """Dynamo inlines enter_dual_level(), so the global level stays -1."""
