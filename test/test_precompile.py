@@ -3003,18 +3003,18 @@ class TestPrecompile(TestCase):
         stub = pathlib.Path(torch.__file__).with_name("precompile.pyi")
         if IS_FBCODE and not stub.exists():
             self.skipTest("this build does not package type stubs")
-        # Only the re-exports and __all__: the stub declares nothing of its own.
-        body = ast.parse(stub.read_text()).body
-        self.assertEqual([type(node) for node in body], [ast.ImportFrom, ast.Assign])
-        imports, exported = body
-        self.assertEqual(imports.module, "torch.compiler.precompile")
-        reexports = {(alias.name, alias.asname) for alias in imports.names}
-        names = (*torch.compiler.precompile.__all__, "PrecompileError")
-        self.assertEqual(reexports, {(name, name) for name in names})
+        # Only re-exports and __all__: the stub declares nothing of its own.
+        *imports, exported = ast.parse(stub.read_text()).body
+        self.assertEqual({type(node) for node in imports}, {ast.ImportFrom})
+        # PrecompileError comes from torch.compiler, which exports it by name.
+        public = torch.compiler.precompile.__all__
+        expected = {(name, "torch.compiler.precompile") for name in public}
+        expected.add(("PrecompileError", "torch.compiler"))
+        found = {(a.name, n.module) for n in imports for a in n.names}
+        self.assertEqual(found, expected)
+        self.assertTrue(all(a.name == a.asname for n in imports for a in n.names))
         # PrecompileError stays out of __all__, as it does at runtime.
-        self.assertEqual(ast.unparse(exported.targets[0]), "__all__")
-        public = ast.literal_eval(exported.value)
-        self.assertEqual(public, torch.compiler.precompile.__all__)
+        self.assertEqual(ast.unparse(exported), f"__all__ = {public!r}")
 
     @parametrize("name", _PRECOMPILE_PUBLIC_MEMBERS)
     def test_precompile_public_members_resolve(self, name):
