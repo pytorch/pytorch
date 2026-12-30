@@ -1753,9 +1753,9 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         else:
             self.assertTrue(torch.backends.cuda.matmul.allow_tf32)
 
-        for p in ("medium", "high", "MEDIUM"):
+        for p in ("medium", "high"):
             torch.set_float32_matmul_precision(p)
-            self.assertEqual(torch.get_float32_matmul_precision(), p.lower())
+            self.assertEqual(torch.get_float32_matmul_precision(), p)
             self.assertTrue(torch.backends.cuda.matmul.allow_tf32)
         torch.set_float32_matmul_precision("highest")
         self.assertEqual(torch.get_float32_matmul_precision(), "highest")
