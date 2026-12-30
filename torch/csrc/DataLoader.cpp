@@ -183,7 +183,7 @@ static PyObject* THPModule_setWorkerPIDs(PyObject* /*module*/, PyObject* args) {
       "_set_worker_pids expects exactly 2 arguments.");
   int64_t key = THPUtils_unpackLong(PyTuple_GET_ITEM(args, 0));
   TORCH_CHECK_VALUE(
-      worker_pids.find(key) == worker_pids.end(),
+      !worker_pids.contains(key),
       "_set_worker_pids should be called only once for each _BaseDataLoaderIter.");
   PyObject* child_pids = PyTuple_GET_ITEM(args, 1);
   TORCH_CHECK_TYPE(

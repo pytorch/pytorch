@@ -34,9 +34,7 @@ void DistAutogradContext::addSendFunction(
   TORCH_INTERNAL_ASSERT(func != nullptr);
 
   std::lock_guard<std::mutex> guard(lock_);
-  TORCH_INTERNAL_ASSERT(
-      sendAutogradFunctions_.find(autograd_message_id) ==
-      sendAutogradFunctions_.end());
+  TORCH_INTERNAL_ASSERT(!sendAutogradFunctions_.contains(autograd_message_id));
   sendAutogradFunctions_.emplace(autograd_message_id, func);
 }
 
@@ -46,9 +44,7 @@ void DistAutogradContext::addRecvFunction(
   TORCH_INTERNAL_ASSERT(func != nullptr);
 
   std::lock_guard<std::mutex> guard(lock_);
-  TORCH_INTERNAL_ASSERT(
-      recvAutogradFunctions_.find(autograd_message_id) ==
-      recvAutogradFunctions_.end());
+  TORCH_INTERNAL_ASSERT(!recvAutogradFunctions_.contains(autograd_message_id));
   recvAutogradFunctions_.emplace(autograd_message_id, func);
 }
 

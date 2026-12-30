@@ -174,7 +174,7 @@ struct TORCH_API CompilationUnit {
     // of invalidating their methods. NamedTuples are fine though, since they
     // don't have methods.
     TORCH_CHECK(
-        0 == classDict_.count(*namedType->name()),
+        !classDict_.contains(*namedType->name()),
         "class '",
         namedType->name()->qualifiedName(),
         "' already defined.");
@@ -307,7 +307,7 @@ struct TORCH_API CompilationUnit {
 
   Function& register_function(std::unique_ptr<Function> fn) {
     TORCH_CHECK(
-        0 == dict_.count(fn->qualname().qualifiedName()),
+        !dict_.contains(fn->qualname().qualifiedName()),
         "method '",
         fn->qualname().qualifiedName(),
         "' already defined.");

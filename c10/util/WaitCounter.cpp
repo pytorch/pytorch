@@ -78,7 +78,7 @@ std::unique_ptr<WaitCounterBackendIf> getDynamicBackend(std::string_view key) {
     return nullptr;
   }
   WaitCounterDynamicBackend backend;
-  dynamicBackendInit(&backend, &key[0], key.size());
+  dynamicBackendInit(&backend, key.data(), key.size());
   if (!backend.self) {
     return nullptr;
   }
