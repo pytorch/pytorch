@@ -780,3 +780,9 @@ class SavedForBackwardsNoVcCheckAOTOutput(AOTOutput):
 
     def expr(self) -> str:
         return f"__saved_for_backwards_no_vc_check_{self.idx}"
+
+
+SAVED_FOR_BACKWARDS_OUTPUT_DESC_TYPES = (
+    SavedForBackwardsAOTOutput,
+    SavedForBackwardsNoVcCheckAOTOutput,
+)
