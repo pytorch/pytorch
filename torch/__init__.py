@@ -3494,8 +3494,8 @@ import torch.fx.experimental.sym_node
 from torch import compiler as compiler, fx as fx
 
 # torch.precompile is torch.compiler.precompile under a shorter name. The
-# sys.modules entry keeps "import torch.precompile" from failing at runtime;
-# type checkers do not follow it, so the docs spell "from torch import precompile".
+# sys.modules entry makes "import torch.precompile" resolve to it at runtime,
+# and torch/precompile.pyi does the same for type checkers.
 from torch.compiler import precompile as precompile
 
 
