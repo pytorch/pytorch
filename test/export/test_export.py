@@ -12410,6 +12410,8 @@ graph():
         test_inp = torch.ones(8, 4)
         self.assertTrue(torch.allclose(ep.module()(test_inp), Foo().forward(test_inp)))
 
+    @testing.expectedFailureCppRuntime  # NativeRT has no kernel for math.floor
+    @testing.expectedFailureCppRuntimeNonStrict
     def test_runtime_assert_with_floor(self):
         class M(torch.nn.Module):
             def forward(self, x):
