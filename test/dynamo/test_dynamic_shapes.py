@@ -16,6 +16,7 @@ try:
         test_dataclasses,
         test_export,
         test_functions,
+        test_functions_math,
         test_guards,
         test_higher_order_ops,
         test_itertools,
@@ -36,6 +37,7 @@ except ImportError:
     import test_dataclasses
     import test_export
     import test_functions
+    import test_functions_math
     import test_guards
     import test_higher_order_ops
     import test_itertools
@@ -89,6 +91,7 @@ tests = [
     test_ctx_manager.CtxManagerTests,
     test_dataclasses.DataclassTests,
     test_functions.FunctionTests,
+    test_functions_math.FunctionMathTests,
     test_guards.GuardTests,
     test_itertools.ItertoolsTests,
     test_list.SequenceTracingTests,
