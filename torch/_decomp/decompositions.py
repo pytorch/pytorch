@@ -4942,10 +4942,10 @@ def _nll_loss_forward(
     if n_dims < 2:
         channel_dim = 0
 
-    # fp16/bf16 mean sums overflow past 65504. Divide in fp32 and cast once.
+    # Reduce fp16/bf16 in fp32 and cast once, like the native kernels.
     # total_weight is cast back so its dtype stays the input dtype.
     orig_dtype = self.dtype
-    promote = reduction == Reduction.MEAN.value and orig_dtype in (
+    promote = reduction != Reduction.NONE.value and orig_dtype in (
         torch.float16,
         torch.bfloat16,
     )
