@@ -3800,7 +3800,8 @@ class TestGuardSerialization(TestGuardSerializationBase):
         def fn(t):
             return t * 2
 
-        ref, loaded = self._test_serialization("TENSOR_MATCH", fn, make(dtype))
+        guard = "GRAD_DTYPE_MATCH" if kind == "dtensor" else "TENSOR_MATCH"
+        ref, loaded = self._test_serialization(guard, fn, make(dtype))
         self._test_check_fn(ref, loaded, {"t": make(dtype)}, True)
         self._test_check_fn(ref, loaded, {"t": make(torch.bfloat16)}, False)
         other = None if dtype == torch.float32 else torch.float32

@@ -719,7 +719,7 @@ const c10::intrusive_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
     // See NOTE [ View + Inplace detection ]
     std::lock_guard<std::mutex> lock(diff_view_meta->mutex_);
     auto& view_info = diff_view_meta->get_backward_view();
-    if (!diff_view_meta->grad_fn_ && !view_info.base_.requires_grad()) {
+    if (!impl::has_view_history(*diff_view_meta)) {
       return diff_view_meta->grad_fn_;
     }
     auto current_version = self._version();
@@ -798,6 +798,8 @@ const c10::intrusive_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
         torch::autograd::fire_node_creation_hooks(fn);
         diff_view_meta->grad_fn_ = std::move(fn);
       }
+      // Publish the version after grad_fn_. The guard in output_grad_dtype
+      // reads the edge without taking mutex_ (a node hook can re-enter it).
       diff_view_meta->set_attr_version(current_version);
 
       torch::autograd::impl::update_tensor_hooks_on_new_gradfn(

@@ -839,33 +839,10 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
 
 namespace impl {
 
-/// Read the gradient dtype for a compiled input without calling grad_fn().
-/// Replaying a view can throw or run a node creation hook that re-enters
-/// Dynamo with the view mutex held. A nullopt edge accepts any gradient dtype.
-/// Leaves use the tensor dtype here, independently of their accumulation dtype.
-inline std::optional<at::ScalarType> output_grad_dtype(const Variable& t) {
-  const auto* meta = get_autograd_meta(t);
-  if (meta && meta->is_view_) {
-    const auto* view = static_cast<const DifferentiableViewMeta*>(meta);
-    if (view->has_bw_view() &&
-        view->get_creation_meta() == CreationMeta::DEFAULT &&
-        view->get_attr_version() != t._version()) {
-      const auto& info = view->get_backward_view();
-      // Match VariableHooks::grad_fn without replaying the view. A view
-      // function (e.g. view_as_real) creates a fresh result with its own
-      // dtype. A leaf view of a base without gradients has no edge to replay.
-      if (info.has_view_fn() ||
-          (view->requires_grad_ && !info.base_.requires_grad())) {
-        return t.scalar_type();
-      }
-      // Only AsStridedBackward takes the old view's accumulation dtype.
-      return t.grad_dtype();
-    }
-  }
-  if (meta && meta->grad_fn_) {
-    return meta->grad_fn_->input_metadata(meta->output_nr_).grad_dtype();
-  }
-  return t.scalar_type();
+// A view with an existing edge still needs a refresh even after the base
+// stops requiring gradients. A leaf view alone has no edge to rebuild.
+inline bool has_view_history(const DifferentiableViewMeta& view) {
+  return view.grad_fn_ || view.get_backward_view().base_.requires_grad();
 }
 
 } // namespace impl

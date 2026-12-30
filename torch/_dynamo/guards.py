@@ -805,6 +805,17 @@ def getitem_on_dict_manager(
     )
 
 
+def needs_grad_dtype_guard_on_id(value: torch.Tensor) -> bool:
+    # A view keeps its identity across a rebase. Check it first because
+    # reading is_leaf on a stale view can replay its history.
+    return value.requires_grad and (value._is_view() or not value.is_leaf)
+
+
+def _grad_dtype_guard_code(name: str, dtype: torch.dtype | None) -> str:
+    expr = f"torch._C._get_output_grad_dtype({name})"
+    return f"{expr} is None" if dtype is None else f"str({expr}) == {str(dtype)!r}"
+
+
 def match_on_id_for_tensor(guard: Guard) -> bool:
     source = guard.originating_source
     # For numpy tensors, always use TENSOR_MATCH because __from_numpy leads
@@ -3447,6 +3458,22 @@ class GuardBuilder(GuardBuilderBase):
             )
 
     @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: torch._C._get_output_grad_dtype(value),
+        eval_fn=lambda value, metadata: (
+            isinstance(value, torch.Tensor)
+            and torch._C._get_output_grad_dtype(value) == metadata
+        ),
+    )
+    def GRAD_DTYPE_MATCH(self, guard: Guard) -> None:
+        value = self.get(guard)
+        dtype = torch._C._get_output_grad_dtype(value)
+        code = [_grad_dtype_guard_code(self.arg_ref(guard), dtype)]
+        self._set_guard_export_info(guard, code)
+        self.get_guard_manager(guard).add_grad_dtype_match_guard(
+            dtype, get_verbose_code_parts(code, guard), guard.user_stack
+        )
+
+    @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: extract_tensor_metadata(value),
         eval_fn=lambda value, metadata: (
             isinstance(value, torch.Tensor)
@@ -3456,12 +3483,11 @@ class GuardBuilder(GuardBuilderBase):
     def TENSOR_MATCH(self, guard: Guard, value: Any | None = None) -> None:
         if config._unsafe_skip_fsdp_module_guards and guard.is_fsdp_module():
             return
-        # A view used as a dict key keeps its identity across a rebase,
-        # but the gradient dtype of its new edge can differ.
-        match_id = match_on_id_for_tensor(guard)
-        if match_id:
+        if match_on_id_for_tensor(guard):
             self.ID_MATCH(guard)
-        if not match_id or self.get(guard).requires_grad:
+            if needs_grad_dtype_guard_on_id(self.get(guard)):
+                self.GRAD_DTYPE_MATCH(guard)
+        else:
             if isinstance(value, TensorWeakRef):
                 value = value()
 
@@ -3532,9 +3558,8 @@ class GuardBuilder(GuardBuilderBase):
                         code.append(f"{tensor_name}.{term} == {real_value}")
                 if value.requires_grad:
                     grad_dtype = torch._C._get_output_grad_dtype(value)
-                    code.append(
-                        f"torch._C._get_output_grad_dtype({tensor_name}) == {grad_dtype}"
-                    )
+                    if grad_dtype != value.dtype:
+                        code.append(_grad_dtype_guard_code(tensor_name, grad_dtype))
             else:
                 guard_manager = self.get_guard_manager(guard)
 
@@ -3893,7 +3918,9 @@ class GuardsStatePickler(FunctionPicklerBase):
     ) -> None:
         # The output edge determines the allowed dtype of a retained gradient.
         if output_grad_dtype != t.dtype:
-            torch._C._set_fake_tensor_history(t, output_grad_dtype)
+            torch._C._set_placeholder_history(
+                t, output_grad_dtype, "Cannot backpropagate through a saved guard input"
+            )
         # A gradient the guards never read is pruned to the _Missing sentinel.
         if isinstance(grad, torch.Tensor):
             t.grad = grad

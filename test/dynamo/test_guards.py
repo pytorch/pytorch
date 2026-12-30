@@ -36,6 +36,21 @@ class GuardTests(torch._inductor.test_case.TestCase):
             self.assertEqual(nodes, [])
         self.assertEqual(cnt.frame_count, 1)
 
+    def test_identity_matched_leaf_parameters(self):
+        def fn(param, state):
+            return param + next(iter(state))
+
+        param = torch.nn.Parameter(torch.ones(2))
+        key = torch.nn.Parameter(torch.ones(2))
+        torch._dynamo.mark_static_address(param, guard=True)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(param, {key: None}), param + key)
+        (entry,) = torch._dynamo.eval_frame._debug_get_cache_entry_list(fn.__code__)
+        guards = str(entry.guard_manager)
+        self.assertIn("ID_MATCH", guards)
+        self.assertNotIn("TENSOR_MATCH", guards)
+        self.assertNotIn("_get_output_grad_dtype", guards)
+
     def test_guard_failure_fn(self):
         def fn(x, y, k):
             x = x + 1

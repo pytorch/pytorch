@@ -12,6 +12,7 @@ import torch._dynamo.testing
 import torch._dynamo.utils
 import torch.autograd.forward_ad as fwAD
 from torch._dynamo.testing import AotEagerAndRecordGraphs
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -4354,6 +4355,73 @@ class AutogradFunctionFunctorchTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(xg.grad, torch.zeros(4))
 
 
+class OutputGradDtypeTests(torch._dynamo.test_case.TestCase):
+    def test_set_output_grad_dtype_after_base_stops_requiring_grad(self, device):
+        def make_view():
+            base = torch.ones(2, device=device)
+            t = base[:].requires_grad_()
+            t.grad_dtype = torch.bfloat16
+            base.requires_grad_()
+            with torch.no_grad():
+                base.add_(1)
+            self.assertIsNotNone(t.grad_fn)  # Establish an edge on the view.
+            base.requires_grad_(False)
+            with torch.no_grad():
+                base.add_(1)
+            return t
+
+        def mul(t, scale):
+            return t * scale
+
+        # Just above the bf16 midpoint. Rounding through fp32 loses the low bit.
+        scale = torch.full((2,), 1 + 2**-8 + 2**-31, dtype=torch.float64, device=device)
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(mul, backend=cnt, fullgraph=True)
+        compiled(torch.ones(2, device=device, requires_grad=True), scale)
+        t = make_view()
+        # Reading t.grad_fn here would refresh its history before the guard.
+        (actual,) = torch.autograd.grad(compiled(t, scale).sum(), t)
+        ref = make_view()
+        (expected,) = torch.autograd.grad(mul(ref, scale).sum(), ref)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(cnt.frame_count, 2)
+
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    def test_set_output_grad_dtype_on_dtensor(self, device):
+        import torch.distributed as dist
+        from torch.distributed.tensor import DeviceMesh, DTensor, Replicate
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+        self.addCleanup(dist.destroy_process_group)
+        mesh = DeviceMesh(torch.device(device).type, [0, 1])
+
+        def replicate(t):
+            return DTensor.from_local(t, mesh, [Replicate()], run_check=False)
+
+        class Cast(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.set_output_grad_dtype(torch.bfloat16, torch.float32)
+                return x.bfloat16(), x.bfloat16()
+
+        def mul(t, scale):
+            return t * scale
+
+        x = replicate(torch.ones(4, device=device, requires_grad=True))
+        scale = replicate(torch.full((4,), 1 + 2**-9, device=device))
+        cnt = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(mul, backend=cnt, fullgraph=True)
+        # Only the outer gradient dtype differs. Reuse each specialization.
+        for _ in range(2):
+            for t in Cast.apply(x):
+                (expected,) = torch.autograd.grad(mul(t, scale).sum(), t)
+                (actual,) = torch.autograd.grad(compiled(t, scale).sum(), t)
+                self.assertEqual(actual.to_local(), expected.to_local(), atol=0, rtol=0)
+        self.assertEqual(cnt.frame_count, 2)
+
+
+instantiate_device_type_tests(OutputGradDtypeTests, globals())
 instantiate_parametrized_tests(AutogradFunctionTests)
 instantiate_parametrized_tests(AutogradFunctionFunctorchTests)
 

@@ -1029,12 +1029,11 @@ class MetaConverter(Generic[_TensorT]):
     ) -> _TensorT:
         return cls._checked_cast_tensor_t(t())
 
+    _BACKWARD_ERROR = "Internal error: Tried to backward() through example input"
+
     @classmethod
     def _backward_error(cls, t: _TensorT) -> _TensorT:
-        errfn = torch._C._functions.DelayedError(
-            "Internal error: Tried to backward() through example input",
-            1,
-        )
+        errfn = torch._C._functions.DelayedError(cls._BACKWARD_ERROR, 1)
         err = errfn(t)
         return typing.cast(_TensorT, err)
 
@@ -2321,7 +2320,9 @@ class MetaConverter(Generic[_TensorT]):
                 # is checked against it. This also covers tensors converted
                 # recursively (e.g. view bases) and then reused from the memo.
                 if needs_custom_history:
-                    torch._C._set_fake_tensor_history(r, t.output_grad_dtype)
+                    torch._C._set_placeholder_history(
+                        r, t.output_grad_dtype, self._BACKWARD_ERROR
+                    )
 
                 if t.grad is not None:
                     from torch._dynamo.source import AttrSource

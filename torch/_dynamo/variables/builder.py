@@ -127,7 +127,13 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard, make_dupe_guard, strip_local_scope
+from ..guards import (
+    GuardBuilder,
+    install_guard,
+    make_dupe_guard,
+    needs_grad_dtype_guard_on_id,
+    strip_local_scope,
+)
 from ..pgo import (
     auto_dynamic,
     auto_unset,
@@ -4267,18 +4273,11 @@ class VariableBuilder:
             )
 
         if get_static_address_type(value) == "guarded":
-            # If it's a guarded tensor, we can install the parameter directly
-            # into  the Fx graph instead of lifting it as an input. Lifting
-            # offers no benefit,  such as regional compilation, since we still
-            # guard on the tensor's ID.  Moreover, installing it in the Fx graph
-            # eliminates the pre-graph bytecode  required to extract the tensor
-            # from locals/globals, reducing overhead.  This can lead to
-            # significant cost savings, especially for optimizers  handling many
-            # tensors.
+            # Install the parameter directly on the graph. Ordinary leaf
+            # parameters only need the identity guard.
             self.install_guards(GuardBuilder.ID_MATCH)
-            # A static address does not fix the gradient dtype of a view.
-            if value.requires_grad:
-                self.install_guards(GuardBuilder.TENSOR_MATCH)
+            if needs_grad_dtype_guard_on_id(value):
+                self.install_guards(GuardBuilder.GRAD_DTYPE_MATCH)
             self.assert_not_wrapped_by_this_graph(value)
             return self.tx.output.register_attr_or_module(
                 value, self.name, source=source
@@ -4455,9 +4454,7 @@ class VariableBuilder:
             type(value)
         )
 
-        # The DTensor's _local_tensor and _spec do not capture the gradient
-        # dtype declared on the outer tensor by a custom autograd.Function.
-        if not is_polymorphic_act and (not is_dtensor or value.requires_grad):
+        if not is_dtensor and not is_polymorphic_act:
             self.install_guards(
                 functools.partial(
                     guard_type,
@@ -4477,6 +4474,10 @@ class VariableBuilder:
             # we can skip a lot of these guards.
             if is_dtensor:
                 self.install_guards(GuardBuilder.TYPE_MATCH)
+                # The local tensor and spec do not describe a custom
+                # autograd.Function's output edge on the outer DTensor.
+                if value.requires_grad:
+                    self.install_guards(GuardBuilder.GRAD_DTYPE_MATCH)
 
                 inner_attrs = value.__tensor_flatten__()[0]
                 if inner_attrs != ["_local_tensor", "device_mesh"]:
