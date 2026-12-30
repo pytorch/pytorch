@@ -21,6 +21,7 @@
 #include <utility>
 
 #include <c10/util/Exception.h>
+#include <c10/util/Logging.h>
 
 #define SYSASSERT(rv, ...)                                         \
   if ((rv) < 0) {                                                  \
@@ -95,9 +96,13 @@ class Lock {
     flock(operation);
   }
 
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~Lock() {
-    unlock();
+    try {
+      unlock();
+    } catch (const std::exception& e) {
+      // Closing the file, which follows, also releases the lock.
+      LOG(WARNING) << "Failed to unlock FileStore file: " << e.what();
+    }
   }
 
   Lock(const Lock& that) = delete;
@@ -304,7 +309,6 @@ c10::intrusive_ptr<Store> FileStore::clone() {
   return c10::make_intrusive<FileStore>(path_, numWorkers_);
 }
 
-// NOLINTNEXTLINE(bugprone-exception-escape)
 FileStore::~FileStore() {
   // If the file does not exist - exit.
   // This can happen when FileStore is invoked from python language which has
@@ -323,15 +327,21 @@ FileStore::~FileStore() {
 
   // cleanup key will be different from all rest keys since all rest keys will
   // have a regular prefix.
-  auto numFinishedWorker = addHelper(cleanupKey_, 1);
-  auto refCount = addHelper(refCountKey_, -1);
-  // The last worker cleans up the file. If numWorkers was not initialized to
-  // a specific positive value (i.e. meaning that there was not a fixed number
-  // of workers), we don't attempt to clean.
-  // Clean up the file if number of references is 0.
-  if (refCount == 0 && numWorkers_ >= 0 && numFinishedWorker >= numWorkers_) {
-    // Best effort removal without checking the return
-    ::remove(path_.c_str());
+  try {
+    auto numFinishedWorker = addHelper(cleanupKey_, 1);
+    auto refCount = addHelper(refCountKey_, -1);
+    // The last worker cleans up the file. If numWorkers was not initialized to
+    // a specific positive value (i.e. meaning that there was not a fixed number
+    // of workers), we don't attempt to clean.
+    // Clean up the file if number of references is 0.
+    if (refCount == 0 && numWorkers_ >= 0 && numFinishedWorker >= numWorkers_) {
+      // Best effort removal without checking the return
+      ::remove(path_.c_str());
+    }
+  } catch (const std::exception& e) {
+    // The file can still disappear after the check above.
+    LOG(WARNING) << "Failed to clean up FileStore file " << path_ << ": "
+                 << e.what();
   }
 }
 

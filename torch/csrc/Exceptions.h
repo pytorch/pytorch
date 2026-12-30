@@ -365,7 +365,6 @@ struct PyWarningHandler {
  public:
   /// See NOTE [ Conversion Cpp Python Warning ] for noexcept justification
   TORCH_PYTHON_API PyWarningHandler() noexcept(true);
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   TORCH_PYTHON_API ~PyWarningHandler() noexcept(false);
 
   /** Call if an exception has been thrown

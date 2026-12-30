@@ -20,11 +20,9 @@ struct StashTorchDispatchModeGuard {
     }
   }
 
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~StashTorchDispatchModeGuard() {
     if (saved_mode_key_.has_value()) {
-      c10::impl::TorchDispatchModeTLS::set_mode(
-          saved_mode_, saved_mode_key_.value());
+      c10::impl::TorchDispatchModeTLS::set_mode(saved_mode_, *saved_mode_key_);
     } else {
       c10::impl::TorchDispatchModeTLS::push_non_infra_mode_onto_stack(
           std::move(saved_mode_));

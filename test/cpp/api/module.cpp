@@ -391,7 +391,6 @@ TEST_F(ModuleTest, CallingCloneOnModuleThatDoesOverrideCloneDoesNotThrow) {
   ASSERT_NO_THROW({ module.clone(); });
 }
 
-// NOLINTNEXTLINE(bugprone-exception-escape)
 struct TestDistinctParametersModule
     : public Cloneable<TestDistinctParametersModule> {
   TestDistinctParametersModule() {
@@ -478,7 +477,6 @@ TEST_F(ModuleTest, CloneCreatesDistinctParametersExplicitDevice_MultiCUDA) {
 }
 
 TEST_F(ModuleTest, ClonePreservesExternalReferences) {
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   struct TestModule : public Cloneable<TestModule> {
     TestModule() {
       // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
@@ -510,7 +508,6 @@ TEST_F(ModuleTest, ClonePreservesExternalReferences) {
 }
 
 TEST_F(ModuleTest, CloneCopiesTheValuesOfVariablesOfSubmodules) {
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   struct TestModule : public Cloneable<TestModule> {
     TestModule() {
       // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
@@ -523,7 +520,6 @@ TEST_F(ModuleTest, CloneCopiesTheValuesOfVariablesOfSubmodules) {
     torch::Tensor weight;
     int value = 0;
   };
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   struct NestedModule : public Cloneable<NestedModule> {
     NestedModule() {
       // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
@@ -554,7 +550,6 @@ TEST_F(ModuleTest, CloneCopiesTheValuesOfVariablesOfSubmodules) {
 }
 
 TEST_F(ModuleTest, CloneToDevicePreservesTheDeviceOfParameters_CUDA) {
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   struct TestModule : public Cloneable<TestModule> {
     TestModule() {
       // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
@@ -590,7 +585,6 @@ TEST_F(ModuleTest, CloneToDevicePreservesTheDeviceOfParameters_CUDA) {
 TEST_F(
     ModuleTest,
     CloningToAParticularDevicePlacesAllParametersThere_MultiCUDA) {
-  // NOLINTNEXTLINE(bugprone-exception-escape)
   struct TestModule : public Cloneable<TestModule> {
     TestModule() {
       // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
