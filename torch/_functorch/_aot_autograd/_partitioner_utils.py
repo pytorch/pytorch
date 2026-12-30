@@ -207,7 +207,7 @@ def _splice_saved_vc_output_meta(
         # Renumber saved-for-backwards descriptors sequentially so idx matches
         # position within the saved block, matching _extract_fwd_bwd_modules.
         saved_idx = 0
-        renumbered = []
+        renumbered: list[object] = []
         for d in spliced:
             if isinstance(d, SAVED_FOR_BACKWARDS_OUTPUT_DESC_TYPES):
                 renumbered.append(type(d)(saved_idx))
