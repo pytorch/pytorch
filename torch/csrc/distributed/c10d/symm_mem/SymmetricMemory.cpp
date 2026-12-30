@@ -2,6 +2,7 @@
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
 
 #include <ATen/EmptyTensor.h>
+#include <c10/util/accumulate.h>
 #include <torch/custom_class.h>
 
 #include <atomic>
@@ -362,8 +363,7 @@ TORCH_API std::shared_ptr<c10::Allocator> get_mempool_allocator(
 // Helper function:
 // Calculate the number of bytes of a tensor given its shape and dtype
 static inline size_t nbytes_of(c10::IntArrayRef sizes, c10::ScalarType dtype) {
-  const auto numel = std::accumulate(
-      sizes.begin(), sizes.end(), static_cast<size_t>(1), std::multiplies<>());
+  const auto numel = c10::multiply_integers(sizes);
   return numel * c10::elementSize(dtype);
 }
 
