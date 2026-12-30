@@ -10,6 +10,14 @@ myst:
 The stable API provides various utility functions and types for working with
 tensors and CUDA operations.
 
+## Dispatcher
+
+Include `torch/csrc/stable/dispatcher.h` to call the dispatcher directly (available
+in PyTorch 2.16+ headers). `torch/csrc/stable/ops.h` also includes this header.
+
+```{doxygenfunction} torch::stable::call_dispatcher
+```
+
 ## DeviceGuard Class
 
 ```{doxygenclass} torch::stable::accelerator::DeviceGuard
@@ -34,6 +42,27 @@ tensors and CUDA operations.
 
 ```{doxygenclass} torch::stable::Generator
 :members:
+```
+
+## SymInt Class
+
+```{doxygenclass} torch::stable::SymInt
+:members:
+```
+
+## Gradient Mode
+
+```{doxygenstruct} torch::stable::GradMode
+:members:
+```
+
+```{doxygenstruct} torch::stable::AutoGradMode
+```
+
+```{doxygenstruct} torch::stable::NoGradGuard
+```
+
+```{doxygenstruct} torch::stable::AutoFwGradMode
 ```
 
 ## InferenceMode Class

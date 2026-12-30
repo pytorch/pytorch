@@ -24,6 +24,9 @@ BFloat16
 # torch/headeronly/util/Float4_e2m1fn_x2.h
 Float4_e2m1fn_x2
 
+# torch/headeronly/util/Float6_e2m3fn_x4.h
+Float6_e2m3fn_x4
+
 # torch/headeronly/util/Float8_e4m3fn.h
 Float8_e4m3fn
 
@@ -41,6 +44,10 @@ Float8_e5m3fnu
 
 # torch/headeronly/util/Float8_e8m0fnu.h
 Float8_e8m0fnu
+
+# torch/headeronly/util/FloatRounding.h
+FloatRoundingMode
+convert_with_rounding
 
 # torch/headeronly/util/Half.h
 Half
@@ -135,8 +142,21 @@ is_instantiation_of
 is_stateless_lambda
 is_type_condition
 
-# aten/src/ATen/cpu/vec/vec.h
+# torch/headeronly/cpu/vec/vec_base.h
 Vectorized
+VectorizedN
+int_same_size_t
+is_reduced_floating_point_v
+
+# torch/headeronly/cpu/vec/vec_mask.h
+VecMask
+
+# torch/headeronly/cpu/vec/vec.h
+cast
+convert_to_int_of_same_size
+fmadd
+fmsub
+mask_gather
 clamp_min
 convert
 loadu
@@ -337,3 +357,22 @@ is_reduced_floating_point
 # torch/headeronly/util/irange.h
 integer_range
 irange
+
+# torch/headeronly/cpu/vec/functional_bfloat16.h
+map
+map2
+map3
+map4
+reduce_all
+reduce2_all
+map_reduce_all
+map2_reduce_all
+map3_reduce_all
+
+# torch/headeronly/cpu/vec/vec512/vec512_float8.h
+cvtfp8e4m3_fp32
+cvtfp8e5m2_fp32
+fp32_to_fp8e4m3_scalar
+fp32_to_fp8e5m2_scalar
+fp8e4m3_to_fp32_scalar
+fp8e5m2_to_fp32_scalar

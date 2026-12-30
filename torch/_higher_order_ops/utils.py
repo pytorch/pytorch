@@ -1,7 +1,8 @@
 # mypy: allow-untyped-defs
+import bisect
 import contextlib
 import functools
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any, overload, TypeVar
@@ -16,6 +17,7 @@ from torch._guards import detect_fake_mode
 from torch._higher_order_ops.schema import HopSchema
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
+from torch._library.utils import zip_schema
 from torch._ops import HigherOrderOperator, OperatorBase, OpOverload
 from torch._subclasses.fake_tensor import (
     _validate_and_convert_non_fake_tensors,
@@ -31,6 +33,7 @@ from torch._subclasses.functional_tensor import (
     FunctionalTensor,
 )
 from torch.fx.experimental.proxy_tensor import (
+    _DecompositionTable,
     _temp_remove_metadata_torch_function_mode,
     disable_proxy_modes_tracing,
     make_fx,
@@ -187,6 +190,9 @@ class _VmapCombineFnWrapper:
         unbatched xs), the stale markers would silently reinterpret a batch axis as
         data. Passing ``expected_out_dims`` makes the wrapper raise a clear error on
         the first call instead, before the divergence corrupts a later level.
+      - ``__call__`` runs a GraphModule ``combine_fn`` through an interpreter, so
+        re-traced nodes keep their meta (annotate regions, recompute tags).
+        ``create_hop_joint_graph`` relies on this when scan runs under vmap.
     """
 
     def __init__(
@@ -208,7 +214,10 @@ class _VmapCombineFnWrapper:
 
     def __call__(self, *args: Any) -> Any:
         outputs, per_slice_out_dims = restore_vmap(
-            self.combine_fn, self.in_dims, self.batch_size, self.randomness
+            _maybe_run_with_interpreter(self.combine_fn),
+            self.in_dims,
+            self.batch_size,
+            self.randomness,
         )(*args)
         outputs = pytree.tree_map(
             lambda out, bdim: out.movedim(bdim, -1) if bdim is not None else out,
@@ -677,19 +686,21 @@ def unique_graph_id(proxy_mode, prefix):
     return unique_graph_name_with_root(proxy_mode.tracer.root, prefix)
 
 
-def unique_graph_name_with_root(
-    root: torch.fx.GraphModule, prefix: str
-) -> tuple[int, str]:
-    next_name = None
-    i = 0
-    # pyrefly: ignore [bad-assignment]
-    while not next_name:
-        candidate = f"{prefix}_{i}"
-        if hasattr(root, candidate):
-            i += 1
-        else:
-            next_name = candidate
-    return i, next_name
+def unique_graph_name_with_root(root: torch.nn.Module, prefix: str) -> tuple[int, str]:
+    """Returns a free index and name, not necessarily the smallest if there are gaps.
+
+    The name is not reserved: register it on root before asking for another one.
+    """
+    hi = 1
+    while hasattr(root, f"{prefix}_{hi}"):
+        hi *= 2
+    i = bisect.bisect_left(
+        range(hi),
+        True,
+        lo=hi // 2,
+        key=lambda idx: not hasattr(root, f"{prefix}_{idx}"),
+    )
+    return i, f"{prefix}_{i}"
 
 
 def _from_fun(t):
@@ -1079,8 +1090,13 @@ def create_bw_fn(
     )
     n_primals = len(args)
 
+    # Interpret graph modules so re-traced nodes keep their meta (e.g. annotate
+    # tags, stack_trace, recompute). A plain function sets its meta again when
+    # re-run. Wrappers that hold a GraphModule must interpret that graph
+    # themselves; this only wraps a GraphModule, it does not look inside them.
     bw_fn = create_joint(
-        prepare_fw_with_masks_all_requires_grad(fn), aot_config=dummy_aot_config
+        prepare_fw_with_masks_all_requires_grad(_maybe_run_with_interpreter(fn)),
+        aot_config=dummy_aot_config,
     )
 
     def flat_fn(*args_and_grad_outs):
@@ -1308,8 +1324,14 @@ def check_input_alias_and_mutation_return_outputs(
         if node.op == "call_function" and isinstance(
             node.target, torch._ops.OpOverload
         ):
-            for arg_node, arg_schema in zip(node.args, node.target._schema.arguments):
-                if arg_schema.is_write:
+            for arg_schema, arg in zip_schema(
+                node.target._schema, node.args, node.kwargs
+            ):
+                if not arg_schema.is_write:
+                    continue
+                for arg_node in pytree.tree_leaves(arg):
+                    if arg_node is None:
+                        continue
                     arg_val = _get_example_value(arg_node)
                     if not isinstance(arg_val, torch.Tensor):
                         raise AssertionError(
@@ -1532,7 +1554,7 @@ def materialize_as_graph(
     include_key_set: torch._C.DispatchKeySet | None = None,
     exclude_key_set: torch._C.DispatchKeySet | None = None,
     force_enable_grad=False,
-    subgraph_decomp_table: Mapping[OpOverload, Callable] | None = None,
+    subgraph_decomp_table: _DecompositionTable | None = None,
 ) -> torch.fx.GraphModule:
     if include_key_set is None:
         include_key_set = torch._C._dispatch_tls_local_include_set()

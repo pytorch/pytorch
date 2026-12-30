@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import re
 import types
 from itertools import count
 from types import SimpleNamespace
@@ -20,7 +21,12 @@ from torch._inductor.codegen.wrapper import (
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import _record_symbolic_input_source
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import AotOnlyBuffer, IndentedBuffer, make_codegen_buffer
+from torch._inductor.utils import (
+    AotOnlyBuffer,
+    IndentedBuffer,
+    make_codegen_buffer,
+    run_and_get_code,
+)
 from torch._inductor.virtualized import V
 from torch.fx.experimental._size_hinting import ConsistentHintState
 from torch.fx.experimental.symbolic_shapes import CallMethodKey, ShapeEnv
@@ -1162,6 +1168,28 @@ int64_t s0 = s1;""",
         )
         self.assertEqual(list(bound_vars), [canonical, raw])
 
+    def test_output_names_are_collected_once_for_reuse(self):
+        def compile(n):
+            def fn(x):
+                y = x
+                for _ in range(n):
+                    y = y @ x
+                return y, y @ x
+
+            get_names = GraphLowering._get_output_names
+            with mock.patch.object(
+                GraphLowering, "_get_output_names", autospec=True, side_effect=get_names
+            ) as collected:
+                x = torch.eye(4)
+                result, (code,) = run_and_get_code(torch.compile(fn), x)
+            self.assertEqual(result, fn(x))
+            return collected.call_count, code
+
+        few, code = compile(4)
+        many, longer_code = compile(16)
+        self.assertGreater(longer_code.count("# reuse"), code.count("# reuse") + 8)
+        self.assertEqual(few, many)
+
     def _new_int_array_wrapper(self):
         wrapper = CppWrapperCpu.__new__(CppWrapperCpu)
         wrapper.int_array_id = count()
@@ -1205,6 +1233,34 @@ int64_t s0 = s1;""",
         self.assertNotEqual(first, second)
         self.assertIn(f"{first}[] = {{2, 3}};", first_buffer.getvalue())
         self.assertIn(f"{second}[] = {{2, 3}};", second_buffer.getvalue())
+
+    def test_optional_tensor_reinterpret_view_handle_owned(self):
+        wrapper = self._new_cpp_wrapper()
+        wrapper.lines = []
+        wrapper.tmp_tensor_id = count()
+        layout = ir.FixedLayout(
+            torch.device("cpu"), torch.float32, size=[8], stride=[1]
+        )
+        view = ir.ReinterpretView(
+            data=ir.StorageBox(ir.InputBuffer(name="arg0", layout=layout)),
+            layout=layout,
+        )
+        graph = SimpleNamespace(
+            wrapper_code=wrapper,
+            aot_mode=False,
+            sizevars=SimpleNamespace(simplify=lambda x: x),
+        )
+
+        with V.set_graph_handler(graph):
+            arg = wrapper.val_to_arg_str(
+                view, torch.OptionalType(torch.TensorType.get())
+            )
+        handles = re.findall(
+            r"AtenTensorHandle (tmp_\w+);", "\n".join(map(str, wrapper.lines))
+        )
+
+        self.assertEqual(len(handles), 1)
+        self.assertIn(f"RAIIAtenTensorHandle({handles[0]})", arg)
 
 
 if __name__ == "__main__":
