@@ -113,7 +113,7 @@ struct OpenSSL {
 #undef TCPSTORE_LOAD
         auto version = OpenSSL_version(0);
         if (OpenSSL_version_num() < 0x10101000L || version == nullptr ||
-            std::string_view(version).find("OpenSSL ") != 0) {
+            !std::string_view(version).starts_with("OpenSSL ")) {
           errors += "; unsupported OpenSSL version or vendor";
           continue;
         }

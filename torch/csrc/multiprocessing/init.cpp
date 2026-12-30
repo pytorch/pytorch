@@ -56,24 +56,24 @@ PyObject* get_thread_name(PyObject* /*_unused*/, PyObject* /*noargs*/) {
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 static std::initializer_list<PyMethodDef> methods = {
     {
-        "_multiprocessing_init",
-        multiprocessing_init,
-        METH_NOARGS,
-        nullptr,
+        .ml_name = "_multiprocessing_init",
+        .ml_meth = multiprocessing_init,
+        .ml_flags = METH_NOARGS,
+        .ml_doc = nullptr,
     },
     {
-        "_set_thread_name",
-        set_thread_name,
-        METH_O,
-        nullptr,
+        .ml_name = "_set_thread_name",
+        .ml_meth = set_thread_name,
+        .ml_flags = METH_O,
+        .ml_doc = nullptr,
     },
     {
-        "_get_thread_name",
-        get_thread_name,
-        METH_NOARGS,
-        nullptr,
+        .ml_name = "_get_thread_name",
+        .ml_meth = get_thread_name,
+        .ml_flags = METH_NOARGS,
+        .ml_doc = nullptr,
     },
-    {nullptr, nullptr, 0, nullptr},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr},
 };
 
 const PyMethodDef* python_functions() {

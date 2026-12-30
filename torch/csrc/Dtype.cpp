@@ -104,38 +104,47 @@ static PyObject* THPDtype_to_complex(PyObject* _self, PyObject* /*noargs*/) {
 typedef PyObject* (*getter)(PyObject*, void*);
 
 static const std::initializer_list<PyGetSetDef> THPDtype_properties = {
-    {"is_floating_point",
-     reinterpret_cast<getter>(THPDtype_is_floating_point),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"is_complex",
-     reinterpret_cast<getter>(THPDtype_is_complex),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"is_signed",
-     reinterpret_cast<getter>(THPDtype_is_signed),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"itemsize",
-     reinterpret_cast<getter>(THPDtype_itemsize),
-     nullptr,
-     nullptr,
-     nullptr},
-    {"abbr",
-     reinterpret_cast<getter>(THPDtype_abbr),
-     nullptr,
-     nullptr,
-     nullptr},
-    {nullptr}};
+    {.name = "is_floating_point",
+     .get = reinterpret_cast<getter>(THPDtype_is_floating_point),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_complex",
+     .get = reinterpret_cast<getter>(THPDtype_is_complex),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_signed",
+     .get = reinterpret_cast<getter>(THPDtype_is_signed),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "itemsize",
+     .get = reinterpret_cast<getter>(THPDtype_itemsize),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "abbr",
+     .get = reinterpret_cast<getter>(THPDtype_abbr),
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 static const std::initializer_list<PyMethodDef> THPDtype_methods = {
-    {"__reduce__", THPDtype_reduce, METH_NOARGS, nullptr},
-    {"to_real", THPDtype_to_real, METH_NOARGS, nullptr},
-    {"to_complex", THPDtype_to_complex, METH_NOARGS, nullptr},
-    {nullptr} /* Sentinel */
+    {.ml_name = "__reduce__",
+     .ml_meth = THPDtype_reduce,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "to_real",
+     .ml_meth = THPDtype_to_real,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "to_complex",
+     .ml_meth = THPDtype_to_complex,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr} /* Sentinel */
 };
 
 static PyObject* THPDtype_repr(THPDtype* self) {
@@ -143,46 +152,48 @@ static PyObject* THPDtype_repr(THPDtype* self) {
 }
 
 PyTypeObject THPDtypeType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch.dtype", /* tp_name */
-    sizeof(THPDtype), /* tp_basicsize */
-    0, /* tp_itemsize */
-    nullptr, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    reinterpret_cast<reprfunc>(THPDtype_repr), /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    // NOLINTNEXTLINE(*const-cast)
-    const_cast<PyMethodDef*>(std::data(THPDtype_methods)), /* tp_methods */
-    nullptr, /* tp_members */
-    // NOLINTNEXTLINE(*const-cast)
-    const_cast<PyGetSetDef*>(std::data(THPDtype_properties)), /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    nullptr, /* tp_new */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch.dtype", /* tp_name */
+    .tp_basicsize = sizeof(THPDtype), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = nullptr, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = reinterpret_cast<reprfunc>(THPDtype_repr), /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    // NOLINTBEGIN(*const-cast)
+    .tp_methods =
+        const_cast<PyMethodDef*>(std::data(THPDtype_methods)), /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = const_cast<PyGetSetDef*>(
+        std::data(THPDtype_properties)), /* tp_getset */
+    // NOLINTEND(*const-cast)
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = nullptr, /* tp_new */
 };
 
 void THPDtype_init(PyObject* module) {

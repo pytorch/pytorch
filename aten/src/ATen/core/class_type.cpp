@@ -661,7 +661,7 @@ std::optional<ClassType::Property> ClassType::getProperty(const std::string& nam
 
 void ClassType::addProperty(const std::string& name, torch::jit::Function* getter, torch::jit::Function* setter) {
   TORCH_INTERNAL_ASSERT(!getProperty(name), "Property named ", name, " already exists!");
-  properties_.push_back({name, getter, setter});
+  properties_.push_back({.name=name, .getter=getter, .setter=setter});
 }
 
 std::optional<size_t> ClassType::findConstantSlot(const std::string& name) const {

@@ -103,7 +103,7 @@ inline CaptureInfo captureInfoMayInitCtx(cudaStream_t stream) {
   C10_CUDA_CHECK(cudaStreamGetCaptureInfo_v2(
       stream, &status, &capture_id, &graph, nullptr, nullptr));
 #endif
-  return {CaptureStatus(status), capture_id, graph};
+  return {.status = CaptureStatus(status), .id = capture_id, .graph = graph};
 }
 
 template <typename T>

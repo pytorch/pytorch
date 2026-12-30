@@ -529,7 +529,8 @@ PyObject* dynamo__custom_eval_frame(
   // (deliberate "do not trace" marks must apply across regions), but
   // does not inherit RUN_ONLY (recompile-limit hits are per-region).
   int64_t isolate_recompiles_id = get_current_isolate_recompiles_id();
-  FrameExecStrategy strategy{DEFAULT, DEFAULT};
+  FrameExecStrategy strategy{
+      .cur_action = DEFAULT, .recursive_action = DEFAULT};
   // In run-only mode a code object without a cache is never compiled, so do
   // not create one for it.
   if (!get_frame_exec_strategy(
@@ -718,5 +719,8 @@ PyObject* dynamo_set_code_exec_strategy(PyObject* /*dummy*/, PyObject* args) {
 
 void dynamo_skip_code_recursive(PyCodeObject* code) {
   set_code_exec_strategy(
-      code, FrameExecStrategy{FrameAction::SKIP, FrameAction::SKIP});
+      code,
+      FrameExecStrategy{
+          .cur_action = FrameAction::SKIP,
+          .recursive_action = FrameAction::SKIP});
 }

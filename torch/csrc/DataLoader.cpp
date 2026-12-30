@@ -183,7 +183,7 @@ static PyObject* THPModule_setWorkerPIDs(PyObject* /*module*/, PyObject* args) {
       "_set_worker_pids expects exactly 2 arguments.");
   int64_t key = THPUtils_unpackLong(PyTuple_GET_ITEM(args, 0));
   TORCH_CHECK_VALUE(
-      worker_pids.find(key) == worker_pids.end(),
+      !worker_pids.contains(key),
       "_set_worker_pids should be called only once for each _BaseDataLoaderIter.");
   PyObject* child_pids = PyTuple_GET_ITEM(args, 1);
   TORCH_CHECK_TYPE(
@@ -252,14 +252,20 @@ static PyObject* THPModule_errorIfAnyWorkerFails(
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables,modernize-avoid-c-arrays)
 PyMethodDef DataLoaderMethods[] = {
-    {"_set_worker_signal_handlers",
-     THPModule_setWorkerSignalHandlers,
-     METH_NOARGS,
-     nullptr},
-    {"_set_worker_pids", THPModule_setWorkerPIDs, METH_VARARGS, nullptr},
-    {"_remove_worker_pids", THPModule_removeWorkerPIDs, METH_O, nullptr},
-    {"_error_if_any_worker_fails",
-     THPModule_errorIfAnyWorkerFails,
-     METH_NOARGS,
-     nullptr},
-    {nullptr, nullptr, 0, nullptr}};
+    {.ml_name = "_set_worker_signal_handlers",
+     .ml_meth = THPModule_setWorkerSignalHandlers,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "_set_worker_pids",
+     .ml_meth = THPModule_setWorkerPIDs,
+     .ml_flags = METH_VARARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "_remove_worker_pids",
+     .ml_meth = THPModule_removeWorkerPIDs,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "_error_if_any_worker_fails",
+     .ml_meth = THPModule_errorIfAnyWorkerFails,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr}};

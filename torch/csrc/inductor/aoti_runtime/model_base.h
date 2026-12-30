@@ -957,7 +957,8 @@ class PinnedStagingPool {
         ((bytes_per_thread + kAlignment - 1) / kAlignment) * kAlignment;
     for (size_t offset = 0; offset < task.size; offset += shard_bytes) {
       const size_t size = std::min(shard_bytes, task.size - offset);
-      parallel_tasks_.push_back({task.dst + offset, task.src + offset, size});
+      parallel_tasks_.push_back(
+          {.dst = task.dst + offset, .src = task.src + offset, .size = size});
     }
   }
 
@@ -1048,9 +1049,9 @@ class PinnedStagingPool {
         continue;
       }
       pending_tasks_.push_back(
-          {static_cast<uint8_t*>(stage_[buf_]) + pending_bytes_,
-           src_bytes,
-           chunk});
+          {.dst = static_cast<uint8_t*>(stage_[buf_]) + pending_bytes_,
+           .src = src_bytes,
+           .size = chunk});
       pending_bytes_ += chunk;
       pending_copy_bytes_ += chunk;
       dst_bytes += chunk;

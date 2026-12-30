@@ -279,8 +279,8 @@ class C10_CUDA_API CUDAAllocatorConfig {
   // when explicitly set via config, so the untagged path stays byte-for-byte
   // identical when unset.
   ExpandableSegmentReserveSpec m_expandable_segments_reserve{
-      /*is_fraction=*/true,
-      1.125};
+      /*is_fraction=*/.is_fraction = true,
+      .value = 1.125};
   bool m_expandable_segments_reserve_set{false};
   ska::flat_hash_map<std::string, ExpandableSegmentReserveSpec>
       m_expandable_segments_reserve_by_class;

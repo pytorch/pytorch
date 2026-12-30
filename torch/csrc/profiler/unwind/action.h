@@ -48,16 +48,17 @@ struct Action {
   int32_t reg = -1;
   int64_t data = 0;
   static Action undefined() {
-    return Action{A_UNDEFINED};
+    return Action{.kind = A_UNDEFINED};
   }
   static Action regPlusData(int32_t reg, int64_t offset) {
-    return Action{A_REG_PLUS_DATA, reg, offset};
+    return Action{.kind = A_REG_PLUS_DATA, .reg = reg, .data = offset};
   }
   static Action regPlusDataDeref(int32_t reg, int64_t offset) {
-    return Action{A_REG_PLUS_DATA_DEREF, reg, offset};
+    return Action{.kind = A_REG_PLUS_DATA_DEREF, .reg = reg, .data = offset};
   }
   static Action loadCfaOffset(int64_t offset) {
-    return Action{A_LOAD_CFA_OFFSET, D_UNDEFINED, offset};
+    return Action{
+        .kind = A_LOAD_CFA_OFFSET, .reg = D_UNDEFINED, .data = offset};
   }
 
   friend std::ostream& operator<<(std::ostream& out, const Action& self) {

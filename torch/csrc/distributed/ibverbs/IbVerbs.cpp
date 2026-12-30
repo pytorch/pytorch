@@ -174,7 +174,7 @@ int lastErrno() {
 }
 
 std::string hint(const std::string& call, int err) {
-  if (call.rfind("ibv_reg", 0) == 0) {
+  if (call.starts_with("ibv_reg")) {
     if (err == ENOMEM) {
       return " Examine the locked memory limit (ulimit -l).";
     }
@@ -284,8 +284,8 @@ std::vector<DeviceInfo> getDeviceList() {
   out.reserve(num);
   for (int i = 0; i < num; i++) {
     out.push_back(
-        {lib.get_device_name(list[i]),
-         fromBigEndian64(lib.get_device_guid(list[i]))});
+        {.name = lib.get_device_name(list[i]),
+         .guid = fromBigEndian64(lib.get_device_guid(list[i]))});
   }
   lib.free_device_list(list);
   return out;
@@ -393,17 +393,17 @@ PortAttr Context::queryPort(uint8_t port) {
     fail(name_, "ibv_query_port (port " + std::to_string(port) + ")", err);
   }
   return PortAttr{
-      a.state,
-      a.max_mtu,
-      a.active_mtu,
-      a.gid_tbl_len,
-      a.port_cap_flags,
-      a.max_msg_sz,
-      a.lid,
-      a.active_width,
-      a.active_speed,
-      a.phys_state,
-      a.link_layer};
+      .state = a.state,
+      .maxMtu = a.max_mtu,
+      .activeMtu = a.active_mtu,
+      .gidTblLen = a.gid_tbl_len,
+      .portCapFlags = a.port_cap_flags,
+      .maxMsgSz = a.max_msg_sz,
+      .lid = a.lid,
+      .activeWidth = a.active_width,
+      .activeSpeed = a.active_speed,
+      .physState = a.phys_state,
+      .linkLayer = a.link_layer};
 }
 
 Gid Context::queryGid(uint8_t port, int index) {
@@ -437,23 +437,23 @@ DeviceAttr Context::queryDevice() {
     fail(name_, "ibv_query_device", errnoOf(rc));
   }
   return DeviceAttr{
-      std::string(a.fw_ver, strnlen(a.fw_ver, sizeof(a.fw_ver))),
-      fromBigEndian64(a.node_guid),
-      a.vendor_id,
-      a.vendor_part_id,
-      a.hw_ver,
-      a.max_qp,
-      a.max_qp_wr,
-      a.max_sge,
-      a.max_cq,
-      a.max_cqe,
-      a.max_mr,
-      a.max_mr_size,
-      a.max_pd,
-      a.max_qp_rd_atom,
-      a.max_qp_init_rd_atom,
-      a.atomic_cap,
-      a.phys_port_cnt};
+      .fwVer = std::string(a.fw_ver, strnlen(a.fw_ver, sizeof(a.fw_ver))),
+      .nodeGuid = fromBigEndian64(a.node_guid),
+      .vendorId = a.vendor_id,
+      .vendorPartId = a.vendor_part_id,
+      .hwVer = a.hw_ver,
+      .maxQp = a.max_qp,
+      .maxQpWr = a.max_qp_wr,
+      .maxSge = a.max_sge,
+      .maxCq = a.max_cq,
+      .maxCqe = a.max_cqe,
+      .maxMr = a.max_mr,
+      .maxMrSize = a.max_mr_size,
+      .maxPd = a.max_pd,
+      .maxQpRdAtom = a.max_qp_rd_atom,
+      .maxQpInitRdAtom = a.max_qp_init_rd_atom,
+      .atomicCap = a.atomic_cap,
+      .physPortCnt = a.phys_port_cnt};
 }
 
 c10::intrusive_ptr<ProtectionDomain> Context::allocPd() {
@@ -860,14 +860,14 @@ std::vector<WorkCompletion> CompletionQueue::poll(int maxEntries) {
   for (int i = 0; i < n; i++) {
     const auto& w = wcs[i];
     out.push_back(
-        {w.wr_id,
-         w.status,
-         w.opcode,
-         w.vendor_err,
-         w.byte_len,
-         (w.wc_flags & kWcWithImm) ? ntohl(w.imm_data) : 0,
-         w.qp_num,
-         w.wc_flags});
+        {.wrId = w.wr_id,
+         .status = w.status,
+         .opcode = w.opcode,
+         .vendorErr = w.vendor_err,
+         .byteLen = w.byte_len,
+         .immData = (w.wc_flags & kWcWithImm) ? ntohl(w.imm_data) : 0,
+         .qpNum = w.qp_num,
+         .wcFlags = w.wc_flags});
   }
   return out;
 }
@@ -1131,7 +1131,7 @@ void QueuePair::postWrite(
     uint32_t rkey,
     std::optional<uint32_t> imm,
     bool signaled) {
-  abi::ibv_sge sge{localAddr, length, lkey};
+  abi::ibv_sge sge{.addr = localAddr, .length = length, .lkey = lkey};
   abi::ibv_send_wr wr{};
   wr.wr_id = wrId;
   wr.sg_list = length > 0 ? &sge : nullptr;
@@ -1153,7 +1153,7 @@ void QueuePair::postRead(
     uint32_t rkey,
     bool signaled) {
   TORCH_CHECK_VALUE(length > 0, "an RDMA read must have a positive length");
-  abi::ibv_sge sge{localAddr, length, lkey};
+  abi::ibv_sge sge{.addr = localAddr, .length = length, .lkey = lkey};
   abi::ibv_send_wr wr{};
   wr.wr_id = wrId;
   wr.sg_list = &sge;
@@ -1176,7 +1176,7 @@ void QueuePair::postFetchAdd(
   TORCH_CHECK_VALUE(
       remoteAddr % 8 == 0,
       "the remote address of an atomic must be 8-byte aligned");
-  abi::ibv_sge sge{localAddr, 8, lkey};
+  abi::ibv_sge sge{.addr = localAddr, .length = 8, .lkey = lkey};
   abi::ibv_send_wr wr{};
   wr.wr_id = wrId;
   wr.sg_list = &sge;
@@ -1202,7 +1202,7 @@ void QueuePair::postRecv(
       ": cannot post on the host because the data path of the queue pair is"
       " owned externally");
   recvCq_->hostUsed_ = true;
-  abi::ibv_sge sge{addr, length, lkey};
+  abi::ibv_sge sge{.addr = addr, .length = length, .lkey = lkey};
   abi::ibv_recv_wr wr{};
   wr.wr_id = wrId;
   wr.sg_list = length > 0 ? &sge : nullptr;

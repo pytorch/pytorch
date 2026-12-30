@@ -154,7 +154,8 @@ void WorkNCCLQueue::enqueueWork(
   {
     std::lock_guard<std::mutex> lock(work_queues_mutex_);
     completedInputTensors.swap(completedInputTensors_);
-    stream_work_queues_[stream].push({work->state_, work->inputTensors_});
+    stream_work_queues_[stream].push(
+        {.state = work->state_, .inputTensors = work->inputTensors_});
   }
   while (!completedInputTensors.empty()) {
     completedInputTensors.front()->clear();

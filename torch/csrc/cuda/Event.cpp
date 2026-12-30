@@ -195,64 +195,95 @@ static PyObject* THCPEvent_ipc_handle(PyObject* _self, PyObject* /*noargs*/) {
 
 // NOLINTNEXTLINE(*c-arrays*, *global-variables)
 static struct PyGetSetDef THCPEvent_properties[] = {
-    {"device", (getter)THCPEvent_get_device, nullptr, nullptr, nullptr},
-    {"cuda_event", (getter)THCPEvent_get_cuda_event, nullptr, nullptr, nullptr},
-    {"event_id", (getter)THCPEvent_get_cuda_event, nullptr, nullptr, nullptr},
-    {nullptr}};
+    {.name = "device",
+     .get = (getter)THCPEvent_get_device,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "cuda_event",
+     .get = (getter)THCPEvent_get_cuda_event,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "event_id",
+     .get = (getter)THCPEvent_get_cuda_event,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 // NOLINTNEXTLINE(*c-arrays*, *global-variables)
 static PyMethodDef THCPEvent_methods[] = {
-    {(char*)"from_ipc_handle",
-     castPyCFunctionWithKeywords(THCPEvent_from_ipc_handle),
-     METH_CLASS | METH_VARARGS | METH_KEYWORDS,
-     nullptr},
-    {(char*)"record", THCPEvent_record, METH_O, nullptr},
-    {(char*)"wait", THCPEvent_wait, METH_O, nullptr},
-    {(char*)"query", THCPEvent_query, METH_NOARGS, nullptr},
-    {(char*)"elapsed_time", THCPEvent_elapsed_time, METH_O, nullptr},
-    {(char*)"synchronize", THCPEvent_synchronize, METH_NOARGS, nullptr},
-    {(char*)"ipc_handle", THCPEvent_ipc_handle, METH_NOARGS, nullptr},
-    {nullptr}};
+    {.ml_name = (char*)"from_ipc_handle",
+     .ml_meth = castPyCFunctionWithKeywords(THCPEvent_from_ipc_handle),
+     .ml_flags = METH_CLASS | METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"record",
+     .ml_meth = THCPEvent_record,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"wait",
+     .ml_meth = THCPEvent_wait,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"query",
+     .ml_meth = THCPEvent_query,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"elapsed_time",
+     .ml_meth = THCPEvent_elapsed_time,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"synchronize",
+     .ml_meth = THCPEvent_synchronize,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = (char*)"ipc_handle",
+     .ml_meth = THCPEvent_ipc_handle,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr}};
 
 PyTypeObject THCPEventType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C._CudaEventBase", /* tp_name */
-    sizeof(THCPEvent), /* tp_basicsize */
-    0, /* tp_itemsize */
-    (destructor)THCPEvent_dealloc, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset (inherited from THPEventType via tp_base) */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    THCPEvent_methods, /* tp_methods */
-    nullptr, /* tp_members */
-    THCPEvent_properties, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    THCPEvent_pynew, /* tp_new */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C._CudaEventBase", /* tp_name */
+    .tp_basicsize = sizeof(THCPEvent), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = (destructor)THCPEvent_dealloc, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset =
+        0, /* tp_weaklistoffset (inherited from THPEventType via tp_base) */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = THCPEvent_methods, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = THCPEvent_properties, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = THCPEvent_pynew, /* tp_new */
 };
 
 void THCPEvent_init(PyObject* module) {

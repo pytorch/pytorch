@@ -15,7 +15,7 @@ struct NodeBase;
 // Thrown to exit out of a C++ function and return an error to Python.
 class PythonError : public std::exception {};
 
-inline static PyObject* import_from(const char* module_name, const char* name) {
+inline PyObject* import_from(const char* module_name, const char* name) {
   THPObjectPtr module(PyImport_ImportModule(module_name));
   if (!module) {
     throw PythonError();
@@ -27,7 +27,7 @@ inline static PyObject* import_from(const char* module_name, const char* name) {
   return result;
 }
 
-inline static PyObject* immutable_list_cls() {
+inline PyObject* immutable_list_cls() {
   static PyObject* immutable_list_cls = nullptr;
   if (!immutable_list_cls) {
     immutable_list_cls =
@@ -36,7 +36,7 @@ inline static PyObject* immutable_list_cls() {
   return immutable_list_cls;
 }
 
-inline static PyObject* immutable_dict_cls() {
+inline PyObject* immutable_dict_cls() {
   static PyObject* immutable_dict_cls = nullptr;
   if (!immutable_dict_cls) {
     immutable_dict_cls =
@@ -45,7 +45,7 @@ inline static PyObject* immutable_dict_cls() {
   return immutable_dict_cls;
 }
 
-inline static bool is_node(PyObject* obj) {
+inline bool is_node(PyObject* obj) {
   static PyObject* node_cls = nullptr;
   if (!node_cls) {
     node_cls = import_from("torch.fx.node", "Node");
@@ -53,12 +53,12 @@ inline static bool is_node(PyObject* obj) {
   return PyObject_TypeCheck(obj, reinterpret_cast<PyTypeObject*>(node_cls));
 }
 
-inline static bool exact_type(PyObject* obj, PyObject* typ) {
+inline bool exact_type(PyObject* obj, PyObject* typ) {
   return Py_TYPE(obj) == reinterpret_cast<PyTypeObject*>(typ);
 }
 
 template <typename F>
-inline static PyObject* map_aggregate(PyObject* a, F fn) {
+inline PyObject* map_aggregate(PyObject* a, F fn) {
   // Invariant: this function will throw an exception and never return nullptr.
   // Case 1: a is a tuple.
   if (PyTuple_Check(a)) {
@@ -204,7 +204,7 @@ struct NodeBase {
   }
 };
 
-static PyObject* NodeBase_new(
+PyObject* NodeBase_new(
     PyTypeObject* type,
     PyObject* /*args*/,
     PyObject* /*kwds*/) {
@@ -216,10 +216,7 @@ static PyObject* NodeBase_new(
   return self;
 }
 
-static int NodeBase_init_fn(
-    NodeBase* self,
-    PyObject* args,
-    PyObject* /*kwds*/) {
+int NodeBase_init_fn(NodeBase* self, PyObject* args, PyObject* /*kwds*/) {
   PyObject* graph = nullptr;
   PyObject* name = nullptr;
   PyObject* op = nullptr;
@@ -248,25 +245,81 @@ static int NodeBase_init_fn(
 }
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-static struct PyMemberDef NodeBase_members[] = {
-    {"_erased", T_BOOL, offsetof(NodeBase, _erased), 0, nullptr},
-    {"_prev", T_OBJECT_EX, offsetof(NodeBase, _prev), 0, nullptr},
-    {"_next", T_OBJECT_EX, offsetof(NodeBase, _next), 0, nullptr},
-    {"graph", T_OBJECT_EX, offsetof(NodeBase, graph), 0, nullptr},
-    {"name", T_OBJECT_EX, offsetof(NodeBase, name), 0, nullptr},
-    {"op", T_OBJECT_EX, offsetof(NodeBase, op), 0, nullptr},
-    {"target", T_OBJECT_EX, offsetof(NodeBase, target), 0, nullptr},
-    {"type", T_OBJECT_EX, offsetof(NodeBase, type), 0, nullptr},
-    {"_input_nodes", T_OBJECT_EX, offsetof(NodeBase, _input_nodes), 0, nullptr},
-    {"_args", T_OBJECT_EX, offsetof(NodeBase, _args), 0, nullptr},
-    {"_kwargs", T_OBJECT_EX, offsetof(NodeBase, _kwargs), 0, nullptr},
-    {"users", T_OBJECT_EX, offsetof(NodeBase, users), 0, nullptr},
-    {"_repr_fn", T_OBJECT_EX, offsetof(NodeBase, _repr_fn), 0, nullptr},
-    {"meta", T_OBJECT_EX, offsetof(NodeBase, meta), 0, nullptr},
-    {nullptr} /* Sentinel */
+struct PyMemberDef NodeBase_members[] = {
+    {.name = "_erased",
+     .type = T_BOOL,
+     .offset = offsetof(NodeBase, _erased),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "_prev",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, _prev),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "_next",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, _next),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "graph",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, graph),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "name",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, name),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "op",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, op),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "target",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, target),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "type",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, type),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "_input_nodes",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, _input_nodes),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "_args",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, _args),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "_kwargs",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, _kwargs),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "users",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, users),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "_repr_fn",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, _repr_fn),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = "meta",
+     .type = T_OBJECT_EX,
+     .offset = offsetof(NodeBase, meta),
+     .flags = 0,
+     .doc = nullptr},
+    {.name = nullptr} /* Sentinel */
 };
 
-static int NodeBase_traverse(NodeBase* self, visitproc visit, void* arg) {
+int NodeBase_traverse(NodeBase* self, visitproc visit, void* arg) {
   Py_VISIT(self->_prev);
   Py_VISIT(self->_next);
   Py_VISIT(self->graph);
@@ -283,7 +336,7 @@ static int NodeBase_traverse(NodeBase* self, visitproc visit, void* arg) {
   return 0;
 }
 
-static int NodeBase_clear(NodeBase* self) {
+int NodeBase_clear(NodeBase* self) {
   Py_CLEAR(self->_prev);
   Py_CLEAR(self->_next);
   Py_CLEAR(self->graph);
@@ -300,14 +353,14 @@ static int NodeBase_clear(NodeBase* self) {
   return 0;
 }
 
-static void NodeBase_dealloc(PyObject* self) {
+void NodeBase_dealloc(PyObject* self) {
   PyObject_GC_UnTrack(self);
   reinterpret_cast<NodeBase*>(self)->sort_key().~NodeSortKey();
   (void)NodeBase_clear((NodeBase*)self);
   Py_TYPE(self)->tp_free(self);
 }
 
-static PyObject* NodeBase__update_args_kwargs(
+PyObject* NodeBase__update_args_kwargs(
     PyObject* self,
     PyObject* const* args,
     Py_ssize_t nargs) {
@@ -361,14 +414,12 @@ static PyObject* NodeBase__update_args_kwargs(
   }
 }
 
-static PyObject* NodeBase__remove_from_list(
-    PyObject* self,
-    PyObject* /*_ignored*/) {
+PyObject* NodeBase__remove_from_list(PyObject* self, PyObject* /*_ignored*/) {
   reinterpret_cast<NodeBase*>(self)->remove_from_list();
   Py_RETURN_NONE;
 }
 
-static PyObject* NodeBase__replace_input_with(
+PyObject* NodeBase__replace_input_with(
     PyObject* self,
     PyObject* const* args,
     Py_ssize_t nargs) {
@@ -405,7 +456,7 @@ static PyObject* NodeBase__replace_input_with(
   }
 }
 
-static PyObject* NodeBase__prepend(PyObject* self_, PyObject* arg) {
+PyObject* NodeBase__prepend(PyObject* self_, PyObject* arg) {
   if (self_ == arg) {
     Py_RETURN_NONE;
   }
@@ -455,7 +506,7 @@ static PyObject* NodeBase__prepend(PyObject* self_, PyObject* arg) {
 }
 
 // __lt__(self, other): Return self.sort_key < other.sort_key
-static PyObject* NodeBase___lt__(PyObject* self, PyObject* other) {
+PyObject* NodeBase___lt__(PyObject* self, PyObject* other) {
   // METH_O => one argument: 'other'
   if (!is_node(other)) {
     Py_RETURN_NOTIMPLEMENTED;
@@ -470,7 +521,7 @@ static PyObject* NodeBase___lt__(PyObject* self, PyObject* other) {
 }
 
 // __gt__(self, other): Return self.sort_key() > other.sort_key
-static PyObject* NodeBase___gt__(PyObject* self, PyObject* other) {
+PyObject* NodeBase___gt__(PyObject* self, PyObject* other) {
   if (!is_node(other)) {
     Py_RETURN_NOTIMPLEMENTED;
   }
@@ -484,7 +535,7 @@ static PyObject* NodeBase___gt__(PyObject* self, PyObject* other) {
   Py_RETURN_FALSE;
 }
 
-static PyObject* NodeBase___ge__(PyObject* self, PyObject* other) {
+PyObject* NodeBase___ge__(PyObject* self, PyObject* other) {
   if (self == other) {
     Py_RETURN_TRUE;
   }
@@ -492,7 +543,7 @@ static PyObject* NodeBase___ge__(PyObject* self, PyObject* other) {
 }
 
 // __le__(self, other): Return not (self > other)
-static PyObject* NodeBase___le__(PyObject* self, PyObject* other) {
+PyObject* NodeBase___le__(PyObject* self, PyObject* other) {
   if (self == other) {
     Py_RETURN_TRUE;
   }
@@ -501,7 +552,7 @@ static PyObject* NodeBase___le__(PyObject* self, PyObject* other) {
 
 // Convert the NodeBase::sort_key vector<long> into a Python tuple of ints
 // Only used by pickle/__getstate__
-static PyObject* NodeBase_get_sort_key(PyObject* self, void* /*closure*/) {
+PyObject* NodeBase_get_sort_key(PyObject* self, void* /*closure*/) {
   NodeBase* node = reinterpret_cast<NodeBase*>(self);
   const NodeSortKey& vec = node->sort_key();
   Py_ssize_t n = static_cast<Py_ssize_t>(vec.size());
@@ -521,10 +572,7 @@ static PyObject* NodeBase_get_sort_key(PyObject* self, void* /*closure*/) {
 
 // Setter for NodeBase::sort_key: expects a Python tuple of ints, e.g.
 // node._sort_key = (1,2,3) Only used by pickle/__setstate__
-static int NodeBase_set_sort_key(
-    PyObject* self,
-    PyObject* value,
-    void* /*closure*/) {
+int NodeBase_set_sort_key(PyObject* self, PyObject* value, void* /*closure*/) {
   NodeBase* node = reinterpret_cast<NodeBase*>(self);
   if (!PyTuple_Check(value)) {
     PyErr_SetString(PyExc_TypeError, "_sort_key must be a tuple of ints");
@@ -545,92 +593,100 @@ static int NodeBase_set_sort_key(
 }
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-static PyMethodDef NodeBase_methods[] = {
-    {"_update_args_kwargs",
-     (PyCFunction)(void*)NodeBase__update_args_kwargs,
-     METH_FASTCALL,
-     "Internal method: do not call directly."},
-    {"_remove_from_list",
-     (PyCFunction)(void*)NodeBase__remove_from_list,
-     METH_NOARGS,
-     "Internal method: do not call directly."},
-    {"_replace_input_with",
-     (PyCFunction)(void*)NodeBase__replace_input_with,
-     METH_FASTCALL,
-     "Internal method: replace occurrences of one input Node with another."},
-    {"_prepend",
-     (PyCFunction)(void*)NodeBase__prepend,
-     METH_O,
-     "Internal method: do not call directly."},
-    {"__lt__",
-     (PyCFunction)(void*)NodeBase___lt__,
-     METH_O,
-     "Return True if self.sort_key < other.sort_key"},
-    {"__gt__",
-     (PyCFunction)(void*)NodeBase___gt__,
-     METH_O,
-     "Return True if self.sort_key > other.sort_key"},
-    {"__ge__",
-     (PyCFunction)(void*)NodeBase___ge__,
-     METH_O,
-     "Return True if self.sort_key >= other.sort_key"},
-    {"__le__",
-     (PyCFunction)(void*)NodeBase___le__,
-     METH_O,
-     "Return True if self.sort_key <= other.sort_key"},
-    {nullptr, nullptr, 0, nullptr} // Sentinel
+PyMethodDef NodeBase_methods[] = {
+    {.ml_name = "_update_args_kwargs",
+     .ml_meth = (PyCFunction)(void*)NodeBase__update_args_kwargs,
+     .ml_flags = METH_FASTCALL,
+     .ml_doc = "Internal method: do not call directly."},
+    {.ml_name = "_remove_from_list",
+     .ml_meth = (PyCFunction)(void*)NodeBase__remove_from_list,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = "Internal method: do not call directly."},
+    {.ml_name = "_replace_input_with",
+     .ml_meth = (PyCFunction)(void*)NodeBase__replace_input_with,
+     .ml_flags = METH_FASTCALL,
+     .ml_doc =
+         "Internal method: replace occurrences of one input Node with another."},
+    {.ml_name = "_prepend",
+     .ml_meth = (PyCFunction)(void*)NodeBase__prepend,
+     .ml_flags = METH_O,
+     .ml_doc = "Internal method: do not call directly."},
+    {.ml_name = "__lt__",
+     .ml_meth = (PyCFunction)(void*)NodeBase___lt__,
+     .ml_flags = METH_O,
+     .ml_doc = "Return True if self.sort_key < other.sort_key"},
+    {.ml_name = "__gt__",
+     .ml_meth = (PyCFunction)(void*)NodeBase___gt__,
+     .ml_flags = METH_O,
+     .ml_doc = "Return True if self.sort_key > other.sort_key"},
+    {.ml_name = "__ge__",
+     .ml_meth = (PyCFunction)(void*)NodeBase___ge__,
+     .ml_flags = METH_O,
+     .ml_doc = "Return True if self.sort_key >= other.sort_key"},
+    {.ml_name = "__le__",
+     .ml_meth = (PyCFunction)(void*)NodeBase___le__,
+     .ml_flags = METH_O,
+     .ml_doc = "Return True if self.sort_key <= other.sort_key"},
+    {.ml_name = nullptr,
+     .ml_meth = nullptr,
+     .ml_flags = 0,
+     .ml_doc = nullptr} // Sentinel
 };
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-static PyGetSetDef NodeBase_getset[] = {
-    {"_sort_key", // attribute name in Python
-     (getter)NodeBase_get_sort_key, // C getter function
-     (setter)NodeBase_set_sort_key, // C setter function
-     (char*)"The sort key as a tuple of ints", // docstring
-     nullptr},
-    {nullptr, nullptr, nullptr, nullptr, nullptr} // Sentinel
+PyGetSetDef NodeBase_getset[] = {
+    {.name = "_sort_key", // attribute name in Python
+     .get = (getter)NodeBase_get_sort_key, // C getter function
+     .set = (setter)NodeBase_set_sort_key, // C setter function
+     .doc = (char*)"The sort key as a tuple of ints", // docstring
+     .closure = nullptr},
+    {.name = nullptr,
+     .get = nullptr,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr} // Sentinel
 };
 
 PyTypeObject NodeBaseType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C._NodeBase", /* tp_name */
-    sizeof(NodeBase), /* tp_basicsize */
-    0, /* tp_itemsize */
-    NodeBase_dealloc, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE |
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C._NodeBase", /* tp_name */
+    .tp_basicsize = sizeof(NodeBase), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = NodeBase_dealloc, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE |
         Py_TPFLAGS_HAVE_GC, /* tp_flags */
-    nullptr, /* tp_doc */
-    (traverseproc)NodeBase_traverse, /* tp_traverse */
-    (inquiry)NodeBase_clear, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    NodeBase_methods, /* tp_methods */
-    NodeBase_members, /* tp_members */
-    NodeBase_getset, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    (initproc)NodeBase_init_fn, /* tp_init */
-    nullptr, /* tp_alloc */
-    NodeBase_new, /* tp_new */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = (traverseproc)NodeBase_traverse, /* tp_traverse */
+    .tp_clear = (inquiry)NodeBase_clear, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = NodeBase_methods, /* tp_methods */
+    .tp_members = NodeBase_members, /* tp_members */
+    .tp_getset = NodeBase_getset, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = (initproc)NodeBase_init_fn, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = NodeBase_new, /* tp_new */
 };
 
 } // namespace
@@ -739,44 +795,44 @@ static void NodeIter_dealloc(PyObject* self) {
 }
 
 static PyTypeObject NodeIterType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C._NodeIter", /* tp_name */
-    sizeof(NodeIter), /* tp_basicsize */
-    0, /* tp_itemsize */
-    (destructor)NodeIter_dealloc, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC, /* tp_flags */
-    nullptr, /* tp_doc */
-    (traverseproc)NodeIter_traverse, /* tp_traverse */
-    (inquiry)NodeIter_clear, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    PyObject_SelfIter, /* tp_iter */
-    NodeIter_iternext, /* tp_iternext */
-    nullptr, /* tp_methods */
-    nullptr, /* tp_members */
-    nullptr, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    (initproc)NodeIter_init_fn, /* tp_init */
-    nullptr, /* tp_alloc */
-    NodeIter_new, /* tp_new */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C._NodeIter", /* tp_name */
+    .tp_basicsize = sizeof(NodeIter), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = (destructor)NodeIter_dealloc, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = (traverseproc)NodeIter_traverse, /* tp_traverse */
+    .tp_clear = (inquiry)NodeIter_clear, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = PyObject_SelfIter, /* tp_iter */
+    .tp_iternext = NodeIter_iternext, /* tp_iternext */
+    .tp_methods = nullptr, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = nullptr, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = (initproc)NodeIter_init_fn, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = NodeIter_new, /* tp_new */
 };
 
 bool NodeIter_init(PyObject* module) {
@@ -833,15 +889,20 @@ static PyObject* py_map_arg(
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
 static PyMethodDef extra_methods[] = {
-    {"_fx_map_aggregate",
-     (PyCFunction)(void*)py_map_aggregate,
-     METH_FASTCALL,
-     "Recursively apply a function to every element in an aggregate object."},
-    {"_fx_map_arg",
-     (PyCFunction)(void*)py_map_arg,
-     METH_FASTCALL,
-     "Recursively apply a function to every Node in an aggregate object."},
-    {nullptr, nullptr, 0, nullptr} // Sentinel
+    {.ml_name = "_fx_map_aggregate",
+     .ml_meth = (PyCFunction)(void*)py_map_aggregate,
+     .ml_flags = METH_FASTCALL,
+     .ml_doc =
+         "Recursively apply a function to every element in an aggregate object."},
+    {.ml_name = "_fx_map_arg",
+     .ml_meth = (PyCFunction)(void*)py_map_arg,
+     .ml_flags = METH_FASTCALL,
+     .ml_doc =
+         "Recursively apply a function to every Node in an aggregate object."},
+    {.ml_name = nullptr,
+     .ml_meth = nullptr,
+     .ml_flags = 0,
+     .ml_doc = nullptr} // Sentinel
 };
 
 bool NodeBase_init(PyObject* module) {

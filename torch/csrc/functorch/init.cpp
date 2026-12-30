@@ -559,10 +559,10 @@ static PyObject* unwrapDeadWrappers(PyObject* _unused, PyObject* args) {
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
 static PyMethodDef unwrapDeadWrappersDef = {
-    "unwrap_dead_wrappers",
-    unwrapDeadWrappers,
-    METH_O,
-    nullptr};
+    .ml_name = "unwrap_dead_wrappers",
+    .ml_meth = unwrapDeadWrappers,
+    .ml_flags = METH_O,
+    .ml_doc = nullptr};
 
 // Raw C functions rather than pybind11 bindings: torch.compile calls these on
 // every compiled call, where pybind11's dispatch costs more than the work.
@@ -698,15 +698,18 @@ void initFuncTorchBindings(PyObject* module) {
     return result;
   });
   static auto dynamic_layer_stack_methods = std::to_array<PyMethodDef>({
-      {"get_dynamic_layer_stack_depth",
-       get_dynamic_layer_stack_depth_py,
-       METH_NOARGS,
-       nullptr},
-      {"pop_dynamic_layer_stack_and_undo_to_depth",
-       pop_dynamic_layer_stack_and_undo_to_depth_py,
-       METH_O,
-       nullptr},
-      {nullptr, nullptr, 0, nullptr},
+      {.ml_name = "get_dynamic_layer_stack_depth",
+       .ml_meth = get_dynamic_layer_stack_depth_py,
+       .ml_flags = METH_NOARGS,
+       .ml_doc = nullptr},
+      {.ml_name = "pop_dynamic_layer_stack_and_undo_to_depth",
+       .ml_meth = pop_dynamic_layer_stack_and_undo_to_depth_py,
+       .ml_flags = METH_O,
+       .ml_doc = nullptr},
+      {.ml_name = nullptr,
+       .ml_meth = nullptr,
+       .ml_flags = 0,
+       .ml_doc = nullptr},
   });
   TORCH_CHECK(
       PyModule_AddFunctions(m.ptr(), dynamic_layer_stack_methods.data()) == 0,

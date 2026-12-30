@@ -238,30 +238,30 @@ TLSConfig tlsConfig(const TCPStoreOptions& opts) {
       opts.tlsPskFile || opts.tlsPeerCertOid || opts.tlsPeerCertValue ||
       opts.tlsPeerCertPrefix) {
     config = {
-        value(opts.tlsCert, "tls_cert"),
-        value(opts.tlsKey, "tls_key"),
-        value(opts.tlsCa, "tls_ca"),
-        value(opts.tlsPsk, "tls_psk")};
+        .cert = value(opts.tlsCert, "tls_cert"),
+        .key = value(opts.tlsKey, "tls_key"),
+        .ca = value(opts.tlsCa, "tls_ca"),
+        .psk = value(opts.tlsPsk, "tls_psk")};
     pskFile = value(opts.tlsPskFile, "tls_psk_file");
     config.peerCert = {
-        value(opts.tlsPeerCertOid, "tls_peer_cert_oid"),
-        value(opts.tlsPeerCertValue, "tls_peer_cert_value"),
-        value(opts.tlsPeerCertPrefix, "tls_peer_cert_prefix")};
+        .oid = value(opts.tlsPeerCertOid, "tls_peer_cert_oid"),
+        .value = value(opts.tlsPeerCertValue, "tls_peer_cert_value"),
+        .prefix = value(opts.tlsPeerCertPrefix, "tls_peer_cert_prefix")};
   } else {
     auto env = [&](const char* name) {
       return value(c10::utils::get_env(name), name);
     };
     config = {
-        env("TORCH_TCPSTORE_TLS_CERT"),
-        env("TORCH_TCPSTORE_TLS_KEY"),
-        env("TORCH_TCPSTORE_TLS_CA"),
-        env("TORCH_TCPSTORE_TLS_PSK"),
-        /*fromEnv=*/true};
+        .cert = env("TORCH_TCPSTORE_TLS_CERT"),
+        .key = env("TORCH_TCPSTORE_TLS_KEY"),
+        .ca = env("TORCH_TCPSTORE_TLS_CA"),
+        .psk = env("TORCH_TCPSTORE_TLS_PSK"),
+        /*fromEnv=*/.fromEnv = true};
     pskFile = env("TORCH_TCPSTORE_TLS_PSK_FILE");
     config.peerCert = {
-        env("TORCH_TCPSTORE_TLS_PEER_CERT_OID"),
-        env("TORCH_TCPSTORE_TLS_PEER_CERT_VALUE"),
-        env("TORCH_TCPSTORE_TLS_PEER_CERT_PREFIX")};
+        .oid = env("TORCH_TCPSTORE_TLS_PEER_CERT_OID"),
+        .value = env("TORCH_TCPSTORE_TLS_PEER_CERT_VALUE"),
+        .prefix = env("TORCH_TCPSTORE_TLS_PEER_CERT_PREFIX")};
   }
   if (!config.peerCert.oid.empty() || !config.peerCert.value.empty() ||
       !config.peerCert.prefix.empty()) {
@@ -571,6 +571,7 @@ bool TLSContext::verifyPeerCertificate(void* cert) const {
   return identity && *identity == peerCertValue_;
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 TLSContext::~TLSContext() {
   openssl().ASN1_OBJECT_free(peerCertOid_);
   openssl().SSL_CTX_free(ctx_);
@@ -597,6 +598,7 @@ TLSSession::TLSSession(std::shared_ptr<TLSContext> ctx) : ctx_{std::move(ctx)} {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 TLSSession::~TLSSession() {
   openssl().SSL_free(ssl_);
 }

@@ -21,8 +21,8 @@ namespace torch {
 // to_free_frames_mutex because ::gather is called outside of the device lock.
 
 namespace {
-static std::mutex to_free_frames_mutex;
-static std::vector<CapturedTraceback::PyFrame> to_free_frames;
+std::mutex to_free_frames_mutex;
+std::vector<CapturedTraceback::PyFrame> to_free_frames;
 struct PythonTraceback : public CapturedTraceback::Python {
   bool canGather() override {
     // Check if it's safe to gather Python frames from the current thread.
@@ -54,8 +54,8 @@ struct PythonTraceback : public CapturedTraceback::Python {
     PyFrameObject* f = PyEval_GetFrame();
     Py_XINCREF(f);
     while (f) {
-      frames.emplace_back(
-          CapturedTraceback::PyFrame{PyFrame_GetCode(f), PyFrame_GetLasti(f)});
+      frames.emplace_back(CapturedTraceback::PyFrame{
+          .code = PyFrame_GetCode(f), .lasti = PyFrame_GetLasti(f)});
       auto f_back = PyFrame_GetBack(f);
       Py_XDECREF(f);
       f = f_back;
@@ -108,9 +108,9 @@ struct PythonTraceback : public CapturedTraceback::Python {
       result.tracebacks.emplace_back();
       result.tracebacks.back().push_back(result.all_frames.size());
       result.all_frames.emplace_back(unwind::Frame{
-          py::cast<std::string>(filename),
-          py::cast<std::string>(funcname),
-          (uint64_t)lineno});
+          .filename = py::cast<std::string>(filename),
+          .funcname = py::cast<std::string>(funcname),
+          .lineno = (uint64_t)lineno});
       // find all the additional frames associated with inductor generated
       // code
       if (stack_frames_for_code.ptr()) {
@@ -119,9 +119,9 @@ struct PythonTraceback : public CapturedTraceback::Python {
           for (py::handle h : extra) {
             result.tracebacks.back().push_back(result.all_frames.size());
             result.all_frames.emplace_back(unwind::Frame{
-                py::cast<std::string>(h[filename_s]),
-                py::cast<std::string>(h[name_s]),
-                py::cast<uint64_t>(h[line_s])});
+                .filename = py::cast<std::string>(h[filename_s]),
+                .funcname = py::cast<std::string>(h[name_s]),
+                .lineno = py::cast<uint64_t>(h[line_s])});
           }
         }
       }

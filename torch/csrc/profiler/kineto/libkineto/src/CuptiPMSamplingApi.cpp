@@ -158,14 +158,14 @@ void CuptiPMSamplingApi::ensureConfigured() const {
 
 void CuptiPMSamplingApi::configureCupti() {
   CUpti_Profiler_Initialize_Params params{
-      CUpti_Profiler_Initialize_Params_STRUCT_SIZE};
+      .structSize = CUpti_Profiler_Initialize_Params_STRUCT_SIZE};
   CUPTI_CALL_THROW(cuptiProfilerInitialize(&params));
   profilerInitialized_ = true;
 
   // CUpti_Device_GetChipName_Params stores device info used in other CUPTI
   // calls.
   CUpti_Device_GetChipName_Params chip{
-      CUpti_Device_GetChipName_Params_STRUCT_SIZE};
+      .structSize = CUpti_Device_GetChipName_Params_STRUCT_SIZE};
   chip.deviceIndex = static_cast<size_t>(config_.deviceId);
   CUPTI_CALL_THROW(cuptiDeviceGetChipName(&chip));
   if (chip.pChipName == nullptr) {
@@ -241,7 +241,7 @@ void CuptiPMSamplingApi::configureCupti() {
   // counterAvailabilityImage. Then the second call populates
   // counterAvailabilityImage.
   CUpti_PmSampling_GetCounterAvailability_Params availability{
-      CUpti_PmSampling_GetCounterAvailability_Params_STRUCT_SIZE};
+      .structSize = CUpti_PmSampling_GetCounterAvailability_Params_STRUCT_SIZE};
   availability.deviceIndex = static_cast<size_t>(config_.deviceId);
   CUPTI_CALL_THROW(cuptiPmSamplingGetCounterAvailability(&availability));
 
@@ -256,7 +256,7 @@ void CuptiPMSamplingApi::configureCupti() {
   // hostObject_ to convert raw hardware counters into the requested metric
   // values using chip-specific formulas.
   CUpti_Profiler_Host_Initialize_Params host{
-      CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
+      .structSize = CUpti_Profiler_Host_Initialize_Params_STRUCT_SIZE};
   host.profilerType = CUPTI_PROFILER_TYPE_PM_SAMPLING;
   host.pChipName = chip.pChipName;
   host.pCounterAvailabilityImage = counterAvailabilityImage.data();
@@ -266,7 +266,7 @@ void CuptiPMSamplingApi::configureCupti() {
   // Translating the requested metric strings and passing them to CUPTI.
   // This updates hostObject_ with the high-level metric names inplace.
   CUpti_Profiler_Host_ConfigAddMetrics_Params addMetrics{
-      CUpti_Profiler_Host_ConfigAddMetrics_Params_STRUCT_SIZE};
+      .structSize = CUpti_Profiler_Host_ConfigAddMetrics_Params_STRUCT_SIZE};
   addMetrics.pHostObject = hostObject_;
   addMetrics.ppMetricNames = metricNamePtrs_.data();
   addMetrics.numMetrics = metricNamePtrs_.size();
@@ -276,13 +276,13 @@ void CuptiPMSamplingApi::configureCupti() {
   // the raw (low-level) counters the sampler needs to collect for the requested
   // metrics and how to schedule them.
   CUpti_Profiler_Host_GetConfigImageSize_Params size{
-      CUpti_Profiler_Host_GetConfigImageSize_Params_STRUCT_SIZE};
+      .structSize = CUpti_Profiler_Host_GetConfigImageSize_Params_STRUCT_SIZE};
   size.pHostObject = hostObject_;
   CUPTI_CALL_THROW(cuptiProfilerHostGetConfigImageSize(&size));
 
   configImage_.resize(size.configImageSize);
   CUpti_Profiler_Host_GetConfigImage_Params image{
-      CUpti_Profiler_Host_GetConfigImage_Params_STRUCT_SIZE};
+      .structSize = CUpti_Profiler_Host_GetConfigImage_Params_STRUCT_SIZE};
   image.pHostObject = hostObject_;
   image.configImageSize = configImage_.size();
   image.pConfigImage = configImage_.data();
@@ -292,7 +292,7 @@ void CuptiPMSamplingApi::configureCupti() {
   // We do not want to make multiple passes, so reject the config if this is the
   // case.
   CUpti_Profiler_Host_GetNumOfPasses_Params passes{
-      CUpti_Profiler_Host_GetNumOfPasses_Params_STRUCT_SIZE};
+      .structSize = CUpti_Profiler_Host_GetNumOfPasses_Params_STRUCT_SIZE};
   passes.configImageSize = configImage_.size();
   passes.pConfigImage = configImage_.data();
   CUPTI_CALL_THROW(cuptiProfilerHostGetNumOfPasses(&passes));
@@ -305,13 +305,13 @@ void CuptiPMSamplingApi::configureCupti() {
 
   // Enabling PM sampling and setting the config
   CUpti_PmSampling_Enable_Params enable{
-      CUpti_PmSampling_Enable_Params_STRUCT_SIZE};
+      .structSize = CUpti_PmSampling_Enable_Params_STRUCT_SIZE};
   enable.deviceIndex = static_cast<size_t>(config_.deviceId);
   CUPTI_CALL_THROW(cuptiPmSamplingEnable(&enable));
   samplingObject_ = enable.pPmSamplingObject;
 
   CUpti_PmSampling_SetConfig_Params setConfig{
-      CUpti_PmSampling_SetConfig_Params_STRUCT_SIZE};
+      .structSize = CUpti_PmSampling_SetConfig_Params_STRUCT_SIZE};
   setConfig.pPmSamplingObject = samplingObject_;
   setConfig.configSize = configImage_.size();
   setConfig.pConfig = configImage_.data();
@@ -325,7 +325,7 @@ void CuptiPMSamplingApi::configureCupti() {
   // Size the counter data image to hold the requested lookback window. CUPTI
   // 12.x requires SetConfig to run before GetCounterDataSize.
   CUpti_PmSampling_GetCounterDataSize_Params counterDataSize{
-      CUpti_PmSampling_GetCounterDataSize_Params_STRUCT_SIZE};
+      .structSize = CUpti_PmSampling_GetCounterDataSize_Params_STRUCT_SIZE};
   counterDataSize.pPmSamplingObject = samplingObject_;
   counterDataSize.pMetricNames = metricNamePtrs_.data();
   counterDataSize.numMetrics = metricNamePtrs_.size();
@@ -348,7 +348,8 @@ void CuptiPMSamplingApi::configureCupti() {
 
 void CuptiPMSamplingApi::resetImage() {
   CUpti_PmSampling_CounterDataImage_Initialize_Params params{
-      CUpti_PmSampling_CounterDataImage_Initialize_Params_STRUCT_SIZE};
+      .structSize =
+          CUpti_PmSampling_CounterDataImage_Initialize_Params_STRUCT_SIZE};
   params.pPmSamplingObject = samplingObject_;
   params.counterDataSize = counterDataImage_.size();
   params.pCounterData = counterDataImage_.data();
@@ -358,7 +359,7 @@ void CuptiPMSamplingApi::resetImage() {
 void CuptiPMSamplingApi::start() {
   ensureConfigured();
   CUpti_PmSampling_Start_Params params{
-      CUpti_PmSampling_Start_Params_STRUCT_SIZE};
+      .structSize = CUpti_PmSampling_Start_Params_STRUCT_SIZE};
   params.pPmSamplingObject = samplingObject_;
   CUPTI_CALL_THROW(cuptiPmSamplingStart(&params));
 }
@@ -367,7 +368,8 @@ CuptiPMSample CuptiPMSamplingApi::decodeSample(size_t sampleIndex) {
   // Decode a single CUPTI PM sample into CuptiPMSample via
   // cuptiProfilerHostEvaluateToGpuValues.
   CUpti_PmSampling_CounterData_GetSampleInfo_Params info{
-      CUpti_PmSampling_CounterData_GetSampleInfo_Params_STRUCT_SIZE};
+      .structSize =
+          CUpti_PmSampling_CounterData_GetSampleInfo_Params_STRUCT_SIZE};
   info.pPmSamplingObject = samplingObject_;
   info.pCounterDataImage = counterDataImage_.data();
   info.counterDataImageSize = counterDataImage_.size();
@@ -375,11 +377,11 @@ CuptiPMSample CuptiPMSamplingApi::decodeSample(size_t sampleIndex) {
   CUPTI_CALL_THROW(cuptiPmSamplingCounterDataGetSampleInfo(&info));
 
   CuptiPMSample sample{
-      info.startTimestamp,
-      info.endTimestamp,
-      std::vector<double>(metricNamePtrs_.size())};
+      .rawStartTimestamp = info.startTimestamp,
+      .rawEndTimestamp = info.endTimestamp,
+      .values = std::vector<double>(metricNamePtrs_.size())};
   CUpti_Profiler_Host_EvaluateToGpuValues_Params evaluate{
-      CUpti_Profiler_Host_EvaluateToGpuValues_Params_STRUCT_SIZE};
+      .structSize = CUpti_Profiler_Host_EvaluateToGpuValues_Params_STRUCT_SIZE};
   evaluate.pHostObject = hostObject_;
   evaluate.pCounterDataImage = counterDataImage_.data();
   evaluate.counterDataImageSize = counterDataImage_.size();
@@ -396,7 +398,7 @@ bool CuptiPMSamplingApi::decode(std::vector<CuptiPMSample>& samples) {
   // Fetch the next result from CUPTI. Decodes the collected counters
   // inline into the counterDataImage_.
   CUpti_PmSampling_DecodeData_Params decode{
-      CUpti_PmSampling_DecodeData_Params_STRUCT_SIZE};
+      .structSize = CUpti_PmSampling_DecodeData_Params_STRUCT_SIZE};
   decode.pPmSamplingObject = samplingObject_;
   decode.pCounterDataImage = counterDataImage_.data();
   decode.counterDataImageSize = counterDataImage_.size();
@@ -425,7 +427,7 @@ bool CuptiPMSamplingApi::decode(std::vector<CuptiPMSample>& samples) {
   }
 
   CUpti_PmSampling_GetCounterDataInfo_Params info{
-      CUpti_PmSampling_GetCounterDataInfo_Params_STRUCT_SIZE};
+      .structSize = CUpti_PmSampling_GetCounterDataInfo_Params_STRUCT_SIZE};
   info.pCounterDataImage = counterDataImage_.data();
   info.counterDataImageSize = counterDataImage_.size();
   CUPTI_CALL_THROW(cuptiPmSamplingGetCounterDataInfo(&info));
@@ -442,18 +444,20 @@ bool CuptiPMSamplingApi::decode(std::vector<CuptiPMSample>& samples) {
 
 void CuptiPMSamplingApi::stop() {
   ensureConfigured();
-  CUpti_PmSampling_Stop_Params params{CUpti_PmSampling_Stop_Params_STRUCT_SIZE};
+  CUpti_PmSampling_Stop_Params params{
+      .structSize = CUpti_PmSampling_Stop_Params_STRUCT_SIZE};
   params.pPmSamplingObject = samplingObject_;
   CUPTI_CALL_THROW(cuptiPmSamplingStop(&params));
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 void CuptiPMSamplingApi::disable() noexcept {
   // When releasing resources, stop at the first failure to avoid
   // a partially torn-down configuration and preserve the remaining
   // state for a later disable() retry.
   if (samplingObject_ != nullptr) {
     CUpti_PmSampling_Disable_Params params{
-        CUpti_PmSampling_Disable_Params_STRUCT_SIZE};
+        .structSize = CUpti_PmSampling_Disable_Params_STRUCT_SIZE};
     params.pPmSamplingObject = samplingObject_;
     if (CUPTI_CALL(cuptiPmSamplingDisable(&params)) != CUPTI_SUCCESS) {
       return;
@@ -462,7 +466,7 @@ void CuptiPMSamplingApi::disable() noexcept {
   }
   if (hostObject_ != nullptr) {
     CUpti_Profiler_Host_Deinitialize_Params params{
-        CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
+        .structSize = CUpti_Profiler_Host_Deinitialize_Params_STRUCT_SIZE};
     params.pHostObject = hostObject_;
     if (CUPTI_CALL(cuptiProfilerHostDeinitialize(&params)) != CUPTI_SUCCESS) {
       return;
@@ -471,7 +475,7 @@ void CuptiPMSamplingApi::disable() noexcept {
   }
   if (profilerInitialized_) {
     CUpti_Profiler_DeInitialize_Params params{
-        CUpti_Profiler_DeInitialize_Params_STRUCT_SIZE};
+        .structSize = CUpti_Profiler_DeInitialize_Params_STRUCT_SIZE};
     if (CUPTI_CALL(cuptiProfilerDeInitialize(&params)) != CUPTI_SUCCESS) {
       return;
     }

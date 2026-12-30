@@ -19,8 +19,8 @@ namespace {
 
 std::unique_ptr<ChannelRegistration> makeCudaIpcChannel() {
   auto context = tensorpipe::channel::cuda_ipc::create();
-  return std::make_unique<ChannelRegistration>(
-      ChannelRegistration{std::move(context), kCudaIpcChannelPriority});
+  return std::make_unique<ChannelRegistration>(ChannelRegistration{
+      .channel = std::move(context), .priority = kCudaIpcChannelPriority});
 }
 
 // The cuda_ipc channels use cudaMemcpy to transmit CUDA tensor across processes
@@ -32,8 +32,8 @@ C10_REGISTER_CREATOR(TensorPipeChannelRegistry, cuda_ipc, makeCudaIpcChannel)
 
 std::unique_ptr<ChannelRegistration> makeCudaGdrChannel() {
   auto context = tensorpipe::channel::cuda_gdr::create();
-  return std::make_unique<ChannelRegistration>(
-      ChannelRegistration{std::move(context), kCudaGdrChannelPriority});
+  return std::make_unique<ChannelRegistration>(ChannelRegistration{
+      .channel = std::move(context), .priority = kCudaGdrChannelPriority});
 }
 
 // The cuda_gdr channel sends CUDA memory over InfiniBand using GPUDirect RDMA.
@@ -50,8 +50,8 @@ C10_REGISTER_CREATOR(TensorPipeChannelRegistry, cuda_gdr, makeCudaGdrChannel)
 
 std::unique_ptr<ChannelRegistration> makeCudaXthChannel() {
   auto context = tensorpipe::channel::cuda_xth::create();
-  return std::make_unique<ChannelRegistration>(
-      ChannelRegistration{std::move(context), kCudaXthChannelPriority});
+  return std::make_unique<ChannelRegistration>(ChannelRegistration{
+      .channel = std::move(context), .priority = kCudaXthChannelPriority});
 }
 
 // The cuda_xth channel supports same-process GPU-to-GPU comm
@@ -60,8 +60,8 @@ C10_REGISTER_CREATOR(TensorPipeChannelRegistry, cuda_xth, makeCudaXthChannel)
 std::unique_ptr<ChannelRegistration> makeCudaBasicChannel() {
   auto context = tensorpipe::channel::cuda_basic::create(
       tensorpipe::channel::basic::create());
-  return std::make_unique<ChannelRegistration>(
-      ChannelRegistration{std::move(context), kCudaBasicChannelPriority});
+  return std::make_unique<ChannelRegistration>(ChannelRegistration{
+      .channel = std::move(context), .priority = kCudaBasicChannelPriority});
 }
 
 // The cuda_basic is the fallback channel for GPU-to-GPU comm

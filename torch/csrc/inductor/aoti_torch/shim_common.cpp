@@ -68,7 +68,7 @@
 using namespace torch::aot_inductor;
 
 namespace {
-static c10::Device c10_device(int32_t device_type, int32_t device_index) {
+c10::Device c10_device(int32_t device_type, int32_t device_index) {
   if (device_type == aoti_torch_device_type_cpu()) {
     return c10::Device(static_cast<c10::DeviceType>(device_type));
   } else {
@@ -1433,8 +1433,11 @@ void aoti_torch_warn(
     const char* file,
     uint32_t line,
     const char* msg) {
-  ::c10::warn(
-      ::c10::Warning(::c10::UserWarning(), {func, file, line}, msg, false));
+  ::c10::warn(::c10::Warning(
+      ::c10::UserWarning(),
+      {.function = func, .file = file, .line = line},
+      msg,
+      false));
 }
 
 AOTITorchError aoti_torch__alloc_from_pool(

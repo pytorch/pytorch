@@ -191,7 +191,9 @@ std::unique_ptr<TransportRegistration> makeUvTransport() {
   auto context = tensorpipe::transport::uv::create();
   std::string address = TensorPipeAgent::guessAddress();
   return std::make_unique<TransportRegistration>(TransportRegistration{
-      std::move(context), kUvTransportPriority, std::move(address)});
+      .transport = std::move(context),
+      .priority = kUvTransportPriority,
+      .address = std::move(address)});
 }
 
 // The UV transport is implemented using standard TCP connections. It leverages
@@ -202,8 +204,10 @@ C10_REGISTER_CREATOR(TensorPipeTransportRegistry, uv, makeUvTransport)
 
 std::unique_ptr<TransportRegistration> makeShmTransport() {
   auto context = tensorpipe::transport::shm::create();
-  return std::make_unique<TransportRegistration>(
-      TransportRegistration{std::move(context), kShmTransportPriority, ""});
+  return std::make_unique<TransportRegistration>(TransportRegistration{
+      .transport = std::move(context),
+      .priority = kShmTransportPriority,
+      .address = ""});
 }
 
 // The SHM implements connections using ringbuffers residing in anonymous shared
@@ -220,7 +224,9 @@ std::unique_ptr<TransportRegistration> makeIbvTransport() {
   auto context = tensorpipe::transport::ibv::create();
   std::string address = TensorPipeAgent::guessAddress();
   return std::make_unique<TransportRegistration>(TransportRegistration{
-      std::move(context), kIbvTransportPriority, std::move(address)});
+      .transport = std::move(context),
+      .priority = kIbvTransportPriority,
+      .address = std::move(address)});
 }
 
 // The IBV transport sends data across using an InfiniBand queue pair, locally
@@ -234,8 +240,8 @@ C10_REGISTER_CREATOR(TensorPipeTransportRegistry, ibv, makeIbvTransport)
 
 std::unique_ptr<ChannelRegistration> makeBasicChannel() {
   auto context = tensorpipe::channel::basic::create();
-  return std::make_unique<ChannelRegistration>(
-      ChannelRegistration{std::move(context), kBasicChannelPriority});
+  return std::make_unique<ChannelRegistration>(ChannelRegistration{
+      .channel = std::move(context), .priority = kBasicChannelPriority});
 }
 
 // The basic channel is just a straightforward adapter wrapper that allows any
@@ -246,8 +252,8 @@ C10_REGISTER_CREATOR(TensorPipeChannelRegistry, basic, makeBasicChannel)
 
 std::unique_ptr<ChannelRegistration> makeCmaChannel() {
   auto context = tensorpipe::channel::cma::create();
-  return std::make_unique<ChannelRegistration>(
-      ChannelRegistration{std::move(context), kCmaChannelPriority});
+  return std::make_unique<ChannelRegistration>(ChannelRegistration{
+      .channel = std::move(context), .priority = kCmaChannelPriority});
 }
 
 // The CMA channel uses the Linux cross-memory attach syscalls (process_vm_readv
@@ -259,7 +265,7 @@ C10_REGISTER_CREATOR(TensorPipeChannelRegistry, cma, makeCmaChannel)
 
 #endif // TENSORPIPE_HAS_CMA_CHANNEL
 
-constexpr static int kNumUvThreads = 16;
+constexpr int kNumUvThreads = 16;
 
 std::unique_ptr<ChannelRegistration> makeMultiplexedUvChannel() {
   std::vector<std::shared_ptr<tensorpipe::transport::Context>> contexts;
@@ -274,8 +280,9 @@ std::unique_ptr<ChannelRegistration> makeMultiplexedUvChannel() {
   }
   auto context = tensorpipe::channel::mpt::create(
       std::move(contexts), std::move(listeners));
-  return std::make_unique<ChannelRegistration>(
-      ChannelRegistration{std::move(context), kMultiplexedUvChannelPriority});
+  return std::make_unique<ChannelRegistration>(ChannelRegistration{
+      .channel = std::move(context),
+      .priority = kMultiplexedUvChannelPriority});
 }
 
 // The multiplexed UV channel encapsulates multiple UV transports (each with its
@@ -1247,11 +1254,8 @@ void TensorPipeAgent::updateGroupMembership(
         nodeAddrData.size());
     workerNameToURL_.insert({name, nodeAddrStr});
 
-    for (const auto& it : reverseDeviceMaps) {
-      if (reverseDeviceMaps_.find(it.first) == reverseDeviceMaps_.end()) {
-        reverseDeviceMaps_[it.first] = it.second;
-      }
-    }
+    reverseDeviceMaps_.insert(
+        reverseDeviceMaps.begin(), reverseDeviceMaps.end());
     // TODO: clean up mutex for devices_ usage
     // Add devices that have not been added yet
     for (const auto& it : devices) {
@@ -1313,8 +1317,9 @@ TensorPipeAgent::NetworkDataDict TensorPipeAgent::getNetworkData() {
 
 NetworkSourceInfo TensorPipeAgent::getNetworkSourceInfo() {
   NetworkSourceInfo info = {
-      RpcAgent::getWorkerInfo().id_,
-      nameToAddressStore_.get(RpcAgent::getWorkerInfo().name_)};
+      .srcRank = RpcAgent::getWorkerInfo().id_,
+      .srcMachineAddr =
+          nameToAddressStore_.get(RpcAgent::getWorkerInfo().name_)};
 
   return info;
 }

@@ -348,12 +348,12 @@ std::string MetricFnTime(double value) {
     int precision;
   };
   static constexpr auto time_parts = std::to_array<TimePart>(
-      {{"d", 86400.0 * 1e9, 2, 0},
-       {"h", 3600.0 * 1e9, 2, 0},
-       {"m", 60.0 * 1e9, 2, 0},
-       {"s", 1e9, 2, 0},
-       {"ms", 1e6, 3, 0},
-       {"us", 1e3, 7, 3}});
+      {{.suffix = "d", .scaler = 86400.0 * 1e9, .width = 2, .precision = 0},
+       {.suffix = "h", .scaler = 3600.0 * 1e9, .width = 2, .precision = 0},
+       {.suffix = "m", .scaler = 60.0 * 1e9, .width = 2, .precision = 0},
+       {.suffix = "s", .scaler = 1e9, .width = 2, .precision = 0},
+       {.suffix = "ms", .scaler = 1e6, .width = 3, .precision = 0},
+       {.suffix = "us", .scaler = 1e3, .width = 7, .precision = 3}});
   int count = 0;
   std::string str;
   for (const TimePart& part : time_parts) {

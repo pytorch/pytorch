@@ -141,12 +141,12 @@ std::tuple<tensorpipe::Message, TensorpipeWriteBuffers> tensorpipeSerialize(
   buffers.id = std::make_unique<int64_t>(rpcMessage->id());
   // kTpMessageTypeIdx = 0
   // NOLINTNEXTLINE(modernize-use-emplace)
-  tpMessage.payloads.push_back(
-      tensorpipe::Message::Payload{buffers.type.get(), sizeof(MessageType)});
+  tpMessage.payloads.push_back(tensorpipe::Message::Payload{
+      .data = buffers.type.get(), .length = sizeof(MessageType)});
   // kTpMessageIdIdx = 1
   // NOLINTNEXTLINE(modernize-use-emplace)
-  tpMessage.payloads.push_back(
-      tensorpipe::Message::Payload{buffers.id.get(), sizeof(int64_t)});
+  tpMessage.payloads.push_back(tensorpipe::Message::Payload{
+      .data = buffers.id.get(), .length = sizeof(int64_t)});
 
   // Payload
   buffers.payload = std::move(rpcMessage->payload());
@@ -155,8 +155,8 @@ std::tuple<tensorpipe::Message, TensorpipeWriteBuffers> tensorpipeSerialize(
   char* payloadPtr = buffers.payload.data();
   // kTpMessagePayloadIdx = 2
   // NOLINTNEXTLINE(modernize-use-emplace)
-  tpMessage.payloads.push_back(
-      tensorpipe::Message::Payload{payloadPtr, buffers.payload.size()});
+  tpMessage.payloads.push_back(tensorpipe::Message::Payload{
+      .data = payloadPtr, .length = buffers.payload.size()});
 
   {
     // The function below might allocate new tensors if there are Tensor views.
@@ -180,7 +180,7 @@ std::tuple<tensorpipe::Message, TensorpipeWriteBuffers> tensorpipeSerialize(
   // kTpMessagePickleIdx = 3
   // NOLINTNEXTLINE(modernize-use-emplace)
   tpMessage.payloads.push_back(tensorpipe::Message::Payload{
-      buffers.pickle.data(), buffers.pickle.size()});
+      .data = buffers.pickle.data(), .length = buffers.pickle.size()});
   const std::vector<torch::Tensor>& tensorDataVec = pickler.tensorData();
   tpMessage.tensors.reserve(tensorDataVec.size());
   for (const auto i : c10::irange(tensorDataVec.size())) {

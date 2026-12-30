@@ -63,7 +63,8 @@ struct LineNumberProgram {
       std::vector<Member> directory_members;
       directory_members.reserve(directory_entry_format_count);
       for (size_t i = 0; i < directory_entry_format_count; i++) {
-        directory_members.push_back({L.readULEB128(), L.readULEB128()});
+        directory_members.push_back(
+            {.content_type = L.readULEB128(), .form = L.readULEB128()});
       }
       uint64_t directories_count = L.readULEB128();
       for ([[maybe_unused]] const auto _ : c10::irange(directories_count)) {
@@ -88,7 +89,8 @@ struct LineNumberProgram {
       std::vector<Member> file_members;
       file_members.reserve(file_name_entry_format_count);
       for (size_t i = 0; i < file_name_entry_format_count; i++) {
-        file_members.push_back({L.readULEB128(), L.readULEB128()});
+        file_members.push_back(
+            {.content_type = L.readULEB128(), .form = L.readULEB128()});
       }
       auto files_count = L.readULEB128();
       for ([[maybe_unused]] const auto _ : c10::irange(files_count)) {

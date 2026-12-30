@@ -62,7 +62,7 @@ InternedStrings::InternedStrings()
     auto qual_name = qual_name_for_entry(entry);
     string_to_sym_[qual_name] = entry.sym;
     sym_to_info_[entry.sym] = {
-        entry.ns_sym, std::move(qual_name), entry.unqual_name};
+        .ns=entry.ns_sym, .qual_name=std::move(qual_name), .unqual_name=entry.unqual_name};
   }
 }
 
