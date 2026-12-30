@@ -1090,6 +1090,9 @@ _efficient_attention_backward(
   DISPATCH_TYPES(query, ([&]() {
                    dispatch_cutlassB<scalar_t>(launchKernel, computeCapability);
                  }));
+  if (!kernel_launched && !sdp::mem_eff_attention_built_for_cc(computeCapability)) {
+    at::cuda::detail::cutlass_arch_not_built("memory-efficient attention");
+  }
   TORCH_CHECK(kernel_launched, "cutlassB: no kernel found to launch!");
   AT_CUDA_CHECK(cudaGetLastError());
   if (nH != nHkv) {
