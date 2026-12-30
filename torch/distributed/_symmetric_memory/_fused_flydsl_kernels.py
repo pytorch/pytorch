@@ -1039,7 +1039,9 @@ def arg(t):
     return flyc.from_torch_tensor(t).mark_layout_dynamic()
 
 
-def gemm_param(m, n, k, b_t, group_m=CFG["group_m"], tile_m=CFG["tile_m"], *, fp8=False):
+def gemm_param(
+    m, n, k, b_t, group_m=CFG["group_m"], tile_m=CFG["tile_m"], *, fp8=False
+):
     if fp8 and (not b_t or k % 256 or m % 256 or n % 256):
         raise ValueError("row-wise FP8 needs full HTI tile pairs and column-major B")
     tile_k = 128 if fp8 else CFG["tile_k"]

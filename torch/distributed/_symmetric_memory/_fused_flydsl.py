@@ -190,7 +190,7 @@ def _aligned(t):
     return t if t.data_ptr() % 16 == 0 else t.clone(memory_format=torch.preserve_format)
 
 
-def _padded(k, n, world, *, ag, fp8):
+def _padded(k, n, world, *, ag, fp8) -> tuple[int, int]:
     """(K, N) of a call rounded up to what the kernels take: whole pairs of K tiles, 64 wide for BF16 and 128 for FP8
     (guarding half a pair in the FP8 K loop makes the kernel several times slower), and whole 256-column tiles, 1024
     columns for the TP 8 reduce-scatter (see _rs_fits). Unchanged if the padding would add too much work."""
