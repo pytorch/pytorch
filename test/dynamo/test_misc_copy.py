@@ -1,6 +1,5 @@
 # Owner(s): ["module: dynamo"]
 import collections
-import collections.abc
 import copy
 
 import torch
@@ -476,6 +475,9 @@ class CopyTests(torch._inductor.test_case.TestCase):
         correct = fn(x, config)
         result = torch.compile(fn, backend="eager", fullgraph=True)(x, config)
         self.assertEqual(result, correct)
+
+    # Reads of an instance __dict__ after an attribute write: these exercise the
+    # mapping view, not the setattr protocol (see test_tp_setattro.py for that).
 
     def test_copy_copy_reads_instance_dict(self):
         # copy.copy does dst.__dict__.update(src.__dict__), so it only sees x if
