@@ -489,6 +489,24 @@ class TestShapeVarCompile(TestCase):
 
     hw_classification = HardwareClassification.GENERIC
 
+    def test_int_var_negative_range(self):
+        """An IntVar with a negative range must accept negative inputs."""
+
+        def fn(x, n):
+            return x + n
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(
+            fn,
+            backend=counter,
+            fullgraph=True,
+            dynamic_shapes={"n": IntVar("offset", min=-100, max=100)},
+        )
+        x = torch.zeros(3)
+        self.assertEqual(compiled(x, -3), x - 3)
+        self.assertEqual(compiled(x, 5), x + 5)
+        self.assertEqual(counter.frame_count, 1)
+
     def test_static_int_spec_mismatch_raises(self):
         """If shapes_spec declares a scalar int as static=10, passing 42 should error."""
 
