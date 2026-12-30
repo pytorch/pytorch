@@ -4273,6 +4273,22 @@ class TestGuardsExpressions(TestCase):
         filename = guard.sloc.framework_loc.filename
         self.assertEqual(os.path.basename(filename), os.path.basename(__file__))
 
+    def test_bound_of_a_spec_variable_points_at_the_wiring_caller(self):
+        import os
+
+        from torch.fx.experimental.dynamic_spec import IntVar
+        from torch.fx.experimental.symbolic_shapes import _wire_spec_slot
+
+        shape_env = ShapeEnv()
+        size = shape_env.create_unbacked_symint()
+        _wire_spec_slot(IntVar("a", min=3), size)
+        # The bound comes from a torch._check inside the spec wiring, and is
+        # blamed on the frame that called it.
+        slocs = shape_env.var_to_range_sloc[size.node.expr]
+        self.assertEqual(shape_env.var_to_range[size.node.expr].lower, 3)
+        filename = slocs.lower.framework_loc.filename
+        self.assertEqual(os.path.basename(filename), os.path.basename(__file__))
+
     def test_guards_gt_lt(self):
         shape_env = ShapeEnv()
         s0 = create_symint(shape_env, 6)
