@@ -61,7 +61,7 @@ import torch.fx
 import torch.utils._pytree as pytree
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.utils import counters
-from torch._prims_common import canonicalize_dim, is_integer_dtype
+from torch._prims_common import canonicalize_dim
 from torch._subclasses.fake_tensor import (
     is_fake_tensor,
     maybe_clear_fake_constant,
@@ -2112,7 +2112,7 @@ def register_replacement(
                 if not isinstance(arg, torch.Tensor):
                     return arg
 
-                if grad and is_integer_dtype(arg.dtype):
+                if grad and not (arg.dtype.is_floating_point or arg.dtype.is_complex):
                     invalid_args = True
                     return arg
 
