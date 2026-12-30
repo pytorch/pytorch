@@ -18,6 +18,8 @@ try:
         test_dicts,
         test_exceptions,
         test_functions,
+        test_functions_math,
+        test_functions_partial,
         test_global,
         test_guards,
         test_hooks,
@@ -43,6 +45,8 @@ except ImportError:
     import test_dicts
     import test_exceptions
     import test_functions
+    import test_functions_math
+    import test_functions_partial
     import test_global
     import test_guards
     import test_hooks
@@ -96,6 +100,8 @@ tests = [
     test_exceptions.ExceptionTests,
     test_functions.FunctionTests,
     test_functions.DefaultsTests,
+    test_functions_math.FunctionMathTests,
+    test_functions_partial.FunctionPartialTests,
     test_global.TestGlobals,
     test_guards.GuardTests,
     test_hooks.HooksTests,
