@@ -148,9 +148,9 @@ inline py::object PyObject_FastGetAttrString(PyObject* obj, const char* name) {
 #endif
 }
 
-// PyObject_FastGetAttrString with the name already a Python string. Pass an
-// interned one: CPython's type attribute cache matches names by identity, so
-// a lookup that makes a new string object every call always misses it.
+// Same as PyObject_FastGetAttrString, for a name that is already a str. Pass
+// an interned name on hot paths: the type attribute cache keys on the name
+// object's identity.
 inline py::object PyObject_FastGetAttr(PyObject* obj, PyObject* name) {
   PyObject* res = nullptr;
   if (PyObject_GetOptionalAttr(obj, name, &res) == -1) {

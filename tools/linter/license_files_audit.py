@@ -27,7 +27,6 @@ LICENSE_GLOBS = (
     ":(icase,glob)LICENSE",
     ":(icase,glob)third_party/**/LICENSE*",
     ":(icase,glob)third_party/**/COPYING*",
-    ":(icase,glob)third_party/nccl_ep/ThirdPartyNotices.txt",
     ":(icase,glob)torch/csrc/profiler/kineto/**/LICENSE*",
     ":(icase,glob)torch/csrc/profiler/kineto/**/COPYING*",
     ":(icase,glob)aten/src/ATen/native/mkldnn/detail/LICENSE*",
@@ -49,11 +48,27 @@ def _skip_discovery_path(path: str) -> bool:
     return "/licenses/" in lowered or lowered.endswith("/licenses")
 
 
-def _load_license_audit_tables() -> tuple[frozenset[str], dict[str, str]]:
+def _load_license_audit_tables() -> tuple[
+    frozenset[str], dict[str, frozenset[str]], dict[str, str]
+]:
     raw = tomllib.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
     ex = raw.get("excluded")
     if not isinstance(ex, list) or not all(isinstance(x, str) for x in ex):
         raise ValueError(f"{_MANIFEST_PATH.name}: 'excluded' must be a list of strings")
+    build_installed: dict[str, frozenset[str]] = {}
+    for i, row in enumerate(raw.get("build_installed", [])):
+        module = row.get("module") if isinstance(row, dict) else None
+        paths = row.get("paths") if isinstance(row, dict) else None
+        if (
+            not isinstance(module, str)
+            or not isinstance(paths, list)
+            or not all(isinstance(p, str) for p in paths)
+        ):
+            raise ValueError(
+                f"{_MANIFEST_PATH.name}: build_installed[{i}] must have a string "
+                "'module' and a list of strings 'paths'"
+            )
+        build_installed[module] = frozenset(paths)
     rows = raw.get("spdx")
     if not isinstance(rows, list):
         raise ValueError(f"{_MANIFEST_PATH.name}: 'spdx' must be an array of tables")
@@ -71,7 +86,13 @@ def _load_license_audit_tables() -> tuple[frozenset[str], dict[str, str]]:
             )
         for path in paths:
             spdx[path] = expression
-    return frozenset(ex), spdx
+    return frozenset(ex), build_installed, spdx
+
+
+def load_build_installed() -> dict[str, frozenset[str]]:
+    """License paths CMake installs into .dist-info/licenses/, keyed by the module
+    that exists iff that feature was built."""
+    return _load_license_audit_tables()[1]
 
 
 def load_project(repo_root: Path) -> dict:
@@ -133,7 +154,7 @@ def audit_repo_license_files(repo_root: Path) -> tuple[list[str], str | None]:
         return ([f"Missing {pyproject}"], None)
 
     try:
-        excluded, spdx = _load_license_audit_tables()
+        excluded, build_installed_groups, spdx = _load_license_audit_tables()
     except (ValueError, tomllib.TOMLDecodeError, OSError) as e:
         return ([f"Could not load {_MANIFEST_PATH.name}: {e}"], None)
 
@@ -190,23 +211,31 @@ def audit_repo_license_files(repo_root: Path) -> tuple[list[str], str | None]:
             + ", ".join(missing)
         )
 
+    build_installed = frozenset().union(*build_installed_groups.values())
+    if bad := inc & build_installed:
+        err.append(
+            "license-files must not list paths that are in manifest build_installed list: "
+            + ", ".join(sorted(bad))
+        )
+
+    shipped = inc | build_installed
     spdx_keys = set(spdx)
-    if spdx_keys != inc:
-        if missing := sorted(inc - spdx_keys):
+    if spdx_keys != shipped:
+        if missing := sorted(shipped - spdx_keys):
             err.append(
                 f"{_MANIFEST_PATH.name} SPDX table missing paths for license-files entries: "
                 + ", ".join(missing)
             )
-        if extra := sorted(spdx_keys - inc):
+        if extra := sorted(spdx_keys - shipped):
             err.append(
-                f"{_MANIFEST_PATH.name} SPDX table has extra paths not in license-files: "
-                + ", ".join(extra)
+                f"{_MANIFEST_PATH.name} SPDX table has extra paths not in license-files "
+                "or build_installed: " + ", ".join(extra)
             )
 
     lic = project.get("license")
     if not isinstance(lic, str):
         err.append("[project].license must be a string.")
-    elif spdx_keys == inc:
+    elif spdx_keys == shipped:
         if lic != (exp := expected_project_license_expression(spdx)):
             err.append(
                 "[project].license does not match SPDX manifest (expected):\n"

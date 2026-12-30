@@ -38,8 +38,8 @@ if TYPE_CHECKING:
     from torch._guards import Source
     from torch._inductor.output_code import OutputCode
     from torch._inductor.utils import InputType
-    from torch._ops import OpOverload
     from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.types import IntLikeType
 
     from .descriptors import AOTInput, AOTOutput
@@ -132,6 +132,9 @@ class OutputAliasInfo:
     # Suppress the backward edge for an input or intermediate view created under no_grad
     # during an otherwise grad-enabled trace.
     replay_under_no_grad: bool = False
+    # Drop a view introduced by functionalization before autograd wraps this
+    # output, preserving the version counter of any saved tensors.
+    detach_in_forward: bool = False
 
 
 class MutationType(Enum):
@@ -697,6 +700,9 @@ class ViewAndMutationMeta:
         # of output_info that corresponds to an alias (either of an input or intermediate)
         self.aliased_out_indices = aliased_out_indices
         self.unsafe_view_out_indices = unsafe_view_out_indices
+        self.detach_in_forward_indices = [
+            i for i, m in enumerate(self.output_info) if m.detach_in_forward
+        ]
         self.num_outputs = len(self.output_info)
         self.num_outputs_non_aliased = len(
             [
@@ -1235,7 +1241,7 @@ class AOTConfig:
     fw_compiler: Callable[..., Any] | None
     bw_compiler: Callable[..., Any] | None
     partition_fn: Callable[..., Any] | None
-    decompositions: dict[OpOverload, Callable[..., Any]] | None
+    decompositions: _DecompositionTable | None
     num_params_buffers: int
     aot_id: int
     keep_inference_input_mutations: bool
