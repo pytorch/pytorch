@@ -370,16 +370,16 @@ jobs:
           path: ${{ runner.temp }}/artifacts/manywheel-py3_15t-cpu/*
       - name: Attest build provenance
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: ./.github/actions/attest-artifacts
         with:
-          subject-path: |
-            ${{ runner.temp }}/artifacts/manywheel-py3_11-cpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_12-cpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_13-cpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14-cpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14t-cpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15-cpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15t-cpu/*
+          artifacts: |
+            manywheel-py3_11-cpu ${{ runner.temp }}/artifacts/manywheel-py3_11-cpu
+            manywheel-py3_12-cpu ${{ runner.temp }}/artifacts/manywheel-py3_12-cpu
+            manywheel-py3_13-cpu ${{ runner.temp }}/artifacts/manywheel-py3_13-cpu
+            manywheel-py3_14-cpu ${{ runner.temp }}/artifacts/manywheel-py3_14-cpu
+            manywheel-py3_14t-cpu ${{ runner.temp }}/artifacts/manywheel-py3_14t-cpu
+            manywheel-py3_15-cpu ${{ runner.temp }}/artifacts/manywheel-py3_15-cpu
+            manywheel-py3_15t-cpu ${{ runner.temp }}/artifacts/manywheel-py3_15t-cpu
 
   manywheel-cuda-cu132-build:
     name: manywheel-cuda-cu132-build
@@ -470,16 +470,16 @@ jobs:
           path: ${{ runner.temp }}/artifacts/manywheel-py3_15t-cuda13_2/*
       - name: Attest build provenance
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: ./.github/actions/attest-artifacts
         with:
-          subject-path: |
-            ${{ runner.temp }}/artifacts/manywheel-py3_11-cuda13_2/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_12-cuda13_2/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_13-cuda13_2/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14-cuda13_2/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14t-cuda13_2/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15-cuda13_2/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15t-cuda13_2/*
+          artifacts: |
+            manywheel-py3_11-cuda13_2 ${{ runner.temp }}/artifacts/manywheel-py3_11-cuda13_2
+            manywheel-py3_12-cuda13_2 ${{ runner.temp }}/artifacts/manywheel-py3_12-cuda13_2
+            manywheel-py3_13-cuda13_2 ${{ runner.temp }}/artifacts/manywheel-py3_13-cuda13_2
+            manywheel-py3_14-cuda13_2 ${{ runner.temp }}/artifacts/manywheel-py3_14-cuda13_2
+            manywheel-py3_14t-cuda13_2 ${{ runner.temp }}/artifacts/manywheel-py3_14t-cuda13_2
+            manywheel-py3_15-cuda13_2 ${{ runner.temp }}/artifacts/manywheel-py3_15-cuda13_2
+            manywheel-py3_15t-cuda13_2 ${{ runner.temp }}/artifacts/manywheel-py3_15t-cuda13_2
 
   manywheel-cuda-cu134-build:
     name: manywheel-cuda-cu134-build
@@ -570,16 +570,16 @@ jobs:
           path: ${{ runner.temp }}/artifacts/manywheel-py3_15t-cuda13_4/*
       - name: Attest build provenance
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: ./.github/actions/attest-artifacts
         with:
-          subject-path: |
-            ${{ runner.temp }}/artifacts/manywheel-py3_11-cuda13_4/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_12-cuda13_4/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_13-cuda13_4/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14-cuda13_4/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14t-cuda13_4/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15-cuda13_4/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15t-cuda13_4/*
+          artifacts: |
+            manywheel-py3_11-cuda13_4 ${{ runner.temp }}/artifacts/manywheel-py3_11-cuda13_4
+            manywheel-py3_12-cuda13_4 ${{ runner.temp }}/artifacts/manywheel-py3_12-cuda13_4
+            manywheel-py3_13-cuda13_4 ${{ runner.temp }}/artifacts/manywheel-py3_13-cuda13_4
+            manywheel-py3_14-cuda13_4 ${{ runner.temp }}/artifacts/manywheel-py3_14-cuda13_4
+            manywheel-py3_14t-cuda13_4 ${{ runner.temp }}/artifacts/manywheel-py3_14t-cuda13_4
+            manywheel-py3_15-cuda13_4 ${{ runner.temp }}/artifacts/manywheel-py3_15-cuda13_4
+            manywheel-py3_15t-cuda13_4 ${{ runner.temp }}/artifacts/manywheel-py3_15t-cuda13_4
 
   manywheel-cuda-cu135-build:
     name: manywheel-cuda-cu135-build
@@ -670,16 +670,16 @@ jobs:
           path: ${{ runner.temp }}/artifacts/manywheel-py3_15t-cuda13_5/*
       - name: Attest build provenance
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: ./.github/actions/attest-artifacts
         with:
-          subject-path: |
-            ${{ runner.temp }}/artifacts/manywheel-py3_11-cuda13_5/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_12-cuda13_5/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_13-cuda13_5/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14-cuda13_5/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14t-cuda13_5/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15-cuda13_5/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15t-cuda13_5/*
+          artifacts: |
+            manywheel-py3_11-cuda13_5 ${{ runner.temp }}/artifacts/manywheel-py3_11-cuda13_5
+            manywheel-py3_12-cuda13_5 ${{ runner.temp }}/artifacts/manywheel-py3_12-cuda13_5
+            manywheel-py3_13-cuda13_5 ${{ runner.temp }}/artifacts/manywheel-py3_13-cuda13_5
+            manywheel-py3_14-cuda13_5 ${{ runner.temp }}/artifacts/manywheel-py3_14-cuda13_5
+            manywheel-py3_14t-cuda13_5 ${{ runner.temp }}/artifacts/manywheel-py3_14t-cuda13_5
+            manywheel-py3_15-cuda13_5 ${{ runner.temp }}/artifacts/manywheel-py3_15-cuda13_5
+            manywheel-py3_15t-cuda13_5 ${{ runner.temp }}/artifacts/manywheel-py3_15t-cuda13_5
 
   manywheel-xpu-build:
     name: manywheel-xpu-build
@@ -770,16 +770,16 @@ jobs:
           path: ${{ runner.temp }}/artifacts/manywheel-py3_15t-xpu/*
       - name: Attest build provenance
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: ./.github/actions/attest-artifacts
         with:
-          subject-path: |
-            ${{ runner.temp }}/artifacts/manywheel-py3_11-xpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_12-xpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_13-xpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14-xpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_14t-xpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15-xpu/*
-            ${{ runner.temp }}/artifacts/manywheel-py3_15t-xpu/*
+          artifacts: |
+            manywheel-py3_11-xpu ${{ runner.temp }}/artifacts/manywheel-py3_11-xpu
+            manywheel-py3_12-xpu ${{ runner.temp }}/artifacts/manywheel-py3_12-xpu
+            manywheel-py3_13-xpu ${{ runner.temp }}/artifacts/manywheel-py3_13-xpu
+            manywheel-py3_14-xpu ${{ runner.temp }}/artifacts/manywheel-py3_14-xpu
+            manywheel-py3_14t-xpu ${{ runner.temp }}/artifacts/manywheel-py3_14t-xpu
+            manywheel-py3_15-xpu ${{ runner.temp }}/artifacts/manywheel-py3_15-xpu
+            manywheel-py3_15t-xpu ${{ runner.temp }}/artifacts/manywheel-py3_15t-xpu
 
   manywheel-build:
     name: ${{ matrix.build_name }}-build
@@ -1685,7 +1685,7 @@ jobs:
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}${{ needs.get-docker-tag.outputs.docker_image_suffix }}
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
-      verify: attestations
+      verify_attestations: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -1764,7 +1764,7 @@ jobs:
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}${{ needs.get-docker-tag.outputs.docker_image_suffix }}
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
-      verify: attestations
+      verify_attestations: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -1843,7 +1843,7 @@ jobs:
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}${{ needs.get-docker-tag.outputs.docker_image_suffix }}
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
-      verify: attestations
+      verify_attestations: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -1922,7 +1922,7 @@ jobs:
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}${{ needs.get-docker-tag.outputs.docker_image_suffix }}
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
-      verify: attestations
+      verify_attestations: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -2050,7 +2050,7 @@ jobs:
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}${{ needs.get-docker-tag.outputs.docker_image_suffix }}
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
-      verify: attestations
+      verify_attestations: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -2123,7 +2123,7 @@ jobs:
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}${{ needs.get-preview-docker-tag.outputs.docker_image_suffix }}
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
-      verify: attestations
+      verify_attestations: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -2202,7 +2202,7 @@ jobs:
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}${{ needs.get-docker-tag.outputs.docker_image_suffix }}
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
-      verify: attestations
+      verify_attestations: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -2212,19 +2212,13 @@ jobs:
   libtorch-extract:
     name: ${{ matrix.build_name }}-extract
     if: ${{ !failure() && !cancelled() && github.repository_owner == 'pytorch' }}
-    needs: [manywheel-build]
-    runs-on: "mt-l-x86iavx512-16-128"
+    needs: [manywheel-build, manywheel-cpu-build, manywheel-cuda-cu132-build, manywheel-cuda-cu134-build, manywheel-cuda-cu135-build]
+    # Can attest, so on release refs it must not share runners with test jobs
+    runs-on: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) && 'mt-rel-l-x86iavx512-44-340' || 'mt-l-x86iavx512-16-128' }}
     permissions:
       id-token: write
       contents: read
-      attestations: read
-    outputs:
-      libtorch-cpu-shared-with-deps-release: ${{ steps.sha256.outputs['libtorch-cpu-shared-with-deps-release'] }}
-      libtorch-cuda13_2-shared-with-deps-release: ${{ steps.sha256.outputs['libtorch-cuda13_2-shared-with-deps-release'] }}
-      libtorch-cuda13_4-shared-with-deps-release: ${{ steps.sha256.outputs['libtorch-cuda13_4-shared-with-deps-release'] }}
-      libtorch-cuda13_5-shared-with-deps-release: ${{ steps.sha256.outputs['libtorch-cuda13_5-shared-with-deps-release'] }}
-      libtorch-rocm10_1-shared-with-deps-release: ${{ steps.sha256.outputs['libtorch-rocm10_1-shared-with-deps-release'] }}
-      libtorch-rocm10_2-shared-with-deps-release: ${{ steps.sha256.outputs['libtorch-rocm10_2-shared-with-deps-release'] }}
+      attestations: write
     container:
       image: pytorch/${{ matrix.container_image }}:${{ matrix.container_image_tag_prefix }}
     timeout-minutes: 60
@@ -2298,6 +2292,7 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           sparse-checkout: |
             .ci/libtorch/
+            .github/actions/attest-artifacts/
             .github/actions/verify-attestations/
           show-progress: false
       - uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e # v4.1.7
@@ -2307,9 +2302,11 @@ jobs:
           path: "${{ github.workspace }}/wheel_artifact/"
       - name: Verify wheel attestation
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
+        timeout-minutes: 15
         uses: ./.github/actions/verify-attestations
         with:
           path: wheel_artifact
+          build-name: ${{ matrix.source_wheel_build_name }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Extract libtorch from wheel
         run: |
@@ -2328,19 +2325,11 @@ jobs:
         run: |
           python3 .ci/libtorch/smoke_test_extract_libtorch.py \
             --output-dir "${GITHUB_WORKSPACE}/libtorch_output"
-      - name: Record libtorch sha256
-        id: sha256
-        shell: bash
-        env:
-          BUILD_NAME: ${{ matrix.build_name }}
-        run: |
-          set -euo pipefail
-          cd "${GITHUB_WORKSPACE}/libtorch_output"
-          {
-            echo "${BUILD_NAME}<<EOF"
-            find . -type f -printf '%P\0' | sort -z | xargs -0 sha256sum
-            echo "EOF"
-          } >> "${GITHUB_OUTPUT}"
+      - name: Attest build provenance
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
+        uses: ./.github/actions/attest-artifacts
+        with:
+          artifacts: ${{ matrix.build_name }} libtorch_output
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
         if: always()
         with:
@@ -2355,6 +2344,7 @@ jobs:
     permissions:
       id-token: write
       contents: read
+      attestations: read
     needs: libtorch-extract
     uses: ./.github/workflows/_binary-upload.yml
     strategy:
@@ -2406,8 +2396,7 @@ jobs:
       LIBTORCH_CONFIG: ${{ matrix.libtorch_config }}
       LIBTORCH_VARIANT: ${{ matrix.libtorch_variant }}
       build_name: ${{ matrix.build_name }}
-      verify: sha256sums
-      expected_sha256sums: ${{ needs['libtorch-extract'].outputs[matrix.build_name] }}
+      verify_attestations: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -2418,13 +2407,12 @@ jobs:
     name: ${{ matrix.build_name }}-extract
     if: ${{ !failure() && !cancelled() && github.repository_owner == 'pytorch' && !startsWith(github.ref, 'refs/tags/v') && needs.get-preview-docker-tag.outputs.image_available == 'true' }}
     needs: [get-preview-docker-tag, manywheel-build-rocm-preview]
-    runs-on: "mt-l-x86iavx512-16-128"
+    # Can attest, so on release refs it must not share runners with test jobs
+    runs-on: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) && 'mt-rel-l-x86iavx512-44-340' || 'mt-l-x86iavx512-16-128' }}
     permissions:
       id-token: write
       contents: read
-      attestations: read
-    outputs:
-      libtorch-rocmpreview-shared-with-deps-release: ${{ steps.sha256.outputs['libtorch-rocmpreview-shared-with-deps-release'] }}
+      attestations: write
     container:
       image: ${{ needs.get-preview-docker-tag.outputs.docker_registry_host }}pytorch/${{ matrix.container_image }}:${{ matrix.container_image_tag_prefix }}${{ needs.get-preview-docker-tag.outputs.docker_image_suffix }}
     timeout-minutes: 60
@@ -2453,6 +2441,7 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           sparse-checkout: |
             .ci/libtorch/
+            .github/actions/attest-artifacts/
             .github/actions/verify-attestations/
           show-progress: false
       - uses: actions/download-artifact@65a9edc5881444af0b9093a5e628f2fe47ea3b2e # v4.1.7
@@ -2462,9 +2451,11 @@ jobs:
           path: "${{ github.workspace }}/wheel_artifact/"
       - name: Verify wheel attestation
         if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
+        timeout-minutes: 15
         uses: ./.github/actions/verify-attestations
         with:
           path: wheel_artifact
+          build-name: ${{ matrix.source_wheel_build_name }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Extract libtorch from wheel
         run: |
@@ -2483,19 +2474,11 @@ jobs:
         run: |
           python3 .ci/libtorch/smoke_test_extract_libtorch.py \
             --output-dir "${GITHUB_WORKSPACE}/libtorch_output"
-      - name: Record libtorch sha256
-        id: sha256
-        shell: bash
-        env:
-          BUILD_NAME: ${{ matrix.build_name }}
-        run: |
-          set -euo pipefail
-          cd "${GITHUB_WORKSPACE}/libtorch_output"
-          {
-            echo "${BUILD_NAME}<<EOF"
-            find . -type f -printf '%P\0' | sort -z | xargs -0 sha256sum
-            echo "EOF"
-          } >> "${GITHUB_OUTPUT}"
+      - name: Attest build provenance
+        if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/'))) }}
+        uses: ./.github/actions/attest-artifacts
+        with:
+          artifacts: ${{ matrix.build_name }} libtorch_output
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
         if: always()
         with:
@@ -2510,6 +2493,7 @@ jobs:
     permissions:
       id-token: write
       contents: read
+      attestations: read
     needs: [get-preview-docker-tag, libtorch-extract-rocm-preview]
     uses: ./.github/workflows/_binary-upload.yml
     strategy:
@@ -2532,8 +2516,7 @@ jobs:
       LIBTORCH_CONFIG: ${{ matrix.libtorch_config }}
       LIBTORCH_VARIANT: ${{ matrix.libtorch_variant }}
       build_name: ${{ matrix.build_name }}
-      verify: sha256sums
-      expected_sha256sums: ${{ needs['libtorch-extract-rocm-preview'].outputs[matrix.build_name] }}
+      verify_attestations: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}

@@ -500,11 +500,11 @@ jobs:
   {%- if attest_artifacts %}
       - name: Attest build provenance
         if: ${{ !{{ publish_if }} }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: ./.github/actions/attest-artifacts
         with:
-          subject-path: |
+          artifacts: |
     {%- for config in group %}
-            ${{ runner.temp }}/artifacts/!{{ config['build_name'] }}/*
+            !{{ config['build_name'] }} ${{ runner.temp }}/artifacts/!{{ config['build_name'] }}
     {%- endfor %}
   {%- endif %}
   {%- if arch_type == 'cuda-aarch64' %}
@@ -551,10 +551,12 @@ jobs:
     if: !{{ lane['if'] }}
     uses: ./.github/workflows/_binary-build-linux.yml
     needs: !{{ lane['needs'] }}
+  {%- if attest_artifacts %}
     permissions:
       id-token: write
       contents: read
       attestations: write
+  {%- endif %}
     strategy:
       fail-fast: false
       matrix:
@@ -861,7 +863,7 @@ jobs:
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
   {%- if attest_artifacts %}
-      verify: attestations
+      verify_attestations: true
   {%- endif %}
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -874,13 +876,21 @@ jobs:
 {%- set libtorch_lanes = [] %}
 {%- set lt_main_configs = libtorch_extraction_configs | rejectattr('gpu_arch_version', 'equalto', 'preview') | list %}
 {%- set lt_preview_configs = (libtorch_extraction_configs | selectattr('gpu_arch_version', 'equalto', 'preview') | list) if preview_enabled else [] %}
+{#- The wheels it extracts from also come from the per-arch build jobs -#}
+{%- set lt_sources = lt_main_configs | map(attribute='source_wheel_build_name') | list %}
+{%- set lt_source_build_jobs = [] %}
+{%- for u in unified_upload_groups %}
+  {%- if u['configs'] | selectattr('build_name', 'in', lt_sources) | list %}
+    {%- set _ = lt_source_build_jobs.append(u['job_name']) %}
+  {%- endif %}
+{%- endfor %}
 {%- if lt_main_configs %}
   {%- set _ = libtorch_lanes.append({
         'suffix': '',
         'build_job': 'manywheel-build',
         'configs': lt_main_configs,
         'if': owner_if,
-        'needs': '[manywheel-build]',
+        'needs': '[' ~ (['manywheel-build'] + lt_source_build_jobs) | join(', ') ~ ']',
         'image_suffix': '',
         'image_registry_host': ''}) %}
 {%- endif %}
@@ -900,18 +910,17 @@ jobs:
     name: ${{ matrix.build_name }}-extract
     if: !{{ lane['if'] }}
     needs: !{{ lane['needs'] }}
+  {%- if attest_artifacts %}
+    # Can attest, so on release refs it must not share runners with test jobs
+    runs-on: ${{ !{{ release_runner_if }} && 'mt-rel-l-x86iavx512-44-340' || 'mt-l-x86iavx512-16-128' }}
+  {%- else %}
     runs-on: "mt-l-x86iavx512-16-128"
+  {%- endif %}
   {%- if attest_artifacts %}
     permissions:
       id-token: write
       contents: read
-      attestations: read
-    {#- One output per leg, holding sha256sum output for its zips. Matrix legs
-        that set different outputs all reach libtorch-upload. #}
-    outputs:
-    {%- for lt_config in lane['configs'] %}
-      !{{ lt_config['build_name'] }}: ${{ steps.sha256.outputs['!{{ lt_config['build_name'] }}'] }}
-    {%- endfor %}
+      attestations: write
   {%- endif %}
     container:
       image: !{{ lane['image_registry_host'] }}pytorch/${{ matrix.container_image }}:${{ matrix.container_image_tag_prefix }}!{{ lane['image_suffix'] }}
@@ -946,6 +955,7 @@ jobs:
           sparse-checkout: |
             .ci/libtorch/
   {%- if attest_artifacts %}
+            .github/actions/attest-artifacts/
             .github/actions/verify-attestations/
   {%- endif %}
           show-progress: false
@@ -957,9 +967,11 @@ jobs:
   {%- if attest_artifacts %}
       - name: Verify wheel attestation
         if: ${{ !{{ publish_if }} }}
+        timeout-minutes: 15
         uses: ./.github/actions/verify-attestations
         with:
           path: wheel_artifact
+          build-name: ${{ matrix.source_wheel_build_name }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
   {%- endif %}
       - name: Extract libtorch from wheel
@@ -980,19 +992,11 @@ jobs:
           python3 .ci/libtorch/smoke_test_extract_libtorch.py \
             --output-dir "${GITHUB_WORKSPACE}/libtorch_output"
   {%- if attest_artifacts %}
-      - name: Record libtorch sha256
-        id: sha256
-        shell: bash
-        env:
-          BUILD_NAME: ${{ matrix.build_name }}
-        run: |
-          set -euo pipefail
-          cd "${GITHUB_WORKSPACE}/libtorch_output"
-          {
-            echo "${BUILD_NAME}<<EOF"
-            find . -type f -printf '%P\0' | sort -z | xargs -0 sha256sum
-            echo "EOF"
-          } >> "${GITHUB_OUTPUT}"
+      - name: Attest build provenance
+        if: ${{ !{{ publish_if }} }}
+        uses: ./.github/actions/attest-artifacts
+        with:
+          artifacts: ${{ matrix.build_name }} libtorch_output
   {%- endif %}
       - uses: !{{ common.upload_artifact_action }}
         if: always()
@@ -1010,6 +1014,9 @@ jobs:
     permissions:
       id-token: write
       contents: read
+  {%- if attest_artifacts %}
+      attestations: read
+  {%- endif %}
 {%- if lane['suffix'] == '-rocm-preview' %}
     needs: [get-preview-docker-tag, libtorch-extract!{{ lane['suffix'] }}]
 {%- else %}
@@ -1041,8 +1048,7 @@ jobs:
       LIBTORCH_VARIANT: ${{ matrix.libtorch_variant }}
       build_name: ${{ matrix.build_name }}
   {%- if attest_artifacts %}
-      verify: sha256sums
-      expected_sha256sums: ${{ needs['libtorch-extract!{{ lane['suffix'] }}'].outputs[matrix.build_name] }}
+      verify_attestations: true
   {%- endif %}
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
