@@ -7020,11 +7020,104 @@ torch._C._cuda_setCheckpointPoolState(device, state, [], [])
         torch.cuda.empty_cache()
         self.assertEqual(mapped_bytes(), LARGE_BUFFER)
         self.assertEqual(out[0].item(), 1)
+        self.assertEqual(int(out.sum().item()), LARGE_BUFFER)
 
         del out
         torch.cuda.empty_cache()
         with self.assertRaisesRegex(RuntimeError, "Could not find pool of id"):
             torch._C._cuda_checkPoolLiveAllocations(device, pool, set())
+
+    @unittest.skipIf(not EXPANDABLE_SEGMENTS, "requires expandable_segments")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH or TEST_CUDAMALLOCASYNC, "requires native CUDA graphs"
+    )
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    def test_graph_pool_merged_mappings_leave_no_residual_count(self):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            a = int8_cuda(LARGE_BUFFER)
+            b = int8_cuda(LARGE_BUFFER)
+
+        pool = graph.pool()
+        device = a.device.index
+        graph.replay()
+        torch.cuda.synchronize()
+        graph.reset()
+
+        def large_run():
+            segments = torch.cuda.memory_snapshot(mempool_id=pool, include_traces=False)
+            runs = [s for s in segments if s["segment_type"] == "large"]
+            self.assertEqual(len(runs), 1, f"Expected one large run, got {runs}")
+            self.assertTrue(runs[0]["is_expandable"])
+            return runs[0]
+
+        # Two adjacent allocations in a fresh pool, each one mapping granule.
+        live = large_run()
+        self.assertEqual(live["expandable_segment_size"], LARGE_BUFFER)
+        self.assertEqual(b.data_ptr(), a.data_ptr() + LARGE_BUFFER)
+        self.assertEqual(
+            [(x["address"], x["size"], x["state"]) for x in live["blocks"]],
+            [
+                (a.data_ptr(), LARGE_BUFFER, "active_allocated"),
+                (b.data_ptr(), LARGE_BUFFER, "active_allocated"),
+            ],
+        )
+
+        # Both mappings must coalesce before empty_cache unmaps them together.
+        del a, b
+        merged = large_run()
+        self.assertEqual(
+            merged["expandable_segment_base"], live["expandable_segment_base"]
+        )
+        self.assertEqual(
+            [(x["state"], x["size"]) for x in merged["blocks"]],
+            [("inactive", 2 * LARGE_BUFFER)],
+        )
+
+        torch.cuda.empty_cache()
+        with self.assertRaisesRegex(RuntimeError, "Could not find pool of id"):
+            torch._C._cuda_checkPoolLiveAllocations(device, pool, set())
+
+    @unittest.skipIf(not EXPANDABLE_SEGMENTS, "requires expandable_segments")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH or TEST_CUDAMALLOCASYNC, "requires native CUDA graphs"
+    )
+    @skipIfRocm(msg="expandable_segments mode is not supported on ROCm")
+    def test_graph_pool_repeated_empty_cache_after_graph_destroy(self):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            scratch = torch.empty(2 * LARGE_BUFFER, dtype=torch.uint8, device="cuda")
+            del scratch
+            out = int8_cuda(LARGE_BUFFER)
+
+        pool = graph.pool()
+        device = out.device.index
+        graph.replay()
+        torch.cuda.synchronize()
+        graph.reset()
+        del graph
+        gc.collect()
+        self.assertEqual(int(out.sum().item()), LARGE_BUFFER)
+
+        # While the output is still alive, repeated empty_cache calls must
+        # keep the pool and the output intact.
+        for _ in range(3):
+            torch.cuda.empty_cache()
+            self.assertTrue(
+                torch._C._cuda_checkPoolLiveAllocations(
+                    device, pool, {out.data_ptr()}
+                )
+            )
+            self.assertEqual(int(out.sum().item()), LARGE_BUFFER)
+
+        del out
+        for _ in range(3):
+            torch.cuda.empty_cache()
+            with self.assertRaisesRegex(RuntimeError, "Could not find pool of id"):
+                torch._C._cuda_checkPoolLiveAllocations(device, pool, set())
+        probe = int8_cuda(LARGE_BUFFER)
+        self.assertEqual(int(probe.sum().item()), LARGE_BUFFER)
+        del probe
 
     @unittest.skipIf(
         (not TEST_CUDA_GRAPH) or TEST_CUDAMALLOCASYNC,
