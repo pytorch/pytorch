@@ -312,7 +312,7 @@ void CacheEntry::update(const std::vector<RecordFunctionCallback>& callbacks) {
   callbacks_.reserve(callbacks.size());
   for (const auto& callback : callbacks) {
     const auto p = callback.samplingProb();
-    callbacks_.push_back({callback, p < 1.0 ? sampleTries(p) : -1});
+    callbacks_.push_back({.callback_=callback, .tries_left_=p < 1.0 ? sampleTries(p) : -1});
   }
 
   rebuildActiveCallbacks();
@@ -368,14 +368,14 @@ void CacheEntry::rebuildActiveCallbacks() {
     if (i.tries_left_ < 0) {
       // Callback is not sampled. Unconditionally push.
       active_callbacks_.callbacks_.push_back(
-          {i.callback_.start(), i.callback_.end()});
+          {.start_=i.callback_.start(), .end_=i.callback_.end()});
 
     } else if (i.tries_left_ == 0) {
       // Callback is sampled and we have reached a sampling event. Push and
       // set `sampling_countdown_` to one so we trigger a rebuild after one
       // call.
       active_callbacks_.callbacks_.push_back(
-          {i.callback_.start(), i.callback_.end()});
+          {.start_=i.callback_.start(), .end_=i.callback_.end()});
       sampling_countdown_ = 1;
 
     } else {

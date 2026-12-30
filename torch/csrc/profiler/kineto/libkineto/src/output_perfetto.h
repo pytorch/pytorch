@@ -441,9 +441,9 @@ class PerfettoTraceLogger : public ActivityLogger {
       std::vector<uint32_t> counterIds;
     };
     std::map<std::string, CounterGroup> counterGroups{
-        {"compute", {kCounterGroupCompute, {}}},
-        {"system", {kCounterGroupSystem, {}}},
-        {"memory", {kCounterGroupMemory, {}}}};
+        {"compute", {.groupId = kCounterGroupCompute, .counterIds = {}}},
+        {"system", {.groupId = kCounterGroupSystem, .counterIds = {}}},
+        {"memory", {.groupId = kCounterGroupMemory, .counterIds = {}}}};
     uint32_t nextGroupId{kMaxReservedCounterGroupId + 1};
   };
   std::unordered_map<int64_t, DeviceCounterRegistry> deviceCounters_;

@@ -112,8 +112,12 @@ static PyObject* accumulateGradVar(PyObject* _self, void* _unused) {
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
 static struct PyGetSetDef accumulate_grad_properties[] = {
     THP_FUNCTION_DEFAULT_PROPERTIES,
-    {(char*)"variable", accumulateGradVar, nullptr, nullptr, nullptr},
-    {nullptr}};
+    {.name = (char*)"variable",
+     .get = accumulateGradVar,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 static PyObject* copySlicesWrappedNode(PyObject* _self, void* _unused) {
   HANDLE_TH_ERRORS
@@ -126,8 +130,12 @@ static PyObject* copySlicesWrappedNode(PyObject* _self, void* _unused) {
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
 static struct PyGetSetDef copy_slices_properties[] = {
     THP_FUNCTION_DEFAULT_PROPERTIES,
-    {(char*)"_wrapped_node", copySlicesWrappedNode, nullptr, nullptr, nullptr},
-    {nullptr}};
+    {.name = (char*)"_wrapped_node",
+     .get = copySlicesWrappedNode,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 void THPAutograd_initFunctions() {
   THPObjectPtr module(PyModule_New("torch._C._functions"));

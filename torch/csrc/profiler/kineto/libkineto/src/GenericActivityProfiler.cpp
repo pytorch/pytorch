@@ -102,8 +102,8 @@ std::ostream& operator<<(
 }
 
 GenericActivityProfiler::GenericActivityProfiler(bool hasDeviceToTrace)
-    : flushOverhead_{0, 0},
-      setupOverhead_{0, 0},
+    : flushOverhead_{.overhead = 0, .cntr = 0},
+      setupOverhead_{.overhead = 0, .cntr = 0},
       deviceTracingLibraryUsable_{hasDeviceToTrace} {}
 GenericActivityProfiler::~GenericActivityProfiler() = default;
 
@@ -422,7 +422,8 @@ void GenericActivityProfiler::handleGpuActivity(
   checkTimestampOrder(&act);
   VLOG(2) << act.correlationId() << ": " << act.name();
   recordStream(act.deviceId(), act.resourceId(), "");
-  seenDeviceStreams_.insert({act.deviceId(), act.resourceId()});
+  seenDeviceStreams_.insert(
+      {.ctx = act.deviceId(), .stream = act.resourceId()});
 
   act.log(*logger);
   setGpuActivityPresent(true);

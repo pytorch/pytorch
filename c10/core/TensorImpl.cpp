@@ -395,7 +395,8 @@ void TensorImpl::set_fake_item_memo(
   std::lock_guard<std::mutex> lock(fake_memo_mutex());
   replaced = std::exchange(
       get_extra_meta().fake_item_memo_,
-      ExtraMeta::FakeItemMemo{std::move(memo), version, epoch});
+      ExtraMeta::FakeItemMemo{
+          .value = std::move(memo), .version = version, .epoch = epoch});
 }
 
 std::shared_ptr<c10::SafePyObject> TensorImpl::fake_item_memo(uint64_t epoch) {
@@ -1242,7 +1243,8 @@ void FakeTensorMode::set_constant(
   auto it = constant_storage_mapping_.find(key);
   if (it == constant_storage_mapping_.end()) {
     it = constant_storage_mapping_
-             .try_emplace(key, ConstantAliases{storage.getWeakStorageImpl()})
+             .try_emplace(
+                 key, ConstantAliases{.storage = storage.getWeakStorageImpl()})
              .first;
   }
   it->second.tensors.emplace_back(

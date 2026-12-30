@@ -361,7 +361,7 @@ class StorageOverlapPartitionChecker {
       const auto& tensor = THPVariable_Unpack(_inputs[i]);
       const auto* storage =
           tensor.unsafeGetTensorImpl()->unsafe_storage().unsafeGetStorageImpl();
-      inputs.push_back({storage, i, &tensor});
+      inputs.push_back({.storage = storage, .index = i, .tensor = &tensor});
     }
     // Keep the original pair order within each storage for the fallback.
     std::sort(inputs.begin(), inputs.end(), [](const auto& a, const auto& b) {

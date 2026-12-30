@@ -80,7 +80,9 @@ torch::jit::Value* TSLoweringContext::GetParameter(const BackendDataPtr& data) {
             false, "Unhandled scalar type: ", c10::toString(scalarType));
       }
     }
-    it = parameters_map_.emplace(handle, Parameter{param, parameters_.size()})
+    it = parameters_map_
+             .emplace(
+                 handle, Parameter{.param = param, .index = parameters_.size()})
              .first;
     parameters_.push_back(ts_data);
   }

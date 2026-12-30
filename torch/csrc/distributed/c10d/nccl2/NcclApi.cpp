@@ -119,7 +119,7 @@ MaterializedCollectiveConfig materializeCollConfig(
     }
   }
   const void* data = &native->config;
-  return {data, std::move(native)};
+  return {.data = data, .owner = std::move(native)};
 #endif
 }
 

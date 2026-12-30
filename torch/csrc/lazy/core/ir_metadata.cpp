@@ -61,7 +61,8 @@ std::string GetCurrentScope() {
 void PushScope(const std::string& name) {
   size_t id = g_scope_context.next_id;
   g_scope_context.scopes.push_back(
-      {c10::str(name, ".", id), g_scope_context.next_id + 1});
+      {.name = c10::str(name, ".", id),
+       .saved_next_id = g_scope_context.next_id + 1});
   g_scope_context.next_id = 1;
 }
 

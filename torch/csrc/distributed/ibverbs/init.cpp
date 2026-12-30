@@ -75,7 +75,13 @@ QPInfo makeQpInfo(
     uint8_t port,
     uint8_t mtu) {
   QPInfo::validate(qpNum, psn, port, mtu);
-  return QPInfo{qpNum, psn, lid, toGid(gid), port, mtu};
+  return QPInfo{
+      .qpNum = qpNum,
+      .psn = psn,
+      .lid = lid,
+      .gid = toGid(gid),
+      .port = port,
+      .mtu = mtu};
 }
 
 template <typename Field>
@@ -1326,8 +1332,11 @@ Args:
 
 // NOLINTNEXTLINE(*c-arrays*)
 PyMethodDef methods[] = {
-    {"_ibverbs_init", ibverbs_init, METH_NOARGS, nullptr},
-    {nullptr, nullptr, 0, nullptr}};
+    {.ml_name = "_ibverbs_init",
+     .ml_meth = ibverbs_init,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr}};
 
 } // namespace
 

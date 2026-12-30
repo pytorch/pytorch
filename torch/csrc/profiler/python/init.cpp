@@ -43,45 +43,47 @@ static void THPCapturedTraceback_dealloc(PyObject* self_) {
 }
 
 static PyTypeObject THPCapturedTracebackType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C._profiler.CapturedTraceback", /* tp_name */
-    sizeof(THPCapturedTraceback), /* tp_basicsize */
-    0, /* tp_itemsize */
-    THPCapturedTraceback_dealloc, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
+    .ob_base =
+        PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C._profiler.CapturedTraceback", /* tp_name */
+    .tp_basicsize = sizeof(THPCapturedTraceback), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = THPCapturedTraceback_dealloc, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
     // NOLINTNEXTLINE(misc-redundant-expression)
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC, /* tp_flags */
-    nullptr, /* tp_doc */
-    (traverseproc)THPCapturedTraceback_traverse, /* tp_traverse */
-    (inquiry)THPCapturedTraceback_clear, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    nullptr, /* tp_methods */
-    nullptr, /* tp_members */
-    nullptr, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    nullptr, /* tp_new */
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse =
+        (traverseproc)THPCapturedTraceback_traverse, /* tp_traverse */
+    .tp_clear = (inquiry)THPCapturedTraceback_clear, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = nullptr, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = nullptr, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = nullptr, /* tp_new */
 };
 
 namespace pybind11::detail {
@@ -802,13 +804,19 @@ void initPythonBindings(PyObject* module) {
 
   // NOLINTNEXTLINE(*-c-arrays*)
   static PyMethodDef RecordFunctionFast_methods[] = {
-      {"__enter__", RecordFunctionFast_enter, METH_NOARGS, nullptr},
-      {"__exit__", RecordFunctionFast_exit, METH_VARARGS, nullptr},
-      {nullptr},
+      {.ml_name = "__enter__",
+       .ml_meth = RecordFunctionFast_enter,
+       .ml_flags = METH_NOARGS,
+       .ml_doc = nullptr},
+      {.ml_name = "__exit__",
+       .ml_meth = RecordFunctionFast_exit,
+       .ml_flags = METH_VARARGS,
+       .ml_doc = nullptr},
+      {.ml_name = nullptr},
   };
 
   static PyTypeObject RecordFunctionFast_Type = {
-      PyVarObject_HEAD_INIT(nullptr, 0)
+      .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
   };
 
   RecordFunctionFast_Type.tp_name = "torch._C._profiler.RecordFunctionFast",

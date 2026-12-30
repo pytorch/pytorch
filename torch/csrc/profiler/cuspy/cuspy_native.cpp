@@ -73,7 +73,8 @@ std::vector<CuptiRecordLayout> cuspyParseRecordLayouts(void* complete_info) {
     parsed.fields.reserve(layout->numFields);
     for (const auto f : c10::irange(layout->numFields)) {
       const AbiFieldLayoutEntry& e = layout->pEntries[f];
-      parsed.fields.push_back({e.fieldId, e.offset, e.size});
+      parsed.fields.push_back(
+          {.field_id = e.fieldId, .offset = e.offset, .size = e.size});
     }
     out.push_back(std::move(parsed));
   }
@@ -147,7 +148,12 @@ void CuspyBuffers::on_complete(
       cuspyParseRecordLayouts(complete_info);
   {
     std::lock_guard<std::mutex> guard(mutex_);
-    completed_.push_back({buffer, valid_size, 0, 0, std::move(layouts)});
+    completed_.push_back(
+        {.ptr = buffer,
+         .valid_size = valid_size,
+         .ctx = 0,
+         .stream = 0,
+         .layouts = std::move(layouts)});
   }
   cv_.notify_one();
 }

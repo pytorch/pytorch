@@ -187,9 +187,9 @@ static PyObject* THPSize_add(PyObject* left, PyObject* right) {
 
 // Needed to ensure tuple + size returns a size instead of a tuple
 static PyNumberMethods THPSize_as_number = {
-    &THPSize_add, // nb_add
-    nullptr, // nb_subtract
-    nullptr, // nb_multiply
+    .nb_add = &THPSize_add, // nb_add
+    .nb_subtract = nullptr, // nb_subtract
+    .nb_multiply = nullptr, // nb_multiply
     // ... rest nullptr
 };
 
@@ -201,14 +201,14 @@ binaryfunc mp_subscript = PyTuple_Type.tp_as_mapping->mp_subscript;
 } // namespace
 
 static PySequenceMethods THPSize_as_sequence = {
-    nullptr, /* sq_length */
-    &THPSize_concat, /* sq_concat */
-    wrap_tuple_fn<decltype(&sq_repeat), &sq_repeat>,
-    nullptr, /* sq_item */
-    nullptr, /* sq_slice */
-    nullptr, /* sq_ass_item */
-    nullptr, /* sq_ass_slice */
-    nullptr /* sq_contains */
+    .sq_length = nullptr, /* sq_length */
+    .sq_concat = &THPSize_concat, /* sq_concat */
+    .sq_repeat = wrap_tuple_fn<decltype(&sq_repeat), &sq_repeat>,
+    .sq_item = nullptr, /* sq_item */
+    .was_sq_slice = nullptr, /* sq_slice */
+    .sq_ass_item = nullptr, /* sq_ass_item */
+    .was_sq_ass_slice = nullptr, /* sq_ass_slice */
+    .sq_contains = nullptr /* sq_contains */
 };
 
 #if PY_MAJOR_VERSION >= 3 && PY_MINOR_VERSION >= 14
@@ -235,9 +235,9 @@ static const richcmpfunc size_richcompare = nullptr;
 #endif
 
 static PyMappingMethods THPSize_as_mapping = {
-    nullptr, /* mp_length */
-    wrap_tuple_fn<decltype(&mp_subscript), &mp_subscript>,
-    nullptr};
+    .mp_length = nullptr, /* mp_length */
+    .mp_subscript = wrap_tuple_fn<decltype(&mp_subscript), &mp_subscript>,
+    .mp_ass_subscript = nullptr};
 
 static PyObject* THPSize_numel(PyObject* _self, PyObject* /*noargs*/) {
   HANDLE_TH_ERRORS
@@ -278,49 +278,55 @@ static PyObject* THPSize_reduce(PyObject* _self, PyObject* /*noargs*/) {
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables,modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
 static PyMethodDef THPSize_methods[] = {
-    {"numel", THPSize_numel, METH_NOARGS, nullptr},
-    {"__reduce__", THPSize_reduce, METH_NOARGS, nullptr},
-    {nullptr}};
+    {.ml_name = "numel",
+     .ml_meth = THPSize_numel,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "__reduce__",
+     .ml_meth = THPSize_reduce,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr}};
 
 PyTypeObject THPSizeType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch.Size", /* tp_name */
-    sizeof(THPSize), /* tp_basicsize */
-    0, /* tp_itemsize */
-    nullptr, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    reinterpret_cast<reprfunc>(THPSize_repr), /* tp_repr */
-    &THPSize_as_number, /* tp_as_number */
-    &THPSize_as_sequence, /* tp_as_sequence */
-    &THPSize_as_mapping, /* tp_as_mapping */
-    size_hash, /* tp_hash */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
-    Py_TPFLAGS_DEFAULT, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    size_richcompare, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    THPSize_methods, /* tp_methods */
-    nullptr, /* tp_members */
-    nullptr, /* tp_getset */
-    &PyTuple_Type, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
-    THPSize_pynew, /* tp_new */
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch.Size", /* tp_name */
+    .tp_basicsize = sizeof(THPSize), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = nullptr, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = reinterpret_cast<reprfunc>(THPSize_repr), /* tp_repr */
+    .tp_as_number = &THPSize_as_number, /* tp_as_number */
+    .tp_as_sequence = &THPSize_as_sequence, /* tp_as_sequence */
+    .tp_as_mapping = &THPSize_as_mapping, /* tp_as_mapping */
+    .tp_hash = size_hash, /* tp_hash */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
+    .tp_flags = Py_TPFLAGS_DEFAULT, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = size_richcompare, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = THPSize_methods, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = nullptr, /* tp_getset */
+    .tp_base = &PyTuple_Type, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = THPSize_pynew, /* tp_new */
 };
 
 void THPSize_init(PyObject* module) {

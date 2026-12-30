@@ -357,7 +357,7 @@ class CudaGraphManager {
     }
     for (auto& inputs : group_by_dtype(
              graph.static_inputs, candidates, graph.separate_inputs)) {
-      CopyGroup group{std::move(inputs), {}};
+      CopyGroup group{.inputs = std::move(inputs), .destinations = {}};
       for (size_t i : group.inputs) {
         group.destinations.push_back(
             graph.input_storage[i] == Storage::kDense

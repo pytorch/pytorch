@@ -794,10 +794,11 @@ LazyGraphExecutor::CompilationResult LazyGraphExecutor::Compile(
   }
 
   return {
-      /*device=*/coll.device,
-      /*emitted_nodes=*/lowering_ctx->GetEmittedNodeCount(),
-      /*computation=*/std::move(computations.front()),
-      /*parameters_data=*/std::move(po_data->parameters_data)};
+      /*device=*/.device = coll.device,
+      /*emitted_nodes=*/.emitted_nodes = lowering_ctx->GetEmittedNodeCount(),
+      /*computation=*/.computation = std::move(computations.front()),
+      /*parameters_data=*/.parameters_data =
+          std::move(po_data->parameters_data)};
 }
 
 LazyGraphExecutor::ComputationCache* LazyGraphExecutor::GetComputationCache() {

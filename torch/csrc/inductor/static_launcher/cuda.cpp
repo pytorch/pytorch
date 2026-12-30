@@ -711,63 +711,64 @@ PyObject* unload_kernel(PyObject* self, PyObject* args) {
 
 std::array<PyMethodDef, 3> StaticCudaLauncherMethods = {
     PyMethodDef{
-        "_launch_kernel",
-        launch_kernel,
-        METH_VARARGS,
-        "Statically launch triton compiled CUDA kernels"},
+        .ml_name = "_launch_kernel",
+        .ml_meth = launch_kernel,
+        .ml_flags = METH_VARARGS,
+        .ml_doc = "Statically launch triton compiled CUDA kernels"},
     PyMethodDef{
-        "_load_kernel",
-        load_kernel,
-        METH_VARARGS,
-        "Load CUDA kernel from cubin file"},
+        .ml_name = "_load_kernel",
+        .ml_meth = load_kernel,
+        .ml_flags = METH_VARARGS,
+        .ml_doc = "Load CUDA kernel from cubin file"},
     PyMethodDef{
-        "_unload_kernel",
-        unload_kernel,
-        METH_VARARGS,
-        "Unload CUDA/HIP module loaded by _load_kernel"}};
+        .ml_name = "_unload_kernel",
+        .ml_meth = unload_kernel,
+        .ml_flags = METH_VARARGS,
+        .ml_doc = "Unload CUDA/HIP module loaded by _load_kernel"}};
 
 // Define a minimal type for StaticCudaLauncher.
 // We don't implement __new__ or __init__ because we're using it only as a
 // container for static methods.
 PyTypeObject StaticCudaLauncherType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C._StaticCudaLauncher", // tp_name
-    sizeof(PyObject), // tp_basicsize
-    0, // tp_itemsize
-    nullptr, // tp_dealloc
-    0, // tp_print (deprecated)
-    nullptr, // tp_getattr
-    nullptr, // tp_setattr
-    nullptr, // tp_reserved
-    nullptr, // tp_repr
-    nullptr, // tp_as_number
-    nullptr, // tp_as_sequence
-    nullptr, // tp_as_mapping
-    nullptr, // tp_hash
-    nullptr, // tp_call
-    nullptr, // tp_str
-    nullptr, // tp_getattro
-    nullptr, // tp_setattro
-    nullptr, // tp_as_buffer
-    Py_TPFLAGS_DEFAULT,
-    "Statically defined launchers for triton compiled CUDA kernels", // tp_doc
-    nullptr, // tp_traverse
-    nullptr, // tp_clear
-    nullptr, // tp_richcompare
-    0, // tp_weaklistoffset
-    nullptr, // tp_iter
-    nullptr, // tp_iternext
-    nullptr, // tp_methods
-    nullptr, // tp_members
-    nullptr, // tp_getset
-    nullptr, // tp_base
-    nullptr, // tp_dict (automatically allocated)
-    nullptr, // tp_descr_get
-    nullptr, // tp_descr_set
-    0, // tp_dictoffset
-    nullptr, // tp_init
-    nullptr, // tp_alloc
-    nullptr, // tp_new
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C._StaticCudaLauncher", // tp_name
+    .tp_basicsize = sizeof(PyObject), // tp_basicsize
+    .tp_itemsize = 0, // tp_itemsize
+    .tp_dealloc = nullptr, // tp_dealloc
+    .tp_vectorcall_offset = 0, // tp_print (deprecated)
+    .tp_getattr = nullptr, // tp_getattr
+    .tp_setattr = nullptr, // tp_setattr
+    .tp_as_async = nullptr, // tp_reserved
+    .tp_repr = nullptr, // tp_repr
+    .tp_as_number = nullptr, // tp_as_number
+    .tp_as_sequence = nullptr, // tp_as_sequence
+    .tp_as_mapping = nullptr, // tp_as_mapping
+    .tp_hash = nullptr, // tp_hash
+    .tp_call = nullptr, // tp_call
+    .tp_str = nullptr, // tp_str
+    .tp_getattro = nullptr, // tp_getattro
+    .tp_setattro = nullptr, // tp_setattro
+    .tp_as_buffer = nullptr, // tp_as_buffer
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_doc =
+        "Statically defined launchers for triton compiled CUDA kernels", // tp_doc
+    .tp_traverse = nullptr, // tp_traverse
+    .tp_clear = nullptr, // tp_clear
+    .tp_richcompare = nullptr, // tp_richcompare
+    .tp_weaklistoffset = 0, // tp_weaklistoffset
+    .tp_iter = nullptr, // tp_iter
+    .tp_iternext = nullptr, // tp_iternext
+    .tp_methods = nullptr, // tp_methods
+    .tp_members = nullptr, // tp_members
+    .tp_getset = nullptr, // tp_getset
+    .tp_base = nullptr, // tp_base
+    .tp_dict = nullptr, // tp_dict (automatically allocated)
+    .tp_descr_get = nullptr, // tp_descr_get
+    .tp_descr_set = nullptr, // tp_descr_set
+    .tp_dictoffset = 0, // tp_dictoffset
+    .tp_init = nullptr, // tp_init
+    .tp_alloc = nullptr, // tp_alloc
+    .tp_new = nullptr, // tp_new
 };
 // ---------------------------------------------------------------------------
 // getPointerFast: extract device pointer WITHOUT cuPointerGetAttribute.
@@ -1102,44 +1103,48 @@ PyObject* fast_launcher_vectorcall(
 }
 
 PyTypeObject FastCudaLauncherType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "torch._C._FastCudaLauncher", // tp_name
-    sizeof(FastCudaLauncherObject), // tp_basicsize
-    0, // tp_itemsize
-    FastCudaLauncher_dealloc, // tp_dealloc
-    offsetof(FastCudaLauncherObject, vectorcall), // tp_vectorcall_offset
-    nullptr, // tp_getattr
-    nullptr, // tp_setattr
-    nullptr, // tp_reserved
-    nullptr, // tp_repr
-    nullptr, // tp_as_number
-    nullptr, // tp_as_sequence
-    nullptr, // tp_as_mapping
-    nullptr, // tp_hash
-    PyVectorcall_Call, // tp_call — fallback for non-vectorcall callers
-    nullptr, // tp_str
-    nullptr, // tp_getattro
-    nullptr, // tp_setattro
-    nullptr, // tp_as_buffer
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL | Py_TPFLAGS_HAVE_GC,
-    "Pre-bound fast launcher for triton CUDA kernels (vectorcall)", // tp_doc
-    FastCudaLauncher_traverse, // tp_traverse
-    nullptr, // tp_clear
-    nullptr, // tp_richcompare
-    0, // tp_weaklistoffset
-    nullptr, // tp_iter
-    nullptr, // tp_iternext
-    nullptr, // tp_methods
-    nullptr, // tp_members
-    nullptr, // tp_getset
-    nullptr, // tp_base
-    nullptr, // tp_dict
-    nullptr, // tp_descr_get
-    nullptr, // tp_descr_set
-    0, // tp_dictoffset
-    nullptr, // tp_init
-    nullptr, // tp_alloc
-    FastCudaLauncher_new, // tp_new
+    .ob_base =PyVarObject_HEAD_INIT(nullptr, 0)
+    .tp_name = "torch._C._FastCudaLauncher", // tp_name
+    .tp_basicsize = sizeof(FastCudaLauncherObject), // tp_basicsize
+    .tp_itemsize = 0, // tp_itemsize
+    .tp_dealloc = FastCudaLauncher_dealloc, // tp_dealloc
+    .tp_vectorcall_offset =
+        offsetof(FastCudaLauncherObject, vectorcall), // tp_vectorcall_offset
+    .tp_getattr = nullptr, // tp_getattr
+    .tp_setattr = nullptr, // tp_setattr
+    .tp_as_async = nullptr, // tp_reserved
+    .tp_repr = nullptr, // tp_repr
+    .tp_as_number = nullptr, // tp_as_number
+    .tp_as_sequence = nullptr, // tp_as_sequence
+    .tp_as_mapping = nullptr, // tp_as_mapping
+    .tp_hash = nullptr, // tp_hash
+    .tp_call =
+        PyVectorcall_Call, // tp_call — fallback for non-vectorcall callers
+    .tp_str = nullptr, // tp_str
+    .tp_getattro = nullptr, // tp_getattro
+    .tp_setattro = nullptr, // tp_setattro
+    .tp_as_buffer = nullptr, // tp_as_buffer
+    .tp_flags =
+        Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL | Py_TPFLAGS_HAVE_GC,
+    .tp_doc =
+        "Pre-bound fast launcher for triton CUDA kernels (vectorcall)", // tp_doc
+    .tp_traverse = FastCudaLauncher_traverse, // tp_traverse
+    .tp_clear = nullptr, // tp_clear
+    .tp_richcompare = nullptr, // tp_richcompare
+    .tp_weaklistoffset = 0, // tp_weaklistoffset
+    .tp_iter = nullptr, // tp_iter
+    .tp_iternext = nullptr, // tp_iternext
+    .tp_methods = nullptr, // tp_methods
+    .tp_members = nullptr, // tp_members
+    .tp_getset = nullptr, // tp_getset
+    .tp_base = nullptr, // tp_base
+    .tp_dict = nullptr, // tp_dict
+    .tp_descr_get = nullptr, // tp_descr_get
+    .tp_descr_set = nullptr, // tp_descr_set
+    .tp_dictoffset = 0, // tp_dictoffset
+    .tp_init = nullptr, // tp_init
+    .tp_alloc = nullptr, // tp_alloc
+    .tp_new = FastCudaLauncher_new, // tp_new
 };
 
 } // anonymous namespace

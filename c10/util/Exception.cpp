@@ -118,7 +118,7 @@ void torchCheckFail(
     uint32_t line,
     const std::string& msg) {
   // @allow-raw-throw: this is the throw TORCH_CHECK routes to
-  throw ::c10::Error({func, file, line}, msg);
+  throw ::c10::Error({.function = func, .file = file, .line = line}, msg);
 }
 
 void torchCheckFail(
@@ -127,7 +127,7 @@ void torchCheckFail(
     uint32_t line,
     const char* msg) {
   // @allow-raw-throw: this is the throw TORCH_CHECK routes to
-  throw ::c10::Error({func, file, line}, msg);
+  throw ::c10::Error({.function = func, .file = file, .line = line}, msg);
 }
 
 void torchInternalAssertFail(

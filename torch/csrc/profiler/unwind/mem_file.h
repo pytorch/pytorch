@@ -126,7 +126,7 @@ struct MemFile {
 
   Section getSection(const Elf64_Shdr& shdr) {
     UNWIND_CHECK(shdr.sh_offset + shdr.sh_size <= n_bytes_, "invalid section");
-    return Section{mem_ + shdr.sh_offset, shdr.sh_size};
+    return Section{.data = mem_ + shdr.sh_offset, .size = shdr.sh_size};
   }
 
   Section getSection(const char* name, bool optional) {
@@ -136,7 +136,7 @@ struct MemFile {
       }
     }
     UNWIND_CHECK(optional, "{} has no section {}", name_, name);
-    return Section{nullptr, 0};
+    return Section{.data = nullptr, .size = 0};
   }
 
   Section strtab() {
@@ -155,7 +155,7 @@ struct MemFile {
   std::string name_;
   Elf64_Ehdr* ehdr_;
   Elf64_Shdr* shdr_;
-  Section strtab_ = {nullptr, 0};
+  Section strtab_ = {.data = nullptr, .size = 0};
 };
 
 } // namespace torch::unwind

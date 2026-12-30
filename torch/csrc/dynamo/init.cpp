@@ -16,8 +16,12 @@
 
 #include <Python.h>
 
-static struct PyModuleDef _module =
-    {PyModuleDef_HEAD_INIT, "torch._C._dynamo", "", -1, nullptr};
+static struct PyModuleDef _module = {
+    .m_base = PyModuleDef_HEAD_INIT,
+    .m_name = "torch._C._dynamo",
+    .m_doc = "",
+    .m_size = -1,
+    .m_methods = nullptr};
 
 PYBIND11_MAKE_OPAQUE(std::vector<uint8_t>)
 
@@ -437,23 +441,30 @@ PyObject* _get_type_tp_name(
 void _register_functions(PyObject* mod) {
   static auto fns = std::to_array<PyMethodDef>({
       PyMethodDef{
-          "strip_function_call",
-          PYC_FN(_strip_function_call),
-          METH_FASTCALL,
-          nullptr},
+          .ml_name = "strip_function_call",
+          .ml_meth = PYC_FN(_strip_function_call),
+          .ml_flags = METH_FASTCALL,
+          .ml_doc = nullptr},
       PyMethodDef{
-          "is_valid_var_name",
-          PYC_FN(_is_valid_var_name),
-          METH_FASTCALL,
-          nullptr},
+          .ml_name = "is_valid_var_name",
+          .ml_meth = PYC_FN(_is_valid_var_name),
+          .ml_flags = METH_FASTCALL,
+          .ml_doc = nullptr},
       PyMethodDef{
-          "get_type_slots", PYC_FN(_get_type_slots), METH_FASTCALL, nullptr},
+          .ml_name = "get_type_slots",
+          .ml_meth = PYC_FN(_get_type_slots),
+          .ml_flags = METH_FASTCALL,
+          .ml_doc = nullptr},
       PyMethodDef{
-          "get_type_tp_name",
-          PYC_FN(_get_type_tp_name),
-          METH_FASTCALL,
-          nullptr},
-      PyMethodDef{nullptr, nullptr, 0, nullptr},
+          .ml_name = "get_type_tp_name",
+          .ml_meth = PYC_FN(_get_type_tp_name),
+          .ml_flags = METH_FASTCALL,
+          .ml_doc = nullptr},
+      PyMethodDef{
+          .ml_name = nullptr,
+          .ml_meth = nullptr,
+          .ml_flags = 0,
+          .ml_doc = nullptr},
   });
   PyModule_AddFunctions(mod, fns.data());
 }
@@ -516,10 +527,13 @@ void initDynamoBindings(PyObject* torch) {
 
   py::class_<FrameExecStrategy>(m, "_FrameExecStrategy")
       .def(py::init([]() {
-        return FrameExecStrategy{FrameAction::SKIP, FrameAction::DEFAULT};
+        return FrameExecStrategy{
+            .cur_action = FrameAction::SKIP,
+            .recursive_action = FrameAction::DEFAULT};
       }))
       .def(py::init([](FrameAction cur_action, FrameAction recursive_action) {
-        return FrameExecStrategy{cur_action, recursive_action};
+        return FrameExecStrategy{
+            .cur_action = cur_action, .recursive_action = recursive_action};
       }))
       .def_readwrite("cur_action", &FrameExecStrategy::cur_action)
       .def_readwrite("recursive_action", &FrameExecStrategy::recursive_action);

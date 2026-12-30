@@ -120,7 +120,7 @@ void FunctionalStorageImpl::add_update(const Tensor& updated_val, const std::vec
 "work properly, please comment on https://github.com/pytorch/pytorch/issues/104505.");
     }
   }
-  updates_.push_back({updated_val, metas});
+  updates_.push_back({.new_val=updated_val, .view_metas=metas});
   generation_++;
 }
 

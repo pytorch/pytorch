@@ -654,22 +654,34 @@ static PyObject* set_verbose_logger(PyObject* /*dummy*/, PyObject* args) {
 
 // NOLINTNEXTLINE(*array*)
 static PyMethodDef _methods[] = {
-    {"set_autograd_compiler", set_autograd_compiler, METH_VARARGS, nullptr},
-    {"clear_cache", clear_cache, METH_NOARGS, nullptr},
-    {"is_cache_empty", is_cache_empty, METH_NOARGS, nullptr},
-    {"set_verbose_logger", set_verbose_logger, METH_VARARGS, nullptr},
-    {"call_cpp_tensor_pre_hooks",
-     call_cpp_tensor_pre_hooks,
-     METH_VARARGS,
-     nullptr},
-    {nullptr, nullptr, 0, nullptr}};
+    {.ml_name = "set_autograd_compiler",
+     .ml_meth = set_autograd_compiler,
+     .ml_flags = METH_VARARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "clear_cache",
+     .ml_meth = clear_cache,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "is_cache_empty",
+     .ml_meth = is_cache_empty,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "set_verbose_logger",
+     .ml_meth = set_verbose_logger,
+     .ml_flags = METH_VARARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "call_cpp_tensor_pre_hooks",
+     .ml_meth = call_cpp_tensor_pre_hooks,
+     .ml_flags = METH_VARARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr}};
 
 static struct PyModuleDef _module = {
-    PyModuleDef_HEAD_INIT,
-    "torch._C._dynamo.autograd_compiler",
-    "Hooks for compiling autograd",
-    -1,
-    _methods};
+    .m_base = PyModuleDef_HEAD_INIT,
+    .m_name = "torch._C._dynamo.autograd_compiler",
+    .m_doc = "Hooks for compiling autograd",
+    .m_size = -1,
+    .m_methods = _methods};
 
 static PyObject* wrap_lifted_ivalue_args(
     const std::vector<LiftedIValueArg>& lifted_ivalue_args) {

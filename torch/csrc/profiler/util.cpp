@@ -134,7 +134,10 @@ std::vector<FileLineFunc> prepareCallstack(
             src->starting_line_no() + src->lineno_for_offset(range.start());
         entries.emplace_back(
             // NOLINTBEGIN(bugprone-unchecked-optional-access)
-            FileLineFunc{*(src->filename()), line, entry.filename});
+            FileLineFunc{
+                .filename = *(src->filename()),
+                .line = line,
+                .funcname = entry.filename});
         // NOLINTEND(bugprone-unchecked-optional-access)
       }
     }

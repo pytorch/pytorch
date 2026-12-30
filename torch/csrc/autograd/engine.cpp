@@ -1134,8 +1134,8 @@ static variable_list call_function(
     at::setDeterministicAlgorithmsOverride(at::stricterDeterministicOverride(
         node_override,
         at::DeterministicAlgorithmsSetting{
-            ctx.deterministicAlgorithms(),
-            ctx.deterministicAlgorithmsWarnOnly()}));
+            .enabled = ctx.deterministicAlgorithms(),
+            .warn_only = ctx.deterministicAlgorithmsWarnOnly()}));
   }
   auto restore_override =
       c10::make_scope_exit([&node_override, &previous_override]() {

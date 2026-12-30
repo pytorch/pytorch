@@ -550,20 +550,20 @@ PyObject* reduceopmeta___instancecheck__(PyObject* self, PyObject* args) {
 }
 // NOLINTNEXTLINE(*c-arrays)
 PyMethodDef reduceopmeta_methods[] = {
-    {"__instancecheck__",
-     reduceopmeta___instancecheck__,
-     METH_O,
-     "Custom `__instancecheck__` for ReduceOp"},
-    {nullptr, nullptr}};
+    {.ml_name = "__instancecheck__",
+     .ml_meth = reduceopmeta___instancecheck__,
+     .ml_flags = METH_O,
+     .ml_doc = "Custom `__instancecheck__` for ReduceOp"},
+    {.ml_name = nullptr, .ml_meth = nullptr}};
 PyTypeObject* GetReduceOpMetaclass() {
   static auto* metaclass = [] {
     PyTypeObject* base_metaclass =
         pybind11::detail::get_internals().default_metaclass;
     // NOLINTNEXTLINE(*c-arrays)
     PyType_Slot slots[] = {
-        {Py_tp_base, base_metaclass},
-        {Py_tp_methods, reduceopmeta_methods},
-        {0},
+        {.slot = Py_tp_base, .pfunc = base_metaclass},
+        {.slot = Py_tp_methods, .pfunc = reduceopmeta_methods},
+        {.slot = 0},
     };
     PyType_Spec spec = {};
     spec.name = "torch._C._distributed_c10d._ReduceOpMeta";
@@ -5749,8 +5749,11 @@ abort hooks. The backends own the registered hooks for their lifetimes.)");
 
 // c10d methods on torch._C
 static PyMethodDef methods[] = { // NOLINT
-    {"_c10d_init", c10d_init, METH_NOARGS, nullptr},
-    {nullptr, nullptr, 0, nullptr}};
+    {.ml_name = "_c10d_init",
+     .ml_meth = c10d_init,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr}};
 
 // NOLINTNEXTLINE(misc-use-internal-linkage)
 PyMethodDef* python_functions() {

@@ -152,9 +152,9 @@ void initCuspyBindings(py::module& m) {
           for (const auto& f : fields) {
             auto ft = f.cast<py::tuple>();
             layout.fields.push_back(
-                {ft[0].cast<int>(),
-                 ft[1].cast<size_t>(),
-                 ft[2].cast<size_t>()});
+                {.field_id = ft[0].cast<int>(),
+                 .offset = ft[1].cast<size_t>(),
+                 .size = ft[2].cast<size_t>()});
           }
           layouts.push_back(std::move(layout));
         }
@@ -360,12 +360,12 @@ void initCuspyBindings(py::module& m) {
         for (const auto& item : tracks) {
           auto t = item.cast<py::tuple>();
           track_vec.push_back(
-              {t[0].cast<uint64_t>(),
-               t[1].cast<uint64_t>(),
-               t[2].cast<bool>(),
-               t[3].cast<int32_t>(),
-               t[4].cast<int32_t>(),
-               t[5].cast<std::string>()});
+              {.uuid = t[0].cast<uint64_t>(),
+               .parent = t[1].cast<uint64_t>(),
+               .is_process = t[2].cast<bool>(),
+               .pid = t[3].cast<int32_t>(),
+               .tid = t[4].cast<int32_t>(),
+               .name = t[5].cast<std::string>()});
         }
         std::vector<std::string> name_vec;
         name_vec.reserve(name_table.size());
@@ -391,17 +391,17 @@ void initCuspyBindings(py::module& m) {
           for (const auto& s : g[4].cast<py::list>()) {
             auto t = s.cast<py::tuple>();
             pg.int_annos.push_back(
-                {t[0].cast<std::string>(),
-                 i64(t[1]),
-                 t[2].cast<bool>(),
-                 u8(t[3])});
+                {.key = t[0].cast<std::string>(),
+                 .vals = i64(t[1]),
+                 .skip_zero = t[2].cast<bool>(),
+                 .present = u8(t[3])});
           }
           for (const auto& s : g[5].cast<py::list>()) {
             auto t = s.cast<py::tuple>();
             pg.str_annos.push_back(
-                {t[0].cast<std::string>(),
-                 i64(t[1]),
-                 t[2].cast<std::vector<std::string>>()});
+                {.key = t[0].cast<std::string>(),
+                 .idx = i64(t[1]),
+                 .table = t[2].cast<std::vector<std::string>>()});
           }
           for (const auto& s : g[6].cast<py::list>()) {
             auto t = s.cast<py::tuple>();
@@ -409,7 +409,8 @@ void initCuspyBindings(py::module& m) {
             for (const auto& col : t[1].cast<py::list>()) {
               cols.push_back(i64(col));
             }
-            pg.arr_annos.push_back({t[0].cast<std::string>(), std::move(cols)});
+            pg.arr_annos.push_back(
+                {.key = t[0].cast<std::string>(), .cols = std::move(cols)});
           }
           for (const auto& s : g[7].cast<py::list>()) {
             auto t = s.cast<py::tuple>();
@@ -417,7 +418,8 @@ void initCuspyBindings(py::module& m) {
             const int64_t* offsets = csr_offsets(
                 t[0], pg.n, PyBytes_GET_SIZE(blob.ptr()), "json_annos");
             keepalive.push_back(blob);
-            pg.json_annos.push_back({offsets, PyBytes_AS_STRING(blob.ptr())});
+            pg.json_annos.push_back(
+                {.offsets = offsets, .buffer = PyBytes_AS_STRING(blob.ptr())});
           }
           pg.flow = g[8].is_none() ? nullptr : i64(g[8]);
           // gpu_corr: (int64_offsets, int64_ids) CSR or None.
@@ -463,7 +465,9 @@ void initCuspyBindings(py::module& m) {
           for (const auto& e : h.cast<py::list>()) {
             auto t = e.cast<py::tuple>();
             v.push_back(
-                {t[0].cast<std::string>(), i64(t[1]), t[2].cast<bool>()});
+                {.key = t[0].cast<std::string>(),
+                 .vals = i64(t[1]),
+                 .skip_zero = t[2].cast<bool>()});
           }
           return v;
         };
@@ -471,7 +475,9 @@ void initCuspyBindings(py::module& m) {
           std::vector<torch::profiler::impl::PftraceComputeName> v;
           for (const auto& e : h.cast<py::list>()) {
             auto t = e.cast<py::tuple>();
-            v.push_back({t[0].cast<uint64_t>(), t[1].cast<std::string>()});
+            v.push_back(
+                {.iid = t[0].cast<uint64_t>(),
+                 .name = t[1].cast<std::string>()});
           }
           return v;
         };
@@ -480,13 +486,14 @@ void initCuspyBindings(py::module& m) {
           for (const auto& s : r[0].cast<py::list>()) {
             auto t = s.cast<py::tuple>();
             spec_vec.push_back(
-                {t[0].cast<uint64_t>(),
-                 t[1].cast<std::string>(),
-                 t[2].cast<int32_t>()});
+                {.iid = t[0].cast<uint64_t>(),
+                 .name = t[1].cast<std::string>(),
+                 .category = t[2].cast<int32_t>()});
           }
           for (const auto& s : r[1].cast<py::list>()) {
             auto t = s.cast<py::tuple>();
-            ctx_vec.push_back({t[0].cast<uint64_t>(), t[1].cast<int32_t>()});
+            ctx_vec.push_back(
+                {.iid = t[0].cast<uint64_t>(), .pid = t[1].cast<int32_t>()});
           }
           if (!r[2].is_none()) {
             auto sc = r[2].cast<py::tuple>();
@@ -517,7 +524,8 @@ void initCuspyBindings(py::module& m) {
               for (const auto& e : r[6].cast<py::list>()) {
                 auto t = e.cast<py::tuple>();
                 stages.const_extra.push_back(
-                    {t[0].cast<std::string>(), t[1].cast<std::string>()});
+                    {.key = t[0].cast<std::string>(),
+                     .value = t[1].cast<std::string>()});
               }
             }
             if (!r[4].is_none()) {
@@ -532,7 +540,9 @@ void initCuspyBindings(py::module& m) {
               for (const auto& e : lc[7].cast<py::list>()) {
                 auto t = e.cast<py::tuple>();
                 stages.launch_args.push_back(
-                    {t[0].cast<uint64_t>(), i64(t[1]), t[2].cast<bool>()});
+                    {.name_iid = t[0].cast<uint64_t>(),
+                     .vals = i64(t[1]),
+                     .skip_zero = t[2].cast<bool>()});
               }
             }
             if (py::len(r) > 5 && !r[5].is_none()) {

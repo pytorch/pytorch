@@ -3488,192 +3488,326 @@ static PyObject* THPVariable__use_count(PyObject* self, PyObject* noargs) {
 // them manually. TODO: make declarable in native_functions
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
 static struct PyGetSetDef THPVariable_properties[] = {
-    {"_python_dispatch",
-     (getter)THPVariable_get_python_dispatch,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"T", (getter)PropertyT::getter, nullptr, nullptr, nullptr},
-    {"H", (getter)PropertyH::getter, nullptr, nullptr, nullptr},
-    {"mT", (getter)PropertymT::getter, nullptr, nullptr, nullptr},
-    {"mH", (getter)PropertymH::getter, nullptr, nullptr, nullptr},
-    {"_cdata", (getter)THPVariable_get_cdata, nullptr, nullptr, nullptr},
-    {"_version", (getter)THPVariable_get_version, nullptr, nullptr, nullptr},
-    {"grad_fn", (getter)THPVariable_get_grad_fn, nullptr, nullptr, nullptr},
-    {"_grad_fn",
-     (getter)THPVariable_get_grad_fn,
-     (setter)THPVariable_set_grad_fn,
-     nullptr,
-     nullptr},
-    {"is_leaf", (getter)THPVariable_is_leaf, nullptr, nullptr, nullptr},
-    {"retains_grad",
-     (getter)THPVariable_retains_grad,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"data",
-     (getter)PropertyData::getter,
-     (setter)THPVariable_set_data,
-     nullptr,
-     nullptr},
-    {"_grad",
-     (getter)PropertyGrad::getter,
-     (setter)THPVariable_set_grad,
-     nullptr,
-     nullptr}, // Allows the python class to override .grad
-    {"grad",
-     (getter)PropertyGrad::getter,
-     (setter)THPVariable_set_grad,
-     nullptr,
-     nullptr},
-    {"_base", (getter)THPVariable_get_base, nullptr, nullptr, nullptr},
-    {"volatile",
-     (getter)THPVariable_get_volatile,
-     (setter)THPVariable_set_volatile,
-     nullptr,
-     nullptr},
-    {"output_nr", (getter)THPVariable_get_output_nr, nullptr, nullptr, nullptr},
-    {"requires_grad",
-     (getter)THPVariable_get_requires_grad,
-     (setter)THPVariable_set_requires_grad,
-     nullptr,
-     nullptr},
-    {"_backward_hooks",
-     (getter)THPVariable_get_backwards_hooks,
-     (setter)THPVariable_set_backwards_hooks,
-     nullptr,
-     nullptr},
-    {"_post_accumulate_grad_hooks",
-     (getter)THPVariable_get_post_accumulate_grad_hooks,
-     (setter)THPVariable_set_post_accumulate_grad_hooks,
-     nullptr,
-     nullptr},
-    {"name", (getter)THPVariable_get_name, nullptr, nullptr, nullptr},
-    {"shape", (getter)THPVariable_get_shape, nullptr, nullptr, nullptr},
-    {"is_cuda", (getter)THPVariable_is_cuda, nullptr, nullptr, nullptr},
-    {"is_mtia", (getter)THPVariable_is_mtia, nullptr, nullptr, nullptr},
-    {"is_cpu", (getter)THPVariable_is_cpu, nullptr, nullptr, nullptr},
-    {"is_xla", (getter)THPVariable_is_xla, nullptr, nullptr, nullptr},
-    {"is_xpu", (getter)THPVariable_is_xpu, nullptr, nullptr, nullptr},
-    {"is_ipu", (getter)THPVariable_is_ipu, nullptr, nullptr, nullptr},
-    {"is_sparse", (getter)THPVariable_is_sparse, nullptr, nullptr, nullptr},
-    {"is_sparse_csr",
-     (getter)THPVariable_is_sparse_csr,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"is_mkldnn", (getter)THPVariable_is_mkldnn, nullptr, nullptr, nullptr},
-    {"is_mps", (getter)THPVariable_is_mps, nullptr, nullptr, nullptr},
-    {"is_maia", (getter)THPVariable_is_maia, nullptr, nullptr, nullptr},
-    {"is_vulkan", (getter)THPVariable_is_vulkan, nullptr, nullptr, nullptr},
-    {"is_complex", (getter)THPVariable_is_complex, nullptr, nullptr, nullptr},
-    {"is_quantized",
-     (getter)THPVariable_is_quantized,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"is_meta", (getter)THPVariable_is_meta, nullptr, nullptr, nullptr},
-    {"is_nested", (getter)THPVariable_is_nested, nullptr, nullptr, nullptr},
-    {"_has_symbolic_sizes_strides",
-     (getter)THPVariable_has_symbolic_sizes_strides,
-     nullptr,
-     nullptr,
-     nullptr},
-    {"dtype", (getter)THPVariable_dtype, nullptr, nullptr, nullptr},
-    {"layout", (getter)THPVariable_layout, nullptr, nullptr, nullptr},
-    {"device", (getter)THPVariable_device, nullptr, nullptr, nullptr},
-    {"ndim", (getter)THPVariable_get_ndim, nullptr, nullptr, nullptr},
-    {"nbytes", (getter)THPVariable_get_nbytes, nullptr, nullptr, nullptr},
-    {"itemsize", (getter)THPVariable_get_itemsize, nullptr, nullptr, nullptr},
-    {"real",
-     (getter)PropertyReal::getter,
-     (setter)THPVariable_set_real,
-     nullptr,
-     nullptr},
-    {"imag",
-     (getter)PropertyImag::getter,
-     (setter)THPVariable_set_imag,
-     nullptr,
-     nullptr},
-    {"grad_dtype",
-     (getter)THPVariable_get_grad_dtype,
-     (setter)THPVariable_set_grad_dtype,
-     nullptr,
-     nullptr},
-    {"_has_grad_dtype_override",
-     (getter)THPVariable_get_has_grad_dtype_override,
-     nullptr,
-     nullptr,
-     nullptr},
-    {nullptr}};
+    {.name = "_python_dispatch",
+     .get = (getter)THPVariable_get_python_dispatch,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "T",
+     .get = (getter)PropertyT::getter,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "H",
+     .get = (getter)PropertyH::getter,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "mT",
+     .get = (getter)PropertymT::getter,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "mH",
+     .get = (getter)PropertymH::getter,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_cdata",
+     .get = (getter)THPVariable_get_cdata,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_version",
+     .get = (getter)THPVariable_get_version,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "grad_fn",
+     .get = (getter)THPVariable_get_grad_fn,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_grad_fn",
+     .get = (getter)THPVariable_get_grad_fn,
+     .set = (setter)THPVariable_set_grad_fn,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_leaf",
+     .get = (getter)THPVariable_is_leaf,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "retains_grad",
+     .get = (getter)THPVariable_retains_grad,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "data",
+     .get = (getter)PropertyData::getter,
+     .set = (setter)THPVariable_set_data,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_grad",
+     .get = (getter)PropertyGrad::getter,
+     .set = (setter)THPVariable_set_grad,
+     .doc = nullptr,
+     .closure = nullptr}, // Allows the python class to override .grad
+    {.name = "grad",
+     .get = (getter)PropertyGrad::getter,
+     .set = (setter)THPVariable_set_grad,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_base",
+     .get = (getter)THPVariable_get_base,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "volatile",
+     .get = (getter)THPVariable_get_volatile,
+     .set = (setter)THPVariable_set_volatile,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "output_nr",
+     .get = (getter)THPVariable_get_output_nr,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "requires_grad",
+     .get = (getter)THPVariable_get_requires_grad,
+     .set = (setter)THPVariable_set_requires_grad,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_backward_hooks",
+     .get = (getter)THPVariable_get_backwards_hooks,
+     .set = (setter)THPVariable_set_backwards_hooks,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_post_accumulate_grad_hooks",
+     .get = (getter)THPVariable_get_post_accumulate_grad_hooks,
+     .set = (setter)THPVariable_set_post_accumulate_grad_hooks,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "name",
+     .get = (getter)THPVariable_get_name,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "shape",
+     .get = (getter)THPVariable_get_shape,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_cuda",
+     .get = (getter)THPVariable_is_cuda,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_mtia",
+     .get = (getter)THPVariable_is_mtia,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_cpu",
+     .get = (getter)THPVariable_is_cpu,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_xla",
+     .get = (getter)THPVariable_is_xla,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_xpu",
+     .get = (getter)THPVariable_is_xpu,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_ipu",
+     .get = (getter)THPVariable_is_ipu,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_sparse",
+     .get = (getter)THPVariable_is_sparse,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_sparse_csr",
+     .get = (getter)THPVariable_is_sparse_csr,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_mkldnn",
+     .get = (getter)THPVariable_is_mkldnn,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_mps",
+     .get = (getter)THPVariable_is_mps,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_maia",
+     .get = (getter)THPVariable_is_maia,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_vulkan",
+     .get = (getter)THPVariable_is_vulkan,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_complex",
+     .get = (getter)THPVariable_is_complex,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_quantized",
+     .get = (getter)THPVariable_is_quantized,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_meta",
+     .get = (getter)THPVariable_is_meta,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "is_nested",
+     .get = (getter)THPVariable_is_nested,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_has_symbolic_sizes_strides",
+     .get = (getter)THPVariable_has_symbolic_sizes_strides,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "dtype",
+     .get = (getter)THPVariable_dtype,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "layout",
+     .get = (getter)THPVariable_layout,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "device",
+     .get = (getter)THPVariable_device,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "ndim",
+     .get = (getter)THPVariable_get_ndim,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "nbytes",
+     .get = (getter)THPVariable_get_nbytes,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "itemsize",
+     .get = (getter)THPVariable_get_itemsize,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "real",
+     .get = (getter)PropertyReal::getter,
+     .set = (setter)THPVariable_set_real,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "imag",
+     .get = (getter)PropertyImag::getter,
+     .set = (setter)THPVariable_set_imag,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "grad_dtype",
+     .get = (getter)THPVariable_get_grad_dtype,
+     .set = (setter)THPVariable_set_grad_dtype,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = "_has_grad_dtype_override",
+     .get = (getter)THPVariable_get_has_grad_dtype_override,
+     .set = nullptr,
+     .doc = nullptr,
+     .closure = nullptr},
+    {.name = nullptr}};
 
 static PyMappingMethods THPVariable_as_mapping = {
-    THPVariable_length,
-    THPVariable_getitem,
-    THPVariable_setitem,
+    .mp_length = THPVariable_length,
+    .mp_subscript = THPVariable_getitem,
+    .mp_ass_subscript = THPVariable_setitem,
 };
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
 static PyMethodDef extra_methods[] = {
-    {"as_subclass",
-     castPyCFunctionWithKeywords(THPVariable_as_subclass),
-     METH_VARARGS | METH_KEYWORDS,
-     nullptr},
-    {"_make_subclass",
-     castPyCFunctionWithKeywords(THPVariable_make_subclass),
-     METH_STATIC | METH_VARARGS | METH_KEYWORDS,
-     nullptr},
-    {"_make_wrapper_subclass",
-     castPyCFunctionWithKeywords(THPVariable_make_wrapper_subclass),
-     METH_STATIC | METH_VARARGS | METH_KEYWORDS,
-     nullptr},
-    {"_dtensor__new__",
-     castPyCFunctionWithKeywords(THPVariable_dtensor_new),
-     METH_STATIC | METH_VARARGS | METH_KEYWORDS,
-     nullptr},
-    {"_fix_weakref", THPVariable_fix_weakref, METH_NOARGS, nullptr},
-    {"_view_func",
-     castPyCFunctionWithKeywords(THPVariable_view_func),
-     METH_VARARGS | METH_KEYWORDS,
-     nullptr},
-    {"_view_func_unsafe",
-     castPyCFunctionWithKeywords(THPVariable_view_func_unsafe),
-     METH_VARARGS | METH_KEYWORDS,
-     nullptr},
-    {"_rev_view_func_unsafe",
-     THPVariable_rev_view_func_unsafe,
-     METH_O,
-     nullptr},
-    {"_use_count", THPVariable__use_count, METH_NOARGS, nullptr},
-    {nullptr}};
+    {.ml_name = "as_subclass",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_as_subclass),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
+    {.ml_name = "_make_subclass",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_make_subclass),
+     .ml_flags = METH_STATIC | METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
+    {.ml_name = "_make_wrapper_subclass",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_make_wrapper_subclass),
+     .ml_flags = METH_STATIC | METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
+    {.ml_name = "_dtensor__new__",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_dtensor_new),
+     .ml_flags = METH_STATIC | METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
+    {.ml_name = "_fix_weakref",
+     .ml_meth = THPVariable_fix_weakref,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "_view_func",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_view_func),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
+    {.ml_name = "_view_func_unsafe",
+     .ml_meth = castPyCFunctionWithKeywords(THPVariable_view_func_unsafe),
+     .ml_flags = METH_VARARGS | METH_KEYWORDS,
+     .ml_doc = nullptr},
+    {.ml_name = "_rev_view_func_unsafe",
+     .ml_meth = THPVariable_rev_view_func_unsafe,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "_use_count",
+     .ml_meth = THPVariable__use_count,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr}};
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
 static PyMethodDef extra_dtensor_functions[] = {
-    {"_DTensor_OpSchema_post_init",
-     DTensor_OpSchema_post_init,
-     METH_O,
-     nullptr},
-    {"_DTensor_OpSchema_recompute_comparison_key",
-     DTensor_OpSchema_recompute_comparison_key,
-     METH_O,
-     nullptr},
-    {"_DTensor_compute_global_tensor_info",
-     castPyCFunctionFast(DTensor_compute_global_tensor_info),
-     METH_FASTCALL,
-     compute_global_tensor_info_doc},
-    {"_get_DTensor_sharding_propagator_cache_stats",
-     get_DTensor_sharding_propagator_cache_stats,
-     METH_NOARGS,
-     nullptr},
-    {"_clear_DTensor_sharding_propagator_cache",
-     clear_DTensor_sharding_propagator_cache,
-     METH_NOARGS,
-     nullptr},
-    {"_reinit_DTensor_dispatch_logger",
-     reinit_DTensor_dispatch_logger,
-     METH_NOARGS,
-     nullptr},
-    {nullptr}};
+    {.ml_name = "_DTensor_OpSchema_post_init",
+     .ml_meth = DTensor_OpSchema_post_init,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "_DTensor_OpSchema_recompute_comparison_key",
+     .ml_meth = DTensor_OpSchema_recompute_comparison_key,
+     .ml_flags = METH_O,
+     .ml_doc = nullptr},
+    {.ml_name = "_DTensor_compute_global_tensor_info",
+     .ml_meth = castPyCFunctionFast(DTensor_compute_global_tensor_info),
+     .ml_flags = METH_FASTCALL,
+     .ml_doc = compute_global_tensor_info_doc},
+    {.ml_name = "_get_DTensor_sharding_propagator_cache_stats",
+     .ml_meth = get_DTensor_sharding_propagator_cache_stats,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "_clear_DTensor_sharding_propagator_cache",
+     .ml_meth = clear_DTensor_sharding_propagator_cache,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = "_reinit_DTensor_dispatch_logger",
+     .ml_meth = reinit_DTensor_dispatch_logger,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr}};
 
 struct THPVariableMeta {
   PyHeapTypeObject base;
@@ -3685,45 +3819,45 @@ static int THPVariableMetaType_init(
     PyObject* kwargs);
 
 static PyTypeObject THPVariableMetaType = {
-    PyVarObject_HEAD_INIT(DEFERRED_ADDRESS(&PyType_Type), 0)
-    "torch._C._TensorMeta", /* tp_name */
-    sizeof(THPVariableMeta), /* tp_basicsize */
-    0, /* tp_itemsize */
-    nullptr, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    nullptr, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
+    .ob_base =PyVarObject_HEAD_INIT(DEFERRED_ADDRESS(&PyType_Type), 0)
+    .tp_name = "torch._C._TensorMeta", /* tp_name */
+    .tp_basicsize = sizeof(THPVariableMeta), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = nullptr, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = nullptr, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
     // NOLINTNEXTLINE(misc-redundant-expression)
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
-    nullptr, /* tp_doc */
-    nullptr, /* tp_traverse */
-    nullptr, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    nullptr, /* tp_methods */
-    nullptr, /* tp_members */
-    nullptr, /* tp_getset */
-    DEFERRED_ADDRESS(&PyType_Type), /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    THPVariableMetaType_init, /* tp_init */
-    nullptr, /* tp_alloc */
-    nullptr, /* tp_new */
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE, /* tp_flags */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = nullptr, /* tp_traverse */
+    .tp_clear = nullptr, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = nullptr, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = nullptr, /* tp_getset */
+    .tp_base = DEFERRED_ADDRESS(&PyType_Type), /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = THPVariableMetaType_init, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
+    .tp_new = nullptr, /* tp_new */
 };
 
 static void THPVariable_dealloc(PyObject* self);
@@ -3731,48 +3865,48 @@ static int THPVariable_clear(THPVariable* self);
 static int THPVariable_traverse(PyObject* self, visitproc visit, void* arg);
 
 static PyTypeObject THPVariableType = {
-    PyVarObject_HEAD_INIT(&THPVariableMetaType, 0)
-    "torch._C.TensorBase", /* tp_name */
-    sizeof(THPVariable), /* tp_basicsize */
-    0, /* tp_itemsize */
-    THPVariable_dealloc, /* tp_dealloc */
-    0, /* tp_vectorcall_offset */
-    nullptr, /* tp_getattr */
-    nullptr, /* tp_setattr */
-    nullptr, /* tp_reserved */
-    nullptr, /* tp_repr */
-    nullptr, /* tp_as_number */
-    nullptr, /* tp_as_sequence */
-    &THPVariable_as_mapping, /* tp_as_mapping */
-    nullptr, /* tp_hash  */
-    nullptr, /* tp_call */
-    nullptr, /* tp_str */
-    nullptr, /* tp_getattro */
-    nullptr, /* tp_setattro */
-    nullptr, /* tp_as_buffer */
+    .ob_base =PyVarObject_HEAD_INIT(&THPVariableMetaType, 0)
+    .tp_name = "torch._C.TensorBase", /* tp_name */
+    .tp_basicsize = sizeof(THPVariable), /* tp_basicsize */
+    .tp_itemsize = 0, /* tp_itemsize */
+    .tp_dealloc = THPVariable_dealloc, /* tp_dealloc */
+    .tp_vectorcall_offset = 0, /* tp_vectorcall_offset */
+    .tp_getattr = nullptr, /* tp_getattr */
+    .tp_setattr = nullptr, /* tp_setattr */
+    .tp_as_async = nullptr, /* tp_reserved */
+    .tp_repr = nullptr, /* tp_repr */
+    .tp_as_number = nullptr, /* tp_as_number */
+    .tp_as_sequence = nullptr, /* tp_as_sequence */
+    .tp_as_mapping = &THPVariable_as_mapping, /* tp_as_mapping */
+    .tp_hash = nullptr, /* tp_hash  */
+    .tp_call = nullptr, /* tp_call */
+    .tp_str = nullptr, /* tp_str */
+    .tp_getattro = nullptr, /* tp_getattro */
+    .tp_setattro = nullptr, /* tp_setattro */
+    .tp_as_buffer = nullptr, /* tp_as_buffer */
     // NOLINTNEXTLINE(misc-redundant-expression)
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE |
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE |
         Py_TPFLAGS_HAVE_GC, /* tp_flags */
-    nullptr, /* tp_doc */
-    (traverseproc)THPVariable_traverse, /* tp_traverse */
-    (inquiry)THPVariable_clear, /* tp_clear */
-    nullptr, /* tp_richcompare */
-    0, /* tp_weaklistoffset */
-    nullptr, /* tp_iter */
-    nullptr, /* tp_iternext */
-    nullptr, /* tp_methods */
-    nullptr, /* tp_members */
-    THPVariable_properties, /* tp_getset */
-    nullptr, /* tp_base */
-    nullptr, /* tp_dict */
-    nullptr, /* tp_descr_get */
-    nullptr, /* tp_descr_set */
-    0, /* tp_dictoffset */
-    nullptr, /* tp_init */
-    nullptr, /* tp_alloc */
+    .tp_doc = nullptr, /* tp_doc */
+    .tp_traverse = (traverseproc)THPVariable_traverse, /* tp_traverse */
+    .tp_clear = (inquiry)THPVariable_clear, /* tp_clear */
+    .tp_richcompare = nullptr, /* tp_richcompare */
+    .tp_weaklistoffset = 0, /* tp_weaklistoffset */
+    .tp_iter = nullptr, /* tp_iter */
+    .tp_iternext = nullptr, /* tp_iternext */
+    .tp_methods = nullptr, /* tp_methods */
+    .tp_members = nullptr, /* tp_members */
+    .tp_getset = THPVariable_properties, /* tp_getset */
+    .tp_base = nullptr, /* tp_base */
+    .tp_dict = nullptr, /* tp_dict */
+    .tp_descr_get = nullptr, /* tp_descr_get */
+    .tp_descr_set = nullptr, /* tp_descr_set */
+    .tp_dictoffset = 0, /* tp_dictoffset */
+    .tp_init = nullptr, /* tp_init */
+    .tp_alloc = nullptr, /* tp_alloc */
     // Although new is provided here, it is illegal to call this with cls ==
     // THPVariableMeta.  Instead, subclass it first and then construct it
-    THPVariable_pynew, /* tp_new */
+    .tp_new = THPVariable_pynew, /* tp_new */
 };
 
 PyObject* THPVariable_pynew(

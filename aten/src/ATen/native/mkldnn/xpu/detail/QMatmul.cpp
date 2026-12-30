@@ -437,7 +437,7 @@ static inline ScaleSpec make_scale_spec(
     case at::blas::ScalingType::TensorWise: {
       // Scale tensorwise. The same as `--attr-scales=common`.
       // mask=0: scale whole tensor, groups={}: no grouping needed
-      return {0, {}, dnnl::memory::data_type::f32};
+      return {.mask = 0, .groups = {}, .dtype = dnnl::memory::data_type::f32};
     }
 
     case at::blas::ScalingType::RowWise: {
@@ -446,9 +446,10 @@ static inline ScaleSpec make_scale_spec(
       //   SRC: groups={1, K} -> one scale per row (M scales)
       //   WEI: groups={K, 1} -> one scale per column (N scales)
       return {
-          (1 << 0) | (1 << 1),
-          is_src ? dnnl::memory::dims{1, K} : dnnl::memory::dims{K, 1},
-          dnnl::memory::data_type::f32};
+          .mask = (1 << 0) | (1 << 1),
+          .groups =
+              is_src ? dnnl::memory::dims{1, K} : dnnl::memory::dims{K, 1},
+          .dtype = dnnl::memory::data_type::f32};
     }
 
     case at::blas::ScalingType::BlockWise1x128: {
@@ -460,9 +461,10 @@ static inline ScaleSpec make_scale_spec(
           ? dnnl::memory::data_type::e8m0
           : dnnl::memory::data_type::f32;
       return {
-          mask,
-          is_src ? dnnl::memory::dims{1, 128} : dnnl::memory::dims{128, 1},
-          dt};
+          .mask = mask,
+          .groups =
+              is_src ? dnnl::memory::dims{1, 128} : dnnl::memory::dims{128, 1},
+          .dtype = dt};
     }
 
     case at::blas::ScalingType::BlockWise128x128: {
@@ -473,7 +475,8 @@ static inline ScaleSpec make_scale_spec(
       auto dt = (scale_dtype == at::kFloat8_e8m0fnu)
           ? dnnl::memory::data_type::e8m0
           : dnnl::memory::data_type::f32;
-      return {mask, dnnl::memory::dims{128, 128}, dt};
+      return {
+          .mask = mask, .groups = dnnl::memory::dims{128, 128}, .dtype = dt};
     }
 
     case at::blas::ScalingType::BlockWise1x32: {
@@ -483,9 +486,10 @@ static inline ScaleSpec make_scale_spec(
       // mask={(1 << 0) | (1 << 1)}: Scale on both dim0 and dim1
       // Scale dtype is e8m0
       return {
-          (1 << 0) | (1 << 1),
-          is_src ? dnnl::memory::dims{1, 32} : dnnl::memory::dims{32, 1},
-          dnnl::memory::data_type::e8m0};
+          .mask = (1 << 0) | (1 << 1),
+          .groups =
+              is_src ? dnnl::memory::dims{1, 32} : dnnl::memory::dims{32, 1},
+          .dtype = dnnl::memory::data_type::e8m0};
     }
 
     case at::blas::ScalingType::BlockWise1x16: {
@@ -495,9 +499,10 @@ static inline ScaleSpec make_scale_spec(
       // mask={(1 << 0) | (1 << 1)}: Scale on both dim0 and dim1
       // Scale dtype is float8_e4m3fn -> oneDNN f8_e4m3
       return {
-          (1 << 0) | (1 << 1),
-          is_src ? dnnl::memory::dims{1, 16} : dnnl::memory::dims{16, 1},
-          dnnl::memory::data_type::f8_e4m3};
+          .mask = (1 << 0) | (1 << 1),
+          .groups =
+              is_src ? dnnl::memory::dims{1, 16} : dnnl::memory::dims{16, 1},
+          .dtype = dnnl::memory::data_type::f8_e4m3};
     }
 
     default:

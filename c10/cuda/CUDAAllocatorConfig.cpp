@@ -40,7 +40,8 @@ std::optional<ExpandableSegmentReserveSpec> reserveSpec(
       value <= 0.0) {
     return std::nullopt;
   }
-  return ExpandableSegmentReserveSpec{/*is_fraction=*/!is_gib, value};
+  return ExpandableSegmentReserveSpec{
+      /*is_fraction=*/.is_fraction = !is_gib, .value = value};
 }
 
 // A reserve from a dict: a fraction of device memory, or "<n>G" for GiB.
@@ -54,7 +55,8 @@ ExpandableSegmentReserveSpec typedReserveSpec(
   } else if (const double fraction =
                  c10::CachingAllocator::settingDouble(key, value);
              fraction > 0) {
-    spec = ExpandableSegmentReserveSpec{/*is_fraction=*/true, fraction};
+    spec = ExpandableSegmentReserveSpec{
+        /*is_fraction=*/.is_fraction = true, .value = fraction};
   }
   TORCH_CHECK_VALUE(
       spec,
@@ -229,14 +231,14 @@ CUDAAllocatorConfig::options() {
       // None means no reserve, as when the option is absent. A config string
       // ignores a bad reserve, with a warning.
       {"expandable_segments_reserve",
-       {[prepare_reserve](
-            Self& config, const ConfigEntry& entry) -> SettingUpdate {
+       {.parse = [prepare_reserve](
+                     Self& config, const ConfigEntry& entry) -> SettingUpdate {
           if (!parseReserveSpec(entry.value)) {
             return [] {};
           }
           return prepare_reserve(config, entry.key, entry.value);
         },
-        [](const Self& config) -> SettingValue {
+        .get = [](const Self& config) -> SettingValue {
           std::lock_guard<std::mutex> lock(config.m_reserve_mutex);
           if (!config.m_expandable_segments_reserve_set) {
             return std::monostate{};
@@ -244,26 +246,27 @@ CUDAAllocatorConfig::options() {
           return reserveSetting<SettingValue>(
               config.m_expandable_segments_reserve);
         },
-        prepare_reserve}},
+        .prepare = prepare_reserve}},
       // A config string skips a bad reserve in the list, with a warning.
       {"expandable_segments_reserve_by_class",
-       {[prepare_reserve_by_class](Self& config, const ConfigEntry& entry) {
-          TORCH_CHECK_VALUE(
-              entry.items,
-              "Expected a list for allocator option '",
-              entry.key,
-              "' but got '",
-              entry.value,
-              "'");
-          SettingDict reserves;
-          for (const auto& [name, value] : *entry.items) {
-            if (parseReserveSpec(value)) {
-              reserves[name] = value;
-            }
-          }
-          return prepare_reserve_by_class(config, entry.key, reserves);
-        },
-        [](const Self& config) -> SettingValue {
+       {.parse =
+            [prepare_reserve_by_class](Self& config, const ConfigEntry& entry) {
+              TORCH_CHECK_VALUE(
+                  entry.items,
+                  "Expected a list for allocator option '",
+                  entry.key,
+                  "' but got '",
+                  entry.value,
+                  "'");
+              SettingDict reserves;
+              for (const auto& [name, value] : *entry.items) {
+                if (parseReserveSpec(value)) {
+                  reserves[name] = value;
+                }
+              }
+              return prepare_reserve_by_class(config, entry.key, reserves);
+            },
+        .get = [](const Self& config) -> SettingValue {
           std::lock_guard<std::mutex> lock(config.m_reserve_mutex);
           SettingDict reserves;
           for (const auto& [name, spec] :
@@ -272,7 +275,7 @@ CUDAAllocatorConfig::options() {
           }
           return reserves;
         },
-        prepare_reserve_by_class}}};
+        .prepare = prepare_reserve_by_class}}};
   return options;
 }
 

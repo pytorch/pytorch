@@ -130,8 +130,11 @@ PyObject* faulty_agent_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
 } // namespace
 
 static PyMethodDef methods[] = { // NOLINT
-    {"_faulty_agent_init", faulty_agent_init, METH_NOARGS, nullptr},
-    {nullptr, nullptr, 0, nullptr}};
+    {.ml_name = "_faulty_agent_init",
+     .ml_meth = faulty_agent_init,
+     .ml_flags = METH_NOARGS,
+     .ml_doc = nullptr},
+    {.ml_name = nullptr, .ml_meth = nullptr, .ml_flags = 0, .ml_doc = nullptr}};
 
 PyMethodDef* python_functions() {
   return methods;
