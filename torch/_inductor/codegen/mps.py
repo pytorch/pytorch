@@ -485,6 +485,7 @@ class MetalOverrides(OpOverrides):
 
     @staticmethod
     def floordiv(a: CSEVariable, b: CSEVariable) -> str:
+        # Masked branches reuse temporary names, so compare CSE variables by identity.
         # Require a literal divisor. Inferred bounds can miss rounding in computed values.
         if (
             V.kernel.sort_indices.get(a.name) is a
