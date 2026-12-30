@@ -1,4 +1,5 @@
 # Owner(s): ["module: dynamo"]
+import collections
 import importlib
 import os
 import sys
@@ -7,6 +8,9 @@ from contextlib import contextmanager
 
 import torch
 import torch._dynamo
+
+
+MyTuple = collections.namedtuple("MyTuple", ["a", "b", "ab"])
 
 
 g_tensor_export = torch.ones(10)
