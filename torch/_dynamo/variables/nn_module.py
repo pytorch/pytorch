@@ -75,6 +75,7 @@ from ..utils import (
     set_example_value,
     unpatched_nn_module_call,
     unpatched_nn_module_call_impl,
+    unpatched_nn_module_getattr,
 )
 from .base import Method, typestr, ValueMutationNew, VariableTracker
 from .functions import invoke_and_store_as_constant
@@ -1515,7 +1516,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 fn_vt = VariableTracker.build(tx, fn, source=source, realize=True)
                 return fn_vt.call_function(tx, [self] + list(args), kwargs)
             else:
-                # This call skips resolve_type_attr, so guard the class
+                # This call skips _resolve_descriptor_get, so guard the class
                 # function's __code__ here the same way (forward, or a
                 # user-defined __call__).
                 if source is not None and can_guard_class_function_code(tx, fn):
@@ -1737,6 +1738,29 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             # noqa: RVT001
             return variables.NNModuleHooksDictVariable(result, source=hooks_dict_source)
         return super().tp_getattro_impl(tx, name)
+
+    def _call_user_getattr(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
+        getattr_fn = self._check_for_getattr()
+        if (
+            getattr_fn is unpatched_nn_module_getattr
+            and istype(self.value._parameters, dict)
+            and istype(self.value._buffers, dict)
+            and istype(self.value._modules, dict)
+        ):
+            out = self.manually_trace_nn_module_getattr(tx, name)
+        else:
+            out = super()._call_user_getattr(tx, name)
+
+        if (
+            self.source
+            and getattr_fn is torch.nn.Module.__getattr__
+            and isinstance(out, (UnspecializedNNModuleVariable, NNModuleVariable))
+        ):
+            source = AttrSource(self.get_nn_module_stack_source(), name)
+            out.set_nn_module_stack_source(source)
+        return out
 
     def manually_trace_nn_module_getattr(
         self, tx: "InstructionTranslatorBase", name: str

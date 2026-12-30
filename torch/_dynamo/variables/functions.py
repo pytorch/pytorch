@@ -3717,6 +3717,16 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         # different object.
         return self.wrapper_obj
 
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        if obj is None:
+            return self
+        return WrapperUserMethodVariable.create(self, obj)
+
 
 class FunctionWrapperVariable(WrapperUserFunctionVariable):
     """A wrapper that is itself a function (torch.compile, script_if_tracing)."""
@@ -3755,21 +3765,21 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
     @staticmethod
     def create(
         fn: WrapperUserFunctionVariable,
-        self_obj: VariableTracker,
+        obj: VariableTracker,
         *,
         source: Source | None = None,
     ) -> "WrapperUserMethodVariable":
-        return WrapperUserMethodVariable(fn, self_obj, source=source)
+        return WrapperUserMethodVariable(fn, obj, source=source)
 
     def __init__(
         self,
         fn: WrapperUserFunctionVariable,
-        self_obj: VariableTracker,
+        obj: VariableTracker,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.fn = fn
-        self.obj = self_obj
+        self.obj = obj
 
     def python_type(self) -> type:
         return types.MethodType

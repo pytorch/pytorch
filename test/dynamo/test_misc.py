@@ -4866,7 +4866,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         # HuggingFace PretrainedConfig) caused a graph break on
         # __reduce_ex__ because SuperVariable.call_method for
         # object.__getattribute__ bypassed the polyfill detection in
-        # resolve_type_attr.
+        # _resolve_descriptor_get.
         class Config:
             attribute_map = {}
 

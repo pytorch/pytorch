@@ -11204,7 +11204,7 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
     def test_locally_instantiated_init_staticmethod_compiled_closure_mutation(self):
         # __init__ runs through UserDefinedObjectVariable.call_method; the
         # staticmethod and the torch.compile-wrapped method go through
-        # resolve_type_attr.
+        # _resolve_descriptor_get.
         log = []
 
         class Helper:

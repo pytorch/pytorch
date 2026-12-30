@@ -2835,6 +2835,55 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         # p.__class__ is guarded per proxied class; Proxy(Target) reuses the first entry.
         self.assertEqual(cnt.frame_count, 2)
 
+    def test_getattribute_error_does_not_return_hidden_value(self):
+        class Hides:
+            y = 5
+
+            def __getattribute__(self, name):
+                if name == "y":
+                    raise AttributeError(name)
+                return object.__getattribute__(self, name)
+
+        class HidesWithGetattr(Hides):
+            def __getattr__(self, name):
+                return 50
+
+        def fn(x, obj):
+            return x + getattr(obj, "y", 0)
+
+        x = torch.ones(3)
+        for obj, expected in ((Hides(), 0), (HidesWithGetattr(), 50)):
+            opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+            self.assertEqual(opt_fn(x, obj), x + expected)
+
+    def test_getattribute_override_runs_after_store(self):
+        class Doubles:
+            def __getattribute__(self, name):
+                value = object.__getattribute__(self, name)
+                return value * 2 if name == "scale" else value
+
+        def fn(x, obj):
+            obj.scale = 3
+            return x * obj.scale
+
+        x = torch.ones(3)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, Doubles()), x * 6)
+
+    def test_slots_with_catch_all_getattr(self):
+        class Slots:
+            __slots__ = ("a",)
+
+            def __getattr__(self, name):
+                return 9
+
+        def fn(x, obj):
+            return x + obj.missing
+
+        x = torch.ones(3)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, Slots()), x + 9)
+
 
 instantiate_parametrized_tests(TpGetattroTests)
 
