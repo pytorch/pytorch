@@ -1029,22 +1029,6 @@ class BuiltinVariable(TypeVariable):
 
     @staticmethod
     @functools.cache
-    def _binops() -> dict[
-        Callable[..., object], tuple[list[str], Callable[..., object]]
-    ]:
-        # function -> ([forward name, reverse name, in-place name], in-place op)
-        fns: dict[Callable[..., object], tuple[list[str], Callable[..., object]]] = {
-            # NB: The follow binary operators are not supported for now, since the
-            # corresponding magic methods aren't defined on SymInt / SymFloat:
-            # operator.matmul
-            # divmod
-            # operator.and_
-            # operator.or_
-        }
-        return fns
-
-    @staticmethod
-    @functools.cache
     def _binop_handlers() -> dict[
         Callable[..., object],
         list[
@@ -1069,99 +1053,8 @@ class BuiltinVariable(TypeVariable):
 
         # Override table contains: op_fn -> [list of handlers]
         op_handlers: dict[Any, list[Any]] = {}
-        for (
-            op,
-            (magic_method_names, in_place_op),
-        ) in BuiltinVariable._binops().items():
-            op_handlers[op] = []
-            op_handlers[in_place_op] = []
 
-            forward_name, reverse_name, inplace_name = magic_method_names
-
-            # User-defined args (highest precedence)
-            def user_defined_handler(
-                tx: "InstructionTranslatorBase",
-                a: VariableTracker,
-                b: VariableTracker,
-                *,
-                forward_name: str = forward_name,
-                reverse_name: str = reverse_name,
-            ) -> VariableTracker:
-                # Manually handle reversing logic if needed (e.g. call __radd__)
-
-                # TODO: If we expand this to handle tensor args, we need to manually
-                # handle cases like this:
-                #
-                # class A(int):
-                #     def __radd__(self, other):
-                #         print("woof")
-                # torch.randn(3) + A(3)
-                #
-                # In this example, A.__radd__() is not called -> nothing is printed, because
-                # Tensor.__add__ only does a subtype test against int, ignoring the subclass.
-                # To be fully correct, we should not call A.__radd__() here, and there may be
-                # other cases to reason about and add exceptions for.
-                if isinstance(a, UserDefinedVariable):
-                    return a.call_method(tx, forward_name, [b], {})
-                else:
-                    return b.call_method(tx, reverse_name, [a], {})
-
-            op_handlers[op].append(
-                ((UserDefinedVariable, VariableTracker), user_defined_handler)
-            )
-            op_handlers[op].append(
-                ((VariableTracker, UserDefinedVariable), user_defined_handler)
-            )
-
-            def user_defined_inplace_handler(
-                tx: "InstructionTranslatorBase",
-                a: VariableTracker,
-                b: VariableTracker,
-                *,
-                forward_name: str = inplace_name,
-            ) -> VariableTracker:
-                return a.call_method(tx, forward_name, [b], {})
-
-            op_handlers[in_place_op].append(
-                ((UserDefinedVariable, VariableTracker), user_defined_inplace_handler)
-            )
-            op_handlers[in_place_op].append(
-                ((VariableTracker, UserDefinedVariable), user_defined_inplace_handler)
-            )
-
-            # Dynamic shape args
-            def dynamic_handler(
-                tx: "InstructionTranslatorBase",
-                a: VariableTracker,
-                b: VariableTracker,
-                *,
-                fn: Callable[..., Any] = op,
-            ) -> VariableTracker:
-                from .builder import wrap_fx_proxy
-
-                return wrap_fx_proxy(
-                    tx,
-                    tx.output.create_proxy(
-                        "call_function", fn, *proxy_args_kwargs([a, b], {})
-                    ),
-                )
-
-            op_handlers[op].append(
-                ((SymNodeVariable, VariableTracker), dynamic_handler)
-            )
-            op_handlers[op].append(
-                ((VariableTracker, SymNodeVariable), dynamic_handler)
-            )
-
-            # NB: Prefer out-of-place op when calling in-place op to generate valid graph
-            op_handlers[in_place_op].append(
-                ((SymNodeVariable, VariableTracker), dynamic_handler)
-            )
-            op_handlers[in_place_op].append(
-                ((VariableTracker, SymNodeVariable), dynamic_handler)
-            )
-
-        # Special cases - lower precedence but still prefer these over constant folding
+        # Comparison ops - prefer these over constant folding
 
         def create_cmp_op_handlers(
             op: Callable[..., Any],
