@@ -4704,7 +4704,7 @@ def contains_wait(snode: BaseSchedulerNode) -> bool:
 
 
 def is_fallback_op(
-    node: Operation | None,
+    node: IRNode | Sequence[IRNode] | Operation | None,
     op: torch._ops.OpOverload | Collection[torch._ops.OpOverload],
 ) -> bool:
     from . import ir

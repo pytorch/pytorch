@@ -27,6 +27,7 @@ from ..utils import (
     ceildiv,
     get_bounds_index_expr,
     get_kernel_metadata,
+    is_fallback_op,
     Placeholder,
     sympy_subs,
 )
@@ -742,8 +743,7 @@ class MetalKernel(SIMDKernel):
             if (
                 isinstance(buf, ir.MultiOutput)
                 and buf.indices == [(tuple, 1)]
-                and isinstance(buf.inputs[0], ir.FallbackKernel)
-                and buf.inputs[0].op_overload == torch.ops.aten.sort.stable
+                and is_fallback_op(buf.inputs[0], torch.ops.aten.sort.stable)
                 and name not in V.graph.mutated_buffers
             ):
                 self.sort_indices[value.name] = value
