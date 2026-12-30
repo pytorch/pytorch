@@ -7,13 +7,9 @@ import unittest
 import unittest.mock
 from collections import defaultdict
 
+import tools.autograd.gen_python_functions as gen_python_functions
 import yaml
-from tools.autograd import (
-    gen_autograd_functions,
-    gen_python_functions,
-    gen_variable_type,
-    load_derivatives,
-)
+from tools.autograd import gen_autograd_functions, gen_variable_type, load_derivatives
 from tools.pyi.gen_pyi import generate_type_hints
 from tools.test.codegen_test_utils import gen_register_dispatch_key
 
@@ -24,7 +20,7 @@ from torchgen.api.lazy import LazyIrSchema
 from torchgen.api.python import (
     argument_type_str,
     PythonSignatureGroup,
-    PythonSignatureNativeFunctionPair,
+    PythonSignatureNativeFunctionPair as SigPair,
     signature,
 )
 from torchgen.api.types import BaseCppType, CppSignatureGroup, DispatcherSignature
@@ -993,27 +989,23 @@ DEFAULT_NATIVE_FUNCTION, _ = NativeFunction.from_yaml(
 
 class TestEmitFastPath(unittest.TestCase):
     def test_emit_fast_path_add_and_view(self) -> None:
-        loc, gpf = Location(__file__, 1), gen_python_functions
+        loc, gpf, SG = Location(__file__, 1), gen_python_functions, PythonSignatureGroup
 
-        def pair(func: str, m: bool) -> PythonSignatureNativeFunctionPair:
+        def pair(func: str, m: bool) -> SigPair:
             f, _ = NativeFunction.from_yaml({"func": func}, loc=loc, valid_tags=set())
-            return PythonSignatureNativeFunctionPair(signature(f, method=m), f)
+            return SigPair(signature(f, method=m), f)
 
         s0 = "add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor"
         s1 = "add.out(Tensor self, Tensor other, *, Scalar alpha=1, Tensor(a!) out) -> Tensor(a!)"
-        g_add = PythonSignatureGroup.from_pairs(pair(s0, False), pair(s1, False))
+        g_add = SG.from_pairs(pair(s0, False), pair(s1, False))
         code = gpf.emit_fast_path([g_add], {}, method=False)
-        for s in (
-            "can_use_fast_path(nullptr)",
-            "TensorArg, torch::fast_parse::TensorArg",
-            "kw_out",
-            "!_fk1.defined()",
-        ):
-            self.assertIn(s, code)
+        self.assertIn("can_use_fast_path(nullptr)", code)
+        self.assertIn("TensorArg, torch::fast_parse::TensorArg", code)
+        self.assertIn("kw_out", code)
+        self.assertIn("!_fk1.defined()", code)
         sv = "view(Tensor(a) self, SymInt[] size) -> Tensor(a)"
-        vcode = gpf.emit_fast_path(
-            [PythonSignatureGroup.from_pairs(pair(sv, True), None)], {}, method=True
-        )
+        g_view = SG.from_pairs(pair(sv, True), None)
+        vcode = gpf.emit_fast_path([g_view], {}, method=True)
         self.assertIn("can_use_fast_path(self_)", vcode)
         self.assertIn("try_parse_varargs_ints<c10::SymInt>", vcode)
 
@@ -1023,23 +1015,22 @@ class TestEmitFastPath(unittest.TestCase):
         from torchgen.gen import parse_native_yaml
         from torchgen.model import BaseTy, BaseType, ListType, Variant
 
-        gpf = gen_python_functions
-        nat = Path(__file__).resolve().parents[2] / "aten/src/ATen/native"
-        fns = parse_native_yaml(
-            str(nat / "native_functions.yaml"), str(nat / "tags.yaml")
-        )
+        gpf, root = gen_python_functions, Path(__file__).resolve().parents[2]
+        hdr = (root / "torch/csrc/utils/python_arg_parser_fast.h").read_text()
+        kws = set(re.findall(r"^TORCH_FAST_PARSE_KW\((\w+)\)", hdr, re.MULTILINE))
+        self.assertEqual(gpf._FAST_KW_NAMES, kws)
+        nat = f"{root}/aten/src/ATen/native"
+        fns = parse_native_yaml(f"{nat}/native_functions.yaml", f"{nat}/tags.yaml")
         t_dt = BaseType(BaseTy.ScalarType)
         int_tys = (BaseType(BaseTy.SymInt), BaseType(BaseTy.int))
         emitted = 0
         for m, v in ((False, Variant.function), (True, Variant.method)):
-            by_name: dict[str, list[PythonSignatureNativeFunctionPair]] = defaultdict(
-                list
-            )
+            by_name: dict[str, list[SigPair]] = defaultdict(list)
             for f in fns.native_functions:
                 if gpf.should_generate_py_binding(f) and v in f.variants:
                     ps = signature(f, method=m)
-                    by_name[ps.name].append(PythonSignatureNativeFunctionPair(ps, f))
-            for name, pairs in by_name.items():
+                    by_name[ps.name].append(SigPair(ps, f))
+            for pairs in by_name.values():
                 groups = gpf.group_overloads(pairs)
                 code = gpf.emit_fast_path(groups, {}, method=m)
                 if not code:
@@ -1051,17 +1042,14 @@ class TestEmitFastPath(unittest.TestCase):
                     if not br or br not in code:
                         continue
                     ta = g.signature.input_args
-                    ok = (
-                        len(ta) == 1
-                        and isinstance(ta[0].type, ListType)
-                        and ta[0].type.elem in int_tys
-                    )
-                    ok = ok and all(
-                        len(e.signature.input_args) == 1
-                        and e.signature.input_args[0].type == t_dt
-                        for e in active[:idx]
-                    )
-                    self.assertTrue(ok, f"{name}({m=}): {g.signature.signature_str()}")
+                    self.assertEqual(len(ta), 1)
+                    if not isinstance(ta[0].type, ListType):
+                        self.fail(f"expected ListType, got {ta[0].type}")
+                    self.assertIn(ta[0].type.elem, int_tys)
+                    for e in active[:idx]:
+                        self.assertEqual(
+                            [a.type for a in e.signature.input_args], [t_dt]
+                        )
         self.assertGreater(emitted, 1000)
 
 
