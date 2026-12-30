@@ -12476,6 +12476,52 @@ class GraphModule(torch.nn.Module):
         dynamic_shapes = {"x": {0: Dim("d")}, "y": {0: Dim("d1")}, "z": {0: Dim("d")}}
         _ = self._check_export_ret_graph_str(model, args, dynamic_shapes)
 
+    @skipIfTorchDynamo("Skip because the test manually enters a fake mode")
+    @parametrize("hop", ["cond", "switch"])
+    def test_branch_output_unbacked_size(self, hop):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+
+        def run(fn0, fn1, *operands):
+            if hop == "cond":
+                pred = torch.tensor(True)
+                return torch.ops.higher_order.cond(pred, fn0, fn1, operands)[0]
+            branches = (fn0, fn1, fn0)
+            return torch.ops.higher_order.switch(torch.tensor(0), branches, operands)[0]
+
+        with fake_mode, fake_mode.shape_env.ignore_fresh_unbacked_symbols():
+            u0 = fake_mode.shape_env.create_unbacked_symint()
+            u1 = fake_mode.shape_env.create_unbacked_symint()
+            torch._check(u0 >= 2)
+            torch._check(u1 >= 2)
+            x, y = torch.empty(u0, 4), torch.empty(u1, 4)
+
+            def sizes(fn0, fn1, *operands):
+                return [str(s) for s in run(fn0, fn1, *operands).size()]
+
+            # Sizes bound by the operands are preserved.
+            same = sizes(lambda x: (x + 1,), lambda x: (x - 1,), x)
+            self.assertEqual(same, ["u0", "4"])
+            derived = sizes(
+                lambda x, y: (torch.cat([x, y]),),
+                lambda x, y: (torch.cat([x, y]) + 1,),
+                x,
+                y,
+            )
+            self.assertEqual(derived, ["u0 + u1", "4"])
+
+            # Differing sizes still need a fresh symbol.
+            differ = sizes(lambda x, y: (x + 1,), lambda x, y: (y + 1,), x, y)
+            self.assertNotIn(differ[0], ("u0", "u1"))
+
+            # nonzero memoizes its size on z, so both branches leak the same symbol.
+            z = torch.empty(5)
+            nnz = str(z.nonzero().size(0))
+            leaked = sizes(*[lambda z: (z.nonzero()[:, 0] + 1,)] * 2, z)
+            self.assertNotEqual(leaked[0], nnz)
+
     @skipIfTorchDynamo(
         "Skip because _merge_output is not intended for dynamo to compile"
     )

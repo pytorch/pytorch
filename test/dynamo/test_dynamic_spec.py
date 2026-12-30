@@ -2049,6 +2049,32 @@ class TestDynamicSpecDecoratorCompile(TestCase):
         compiled(torch.randn(20, 3))
         self.assertEqual(len(backend.graphs), 1)
 
+    def test_cond_preserves_input_symbol(self):
+        def fn(pred, x):
+            out = torch.cond(pred, lambda t: t + 1, lambda t: t - 1, (x,))
+            return torch.cat([out, x], dim=1)
+
+        B = ShapeVar("B", min=2, max=16)
+        spec = ShapesSpec({"pred": TensorSpec([]), "x": TensorSpec([B, 4])})
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(
+            fn, backend=backend, dynamic_shapes=spec, fullgraph=True
+        )
+        for pred, size in itertools.product((True, False), (4, 8)):
+            args = (torch.tensor(pred), torch.randn(size, 4))
+            self.assertEqual(compiled(*args), fn(*args))
+
+        self.assertEqual(len(backend.graphs), 1)
+        nodes = backend.graphs[0].graph.nodes
+        cond_node = next(n for n in nodes if n.target is torch.ops.higher_order.cond)
+        x_node = next(n for n in nodes if n.op == "placeholder" and n.name == "l_x_")
+        out_size = cond_node.meta["example_value"][0].size(0)
+        x_size = x_node.meta["example_value"].size(0)
+        self.assertEqual(out_size.node.expr, x_size.node.expr)
+        # Only the input's own min/max bounds should be asserted.
+        assert_op = torch.ops.aten._assert_scalar.default
+        self.assertEqual(sum(n.target is assert_op for n in nodes), 2)
+
     def test_dynamic_spec_decorator_with_assumptions(self):
         from torch.fx.experimental.dynamic_spec import dynamic_spec
 

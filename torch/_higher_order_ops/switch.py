@@ -368,14 +368,18 @@ def switch_fake_tensor_mode(mode, index, branches, operands):
 
     merged_outs = []
     for branches_out in zip(*flat_branch_outs):
-        merged_outs.append(_merge_output(branches_out, mode))
+        merged_outs.append(_merge_output(branches_out, mode, operands))
     return pytree.tree_unflatten(merged_outs, branch_out_spec[0])
 
 
 switch_op.py_impl(DispatchKey.Fake)(_fake_mode_handler(switch_fake_tensor_mode))
 
 
-def _merge_output(xs: tuple[torch.Tensor | int | None, ...], mode: FakeTensorMode):
+def _merge_output(
+    xs: tuple[torch.Tensor | int | None, ...],
+    mode: FakeTensorMode,
+    operands: tuple[Any, ...] | list[Any],
+):
     from torch._higher_order_ops.cond import (
         _merge_ints_to_symint,
         _merge_output as cond_merge_output,
@@ -391,7 +395,7 @@ def _merge_output(xs: tuple[torch.Tensor | int | None, ...], mode: FakeTensorMod
     if all(type(x) is int for x in xs):
         return _merge_ints_to_symint(list(xs), mode)  # type: ignore[arg-type]
 
-    return functools.reduce(lambda a, b: cond_merge_output(a, b, mode), xs)
+    return functools.reduce(lambda a, b: cond_merge_output(a, b, mode, operands), xs)
 
 
 @switch_op.py_functionalize_impl
