@@ -494,17 +494,10 @@ def _load_global_deps() -> None:
 if (USE_RTLD_GLOBAL_WITH_LIBTORCH or os.getenv("TORCH_USE_RTLD_GLOBAL")) and (
     platform.system() != "Windows"
 ):
-    # Do it the hard way.  You might want to load libtorch with RTLD_GLOBAL in a
-    # few circumstances:
-    #
-    #   1. You're in a build environment (e.g., fbcode) where
-    #      libtorch_global_deps is not available, but you still need
-    #      to get mkl to link in with RTLD_GLOBAL or it will just
-    #      not work.
-    #
-    #   2. You're trying to run PyTorch under UBSAN and you need
-    #      to ensure that only one copy of libtorch is loaded, so
-    #      vptr checks work properly
+    # Do it the hard way.  You might want to load libtorch with RTLD_GLOBAL if
+    # you're in a build environment (e.g., fbcode) where libtorch_global_deps is
+    # not available, but you still need to get mkl to link in with RTLD_GLOBAL or
+    # it will just not work.
     #
     # If you're using this setting, you must verify that all the libraries
     # you load consistently use the same libstdc++, or you may have
