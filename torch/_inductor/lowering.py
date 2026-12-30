@@ -383,6 +383,9 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     to Triton. Realized zero-dimensional CPU buffers can instead be registered
     by the scheduler and unwrapped by `should_unwrap_unspec_arg`. Immutable
     tensor constants are already safe: codegen loads a copy on the kernel's device.
+
+    A nested lowering can see a CPU scalar already broadcast to [1]. Keep
+    that view so codegen can still recognize the underlying scalar.
     """
     cur_device = x.get_device()
     if not isinstance(x.data, ir.ReinterpretView):
@@ -417,6 +420,10 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
         and cur_device != device
         and (len(size) == 0 or (len(size) == 1 and size[0] == 1))
     ):
+        # A 0-dim view can have a different storage offset from its backing
+        # buffer, so it still needs the copy.
+        if len(size) == 1 and V.graph.is_zero_dim_cpu_buffer(x.data.get_name()):
+            return x
         return TensorBox(ir.StorageBox(ir.DeviceCopy.create(x, cur_device, False)))
     return x
 
