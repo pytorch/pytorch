@@ -9944,14 +9944,12 @@ class TestTorch(TestCase):
             self.assertIs(r_out, out)
             self.assertEqual((r_add, out), (a + b, a + b))
             r_alpha = torch.add(a, b, alpha=2, out=out)
-            self.assertEqual(r_alpha, a + 2 * b)
             r_cat0, r_cat1, r_catk = torch.cat(t2), torch.cat(t2, 1), torch.cat(t2, dim=1)
-            self.assertEqual((r_cat0.shape, r_cat1.shape, r_catk.shape), ((20, 2), (2, 20), (2, 20)))
+            self.assertEqual((r_alpha, r_cat0.shape, r_cat1.shape, r_catk.shape), (a + 2 * b, (20, 2), (2, 20), (2, 20)))
             with self.assertRaisesRegex(TypeError, "got multiple values for argument"):
                 torch.cat(t2, 1, dim=1)
-            r_vdtype = a.view(torch.int32)
-            self.assertEqual(r_vdtype.dtype, torch.int32)
-            self.assertEqual((a.view(torch.Size([2, 3])).shape, torch.empty(torch.Size([2, 3])).shape), ((2, 3), (2, 3)))
+            sz, r_vdtype = torch.Size([2, 3]), a.view(torch.int32)
+            self.assertEqual((r_vdtype.dtype, a.view(sz).shape, torch.empty(sz).shape), (torch.int32, (2, 3), (2, 3)))
             self.assertEqual((ones10.view(*shape10).shape, ones10.view(shape10).shape), (shape10, shape10))
             e = torch.empty(
                 2, 3, 2, 2, dtype=torch.float64, requires_grad=True, pin_memory=False, memory_format=torch.channels_last
@@ -9963,13 +9961,17 @@ class TestTorch(TestCase):
             self.assertIs(torch.empty(2, 3, out=e_buf), e_buf)
             with self.assertRaisesRegex(RuntimeError, "does not match dtype"):
                 torch.empty(2, 3, out=e_buf, dtype=torch.float64)
-            self.assertEqual(torch.empty(2, 3, device="meta").device.type, "meta")
+            dm, dc, em = torch.device("meta"), torch.device("cpu"), torch.empty(2, 3, device="meta")
+            devs = (em, torch.empty(2, 3, device=dm), torch.empty(2, 3, device="cpu"), torch.empty(2, 3, device=dc),
+                    torch.empty(2, 3, device=None), torch.empty_like(a, device=dm), torch.zeros_like(em, device="cpu"))
+            self.assertEqual([t.device.type for t in devs], ["meta", "meta", "cpu", "cpu", "cpu", "meta", "cpu"])
+            with self.assertRaisesRegex(RuntimeError, "Expected one of"):
+                torch.empty(2, 3, device="bogus")
             with torch.device("meta"):
                 self.assertEqual(torch.zeros(2, 3).device.type, "meta")
             with set_default_dtype(torch.float64):
                 r_z64 = torch.zeros(2, 3)
-                self.assertEqual(r_z64.dtype, torch.float64)
-            self.assertEqual(a.view(torch.tensor(2), torch.tensor(3)).shape, (2, 3))
+            self.assertEqual((r_z64.dtype, a.view(torch.tensor(2), torch.tensor(3)).shape), (torch.float64, (2, 3)))
             self.assertEqual(torch.add(a, b, alpha=torch.tensor(2)), a + 2 * b)
             return (r_add, r_alpha, r_cat0, r_catk, r_vdtype, r_z64)
 
