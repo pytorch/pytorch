@@ -4,6 +4,7 @@ import copy
 import csv
 import logging
 import os
+from collections import defaultdict
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -3559,6 +3560,60 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 )
             self.assertEqual(len(result_sch[rank]), len(expected_sch[rank]))
 
+    @parametrize("same_peer", [True, False])
+    def test_defer_recv_preserves_peer_order(self, same_peer):
+        # Stage 2 consumes the second message first. Only receives from
+        # different peers can be posted out of order.
+        ranks = (0, 1, 1, 0 if same_peer else 2)
+        actions = self._parse_actions(["1RECV_F2", "2RECV_B0", "2I0", "1F2"])
+        result = _defer_recv_ops({1: actions}, lambda stage: ranks[stage])
+        expected = (
+            actions
+            if same_peer
+            else self._parse_actions(["2RECV_B0", "2I0", "1RECV_F2", "1F2"])
+        )
+        self.assertEqual(result[1], expected)
+
+    @parametrize(
+        "ScheduleClass",
+        [
+            ScheduleInterleaved1F1B,
+            ScheduleInterleavedZeroBubble,
+            ScheduleZBVZeroBubble,
+            ScheduleLoopedBFS,
+            ScheduleDualPipeV,
+        ],
+    )
+    def test_deferred_receives_match_peer_sends(self, ScheduleClass):
+        for pp in (2, 3, 4, 8):
+            for batches in (2 * pp, 4 * pp, 8 * pp, 16 * pp):
+                with self.subTest(pp=pp, microbatches=batches):
+                    stages = [
+                        MockPipelineStage(
+                            group_size=pp, group_rank=0, num_stages=2 * pp
+                        )
+                        for _ in range(2)
+                    ]
+                    schedule = ScheduleClass(stages, batches, defer_pp_recv=True)
+                    ranks = schedule.stage_index_to_group_rank
+                    sends = defaultdict(list)
+                    receives = defaultdict(list)
+                    # Forward and backward messages share a peer stream. Match
+                    # the ordered (source stage, destination stage, microbatch)
+                    # sequence without relying on the simulator's readiness check.
+                    for rank, actions in schedule.pipeline_order_with_comms.items():
+                        for action in actions:
+                            op = action.computation_type
+                            stage = action.stage_index
+                            mb = action.microbatch_index
+                            if op in (SEND_F, SEND_B):
+                                dst = stage + (1 if op == SEND_F else -1)
+                                sends[rank, ranks[dst]].append((stage, dst, mb))
+                            elif op in (RECV_F, RECV_B):
+                                src = stage + (-1 if op == RECV_F else 1)
+                                receives[ranks[src], rank].append((src, stage, mb))
+                    self.assertEqual(receives, sends)
+
     def test_defer_recv_ops_no_deadlock(self):
         """Tests the issue from pytorch/pytorch#172668: RECV_F for stage 2 should not
         be placed before unrelated compute op 0F1 on the same rank, and the deferred
@@ -3630,11 +3685,12 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
 
         # The strict "every RECV is immediately followed by its consumer"
         # invariant no longer holds: a RECV may be flushed before a SEND to
-        # the same peer, or pulled forward by an earlier-deferred RECV from
+        # the same peer, or pulled forward by a later RECV from
         # the same peer. Assert the two invariants the fix guarantees
         # instead, on both ranks. Interleaved1F1B assigns stage s to rank
         # s % 2.
-        stage_to_rank = lambda stage_idx: stage_idx % 2
+        def stage_to_rank(stage_idx):
+            return stage_idx % 2
 
         def _recv_peer_rank(action):
             if action.computation_type == RECV_F:
@@ -3647,12 +3703,8 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
             return stage_to_rank(action.stage_index - 1)
 
         for rank in (0, 1):
-            input_actions = [
-                a for a in schedule_ops_overlap[rank] if a is not None
-            ]
-            output_actions = [
-                a for a in schedule_ops_no_overlap[rank] if a is not None
-            ]
+            input_actions = [a for a in schedule_ops_overlap[rank] if a is not None]
+            output_actions = [a for a in schedule_ops_no_overlap[rank] if a is not None]
             # Receives from one peer keep their original order.
             peers = {
                 _recv_peer_rank(a)

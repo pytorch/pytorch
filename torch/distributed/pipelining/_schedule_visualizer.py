@@ -47,8 +47,8 @@ def get_schedule_ops(
     The schedule can be specified as a string which is passed into get_schedule_class() or a _PipelineSchedule instance.
 
     Args:
-        defer_pp_recv: If True, RECV ops are deferred to right before the consuming
-            compute op. If False (default), RECV ops are placed as early as possible to
+        defer_pp_recv: If True, defer receives while preserving per-peer order and
+            posting pending receives before sending to that peer. If False, post early to
             overlap P2P communication with computation. Only takes effect when with_comms=True.
     """
     if add_spacing and with_comms:

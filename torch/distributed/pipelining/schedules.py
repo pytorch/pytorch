@@ -2519,20 +2519,11 @@ def _defer_recv_ops(
 
     This function defers each RECV to as late as possible, subject to:
       1. A RECV must appear before the compute op that consumes its data.
-      2. Receives from one peer keep their original order: flushing a RECV
-         first flushes every earlier-deferred RECV from the same peer. The
-         sender posts its SENDs in the original order, and repeated logical
-         edges to the same peer share one directed-edge communicator whose
-         messages match in posting order, so reordering receives from a peer
-         would deliver a message into the wrong buffer (see
-         pytorch/pytorch#207016).
-      3. Deferred RECVs from a peer are flushed before the next SEND to that
-         peer, in both directions. A large-message send waits for the peer to
-         post the matching receive, so a receive deferred behind this rank's
-         own send wait can hang the peer. This keeps the deadlock avoidance
-         of the old rank-parity rule (see pytorch/pytorch#172668): every RECV
-         is posted no later than the old rule posted it, since the old rule
-         flushed before SENDs only on the lower-ranked side.
+      2. Preserve receive order from each peer. Forward and backward messages
+         of the same shape can otherwise silently reach the wrong buffers.
+      3. Post outstanding receives from a peer before sending to that peer,
+         on both ranks. Large sends may block until a matching receive is
+         posted (see pytorch/pytorch#207016).
     """
     RECV_F = _ComputationType.RECV_F
     RECV_B = _ComputationType.RECV_B
@@ -2551,25 +2542,14 @@ def _defer_recv_ops(
         else:
             return stage_to_rank(action.stage_index - 1)
 
-    def _flush_from_peer(
-        deferred: dict[tuple[int, _ComputationType, int | None], _Action],
-        new_actions: list[_Action],
-        peer: int,
-        upto_key: tuple[int, _ComputationType, int | None] | None = None,
-    ) -> None:
-        # Emit deferred RECVs from `peer` in the order they were deferred,
-        # stopping after `upto_key` when given.
-        for key in list(deferred):
-            if _recv_peer_rank(deferred[key]) != peer:
-                continue
-            new_actions.append(deferred.pop(key))
-            if upto_key is not None and key == upto_key:
-                break
-
     result: dict[int, list[_Action]] = {}
     for rank, action_list in actions.items():
         new_actions: list[_Action] = []
-        deferred: dict[tuple[int, _ComputationType, int | None], _Action] = {}
+        # NCCL matches messages in posting order, including forward and backward
+        # messages from the same peer. Never move a receive past a later one.
+        deferred: dict[
+            int, OrderedDict[tuple[int, _ComputationType, int | None], _Action]
+        ] = defaultdict(OrderedDict)
 
         for action in action_list:
             if action.computation_type in (RECV_F, RECV_B):
@@ -2578,45 +2558,36 @@ def _defer_recv_ops(
                     action.computation_type,
                     action.microbatch_index,
                 )
-                deferred[key] = action
+                deferred[_recv_peer_rank(action)][key] = action
                 continue
 
             if action.computation_type in (SEND_F, SEND_B):
-                # Flush deferred RECVs from the send peer before the SEND.
-                _flush_from_peer(deferred, new_actions, _send_peer_rank(action))
+                peer = _send_peer_rank(action)
+                if peer in deferred:
+                    new_actions.extend(deferred.pop(peer).values())
 
-            # Constraint 1: before a compute op, flush the RECV it consumes,
-            # along with any earlier-deferred RECV from the same peer so the
-            # per-peer receive order matches the peer's send order.
+            # Constraint 1: before a compute op, flush the RECV it consumes
             consumers = (
                 action.sub_actions if action.sub_actions is not None else (action,)
             )
             for sub in consumers:
                 if sub.computation_type == FORWARD:
                     key = (sub.stage_index, RECV_F, sub.microbatch_index)
-                    if key in deferred:
-                        _flush_from_peer(
-                            deferred,
-                            new_actions,
-                            _recv_peer_rank(deferred[key]),
-                            key,
-                        )
                 elif sub.computation_type in (FULL_BACKWARD, BACKWARD_INPUT):
                     key = (sub.stage_index, RECV_B, sub.microbatch_index)
-                    if key in deferred:
-                        _flush_from_peer(
-                            deferred,
-                            new_actions,
-                            _recv_peer_rank(deferred[key]),
-                            key,
-                        )
+                else:
+                    continue
+                for pending in deferred.values():
+                    while key in pending:
+                        new_actions.append(pending.popitem(last=False)[1])
 
             new_actions.append(action)
 
-        if deferred:
+        remaining = [r for queue in deferred.values() for r in queue.values()]
+        if remaining:
             raise AssertionError(
                 f"Malformed input schedule on rank {rank}: leftover RECV ops "
-                f"with no consumer found: {list(deferred.values())}. "
+                f"with no consumer found: {remaining}. "
                 "Every RECV must be consumed by a downstream compute op."
             )
 
@@ -3312,7 +3283,8 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
     Instantiate this class directly and call :meth:`_load_csv`, or subclass it
     and construct the schedule IR in the subclass.
 
-    ``defer_pp_recv`` moves each receive next to its consuming compute action.
+    ``defer_pp_recv`` moves receives closer to their consumers while preserving
+    per-peer order and posting pending receives before sends to the same peer.
     ``max_active_stages`` controls FSDP parameter residency, while
     ``unshard_lookahead`` independently controls all-gather issue distance; see
     :func:`_resolve_unshard_lookahead` for its policies.
