@@ -11,6 +11,8 @@ import shlex
 import subprocess
 
 import torch
+from torch._inductor import config
+from torch._inductor.utils import rocm_gfx_arch
 from torch._utils import IS_WINDOWS
 from torch.utils.cpp_extension import _join_rocm_home, ROCM_HOME
 
@@ -83,8 +85,6 @@ def get_rocm_bundler() -> str:
 
 
 def get_rocm_target_archs() -> list[str]:
-    from torch._inductor import config
-
     archs = config.aot_inductor.multi_arch_kernel_targets
     if archs:
         return archs
@@ -105,6 +105,14 @@ def get_rocm_target_archs() -> list[str]:
             return archs
 
     return torch.cuda.get_arch_list()
+
+
+def get_aoti_rocm_target_archs() -> list[str]:
+    """Return the effective ROCm target architectures for AOTI compilation."""
+    if config.aot_inductor.emit_multi_arch_kernel:
+        return get_rocm_target_archs()
+    arch = rocm_gfx_arch()
+    return [arch] if arch else []
 
 
 @functools.cache

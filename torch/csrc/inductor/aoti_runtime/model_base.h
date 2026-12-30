@@ -373,13 +373,22 @@ extern uint8_t _binary_constants_bin_start[];
 // NOLINTNEXTLINE(*array*)
 extern uint8_t _binary_constants_bin_end[];
 
-#if defined(USE_CUDA) || defined(USE_XPU)
-// Compute required blob size with 64-alignment if on GPU.
-#define AOTI_CONST_ALIGNMENT 64
+// Allow external override via -DAOTI_CONST_ALIGNMENT=<power of two >= 64>.
+#if !defined(AOTI_CONST_ALIGNMENT)
+#if defined(USE_ROCM) && defined(AOTI_ROCM_GFX1250)
+// MI450X (gfx1250) hipBLASLt TDMI3 tensor_load_to_lds needs 256-byte
+// alignment for peak GEMM throughput and energy; other ROCm/CUDA/XPU targets
+// keep their existing alignment untouched.
+#define AOTI_CONST_ALIGNMENT 256
 #else
-// Use 64-alignment (use something >=64)for better performance on CPU.
+// Use 64-byte alignment on CPU and non-gfx1250 GPU targets.
 #define AOTI_CONST_ALIGNMENT 64
 #endif
+#endif // !defined(AOTI_CONST_ALIGNMENT)
+static_assert(
+    AOTI_CONST_ALIGNMENT >= 64 &&
+        (AOTI_CONST_ALIGNMENT & (AOTI_CONST_ALIGNMENT - 1)) == 0,
+    "AOTI_CONST_ALIGNMENT must be a power of two >= 64");
 
 namespace torch::aot_inductor {
 inline void setUsePinnedAsyncConstantsCopy(bool enabled);

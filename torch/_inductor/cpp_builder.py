@@ -30,7 +30,9 @@ from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import dynamo_timed
 from torch._inductor import config, exc
 from torch._inductor.cpu_vec_isa import invalid_vec_isa, VecISA
+from torch._inductor.rocm_multiarch_utils import get_aoti_rocm_target_archs
 from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._inductor.utils import is_gfx1250_arch
 from torch._utils import normalize_path_separator
 from torch.torch_version import TorchVersion
 from torch.utils._ordered_set import OrderedSet
@@ -2267,6 +2269,18 @@ def _transform_rocm_paths(lpaths: list[str]) -> None:
             lpaths.append(sdk_lib)
 
 
+def _should_define_aoti_rocm_gfx1250() -> bool:
+    """Return True when AOTI ROCm compilation targets MI450X (gfx1250)."""
+    try:
+        return any(is_gfx1250_arch(arch) for arch in get_aoti_rocm_target_archs())
+    except Exception:
+        log.debug(
+            "Failed to resolve ROCm target architecture for AOTI_ROCM_GFX1250",
+            exc_info=True,
+        )
+        return False
+
+
 def get_cpp_torch_device_options(
     device_type: str,
     aot_mode: bool = False,
@@ -2339,6 +2353,8 @@ def get_cpp_torch_device_options(
                     # HIP runtime symbols referenced by the generated wrapper.
                     libraries += ["amdhip64"]
             definitions.append(" __HIP_PLATFORM_AMD__")
+            if aot_mode and _should_define_aoti_rocm_gfx1250():
+                definitions.append(" AOTI_ROCM_GFX1250")
             _transform_rocm_paths(libraries_dirs)
         else:
             if config.is_fbcode() or not link_libtorch:
