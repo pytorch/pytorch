@@ -1015,7 +1015,7 @@ class TestTorchFunctionOverride(TestCase):
         seen = list(recorded)
         self.assertEqual(r_view.shape, (2, 3))
         self.assertEqual(r_add.as_subclass(torch.Tensor), a + 2 * b)
-        self.assertEqual(r_eq.shape, (6,))
+        self.assertEqual(r_eq.as_subclass(torch.Tensor), a == b)
         self.assertEqual([r[0] for r in seen], ["view", "add", "__eq__"])
         self.assertEqual(seen[0][1][1:], (2, 3))
         self.assertEqual(seen[1][2], {"alpha": 2})
@@ -2286,6 +2286,7 @@ class TestTorchFunctionRedispatch(TestCase):
         a, b = torch.arange(3, dtype=torch.float32), torch.ones(3, dtype=torch.float32)
         # Outside Mode: directly exercises can_use_fast_path's !peek_skip_next() guard.
         self.assertEqual(torch.overrides.redispatch_function(torch.add, (), (a, b), {}), a + b)
+        # Inside Mode: verifies no leaked skip_next flag suppresses Mode on the next op.
         with Mode():
             r1 = torch.add(a, b)
             r2 = torch.overrides.redispatch_function(torch.add, (), (a, b), {})

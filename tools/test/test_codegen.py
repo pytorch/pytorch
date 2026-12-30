@@ -1003,6 +1003,7 @@ class TestEmitFastPath(unittest.TestCase):
         self.assertIn("TensorOrNumberArg, torch::fast_parse::TensorOrNumberArg", code)
         self.assertIn("kw_out", code)
         self.assertIn("!_fk1.defined()", code)
+        self.assertIn("        // aten::add.Tensor(", code)
         sv = "view(Tensor(a) self, SymInt[] size) -> Tensor(a)"
         g_view = SG.from_pairs(pair(sv, True), None)
         vcode = gpf.emit_fast_path([g_view], {}, method=True)
@@ -1034,78 +1035,106 @@ class TestEmitFastPath(unittest.TestCase):
         from pathlib import Path
 
         from torchgen.gen import parse_native_yaml
-        from torchgen.model import BaseTy, BaseType, Variant
+        from torchgen.model import BaseTy, BaseType
 
         gpf, root = gen_python_functions, Path(__file__).resolve().parents[2]
         hdr = (root / "torch/csrc/utils/python_arg_parser_fast.h").read_text()
         kws = set(re.findall(r"^TORCH_FAST_PARSE_KW\((\w+)\)", hdr, re.MULTILINE))
         self.assertEqual(gpf._FAST_KW_NAMES, kws)
         nat = f"{root}/aten/src/ATen/native"
+        dep = f"{root}/tools/autograd/deprecated.yaml"
         fns = parse_native_yaml(f"{nat}/native_functions.yaml", f"{nat}/tags.yaml")
+        py_fns = [f for f in fns.native_functions if gpf.should_generate_py_binding(f)]
         t_dt = BaseType(BaseTy.ScalarType)
         t_ten, t_sca = BaseType(BaseTy.Tensor), BaseType(BaseTy.Scalar)
         int_tys = (BaseType(BaseTy.SymInt), BaseType(BaseTy.int))
         dt_disj = (t_ten, t_sca, *int_tys)
-        emitted, multi = 0, 0
+        emitted, multi, deprecated_seen = 0, 0, 0
         fn_branches: dict[str, int] = {}
-        for m, v in ((False, Variant.function), (True, Variant.method)):
-            by_name: dict[str, list[SigPair]] = defaultdict(list)
-            for f in fns.native_functions:
-                if gpf.should_generate_py_binding(f) and v in f.variants:
-                    ps = signature(f, method=m)
-                    by_name[ps.name].append(SigPair(ps, f))
-            for name, pairs in by_name.items():
-                groups = gpf.group_overloads(pairs)
-                code = gpf.emit_fast_path(groups, {}, method=m)
-                if not code:
-                    continue
-                emitted += 1
-                active = [g for g in groups if not g.signature.deprecated]
-                allow_num = name in gpf._ALLOW_NUMBERS_AS_TENSORS
-                branch_count = 0
-                for idx, g in enumerate(active):
-                    br = gpf._try_emit_fast_path_branch(
-                        g, method=m, symint=True, allow_numbers=(idx == 0 and allow_num)
-                    )
-                    if not br or br not in code:
+        fn_preds = (
+            gpf.is_py_torch_function,
+            gpf.is_py_nn_function,
+            gpf.is_py_fft_function,
+            gpf.is_py_linalg_function,
+            gpf.is_py_nested_function,
+            gpf.is_py_sparse_function,
+            gpf.is_py_special_function,
+        )
+        for m, preds in ((False, fn_preds), (True, (gpf.is_py_variable_method,))):
+            all_pairs = gpf.load_signatures(py_fns, dep, method=m)
+            for pred in preds:
+                grouped = gpf.group_filter_overloads(all_pairs, pred)
+                for op_name, pairs in grouped.items():
+                    if gpf.is_noarg(pairs):
                         continue
-                    branch_count += 1
-                    if idx == 0:
+                    _, structseq_typenames = gpf.emit_structseq_call(pairs)
+                    groups = gpf.group_overloads(pairs)
+                    deprecated_seen += sum(1 for g in groups if g.signature.deprecated)
+                    code = gpf.emit_fast_path(groups, structseq_typenames, method=m)
+                    if not code:
                         continue
-                    ta = g.signature.input_args
-                    t_min = sum(
-                        1 for a in ta if a.default is None and a.default_init is None
-                    )
-                    for e in active[:idx]:
-                        ea = e.signature.input_args
-                        if gpf._has_varargs_intlist(ta):
-                            ok = len(ea) == 1 and ea[0].type == t_dt
-                        else:
-                            e_min = sum(
-                                1
-                                for a in ea
-                                if a.default is None and a.default_init is None
-                            )
-                            ok = (
-                                not gpf._has_varargs_intlist(ea) and len(ea) < t_min
-                            ) or any(
-                                (ea[i].type == t_dt and ta[i].type in dt_disj)
-                                or (
-                                    not allow_num
-                                    and ea[i].type == t_ten
-                                    and ta[i].type == t_sca
-                                )
-                                for i in range(min(e_min, t_min))
-                            )
-                        self.assertTrue(
-                            ok,
-                            f"{name}({m=}): {g.signature.signature_str()} vs {e.signature.signature_str()}",
+                    emitted += 1
+                    name = str(op_name)
+                    active = [g for g in groups if not g.signature.deprecated]
+                    allow_num = name in gpf._ALLOW_NUMBERS_AS_TENSORS
+                    branch_count = 0
+                    for idx, g in enumerate(active):
+                        br = gpf._try_emit_fast_path_branch(
+                            g,
+                            method=m,
+                            symint=True,
+                            allow_numbers=(idx == 0 and allow_num),
                         )
-                if branch_count >= 2:
-                    multi += 1
-                if not m:
-                    fn_branches[name] = branch_count
-        self.assertGreater(emitted, 1300)
+                        indented = "\n".join(
+                            f"  {ln}" if ln else ln for ln in br.splitlines()
+                        )
+                        if not br or indented not in code:
+                            continue
+                        branch_count += 1
+                        if idx == 0:
+                            continue
+                        ta = g.signature.input_args
+                        t_min = sum(
+                            1
+                            for a in ta
+                            if a.default is None and a.default_init is None
+                        )
+                        for e in active[:idx]:
+                            ea = e.signature.input_args
+                            if gpf._has_varargs_intlist(ta):
+                                ok = len(ea) == 1 and ea[0].type == t_dt
+                            else:
+                                e_min = sum(
+                                    1
+                                    for a in ea
+                                    if a.default is None and a.default_init is None
+                                )
+                                ok = (
+                                    not gpf._has_varargs_intlist(ea) and len(ea) < t_min
+                                ) or any(
+                                    (ea[i].type == t_dt and ta[i].type in dt_disj)
+                                    or (
+                                        not allow_num
+                                        and ea[i].type == t_ten
+                                        and ta[i].type == t_sca
+                                    )
+                                    for i in range(min(e_min, t_min))
+                                )
+                            self.assertTrue(
+                                ok,
+                                f"{name}({m=}): {g.signature.signature_str()} vs {e.signature.signature_str()}",
+                            )
+                    self.assertEqual(
+                        branch_count,
+                        code.count("record_fast_parse_hit()"),
+                        f"{name}({m=})",
+                    )
+                    if branch_count >= 2:
+                        multi += 1
+                    if pred is gpf.is_py_torch_function:
+                        fn_branches[name] = branch_count
+        self.assertGreater(deprecated_seen, 0)
+        self.assertGreater(emitted, 1100)
         self.assertGreaterEqual(multi, 130)
         self.assertEqual(fn_branches.get("pow"), 3)
         self.assertEqual(fn_branches.get("where"), 5)

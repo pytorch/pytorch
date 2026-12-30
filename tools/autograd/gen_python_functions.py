@@ -991,9 +991,22 @@ def method_impl(
 # Exact-type only (no Python callbacks); failed fast-path locals are
 # block-scoped and discarded before PythonArgParser fallback.
 _FAST_KW_NAMES = frozenset(
-    {"out", "alpha", "beta", "dtype", "device", "dim", "keepdim", "value"}
-) | frozenset(
-    {"memory_format", "layout", "pin_memory", "requires_grad", "implicit", "diagonal"}
+    {
+        "out",
+        "alpha",
+        "beta",
+        "dtype",
+        "device",
+        "dim",
+        "keepdim",
+        "memory_format",
+        "layout",
+        "pin_memory",
+        "requires_grad",
+        "implicit",
+        "value",
+        "diagonal",
+    }
 )
 _NULL_DEFAULTS = frozenset({"None", "::std::nullopt", "std::nullopt"})
 _INT_RE = re.compile(r"^-?\d+$")
@@ -1200,6 +1213,53 @@ def _has_scalar_pos_arg(g: PythonSignatureGroup) -> bool:
     return any(a.type == BaseType(BaseTy.Scalar) for a in g.signature.input_args)
 
 
+PY_FAST_PATH_DISPATCH = CodeTemplate(
+    """\
+// aten::${schema}
+auto dispatch_${name} = [](${formals}) -> ${ret} {
+  pybind11::gil_scoped_release no_gil;
+  return ${callee}(${dargs});
+};
+return wrap(dispatch_${name}(${cargs}));
+"""
+)
+
+PY_FAST_PATH_OUT = CodeTemplate(
+    """\
+if (!${out_var}.defined()) {
+  ${base_call}
+} else {
+  ${out_call}
+}
+"""
+)
+
+PY_FAST_PATH_IF = CodeTemplate(
+    """\
+if (${cond}) {
+  torch::fast_parse::record_fast_parse_hit();
+  ${body}
+}
+"""
+)
+
+PY_FAST_PATH_BRANCH = CodeTemplate(
+    """\
+{
+  ${stmts}
+}
+"""
+)
+
+PY_FAST_PATH = CodeTemplate(
+    """\
+if (torch::fast_parse::can_use_fast_path(${self_expr})) {
+  ${branches}
+}
+"""
+)
+
+
 def _emit_fast_dispatch_call(
     ps: PythonSignature, f: NativeFunction, expr_map: dict[str, str], *, symint: bool
 ) -> str | None:
@@ -1209,16 +1269,15 @@ def _emit_fast_dispatch_call(
         largs = dispatch_lambda_args(ps, f, symint=symint)
         if ret == "void" or any(la.name not in expr_map for la in largs):
             return None
-        name, callee = cpp.name(f.func), cpp_dispatch_target(f)
-        formals = ", ".join(f"{a.type_str} {a.name}" for a in largs)
-        dargs = ", ".join(cpp_dispatch_exprs(f, python_signature=ps))
-        cargs = ", ".join(expr_map[la.name] for la in largs)
-        return (
-            f"auto dispatch_{name} = []({formals}) -> {ret} {{\n"
-            f"  pybind11::gil_scoped_release no_gil;\n"
-            f"  return {callee}({dargs});\n}};\n"
-            f"return wrap(dispatch_{name}({cargs}));"
-        )
+        return PY_FAST_PATH_DISPATCH.substitute(
+            schema=str(f.func),
+            name=cpp.name(f.func),
+            formals=", ".join(f"{a.type_str} {a.name}" for a in largs),
+            ret=ret,
+            callee=cpp_dispatch_target(f),
+            dargs=", ".join(cpp_dispatch_exprs(f, python_signature=ps)),
+            cargs=", ".join(expr_map[la.name] for la in largs),
+        ).rstrip("\n")
 
     return go(f)
 
@@ -1255,12 +1314,10 @@ def emit_fast_path(
             break
     if not branches:
         return ""
-    self_expr = "self_" if method else "nullptr"
-    return (
-        f"if (torch::fast_parse::can_use_fast_path({self_expr})) {{\n"
-        + "\n".join(branches)
-        + "\n}"
-    )
+    return PY_FAST_PATH.substitute(
+        self_expr="self_" if method else "nullptr",
+        branches=branches,
+    ).rstrip("\n")
 
 
 def _try_emit_fast_path_branch(
@@ -1331,16 +1388,20 @@ def _try_emit_fast_path_branch(
                 out_var = var
             kw_entries.append((a.name, tag, var, None))
 
-    topt_init = ""
+    topt_init: list[str] = []
     if has_toptions:
-        # Methods with TensorOptions/requires_grad exited above; no method guard needed.
+        # Guard ps.method defensively: methods like to.dtype_layout carry
+        # TensorOptions without requires_grad and are only excluded via
+        # _SKIP_PYTHON_BINDINGS.
         if ps.method or any(req not in m for req in TENSOR_OPTIONS_FIELDS):
             return ""
-        topt_init = (
-            f"const auto options = TensorOptions().dtype({m['dtype']}).device({m['device']})"
-            f".layout({m['layout']}).requires_grad({m['requires_grad']}).pinned_memory({m['pin_memory']});\n"
-            f"torch::utils::maybe_initialize_device(options);\n"
-        )
+        topt_init = [
+            (
+                f"const auto options = TensorOptions().dtype({m['dtype']}).device({m['device']})"
+                f".layout({m['layout']}).requires_grad({m['requires_grad']}).pinned_memory({m['pin_memory']});"
+            ),
+            "torch::utils::maybe_initialize_device(options);",
+        ]
         m["options"] = "options"
 
     base_call = _emit_fast_dispatch_call(ps, f_base, m, symint=symint)
@@ -1351,8 +1412,9 @@ def _try_emit_fast_path_branch(
         out_call = _emit_fast_dispatch_call(ps, f_out, m, symint=symint)
         if out_call is None:
             return ""
-        body = f"if (!{out_var}.defined()) {{\n{base_call}\n}} else {{\n{out_call}\n}}"
-    body = topt_init + body
+        body = PY_FAST_PATH_OUT.substitute(
+            out_var=out_var, base_call=base_call, out_call=out_call
+        ).rstrip("\n")
 
     fp = "torch::fast_parse"
     tlist = ", ".join(f"{fp}::{t}" for t in pos_tags)
@@ -1378,12 +1440,10 @@ def _try_emit_fast_path_branch(
     else:
         cond = f"kwnames == nullptr && {pos_check}"
 
-    decls_block = ("    " + "\n    ".join(decls) + "\n") if decls else ""
-    return (
-        f"  {{\n{decls_block}    if ({cond}) {{\n"
-        f"      torch::fast_parse::record_fast_parse_hit();\n"
-        f"      {body}\n    }}\n  }}"
+    if_stmt = PY_FAST_PATH_IF.substitute(cond=cond, body=[*topt_init, body]).rstrip(
+        "\n"
     )
+    return PY_FAST_PATH_BRANCH.substitute(stmts=[*decls, if_stmt]).rstrip("\n")
 
 
 def gen_has_torch_function_check(

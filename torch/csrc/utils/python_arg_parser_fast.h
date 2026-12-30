@@ -11,6 +11,7 @@
 #include <c10/core/SymInt.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/SmallVector.h>
+#include <pybind11/pytypes.h>
 #include <torch/csrc/Device.h>
 #include <torch/csrc/Dtype.h>
 #include <torch/csrc/Exceptions.h>
@@ -61,17 +62,7 @@ inline bool can_use_fast_path(PyObject* self) {
       !at::impl::PythonTorchFunctionTLS::peek_skip_next());
 }
 
-inline bool try_unpack_exact_int64(PyObject* obj, int64_t& out) {
-  if (C10_LIKELY(PyLong_CheckExact(obj))) {
-    int overflow = 0;
-    long long val = PyLong_AsLongLongAndOverflow(obj, &overflow);
-    if (C10_LIKELY(overflow == 0)) {
-      out = static_cast<int64_t>(val);
-      return true;
-    }
-  }
-  return false;
-}
+using torch::detail::try_unpack_exact_int64;
 
 // Interned keyword name helpers for common ATen kwargs, evaluated lazily on
 // first keyword call (only when kwnames != nullptr).
@@ -105,7 +96,8 @@ TORCH_FAST_PARSE_KW(diagonal)
 // Compile-time argument tags performing single-pass exact validation and
 // unpacking. Any non-exact Python value (Tensor/Parameter subclass, SymInt,
 // 0-d Tensor coercion, int64 overflow, etc.) returns false to fall back to
-// PythonArgParser. None of these tags execute Python callbacks.
+// PythonArgParser. None of these tags invoke Python conversion protocols
+// (__index__, __torch_function__, etc.).
 
 // Owns an at::Tensor copy taken while the GIL is held (matching
 // PythonArgs::tensor), keeping use_count >= 2 across gil_scoped_release so
@@ -353,14 +345,32 @@ inline bool unpack_exact_int_sequence(
     return unpack_exact_int_slice(
         PySequence_Fast_ITEMS(obj), PyTuple_GET_SIZE(obj), out);
   }
-#ifndef Py_GIL_DISABLED
-  // Safe under the GIL because unpack_exact_int_slice executes no Python
-  // callbacks; free-threaded builds fall back to PythonArgParser.
   if (PyList_CheckExact(obj)) {
+#ifdef Py_GIL_DISABLED
+    const Py_ssize_t len = PyList_Size(obj);
+    if (C10_UNLIKELY(len < 0)) {
+      PyErr_Clear();
+      return false;
+    }
+    out.resize(len);
+    for (Py_ssize_t i = 0; i < len; ++i) {
+      py::object owned;
+      PyObject* item = torch::detail::try_get_list_item(obj, i, owned);
+      int64_t v = 0;
+      if (C10_UNLIKELY(!item || !try_unpack_exact_int64(item, v))) {
+        out.clear();
+        return false;
+      }
+      out[i] = Elem(v);
+    }
+    return true;
+#else
+    // Safe under the GIL because unpack_exact_int_slice executes no Python
+    // callbacks.
     return unpack_exact_int_slice(
         PySequence_Fast_ITEMS(obj), PyList_GET_SIZE(obj), out);
-  }
 #endif
+  }
   return false;
 }
 
@@ -400,8 +410,26 @@ struct TensorListArg {
     if (PyTuple_CheckExact(obj)) {
       items = PySequence_Fast_ITEMS(obj);
       len = PyTuple_GET_SIZE(obj);
-#ifndef Py_GIL_DISABLED
     } else if (PyList_CheckExact(obj)) {
+#ifdef Py_GIL_DISABLED
+      len = PyList_Size(obj);
+      if (C10_UNLIKELY(len < 0)) {
+        PyErr_Clear();
+        return false;
+      }
+      out.clear();
+      out.reserve(len);
+      for (Py_ssize_t i = 0; i < len; ++i) {
+        py::object owned;
+        PyObject* item = torch::detail::try_get_list_item(obj, i, owned);
+        if (C10_UNLIKELY(!item || !THPVariable_CheckExact(item))) {
+          out.clear();
+          return false;
+        }
+        out.emplace_back(THPVariable_Unpack(item));
+      }
+      return true;
+#else
       items = PySequence_Fast_ITEMS(obj);
       len = PyList_GET_SIZE(obj);
 #endif

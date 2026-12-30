@@ -9858,6 +9858,7 @@ class TestTorch(TestCase):
         # Interned, non-interned, str-subclass, and NumPy alias kwargs.
         self.assertEqual(torch.add(a, b, alpha=2), a + 2 * b)
         non_interned_out = "".join(["o", "u", "t"])
+        self.assertIsNot(sys.intern(non_interned_out), non_interned_out)
         self.assertIs(torch.add(a, b, **{non_interned_out: out}), out)
         self.assertEqual(out, a + b)
 
@@ -9975,21 +9976,57 @@ class TestTorch(TestCase):
             self.assertEqual(torch.add(a, b, alpha=torch.tensor(2)), a + 2 * b)
             return (r_add, r_alpha, r_cat0, r_catk, r_vdtype, r_z64)
 
+        from torch._dynamo.source import ConstantSource
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
         prev = torch._C._is_fast_parse_enabled()
+        check_hits = not TEST_WITH_TORCHDYNAMO and not torch._C._is_torch_function_mode_enabled()
         try:
             torch._C._set_fast_parse_enabled(True)
+            if check_hits:
+                torch._C._set_fast_parse_hit_counting(True)
             res_on = run_cases()
+            hits_on = torch._C._get_fast_parse_hits() if check_hits else 0
+            if check_hits:
+                torch._C._set_fast_parse_hit_counting(True)
             torch._C._set_fast_parse_enabled(False)
             self.assertFalse(torch._C._is_fast_parse_enabled())
             res_off = run_cases()
+            hits_off = torch._C._get_fast_parse_hits() if check_hits else 0
+            torch._C._set_fast_parse_enabled(True)
+            se = ShapeEnv()
+            s0 = se.create_symintnode(se.create_symbol(2, source=ConstantSource("s0")), hint=2)
+            if check_hits:
+                self.assertGreater(hits_on, 0)
+                self.assertEqual(hits_off, 0)
+                out = torch.empty(6, dtype=torch.float32)
+                t2, t3 = torch.tensor(2), torch.tensor(3)
+
+                def count(fn):
+                    torch._C._set_fast_parse_hit_counting(True)
+                    fn()
+                    return torch._C._get_fast_parse_hits()
+
+                for fn in (
+                    lambda: torch.add(a, b), lambda: torch.add(a, b, out=out),
+                    lambda: torch.cat([a, b]), lambda: a.view([2, 3]),
+                    lambda: a.view(torch.Size([2, 3])),
+                    lambda: torch.empty(2, 3, device="cpu"),
+                    lambda: torch.zeros(2, 3),
+                ):
+                    self.assertEqual(count(fn), 1)
+                self.assertEqual(count(lambda: a.view(t2, t3)), 0)
+                torch._C._set_fast_parse_hit_counting(True)
+            sym_out = torch.empty(s0, 3, device="meta").view(s0, 3)
+            sym_hits = torch._C._get_fast_parse_hits() if check_hits else 0
         finally:
+            if check_hits:
+                torch._C._set_fast_parse_hit_counting(False)
             torch._C._set_fast_parse_enabled(prev)
         self.assertEqual(res_on, res_off)
-        from torch._dynamo.source import ConstantSource
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-        se = ShapeEnv()
-        s0 = se.create_symintnode(se.create_symbol(2, source=ConstantSource("s0")), hint=2)
-        self.assertEqual(torch.empty(s0, 3, device="meta").view(s0, 3).shape, (2, 3))
+        self.assertEqual(sym_out.shape, (2, 3))
+        if check_hits:
+            self.assertEqual(sym_hits, 0)
 
     def test_scalar_fast_path_edge_cases(self):
         a = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
