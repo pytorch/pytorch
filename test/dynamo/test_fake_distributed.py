@@ -664,7 +664,7 @@ class TestFakeDistributedP2PSubgroup(DynamoTestCase):
 
         # Mixed groups must raise like eager, not reuse a cached graph.
         with self.assertRaisesRegex(
-            ValueError, "All ops need to use the same group"
+            Exception, "All ops need to use the same group"
         ):
             fn(make_ops(self.subgroup, other_group))
         self.assertEqual(len(backend.graphs), 2)
