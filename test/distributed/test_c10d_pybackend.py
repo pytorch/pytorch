@@ -1330,6 +1330,41 @@ class TestPyBackendOptions(TestCase):
             copy.deepcopy(GlooSubclassOptions())
 
 
+class ShrinkableBackend(dist.BackendBase):
+    @property
+    def supports_shrinking(self):
+        return True
+
+    def shrink(self, ranks_to_exclude, shrink_flags=0, opts_override=None):
+        return ShrinkableBackend(self.rank(), self.size() - len(ranks_to_exclude))
+
+
+class TestPyBackendShrinkGroup(TestCase):
+    def test_shrink_group_preserves_backend_type(self) -> None:
+        dist.Backend.register_backend(
+            "pybackend_shrink",
+            lambda opts, pg_options: ShrinkableBackend(
+                opts.group_rank, opts.group_size
+            ),
+            extended_api=True,
+            devices=["cpu"],
+        )
+        dist.init_process_group(
+            "pybackend_shrink", rank=0, world_size=2, store=FakeStore()
+        )
+        try:
+            pg = _get_default_group()
+            self.assertEqual(pg.name(), "custom")
+            shrunk = dist.shrink_group([1])
+            self.assertEqual(shrunk.size(), 1)
+            self.assertEqual(shrunk.name(), "custom")
+            self.assertIsInstance(
+                shrunk._get_backend(torch.device("cpu")), ShrinkableBackend
+            )
+        finally:
+            dist.destroy_process_group()
+
+
 class TestPyBackendSplitGroup(TestCase):
     def test_split_group(self) -> None:
         dist.Backend.register_backend(

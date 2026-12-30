@@ -7934,13 +7934,16 @@ def _create_shrunk_process_group(
         # Default to CPU if no bound device is present
         backend_device = torch.device("cpu")
 
-    # Choose backend enum based on device type
-    if backend_device.type == "cuda":
-        backend_type = ProcessGroup.BackendType.NCCL
-    elif backend_device.type == "xpu":
-        backend_type = ProcessGroup.BackendType.XCCL
-    else:
-        backend_type = ProcessGroup.BackendType.GLOO
+    # Retain the registered backend type like normal group creation; compound
+    # and unresolved backend names still fall back to the bound device type.
+    backend_type = Backend.backend_type_map.get(metadata["backend_name"])
+    if backend_type is None or backend_type == ProcessGroup.BackendType.UNDEFINED:
+        if backend_device.type == "cuda":
+            backend_type = ProcessGroup.BackendType.NCCL
+        elif backend_device.type == "xpu":
+            backend_type = ProcessGroup.BackendType.XCCL
+        else:
+            backend_type = ProcessGroup.BackendType.GLOO
 
     new_pg._register_backend(backend_device, backend_type, new_backend)
     new_pg._set_default_backend(backend_type)
