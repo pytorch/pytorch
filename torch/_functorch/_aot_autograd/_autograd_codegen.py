@@ -29,7 +29,10 @@ from .schemas import (
     ViewAndMutationMeta,
 )
 from .subclass_utils import runtime_unwrap_tensor_subclasses, wrap_tensor_subclasses
-from .utils import mark_dynamo_propagated_dynamic_indices
+from .utils import (
+    import_async_collective_tensor_type,
+    mark_dynamo_propagated_dynamic_indices,
+)
 
 
 def _unwrap_no_symints(args: list[Any]) -> list[Any]:
@@ -310,7 +313,11 @@ def _codegen_compiled_forward(
             for k, i in fw_metadata.saved_tensor_inputs_mutated_in_bw.items():
                 buf.writeline(f"fw_outs[{start + k}] = args[{i}]")
 
-        buf.writeline("_save_(ctx, fw_outs)")
+        # Defer materialization until _saved_tensors_for_backward can see
+        # which output gradients the engine actually supplied.
+        if any(outputs for _, outputs in fw_metadata.saved_tensor_grad_masks.values()):
+            buf.writeline("ctx.set_materialize_grads(False)")
+        buf.writeline("_save_(ctx, fw_outs, args)")
         buf.writeline("return _finalize_(ctx, fw_outs)")
 
     return buf.build()
@@ -319,6 +326,11 @@ def _codegen_compiled_forward(
 def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[..., Any]:
     """Codegen'd _AutogradSavedState.save_from_forward with the saved-output slices
     and per-tensor detach decisions resolved at compile time."""
+    from .runtime_wrappers import (
+        _maybe_detach_with_input_version_counter,
+        _saved_input_paths,
+    )
+    from .subclass_codegen import _safe_attr_access
 
     def slice_src(s: slice) -> str:
         start = "" if s.start is None else s.start
@@ -334,10 +346,11 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
     if num_no_vc_check is None:
         raise AssertionError("num_tensors_saved_with_no_vc_check must not be None")
     num_vc_check = len(is_graph_input) - num_no_vc_check
+    paths = _saved_input_paths(fw_metadata)
 
     buf = PySourceBuilder(
         "_save_from_forward",
-        args="ctx, fw_outs",
+        args="ctx, fw_outs, graph_inputs",
         artifact_name="compiled_function_save_from_forward",
     )
     buf.bind(
@@ -368,6 +381,8 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
                     )
 
         # See Note [Detaching saved tensors in AOTAutograd]
+        if paths:
+            buf.bind(_detach_with_counter_=_maybe_detach_with_input_version_counter)
         names = []
         for i, graph_input in enumerate(is_graph_input):
             name = f"_t{i}"
@@ -375,6 +390,29 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
             # Saved tensors with and without VC checks are contiguous; see
             # ViewAndMutationMeta.tensors_saved_for_backwards_slice
             buf.writeline(f"{name} = fw_outs[{fw_metadata.num_forward + i}]")
+            path = paths.get(i)
+            if path == "data":
+                buf.writeline(f"{name} = {name}.data")
+            elif path is not None:
+                arg_idx, attrs = path
+                input_expr = f"graph_inputs[{arg_idx}]"
+                for attr in attrs:
+                    input_expr = _safe_attr_access(input_expr, attr)
+                if i >= num_vc_check:
+                    value = input_expr if graph_input else f"{name}.detach()"
+                    buf.writeline(f"{name} = {value}")
+                    if graph_input and path in fw_metadata.act_input_paths:
+                        # Forward waited on ACT inputs. The same path may
+                        # receive an ordinary tensor on a later call.
+                        buf.bind(_ACT_=import_async_collective_tensor_type())
+                        buf.writeline(f"if isinstance({name}, _ACT_):")
+                        with buf.indent():
+                            buf.writeline(f"{name} = {name}.elem")
+                    continue
+                buf.writeline(f"_input = {input_expr}")
+                buf.writeline(f"if {name} is not _input:")
+                with buf.indent():
+                    buf.writeline(f"{name} = _detach_with_counter_({name}, _input)")
             if not graph_input:
                 buf.writeline(f"if {name}._is_view():")
                 with buf.indent():
@@ -500,6 +538,7 @@ def _codegen_compiled_backward(
     num_rng: int,
     num_tensors_no_vc_check: int | None,
     inputs_require_grad: bool,
+    grad_masks: dict[int, tuple[int, int]] | None = None,
 ) -> Callable[..., Any]:
     buf = PySourceBuilder(
         "_compiled_backward",
@@ -524,12 +563,25 @@ def _codegen_compiled_backward(
         buf.writeline("grad_args = _flat_args_[0]")
         buf.writeline("del _flat_args_")
 
+        saved = "_ctx_.saved_tensors"
+        if grad_masks:
+
+            def indices(mask: int) -> tuple[int, ...]:
+                bits: list[int] = []
+                while mask:
+                    bits.append((mask & -mask).bit_length() - 1)
+                    mask &= mask - 1
+                return tuple(bits)
+
+            dependencies = {
+                slot: (indices(inputs), indices(outputs))
+                for slot, (inputs, outputs) in grad_masks.items()
+            }
+            buf.bind(_dependencies_=dependencies)
+            saved = "_ctx_._saved_tensors_for_backward(_dependencies_, grad_args)"
         if num_tensors_no_vc_check is not None and num_tensors_no_vc_check > 0:
-            buf.writeline(
-                "_saved = (*_ctx_.saved_tensors, *_ctx_._tensors_no_vc_check)"
-            )
-        else:
-            buf.writeline("_saved = _ctx_.saved_tensors")
+            saved = f"(*{saved}, *_ctx_._tensors_no_vc_check)"
+        buf.writeline(f"_saved = {saved}")
 
         buf.writeline(
             "all_args = _prologue_(_saved, _ctx_.symints,"

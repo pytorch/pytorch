@@ -12,6 +12,7 @@ It does so by:
 
 import typing
 import warnings
+from collections import defaultdict
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
@@ -93,6 +94,7 @@ from .subclass_utils import (
     wrap_tensor_subclasses_maybe_joint,
 )
 from .utils import (
+    _is_primal,
     _is_tangent,
     call_and_expect_output_descs,
     maybe_to_fresh_input,
@@ -282,6 +284,86 @@ class JointFnHandle:
     post_forward: Callable[..., Any] | None = None
 
 
+def _record_saved_tensor_grad_masks(
+    graph: torch.fx.Graph,
+    primals: list[FxValue],
+    roots: list[tuple[int, torch.autograd.graph.Node]],
+) -> None:
+    if not any(
+        isinstance(u.target, torch._ops.OpOverload) and u.target.is_view
+        for inp in graph.find_nodes(op="placeholder")
+        if _is_primal(inp)
+        for u in inp.users
+    ):
+        return
+
+    # A value can reach a later op without a gradient edge (e.g. detach or a
+    # lifted capture). Walk the actual edges before discarding the autograd graph.
+    inputs: dict[torch.autograd.graph.Node, int] = defaultdict(int)
+    outputs: dict[torch.autograd.graph.Node, int] = defaultdict(int)
+    leaves: dict[int, int] = {}
+    all_grads = 0
+    for i, t in enumerate(primals):
+        if isinstance(t, Tensor) and t.requires_grad:
+            all_grads |= 1 << i
+            if t.grad_fn is None:
+                leaves[id(t)] = 1 << i
+            else:
+                inputs[t.grad_fn] |= 1 << i
+    all_outputs = 0
+    for i, root in roots:
+        outputs[root] |= 1 << i
+        all_outputs |= 1 << i
+
+    # Propagate inputs in postorder and outputs in reverse postorder so all
+    # paths through a shared node contribute before visiting its children.
+    postorder = []
+    stack = list(outputs)
+    while stack:
+        fn = stack.pop()
+        if fn in inputs:
+            continue
+        if isinstance(fn, torch._C._functions.AccumulateGrad):
+            inputs[fn] = leaves.get(id(fn.variable), all_grads)
+            continue
+        children = [n for n, _ in fn.next_functions if n is not None]
+        pending = [n for n in children if n not in inputs]
+        if pending:
+            stack.append(fn)
+            stack.extend(pending)
+            continue
+        mask = 0 if children else all_grads
+        for child in children:
+            mask |= inputs[child]
+        inputs[fn] = mask
+        postorder.append((fn, children))
+
+    # Primal grad_fns can share a sequence number. Only use sequence numbers
+    # to match executing nodes to FX reads, unioning any collisions.
+    by_seq: dict[int, tuple[int, int]] = {}
+    for fn, children in reversed(postorder):
+        for child in children:
+            outputs[child] |= outputs[fn]
+        seq = fn._sequence_nr()
+        args, outs = by_seq.get(seq, (0, 0))
+        by_seq[seq] = args | inputs[fn], outs | outputs[fn]
+
+    all_masks = all_grads, all_outputs
+    for node in graph.nodes:
+        if uses := node.meta.get("custom_saved_tensor_uses"):
+            args = outs = 0
+            for seq in uses:
+                arg_mask, out_mask = by_seq.get(seq, all_masks)
+                args |= arg_mask
+                outs |= out_mask
+        elif node.meta.get("partitioner_tag") == "is_backward":
+            args, outs = by_seq.get(node.meta.get("seq_nr"), all_masks)
+        else:
+            continue
+        if (args, outs) != all_masks:
+            node.meta["saved_tensor_grad_deps"] = args, outs
+
+
 # Given a fn, computes the joint.
 # NOTE: fn is expects the following behavior:
 # (1) fn() needs to return a tuple of (outs, mask),
@@ -338,9 +420,9 @@ def create_joint(
             raise AssertionError(
                 f"tangent_mask length ({len(tangent_mask)}) != outs length ({len(outs)})"
             )
-        outs_to_grad = [
-            o for needs_tangent, o in zip(tangent_mask, outs) if needs_tangent
-        ]
+        # Keep CompiledFunction's return positions, including holes for outputs
+        # that have no cotangent.
+        outs_to_grad = [(i, out) for i, out in enumerate(outs) if tangent_mask[i]]
         if len(outs_to_grad) != len(tangents):
             raise AssertionError(
                 f"outs_to_grad length ({len(outs_to_grad)}) != tangents length ({len(tangents)})"
@@ -363,7 +445,8 @@ def create_joint(
         # Get the outputs that need gradients
         needed_outs: list[Tensor] = []
         needed_tangents: list[Tensor] = []
-        for out, tangent in zip(outs_to_grad, tangents):
+        roots = []
+        for (i, out), tangent in zip(outs_to_grad, tangents):
             if isinstance(out, Tensor) and out.requires_grad:
                 # A bit sketchy, but fixes e.g. test_aot_autograd_exhaustive_matmul_cpu_float32
                 # The issue is that we are sensitive to decomps that don't accurately maintain
@@ -379,16 +462,14 @@ def create_joint(
                     raise AssertionError(
                         f"Expected tensor tangent, got {type(tangent)}"
                     )
-                needed_outs.append(
-                    out
-                    if guard_or_true(sym_eq(out.shape, tangent.shape))
-                    else out.view(tangent.shape)
-                )
+                if not guard_or_true(sym_eq(out.shape, tangent.shape)):
+                    out = out.view(tangent.shape)
+                needed_outs.append(out)
                 needed_tangents.append(tangent)
+                if (root := out.grad_fn) is not None:
+                    roots.append((i, root))
 
-        setup_stacktrace_preservation_hooks(
-            [out.grad_fn for out in needed_outs if out.grad_fn is not None]
-        )
+        setup_stacktrace_preservation_hooks([root for _, root in roots])
 
         if config.functionalize_rng_ops:
             PhiloxStateTracker.mark_beginning_of_backward()
@@ -457,6 +538,8 @@ def create_joint(
                         grad_outputs=needed_tangents,
                         allow_unused=True,
                     )
+        if primals_descs is not None and (len(grad_primals) > 1 or len(tangents) > 1):
+            _record_saved_tensor_grad_masks(mode.tracer.graph, primals, roots)
         backward_out_iter = iter(backward_out)
         final_outs = (
             outs,

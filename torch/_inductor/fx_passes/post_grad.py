@@ -1911,6 +1911,24 @@ def _storage_base(node: torch.fx.Node) -> torch.fx.Node:
     return node
 
 
+def _input_copy_used_in_backward(node: torch.fx.Node, src: torch.fx.Node) -> bool:
+    if (
+        node.meta.get("partitioner_tag") != "is_forward"
+        or _storage_base(src).op != "placeholder"
+    ):
+        return False
+
+    from torch._functorch.partitioners import _METADATA_ONLY_OPS
+
+    # The custom backward interpreter can emit untagged reads.
+    return any(
+        user.op == "call_function"
+        and user.meta.get("partitioner_tag") not in ("is_forward", "must_be_in_forward")
+        and user.target not in _METADATA_ONLY_OPS
+        for user in _storage_users(node)
+    )
+
+
 def _depends_on_storage_offset(node: torch.fx.Node) -> bool:
     """Whether a user of ``node``, or of a view of it, depends on where it sits in its storage.
 
@@ -2063,6 +2081,12 @@ def remove_noop_ops(graph: torch.fx.Graph):
 
     for node in graph.nodes:
         if node.target in noop_registry:
+            # Removing a backward read of a stash can let its users run in forward.
+            if (
+                is_joint_graph
+                and node.meta.get("partitioner_tag") == "must_be_in_backward"
+            ):
+                continue
             cond, src_index = noop_registry[node.target]
             if isinstance(src_index, int):
                 src = node.args[src_index]
@@ -2089,12 +2113,31 @@ def remove_noop_ops(graph: torch.fx.Graph):
                 ):
                     continue
 
-            # Don't introduce new aliasing between inputs and outputs.
-            # See fx_passes/README.md for a discussion of why this is
-            # necessary.
             node_storage = alias_tracker.storage_of(node)
             src_storage = alias_tracker.storage_of(src)
             node_is_view = node_storage is not None and node_storage == src_storage
+            is_valid, args, kwargs = get_fake_args_kwargs(node)
+            if not is_valid:
+                continue
+
+            # Backward needs the copy's value and version counter. Even when
+            # the copy survives this pass, min-cut could recreate it from src.
+            if (
+                is_joint_graph
+                and not node_is_view
+                and _input_copy_used_in_backward(node, src)
+            ):
+                from torch._functorch.partitioners import _pin_mutable_input_read
+
+                if same_tensor_meta(
+                    node, src, skip_strides=True, skip_storage_offset=True
+                ) and cond(*args, **kwargs):
+                    _pin_mutable_input_read(node)
+                continue
+
+            # Don't introduce new aliasing between inputs and outputs.
+            # See fx_passes/README.md for a discussion of why this is
+            # necessary.
             if alias_tracker.creates_user_visible_alias(node_storage, src_storage):
                 continue
 
@@ -2107,16 +2150,17 @@ def remove_noop_ops(graph: torch.fx.Graph):
             ):
                 continue
 
-            # Keep a real copy of a storage that is mutated in this graph.
-            if not node_is_view and any(
-                alias_tracker.resolve(storage) == src_storage
-                for storage in mutated_storages
+            # Preserve a snapshot across both in-graph writes and mutations of
+            # unchecked stashes between forward and backward.
+            if not node_is_view and (
+                (is_joint_graph and node.meta.get("reads_fw_mutated_input", False))
+                or any(
+                    alias_tracker.resolve(storage) == src_storage
+                    for storage in mutated_storages
+                )
             ):
                 continue
 
-            is_valid, args, kwargs = get_fake_args_kwargs(node)
-            if not is_valid:
-                continue
             # A non-view noop such as clone has fresh storage at offset 0. Replacing it
             # with a source at another offset changes what storage-relative users read,
             # so compare offsets only when such a user exists.

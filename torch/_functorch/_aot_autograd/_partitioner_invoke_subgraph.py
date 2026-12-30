@@ -321,7 +321,10 @@ def _partition_hop(
         fw_hop_node, aot_config, default_partition_fn
     )
 
+    from .graph_compile import _mark_saved_tensor_aliases
+
     # Step 2) - Run joint graph passes and partitioner
+    _mark_saved_tensor_aliases(joint_hop_gm, num_fw_outputs)
     try:
         new_fw_hop_gm, new_bw_hop_gm = partition_fn(
             joint_hop_gm,

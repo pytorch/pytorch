@@ -57,6 +57,8 @@ from ._aot_autograd._partitioner_extraction import (
 )
 from ._aot_autograd._partitioner_force_save import (
     _leaf_results,
+    _METADATA_ONLY_OPS,
+    _pin_mutable_input_read,
     _tensor_results,
     cleanup_recompute_tags,
     force_save_bw_mutation_src,
@@ -111,7 +113,7 @@ from ._aot_autograd.descriptors import (
     SavedForBackwardsNoVcCheckAOTOutput,
 )
 from ._aot_autograd.functional_utils import _is_functional_graph
-from ._aot_autograd.graph_compile import is_opaque_node
+from ._aot_autograd.graph_compile import _get_input_alias_base, is_opaque_node
 from ._aot_autograd.logging_utils import get_aot_graph_name
 from ._aot_autograd.utils import (
     _is_bwd_seed_offset,
@@ -123,6 +125,8 @@ from .compile_utils import fx_graph_cse, raise_getitems
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     import sympy
 
 
@@ -134,6 +138,8 @@ _REEXPORTS = (
     _has_tag_must_be_in_backward,
     _has_tag_must_be_in_forward,
     _leaf_results,
+    _METADATA_ONLY_OPS,
+    _pin_mutable_input_read,
     _stable_target_str,
     _tensor_results,
     INT_INF,
@@ -165,6 +171,21 @@ def is_not_collective(node: fx.Node) -> bool:
 
 def _is_backward_state(node: fx.Node) -> bool:
     return node.op == "placeholder" and isinstance(node.meta.get("val"), BackwardState)
+
+
+def _get_backward_dependencies(
+    bwd_outputs: list[fx.Node],
+    get_inputs: Callable[[fx.Node], Iterator[fx.Node]] | None = None,
+) -> OrderedSet[fx.Node]:
+    deps: OrderedSet[fx.Node] = OrderedSet()
+    stack = [n for n in bwd_outputs if n is not None and n.op != "output"]
+    while stack:
+        node = stack.pop()
+        if node in deps:
+            continue
+        deps.add(node)
+        stack.extend(node.all_input_nodes if get_inputs is None else get_inputs(node))
+    return deps
 
 
 def _remove_by_name(saved_values: list[fx.Node], name: str) -> None:
@@ -231,6 +252,40 @@ def _extract_fwd_bwd_modules(
 
     if saved_opaque_nodes is None:
         saved_opaque_nodes = []
+
+    if not omit_aot_autograd_runtime:
+        owners = OrderedSet[fx.Node]()
+        for alias in joint_module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.alias.default
+        ):
+            if not _has_tag_must_be_in_backward(alias) or not alias.meta.get(
+                "saved_tensor_with_no_vc_check"
+            ):
+                continue
+            owner = alias
+            while (
+                not must_recompute(owner)
+                and (base := _get_input_alias_base(owner)) is not None
+            ):
+                owner = base
+            # A live stash must not keep an otherwise unused checked base
+            # alive or read zeros substituted for a missing cotangent.
+            if "saved_tensor_grad_mask" in owner.meta:
+                owners.add(owner)
+                alias.meta["partitioner_tag"] = "is_forward"
+                saved_values.append(alias)
+        if owners and (bases := owners.intersection(saved_values)):
+            # Min-cut may have selected a common base. Save its backward
+            # views and let the unused-save filter below drop a dead base.
+            saved = OrderedSet(saved_values)
+            saved.update(
+                n
+                for n in _get_backward_dependencies(bwd_outputs)
+                if _has_tag_is_forward(n)
+                and _get_input_alias_base(n) in bases
+                and not must_recompute(n)
+            )
+            saved_values[:] = list(saved)
 
     candidate_bwd_inputs = (
         saved_sym_nodes
@@ -1365,25 +1420,21 @@ def min_cut_rematerialization_partition(
         # CSE runs before partitioning, so do not merge a forward-only value
         # with a value that is also needed by the backward graph. Otherwise the
         # partitioner may save the merged value as an extra forward output.
+        # Identical reads may need to run on opposite sides of a caller
+        # mutation, and views may have different version-check requirements.
         _, bwd_outputs, _, _ = _extract_fwd_bwd_outputs(
             joint_module, num_fwd_outputs=num_fwd_outputs
         )
-        backward_dependencies: OrderedSet[fx.Node] = OrderedSet()
+        backward_dependencies = _get_backward_dependencies(bwd_outputs)
 
-        backward_dependency_stack = [
-            output
-            for output in bwd_outputs
-            if output is not None and output.op != "output"
-        ]
-        while backward_dependency_stack:
-            node = backward_dependency_stack.pop()
-            if node in backward_dependencies:
-                continue
-            backward_dependencies.add(node)
-            backward_dependency_stack.extend(node.all_input_nodes)
-
-        def partition_key(node: fx.Node) -> bool:
-            return node in backward_dependencies
+        def partition_key(node: fx.Node) -> tuple[bool, ...]:
+            return (
+                node in backward_dependencies,
+                _has_tag_must_be_in_backward(node),
+                bool(node.meta.get("saved_tensor_from_data_alias", False)),
+                bool(node.meta.get("saved_tensor_with_no_vc_check", False)),
+                bool(node.meta.get("stashed_graph_input", False)),
+            )
 
         cse_graph = fx_graph_cse(fx_g, extra_node_key=partition_key)
         joint_module.graph = cse_graph

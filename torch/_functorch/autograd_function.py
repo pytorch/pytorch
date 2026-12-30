@@ -816,33 +816,49 @@ class AutogradFunctionApply(HigherOrderOperator):
         *fwd_args: Any,
         **fwd_kwargs: Any,
     ) -> Any:
+        from torch.fx.experimental.proxy_tensor import _get_proxies, get_proxy_mode
+
         saved_values: Iterable[Any] | None = None
+        checked: list[torch.fx.Node] = []
+        stashed_ids: set[int] = set()
+        stashed_inputs: set[int] = set()
         dirty_idx = fwd_kwargs.get("dirty_idx", [])
         dirty_idx_set = set(dirty_idx)
         non_differentiable_idx = fwd_kwargs["non_differentiable_idx"]
         saved_for_backward_idx = fwd_kwargs["saved_for_backward_idx"]
+        captured_input_idx = fwd_kwargs.get("captured_input_idx", ())
         output_grad_dtypes = fwd_kwargs.get("output_grad_dtypes")
 
         class ApplyTemplate(torch.autograd.Function):
             @staticmethod
-            def forward(*args: Any, **kwargs: Any) -> Any:
+            def forward(*apply_args: Any, **kwargs: Any) -> Any:
                 nonlocal saved_values
+                if captured_input_idx:
+                    args = list(apply_args)
+                    for i in captured_input_idx:
+                        args[i] = apply_args[i][0]
+                else:
+                    args = apply_args
 
                 # The Interpreter here is required to propagate metadata
                 # from the dynamo graph body to the local_map graph body.
                 # This is required for fx_traceback.annotate for work.
-                output, saved_values = torch.fx.Interpreter(fwd).run(*args)
+                output, saved_values, *fwd_only = torch.fx.Interpreter(fwd).run(*args)
+                checked.extend(p.node for t in fwd_only for p in _get_proxies(t))
 
                 # See Note [Activations with no version counter checks in eager]
-                # Mark tensors that came from ctx.save_for_backward with metadata.
-                # This allows AOT autograd to distinguish between tensors saved via
-                # save_for_backward vs those stashed directly on ctx (e.g., ctx.x = x).
-                from torch.fx.experimental.proxy_tensor import _get_proxies
-
                 for idx, t in enumerate(saved_values):
-                    if idx not in saved_for_backward_idx:
-                        for proxy in _get_proxies(t):
-                            proxy.node.meta["saved_tensor_with_no_vc_check"] = True
+                    for proxy in _get_proxies(t):
+                        if idx in saved_for_backward_idx:
+                            checked.append(proxy.node)
+                        else:
+                            proxy.node.meta.setdefault(
+                                "saved_tensor_with_no_vc_check", True
+                            )
+                            stashed_ids.add(id(t))
+
+                if stashed_ids:
+                    stashed_inputs.update(id(t) for t in args if id(t) in stashed_ids)
 
                 return output
 
@@ -876,9 +892,58 @@ class AutogradFunctionApply(HigherOrderOperator):
 
                 if saved_values is None:
                     raise AssertionError("saved_values must not be None")
-                return torch.fx.Interpreter(bwd).run(*grad, *saved_values)
+                # Only an executed backward unpacks saves. A checked read wins
+                # over a stash of the same proxy, even for a shape-only unpack
+                # that disappears from the FX graph.
+                if checked:
+                    from ._aot_autograd.graph_compile import (
+                        _get_input_alias_base,
+                        _is_data_alias,
+                    )
 
-        return ApplyTemplate.apply(*fwd_args)
+                    for node in checked:
+                        node.meta["saved_tensor_with_no_vc_check"] = False
+                        while (base := _get_input_alias_base(node)) is not None:
+                            if _is_data_alias(node):
+                                break
+                            node = base
+                        if node.op == "placeholder":
+                            uses = node.meta.setdefault("custom_saved_tensor_uses", [])
+                            uses.append(ctx._sequence_nr())
+
+                if not stashed_ids or get_proxy_mode() is None:
+                    return torch.fx.Interpreter(bwd).run(*grad, *saved_values)
+
+                def separate_stashed(t: torch.Tensor) -> torch.Tensor:
+                    if id(t) not in stashed_ids:
+                        return t
+                    alias = torch.ops.aten.alias.default(t)
+                    for proxy in _get_proxies(alias):
+                        proxy.node.meta.setdefault(
+                            "saved_tensor_with_no_vc_check", True
+                        )
+                    return alias
+
+                # Keep a stashed argument distinct from checked reads of the
+                # same tensor. A stash can also become an upstream gradient.
+                values = (
+                    separate_stashed(t)
+                    if id(t) in stashed_inputs and i not in saved_for_backward_idx
+                    else t
+                    for i, t in enumerate(saved_values)
+                )
+                result = torch.fx.Interpreter(bwd).run(*grad, *values)
+                return pytree.tree_map_only(torch.Tensor, separate_stashed, result)
+
+        if not captured_input_idx:
+            return ApplyTemplate.apply(*fwd_args)
+
+        # Box each captured tensor in a tuple to keep its backward slot without
+        # creating an autograd edge. The forward graph still sees the same tensor.
+        apply_args = list(fwd_args)
+        for i in captured_input_idx:
+            apply_args[i] = (fwd_args[i],)
+        return ApplyTemplate.apply(*apply_args)
 
 
 autograd_function_apply = AutogradFunctionApply()

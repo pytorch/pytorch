@@ -16,7 +16,7 @@ import typing
 import warnings
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import Any
 
@@ -48,6 +48,7 @@ from torch._logging import getArtifactLogger
 from torch._ops import OpOverload
 from torch._prims_common import CUDARngStateHelper
 from torch._subclasses.fake_tensor import is_fake_tensor
+from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.types import IntLikeType
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_iter
@@ -80,8 +81,10 @@ from .schemas import (
     FxValue,
     InductorWrapper,
     InputAliasInfo,
+    OpaqueMeta,
     OutputAliasInfo,
     OutputType,
+    PlainTensorMeta,
     SubclassCreationMeta,
     SubclassMeta,
     TensorAlias,
@@ -92,6 +95,7 @@ from .subclass_utils import requires_subclass_dispatch
 from .utils import (
     call_and_expect_output_descs,
     call_func_at_runtime_with_args,
+    import_async_collective_tensor_type,
     make_boxed_func,
     mark_dynamo_propagated_dynamic_indices,
     maybe_wrap_compiled_graph,
@@ -269,17 +273,12 @@ class AliasOfIntermediateHandler:
     ) -> None:
         if info.base_idx is None:
             raise AssertionError("expected info.base_idx to be set")
-        self._unwrap_aliased_base_tensor = _identity
+        self.base_idx = info.base_idx
         if info.output_type in (
             OutputType.alias_of_intermediate,
             OutputType.alias_of_intermediate_save_as_output,
         ):
-            num_user_outputs = len(runtime_metadata.output_info)
-            self.base_idx = info.base_idx + num_user_outputs
-        else:
-            self.base_idx = info.base_idx
-            if self.base_idx in runtime_metadata.aliased_out_indices:
-                self._unwrap_aliased_base_tensor = _unwrap_tensoralias
+            self.base_idx += len(runtime_metadata.output_info)
 
         self.unwrap_out = _unwrap_tensoralias if trace_joint else _identity
         self.requires_grad = info.requires_grad
@@ -293,7 +292,7 @@ class AliasOfIntermediateHandler:
         aliased_base_tensor = fw_outs[self.base_idx]
         with torch.no_grad() if self.replay_under_no_grad else nullcontext():
             return gen_alias_from_base(
-                self._unwrap_aliased_base_tensor(aliased_base_tensor),
+                aliased_base_tensor,
                 self.unwrap_out(out),
                 self.requires_grad,
                 self.view_meta_sequence,
@@ -326,6 +325,31 @@ def make_output_handler(
 ) -> (
     NoopAliasHandler | AliasOfInputHandler | IsInputHandler | AliasOfIntermediateHandler
 ):
+    # Follow views of other user outputs to their actual base. Replay the
+    # child's view with its own grad mode, even if its parent was detached.
+    base = info
+    while base.output_type is OutputType.alias_of_intermediate_base_is_user_output:
+        if base.base_idx is None:
+            raise AssertionError("expected base_idx to be set")
+        parent = runtime_metadata.output_info[base.base_idx]
+        if _HANDLER_MAP[parent.output_type] is NoopAliasHandler:
+            break
+        base = parent
+
+    if base is not info:
+        from_input = base.output_type in (
+            OutputType.alias_of_input,
+            OutputType.is_input,
+        )
+        # The input may already be mutated or remapped to a synthetic base.
+        # Use the output strides instead of replaying stale metadata changes.
+        info = replace(
+            info,
+            base_idx=base.base_idx,
+            output_type=OutputType.alias_of_input if from_input else base.output_type,
+            view_meta_sequence=None if from_input else info.view_meta_sequence,
+        )
+
     handler_type = _HANDLER_MAP[info.output_type]
     return handler_type(info, runtime_metadata, trace_joint)
 
@@ -987,8 +1011,6 @@ def _create_runtime_wrapper(
                         base_expr = f"orig_inputs[{handler.base_idx}]"
                     else:
                         base_expr = f"fw_outs[{handler.base_idx}]"
-                        if handler._unwrap_aliased_base_tensor is _unwrap_tensoralias:
-                            base_expr = f"_unwrap_tensoralias({base_expr})"
                     if handler.replay_under_no_grad:
                         buf.bind(torch=torch)
                         buf.writeline("with torch.no_grad():")
@@ -2275,13 +2297,64 @@ class AOTDispatchAutogradCompileSpec:
     try_save_cache_entry: Callable[..., Any] | None
 
 
+def _saved_input_paths(
+    metadata: ViewAndMutationMeta,
+) -> dict[int, tuple[int, tuple[str, ...]] | typing.Literal["data"]]:
+    r"""Resolve the input source for each checked save or live input alias."""
+    owners = metadata.saved_tensor_input_alias_indices
+    if not any(slot is not None for slot in owners):
+        return {}
+
+    paths: dict[int, tuple[int, tuple[str, ...]]] = {}
+
+    def visit(meta: SubclassCreationMeta, arg: int, attrs: tuple[str, ...]) -> None:
+        slot = meta.flat_tensor_start_idx
+        for name, child in meta.attrs.items():
+            if isinstance(child, OpaqueMeta):
+                slot += 1
+                continue
+            path = (*attrs, name)
+            if isinstance(child, PlainTensorMeta):
+                paths[slot] = (arg, path)
+            else:
+                visit(child, arg, path)
+            slot += child.arg_count
+
+    for arg, meta in enumerate(metadata.subclass_inp_meta):
+        if isinstance(meta, PlainTensorMeta):
+            paths[meta.unwrapped_idx] = (arg, ())
+        else:
+            visit(meta, arg, ())
+
+    return {
+        i: "data" if slot == "data" else paths[slot] if paths else (slot, ())
+        for i, slot in enumerate(owners)
+        if slot is not None
+    }
+
+
+def _maybe_detach_with_input_version_counter(x: Tensor, input_tensor: Tensor) -> Tensor:
+    # During nested tracing, invoke_subgraph can rewrap a passthrough input.
+    # Detaching it would record a spurious detach in the outer graph.
+    if isinstance(x, FunctionalTensor) and isinstance(input_tensor, FunctionalTensor):
+        inner = x.from_functional()
+        if is_fake_tensor(inner) and inner is input_tensor.from_functional():
+            return x
+    if input_tensor.is_inference():
+        # Raise SavedVariable's inference error even if the backend returned a normal tensor.
+        torch._C._autograd._make_saved_tensor(input_tensor, is_output=False)
+    return torch._C._autograd._unsafe_detach_with_version_counter(x, input_tensor)
+
+
 @dataclass
 class _AutogradSavedState:
     metadata: ViewAndMutationMeta
 
     # Readable reference for _codegen_save_from_forward, which replaces it on the
     # hot path. Keep the two in sync.
-    def save_from_forward(self, ctx: Any, fw_outs: Sequence[Any]) -> None:
+    def save_from_forward(
+        self, ctx: Any, fw_outs: Sequence[Any], graph_inputs: Sequence[Any]
+    ) -> None:
         tensors_saved_with_vc_check = fw_outs[
             self.metadata.tensors_saved_for_backwards_with_vc_check_slice
         ]
@@ -2302,27 +2375,42 @@ class _AutogradSavedState:
         # See Note [Detaching saved tensors in AOTAutograd]
         num_vc_check = len(tensors_saved_with_vc_check)
         is_graph_input = self.metadata.saved_tensor_is_graph_input
-        tensors_to_save = [
-            x if is_graph_input[i] or not x._is_view() else x.detach()
-            for i, x in enumerate(tensors_saved_with_vc_check)
-        ]
-        tensors_no_vc_check = [
-            x if is_graph_input[num_vc_check + i] or not x._is_view() else x.detach()
-            for i, x in enumerate(tensors_saved_no_vc_check)
-        ]
+        paths = _saved_input_paths(self.metadata)
+        saved = []
+        tensors = itertools.chain(
+            tensors_saved_with_vc_check, tensors_saved_no_vc_check
+        )
+        for i, x in enumerate(tensors):
+            path = paths.get(i)
+            if path == "data":
+                # The partitioner can save the input itself for a .data view.
+                x = x.data
+            elif path is not None:
+                arg_idx, attrs = path
+                owner = graph_inputs[arg_idx]
+                for attr in attrs:
+                    owner = getattr(owner, attr)
+                if i >= num_vc_check:
+                    # A direct stash follows set_ on the caller. A stashed
+                    # view keeps its storage even if the backend returns x.
+                    if (
+                        is_graph_input[i]
+                        and path in self.metadata.act_input_paths
+                        and isinstance(owner, import_async_collective_tensor_type())
+                    ):
+                        owner = owner.elem
+                    saved.append(owner if is_graph_input[i] else x.detach())
+                    continue
+                # Keep the identity and grad edge of directly saved inputs.
+                if x is not owner:
+                    x = _maybe_detach_with_input_version_counter(x, owner)
+            saved.append(x if is_graph_input[i] or not x._is_view() else x.detach())
 
-        # dynamic_saved_tensors_idxs has indices relative to all saved tensors
-        # (vc_check + no_vc_check combined). Mark dynamics on the detached tensors.
         for idx, dims in self.metadata.dynamic_saved_tensors_idxs.items():
-            if idx < num_vc_check:
-                mark_dynamo_propagated_dynamic_indices(tensors_to_save[idx], dims)
-            else:
-                mark_dynamo_propagated_dynamic_indices(
-                    tensors_no_vc_check[idx - num_vc_check], dims
-                )
+            mark_dynamo_propagated_dynamic_indices(saved[idx], dims)
 
-        ctx.save_for_backward(*tensors_to_save)
-        ctx._tensors_no_vc_check = tensors_no_vc_check
+        ctx.save_for_backward(*saved[:num_vc_check])
+        ctx._tensors_no_vc_check = saved[num_vc_check:]
 
         symint_outs = fw_outs[self.metadata.symints_saved_for_backwards_slice]
         if not all(
@@ -2635,6 +2723,7 @@ class _AOTDispatchAutogradFunctionFactory:
             rng_state.num_rng,
             fw_metadata.num_tensors_saved_with_no_vc_check,
             any(inp.requires_grad for inp in fw_metadata.input_info),
+            fw_metadata.saved_tensor_grad_masks,
         )
 
         finalize_forward = _codegen_finalize_forward(fw_metadata)

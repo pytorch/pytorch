@@ -682,6 +682,31 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
+    def test_saved_input_view_cache_hit(self):
+        def loss(x, weight, bias):
+            return (x @ weight).sum(), bias.square()
+
+        compiled = torch.compile(loss, backend="inductor", fullgraph=True)
+        x = torch.randn(2, 3)
+        weight = torch.randn(3, 4, requires_grad=True)
+        bias = torch.randn((), requires_grad=True)
+        sum(compiled(x, weight, bias)).backward()
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        x = torch.randn_like(x)
+        product, other = compiled(x, weight, bias)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+        x.add_(1)
+        torch.autograd.grad(product + other, bias, retain_graph=True)
+        other.backward(retain_graph=True)
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            product.backward()
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
     @parametrize("dynamic", (False, True))
     def test_input_mutation_storage_overlap(self, dynamic):
         """
