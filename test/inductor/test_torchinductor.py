@@ -21302,6 +21302,24 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         inp = torch.randn(100, 100, device=self.device)
         self.assertTrue(CommonTemplate._is_triggering_buffer_reuse(fn, m, inp))
 
+    @skip_if_cpu
+    @requires_gpu_and_triton
+    @parametrize("cpp_wrapper", [False, True])
+    @parametrize("trunc", [False, True])
+    def test_div_singleton_by_cpu_scalar(self, cpp_wrapper, trunc):
+        # The nested div lowering sees the scalar after broadcasting to [1].
+        def fn(x, scale):
+            if trunc:
+                return torch.div(x, scale, rounding_mode="trunc")
+            return x / scale
+
+        x = torch.tensor([7.0], device=self.device)
+        with config.patch(cpp_wrapper=cpp_wrapper):
+            compiled = torch.compile(fn, fullgraph=True)
+            for value in (2.0, 3.0):
+                scale = torch.tensor(value, device="cpu")
+                self.assertEqual(compiled(x, scale), fn(x, scale))
+
     @requires_gpu_and_triton
     @parametrize("gpu_first", [False, True])
     def test_cpu_scalar_with_gpu_tensor(self, gpu_first):
@@ -22864,6 +22882,16 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ),
             check_lowp=False,
         )
+
+    @parametrize(
+        "dtype",
+        [torch.bool, torch.uint8, torch.int8, torch.int16, torch.half, torch.bfloat16],
+    )
+    def test_unaligned_input_views(self, dtype):
+        x = torch.tensor([0, 1, 0, 2], device=self.device, dtype=dtype)[1:]
+        scale = torch.tensor([0, 2], device=self.device, dtype=dtype)[1]
+        op = torch.bitwise_and if dtype == torch.bool else torch.mul
+        self.assertEqual(torch.compile(op, fullgraph=True)(x, scale), op(x, scale))
 
     # end of class CommonTemplate - add new tests here
 
