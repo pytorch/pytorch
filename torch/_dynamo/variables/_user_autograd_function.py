@@ -203,9 +203,31 @@ class AutogradFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        from torch.autograd.function import _SingleLevelFunction
+        setup_context, is_setup_ctx_defined = self._guard_setup_context()
+        self._check_vmap_rule()
 
-        from .builder import VariableBuilder
+        if kwargs:
+            resolved = self._resolve_kwargs(args, kwargs, is_setup_ctx_defined)
+            if resolved is None:
+                unimplemented(
+                    gb_type="autograd_function_kwonly_args",
+                    context=f"forward() has keyword-only args: {set(kwargs) - set(self.fn_cls.forward.__code__.co_varnames)}",
+                    explanation="autograd.Function.apply does not support keyword-only arguments in forward().",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+            args = resolved
+            kwargs = {}
+
+        requires_grad = self._requires_grad(tx, args, kwargs)
+        self._check_custom_jvp(tx, args, kwargs, requires_grad)
+        if requires_grad and torch.is_grad_enabled():
+            return self._call_autograd_function_apply(
+                tx, args, kwargs, setup_context, is_setup_ctx_defined
+            )
+        return self._inline_forward(tx, args, kwargs, is_setup_ctx_defined)
+
+    def _guard_setup_context(self) -> tuple[Any, bool]:
+        from torch.autograd.function import _SingleLevelFunction
 
         setup_ctx_src = (
             AttrSource(self.fn_cls_source, "setup_context")
@@ -223,7 +245,9 @@ class AutogradFunctionVariable(VariableTracker):
                 else self._inherited_setup_context_guard
             )
             install_guard(setup_ctx_src.make_guard(guard_fn))
+        return setup_context, is_setup_ctx_defined
 
+    def _check_vmap_rule(self) -> None:
         if torch._C._are_functorch_transforms_active():
             from torch._C._functorch import TransformType
             from torch._functorch.autograd_function import has_overridden_vmap_rule
@@ -249,18 +273,12 @@ class AutogradFunctionVariable(VariableTracker):
                     ],
                 )
 
-        if kwargs:
-            resolved = self._resolve_kwargs(args, kwargs, is_setup_ctx_defined)
-            if resolved is None:
-                unimplemented(
-                    gb_type="autograd_function_kwonly_args",
-                    context=f"forward() has keyword-only args: {set(kwargs) - set(self.fn_cls.forward.__code__.co_varnames)}",
-                    explanation="autograd.Function.apply does not support keyword-only arguments in forward().",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
-            args = resolved
-            kwargs = {}
-
+    def _requires_grad(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> bool:
         requires_grad = False
 
         def visit(vt: VariableTracker) -> None:
@@ -274,7 +292,15 @@ class AutogradFunctionVariable(VariableTracker):
                     requires_grad = True
 
         VariableTracker.visit(visit, (args, kwargs))
+        return requires_grad
 
+    def _check_custom_jvp(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+        requires_grad: bool,
+    ) -> None:
         # Forward-mode duals carry requires_grad=False, so the branch below is
         # not taken under forward AD. Check the custom jvp here instead, or
         # tracing forward() inline would silently swap it for the default
@@ -305,61 +331,77 @@ class AutogradFunctionVariable(VariableTracker):
                     if var.is_tensor():
                         install_guard(source.make_guard(GuardBuilder.NO_TANGENT_MATCH))
 
-        if requires_grad and torch.is_grad_enabled():
-            source = self.fn_cls_source
+    def _call_autograd_function_apply(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+        setup_context: Any,
+        is_setup_ctx_defined: bool,
+    ) -> VariableTracker:
+        source = self.fn_cls_source
 
-            from torch._functorch.autograd_function import (
-                autograd_function_forward_rewritten,
+        from torch._functorch.autograd_function import (
+            autograd_function_forward_rewritten,
+        )
+
+        forward_fn = self.fn_cls.forward
+
+        if is_setup_ctx_defined:
+            # If setup_context is defined, we generate a new forward function which includes
+            # the original forward and setup_context function, and trace the new forward function.
+            forward_fn = autograd_function_forward_rewritten(
+                self.fn_cls.forward, setup_context
+            )
+            # The forward points to a new function now, so we can't use the
+            # old source. Later on, we guard specifically on
+            # is_setup_ctx_defined
+            source = None
+
+        vjp_fn = self.fn_cls.vjp  # type: ignore[attr-defined]
+        if vjp_fn is not torch.autograd.Function.vjp:
+            unimplemented(
+                gb_type="Unsupported custom vjp",
+                context=f"call_apply {self} {args} {kwargs}",
+                explanation="Dynamo does not support tracing "
+                "`torch.autograd.Function` subclasses that define "
+                "a custom `vjp` method.",
+                hints=[
+                    "Remove the custom `vjp` method if possible.",
+                    "Use standard `backward` instead if applicable.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
             )
 
-            forward_fn = self.fn_cls.forward
+        from ._hop_autograd_function import AutogradFunctionApplyVariable
 
-            if is_setup_ctx_defined:
-                # If setup_context is defined, we generate a new forward function which includes
-                # the original forward and setup_context function, and trace the new forward function.
-                forward_fn = autograd_function_forward_rewritten(
-                    self.fn_cls.forward, setup_context
-                )
-                # The forward points to a new function now, so we can't use the
-                # old source. Later on, we guard specifically on
-                # is_setup_ctx_defined
-                source = None
+        if source is None and not is_setup_ctx_defined:
+            source = AttrSource(
+                tx.import_source(self.fn_cls.__module__), self.fn_cls.__name__
+            )
+        apply_source = source and AttrSource(source, member="apply")
+        val = AutogradFunctionApplyVariable(  # noqa: RVT001
+            forward_fn,
+            self.fn_cls.backward,
+            source,
+            source=apply_source,
+        ).call_function(tx, args, kwargs)
+        if self.fn_cls_source and is_setup_ctx_defined:
+            fwd_src = AttrSource(self.fn_cls_source, "forward")
+            install_guard(fwd_src.make_guard(GuardBuilder.CLOSURE_MATCH))
+            setup_ctx_src = AttrSource(self.fn_cls_source, "setup_context")
+            install_guard(setup_ctx_src.make_guard(GuardBuilder.CLOSURE_MATCH))
 
-            vjp_fn = self.fn_cls.vjp  # type: ignore[attr-defined]
-            if vjp_fn is not torch.autograd.Function.vjp:
-                unimplemented(
-                    gb_type="Unsupported custom vjp",
-                    context=f"call_apply {self} {args} {kwargs}",
-                    explanation="Dynamo does not support tracing "
-                    "`torch.autograd.Function` subclasses that define "
-                    "a custom `vjp` method.",
-                    hints=[
-                        "Remove the custom `vjp` method if possible.",
-                        "Use standard `backward` instead if applicable.",
-                        *graph_break_hints.SUPPORTABLE,
-                    ],
-                )
+        return val
 
-            from ._hop_autograd_function import AutogradFunctionApplyVariable
-
-            if source is None and not is_setup_ctx_defined:
-                source = AttrSource(
-                    tx.import_source(self.fn_cls.__module__), self.fn_cls.__name__
-                )
-            apply_source = source and AttrSource(source, member="apply")
-            val = AutogradFunctionApplyVariable(  # noqa: RVT001
-                forward_fn,
-                self.fn_cls.backward,
-                source,
-                source=apply_source,
-            ).call_function(tx, args, kwargs)
-            if self.fn_cls_source and is_setup_ctx_defined:
-                fwd_src = AttrSource(self.fn_cls_source, "forward")
-                install_guard(fwd_src.make_guard(GuardBuilder.CLOSURE_MATCH))
-                setup_ctx_src = AttrSource(self.fn_cls_source, "setup_context")
-                install_guard(setup_ctx_src.make_guard(GuardBuilder.CLOSURE_MATCH))
-
-            return val
+    def _inline_forward(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+        is_setup_ctx_defined: bool,
+    ) -> VariableTracker:
+        from .builder import VariableBuilder
 
         if self.fn_cls_source:
             source = AttrSource(self.fn_cls_source, "forward")
