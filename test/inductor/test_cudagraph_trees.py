@@ -82,6 +82,7 @@ from torch.utils._triton import (
     has_triton_cuda_tma_device,
     has_triton_tensor_descriptor_host_tma,
 )
+from torch.utils.checkpoint import checkpoint
 
 
 if IS_WINDOWS and IS_CI:
@@ -777,6 +778,69 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             x_ref = x2.detach().clone().requires_grad_(True)
             (g_ref,) = torch.autograd.grad(torch.tanh(x_ref * w).sum(), x_ref)
             self.assertEqual(g2, g_ref)
+
+        @parametrize("square_loss", [False, True])
+        @parametrize("graph_partition", [False, True])
+        def test_checkpoint_recompute_in_backward(
+            self, device, square_loss, graph_partition
+        ):
+            lin = nn.Linear(64, 64, device=device)
+            inner = torch.compile(torch.sin, options={"triton.cudagraphs": False})
+
+            def block(x):
+                x = lin(x).relu()
+                torch._dynamo.graph_break()
+                return inner(lin(x))
+
+            def f(x):
+                x = lin(x) * 2
+                x = checkpoint(block, x, use_reentrant=False)
+                x = checkpoint(block, x, use_reentrant=False)
+                return (x * x).sum() if square_loss else x.sum()
+
+            f_c = torch.compile(f, mode="reduce-overhead")
+            x = torch.randn(8, 64, device=device, requires_grad=True)
+            (g_ref,) = torch.autograd.grad(f(x), x)
+            for i in range(6):
+                if i == 3:
+                    skips = counters["inductor"]["cudagraph_skips"]
+                    graphs = self.get_manager().new_graph_id().id
+                with config.patch(graph_partition=graph_partition):
+                    (g,) = torch.autograd.grad(f_c(x), x)
+                self.assertEqual(g, g_ref)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], skips)
+            self.assertEqual(self.get_manager().new_graph_id().id, graphs + 1)
+
+        @torch._dynamo.config.patch("compiled_autograd", True)
+        def test_compiled_autograd_live_grads_new_generation(self, device):
+            @torch.compile(mode="reduce-overhead")
+            def bwd(loss):
+                loss.backward()
+
+            model = torch.nn.Linear(10, 10, bias=False, device=device)
+            x = torch.randn(10, 10, device=device)
+            for i in range(6):
+                if i == 3:
+                    graphs = self.get_manager().new_graph_id().id
+                bwd(model(x).sum())
+                prev_grad = model.weight.grad
+                model.weight.grad = None
+            self.assertEqual(self.get_manager().path_state, ExecutionState.EXECUTION)
+            self.assertEqual(self.get_manager().new_graph_id().id, graphs + 1)
+
+        def test_backward_hook_live_outputs_new_generation(self, device):
+            g = torch.compile(lambda t: t * 2, mode="reduce-overhead")
+            x = torch.randn(8, 8, device=device, requires_grad=True)
+            outs = []
+            for i in range(6):
+                if i == 3:
+                    graphs = self.get_manager().new_graph_id().id
+                y = x.sin()
+                y.register_hook(lambda grad: outs.append(g(grad)))
+                y.sum().backward()
+                del outs[:-1]
+            self.assertEqual(self.get_manager().path_state, ExecutionState.EXECUTION)
+            self.assertEqual(self.get_manager().new_graph_id().id, graphs + 1)
 
         def test_grad_accumulation_microbatch_numerics(self, device):
             # within one generation, each microbatch's pending backward keeps
@@ -1612,6 +1676,26 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     log_stream.getvalue()
                 )
                 self.assertGreater(counters["inductor"]["cudagraph_skips"], 0)
+
+        @parametrize("graph_partition", [False, True])
+        def test_masked_scatter_backward(self, device, graph_partition):
+            def fn(x, mask, source):
+                return ((x * 2).masked_scatter(mask, source * 3) ** 2).sum()
+
+            mask = torch.zeros(2, 16, 32, dtype=torch.bool, device=device)
+            mask[:, 4:8] = True
+
+            with config.patch(graph_partition=graph_partition):
+                fn_c = torch.compile(fn, mode="reduce-overhead")
+                for _ in range(3):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    x = torch.randn(2, 16, 32, device=device, requires_grad=True)
+                    source = torch.randn(8, 32, device=device, requires_grad=True)
+                    expected = torch.autograd.grad(fn(x, mask, source), (x, source))
+                    actual = torch.autograd.grad(fn_c(x, mask, source), (x, source))
+                    self.assertEqual(actual, expected)
+
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
         @torch._inductor.config.patch("graph_partition", True)
         def test_index_put_boolean_mutation_across_partitions(self, device):
@@ -6477,6 +6561,56 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 exactly=True,
             ).run(log_stream.getvalue())
 
+        @config.patch("graph_partition", True)
+        @config.patch("triton.cudagraph_support_input_mutation", True)
+        @config.patch(implicit_fallbacks=True)
+        @parametrize(
+            "case",
+            ("buffer", "add_first", "input", "constructor", "mutated", "mutated_tmp"),
+        )
+        def test_graph_partition_cpu_scalar_fill(self, device, case):
+            # A custom op keeps the mutation visible to the scheduler.
+            @torch.library.custom_op("mylib::inc_fill_value", mutates_args=["v"])
+            def inc(v: torch.Tensor) -> None:
+                v.add_(1)
+
+            @inc.register_fake
+            def _(v):
+                return None
+
+            class Mod(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.register_buffer("value", torch.tensor(3.0))
+
+                def forward(self, x, scalar):
+                    v = scalar if case == "input" else self.value
+                    if case in ("constructor", "mutated_tmp"):
+                        v = torch.arange(4, dtype=torch.float32, device="cpu").sum()
+                        if case == "mutated_tmp":
+                            v = v + self.value
+                    if case in ("mutated", "mutated_tmp"):
+                        inc(v)
+                    y = x + v if case == "add_first" else None
+                    b = torch.full((16,), v, dtype=torch.float16, device=device)
+                    return (y, b) if y is not None else b + v
+
+            mod, ref = Mod(), Mod()
+            compiled = torch.compile(mod, mode="reduce-overhead", fullgraph=True)
+            x = torch.ones(16, device=device)
+            scalar = torch.tensor(3.0)
+            for v in (3.0, 4.0, 5.0):  # warmup, capture, replay
+                mod.value.fill_(v)
+                ref.value.fill_(v)
+                scalar.fill_(v)
+                self.assertEqual(compiled(x, scalar), ref(x, scalar), atol=0, rtol=0)
+                self.assertEqual(mod.value, ref.value)
+
+            if case == "add_first":
+                # The fill broadcast can still replay when the add runs outside capture.
+                self.assertEqual(self.get_manager().new_graph_id().id, 2)
+                self.assertIs(self.get_manager().path_state, ExecutionState.EXECUTION)
+
         @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_cpu_scalar1(self, device):
             def f(x, y):
@@ -7911,6 +8045,59 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(x[0], -1)
 
         @torch._inductor.config.patch("graph_partition", True)
+        def test_graph_partition_symint_in_scatter_index(self, device):
+            # index_copy_ lowers to a Scatter that computes the write position
+            # (`% size`) in its output_indexer. Once size is a dynamic int, the
+            # cudagraph partition launching the scatter kernel must receive it
+            # as an input.
+            def fn(keys, new, offset, size):
+                # clone so there is no input mutation, which would skip cudagraphs
+                keys = keys.clone()
+                slots = (torch.arange(new.shape[-2], device=device) + offset) % size
+                keys.index_copy_(2, slots, new)
+                return keys
+
+            opt_fn = torch.compile(fn)
+            offset = torch.tensor(3, device=device)
+            # The second size recompiles with size as a dynamic int input; later
+            # sizes reuse that graph and revisit a previously recorded size.
+            for size in (8, 12, 16, 12):
+                keys = torch.zeros(1, 2, size, 4, device=device)
+                new = torch.randn(1, 2, 1, 4, device=device)
+                expect = fn(keys, new, offset, size)
+                for _ in range(3):
+                    actual = opt_fn(keys, new, offset, size)
+                self.assertEqual(expect, actual)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+
+        @torch._inductor.config.patch("graph_partition", True)
+        @parametrize("op", ("sort", "cummax", "bucketize"))
+        def test_graph_partition_symint_in_kernel_args(self, device, op):
+            # k is only used inside the kernel: as the length of the slice that
+            # is indexed and then sorted/scanned, or of bucketize's boundaries.
+            # The cudagraph partition launching the kernel must still receive it.
+            base = torch.sort(torch.randn(32, device=device)).values
+
+            def fn(x, idx, k):
+                if op == "bucketize":
+                    return torch.bucketize(x, base[:k])
+                vals = base[:k][idx]
+                if op == "sort":
+                    return torch.sort(vals, stable=True).indices
+                return torch.cummax(vals, dim=-1).indices
+
+            opt_fn = torch.compile(fn)
+            x = torch.randn(4, 16, device=device)
+            idx = torch.randint(0, 4, (4, 16), device=device)
+            # The second k recompiles with k as a dynamic int input.
+            for k in (4, 6, 5):
+                expect = fn(x, idx, k)
+                for _ in range(3):
+                    actual = opt_fn(x, idx, k)
+                self.assertEqual(expect, actual)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+
+        @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_unbacked_symint(self, device):
             def f(x, y):
                 x1 = x + 1
@@ -8774,6 +8961,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @config.patch(fallback_random=True)
         @config.patch("test_configs.graphsafe_rng_func_ignores_fallback_random", True)
         def _test_cudagraphs_aot_eager_compat_equal(self, device):
+            if self.device_type == "xpu":
+                self.skipTest("XPUGraph needs an updated RNG implementation")
+
             def gn(x, y):
                 # Graphsafe RNG functionalization gives each recomputed RNG op its own state.
                 for _ in range(9):

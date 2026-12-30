@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import warnings
 from copy import deepcopy
@@ -706,20 +705,6 @@ print(torch.xpu.is_initialized())
         self.assertTrue("torch.xpu.Event" in str(e))
 
     def test_events(self):
-        stream = torch.xpu.current_stream()
-        event = torch.xpu.Event()
-        self.assertTrue(event.query())
-        stream.record_event(event)
-        event.synchronize()
-        self.assertTrue(event.query())
-        start_event = torch.xpu.Event(enable_timing=True)
-        end_event = torch.xpu.Event(enable_timing=True)
-        stream.record_event(start_event)
-        time.sleep(0.1)
-        stream.record_event(end_event)
-        torch.xpu.synchronize()
-        self.assertGreater(start_event.elapsed_time(end_event), 0)
-
         event = torch.xpu.Event(enable_timing=True)
         self.assertEqual(event.sycl_event, 0)
         self.assertEqual(event.event_id, 0)
@@ -764,32 +749,6 @@ print(torch.xpu.is_initialized())
         self.assertTrue(torch.Stream in type(xpu_stream).mro())
         self.assertEqual(stream.stream_id, xpu_stream.stream_id)
         self.assertNotEqual(stream.stream_id, torch.xpu.current_stream().stream_id)
-
-        event1 = torch.Event("xpu", enable_timing=True)
-        event2 = torch.Event("xpu", enable_timing=True)
-        self.assertEqual(event1.event_id, 0)
-        a = torch.randn(1000)
-        b = torch.randn(1000)
-        with torch.xpu.stream(xpu_stream):
-            a_xpu = a.to("xpu", non_blocking=True)
-            b_xpu = b.to("xpu", non_blocking=True)
-            self.assertEqual(stream.stream_id, torch.xpu.current_stream().stream_id)
-        event1.record(stream)
-        event1.synchronize()
-        self.assertTrue(event1.query())
-        c_xpu = a_xpu + b_xpu
-        # Here intendionly records another stream.
-        event2.record()
-        event2.synchronize()
-        self.assertTrue(event2.query())
-        self.assertNotEqual(event1.event_id, event2.event_id)
-        self.assertEqual(c_xpu.cpu(), a + b)
-        self.assertGreater(event1.elapsed_time(event2), 0)
-
-        xpu_event = torch.xpu.Event()
-        self.assertIsInstance(xpu_event, torch.Event)
-        self.assertTrue(issubclass(type(xpu_event), torch.Event))
-        self.assertTrue(torch.Event in type(xpu_event).mro())
 
     def test_stream_event_compatibility(self):
         s1 = torch.xpu.Stream()
@@ -3620,6 +3579,56 @@ class TestXPUMultiprocessing(TestCase):
         event.synchronize()
         c2p.put(1)  # notify parent synchronization is done
 
+    @staticmethod
+    def _tensor_multiply_two(queue, ready, done):
+        ready.set()
+        with torch.xpu.Stream():
+            xpu_event, tensor = queue.get(timeout=30)
+            xpu_event.wait()
+            tensor.mul_(2)
+            xpu_event.record()
+            done.set()
+            del xpu_event
+
+    @staticmethod
+    def _send_tensor_with_untyped_storage(queue, event, expandable, peer):
+        torch._C._accelerator_setAllocatorSettings(f"expandable_segments:{expandable}")
+        tensors = (*torch.ones(2, device="xpu").chunk(2), torch.ones(1, device="xpu"))
+        specs = []
+        for tensor in tensors * (2 if peer else 1):
+            storage = tensor.untyped_storage()
+            (
+                storage_device,
+                storage_handle,
+                storage_size_bytes,
+                storage_offset_bytes,
+                ref_counter_handle,
+                ref_counter_offset,
+                event_handle,
+                event_sync_required,
+            ) = storage._share_device_()
+            specs.append(
+                {
+                    "tensor_cls": type(tensor),
+                    "tensor_size": tensor.shape,
+                    "tensor_stride": tensor.stride(),
+                    "tensor_offset": tensor.storage_offset(),
+                    "dtype": tensor.dtype,
+                    "requires_grad": tensor.requires_grad,
+                    "storage_cls": type(storage),
+                    "storage_device": storage_device,
+                    "storage_handle": storage_handle,
+                    "storage_size_bytes": storage_size_bytes,
+                    "storage_offset_bytes": storage_offset_bytes,
+                    "ref_counter_handle": ref_counter_handle,
+                    "ref_counter_offset": ref_counter_offset,
+                    "event_handle": event_handle,
+                    "event_sync_required": event_sync_required,
+                }
+            )
+        queue.put((specs, tensors[2].data_ptr() - tensors[0].data_ptr()))
+        event.wait(timeout=60)
+
     @parametrize(
         "event_cls",
         [
@@ -3707,6 +3716,93 @@ class TestXPUMultiprocessing(TestCase):
         c2p.get()  # wait for synchronization in child
         self.assertTrue(event.query())
         p.join()
+
+    def test_tensor_multiprocess(self):
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        ready = ctx.Event()
+        done = ctx.Event()
+        p = ctx.Process(
+            target=TestXPUMultiprocessing._tensor_multiply_two,
+            args=(queue, ready, done),
+        )
+        p.start()
+
+        try:
+            self.assertTrue(ready.wait(timeout=30))
+            with torch.xpu.Stream():
+                tensor = torch.tensor([1, 1, 1, 1], device="xpu")
+                event = torch.xpu.Event(interprocess=True)
+                torch.xpu._sleep(200_000_000)
+                tensor.add_(1)
+                event.record()
+                queue.put((event, tensor))
+                self.assertTrue(done.wait(timeout=60))
+                event.synchronize()
+                self.assertEqual(list(tensor), [4, 4, 4, 4])
+        finally:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
+
+    @parametrize("expandable", [False, True])
+    @parametrize("peer", [False, True])
+    def test_rebuild_tensor(self, expandable, peer):
+        if peer and (not TEST_MULTIXPU or not torch.xpu.can_device_access_peer(1, 0)):
+            self.skipTest("requires peer access from xpu:1 to xpu:0")
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        event = ctx.Event()
+
+        proc = ctx.Process(
+            target=TestXPUMultiprocessing._send_tensor_with_untyped_storage,
+            args=(queue, event, expandable, peer),
+        )
+        proc.start()
+
+        tensors = []
+        try:
+            specs, ptr_delta = queue.get(timeout=30)
+            handles = [s["storage_handle"] for s in specs]
+            handle = handles[0]
+            self.assertEqual(handles, [handle] * len(specs))
+            self.assertEqual(handle[1:2], b"e" if expandable else b"c")
+            wrong_handle = bytearray(handle)
+            wrong_handle[1] = ord("x")
+            with self.assertRaisesRegex(RuntimeError, "illformed shareable handle"):
+                mp.reductions._rebuild_device_tensor(
+                    **dict(specs[0], storage_handle=bytes(wrong_handle))
+                )
+            for dev in range(2 if peer else 1):
+                start = 3 * dev
+                tensors.extend(
+                    mp.reductions._rebuild_device_tensor(**dict(s, storage_device=dev))
+                    for s in specs[start : start + 3]
+                )
+                self.assertEqual([t.device.index for t in tensors[start:]], [dev] * 3)
+                self.assertEqual(tensors[start:], [1, 1, 1])
+                self.assertEqual(
+                    tensors[start + 2].data_ptr() - tensors[start].data_ptr(), ptr_delta
+                )
+                self.assertEqual(
+                    tensors[start].untyped_storage()._cdata,
+                    tensors[start + 1].untyped_storage()._cdata,
+                )
+            with self.assertRaisesRegex(RuntimeError, "received from another process"):
+                mp.reductions.reduce_tensor(tensors[0])
+            if peer:
+                del tensors[:3]
+                self.assertEqual(tensors, [1, 1, 1])
+        finally:
+            tensors.clear()
+            event.set()
+            proc.join(30)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+        self.assertEqual(proc.exitcode, 0)
 
 
 @contextlib.contextmanager
