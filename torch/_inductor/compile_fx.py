@@ -694,13 +694,13 @@ def _propagate_invoke_subgraph_metadata(gm: GraphModule) -> None:
     # Seed each invoke_subgraph subgraph module's meta from the node meta, which
     # (unlike a GraphModule's meta) survives FX transforms. Re-run at the start of
     # every pass phase because each is an independent entry point that may see a
-    # freshly-created module (e.g. the partitioned backward graph); setdefault
-    # makes re-entry on an already-seeded module a no-op.
+    # freshly-created module (e.g. the partitioned backward graph).
     for node in gm.graph.find_nodes(
         op="call_function", target=torch.ops.higher_order.invoke_subgraph
     ):
         nested_config = node.meta.get("custom", {}).get("nested_region_config")
-        if nested_config is None and "captured_mempool" not in node.meta:
+        traced_without_ambient_mempool = node.meta.get("traced_without_ambient_mempool")
+        if nested_config is None and not traced_without_ambient_mempool:
             continue
         subgraph_node = node.args[0]
         if (
@@ -714,10 +714,8 @@ def _propagate_invoke_subgraph_metadata(gm: GraphModule) -> None:
             if nested_config is not None:
                 subgraph.meta.setdefault("nested_region_config", nested_config)
             # See Note [CUDA MemPool inheritance in subgraphs].
-            if "captured_mempool" in node.meta:
-                subgraph.meta.setdefault(
-                    "captured_mempool", node.meta["captured_mempool"]
-                )
+            if traced_without_ambient_mempool:
+                subgraph.meta["traced_without_ambient_mempool"] = True
 
 
 def _recursive_pre_grad_passes(
