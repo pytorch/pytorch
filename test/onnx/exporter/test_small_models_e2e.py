@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 
 import onnx
@@ -10,12 +11,15 @@ import onnx
 import onnx_ir as ir
 import pytest
 import transformers
+from onnxscript import opset18 as op
 
 import torch
 import torch.ao.quantization.fx._decomposed
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.onnx._internal.exporter import (
     _constants,
     _core,
+    _fx_passes,
     _registration,
     _testing as onnx_testing,
 )
@@ -1051,33 +1055,38 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
             def forward(self, x):
                 return x + self.data.view(dtype)
 
+        model = ViewDtypeModel()
         x = torch.ones_like(data.view(dtype))
-        onnx_program = self.export(ViewDtypeModel(), (x,))
-        onnx_testing.assert_onnx_program(onnx_program)
+        onnx_program = self.export(model, (x,))
+        # Compare with eager because onnx_program.exported_program is already folded
+        self.assertEqual(onnx_program(x)[0], model(x))
 
-    def test_view_dtype_of_constant_stored_as_integers(self):
-        class IntegerStorageModel(torch.nn.Module):
+    def test_view_dtype_of_constant_is_folded_once(self):
+        class SharedViewModel(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                values = torch.tensor([1.1, 2.2, 3.3], dtype=torch.float32)
-                self.register_buffer("values", values.view(torch.int32))
+                self.values = torch.tensor([1.1, 2.2, 3.3]).view(torch.int32)
 
             def forward(self, x):
                 return (
                     x * self.values.view(torch.float32),
-                    x + self.values.view(torch.float32),
+                    x + self.values.detach().view(torch.float32),
                 )
 
-        ep = torch.export.export(IntegerStorageModel(), (torch.randn(3),))
-        constants_before = dict(ep.constants)
+        model = SharedViewModel()
+        x = torch.randn(3)
+        ep = torch.export.export(model, (x,))
+        graph_before = str(ep.graph)
+        specs_before = list(ep.graph_signature.input_specs)
         onnx_program = self.export(ep)
-        onnx_testing.assert_onnx_program(onnx_program, strategy=None)
-        # The two views share one initializer and the input program is untouched
+        self.assertEqual(tuple(onnx_program(x)), model(x))
         self.assertEqual(
-            [i.dtype for i in onnx_program.model.graph.initializers.values()],
-            [ir.DataType.FLOAT],
+            list(onnx_program.exported_program.constants), ["values", "values_float32"]
         )
-        self.assertEqual(ep.constants.keys(), constants_before.keys())
+        # The input program is untouched
+        self.assertEqual(str(ep.graph), graph_before)
+        self.assertEqual(ep.graph_signature.input_specs, specs_before)
+        self.assertEqual(list(ep.constants), ["values"])
 
     def test_view_dtype_of_constant_twice(self):
         class ChainedViewModel(torch.nn.Module):
@@ -1089,22 +1098,83 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
                 bits = self.weight.detach().view(torch.int32)
                 return x + bits.view(torch.float32)
 
-        onnx_program = self.export(ChainedViewModel(), (torch.randn(3),))
-        onnx_testing.assert_onnx_program(onnx_program)
+        model = ChainedViewModel()
+        x = torch.randn(3)
+        onnx_program = self.export(model, (x,))
+        self.assertEqual(onnx_program(x)[0], model(x))
 
-    def test_view_dtype_of_mutated_buffer_is_not_folded(self):
-        class MutatedBufferModel(torch.nn.Module):
+    def test_view_dtype_of_constant_without_inputs(self):
+        class NoInputModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.tensor([1.5, -2.5, 3.5]))
+
+            def forward(self):
+                return self.weight.view(torch.int32), self.weight.view(torch.int16)
+
+        model = NoInputModel()
+        onnx_program = self.export(model)
+        self.assertEqual(tuple(onnx_program()), model())
+
+    def test_view_dtype_of_constant_keeps_tensor_with_same_name(self):
+        class SameNameModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.data = torch.nn.Parameter(torch.tensor([1.5, -2.5, 3.5]))
+                self.data_int32 = torch.tensor([7, 8, 9], dtype=torch.int32)
+
+            def forward(self, x):
+                return x + self.data.view(torch.int32), x + self.data_int32
+
+        model = SameNameModel()
+        x = torch.ones(3, dtype=torch.int32)
+        onnx_program = self.export(model, (x,))
+        self.assertEqual(tuple(onnx_program(x)), model(x))
+
+    def test_view_dtype_of_constant_uses_custom_translation(self):
+        def custom_view_dtype(self, dtype: int):
+            return op.Cast(self, to=dtype)
+
+        class ViewDtypeModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.data = torch.nn.Parameter(torch.tensor([1.0, -2.0, 3.0]))
+
+            def forward(self, x):
+                return x + self.data.view(torch.int32)
+
+        x = torch.zeros(3, dtype=torch.int32)
+        onnx_program = self.export(
+            ViewDtypeModel(),
+            (x,),
+            custom_translation_table={torch.ops.aten.view.dtype: custom_view_dtype},
+        )
+        self.assertEqual(
+            onnx_program(x)[0], torch.tensor([1, -2, 3], dtype=torch.int32)
+        )
+
+    @common_utils.parametrize("kind", ["mutated", "fake"])
+    def test_view_dtype_is_not_folded(self, kind: str):
+        class CounterModel(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 self.register_buffer("counter", torch.zeros(3, dtype=torch.int32))
 
             def forward(self, x):
                 y = x + self.counter.view(torch.float32)
-                self.counter.add_(1)
+                if kind == "mutated":
+                    self.counter.add_(1)
                 return y
 
-        with self.assertRaises(torch.onnx.OnnxExporterError):
-            self.export(MutatedBufferModel(), (torch.randn(3),))
+        with FakeTensorMode() if kind == "fake" else contextlib.nullcontext():
+            ep = torch.export.export(CounterModel(), (torch.randn(3),))
+        ep = ep.run_decompositions()
+        _fx_passes.fold_constant_dtype_views(
+            ep, _registration.ONNXRegistry.from_torchlib()
+        )
+        self.assertIn(
+            torch.ops.aten.view.dtype, [node.target for node in ep.graph.nodes]
+        )
 
     def test_adaptive_max_pool2d_global_pooling(self):
         class Model(torch.nn.Module):
