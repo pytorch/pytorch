@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import copy
-import functools
 from typing import cast, TYPE_CHECKING
 
 import torch
@@ -26,13 +25,12 @@ from torch.distributed.tensor.parallel import (
     RowwiseParallel,
     SequenceParallel,
 )
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import MultiProcContinuousTest
-from torch.testing._internal.common_utils import (
-    HardwareClassification,
-    run_tests,
-    skip_but_pass_in_sandcastle_if,
+from torch.testing._internal.common_device_type import (
+    deviceCountAtLeast,
+    instantiate_device_type_tests,
 )
+from torch.testing._internal.common_distributed import MultiProcContinuousTest
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 
 
 if TYPE_CHECKING:
@@ -132,18 +130,12 @@ def _loss_fn(output: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 
 
 def _requires_multi_gpu(func):
-    @skip_but_pass_in_sandcastle_if(
-        torch.accelerator.device_count() < 4,
-        "Test requires 4+ GPUs",
-    )
-    @functools.wraps(func)
-    def wrapper(*args, **kwargs):
-        return func(*args, **kwargs)
-
-    # Decorators above may rebind wrapper. Stamp the object pytest collects
-    # (item.obj), not the inner function. The skip condition is unchanged.
-    wrapper._min_gpus_required = 4
-    return wrapper
+    decorated = deviceCountAtLeast(4)(func)
+    # test/conftest.py's collection-time GPU requirement resolver reads
+    # _min_gpus_required (not num_required_devices) to select these tests for
+    # the distributed_4gpu CI job.
+    decorated._min_gpus_required = 4
+    return decorated
 
 
 class DTensorPPIntegrationBase(MultiProcContinuousTest):
@@ -154,18 +146,12 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         device_type = torch.device(device).type
         return dist.get_default_backend_for_device(device_type)
 
-    def _rank_device(self, device: str) -> torch.device:
-        device_type = torch.device(device).type
-        return torch.device(device_type, self.rank)
-
-    def init_pg(self, rank_device: torch.device) -> None:
+    def init_pg(self, rank) -> None:
         if torch.accelerator.is_available():
-            torch.accelerator.set_device_index(rank_device)
+            torch.accelerator.set_device_index(rank)
 
-    def _make_mesh(self, device) -> DeviceMesh:
-        return init_device_mesh(
-            torch.device(device).type, (2, 2), mesh_dim_names=("pp", "tp")
-        )
+    def _make_mesh(self, device_type: str) -> DeviceMesh:
+        return init_device_mesh(device_type, (2, 2), mesh_dim_names=("pp", "tp"))
 
     def _build_baseline_and_clones(
         self,
@@ -173,10 +159,10 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         tp_mesh: DeviceMesh,
         apply_tp: Callable,
         *,
-        rank_device: torch.device,
+        device_type: str,
     ) -> tuple[NormMLPStack, NormMLPStack]:
         torch.manual_seed(MODEL_SEED)
-        with torch.device(rank_device):
+        with torch.device(device_type):
             ref_model = NormMLPStack(d_hid, n_layers)
 
         pp_model = copy.deepcopy(ref_model)
@@ -189,12 +175,12 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         return ref_model, pp_model
 
     def _make_full_batch_tensors(
-        self, *, rank_device: torch.device
+        self, *, device_type: str
     ) -> tuple[torch.Tensor, torch.Tensor]:
         torch.manual_seed(INPUT_SEED)
-        input_full = torch.randn(batch_size, d_hid, device=rank_device)
+        input_full = torch.randn(batch_size, d_hid, device=device_type)
         torch.manual_seed(TARGET_SEED)
-        target_full = torch.randn(batch_size, d_hid, device=rank_device)
+        target_full = torch.randn(batch_size, d_hid, device=device_type)
         return input_full, target_full
 
     def _run_reference_microbatched(
@@ -203,7 +189,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         input_dt: DTensor,
         target_dt: DTensor,
         *,
-        rank_device: torch.device,
+        device_type: str,
         null_boundary_grads: bool = True,
     ) -> tuple[
         dict[str, torch.Tensor | None],
@@ -262,18 +248,18 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
                     input_args = self._empty_dt_from(
                         stage_input,
                         stage_input.requires_grad,
-                        rank_device=rank_device,
+                        device_type=device_type,
                     )
                     output_args = self._empty_dt_from(
                         stage_output,
                         stage_output.requires_grad,
-                        rank_device=rank_device,
+                        device_type=device_type,
                     )
                     input_grad_dt = captured_grads[stage_idx]["input"]
                     output_grad_dt = captured_grads[stage_idx]["output"]
                     input_grads = (
                         self._empty_dt_from(
-                            cast(DTensor, input_grad_dt), False, rank_device=rank_device
+                            cast(DTensor, input_grad_dt), False, device_type=device_type
                         )
                         if input_grad_dt is not None
                         else None
@@ -282,7 +268,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
                         self._empty_dt_from(
                             cast(DTensor, output_grad_dt),
                             False,
-                            rank_device=rank_device,
+                            device_type=device_type,
                         )
                         if output_grad_dt is not None
                         else None
@@ -340,10 +326,10 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         return grad.clone()
 
     def _empty_dt_from(
-        self, dt: DTensor, requires_grad: bool, *, rank_device: torch.device
+        self, dt: DTensor, requires_grad: bool, *, device_type: str
     ) -> DTensor:
         meta = _DTensorMeta.from_dtensor(dt)
-        empty_local = torch.empty(meta.shape, dtype=meta.dtype, device=rank_device)
+        empty_local = torch.empty(meta.shape, dtype=meta.dtype, device=device_type)
         result = DTensor.from_local(
             empty_local,
             dt.device_mesh,
@@ -365,7 +351,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         tp_mesh: DeviceMesh,
         static_stage_meta: StageStaticMetaMap | None,
         *,
-        rank_device: torch.device,
+        device_type: str,
     ) -> PipelineStage:
         stage_module = pp_model.get_submodule(f"layers.{stage_index}")
         if static_stage_meta is None:
@@ -373,7 +359,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
                 submodule=stage_module,
                 stage_index=stage_index,
                 num_stages=num_stages,
-                device=rank_device,
+                device=device_type,
                 group=pp_group,
                 get_mesh=lambda _dim_names, _layout: tp_mesh,
             )
@@ -386,7 +372,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
             submodule=stage_module,
             stage_index=stage_index,
             num_stages=num_stages,
-            device=rank_device,
+            device=device_type,
             group=pp_group,
             input_args=(input_args,),
             output_args=(output_args,),
@@ -477,7 +463,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
 
     def _run_training_correctness(
         self,
-        device: str,
+        device_type: str,
         schedule_class: type,
         apply_tp: Callable,
         placements: list,
@@ -485,10 +471,9 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         use_static_metadata: bool = True,
         null_boundary_grads: bool = False,
     ) -> None:
-        rank_device = self._rank_device(device)
-        self.init_pg(rank_device)
+        self.init_pg(self.rank)
 
-        mesh = self._make_mesh(device)
+        mesh = self._make_mesh(device_type)
         tp_mesh = mesh["tp"]
         pp_mesh = mesh["pp"]
         pp_group = pp_mesh.get_group()
@@ -501,10 +486,10 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
             n_layers=n_layers,
             tp_mesh=tp_mesh,
             apply_tp=apply_tp,
-            rank_device=rank_device,
+            device_type=device_type,
         )
 
-        input_full, target_full = self._make_full_batch_tensors(rank_device=rank_device)
+        input_full, target_full = self._make_full_batch_tensors(device_type=device_type)
 
         ref_input = distribute_tensor(
             input_full.clone(),
@@ -523,7 +508,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
             ref_input,
             ref_target,
             null_boundary_grads=null_boundary_grads,
-            rank_device=rank_device,
+            device_type=device_type,
         )
 
         pp_static_stage_meta = static_stage_meta if use_static_metadata else None
@@ -556,7 +541,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
                 pp_group=pp_group,
                 tp_mesh=tp_mesh,
                 static_stage_meta=pp_static_stage_meta,
-                rank_device=rank_device,
+                device_type=device_type,
             )
             for stage_index in stage_indices
         ]
@@ -588,16 +573,15 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
 
     def _run_inference_only_equivalence(
         self,
-        device: str,
+        device_type: str,
         apply_tp: Callable,
         placements: list,
         *,
         use_static_metadata: bool = False,
     ) -> None:
-        rank_device = self._rank_device(device)
-        self.init_pg(rank_device)
+        self.init_pg(self.rank)
 
-        mesh = self._make_mesh(device)
+        mesh = self._make_mesh(device_type)
         tp_mesh = mesh["tp"]
         pp_mesh = mesh["pp"]
         pp_group = pp_mesh.get_group()
@@ -607,10 +591,10 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
             n_layers=2,
             tp_mesh=tp_mesh,
             apply_tp=apply_tp,
-            rank_device=rank_device,
+            device_type=device_type,
         )
 
-        input_full, target_full = self._make_full_batch_tensors(rank_device=rank_device)
+        input_full, target_full = self._make_full_batch_tensors(device_type=device_type)
 
         ref_input = distribute_tensor(
             input_full.clone(),
@@ -636,13 +620,13 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
                 ref_model,
                 ref_input_for_meta,
                 ref_target_for_meta,
-                rank_device=rank_device,
+                device_type=device_type,
             )
 
             static_stage_meta = {
                 stage_idx: (
-                    self._empty_dt_from(stage_meta[0], False, rank_device=rank_device),
-                    self._empty_dt_from(stage_meta[1], False, rank_device=rank_device),
+                    self._empty_dt_from(stage_meta[0], False, device_type=device_type),
+                    self._empty_dt_from(stage_meta[1], False, device_type=device_type),
                     None,
                     None,
                 )
@@ -669,7 +653,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
             pp_group=pp_group,
             tp_mesh=tp_mesh,
             static_stage_meta=static_stage_meta,
-            rank_device=rank_device,
+            device_type=device_type,
         )
         schedule = Schedule1F1B(
             stage,
@@ -695,18 +679,20 @@ class TestDTensorPPModes(DTensorPPIntegrationBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @_requires_multi_gpu
-    def test_static_mode_replicate(self, device):
+    def test_static_mode_replicate(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             Schedule1F1B,
             apply_tp_replicate,
             [Replicate()],
         )
 
     @_requires_multi_gpu
-    def test_static_mode_none_grad_slots_replicate(self, device):
+    def test_static_mode_none_grad_slots_replicate(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             Schedule1F1B,
             apply_tp_replicate,
             [Replicate()],
@@ -714,9 +700,10 @@ class TestDTensorPPModes(DTensorPPIntegrationBase):
         )
 
     @_requires_multi_gpu
-    def test_static_mode_none_grad_slots_shard(self, device):
+    def test_static_mode_none_grad_slots_shard(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             Schedule1F1B,
             apply_tp_shard,
             [Shard(1)],
@@ -724,52 +711,58 @@ class TestDTensorPPModes(DTensorPPIntegrationBase):
         )
 
     @_requires_multi_gpu
-    def test_static_mode_shard(self, device):
+    def test_static_mode_shard(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             Schedule1F1B,
             apply_tp_shard,
             [Shard(1)],
         )
 
     @_requires_multi_gpu
-    def test_dynamic_mode_inference_only_replicate(self, device):
+    def test_dynamic_mode_inference_only_replicate(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_inference_only_equivalence(
-            device,
+            device_type,
             apply_tp_replicate,
             [Replicate()],
         )
 
     @_requires_multi_gpu
-    def test_static_mode_inference_only_replicate(self, device):
+    def test_static_mode_inference_only_replicate(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_inference_only_equivalence(
-            device,
+            device_type,
             apply_tp_replicate,
             [Replicate()],
             use_static_metadata=True,
         )
 
     @_requires_multi_gpu
-    def test_dynamic_mode_inference_only_shard(self, device):
+    def test_dynamic_mode_inference_only_shard(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_inference_only_equivalence(
-            device,
+            device_type,
             apply_tp_shard,
             [Shard(1)],
         )
 
     @_requires_multi_gpu
-    def test_static_mode_inference_only_shard(self, device):
+    def test_static_mode_inference_only_shard(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_inference_only_equivalence(
-            device,
+            device_type,
             apply_tp_shard,
             [Shard(1)],
             use_static_metadata=True,
         )
 
     @_requires_multi_gpu
-    def test_dynamic_mode_replicate(self, device):
+    def test_dynamic_mode_replicate(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             Schedule1F1B,
             apply_tp_replicate,
             [Replicate()],
@@ -777,9 +770,10 @@ class TestDTensorPPModes(DTensorPPIntegrationBase):
         )
 
     @_requires_multi_gpu
-    def test_dynamic_mode_shard(self, device):
+    def test_dynamic_mode_shard(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             Schedule1F1B,
             apply_tp_shard,
             [Shard(1)],
@@ -787,36 +781,40 @@ class TestDTensorPPModes(DTensorPPIntegrationBase):
         )
 
     @_requires_multi_gpu
-    def test_static_mode_interleaved1f1b_replicate(self, device):
+    def test_static_mode_interleaved1f1b_replicate(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             ScheduleInterleaved1F1B,
             apply_tp_replicate,
             [Replicate()],
         )
 
     @_requires_multi_gpu
-    def test_static_mode_zbv_zero_bubble_replicate(self, device):
+    def test_static_mode_zbv_zero_bubble_replicate(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             ScheduleZBVZeroBubble,
             apply_tp_replicate,
             [Replicate()],
         )
 
     @_requires_multi_gpu
-    def test_static_mode_dualpipev_replicate(self, device):
+    def test_static_mode_dualpipev_replicate(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             ScheduleDualPipeV,
             apply_tp_replicate,
             [Replicate()],
         )
 
     @_requires_multi_gpu
-    def test_dynamic_mode_interleaved1f1b_shard(self, device):
+    def test_dynamic_mode_interleaved1f1b_shard(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             ScheduleInterleaved1F1B,
             apply_tp_shard,
             [Shard(1)],
@@ -824,9 +822,10 @@ class TestDTensorPPModes(DTensorPPIntegrationBase):
         )
 
     @_requires_multi_gpu
-    def test_dynamic_mode_zbv_zero_bubble_shard(self, device):
+    def test_dynamic_mode_zbv_zero_bubble_shard(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             ScheduleZBVZeroBubble,
             apply_tp_shard,
             [Shard(1)],
@@ -834,9 +833,10 @@ class TestDTensorPPModes(DTensorPPIntegrationBase):
         )
 
     @_requires_multi_gpu
-    def test_dynamic_mode_dualpipev_shard(self, device):
+    def test_dynamic_mode_dualpipev_shard(self, devices):
+        device_type = torch.device(devices[0]).type
         self._run_training_correctness(
-            device,
+            device_type,
             ScheduleDualPipeV,
             apply_tp_shard,
             [Shard(1)],
