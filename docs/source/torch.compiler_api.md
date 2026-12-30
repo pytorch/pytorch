@@ -74,7 +74,9 @@ y = f(model, x1)
 ```
 
 `torch.precompile` is the same module under a shorter name: `torch.precompile.capture` is
-`torch.compiler.precompile.capture`, and `import torch.precompile` works as well.
+`torch.compiler.precompile.capture`. Import it with `from torch import precompile`;
+`import torch.precompile` works as well, but pyright warns that it resolves from a type
+stub only.
 {ref}`torch.compiler_precompile` is a guide with complete examples.
 
 The default `DynamoTracer` records every frame Dynamo compiles while your calls run and

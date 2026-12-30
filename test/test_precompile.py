@@ -3008,11 +3008,10 @@ class TestPrecompile(TestCase):
         self.assertEqual({type(node) for node in imports}, {ast.ImportFrom})
         # PrecompileError comes from torch.compiler, which exports it by name.
         public = torch.compiler.precompile.__all__
-        expected = {(name, "torch.compiler.precompile") for name in public}
-        expected.add(("PrecompileError", "torch.compiler"))
-        found = {(a.name, n.module) for n in imports for a in n.names}
+        expected = {(name, name, "torch.compiler.precompile") for name in public}
+        expected.add(("PrecompileError", "PrecompileError", "torch.compiler"))
+        found = {(a.name, a.asname, n.module) for n in imports for a in n.names}
         self.assertEqual(found, expected)
-        self.assertTrue(all(a.name == a.asname for n in imports for a in n.names))
         # PrecompileError stays out of __all__, as it does at runtime.
         self.assertEqual(ast.unparse(exported), f"__all__ = {public!r}")
 
