@@ -1791,6 +1791,43 @@ torch.{device_type}.synchronize()
         helper(10, 512, 31, 31, 3, stride=2)
         helper(1, 129, 8, 8, 3, stride=2)
 
+    @dtypes(torch.half, torch.float)
+    def test_max_pool2d_nhwc_all_neg_inf_window(self, device, dtype):
+        # An all -inf window must report its first in-window position, matching
+        # contiguous and CPU, so that its gradient is routed into the window.
+        def helper(channels, kernel_size, stride, padding, dilation=1):
+            x = torch.zeros(2, channels, 7, 7, dtype=dtype)
+            x[:, :, 2:5, 2:5] = -inf
+            x[1, 1] = -inf
+            grad = None
+            results = []
+            for dev, memory_format in (
+                ("cpu", torch.contiguous_format),
+                (device, torch.contiguous_format),
+                (device, torch.channels_last),
+            ):
+                inp = x.to(dev, memory_format=memory_format, copy=True).requires_grad_()
+                out, ind = F.max_pool2d(
+                    inp, kernel_size, stride, padding, dilation, return_indices=True
+                )
+                for t in (inp, out, ind):
+                    self.assertTrue(t.is_contiguous(memory_format=memory_format))
+                if grad is None:
+                    grad = torch.randint_like(out, -4, 5)
+                out.backward(grad.to(dev))
+                results.append((out, ind, inp.grad))
+            for out, ind, inp_grad in results[1:]:
+                self.assertEqual(out, results[0][0])
+                self.assertEqual(ind, results[0][1])
+                self.assertEqual(inp_grad, results[0][2])
+
+        helper(3, 2, 2, 0)
+        helper(3, 3, 2, 1)
+        helper(3, 3, 1, 1)
+        helper(3, 3, 2, 1, dilation=2)
+        # Power-of-two C with kernel <= 3 reaches the ROCm prefetch path
+        helper(4, 3, 1, 1)
+
     @largeTensorTest("5GB")
     def test_max_pool3d_64bit_indices(self, device):
         # Zero-stride input that needs 64-bit indexing, MPS reads it without materializing

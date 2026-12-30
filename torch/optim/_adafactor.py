@@ -367,6 +367,10 @@ def _single_tensor_adafactor(
         lr = _to_scalar(lr)
 
     for i, param in enumerate(params):
+        if param.numel() == 0:
+            state_steps[i] += 1
+            continue
+
         grad = grads[i] if not maximize else -grads[i]
         step_t = state_steps[i]
         row_var = row_vars[i]
@@ -488,9 +492,23 @@ def _multi_tensor_adafactor(
 
     lr = _to_scalar(lr)
 
-    grouped_tensors = _group_tensors_by_device_dtype_and_is_multidim(
-        [params, grads, row_vars, col_vars, variances, state_steps]  # type: ignore[list-item]
+    nonempty_indices = []
+    for i, param in enumerate(params):
+        if param.numel() == 0:
+            state_steps[i] += 1
+        else:
+            nonempty_indices.append(i)
+    if not nonempty_indices:
+        return
+
+    tensorlists = cast(
+        TensorListList, [params, grads, row_vars, col_vars, variances, state_steps]
     )
+    if len(nonempty_indices) != len(params):
+        tensorlists = [
+            [tensors[i] for i in nonempty_indices] for tensors in tensorlists
+        ]
+    grouped_tensors = _group_tensors_by_device_dtype_and_is_multidim(tensorlists)
     for (_, dtype, is_multidim), (
         (
             device_params_,

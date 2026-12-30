@@ -188,8 +188,10 @@ static PyObject* THXPModule_xpuSynchronize(PyObject* self, PyObject* arg) {
 }
 
 static PyObject* THXPModule_emptyCache(PyObject* self, PyObject* noargs) {
-  HANDLE_TH_ERRORS
-  c10::xpu::XPUCachingAllocator::emptyCache();
+  HANDLE_TH_ERRORS {
+    pybind11::gil_scoped_release no_gil;
+    c10::xpu::XPUCachingAllocator::emptyCache();
+  }
   END_HANDLE_TH_ERRORS
   Py_RETURN_NONE;
 }
@@ -632,6 +634,22 @@ static void initXpuMethodBindings(PyObject* module) {
             c10::xpu::getStreamFromExternal(ext_queue, device_index);
         return std::make_tuple(
             stream.id(), stream.device_index(), stream.device_type());
+      });
+  // Like cuLaunchHostFunc: when an in-order queue reaches it, fn(arg) runs on
+  // a host thread, and later work on the queue waits until fn returns. fn must
+  // not call SYCL functions; fn and arg must stay valid until it has run.
+  m.def(
+      "_xpu_launchHostFunc",
+      [](uintptr_t queue_ptr, uintptr_t fn, uintptr_t arg) {
+        TORCH_CHECK(queue_ptr && fn, "_xpu_launchHostFunc: null queue or fn");
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto& queue = *reinterpret_cast<sycl::queue*>(queue_ptr);
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto callback = reinterpret_cast<void (*)(void*)>(fn);
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto data = reinterpret_cast<void*>(arg);
+        sycl::ext::oneapi::experimental::host_task(
+            queue, [=]() { callback(data); });
       });
   m.def(
       "_xpu_canDeviceAccessPeer",

@@ -9,6 +9,9 @@
 #endif
 
 #include <ATen/Context.h>
+#ifdef USE_MPS
+#include <ATen/mps/MPSActivityProfiler.h>
+#endif
 #include <ATen/detail/HPUHooksInterface.h>
 #include <ATen/detail/MTIAHooksInterface.h>
 #include <c10/core/DeviceType.h>
@@ -56,6 +59,10 @@ const ActivityTypeMap kCudaTypes{
     {libkineto::ActivityType::CUDA_RUNTIME,          "CUDA_RUNTIME"},
     {libkineto::ActivityType::CUDA_DRIVER,           "CUDA_DRIVER"},
     {libkineto::ActivityType::OVERHEAD,              "OVERHEAD"},
+};
+
+const ActivityTypeMap kMpsTypes{
+    {libkineto::ActivityType::CONCURRENT_KERNEL,     "CONCURRENT_KERNEL"},
 };
 
 const ActivityTypeMap kXpuTypes{
@@ -331,6 +338,12 @@ ActivitySet supportedDeviceActivities() {
     activities.insert(ActivityType::CUDA);
   }
 #endif // defined(HAS_CUPTI) || defined(HAS_ROCTRACER)
+#ifdef USE_MPS
+  // PrivateUse1 takes precedence for CONCURRENT_KERNEL.
+  if (!c10::is_privateuse1_backend_registered() && at::hasMPS()) {
+    activities.insert(ActivityType::MPS);
+  }
+#endif
   if (at::hasXPU()) {
     activities.insert(ActivityType::XPU);
   }
@@ -439,6 +452,12 @@ void prepareTrace(
       const auto filtered = filterCpuActivities(filter_it->second);
       k_activities.insert(filtered.begin(), filtered.end());
     }
+  }
+  if (activities.contains(torch::autograd::profiler::ActivityType::MPS)) {
+    insertActivities(torch::autograd::profiler::ActivityType::MPS, kMpsTypes);
+#ifdef USE_MPS
+    at::mps::registerMPSActivityProfiler();
+#endif
   }
   if (activities.contains(torch::autograd::profiler::ActivityType::XPU)) {
     const auto filter_it =
@@ -653,6 +672,8 @@ c10::DeviceType deviceTypeFromActivity(libkineto::ActivityType activity_type) {
     case libkineto::ActivityType::GPU_USER_ANNOTATION:
 #if defined(USE_XPU)
       return device_type_privateuse1_or(c10::DeviceType::XPU);
+#elif defined(USE_MPS)
+      return device_type_privateuse1_or(c10::DeviceType::MPS);
 #endif
       [[fallthrough]];
     case libkineto::ActivityType::CUDA_SYNC:
