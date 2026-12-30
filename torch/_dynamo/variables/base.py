@@ -8,6 +8,12 @@ The module provides:
 3. Source type management - Utilities for tracking variable origins and scope
 4. Variable state management - Tools for managing variable state and transformations
 
+Parts of it live in private modules next to this one and can still be
+imported from here:
+- _mutation_types.py: the MutationType system and SourceType
+- _type_methods.py: Method, GetSet and Member, the entries of the tp_methods,
+  tp_getset and tp_members tables, and their getters and setters
+
 These components form the foundation of Dynamo's variable handling system,
 enabling accurate tracking and transformation of Python code into optimized
 computations.
@@ -24,7 +30,7 @@ import operator
 import textwrap
 from collections.abc import Callable, ItemsView, KeysView, ValuesView
 from contextvars import ContextVar
-from enum import Enum, IntFlag
+from enum import Enum
 from typing import Any, NamedTuple, NoReturn, TYPE_CHECKING, TypeAlias
 
 from torch._C._dynamo import (
@@ -39,11 +45,86 @@ from torch._guards import ReconstructionStatus
 
 from .. import graph_break_hints, variables
 from .._source_range_format import format_source_range
-from ..current_scope_id import current_scope_id
-from ..exc import raise_attribute_error, raise_type_error, unimplemented
+from ..exc import raise_type_error, unimplemented
 from ..guards import GuardBuilder, install_guard
 from ..source import AttrSource, Source
 from ..utils import check_num_args, check_positional, istype
+from ._mutation_types import (
+    _is_top_level_scope,
+    AttributeMutation,
+    AttributeMutationExisting,
+    AttributeMutationNew,
+    AttrMutationKind,
+    is_side_effect_safe,
+    MutationType,
+    SourceType,
+    ValueAndAttributeMutationExisting,
+    ValueAndAttributeMutationNew,
+    ValueMutationExisting,
+    ValueMutationNew,
+)
+from ._type_methods import (
+    _check_method_arity,
+    _derive_method_flags,
+    _flags_from_ml_flags,
+    _METH_FASTCALL,
+    _METH_KEYWORDS,
+    _METH_NOARGS,
+    _METH_O,
+    _METH_VARARGS,
+    _object_format,
+    attr_getset,
+    GetSet,
+    getset_build,
+    getset_load_or_build,
+    getset_read,
+    getset_set,
+    Getter,
+    graph_break_on_untracked_vt,
+    load_pending_mutation,
+    Member,
+    Method,
+    MethodFlags,
+    readonly_setter,
+    Setter,
+    store_attr_mutation,
+    type_qualified_name,
+    unmodeled_get,
+    unmodeled_setter,
+)
+
+
+# Not used in this file, but kept importable from it.
+_REEXPORTS = (
+    _is_top_level_scope,
+    AttributeMutation,
+    AttrMutationKind,
+    is_side_effect_safe,
+    SourceType,
+    ValueAndAttributeMutationExisting,
+    ValueAndAttributeMutationNew,
+    _check_method_arity,
+    _derive_method_flags,
+    _flags_from_ml_flags,
+    _METH_FASTCALL,
+    _METH_KEYWORDS,
+    _METH_NOARGS,
+    _METH_O,
+    _METH_VARARGS,
+    attr_getset,
+    getset_build,
+    getset_load_or_build,
+    getset_read,
+    getset_set,
+    Getter,
+    graph_break_on_untracked_vt,
+    load_pending_mutation,
+    MethodFlags,
+    readonly_setter,
+    Setter,
+    store_attr_mutation,
+    unmodeled_get,
+)
 
 
 # Stands in for the %p address object_repr/slot_tp_repr print: the real address
@@ -106,212 +187,6 @@ _vt_active_calls: ContextVar[set[tuple[int, int]] | None] = ContextVar(
 )
 
 
-class SourceType(Enum):
-    """
-    This Enum divides VariableTracker into 2 cases, depending on the variable
-    it represents:
-    - already existed that Dynamo began tracking while introspection (Existing)
-    - is a new variable that is created during Dynamo introspection (New)
-
-    In general, we have these invariants:
-    1. for `VariableTracker` associated with `Existing`, its `source` field must not be None.
-    2. for `VariableTracker` associated with `New`, most of the time its
-       `source` field is None, except for cases like side effect codegen for
-       `AttributeMutationNew`, during which we generate a
-       `LocalSource('tmp...')` for such variable, to facilitate codegen.
-    """
-
-    Existing = 0
-    New = 1
-
-
-class MutationType:
-    """
-    Base class for Variable.mutation_type. It encodes information about
-    1. The type of mutation Dynamo allows on the variable.
-    2. Whether the value represented by this variable already existed before
-    Dynamo tracing.
-    """
-
-    def __init__(self, typ: SourceType) -> None:
-        # In HigherOrderOperator tracing, we need to distinguish
-        # between MutationTypes inside the HigherOrderOperator and
-        # ones outside it. For example, it is not safe to mutate
-        # `a` in the following example because it was constructed
-        # in a different scope.
-        #
-        # def f(x):
-        #     a = 1
-        #     def g(x):
-        #         nonlocal a
-        #         a = 2
-        #         return x
-        #     return wrap(g, x) + a
-        #
-        # We use self.scope to distinguish this.
-        # scope == 0: The object was an existing variable
-        # scope == 1: The object was created while Dynamo
-        #             was introspecting a function
-        #             (and no HigherOrderOps were involved)
-        # scope >= 2: The object was created through
-        #             Dynamo introspection of a HigherOrderOp.
-        #             The exact number corresponds to the level
-        #             of nested HigherOrderOps.
-        if typ is SourceType.Existing:
-            self.scope = 0
-        elif typ is SourceType.New:
-            self.scope = current_scope_id()
-        else:
-            unimplemented(
-                gb_type="Unsupported SourceType",
-                context=f"MutationType.__init__ {self} {typ}",
-                explanation=f"Dynamo does not support the type `{typ}`",
-                hints=[
-                    "This branch is not supposed to be reachable.",
-                    *graph_break_hints.DYNAMO_BUG,
-                ],
-            )
-
-
-class AttrMutationKind(Enum):
-    # Replay through STORE_ATTR/DELETE_ATTR, preserving descriptor-aware
-    # setattr/delattr semantics. Used for slots, getset descriptors, and other
-    # ordinary attribute writes that should not bypass descriptors.
-    GENERIC_SETATTR = 0
-    # Replay a direct object.__dict__ mutation while bypassing descriptors.
-    INSTANCE_DICT = 1
-
-
-class ValueMutationNew(MutationType):
-    """
-    This case of VariableTracker.mutation_type marker indicates
-    1. Dynamo allows mutation on the value itself (rather than its attributes).
-    2. The value is created by the bytecode Dynamo is tracing through.
-
-    For instance, Dynamo could model a newly created list with this marker,
-    indicating that while we need to model mutations to this list, we don't have
-    to emit bytecode for these mutations if the list doesn't escape into the
-    Python world.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(SourceType.New)
-
-    def __hash__(self) -> int:
-        return id(self)
-
-    def __eq__(self, other: object) -> bool:
-        return self is other
-
-
-class ValueMutationExisting(MutationType):
-    """
-    This case of VariableTracker.mutation_type marker indicates
-    1. Dynamo allows mutation on the value itself (rather than its attributes).
-    2. The value exists before Dynamo tracing started.
-
-    For instance, Dynamo could model a pre-existing list with this marker,
-    indicating that if we encounter mutations to this list, we need to buffer
-    and re-apply those mutations after the graph runs, since the list might be
-    used afterwards in Python.
-    """
-
-    # A flag to indicate whether mutation happened on the associated
-    # `VariableTracker`. This enables SideEffects to accurately and quickly
-    # filter out which pre-existing values it needs to generate mutation for.
-    is_modified: bool
-
-    def __init__(self, is_modified: bool = False) -> None:
-        super().__init__(SourceType.Existing)
-        self.is_modified = is_modified
-
-
-class AttributeMutation(MutationType):
-    """
-    This case of VariableTracker.mutation_type marker indicates that Dynamo
-    allows mutation on the value's attributes.
-    """
-
-
-class AttributeMutationExisting(AttributeMutation):
-    """
-    This case of VariableTracker.mutation_type marker indicates
-    1. Dynamo allows mutation on the value's attributes.
-    2. The value exists before Dynamo tracing started.
-
-    For instance, Dynamo could model a pre-existing object with this marker,
-    indicating that if we encounter mutations to this object, we need to buffer
-    then re-apply those mutations after the graph runs, since the object might
-    be used afterwards in Python.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(SourceType.Existing)
-
-
-class AttributeMutationNew(AttributeMutation):
-    """
-    This case of VariableTracker.mutation_type marker indicates
-    1. Dynamo allows mutation on the value's attributes.
-    2. The value is created by the bytecode Dynamo is tracing through.
-
-    For instance, Dynamo could model a newly created object with this marker,
-    indicating that while we need to model mutations to this object, we don't
-    have to emit bytecode for these mutations if the object doesn't escape into
-    the Python world.
-    """
-
-    def __init__(self, cls_source: Source | None = None) -> None:
-        super().__init__(SourceType.New)
-        self.cls_source = cls_source
-
-
-class ValueAndAttributeMutationExisting(
-    ValueMutationExisting, AttributeMutationExisting
-):
-    """
-    Pre-existing objects whose class subclasses a builtin container: both the
-    builtin layout contents (value) and the instance __dict__ (attributes) can
-    mutate. Inherits both branches so isinstance-based dispatch engages the
-    value-axis machinery (is_modified) and the attribute-axis machinery
-    (store_attr_mutations) for the same object.
-    """
-
-    # The parents' cooperative __init__s conflict across the merged MRO, so
-    # initialize the base directly.
-    def __init__(self) -> None:
-        MutationType.__init__(self, SourceType.Existing)
-        self.is_modified = False
-
-
-class ValueAndAttributeMutationNew(ValueMutationNew, AttributeMutationNew):
-    """
-    Like ValueAndAttributeMutationExisting, for objects created during the
-    trace.
-    """
-
-    def __init__(self, cls_source: Source | None = None) -> None:
-        MutationType.__init__(self, SourceType.New)
-        self.is_modified = False
-        self.cls_source = cls_source
-
-
-def _is_top_level_scope(scope_id: int) -> bool:
-    return scope_id == 1
-
-
-def is_side_effect_safe(m: MutationType) -> bool:
-    scope_id = current_scope_id()
-
-    # In the top-level scope (if no HigherOrderOperators are involved),
-    # we are allowed to modify variables created in this scope as well
-    # as existing variables.
-    if _is_top_level_scope(scope_id):
-        return True
-    # Otherwise, only allow local mutation of variables created in the current scope
-    return m.scope == scope_id
-
-
 def maybe_get_python_type(obj: VariableTracker) -> type:
     try:
         return obj.python_type()
@@ -329,307 +204,6 @@ def maybe_get_python_type(obj: VariableTracker) -> type:
 
 class NO_SUCH_SUBOBJ:
     """Sentinel indicating no concrete Python object is available."""
-
-
-class MethodFlags(IntFlag):
-    """Calling convention for a `Method` handler, mirroring CPython's
-    PyMethodDef ml_flags. `call_method` enforces arity from these before
-    invoking the handler, centralizing the arity-check boilerplate."""
-
-    VARARGS = 1  # any positional args; kwargs rejected unless KEYWORDS is set
-    KEYWORDS = 2  # kwargs allowed (combine with VARARGS)
-    NOARGS = 4  # exactly zero args and zero kwargs
-    O = 8  # exactly one positional arg, no kwargs
-
-
-def _check_method_arity(
-    vt: VariableTracker,
-    tx: InstructionTranslatorBase,
-    name: str,
-    flags: MethodFlags,
-    args: Any,
-    kwargs: Any,
-) -> None:
-    # Centralized arity check for a tp_methods handler, driven by MethodFlags,
-    # raising the same TypeErrors CPython raises for builtin methods. Shared by
-    # Method and callers that run the handler directly (e.g. tensor.py).
-    n = len(args)
-    qualname = f"{vt.python_type_name()}.{name}"
-    if kwargs and not (flags & MethodFlags.KEYWORDS):
-        raise_type_error(tx, f"{qualname}() takes no keyword arguments")
-    if flags & (MethodFlags.NOARGS | MethodFlags.O):
-        if flags & MethodFlags.NOARGS and args:
-            raise_type_error(tx, f"{qualname}() takes no arguments ({n} given)")
-        if flags & MethodFlags.O and n != 1:
-            raise_type_error(tx, f"{qualname}() takes exactly one argument ({n} given)")
-
-
-# CPython PyMethodDef.ml_flags bits (Include/methodobject.h); MethodFlags above
-# deliberately mirrors the low four so the mapping is near-identity.
-_METH_VARARGS, _METH_KEYWORDS, _METH_NOARGS, _METH_O, _METH_FASTCALL = 1, 2, 4, 8, 0x80
-
-
-@functools.cache
-def _flags_from_ml_flags(python_type: type, name: str) -> MethodFlags:
-    """Arity convention for `python_type.name`, read from its CPython
-    PyMethodDef.ml_flags. Falls back to VARARGS|KEYWORDS when python_type has no
-    such attribute or it carries no ml_flags (slot wrappers, pure-Python
-    functions)."""
-    import torch
-
-    default = MethodFlags.VARARGS | MethodFlags.KEYWORDS
-    fn = getattr(python_type, name, None)
-    ml = None if fn is None else torch._C._dynamo.eval_frame.get_method_ml_flags(fn)
-    if ml is None:
-        return default
-    flags = MethodFlags(0)
-    if ml & _METH_NOARGS:
-        flags |= MethodFlags.NOARGS
-    if ml & _METH_O:
-        flags |= MethodFlags.O
-    if ml & (_METH_VARARGS | _METH_FASTCALL):
-        flags |= MethodFlags.VARARGS
-    if ml & _METH_KEYWORDS:
-        flags |= MethodFlags.KEYWORDS
-    return flags or default
-
-
-def _derive_method_flags(vt: VariableTracker, name: str) -> MethodFlags:
-    """Resolve the arity flags for method `name` from the VT's arity-reference
-    type (see VariableTracker.method_flags_type)."""
-    return _flags_from_ml_flags(vt.method_flags_type(), name)
-
-
-@dataclasses.dataclass(slots=True)
-class Method:
-    """Declarative entry in a VariableTracker's `tp_methods` table, analogous
-    to CPython's PyMethodDef.
-
-    Handlers have signature `(self, tx, args, kwargs)` and return the result
-    VariableTracker, or None to decline the call (the equivalent of the old
-    `super().call_method` fall-through) so `call_method` continues to the
-    object-protocol dispatch below. The method name is the tp_methods key this
-    entry is stored under; its arity convention is derived
-    on demand from that method's ml_flags (see _derive_method_flags)."""
-
-    handler: Callable[..., VariableTracker | None]
-
-    @classmethod
-    def from_slot(cls, slot_impl: Callable[..., VariableTracker | None]) -> Method:
-        """Expose a `(self, tx, *args)` slot impl as a METH_COEXIST method.
-        The impl is bound when the table is built, so a subclass override of
-        the slot is not used, like CPython calling e.g. dict_subscript directly."""
-        return cls(lambda self, tx, args, kwargs: slot_impl(self, tx, *args))
-
-    def __call__(
-        self,
-        vt: VariableTracker,
-        tx: InstructionTranslatorBase,
-        name: str,
-        args: Any,
-        kwargs: Any,
-    ) -> VariableTracker | None:
-        flags = _derive_method_flags(vt, name)
-        _check_method_arity(vt, tx, name, flags, args, kwargs)
-        return self.handler(vt, tx, args, kwargs)
-
-
-Getter: TypeAlias = Callable[
-    [Any, "InstructionTranslatorBase"], "VariableTracker | None"
-]
-
-Setter: TypeAlias = Callable[
-    [Any, "InstructionTranslatorBase", "VariableTracker | None"],
-    "VariableTracker | None",
-]
-
-
-@dataclasses.dataclass(slots=True)
-class GetSet:
-    """`tp_getset` entry, analogous to CPython's PyGetSetDef. `getter`
-    `(self, tx) -> VT | None` (None declines); `setter`
-    `(self, tx, value) -> VT | None` (None declines). An attribute whose
-    PyGetSetDef has a NULL setter uses `readonly_setter`; one CPython lets you
-    write but Dynamo does not model uses `unmodeled_setter`."""
-
-    getter: Getter
-    setter: Setter
-
-
-@dataclasses.dataclass(slots=True)
-class Member:
-    """`tp_members` entry, analogous to CPython's PyMemberDef. Same shape as
-    GetSet; a distinct type so members and getsets never share a class. A
-    PyMemberDef flagged READONLY uses `readonly_setter`."""
-
-    getter: Getter
-    setter: Setter
-
-
-def unmodeled_get(self: Any, tx: InstructionTranslatorBase) -> None:
-    """Getter for a tp_getset/tp_members entry whose read half is not modeled
-    here: returning None declines, so the read falls through to the VT's
-    tp_getattro_impl. Used by entries that exist only to model the setter."""
-    return None
-
-
-def readonly_setter(
-    self: Any, tx: InstructionTranslatorBase, value: VariableTracker | None
-) -> NoReturn:
-    """Setter for an attribute CPython declares read-only: a PyMemberDef flagged
-    READONLY, or a PyGetSetDef with a NULL setter.
-
-    Doubles as a marker. Dispatch sites that know the attribute name raise
-    CPython's more specific getset_set wording instead of calling this; the
-    message here is PyMember_SetOne's.
-    """
-    raise_attribute_error(tx, "readonly attribute")
-
-
-def unmodeled_setter(
-    self: Any, tx: InstructionTranslatorBase, value: VariableTracker | None
-) -> NoReturn:
-    """Setter for an attribute CPython lets you write but Dynamo does not model.
-
-    Eager accepts the write, so raising AttributeError would diverge; graph break
-    instead and let the write happen outside the graph.
-    """
-    unimplemented(
-        gb_type="Write to unmodeled getset/member attribute",
-        context=f"{self}",
-        explanation="Dynamo does not model writes to this attribute, which is "
-        "writable in eager.",
-        hints=[*graph_break_hints.SUPPORTABLE],
-    )
-
-
-def _object_format(
-    self: VariableTracker,
-    tx: InstructionTranslatorBase,
-    args: list[VariableTracker],
-    kwargs: dict[str, VariableTracker],
-) -> VariableTracker:
-    from .object_protocol import object_format
-
-    return object_format(tx, self, args[0])
-
-
-def type_qualified_name(type_: type) -> str:
-    """Equivalent to _PyType_GetFullyQualifiedName, for a raw type object.
-
-    See https://github.com/python/cpython/blob/v3.15.0b4/Objects/typeobject.c#L1658
-    """
-    mod = type_.__module__
-    qn = type_.__qualname__
-    if mod not in ("__main__", "builtins"):
-        return f"{mod}.{qn}"
-    else:
-        return qn
-
-
-def getset_read(
-    accessor: Callable[[Any], VariableTracker],
-) -> Getter:
-    """Getter for a GetSet/Member whose value is an already-built VT."""
-    return lambda self, tx: accessor(self)
-
-
-def getset_build(
-    accessor: Callable[[Any], Any],
-) -> Getter:
-    """Getter that builds a VT from the raw value returned by `accessor`."""
-    return lambda self, tx: VariableTracker.build(tx, accessor(self))
-
-
-def graph_break_on_untracked_vt(
-    obj: VariableTracker, name: str, value: VariableTracker | None
-) -> None:
-    unimplemented(
-        gb_type="Attribute mutation on a sourced but untracked user-defined object",
-        context=f"object={obj}, name={name}, value={value}",
-        explanation="Dynamo encountered a sourced user-defined object that supports mutation tracking but was not registered for it.",
-        hints=[*graph_break_hints.DYNAMO_BUG],
-        log_warning=True,
-    )
-
-
-def store_attr_mutation(
-    tx: InstructionTranslatorBase,
-    item: VariableTracker,
-    name: str,
-    value: VariableTracker | None,
-) -> None:
-    """Store an attribute mutation in the side effects tracker."""
-    se = tx.output.side_effects
-    item = item.realize()
-    if not se.is_attribute_mutation(item):
-        # This helper's callers model writable function and descriptor slots.
-        # Their sourced owners must already be tracked; unlike generic Python
-        # setattr, this closed path has no valid sourced-untracked fallback.
-        if item.source is not None:
-            # ref: https://github.com/pytorch/pytorch/pull/196865/
-            graph_break_on_untracked_vt(item, name, value)
-        se.track_attribute_mutation_new(item)
-    value_to_store = variables.DeletedVariable() if value is None else value
-    se.store_attr(item, name, value_to_store)
-
-
-def load_pending_mutation(
-    tx: InstructionTranslatorBase, self: Any, name: str
-) -> VariableTracker | None:
-    """Returns the pending side-effect mutation of `self`'s attribute `name`,
-    or None if there isn't one. Shared by every writable getter that must
-    prefer an in-progress mutation over re-deriving the value from source."""
-    se = tx.output.side_effects
-    if se.has_pending_mutation_of_attr(self, name):
-        return se.load_attr(self, name)
-    return None
-
-
-def getset_load_or_build(
-    accessor: Callable[[Any], Any],
-    name: str,
-    source: Callable[[Any], Source | None] | None = None,
-) -> Getter:
-    """Getter that builds a VT from the raw value returned by `accessor`,
-    attaching the Source returned by `source` (defaults to `self.source.name`)."""
-
-    def default_source(self: Any) -> Source | None:
-        return self.source and AttrSource(self.source, name)
-
-    get_source = default_source if source is None else source
-
-    def getter(self, tx: InstructionTranslatorBase) -> VariableTracker:
-        pending = load_pending_mutation(tx, self, name)
-        if pending is not None:
-            return pending
-        return VariableTracker.build(tx, accessor(self), get_source(self))
-
-    return getter
-
-
-def getset_set(name: str) -> Callable[..., None]:
-    """Setter for a GetSet/Member whose value is an already-built VT."""
-
-    def setter(
-        vt: VariableTracker,
-        tx: InstructionTranslatorBase,
-        value: VariableTracker | None,
-    ) -> None:
-        if value is None:
-            from .constant import ConstantVariable
-
-            value = ConstantVariable.create(None)
-        store_attr_mutation(tx, vt, name, value)
-
-    return setter
-
-
-def attr_getset(name: str, obj: Callable[[Any], Any]) -> GetSet:
-    """GetSet for a plain writable attribute: read via getattr(obj(self), name),
-    written through store_attr_mutation."""
-    getter = getset_load_or_build(lambda vt: getattr(obj(vt), name), name)
-    return GetSet(getter, getset_set(name))
 
 
 # This helps users of `as_python_constant` to catch unimplemented error with
