@@ -553,7 +553,7 @@ void Context::setFloat32MatmulPrecision(const std::string &s) {
     return false;
   };
   if (match(s)) { return; }
-  std::string sl(s.size(), '\0');
+  std::string sl;
   std::transform(s.begin(), s.end(), sl.begin(),
                  [](unsigned char c) -> unsigned char { return std::tolower(c); });
   if (match(sl)) { return; }
