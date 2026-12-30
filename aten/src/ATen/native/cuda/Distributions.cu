@@ -72,6 +72,18 @@ struct curand_uniform_wrapper {
   }
 };
 
+// These samplers and gradients are large. gpu_kernel's vectorized and unrolled
+// kernels inline the functor once per element a thread handles, so keeping them
+// out of line makes the kernels several times smaller, which cuts compile time
+// and also runs faster.
+template <typename scalar_t, typename accscalar_t>
+__device__ __noinline__ scalar_t sample_binomial_outlined(
+    curandStatePhilox4_32_10_t& state, scalar_t count, scalar_t prob) {
+  auto uniform_lambda = curand_uniform_wrapper(state);
+  BaseSampler<accscalar_t, decltype(uniform_lambda)> standard_uniform(uniform_lambda);
+  return static_cast<scalar_t>(sample_binomial<scalar_t, accscalar_t, decltype(uniform_lambda)>(count, prob, standard_uniform));
+}
+
 template <typename scalar_t>
 void binomial_cuda_kernel(
     at::TensorIteratorBase &iter,
@@ -80,10 +92,7 @@ void binomial_cuda_kernel(
 
   at::native::distribution_binary_kernel(iter, philox_args,
       [] GPU_LAMBDA (curandStatePhilox4_32_10_t& state, scalar_t count, scalar_t prob) {
-        auto uniform_lambda = curand_uniform_wrapper(state);
-        BaseSampler<accscalar_t, decltype(uniform_lambda)> standard_uniform(uniform_lambda);
-        auto sample = sample_binomial<scalar_t, accscalar_t, decltype(uniform_lambda)>(count, prob, standard_uniform);
-        return static_cast<scalar_t>(sample);
+        return sample_binomial_outlined<scalar_t, accscalar_t>(state, count, prob);
       }
   );
 }
@@ -180,12 +189,23 @@ void launch_gamma_kernel(
    });
 }
 
+// Out of line for the reason given at sample_binomial_outlined.
+template <typename scalar_t, typename accscalar_t>
+C10_HOST_DEVICE __noinline__ scalar_t standard_gamma_grad_outlined(scalar_t self_val, scalar_t output_val) {
+  return standard_gamma_grad_one<scalar_t, accscalar_t>(self_val, output_val);
+}
+
+template <typename scalar_t, typename accscalar_t>
+C10_HOST_DEVICE __noinline__ scalar_t dirichlet_grad_outlined(scalar_t x_val, scalar_t alpha_val, scalar_t total_val) {
+  return dirichlet_grad_one<scalar_t, accscalar_t>(x_val, alpha_val, total_val);
+}
+
 void launch_standard_gamma_grad_kernel(TensorIteratorBase &iter) {
   AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, iter.input_dtype(), "_standard_gamma_grad_cuda", [&] {
     using accscalar_t = at::acc_type<scalar_t, true>;
     gpu_kernel(iter,
       [] GPU_LAMBDA (scalar_t self_val, scalar_t output_val) {
-        return standard_gamma_grad_one<scalar_t, accscalar_t>(self_val, output_val);
+        return standard_gamma_grad_outlined<scalar_t, accscalar_t>(self_val, output_val);
       });
   });
 }
@@ -195,7 +215,7 @@ void launch_dirichlet_grad_kernel(TensorIteratorBase &iter) {
     using accscalar_t = at::acc_type<scalar_t, true>;
     at::native::gpu_kernel(iter,
       [] GPU_LAMBDA (scalar_t x_val, scalar_t alpha_val, scalar_t total_val) -> scalar_t {
-        return dirichlet_grad_one<scalar_t, accscalar_t>(x_val, alpha_val, total_val);
+        return dirichlet_grad_outlined<scalar_t, accscalar_t>(x_val, alpha_val, total_val);
       });
   });
 }
