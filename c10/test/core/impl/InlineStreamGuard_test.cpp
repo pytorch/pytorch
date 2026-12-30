@@ -44,6 +44,13 @@ TEST(FakeGuardImpl, OutOfRangeDeviceIndex) {
   ASSERT_EQ(impl.getStream(dev(index)), stream(index, 0));
   ASSERT_EQ(impl.exchangeStream(stream(index, 2)), stream(index, 0));
   ASSERT_EQ(impl.getStream(dev(index)), stream(index, 0));
+  {
+    InlineStreamGuard<TestGuardImpl> g(stream(index, 2));
+    ASSERT_EQ(TestGuardImpl::getDeviceIndex(), index);
+    ASSERT_EQ(impl.getStream(dev(-1)), stream(-1, 0));
+    ASSERT_EQ(impl.exchangeStream(stream(-1, 3)), stream(-1, 0));
+  }
+  ASSERT_EQ(TestGuardImpl::getDeviceIndex(), 0);
   for (DeviceIndex i = 0; i < kFakeGuardImplMaxDevices; i++) {
     ASSERT_EQ(TestGuardImpl::getCurrentStreamIdFor(i), 0);
   }

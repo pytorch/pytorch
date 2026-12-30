@@ -6,8 +6,10 @@
 
 namespace c10::impl {
 
-// FakeGuardImpl is hardcoded to have eight devices.  Not for
-// any good reason, just to simplify code.
+// FakeGuardImpl reports eight devices and tracks per-device streams for
+// indices in [0, kFakeGuardImplMaxDevices).  current_device itself accepts any
+// non-negative DeviceIndex so fake tensors on higher indices (e.g. xpu:8) do
+// not hit an internal assert in device guards.
 constexpr DeviceIndex kFakeGuardImplMaxDevices = 8;
 
 namespace detail {
@@ -49,7 +51,8 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
   }
   Device exchangeDevice(Device d) const override {
     AT_ASSERT(d.type() == type());
-    AT_ASSERT(d.index() < kFakeGuardImplMaxDevices);
+    TORCH_CHECK(
+        d.index() >= 0, "Invalid device index ", d.index(), " for ", type());
     Device old_device = getDevice();
     if (old_device.index() != d.index()) {
       state().current_device = d.index();
@@ -61,12 +64,14 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
   }
   void setDevice(Device d) const override {
     AT_ASSERT(d.type() == type());
-    AT_ASSERT(d.index() >= 0);
-    AT_ASSERT(d.index() < kFakeGuardImplMaxDevices);
+    TORCH_CHECK(
+        d.index() >= 0, "Invalid device index ", d.index(), " for ", type());
     state().current_device = d.index();
   }
   void uncheckedSetDevice(Device d) const noexcept override {
-    state().current_device = d.index();
+    if (d.index() >= 0) {
+      state().current_device = d.index();
+    }
   }
   Stream getStream(Device d) const noexcept override {
     const StreamId* stream_id = streamSlot(d.index());
@@ -104,7 +109,6 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
   }
   static void setDeviceIndex(DeviceIndex i) {
     AT_ASSERT(i >= 0);
-    AT_ASSERT(i < kFakeGuardImplMaxDevices);
     state().current_device = i;
   }
   static StreamId getCurrentStreamIdFor(DeviceIndex i) {

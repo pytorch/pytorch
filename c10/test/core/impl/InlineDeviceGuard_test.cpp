@@ -58,6 +58,21 @@ TEST(InlineDeviceGuard, ConstructorError) {
       Device(DeviceType::HIP, 1)));
 }
 
+TEST(InlineDeviceGuard, OutOfRangeDeviceIndex) {
+  constexpr DeviceIndex index = kFakeGuardImplMaxDevices;
+  TestGuardImpl::setDeviceIndex(0);
+  {
+    TestGuard g(dev(index));
+    ASSERT_EQ(g.original_device(), dev(0));
+    ASSERT_EQ(g.current_device(), dev(index));
+    ASSERT_EQ(TestGuardImpl::getDeviceIndex(), index);
+    g.set_device(dev(index + 1));
+    ASSERT_EQ(g.current_device(), dev(index + 1));
+    ASSERT_EQ(TestGuardImpl::getDeviceIndex(), index + 1);
+  }
+  ASSERT_EQ(TestGuardImpl::getDeviceIndex(), 0);
+}
+
 TEST(InlineDeviceGuard, SetDevice) {
   DeviceIndex init_i = 0;
   TestGuardImpl::setDeviceIndex(init_i);
