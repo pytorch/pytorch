@@ -1,5 +1,6 @@
 //  Copyright © 2022 Apple Inc.
 
+#include <ATen/mps/MPSActivityProfiler.h>
 #include <ATen/mps/MPSAllocatorInterface.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/mps/MPSStream.h>
@@ -44,6 +45,7 @@ bool commandBufferFailed(id<MTLCommandBuffer> cb, bool& is_oom, int32_t& code, s
 //-----------------------------------------------------------------
 
 MPSStream::MPSStream(Stream stream) : _stream(stream) {
+  _queryEvent = [MPSDevice::getInstance()->device() newSharedEvent];
   _commandQueue = [MPSDevice::getInstance()->device() newCommandQueue];
   TORCH_CHECK(_stream.device_type() == DeviceType::MPS);
   _serialQueue = dispatch_queue_create("metal gpu stream", nullptr);
@@ -63,9 +65,18 @@ MPSStream::MPSStream(Stream stream) : _stream(stream) {
   _errorBuffer = [MPSDevice::getInstance()->device() newBufferWithLength:sizeof(c10::metal::ErrorMessages)
                                                                  options:MTLResourceStorageModeShared];
   std::memset([_errorBuffer contents], 0, 1024);
+
+  _timingEvent = [device() newEvent];
+  _timingScratchBuffer = [device() newBufferWithLength:4 options:MTLResourceStorageModePrivate];
 }
 
 MPSStream::~MPSStream() {
+  [_timingEvent release];
+  _timingEvent = nil;
+  [_timingScratchBuffer release];
+  _timingScratchBuffer = nil;
+  [_queryEvent release];
+  _queryEvent = nil;
   [_commandQueue release];
   _commandQueue = nil;
   [_executionDescriptor release];
@@ -84,7 +95,6 @@ MPSCommandBuffer* MPSStream::commandBuffer() {
     cb.willCommitAndContinue = [this] { addErrorHandler(); };
     _commandBuffer = cb;
   }
-
   return _commandBuffer;
 }
 
@@ -97,11 +107,19 @@ id<MTLComputeCommandEncoder> MPSStream::commandEncoder() {
     _commandEncoder = [commandBuffer() computeCommandEncoder].retain;
   }
   ++_kernelsSinceCommit;
+  markWorkEncoded();
 
   return _commandEncoder;
 }
 
 void MPSStream::commitIfNeeded() {
+#ifdef USE_KINETO
+  // Keep work without an endProfileKernel hook out of the next timed buffer.
+  if (_kernelsSinceCommit && isMPSActivityProfilerEnabled()) {
+    synchronize(SyncType::COMMIT);
+    return;
+  }
+#endif
   // Encoded kernels only start running once their command buffer is committed, so commit every kKernelsPerCommit
   // of them. Metal blocks the creation of a command buffer while its queue has 64 uncompleted ones, which would
   // stall the caller, so skip the commit while kMaxCommandBuffersInFlight of the stream's own commits are in
@@ -116,6 +134,12 @@ void MPSStream::commitIfNeeded() {
 
 void MPSStream::synchronize(SyncType syncType) {
   endKernelCoalescing();
+#ifdef USE_KINETO
+  // Copies and MPSGraph can otherwise share a buffer with a timed kernel.
+  if ((syncType == SyncType::NONE || syncType == SyncType::COMMIT_ADAPTIVE) && isMPSActivityProfilerEnabled()) {
+    syncType = SyncType::COMMIT;
+  }
+#endif
   switch (syncType) {
     case SyncType::NONE:
       // typically in GPU to GPU copies we won't commit explicitly
@@ -176,6 +200,7 @@ void MPSStream::commitAndWait() {
     _commandBuffer = nil;
     checkLastError();
   }
+  _hasWorkSinceQuerySignal = false;
 }
 
 void MPSStream::commitAndContinue() {
@@ -196,9 +221,9 @@ void MPSStream::flush() {
   if (_commandBuffer) {
     addErrorHandler();
     [_commandBuffer commit];
-    // if commitAndContinue is disabled (e.g., for Profiler), we keep the command
-    // buffer so we could wait on it later, if required.
     if (!_enableCommitAndContinue) {
+      // Keep only the latest buffer for the next synchronization.
+      [_prevCommandBuffer release];
       _prevCommandBuffer = _commandBuffer;
     } else {
       [_commandBuffer release];
@@ -239,6 +264,68 @@ void MPSStream::addCompletedHandler(MTLCommandBufferHandler block) {
   });
 }
 
+bool MPSStream::query() {
+  // Metal has no built-in way to check if there is any unfinished enqueued
+  // work. The strategy here is to enqueue an event, called a "query event". If
+  // the query event ever finishes before any other work has been enqueued, then
+  // we know that all enqueued work has finished.
+
+  __block bool done;
+  dispatch_sync_with_rethrow(_serialQueue, ^() {
+    @autoreleasepool {
+      if (encodeQuerySignalIfNeeded()) {
+        // Commit now because `query` must be able to be called in a loop that
+        // eventually finishes.
+        synchronize(SyncType::COMMIT);
+      }
+      // If all the enqueued query events have signaled then all the work
+      // enqueued before the event has finished.
+      done = _queryEvent.signaledValue >= _querySignalCounter;
+    }
+  });
+  return done;
+}
+
+bool MPSStream::encodeTimingMarker() {
+  dispatch_assert_queue(_serialQueue);
+  if (!_timingEvent || !_timingScratchBuffer) {
+    return false;
+  }
+
+  // On macOS 27, a signal-only command buffer can report a later GPUEndTime
+  // than the next compute buffer. Use a blit as the timing marker and bracket
+  // it with barriers so independent work on the same queue cannot overlap it.
+  id<MTLCommandBuffer> cb = commandBuffer();
+  auto barrier = [&] {
+    [cb encodeSignalEvent:_timingEvent value:++_timingSignalCounter];
+    [cb encodeWaitForEvent:_timingEvent value:_timingSignalCounter];
+  };
+  barrier();
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  if (!blit) {
+    return false;
+  }
+  [blit fillBuffer:_timingScratchBuffer range:NSMakeRange(0, 4) value:0];
+  [blit endEncoding];
+  barrier();
+  markWorkEncoded();
+  return true;
+}
+
+bool MPSStream::encodeQuerySignalIfNeeded() {
+  // `_hasWorkSinceQuerySignal` is set wherever work is encoded (see
+  // `markWorkEncoded`). So if it is false, no new work has been enqueued.
+  if (!_hasWorkSinceQuerySignal) {
+    return false;
+  }
+  endKernelCoalescing();
+  [commandBuffer() encodeSignalEvent:_queryEvent value:++_querySignalCounter];
+  // Reset this flag since the newly encoded event marks the end of all
+  // previously encoded work.
+  _hasWorkSinceQuerySignal = false;
+  return true;
+}
+
 void MPSStream::copy(id<MTLBuffer> srcBuffer,
                      id<MTLBuffer> dstBuffer,
                      size_t length,
@@ -250,6 +337,7 @@ void MPSStream::copy(id<MTLBuffer> srcBuffer,
     @autoreleasepool {
       endKernelCoalescing();
       id<MTLBlitCommandEncoder> blitEncoder = [commandBuffer() blitCommandEncoder];
+      markWorkEncoded();
 
       // For some reason copyFromBuffer for 4Gb fails without returning an error
       // See https://github.com/pytorch/pytorch/issues/124335
@@ -312,6 +400,7 @@ void MPSStream::executeMPSGraph(MPSGraph* mpsGraph, NSDictionary* feeds, NSDicti
                    targetOperations:nil
                   resultsDictionary:results
                 executionDescriptor:_executionDescriptor];
+    markWorkEncoded();
 
     SyncType _syncType = syncType;
     // if commitAndContinue is disabled, we need to always commit manually after encoding

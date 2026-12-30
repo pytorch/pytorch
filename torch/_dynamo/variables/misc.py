@@ -27,6 +27,7 @@ import random
 import re
 import sys
 import types
+import typing
 import weakref
 from collections.abc import Callable, Sequence
 from random import Random
@@ -36,8 +37,8 @@ from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeGuard
 import torch._C
 import torch._numpy as tnp
 import torch.utils._pytree as pytree
-from torch._dynamo.variables.lists import TupleVariable
-from torch._guards import Source
+from torch._dynamo.variables.tuples import TupleVariable
+from torch._guards import ReconstructionStatus, Source
 
 from .. import config, graph_break_hints, trace_rules, variables
 from ..bytecode_transformation import (
@@ -52,12 +53,13 @@ from ..exc import (
     raise_value_error,
     unimplemented,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import _has_tangent, GuardBuilder, install_guard
 from ..mutation_guard import unpatched_nn_module_init
 from ..source import (
     AttrSource,
     GenericAttrSource,
     GetItemSource,
+    GlobalStateSource,
     TypeMROSource,
     TypeSource,
     WeakRefCallSource,
@@ -65,7 +67,6 @@ from ..source import (
 from ..utils import (
     check_positional,
     check_unspec_or_constant_args,
-    identity,
     istype,
     no_keywords,
     proxy_args_kwargs,
@@ -74,7 +75,10 @@ from ..utils import (
 )
 from .base import (
     AsPythonConstantNotImplementedError,
+    AttributeMutationExisting,
+    GetSet,
     getset_build,
+    load_pending_mutation,
     Member,
     Method,
     NO_SUCH_SUBOBJ,
@@ -84,12 +88,20 @@ from .base import (
 from .constant import ConstantVariable
 from .functions import (
     NestedUserFunctionVariable,
+    unimplemented_undecidable_method_receiver,
     UserFunctionVariable,
     UserMethodVariable,
 )
-from .object_protocol import mro_attr_source, python_constant_repr_impl
+from .object_protocol import (
+    guard_mro_absent,
+    mro_attr_source,
+    mro_lookup,
+    python_constant_repr_impl,
+    vt_identity_compare,
+)
 from .user_defined import (
     call_random_fn,
+    is_standard_delattr,
     is_standard_setattr,
     RandomCallOnSource,
     UserDefinedObjectVariable,
@@ -130,6 +142,10 @@ class SuperVariable(VariableTracker):
         # to the current function where super() is called from (self for regular method,
         # cls for a classmethod)
         self.objvar = objvar
+
+    @staticmethod
+    def create(typevar: VariableTracker, objvar: VariableTracker) -> "SuperVariable":
+        return SuperVariable(typevar, objvar)
 
     def python_type(self) -> type:
         return builtins.super
@@ -176,11 +192,14 @@ class SuperVariable(VariableTracker):
         type_to_use_source: Source | None = (
             TypeSource(self.objvar.source) if self.objvar.source else None
         )
+        if isinstance(self.objvar, variables.TensorWithTFOverrideVariable):
+            # as_subclass() can retain the input's source while changing its type.
+            type_to_use_source = self.objvar.class_type_var(tx).source
         if issubclass(type_to_use, type):
             # objvar itself is a type (e.g. `super(Base, cls)` or
             # `super(Base, list)`); as_python_constant() works uniformly here
             # since objvar must be a type-representing VariableTracker
-            # (UserDefinedClassVariable, BaseBuiltinVariable, ...), unlike
+            # (UserDefinedClassVariable, TypeVariable, ...), unlike
             # `.value` which only some of those define.
             type_to_use = self.objvar.as_python_constant()
             type_to_use_source = self.objvar.source
@@ -211,16 +230,27 @@ class SuperVariable(VariableTracker):
         # pyrefly: ignore [unbound-name]
         for index in range(start_index, len(search_mro)):
             # Don't call getattr, just check the __dict__ of the class
-            if resolved_getattr := search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ):
-                if resolved_getattr is not NO_SUCH_SUBOBJ:
-                    # Equivalent of something like type(L['self']).__mro__[1].attr_name
-                    if type_to_use_source:
-                        source = AttrSource(
-                            GetItemSource(TypeMROSource(type_to_use_source), index),
-                            name,
-                        )
-                    return resolved_getattr, source
+            resolved_getattr = search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ)
+            if resolved_getattr is not NO_SUCH_SUBOBJ:
+                # Equivalent of something like type(L['self']).__mro__[1].attr_name
+                if type_to_use_source:
+                    source = AttrSource(
+                        GetItemSource(TypeMROSource(type_to_use_source), index),
+                        name,
+                    )
+                return resolved_getattr, source
 
+        if mro_lookup(super, name) is NO_SUCH_SUBOBJ:
+            # super_getattro falls back to PyObject_GenericGetAttr on the super
+            # object, which has no such attribute either.
+            if type_to_use_source:
+                stop = len(search_mro)
+                guard_mro_absent(
+                    tx, type_to_use, type_to_use_source, name, stop, start_index
+                )
+            msg = f"'super' object has no attribute '{name}'"
+            kwargs = {"name": variables.ConstantVariable.create(name)}
+            raise_observed_exception(AttributeError, tx, args=[msg], kwargs=kwargs)
         unimplemented(
             gb_type="Unable to resolve super getattr",
             context="",
@@ -258,6 +288,8 @@ class SuperVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        from .builder import VariableBuilder
+
         inner_fn, source = self._resolved_getattr_and_source(tx, name)
         if self.objvar is None:
             raise AssertionError("super() requires objvar to be set for method calls")
@@ -270,7 +302,7 @@ class SuperVariable(VariableTracker):
         # relevant `tp_descr_get`, so we explicitly handle the cases we care
         # about here (e.g., note the staticmethod, classmethod cases).
         if inner_fn is object.__init__:
-            return LambdaVariable(identity)
+            return VariableTracker.tp_init_impl(self.objvar, tx, args, kwargs)
         elif (
             isinstance(inner_fn, types.WrapperDescriptorType)
             and inner_fn.__name__ == "__init__"
@@ -327,10 +359,15 @@ class SuperVariable(VariableTracker):
                         "source must not be None for user-defined class"
                     )
                 user_cls_source = source.member
-                user_cls_vt = variables.UserDefinedClassVariable(
+                user_cls_vt = variables.UserDefinedClassVariable(  # noqa: RVT001
                     user_cls, source=user_cls_source
                 )
-            return user_cls_vt.call_method(tx, "__new__", args, kwargs)
+            # `args[0]` (== `cls` in `super().__new__(cls, ...)`) is not a
+            # receiver, so this must go through the tp_new slot, not
+            # call_method (whose generic unbound-method-forwarding blocks,
+            # e.g. for set/frozenset/list/tuple, assume args[0] is a receiver
+            # instance and would misdispatch cls as one).
+            return user_cls_vt.tp_new_impl(tx, args, kwargs)
         elif isinstance(inner_fn, staticmethod) and isinstance(
             inner_fn.__func__, types.FunctionType
         ):
@@ -361,15 +398,9 @@ class SuperVariable(VariableTracker):
                     self.objvar.value_type,  # type: ignore[attr-defined]
                     cls_source,
                 )
-            if source is None:
-                raise AssertionError(
-                    "source must not be None for classmethod resolution"
-                )
+            fn_source = source and AttrSource(source, "__func__")
             fn_vt = VariableTracker.build(
-                tx,
-                inner_fn.__func__,
-                source=AttrSource(source, "__func__"),
-                realize=True,
+                tx, inner_fn.__func__, source=fn_source, realize=True
             )
             return fn_vt.call_function(tx, [cls_variable, *args], kwargs)
         elif isinstance(inner_fn, types.FunctionType):
@@ -384,7 +415,7 @@ class SuperVariable(VariableTracker):
             return fn_vt.call_function(tx, [self.objvar] + args, kwargs)
         elif isinstance(inner_fn, types.MethodType):
             return variables.UserMethodVariable(
-                variables.UserFunctionVariable(
+                VariableBuilder.create_internal_user_function(
                     inner_fn.__func__,
                     source=source and AttrSource(source, "__func__"),
                 ),
@@ -394,8 +425,25 @@ class SuperVariable(VariableTracker):
         elif is_standard_setattr(inner_fn) and isinstance(
             self.objvar, UserDefinedObjectVariable
         ):
-            # type: ignore[arg-type]
-            return self.objvar.method_setattr_standard(tx, *args, **kwargs)
+            from .object_protocol import object_generic_setattr
+
+            no_keywords(tx, "wrapper __setattr__", kwargs)
+            return object_generic_setattr(tx, self.objvar, *args)
+        elif is_standard_delattr(inner_fn) and isinstance(
+            self.objvar, UserDefinedObjectVariable
+        ):
+            from .object_protocol import object_generic_setattr
+
+            no_keywords(tx, "wrapper __delattr__", kwargs)
+            return object_generic_setattr(tx, self.objvar, args[0], None)
+        elif isinstance(self.objvar, variables.UserDefinedClassVariable) and (
+            inner_fn == type.__setattr__.__get__(self.objvar.value)
+            or inner_fn == type.__delattr__.__get__(self.objvar.value)
+        ):
+            # super().__setattr__ from a metaclass __setattr__: type_setattro.
+            no_keywords(tx, f"wrapper {name}", kwargs)
+            value = args[1] if name == "__setattr__" else None
+            return self.objvar.type_setattro(tx, args[0], value)
         elif inner_fn is object.__delattr__:
             attr = args[0]
             try:
@@ -507,13 +555,13 @@ class SuperVariable(VariableTracker):
         return python_constant_repr_impl(self, tx)
 
 
-class UnknownVariable(VariableTracker):
+class UnknownVariable(VariableTracker):  # noqa: RVT001
     """
     It could be anything!
     """
 
 
-class DelayGraphBreakVariable(UnknownVariable):
+class DelayGraphBreakVariable(UnknownVariable):  # noqa: RVT001
     """
     Used to insert a dummy variable in the stack to do the graph break at CALL_FUNCTION.
     """
@@ -624,7 +672,7 @@ class ComptimeVariable(VariableTracker):
         return variables.ConstantVariable.create(None)
 
 
-class CellVariable(VariableTracker):
+class CellVariable(VariableTracker):  # noqa: RVT001
     # PyCell_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/cellobject.c#L151
     _cpython_type = types.CellType
 
@@ -701,8 +749,9 @@ class CellVariable(VariableTracker):
 
 
 class NewGlobalVariable(VariableTracker):
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+    @classmethod
+    def create(cls, source: Source) -> "NewGlobalVariable":
+        return cls(source=source, mutation_type=AttributeMutationExisting())
 
 
 def produce_trampoline_autograd_apply(fn_cls: Any) -> Callable[..., Any]:
@@ -712,6 +761,39 @@ def produce_trampoline_autograd_apply(fn_cls: Any) -> Callable[..., Any]:
     # type: ignore[attr-defined]
     trampoline_autograd_apply._origin = produce_trampoline_autograd_apply
     return trampoline_autograd_apply
+
+
+def _forward_ad_active(tx: "InstructionTranslatorBase", value: Any) -> bool:
+    """Whether a forward-AD tangent can reach an `apply` on `value`.
+
+    A dual made inside the frame (`dual_level()`, `enter_dual_level()`,
+    `torch.func.jvp`) shows on the fake value. The global `_current_level` is no
+    use for that: Dynamo inlines `enter_dual_level()`, so the global stays -1
+    while tracing, and a live level says nothing about whether this input
+    carries a tangent. Level 0 is the only one there can be, since forward AD
+    does not support nesting.
+
+    A dual graph input breaks when it is wrapped only if no functorch transform
+    is active. Under one, as in jvp(vmap(compile(f))), its fake value drops the
+    tangent, so when a dual level was live at frame entry, check the real value
+    of every graph input, since any of them may flow into `apply`.
+    """
+    has_dual = False
+
+    def visit(vt: VariableTracker) -> None:
+        nonlocal has_dual
+        if vt.is_tensor() and not has_dual:
+            has_dual = _has_tangent(vt.as_proxy().node.meta.get("example_value"))
+
+    VariableTracker.visit(visit, value)
+    if has_dual or tx.output.dual_level < 0:
+        return has_dual
+    for var in tx.output.input_source_to_var.values():
+        if var.is_tensor():
+            grapharg = var.as_proxy().node.meta.get("grapharg")
+            if grapharg is not None and _has_tangent(grapharg.example):
+                return True
+    return False
 
 
 class AutogradFunctionVariable(VariableTracker):
@@ -744,7 +826,7 @@ class AutogradFunctionVariable(VariableTracker):
             return NO_SUCH_SUBOBJ
         return self.fn_cls
 
-    def hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         if self.represents_instance:
             if inspect.getattr_static(self.fn_cls, "__hash__") is not object.__hash__:
                 self._unsupported_method("__hash__")
@@ -755,7 +837,7 @@ class AutogradFunctionVariable(VariableTracker):
                 install_guard(hash_source.make_guard(GuardBuilder.BUILTIN_MATCH))
             except NotImplementedError:
                 self._unsupported_method("__hash__")
-            return super().hash_impl(tx)
+            return super().tp_hash_impl(tx)
         if self.fn_cls_source is not None:
             try:
                 install_guard(self.fn_cls_source.make_guard(GuardBuilder.CLASS_MATCH))
@@ -816,6 +898,33 @@ class AutogradFunctionVariable(VariableTracker):
                 )
         return result
 
+    _inherited_setup_context_guard = staticmethod(
+        functools.partial(
+            GuardBuilder.ID_MATCH,
+            recompile_hint=(
+                "This torch.autograd.Function.apply call uses the inherited "
+                "setup_context, so forward receives ctx (a "
+                "torch.autograd.function.FunctionCtx). Dynamo guards the exact "
+                "setup_context method because a custom method would change how "
+                "forward is called. This check also runs under torch.no_grad()."
+            ),
+        ),
+    )
+    _overridden_setup_context_guard = staticmethod(
+        functools.partial(
+            GuardBuilder.ID_MATCH,
+            recompile_hint=(
+                "This torch.autograd.Function.apply call uses a custom "
+                "setup_context, so forward receives no ctx. When this call tracks "
+                "gradients, setup_context prepares ctx (a "
+                "torch.autograd.function.FunctionCtx) for backward. Dynamo guards "
+                "the exact setup_context function because replacing it could "
+                "change the forward or backward path. This check also runs under "
+                "torch.no_grad(), even if the replacement is another custom method."
+            ),
+        ),
+    )
+
     def call_apply(
         self,
         tx: "InstructionTranslatorBase",
@@ -824,18 +933,24 @@ class AutogradFunctionVariable(VariableTracker):
     ) -> VariableTracker:
         from torch.autograd.function import _SingleLevelFunction
 
+        from .builder import VariableBuilder
+
         setup_ctx_src = (
             AttrSource(self.fn_cls_source, "setup_context")
             if self.fn_cls_source is not None
             else None
         )
+        setup_context = self.fn_cls.setup_context
+        is_setup_ctx_defined = setup_context is not _SingleLevelFunction.setup_context
         if setup_ctx_src is not None:
             # Function.apply changes calling conventions based on whether
             # setup_context is the exact inherited implementation.
-            install_guard(setup_ctx_src.make_guard(GuardBuilder.ID_MATCH))
-
-        setup_context = self.fn_cls.setup_context
-        is_setup_ctx_defined = setup_context is not _SingleLevelFunction.setup_context
+            guard_fn = (
+                self._overridden_setup_context_guard
+                if is_setup_ctx_defined
+                else self._inherited_setup_context_guard
+            )
+            install_guard(setup_ctx_src.make_guard(guard_fn))
 
         if torch._C._are_functorch_transforms_active():
             from torch._C._functorch import TransformType
@@ -888,6 +1003,36 @@ class AutogradFunctionVariable(VariableTracker):
 
         VariableTracker.visit(visit, (args, kwargs))
 
+        # Forward-mode duals carry requires_grad=False, so the branch below is
+        # not taken under forward AD. Check the custom jvp here instead, or
+        # tracing forward() inline would silently swap it for the default
+        # forward-AD rules of the primitives it decomposes into.
+        jvp_fn = self.fn_cls.jvp  # type: ignore[attr-defined]
+        if jvp_fn is not torch.autograd.Function.jvp:
+            reverse_ad = requires_grad and torch.is_grad_enabled()
+            if reverse_ad or _forward_ad_active(tx, (args, kwargs)):
+                unimplemented(
+                    gb_type="Unsupported custom jvp",
+                    context=f"call_apply {self} {args} {kwargs}",
+                    explanation="Dynamo does not support tracing "
+                    "`torch.autograd.Function` subclasses that define "
+                    "a custom `jvp` method.",
+                    hints=[
+                        "Remove the custom `jvp` method if possible.",
+                        *graph_break_hints.SUPPORTABLE,
+                    ],
+                )
+            # Not breaking relied on no graph input carrying a tangent, which
+            # nothing guards by default. Pin the dual level, and if one is
+            # already live, that every input is still not dual, so a later dual
+            # input recompiles instead of reusing a graph that inlined forward()
+            # and dropped the jvp.
+            install_guard(GlobalStateSource().make_guard(GuardBuilder.DUAL_LEVEL))
+            if tx.output.dual_level >= 0:
+                for source, var in tx.output.input_source_to_var.items():
+                    if var.is_tensor():
+                        install_guard(source.make_guard(GuardBuilder.NO_TANGENT_MATCH))
+
         if requires_grad and torch.is_grad_enabled():
             source = self.fn_cls_source
 
@@ -923,28 +1068,14 @@ class AutogradFunctionVariable(VariableTracker):
                     ],
                 )
 
-            jvp_fn = self.fn_cls.jvp  # type: ignore[attr-defined]
-            if jvp_fn is not torch.autograd.Function.jvp:
-                unimplemented(
-                    gb_type="Unsupported custom jvp",
-                    context=f"call_apply {self} {args} {kwargs}",
-                    explanation="Dynamo does not support tracing "
-                    "`torch.autograd.Function` subclasses that define "
-                    "a custom `jvp` method.",
-                    hints=[
-                        "Remove the custom `jvp` method if possible.",
-                        *graph_break_hints.SUPPORTABLE,
-                    ],
-                )
-
-            from .higher_order_ops import AutogradFunctionApplyVariable
+            from ._hop_autograd_function import AutogradFunctionApplyVariable
 
             if source is None and not is_setup_ctx_defined:
                 source = AttrSource(
                     tx.import_source(self.fn_cls.__module__), self.fn_cls.__name__
                 )
             apply_source = source and AttrSource(source, member="apply")
-            val = AutogradFunctionApplyVariable(
+            val = AutogradFunctionApplyVariable(  # noqa: RVT001
                 forward_fn,
                 self.fn_cls.backward,
                 source,
@@ -972,7 +1103,7 @@ class AutogradFunctionVariable(VariableTracker):
             return fn_vt.call_function(tx, args, kwargs)
         elif isinstance(fn, types.MethodType):
             return variables.UserMethodVariable(
-                variables.UserFunctionVariable(
+                VariableBuilder.create_internal_user_function(
                     fn.__func__, source=source and AttrSource(source, "__func__")
                 ),
                 VariableTracker.build(tx, self.fn_cls),
@@ -1052,10 +1183,15 @@ class AutogradFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> "AutogradFunctionVariable":
-        return AutogradFunctionVariable(
-            self.fn_cls,
-            fn_cls_source=self.fn_cls_source,
-            represents_instance=True,
+        return cast(
+            AutogradFunctionVariable,
+            self.clone(
+                source=None,
+                source_location=None,
+                mutation_type=None,
+                dict_vt=None,
+                represents_instance=True,
+            ),
         )
 
     def _resolve_staticmethod(
@@ -1179,9 +1315,10 @@ class AutogradFunctionVariable(VariableTracker):
             if descriptor_source is not None:
                 func_source = AttrSource(descriptor_source, "__func__")
                 install_guard(func_source.make_guard(GuardBuilder.ID_MATCH))
-                install_guard(func_source.make_guard(GuardBuilder.CLOSURE_MATCH))
                 return variables.UserMethodVariable(
-                    variables.UserFunctionVariable(obj.__func__, source=func_source),
+                    variables.UserFunctionVariable.create_with_source(
+                        obj.__func__, func_source
+                    ),
                     self,
                     source=source,
                 ).call_function(tx, args, kwargs)
@@ -1224,6 +1361,28 @@ class AutogradFunctionContextVariable(UserDefinedObjectVariable):
         self.non_differentiable = non_differentiable
         self.dirty_tensors = dirty_tensors
         self.output_grad_dtypes = output_grad_dtypes
+
+    # _FunctionBase.needs_input_grad is a writable getset. apply() seeds it as an
+    # instance-dict entry, so user writes go there too and reads see them;
+    # without a pending entry the read falls through to tp_getattro_impl.
+    def _get_needs_input_grad(
+        self, tx: "InstructionTranslatorBase"
+    ) -> VariableTracker | None:
+        return load_pending_mutation(tx, self, "needs_input_grad")
+
+    def _set_needs_input_grad(
+        self, tx: "InstructionTranslatorBase", value: VariableTracker | None
+    ) -> VariableTracker:
+        # setNeedsInputGrad stores NULL for del, which the getter reads as None.
+        if value is None:
+            value = ConstantVariable.create(None)
+        se = tx.output.side_effects
+        se.store_instance_dict_attr(self, "needs_input_grad", value)
+        return ConstantVariable.create(None)
+
+    tp_getset = {
+        "needs_input_grad": GetSet(_get_needs_input_grad, _set_needs_input_grad)
+    }
 
     @staticmethod
     def create(
@@ -1282,7 +1441,7 @@ class AutogradFunctionContextVariable(UserDefinedObjectVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         no_keywords(tx, "mark_dirty", kwargs)
-        if getattr(self, "proxy", None) is None:
+        if not self.inference:
             unimplemented(
                 gb_type="Unsupported autograd.Function context `mark_dirty`",
                 context=f"call_method {self} mark_dirty",
@@ -1433,7 +1592,7 @@ class AutogradEngineVariable(UserDefinedObjectVariable):
     tp_methods = {"queue_callback": Method(queue_callback)}
 
 
-class LambdaVariable(VariableTracker):
+class LambdaVariable(VariableTracker):  # noqa: RVT001
     # TODO: change to Ts = TypeVarTuple("Ts") for py 3.11+
     def __init__(self, fn: Callable[..., VariableTracker], **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1451,7 +1610,7 @@ class LambdaVariable(VariableTracker):
         return self.fn(*args, **kwargs)
 
 
-class GetAttrVariable(VariableTracker):
+class GetAttrVariable(VariableTracker):  # noqa: RVT001
     _nonvar_fields = {
         "name",
         "py_type",
@@ -1497,7 +1656,7 @@ class GetAttrVariable(VariableTracker):
         except AttributeError:
             raise NotImplementedError(f"{self} is not a constant") from None
 
-    def hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # GetAttrVariable can wrap various types (bound methods, descriptors,
         # etc.) with different C tp_hash.  Resolve to the actual value and hash.
         try:
@@ -1507,7 +1666,7 @@ class GetAttrVariable(VariableTracker):
 
             unimplemented(
                 gb_type="Non-constant GetAttrVariable hash",
-                context=f"hash_impl {self}",
+                context=f"tp_hash_impl {self}",
                 explanation=f"Cannot hash {self} because Dynamo doesn't know how to represent "
                 "the type of the getattr() result, which is not a constant.",
                 hints=[*graph_break_hints.SUPPORTABLE],
@@ -1524,6 +1683,21 @@ class GetAttrVariable(VariableTracker):
         if name not in step2.__dict__:
             raise NotImplementedError
         return inspect.getattr_static(step2, name)
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if (
+            type(self) is not GetAttrVariable
+            or type(self.obj) is not variables.TensorVariable
+        ):
+            return ReconstructionStatus.UNKNOWN
+        if (
+            codegen.graph_output_var is None
+            and not codegen.reconstruction_graph_outputs
+        ):
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.obj, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.obj)
@@ -1573,7 +1747,7 @@ class GetAttrVariable(VariableTracker):
         return python_constant_repr_impl(self, tx)
 
 
-class CallMethodVariable(VariableTracker):
+class CallMethodVariable(VariableTracker):  # noqa: RVT001
     """A method bound to a VT instance.
 
     Returned by object_generic_getattr when the MRO walk finds a method
@@ -1607,21 +1781,14 @@ class CallMethodVariable(VariableTracker):
     def as_python_constant(self) -> Any:
         return getattr(self.obj.as_python_constant(), self.method_name)
 
-    def hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+    # The receiver itself, not the constant copy as_python_constant would give.
+    tp_getset = {"__self__": GetSet(lambda s, _: s.obj, readonly_setter)}
+
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         try:
             return hash(self.as_python_constant()), False
         except AsPythonConstantNotImplementedError:
             return id(self), True
-
-    def tp_richcompare_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        op: str,
-    ) -> VariableTracker:
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
 
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
@@ -1650,6 +1817,29 @@ class CallMethodVariable(VariableTracker):
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # meth_richcompare / method_richcompare: only == and != against another
+        # bound method; equal iff the names resolve to the same function on
+        # their types and the receivers are the same object.
+        if op not in ("__eq__", "__ne__") or not isinstance(other, CallMethodVariable):
+            return variables.ConstantVariable.create(NotImplemented)
+        fn = mro_lookup(self.obj.python_type(), self.method_name)
+        other_fn = mro_lookup(other.obj.python_type(), other.method_name)
+        if fn is NO_SUCH_SUBOBJ or other_fn is NO_SUCH_SUBOBJ:
+            # A receiver whose python_type() does not hold the method, e.g.
+            # AutogradFunctionVariable.apply: fall back to the name.
+            equal = self.method_name == other.method_name
+        else:
+            equal = fn is other_fn
+        if equal:
+            same_self = vt_identity_compare(self.obj, other.obj)
+            if same_self is None:
+                unimplemented_undecidable_method_receiver(self, other, op)
+            equal = same_self.as_python_constant()
+        return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
 
 class PythonModuleVariable(VariableTracker):
@@ -1685,6 +1875,11 @@ class PythonModuleVariable(VariableTracker):
         if tx.output.side_effects.has_pending_mutation_of_attr(self, name):
             return tx.output.side_effects.load_attr(self, name)
 
+        if tx.output.side_effects.deleted_globals_by_dict:
+            tx.output.check_deleted_global_access(
+                self.value.__dict__, None if name == "__dict__" else name
+            )
+
         attr_value = None
         if self.is_torch or name not in self.value.__dict__:
             try:
@@ -1696,13 +1891,6 @@ class PythonModuleVariable(VariableTracker):
 
         source = self.source and AttrSource(self.source, name)
         return VariableTracker.build(tx, attr_value, source)
-
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: "VariableTracker", op: str
-    ) -> "VariableTracker":
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
@@ -1726,7 +1914,11 @@ class TypingVariable(VariableTracker):
                 explanation=f"Cannot subscript typing construct {self.value} with a non-constant key.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
-        new_typing = cast(Any, self.value)[key.as_python_constant()]
+        try:
+            new_typing = cast(Any, self.value)[key.as_python_constant()]
+        except Exception as e:
+            # e.g. a TypeError for the wrong number of type arguments.
+            raise_observed_exception(type(e), tx, args=list(e.args))
         return VariableTracker.build(tx, new_typing)
 
     def tp_richcompare_impl(
@@ -1769,8 +1961,11 @@ class TypingVariable(VariableTracker):
         if not other.is_python_constant():
             return VariableTracker.build(tx, NotImplemented)
         other_val = other.as_python_constant()
-        # pyrefly: ignore[bad-argument-count]
-        result = type(self.value).__or__(self.value, other_val)
+        # A reflected `other | self` runs self's __ror__, which keeps `other` first.
+        method = getattr(type(self.value), "__ror__" if reverse else "__or__", None)
+        if method is None:
+            return VariableTracker.build(tx, NotImplemented)
+        result = method(self.value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)
@@ -1783,7 +1978,10 @@ class TypingVariable(VariableTracker):
         if tx.output.side_effects.has_pending_mutation_of_attr(self, name):
             return tx.output.side_effects.load_attr(self, name)
 
-        value = getattr(self.value, name)
+        try:
+            value = getattr(self.value, name)
+        except AttributeError:
+            raise_observed_exception(AttributeError, tx)
         if self.source:
             attr_source = AttrSource(self.source, name)
             return VariableBuilder(tx, attr_source)(value)
@@ -1793,13 +1991,19 @@ class TypingVariable(VariableTracker):
     def as_python_constant(self) -> Any:
         return self.value
 
-    def hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         return hash(self.value), False
 
     def get_real_python_backed_value(self) -> Any:
         return self.value
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if isinstance(self.value, typing.TypeVar):
+            # A TypeVar built during tracing. Load the trace-time object so it
+            # stays identical to the one inside any typing constants built
+            # from it (e.g. list[T].__parameters__).
+            codegen.append_output(codegen.create_load_const_unchecked(self.value))
+            return
         if not isinstance(self.value, types.GenericAlias):
             return super().reconstruct(codegen)
         # We're just trying to load the type here. Reconstructing the type from
@@ -2048,12 +2252,19 @@ class NumpyVariable(VariableTracker):
 
 
 # Used to keep track of NULLs pushed on the stack for Python 3.11 function calls
-class NullVariable(VariableTracker):
+class NullVariable(VariableTracker):  # noqa: RVT001
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
 
     def __repr__(self) -> str:
         return "NullVariable"
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not NullVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return ReconstructionStatus.PROVEN
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.append_output(create_instruction("PUSH_NULL"))
@@ -2062,7 +2273,7 @@ class NullVariable(VariableTracker):
         return "None"
 
 
-class DeletedVariable(VariableTracker):
+class DeletedVariable(VariableTracker):  # noqa: RVT001
     """Marker used to implement delattr()"""
 
 
@@ -2155,29 +2366,6 @@ class StringFormatVariable(VariableTracker):
         codegen.extend_output(create_call_function_ex(True, False))
 
 
-class ObjectVariable(VariableTracker):
-    # PyBaseObject_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L7243
-    _cpython_type = object
-
-    # placeholder for unknown / opaque values
-    def __init__(self, value: object, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.value = value
-
-    def get_real_python_backed_value(self) -> object:
-        return self.value
-
-    def python_type(self) -> type[object]:
-        return object
-
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: "VariableTracker", op: str
-    ) -> "VariableTracker":
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
-
-
 if sys.version_info >= (3, 15):
 
     class SentinelVariable(VariableTracker):
@@ -2204,6 +2392,10 @@ class DebuggingVariable(VariableTracker):
     def __init__(self, value: object, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.value = value
+
+    @classmethod
+    def create_reorderable(cls, value: object, source: Source) -> "DebuggingVariable":
+        return cls(value, source=source)
 
     def python_type(self) -> type:
         return type(self.value)
@@ -2336,7 +2528,9 @@ class LoggingLoggerVariable(VariableTracker):
 
         reorderable = torch._dynamo.config.reorderable_logging_functions
         if self.source and (method in reorderable or function in reorderable):
-            fn_var = DebuggingVariable(method, source=AttrSource(self.source, name))
+            fn_var = DebuggingVariable.create_reorderable(
+                method, AttrSource(self.source, name)
+            )
             return fn_var.call_function(tx, args, kwargs)
 
         logger_cls = type(self.value)
@@ -2391,7 +2585,7 @@ class ConstantLikeVariable(VariableTracker):
     def as_python_constant(self) -> Any:
         return self.value
 
-    def hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         return hash(self.value), False
 
     def tp_richcompare_impl(
@@ -2408,6 +2602,19 @@ class ConstantLikeVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if isinstance(self.value, re.Pattern) and name in ("sub", "subn"):
+            repl = args[0] if args else kwargs.get("repl")
+            if repl is not None and not (
+                repl.is_python_constant()
+                and isinstance(repl.as_python_constant(), (str, bytes))
+            ):
+                from .. import polyfills
+
+                fn = polyfills.pattern_sub if name == "sub" else polyfills.pattern_subn
+                return tx.inline_user_function_return(
+                    VariableTracker.build(tx, fn), [self, *args], kwargs
+                )
+
         # pyrefly: ignore [implicit-any]
         cargs, ckwargs = [], {}
         try:
@@ -2438,6 +2645,13 @@ class ConstantLikeVariable(VariableTracker):
             result, re.Match
         ):
             return VariableTracker.build(tx, result)
+        if isinstance(self.value, re.Pattern) and name == "finditer":
+            # Matching has no side effects, so the lazy iterator can be
+            # materialized at trace time.
+            items = [VariableTracker.build(tx, m) for m in result]
+            return variables.ListIteratorVariable(
+                items, mutation_type=variables.base.ValueMutationNew()
+            )
 
         unimplemented(
             gb_type="constant-like method call with unsupported return type",
@@ -2462,6 +2676,11 @@ class ConstantLikeVariable(VariableTracker):
             return VariableTracker.build(tx, result)
         return GetAttrVariable(self, name, py_type=type(result))
 
+    def call_obj_hasattr(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> ConstantVariable:
+        return VariableTracker.build(tx, hasattr(self.value, name))  # type: ignore[return-value]
+
 
 class NumpyDTypeVariable(ConstantLikeVariable):
     def as_proxy(self) -> str:
@@ -2474,7 +2693,26 @@ class NumpyDTypeVariable(ConstantLikeVariable):
         # NumpyVariable.call_function, builder.py's
         # is_numpy_dtype branch, and ConstantLikeVariable.tp_getattro_impl's
         # isinstance(result, self.np_dtype) branch.
-        return cast("np.dtype[Any]", self.value).type.__name__
+        dtype = cast("np.dtype[Any]", self.value)
+        # .type.__name__ / .name drop endianness. Non-native byte order must
+        # not be lowered to a native scalar name (silent correctness bug).
+        if not dtype.isnative:
+            unimplemented(
+                gb_type="numpy.dtype with non-native byte order",
+                context=f"as_proxy {dtype!r}",
+                explanation=(
+                    "torch.compile cannot preserve numpy.dtype byte order when "
+                    f"lowering {dtype!r} into the FX graph. Using the scalar "
+                    "type name would silently change results for endian-sensitive "
+                    "ops such as astype/view."
+                ),
+                hints=[
+                    "Use a native-endian dtype inside the compiled region.",
+                    "Move the endian-sensitive cast/view outside torch.compile.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+            )
+        return dtype.type.__name__
 
 
 np_constant_collection_functions = frozenset((tnp.finfo, tnp.iinfo, tnp.dtype))
@@ -2624,9 +2862,7 @@ class RandomClassVariable(VariableTracker):
                 ],
             )
         seed = variables.ConstantVariable.create(None) if len(args) == 0 else args[0]
-        return RandomVariable(
-            seed=seed, mutation_type=variables.base.ValueMutationNew()
-        )
+        return RandomVariable.create_from_seed(seed)
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
@@ -2671,6 +2907,10 @@ class RandomVariable(VariableTracker):
         else:
             seed = seed.as_python_constant() if seed is not None else None
             self.random = random.Random(seed)
+
+    @classmethod
+    def create_from_seed(cls, seed: VariableTracker) -> "RandomVariable":
+        return cls(seed=seed, mutation_type=variables.base.ValueMutationNew())
 
     def python_type(self) -> type[random.Random]:
         return random.Random
@@ -2905,6 +3145,12 @@ class RandomVariable(VariableTracker):
 
 
 class WeakRefVariable(VariableTracker):
+    @staticmethod
+    def create(
+        referent_vt: VariableTracker, callback_vt: VariableTracker, **options: Any
+    ) -> "WeakRefVariable":
+        return WeakRefVariable(referent_vt, callback_vt, **options)
+
     def python_type(self) -> type:
         return weakref.ref
 
@@ -2925,7 +3171,7 @@ class WeakRefVariable(VariableTracker):
         source = source and WeakRefCallSource(source)
         referent_vt = VariableTracker.build(tx, referent, source)
         options["source"] = source
-        return WeakRefVariable(referent_vt, callback_vt, **options)
+        return WeakRefVariable.create(referent_vt, callback_vt, **options)
 
     def __init__(
         self, referent_vt: VariableTracker, callback_vt: VariableTracker, **options: Any
@@ -2948,7 +3194,7 @@ class WeakRefVariable(VariableTracker):
         codegen(self.callback_vt)
         codegen.extend_output(create_call_function(2, False))
 
-    def hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CPython weakref_hash: hash(referent)
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/weakrefobject.c#L186
         from .object_protocol import generic_hash_impl

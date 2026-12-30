@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 import base64
 import copy
+import enum
 import functools
 import hashlib
 import io
@@ -43,6 +44,7 @@ from torch._inductor.cache_key import (
     SYSTEM_CACHE_KEY_STRATEGY,
 )
 from torch._inductor.codecache import (
+    _get_stable_obj_key,
     _relocatable_command_line,
     BypassFxGraphCache,
     CacheabilityValidator,
@@ -59,6 +61,7 @@ from torch._inductor.codecache import (
     TensorMetadata,
     TensorMetadataAndValues,
 )
+from torch._inductor.codegen.cpp import CppScheduling
 from torch._inductor.codegen.cuda import compile_utils as cuda_compile_utils
 from torch._inductor.codegen.cuda.compile_utils import cuda_compile_command
 from torch._inductor.cpp_builder import normalize_path_separator
@@ -81,6 +84,7 @@ from torch._inductor.utils import clear_caches, fresh_cache
 from torch._library import capture_triton
 from torch._subclasses import FakeTensorMode
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
+from torch._utils_internal import get_file_path
 from torch.compiler._cache import (
     CacheArtifact,
     CacheArtifactFactory,
@@ -90,17 +94,21 @@ from torch.compiler._cache import (
 )
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
     SM80OrLater,
     TEST_MULTIGPU,
     with_tf32_off,
 )
 from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
+    decorateIf,
     instantiate_parametrized_tests,
     IS_FBCODE,
     IS_SANDCASTLE,
+    IS_WINDOWS,
     parametrize,
     skipIfCppFakeTensor,
+    skipIfWindowsXPU,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -135,6 +143,19 @@ torch._dynamo.config.fake_tensor_cache_crosscheck_enabled = True
 
 
 STATIC_LAUNCHER_DEVICES = ("cuda", "xpu")
+
+
+_skip_if_gpu_unavailable = decorateIf(
+    unittest.skip(f"requires {GPU_TYPE}"),
+    lambda params: params["device"] == GPU_TYPE and (not HAS_GPU),
+)
+_skip_if_cuda_bfloat16_unsupported = decorateIf(
+    unittest.skip("requires SM80 or later"),
+    lambda params: params["device"] == "cuda"
+    and torch.version.hip is None
+    and (params["dtype"] == torch.bfloat16)
+    and (not SM80OrLater),
+)
 
 
 @instantiate_parametrized_tests
@@ -232,7 +253,11 @@ class TestCacheKeyStrategy(TestCase):
 
         fake_strategy = FakeStrategy()
         device_properties = types.SimpleNamespace(
-            name="test-gpu", gcnArchName="test-gcn"
+            name="test-gpu",
+            gcnArchName="test-gcn",
+            major=10,
+            minor=3,
+            multi_processor_count=152,
         )
 
         CacheBase.get_system.cache_clear()
@@ -258,11 +283,37 @@ class TestCacheKeyStrategy(TestCase):
         self.assertEqual(
             fake_strategy.value,
             {
-                "device": {"name": "test-gpu"},
+                "device": {"name": "sm_103-152"},
                 "version": {"triton": None, "cuda": "test-cuda"},
             },
         )
         self.assertTrue(fake_strategy.sort_keys)
+
+    def test_cache_base_get_system_ignores_cuda_product_name(self):
+        def system_hash(name, multi_processor_count):
+            properties = types.SimpleNamespace(
+                name=name,
+                major=10,
+                minor=3,
+                multi_processor_count=multi_processor_count,
+            )
+            CacheBase.get_system.cache_clear()
+            with (
+                mock.patch("torch._inductor.runtime.triton_compat.HAS_TRITON", False),
+                mock.patch.object(torch.cuda, "current_device", return_value=0),
+                mock.patch.object(
+                    torch.cuda, "get_device_properties", return_value=properties
+                ),
+                mock.patch.object(torch.version, "cuda", "test-cuda"),
+            ):
+                return CacheBase.get_system()["hash"]
+
+        try:
+            base = system_hash("NVIDIA GB300", 152)
+            self.assertEqual(system_hash("NVIDIA GB300 Max-Q", 152), base)
+            self.assertNotEqual(system_hash("NVIDIA GB300", 148), base)
+        finally:
+            CacheBase.get_system.cache_clear()
 
     def test_device_interface_cache_system_info(self):
         self.assertIsNone(DeviceInterface.get_cache_system_info())
@@ -280,7 +331,13 @@ class TestCacheKeyStrategy(TestCase):
                 cls.calls += 1
                 return cls.info
 
-        fake_properties = types.SimpleNamespace(name="test-gpu", gcnArchName="test-gcn")
+        fake_properties = types.SimpleNamespace(
+            name="test-gpu",
+            gcnArchName="test-gcn",
+            major=10,
+            minor=3,
+            multi_processor_count=152,
+        )
         CacheBase.get_system.cache_clear()
         try:
             with (
@@ -322,7 +379,7 @@ class TestCacheKeyStrategy(TestCase):
                 self.assertEqual(
                     first_payload,
                     {
-                        "device": {"name": "test-gpu"},
+                        "device": {"name": "sm_103-152"},
                         "version": {"triton": None, "cuda": "test-cuda"},
                         "device_interfaces": {"fake": {"runtime": "1"}},
                     },
@@ -335,7 +392,7 @@ class TestCacheKeyStrategy(TestCase):
                     base["hash"],
                     SYSTEM_CACHE_KEY_STRATEGY.key_from_json(
                         {
-                            "device": {"name": "test-gpu"},
+                            "device": {"name": "sm_103-152"},
                             "version": {"triton": None, "cuda": "test-cuda"},
                         }
                     ),
@@ -569,6 +626,84 @@ if not torch._library.opaque_object.is_custom_class(_CyclicOpaque):
     torch._library.opaque_object.register_custom_class(_CyclicOpaque, typ="symbolic")
 
 
+class _OpaqueWithMembers(torch._custom_class_base.CustomClassBase):
+    """Test helper: opaque type modelling an object like ProcessGroup.
+
+    ``tag`` and ``ident`` are non-callable USE_REAL members and ``level`` is a
+    USE_REAL method that Dynamo evaluates with the real object at trace time.
+    ``name`` is a bound method that is not registered, matching
+    ProcessGroup.name, whose repr used to leak the address into the key.
+    """
+
+    def __init__(self, tag: str, ident: int, level: int = 0):
+        self.tag = tag
+        self.ident = ident
+        self._level = level
+
+    def name(self) -> str:
+        return f"{self.tag}-{id(self)}"
+
+    def level(self) -> int:
+        return self._level
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle")
+
+
+if not torch._library.opaque_object.is_custom_class(_OpaqueWithMembers):
+    torch._library.opaque_object.register_custom_class(
+        _OpaqueWithMembers,
+        typ="symbolic",
+        members={
+            "tag": torch._library.opaque_object.MemberType.USE_REAL,
+            "ident": torch._library.opaque_object.MemberType.USE_REAL,
+            "level": torch._library.opaque_object.MemberType.USE_REAL,
+        },
+    )
+
+
+class _OpaqueWithArgs(torch._custom_class_base.CustomClassBase):
+    """Test helper: USE_REAL method that takes a parameter (with a default)."""
+
+    def name(self) -> str:
+        return "must not fall back to name"
+
+    def merge(self, other=None):
+        return other
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle")
+
+
+if not torch._library.opaque_object.is_custom_class(_OpaqueWithArgs):
+    torch._library.opaque_object.register_custom_class(
+        _OpaqueWithArgs,
+        typ="symbolic",
+        members={"merge": torch._library.opaque_object.MemberType.USE_REAL},
+    )
+
+
+class _OpaqueWithNonPrimitive(torch._custom_class_base.CustomClassBase):
+    """Test helper: USE_REAL member that returns a non-primitive value."""
+
+    def name(self) -> str:
+        return "must not fall back to name"
+
+    def pair(self):
+        return (1, 2)
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle")
+
+
+if not torch._library.opaque_object.is_custom_class(_OpaqueWithNonPrimitive):
+    torch._library.opaque_object.register_custom_class(
+        _OpaqueWithNonPrimitive,
+        typ="symbolic",
+        members={"pair": torch._library.opaque_object.MemberType.USE_REAL},
+    )
+
+
 def _custom_empty(*args: object, **kwargs: object) -> None:
     return None
 
@@ -782,6 +917,148 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
+    @config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False})
+    @parametrize("aot_cache", [False, True])
+    def test_cache_guard_different_dynamic_ranges(self, aot_cache):
+        def f(x):
+            return x * 10
+
+        with fresh_cache(), functorch_config.patch(enable_autograd_cache=aot_cache):
+            # Both ranges are strict, so strict_constraint_symbols is identical.
+            # Widening the range must miss even at the same example size.
+            for size, upper, hit in ((5, 10, 0), (5, 20, 0), (7, 20, 1)):
+                torch._dynamo.reset()
+                counters.clear()
+                x = torch.rand(size, 10)
+                torch._dynamo.mark_dynamic(x, 0, min=3, max=upper)
+                compiled = torch.compile(f, fullgraph=True)
+                self.assertEqual(compiled(x), f(x))
+
+                fx = counters["inductor"]
+                self.assertEqual(fx["fxgraph_cache_bypass"], 0)
+                self.assertEqual(fx["fxgraph_cache_miss"], 1 - hit)
+                self.assertEqual(fx["fxgraph_cache_hit"], hit)
+                if aot_cache:
+                    aot = counters["aot_autograd"]
+                    self.assertEqual(aot["autograd_cache_bypass"], 0)
+                    self.assertEqual(aot["autograd_cache_miss"], 1 - hit)
+                    self.assertEqual(aot["autograd_cache_saved"], 1 - hit)
+                    self.assertEqual(aot["autograd_cache_hit"], hit)
+
+                with torch.compiler.set_stance("fail_on_recompile"):
+                    endpoint = torch.rand(upper, 10)
+                    self.assertEqual(compiled(endpoint), f(endpoint))
+
+    def test_lookup_graph_preserves_positional_evaluate_guards(self) -> None:
+        shape_env = mock.Mock()
+        evaluate_guards = mock.Mock()
+        with (
+            mock.patch.object(FxGraphCache, "_get_shape_env", return_value=shape_env),
+            mock.patch.object(
+                FxGraphCache,
+                "find_guarded_entry",
+                return_value=(None, None, {}),
+            ) as find_entry,
+        ):
+            graph, cache_info = FxGraphCache._lookup_graph(
+                "key", [], True, None, mock.sentinel.constants, evaluate_guards
+            )
+
+        self.assertIsNone(graph)
+        self.assertEqual(cache_info, {})
+        self.assertIs(find_entry.call_args.args[3], evaluate_guards)
+
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Skip in fbcode/sandcastle")
+    @unittest.skipIf(
+        not torch.distributed.is_available()
+        or not torch.distributed.is_gloo_available(),
+        "requires torch.distributed with gloo",
+    )
+    def test_process_group_cache_key_is_stable_across_processes(self):
+        # https://github.com/pytorch/pytorch/issues/189541
+        script = textwrap.dedent(
+            """
+            import torch
+            import torch.distributed as dist
+            from torch._dynamo.utils import counters
+            from torch._inductor import config
+            from torch._inductor.codecache import _get_stable_obj_key
+
+            config.fx_graph_cache = True
+            config.fx_graph_remote_cache = False
+            torch._dynamo.reset()
+
+            dist.init_process_group(
+                backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
+
+            @torch.library.custom_op("mylib::op_with_pg", mutates_args={})
+            def op_with_pg(x: torch.Tensor, pg: dist.ProcessGroup) -> torch.Tensor:
+                return x.sin()
+
+            @op_with_pg.register_fake
+            def op_with_pg_fake(x, pg):
+                return torch.empty_like(x)
+
+            @torch.compile(backend="inductor")
+            def f(x):
+                return op_with_pg(x, dist.group.WORLD)
+
+            f(torch.randn(4))
+            subgroup = dist.new_group(ranks=[0])
+            print(f"WORLD_KEY {_get_stable_obj_key(dist.group.WORLD)}")
+            print(f"SUBGROUP_KEY {_get_stable_obj_key(subgroup)}")
+            print(
+                "HITS "
+                f"{counters['inductor']['fxgraph_cache_hit']} "
+                f"{counters['aot_autograd']['autograd_cache_hit']}"
+            )
+            dist.destroy_process_group()
+            """
+        )
+
+        def run(env):
+            out = subprocess.check_output([sys.executable, "-c", script], env=env)
+            parsed = {}
+            for line in out.decode().splitlines():
+                tag, _, rest = line.partition(" ")
+                if tag in ("WORLD_KEY", "SUBGROUP_KEY", "HITS"):
+                    parsed[tag] = rest
+            self.assertEqual(
+                set(parsed),
+                {"WORLD_KEY", "SUBGROUP_KEY", "HITS"},
+                out.decode(),
+            )
+            return parsed
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = os.environ.copy()
+            env["TORCHINDUCTOR_CACHE_DIR"] = tmpdir
+            first = run(env)
+            second = run(env)
+
+        # USE_REAL member values are baked into the graph, so the key must
+        # capture all of them (methods included), not just the attributes...
+        for member in (
+            "size",
+            "rank",
+            "_get_backend_name",
+            "group_name",
+            "group_desc",
+        ):
+            self.assertIn(member, first["WORLD_KEY"])
+        # ...and it must not contain the ProcessGroup's address.
+        self.assertNotIn("0x", first["WORLD_KEY"])
+        self.assertNotIn("0x", first["SUBGROUP_KEY"])
+        # ...and must be identical in a fresh process with a fresh object.
+        self.assertEqual(first["WORLD_KEY"], second["WORLD_KEY"])
+        self.assertEqual(first["SUBGROUP_KEY"], second["SUBGROUP_KEY"])
+        # Distinct groups must not collide.
+        self.assertNotEqual(first["WORLD_KEY"], first["SUBGROUP_KEY"])
+        # With a stable key, the second process hits both compile caches.
+        self.assertEqual(first["HITS"], "0 0")
+        self.assertEqual(second["HITS"], "1 1")
+
     def _check_cpu_thread_count_cache_key_no_input(self, return_expr):
         script = textwrap.dedent(
             f"""
@@ -882,6 +1159,17 @@ class TestFxGraphCache(TestCase):
             any("example_inputs[0]" in line for line in cache_payloads[0]["components"])
         )
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
+    @decorateIf(
+        unittest.skip("Static triton launcher requires cuda/xpu and triton bundling"),
+        lambda params: params["use_static_triton_launcher"]
+        and (
+            not (
+                params["device"] in STATIC_LAUNCHER_DEVICES and params["bundle_triton"]
+            )
+        ),
+    )
     @requires_triton()
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -1144,6 +1432,17 @@ class TestFxGraphCache(TestCase):
             torch.set_default_dtype(old_dtype)
             FxGraphCache.clear()
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
+    @decorateIf(
+        unittest.skip("Static cuda launcher requires cuda and triton bundling"),
+        lambda params: params["use_static_triton_launcher"]
+        and (
+            not (
+                params["device"] in STATIC_LAUNCHER_DEVICES and params["bundle_triton"]
+            )
+        ),
+    )
     @requires_triton()
     @config.patch({"fx_graph_remote_cache": True})
     @parametrize("device", (GPU_TYPE, "cpu"))
@@ -1215,6 +1514,8 @@ class TestFxGraphCache(TestCase):
         for k in global_stats.fx_graph.cache:
             self.assertRegex(k, r"pt2:fx-graph-v1::[0-9a-z]{52}:c[0-9]+")
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
     @requires_triton()
     @config.patch(
         {
@@ -1307,6 +1608,8 @@ class TestFxGraphCache(TestCase):
             self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
             self.assertEqual(counters["inductor"]["fxgraph_lookup_write_file"], 1)
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
     @requires_triton()
     @config.patch(
         {
@@ -1777,6 +2080,7 @@ class TestFxGraphCache(TestCase):
         _, cache_info = artifacts
         self.assertEqual(len(cache_info.test_artifacts), 1)
 
+    @_skip_if_gpu_unavailable
     @requires_triton()
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -1817,6 +2121,14 @@ class TestFxGraphCache(TestCase):
         # And the results should be the same.
         self.assertEqual(grads1, grads2)
 
+    @_skip_if_gpu_unavailable
+    @decorateIf(
+        unittest.skip("requires CUDA SM80 or later"),
+        lambda params: params["device"] == "cuda"
+        and torch.version.hip is None
+        and (params["dtype"] == torch.bfloat16)
+        and (not SM80OrLater),
+    )
     @largeTensorTest("64GB", device=GPU_TYPE, inductor=True)
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -1872,6 +2184,8 @@ class TestFxGraphCache(TestCase):
 
             self.assertEqual(res1, res2)
 
+    @_skip_if_gpu_unavailable
+    @_skip_if_cuda_bfloat16_unsupported
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @parametrize("device", (GPU_TYPE, "cpu"))
@@ -2000,6 +2314,7 @@ class TestFxGraphCache(TestCase):
 
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
+    @_skip_if_gpu_unavailable
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @parametrize("device", (GPU_TYPE, "cpu"))
@@ -2164,6 +2479,136 @@ class TestFxGraphCache(TestCase):
             self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
             self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
             self.assertEqual(counters["inductor"]["fxgraph_lookup_write_file"], 1)
+
+    @config.patch({"fx_graph_cache": True})
+    @config.patch({"fx_graph_remote_cache": False})
+    @parametrize("dynamic", (False, True))
+    @parametrize("kind", ("functional", "mutating", "effectful", "nested"))
+    def test_custom_op_fake_change_misses(self, dynamic, kind):
+        """
+        A custom op's fake decides the strides the rest of the graph is compiled
+        against, so a new fake must miss instead of reusing stale code. Mutating
+        and effectful ops reach the graph wrapped in auto_functionalized_v2 and
+        with_effects; "nested" calls the op inside a nested_compile_region subgraph.
+        """
+        keep_strides = False
+        name = f"mylib::fake_change_{kind}_{int(dynamic)}"
+
+        @torch.library.custom_op(
+            name, mutates_args=["out"] if kind == "mutating" else ()
+        )
+        def op(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            if kind == "mutating":  # only this kind writes out
+                out.copy_(x)
+            if keep_strides:
+                return x.clone()
+            return x.clone(memory_format=torch.contiguous_format)
+
+        if kind == "effectful":
+            lib_ctx = torch.library._scoped_library("mylib", "FRAGMENT")
+            lib = lib_ctx.__enter__()
+            self.addCleanup(lib_ctx.__exit__, None, None, None)
+            torch.library._register_effectful_op(name, _EffectType.ORDERED, lib=lib)
+
+        def call_op(x):
+            return op(x * 2, torch.empty_like(x)) + 1
+
+        region = torch.compiler.nested_compile_region(call_op)
+
+        def fn(x):
+            if kind == "nested":
+                # Two calls: Dynamo inlines a region that is called only once.
+                return region(x) + region(x)
+            return call_op(x)
+
+        x = torch.randn(64, 32).t()
+        op.register_fake(lambda x, out: x.new_empty(x.shape))
+        self.assertEqual(torch.compile(fn, dynamic=dynamic)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+        # The same fake hits.
+        self.reset()
+        self.assertEqual(torch.compile(fn, dynamic=dynamic)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+        # A fake that keeps the input's strides misses.
+        self.reset()
+        keep_strides = True
+        op.register_fake(lambda x, out: torch.empty_like(x))
+        self.assertEqual(torch.compile(fn, dynamic=dynamic)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    @config.patch({"fx_graph_cache": True})
+    @config.patch({"fx_graph_remote_cache": False})
+    def test_custom_op_tags_change_misses(self):
+        """Adding a layout-constraint tag to a custom op must miss FxGraphCache."""
+
+        @torch.library.custom_op("mylib::tags_change_fx", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        @op.register_fake
+        def _(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(x)
+
+        def fn(x):
+            return op(x * 2) + 1
+
+        x = torch.randn(64, 32).t()
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+        # Same tags must hit before we verify a tag change misses.
+        self.reset()
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+        # Adding a layout constraint tag can change generated strides, so it must miss.
+        self.reset()
+        op._opoverload.tags.append(torch.Tag.needs_contiguous_strides)
+        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_contiguous_strides)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    @config.patch({"fx_graph_cache": True})
+    @config.patch({"fx_graph_remote_cache": False})
+    def test_custom_op_alignment_change_misses(self):
+        """Switching a custom op's output from aligned to unaligned must miss."""
+        unaligned = False
+
+        @torch.library.custom_op("mylib::align_change_fx", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            buf = torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)
+            out = buf[1:] if unaligned else buf[:-1]
+            out.copy_(x)
+            return out
+
+        def fake_aligned(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)[:-1]
+
+        def fake_unaligned(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)[1:]
+
+        def fn(x):
+            return op(x) + 1
+
+        x = torch.randn(32)
+        op.register_fake(fake_aligned)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+        self.reset()
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+        self.reset()
+        unaligned = True
+        op.register_fake(fake_unaligned)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
     @requires_gpu_and_triton
     @config.patch({"fx_graph_cache": True})
@@ -2873,6 +3318,13 @@ class TestFxGraphCache(TestCase):
         # without any additional cache misses or dynamo recompilations.
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 0)
 
+    @_skip_if_gpu_unavailable
+    @decorateIf(
+        unittest.skip("mkldnn tensors unsupported"),
+        lambda params: params["device"] == "cpu"
+        and torch.backends.mkldnn.is_available()
+        and torch.ops.mkldnn._is_mkldnn_fp16_supported(),
+    )
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"freezing": True})
@@ -2982,6 +3434,11 @@ class TestStandaloneCompile(TestCase):
 
         return inner
 
+    @_skip_if_gpu_unavailable
+    @decorateIf(
+        unittest.skip("AOT mode does not support unpacked format"),
+        lambda params: params["is_aot"] and params["format"] == "unpacked",
+    )
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -3017,7 +3474,9 @@ class TestStandaloneCompile(TestCase):
         eager_out = f(x)
 
         with (
-            tempfile.TemporaryDirectory() as temp_dir,
+            # On Windows a loaded DLL can't be deleted; the CPU kernel or Triton .pyd
+            # in this cache dir stays loaded (CPython never unloads extension modules).
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir,
             config.patch(graph_partition=graph_partition),
         ):
             path = (
@@ -3184,7 +3643,9 @@ class TestStandaloneCompile(TestCase):
         x = torch.randn(2, 4)
         eager_out = mod(x).detach()
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # On Windows a loaded DLL can't be deleted; the CPU kernel .pyd loaded from
+        # this cache dir stays loaded (CPython never unloads extension modules).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir:
             with fresh_cache():
                 gm, args, kwargs = self.capture(mod)(x)
                 if kwargs:
@@ -3208,6 +3669,7 @@ class TestStandaloneCompile(TestCase):
                 )
                 self.assertEqual(mod.bias.grad, torch.full_like(mod.bias, x.shape[0]))
 
+    @_skip_if_gpu_unavailable
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -3224,7 +3686,9 @@ class TestStandaloneCompile(TestCase):
 
         eager_out = f(x)
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # On Windows a loaded DLL can't be deleted; the CPU kernel or Triton .pyd
+        # in this cache dir stays loaded (CPython never unloads extension modules).
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=IS_WINDOWS) as temp_dir:
             with fresh_cache():
                 gm, args, kwargs = self.capture(f)(x)
                 if kwargs:
@@ -3816,6 +4280,29 @@ class _TestCustomPartitionerFn(CustomPartitionerFn):
 
 
 class TestFxGraphCacheHashing(TestCase):
+    def test_hash_aten_c_shim_ops(self):
+        from torch._inductor.codegen.common import get_device_op_overrides
+
+        with mock.patch.object(
+            get_device_op_overrides("cpu"), "get_aten_c_shim_ops"
+        ) as hook:
+            hook.return_value = {"aten.mul.Tensor": {}, "aten.add.Tensor": {}}
+            details1 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {"aten.add.Tensor": {}, "aten.mul.Tensor": {}}
+            details2 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {}
+            details3 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {"aten.mul.Tensor": {"v2": {"new_args": []}}}
+            details4 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {"aten.mul.Tensor": {"v3": {"new_args": []}}}
+            details5 = FxGraphHashDetails(None, [], {}, [])
+
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        pickler = FxGraphCachePickler(gm)
+        self.assertEqual(pickler.dumps(details1), pickler.dumps(details2))
+        self.assertNotEqual(pickler.dumps(details1), pickler.dumps(details3))
+        self.assertNotEqual(pickler.dumps(details4), pickler.dumps(details5))
+
     def _fx_graph_cache_key(self, gm, example_inputs):
         details = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
         return FxGraphCachePickler(gm).get_key(details)
@@ -4234,6 +4721,49 @@ class TestFxGraphCacheHashing(TestCase):
         data = pickler.dumps(large)
         self.assertIsInstance(pickle.loads(data), TensorMetadata)
 
+    def test_backend_inline_constant_limit(self):
+        """
+        A backend's 1-D inline limit decides both the cache key and the lowering.
+        """
+        param = torch.nn.Parameter(torch.rand(4))
+        param._is_frozen_param = True
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        gm._has_frozen_params = True
+        gm._frozen_param0 = param
+
+        def fn(x):
+            return x * torch.tensor([0.5, 1.0, 1.5, 2.0])
+
+        x = torch.rand(3, 4)
+        add_tensor_constant = GraphLowering.add_tensor_constant
+        for limit, inlined in ((None, True), (0, False)):
+            override = (
+                mock.patch.object(
+                    CppScheduling, "max_inline_constant_numel", return_value=limit
+                )
+                if limit is not None
+                else nullcontext()
+            )
+            with (
+                self.subTest(limit=limit),
+                override,
+                mock.patch.object(
+                    GraphLowering,
+                    "add_tensor_constant",
+                    autospec=True,
+                    side_effect=add_tensor_constant,
+                ) as add,
+                fresh_cache(),
+            ):
+                self.assertEqual(GraphLowering.can_inline_constant(param), inlined)
+                key = pickle.loads(FxGraphCachePickler(gm).dumps(param))
+                self.assertIsInstance(
+                    key, TensorMetadataAndValues if inlined else TensorMetadata
+                )
+                torch._dynamo.reset()
+                self.assertEqual(torch.compile(fn)(x), fn(x))
+                self.assertEqual(add.called, not inlined)
+
     def test_hash_fake_tensors(self):
         """
         Test hashing (pickling) FakeTensors with various characteristics.
@@ -4388,6 +4918,75 @@ class TestFxGraphCacheHashing(TestCase):
             pickler.dumps(details2),
         )
 
+    def test_hash_installs_tlx_before_reading_choices_class(self):
+        from torch._inductor.choices import InductorChoices
+        from torch._inductor.heuristics.template import tlx
+        from torch._inductor.virtualized import _choices, threadlocal, V
+
+        class ModelChoices(InductorChoices):
+            def uuid(self):
+                return "model"
+
+        class TLXChoices(InductorChoices):
+            def uuid(self):
+                return "tlx"
+
+        class OtherChoices(InductorChoices):
+            def uuid(self):
+                return "other"
+
+        def fake_install():
+            config.inductor_choices_class = TLXChoices
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output((graph.call_function(torch.ops.aten.sin.default, (x,)),))
+        gm = torch.fx.GraphModule({}, graph)
+        inputs = [torch.randn(2)]
+
+        def key(choices_class, tlx_mode):
+            with config.patch(
+                {"inductor_choices_class": choices_class, "triton.tlx_mode": tlx_mode}
+            ):
+                return compiled_fx_graph_hash(gm, inputs, {}, [])[0]
+
+        prior = getattr(threadlocal, _choices._key, None)
+        if prior is not None:
+            delattr(threadlocal, _choices._key)
+        try:
+            with mock.patch.object(tlx, "_install"):
+                no_install_key = key(ModelChoices, "allow")
+            with mock.patch.object(tlx, "_install", side_effect=fake_install):
+                # No choices handler yet, as when all earlier graphs hit the cache:
+                # the key must already name the class TLX installs.
+                tlx_key = key(ModelChoices, "allow")
+                self.assertEqual(tlx_key, key(TLXChoices, "allow"))
+                self.assertNotEqual(tlx_key, no_install_key)
+                # Hashing must not create the handler, or it would stay on the
+                # thread and ignore a later compile's inductor_choices_class.
+                self.assertFalse(hasattr(threadlocal, _choices._key))
+                with config.patch(
+                    {"inductor_choices_class": OtherChoices, "triton.tlx_mode": None}
+                ):
+                    self.assertIsInstance(V.choices, OtherChoices)
+            delattr(threadlocal, _choices._key)
+            # A handler created while TLX was off is left alone: the key must not
+            # install TLX, since the lowering keeps using that handler.
+            with config.patch(
+                {"inductor_choices_class": ModelChoices, "triton.tlx_mode": None}
+            ):
+                self.assertIsInstance(V.choices, ModelChoices)
+            with mock.patch.object(
+                tlx, "_install", side_effect=fake_install
+            ) as install:
+                self.assertEqual(key(ModelChoices, "allow"), no_install_key)
+                install.assert_not_called()
+        finally:
+            if hasattr(threadlocal, _choices._key):
+                delattr(threadlocal, _choices._key)
+            if prior is not None:
+                setattr(threadlocal, _choices._key, prior)
+
     def test_hash_config_changes(self):
         """
         Test that different config settings affect hashes.
@@ -4526,6 +5125,33 @@ class TestFxGraphCacheHashing(TestCase):
             pickler.dumps(details1),
             pickler.dumps(details4),
         )
+
+    def test_hash_provenance_profiler_markers(self):
+        """
+        Test that provenance_profiler_markers affects hashes.
+        """
+        with config.patch(
+            {
+                "trace.provenance_tracking_level": 1,
+                "trace.provenance_profiler_markers": False,
+            }
+        ):
+            details1 = FxGraphHashDetails(None, [], {}, [])
+            details2 = FxGraphHashDetails(None, [], {}, [])
+
+        with config.patch(
+            {
+                "trace.provenance_tracking_level": 1,
+                "trace.provenance_profiler_markers": True,
+            }
+        ):
+            details3 = FxGraphHashDetails(None, [], {}, [])
+
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        pickler = FxGraphCachePickler(gm)
+
+        self.assertEqual(pickler.dumps(details1), pickler.dumps(details2))
+        self.assertNotEqual(pickler.dumps(details1), pickler.dumps(details3))
 
     def test_provenance_tracking_level_causes_cache_miss(self):
         """
@@ -5105,6 +5731,456 @@ class TestFxGraphCacheHashing(TestCase):
         with self.assertRaises(BypassFxGraphCache):
             pickler.dumps(TotallyOpaque())
 
+    def test_custom_op_opaque_output_metadata_is_hashable(self):
+        """Opaque non-tensor values in a custom op's output meta must not fail pickling."""
+
+        class _Unpicklable:
+            def __reduce__(self):
+                raise TypeError("unpicklable")
+
+        class _OtherUnpicklable:
+            def __reduce__(self):
+                raise TypeError("unpicklable")
+
+        @torch.library.custom_op("mylib::opaque_meta_test", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.opaque_meta_test(x))
+        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+
+        def get_hash(val):
+            call_node.meta["val"] = val
+            return FxGraphCachePickler(gm).get_hash(FxGraphHashDetails(gm, [], {}, []))
+
+        # Two instances of the same opaque type hash equal; a different type differs.
+        self.assertEqual(get_hash((_Unpicklable(),)), get_hash((_Unpicklable(),)))
+        self.assertNotEqual(
+            get_hash((_Unpicklable(),)), get_hash((_OtherUnpicklable(),))
+        )
+
+    def test_custom_op_output_metadata_hashes_tensor_metadata_only(self):
+        """Non-fake tensors and subclasses key on metadata and honor pickler hooks."""
+        from torch._functorch._aot_autograd.autograd_cache import (
+            AOTAutogradCachePickler,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        class _UnpicklableAttr:
+            def __reduce__(self):
+                raise TypeError("unpicklable")
+
+        class _FakeWrappingSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, inner, tag):
+                out = torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    inner.shape,
+                    strides=inner.stride(),
+                    dtype=inner.dtype,
+                    device=inner.device,
+                )
+                out.inner = inner
+                out.tag = tag
+                return out
+
+            def __tensor_flatten__(self):
+                return ["inner"], self.tag
+
+            @classmethod
+            def __tensor_unflatten__(
+                cls, inner_tensors, meta, outer_size, outer_stride
+            ):
+                return cls(inner_tensors["inner"], meta)
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                raise NotImplementedError
+
+        class _StableHashSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, inner, cache_key):
+                out = torch.Tensor._make_wrapper_subclass(
+                    cls,
+                    inner.shape,
+                    strides=inner.stride(),
+                    dtype=inner.dtype,
+                    device=inner.device,
+                )
+                out.inner = inner
+                out.cache_key = cache_key
+                return out
+
+            def _stable_hash_for_caching(self) -> str:
+                return f"stable:{self.cache_key}"
+
+            def __tensor_flatten__(self):
+                return ["inner"], self.cache_key
+
+            @classmethod
+            def __tensor_unflatten__(
+                cls, inner_tensors, meta, outer_size, outer_stride
+            ):
+                return cls(inner_tensors["inner"], meta)
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                raise NotImplementedError
+
+        class _DeviceSub(torch.Tensor):
+            @staticmethod
+            def __new__(cls, device):
+                return torch.Tensor._make_wrapper_subclass(
+                    cls, (4, 8), strides=(8, 1), dtype=torch.float32, device=device
+                )
+
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                raise NotImplementedError
+
+        @torch.library.custom_op("mylib::non_fake_meta_test", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.non_fake_meta_test(x))
+        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+
+        def get_hash(val, *, device_id_agnostic=False, pickler_cls=FxGraphCachePickler):
+            call_node.meta["val"] = val
+            details = FxGraphHashDetails(gm, [], {}, [])
+            if pickler_cls is FxGraphCachePickler:
+                pickler = pickler_cls(gm, device_id_agnostic=device_id_agnostic)
+            else:
+                pickler = pickler_cls(gm)
+            return pickler.get_hash(details)
+
+        # Meta tensors have no data; real tensors and subclasses differ only in data.
+        for make in (
+            lambda fill: torch.full((4, 8), fill, device="meta"),
+            lambda fill: torch.full((4, 8), fill),
+            lambda fill: TwoTensor(torch.full((4, 8), fill), torch.full((4, 8), fill)),
+        ):
+            self.assertEqual(get_hash(make(0.0)), get_hash(make(1.0)))
+        self.assertNotEqual(
+            get_hash(torch.zeros(4, 8)), get_hash(torch.zeros(8, 4).t())
+        )
+
+        # FakeTensor-wrapped subclasses with unpicklable attrs must hash via metadata.
+        with FakeTensorMode():
+            fake1 = torch.empty((4, 8))
+            fake2 = torch.empty((4, 8))
+            sub1 = _FakeWrappingSub(fake1, _UnpicklableAttr())
+            sub2 = _FakeWrappingSub(fake2, _UnpicklableAttr())
+        self.assertEqual(get_hash(sub1), get_hash(sub2))
+        from torch._inductor.codecache import _TensorMetadataRef
+
+        self.assertNotIn("object at 0x", repr(_TensorMetadataRef(torch.zeros(4, 8))))
+
+        # CooR: bare torch.device leaves must strip the compiling rank's device index.
+        with unittest.mock.patch(
+            "torch.fx.experimental.proxy_tensor._coor_device_index_is_current",
+            side_effect=lambda d: d.type == "cuda" and d.index is not None,
+        ):
+            self.assertEqual(
+                get_hash(torch.device("cuda", 0)),
+                get_hash(torch.device("cuda", 3)),
+            )
+
+        # Non-fake tensors must honor device_id_agnostic normalization.
+        self.assertEqual(
+            get_hash(_DeviceSub("cuda:0"), device_id_agnostic=True),
+            get_hash(_DeviceSub("cuda:1"), device_id_agnostic=True),
+        )
+
+        # AOTAutogradCachePickler must preserve subclass _stable_hash_for_caching.
+        self.assertNotEqual(
+            get_hash(
+                _StableHashSub(torch.empty((4, 8)), "a"),
+                pickler_cls=AOTAutogradCachePickler,
+            ),
+            get_hash(
+                _StableHashSub(torch.empty((4, 8)), "b"),
+                pickler_cls=AOTAutogradCachePickler,
+            ),
+        )
+
+        # A graph without custom ops adds nothing to the key.
+        aten_gm = torch.fx.symbolic_trace(lambda x: torch.ops.aten.add(x, 1))
+        details = FxGraphHashDetails(aten_gm, [], {}, [])
+        self.assertFalse(hasattr(details, "custom_op_output_metadata"))
+
+    def test_custom_op_output_metadata_edge_cases(self):
+        """Cover SymFloat, exact leaf types, alignment, CppFakeTensor parity,
+        schema mutations, outer subclass metadata, and tensor flatten metadata."""
+        from torch._functorch._aot_autograd.autograd_cache import (
+            AOTAutogradCachePickler,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        @torch.library.custom_op("mylib::meta_edge_cases", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        gm = torch.fx.symbolic_trace(lambda x: torch.ops.mylib.meta_edge_cases(x))
+        call_node = next(n for n in gm.graph.nodes if n.op == "call_function")
+
+        def get_hash(val, *, pickler_cls=FxGraphCachePickler):
+            call_node.meta["val"] = val
+            return pickler_cls(gm).get_hash(FxGraphHashDetails(gm, [], {}, []))
+
+        with self.subTest(case="symfloat"):
+            from torch._dynamo.source import ConstantSource
+
+            se = ShapeEnv()
+            s0 = se.create_symintnode(se.create_symbol(4, ConstantSource("s0")), hint=4)
+            self.assertEqual(get_hash(s0 / 2.0), get_hash(s0 / 2.0))
+            self.assertNotEqual(get_hash(s0 / 2.0), get_hash(s0 / 4.0))
+
+        with self.subTest(case="exact_leaf_types"):
+
+            class _UnpicklableStr(str):
+                __slots__ = ()
+
+                def __reduce_ex__(self, protocol):
+                    raise TypeError("unpicklable")
+
+            self.assertEqual(
+                get_hash(_UnpicklableStr("a")), get_hash(_UnpicklableStr("b"))
+            )
+
+        with self.subTest(case="alignment"):
+            with FakeTensorMode():
+                buf = torch.empty(16)
+                self.assertNotEqual(get_hash(buf[:-1]), get_hash(buf[1:]))
+
+        with self.subTest(case="cpp_fake_tensor_parity"):
+            from torch._subclasses.fake_tensor import CppFakeTensorMode
+
+            with FakeTensorMode():
+                py_fake = torch.empty(4, 8)
+                py_two = TwoTensor(torch.empty(4, 8), torch.empty(4, 8))
+            with CppFakeTensorMode():
+                cpp_fake = torch.empty(4, 8)
+                cpp_two = TwoTensor(torch.empty(4, 8), torch.empty(4, 8))
+
+            for pickler_cls in (FxGraphCachePickler, AOTAutogradCachePickler):
+                self.assertEqual(
+                    get_hash(py_fake, pickler_cls=pickler_cls),
+                    get_hash(cpp_fake, pickler_cls=pickler_cls),
+                )
+            self.assertEqual(
+                get_hash(py_two, pickler_cls=AOTAutogradCachePickler),
+                get_hash(cpp_two, pickler_cls=AOTAutogradCachePickler),
+            )
+
+        with self.subTest(case="subclass_outer_and_meta_tensor"):
+
+            class _OuterSubA(torch.Tensor):
+                @staticmethod
+                def __new__(cls, inner, *, strides=None, dtype=None, meta=None):
+                    out = torch.Tensor._make_wrapper_subclass(
+                        cls,
+                        inner.shape,
+                        strides=strides if strides is not None else inner.stride(),
+                        dtype=dtype if dtype is not None else inner.dtype,
+                        device=inner.device,
+                    )
+                    out.inner = inner
+                    out.meta = meta
+                    return out
+
+                def __tensor_flatten__(self):
+                    return ["inner"], self.meta
+
+                @classmethod
+                def __tensor_unflatten__(
+                    cls, inner_tensors, meta, outer_size, outer_stride
+                ):
+                    return cls(inner_tensors["inner"], strides=outer_stride, meta=meta)
+
+                @classmethod
+                def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                    raise NotImplementedError
+
+            class _OuterSubB(_OuterSubA):
+                pass
+
+            real_a = torch.tensor([0.5, 2.0])
+            real_b = torch.tensor([0.7, 3.0])
+            meta_t = torch.empty(3, device="meta")
+            with FakeTensorMode():
+                inner = torch.empty((4, 4), dtype=torch.float32)
+                base_sub = _OuterSubA(inner, strides=(4, 1), dtype=torch.float32)
+                diff_stride = _OuterSubA(inner, strides=(1, 4), dtype=torch.float32)
+                diff_dtype = _OuterSubA(inner, strides=(4, 1), dtype=torch.float16)
+                diff_type = _OuterSubB(inner, strides=(4, 1), dtype=torch.float32)
+                meta_a = _OuterSubA(inner, meta=real_a)
+                meta_b = _OuterSubA(inner, meta=real_b)
+                meta_device = _OuterSubA(inner, meta=meta_t)
+
+            h_base = get_hash(base_sub, pickler_cls=AOTAutogradCachePickler)
+            self.assertNotEqual(
+                h_base, get_hash(diff_stride, pickler_cls=AOTAutogradCachePickler)
+            )
+            self.assertNotEqual(
+                h_base, get_hash(diff_dtype, pickler_cls=AOTAutogradCachePickler)
+            )
+            self.assertNotEqual(
+                h_base, get_hash(diff_type, pickler_cls=AOTAutogradCachePickler)
+            )
+            self.assertNotEqual(
+                get_hash(meta_a, pickler_cls=AOTAutogradCachePickler),
+                get_hash(meta_b, pickler_cls=AOTAutogradCachePickler),
+            )
+            self.assertEqual(
+                get_hash(meta_device, pickler_cls=AOTAutogradCachePickler),
+                get_hash(meta_device, pickler_cls=AOTAutogradCachePickler),
+            )
+
+        with self.subTest(case="schema_mutation"):
+            with torch.library._scoped_library("mylib", "DEF") as lib_a:
+                lib_a.define("schema_none_op(Tensor x, Tensor out) -> ()")
+                gm_a = torch.fx.symbolic_trace(
+                    lambda x, out: torch.ops.mylib.schema_none_op(x, out)
+                )
+                node_a = next(n for n in gm_a.graph.nodes if n.op == "call_function")
+                node_a.meta["val"] = None
+                h_pure = FxGraphCachePickler(gm_a).get_hash(
+                    FxGraphHashDetails(gm_a, [], {}, [])
+                )
+
+            with torch.library._scoped_library("mylib", "DEF") as lib_b:
+                lib_b.define("schema_none_op(Tensor x, Tensor(a!) out) -> ()")
+                gm_b = torch.fx.symbolic_trace(
+                    lambda x, out: torch.ops.mylib.schema_none_op(x, out)
+                )
+                node_b = next(n for n in gm_b.graph.nodes if n.op == "call_function")
+                node_b.meta["val"] = None
+                h_mut = FxGraphCachePickler(gm_b).get_hash(
+                    FxGraphHashDetails(gm_b, [], {}, [])
+                )
+
+            self.assertNotEqual(h_pure, h_mut)
+
+    def test_opaque_object_cache_key_uses_use_real_members(self):
+        key = _get_stable_obj_key(_OpaqueWithMembers("a", 1, level=5))
+        type_id = f"{_OpaqueWithMembers.__module__}.{_OpaqueWithMembers.__qualname__}"
+        self.assertEqual(
+            key, f"{type_id}:{repr([('ident', 1), ('level', 5), ('tag', 'a')])}"
+        )
+        # ``name`` is not a registered member, so it must not leak into the key.
+        self.assertNotIn("name", key)
+        self.assertNotIn("0x", key)
+
+    def test_opaque_object_cache_key_distinguishes_member_values(self):
+        base_obj = _OpaqueWithMembers("a", 1, level=0)
+        base = _get_stable_obj_key(base_obj)
+        self.assertEqual(base, _get_stable_obj_key(_OpaqueWithMembers("a", 1, level=0)))
+        # The result of a USE_REAL method is baked into the graph, so it must
+        # change the key even when the other members are equal.
+        self.assertNotEqual(
+            base, _get_stable_obj_key(_OpaqueWithMembers("a", 1, level=1))
+        )
+        self.assertNotEqual(
+            base, _get_stable_obj_key(_OpaqueWithMembers("b", 1, level=0))
+        )
+        self.assertNotEqual(
+            base, _get_stable_obj_key(_OpaqueWithMembers("a", 2, level=0))
+        )
+
+    def test_opaque_object_key_is_used_by_fx_graph_cache_pickler(self):
+        self.addCleanup(
+            FxGraphCachePickler._pickleable_type_cache.pop, _OpaqueWithMembers, None
+        )
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        pickler = FxGraphCachePickler(gm)
+        # Keep both objects alive: with an address-based key, reusing a freed
+        # address would make the keys accidentally match.
+        a = _OpaqueWithMembers("a", 1, level=0)
+        b = _OpaqueWithMembers("a", 1, level=0)
+        c = _OpaqueWithMembers("a", 1, level=1)
+        self.assertEqual(pickler.dumps(a), pickler.dumps(b))
+        self.assertNotEqual(pickler.dumps(a), pickler.dumps(c))
+
+    def test_opaque_object_cache_key_bypasses_for_unevaluable_members(self):
+        # A USE_REAL method that takes a parameter, and a member that returns a
+        # non-primitive, cannot be captured in the key: the cache is bypassed
+        # instead of falling back to the address-bearing accessor probes.
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        for cls in (_OpaqueWithArgs, _OpaqueWithNonPrimitive):
+            self.addCleanup(FxGraphCachePickler._pickleable_type_cache.pop, cls, None)
+            with self.subTest(cls=cls.__name__):
+                self.assertIsNone(_get_stable_obj_key(cls()))
+                with self.assertRaisesRegex(
+                    BypassFxGraphCache, "Cannot produce stable cache key"
+                ):
+                    FxGraphCachePickler(gm).dumps(cls())
+
+    def test_unpicklable_enum_cache_key(self):
+        class Choice(enum.Enum):
+            FIRST = 1
+            SECOND = 2
+
+            def __reduce_ex__(self, protocol):
+                raise TypeError("cannot pickle")
+
+        self.addCleanup(FxGraphCachePickler._pickleable_type_cache.pop, Choice, None)
+        pickler = FxGraphCachePickler(torch.fx.GraphModule({}, torch.fx.Graph()))
+        self.assertNotEqual(pickler.dumps(Choice.FIRST), pickler.dumps(Choice.SECOND))
+
+    def test_opaque_object_cache_key_includes_guard_values(self):
+        obj = _OpaqueWithMembers("a", 1)
+        info = torch._library.opaque_object.get_opaque_obj_info(type(obj))
+        if info is None:
+            self.fail("Expected a registered opaque type")
+        # Only the guard sees the tag. No USE_REAL member can distinguish it.
+        with (
+            mock.patch.object(info, "members", {}),
+            mock.patch.object(info, "guard_fn", lambda x: [x.tag]),
+        ):
+            key = _get_stable_obj_key(obj)
+            self.assertIsNotNone(key)
+            self.assertEqual(key, _get_stable_obj_key(_OpaqueWithMembers("a", 1)))
+            self.assertNotEqual(key, _get_stable_obj_key(_OpaqueWithMembers("b", 1)))
+
+    def test_opaque_object_cache_key_bypasses_uncaptured_state(self):
+        opaque = torch._library.opaque_object
+        obj = _OpaqueWithMembers("a", 1)
+        info = opaque.get_opaque_obj_info(type(obj))
+        if info is None:
+            self.fail("Expected a registered opaque type")
+        with mock.patch.object(info, "members", {}):
+            self.assertIsNotNone(_get_stable_obj_key(obj))
+            for method in ("__eq__", "__ne__"):
+                with self.subTest(method=method), mock.patch.object(type(obj), method):
+                    self.assertIsNone(_get_stable_obj_key(obj))
+            with mock.patch.object(info, "opaque_typ", "constant"):
+                self.assertIsNone(_get_stable_obj_key(obj))
+            for guards in ([object()], [float("nan")], None):
+                with mock.patch.object(info, "guard_fn", return_value=guards):
+                    self.assertIsNone(_get_stable_obj_key(obj))
+            with mock.patch.object(info, "guard_fn", side_effect=RuntimeError):
+                self.assertIsNone(_get_stable_obj_key(obj))
+        with mock.patch.dict(info.members, {"tag": opaque.MemberType.INLINED}):
+            self.assertIsNone(_get_stable_obj_key(obj))
+
+    def test_opaque_object_cache_key_bypasses_primitive_subclasses(self):
+        class CustomInt(int):
+            def __repr__(self):
+                return "same"
+
+        self.assertIsNone(_get_stable_obj_key(_OpaqueWithMembers("a", CustomInt(1))))
+
+    @unittest.skipUnless(torch.distributed.is_available(), "requires distributed")
+    def test_opaque_object_cache_key_bypasses_optional_pybind_argument(self):
+        from torch.distributed.tensor.placement_types import Shard
+
+        # is_shard(dim=None) succeeds without arguments, but passing a dim
+        # can change its result.
+        with mock.patch.object(_OpaqueWithArgs, "merge", Shard(0).is_shard):
+            self.assertIsNone(_get_stable_obj_key(_OpaqueWithArgs()))
+
 
 class TestCudaCompileCommand(TestCase):
     def setUp(self):
@@ -5125,6 +6201,7 @@ class TestCudaCompileCommand(TestCase):
                 ["/usr/lib/x86_64-linux-gnu"],
             )
 
+    @unittest.skipIf(IS_WINDOWS, "LD_LIBRARY_PATH and libcuda.so.1 are Linux-only")
     def test_cuda_driver_lib_dirs_from_ld_library_path(self):
         with tempfile.TemporaryDirectory() as cuda_dir:
             open(os.path.join(cuda_dir, "libcuda.so.1"), "w").close()
@@ -5181,6 +6258,10 @@ class TestCudaCompileCommand(TestCase):
         self.assertIn("-lcudart", flags)
 
     @requires_cuda_and_triton
+    @unittest.skipIf(
+        IS_WINDOWS,
+        "CUTLASS nvcc compile command (_cuda_lib_options) only supports Linux",
+    )
     def test_cuda_compile_command(self):
         cmd_no_extra_args: str = cuda_compile_command(
             ["abc.cu", "def.cu"], "output", "so"
@@ -5302,6 +6383,108 @@ class TestAutotuneCache(TestCase):
         _, cache_info = artifacts
         self.assertEqual(cache_info.autotune_artifacts, [expected_artifact_key])
 
+    def test_unpickled_autotune_cache_saves_to_local_cache_dir(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+
+        class ConfigStub:
+            kwargs = {"XBLOCK": 128}
+            num_warps = 4
+            num_stages = 1
+
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "autotune_remote_cache": False,
+            "is_fbcode": False,
+        }
+        # Pickled on a host whose cache dir does not exist on this one.
+        with tempfile.TemporaryDirectory() as other_cache_dir:
+            autotune_cache = AutotuneCache.create(
+                inductor_meta,
+                os.path.join(other_cache_dir, "aa", "kernel.py"),
+                "configs_hash",
+            )
+            payload = pickle.dumps(autotune_cache)
+
+        autotune_cache = pickle.loads(payload)
+        autotune_cache.save(ConfigStub(), time_taken_ns=1_000_000)
+
+        _, local_key = autotune_cache.local_cache
+        self.assertEqual(os.path.dirname(local_key), os.path.join(cache_dir(), "aa"))
+        self.assertTrue(os.path.isfile(local_key))
+        self.assertFalse(os.path.exists(other_cache_dir))
+
+    def _failing_remote_cache(self):
+        from torch._inductor.remote_cache import (
+            RemoteCache,
+            RemoteCacheBackend,
+            RemoteCacheJsonSerde,
+        )
+
+        class FailingBackend(RemoteCacheBackend[bytes]):
+            def _get(self, key):
+                raise RuntimeError("remote cache unavailable")
+
+            def _put(self, key, data):
+                raise RuntimeError("remote cache unavailable")
+
+        return RemoteCache(FailingBackend(), RemoteCacheJsonSerde())
+
+    def test_remote_read_failure_degrades_to_miss(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+
+        cache = AutotuneCache(
+            "test_hash", remote_cache=(self._failing_remote_cache(), "test_key")
+        )
+        with self.assertLogs(
+            "torch._inductor.runtime.autotune_cache", level="WARNING"
+        ) as logs:
+            self.assertIsNone(cache._read())
+        [record] = logs.records
+        self.assertIsNone(record.exc_info)
+        self.assertIn("RuntimeError: remote cache unavailable", record.getMessage())
+
+    def test_remote_write_failure_is_harmless(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+
+        class ConfigStub:
+            kwargs = {"BLOCK_M": 16, "BLOCK_N": 16}
+            num_warps = 4
+            num_stages = 3
+
+        cache = AutotuneCache(
+            "test_hash", remote_cache=(self._failing_remote_cache(), "test_key")
+        )
+        with self.assertLogs(
+            "torch._inductor.runtime.autotune_cache", level="WARNING"
+        ) as logs:
+            cache.save(ConfigStub(), time_taken_ns=1_000_000)
+        [record] = logs.records
+        self.assertIsNone(record.exc_info)
+        self.assertIn("RuntimeError: remote cache unavailable", record.getMessage())
+
+    def test_bundled_read_failure_degrades_to_miss(self):
+        from torch._inductor.runtime.autotune_cache import _AutotuneCacheBundlerImpl
+
+        bundler = _AutotuneCacheBundlerImpl("test_key", self._failing_remote_cache())
+        with self.assertLogs(
+            "torch._inductor.runtime.autotune_cache", level="WARNING"
+        ) as logs:
+            self.assertFalse(bundler._load_cache())
+        [record] = logs.records
+        self.assertIsNotNone(record.exc_info)
+
+    def test_bundled_write_failure_is_harmless(self):
+        from torch._inductor.runtime.autotune_cache import _AutotuneCacheBundlerImpl
+
+        bundler = _AutotuneCacheBundlerImpl("test_key", self._failing_remote_cache())
+        bundler.put("entry.best_config", {"BLOCK_M": 64})
+        with self.assertLogs(
+            "torch._inductor.runtime.autotune_cache", level="WARNING"
+        ) as logs:
+            bundler.end_compile()
+        [record] = logs.records
+        self.assertIsNotNone(record.exc_info)
+
     @config.patch({"bundled_autotune_remote_cache": True})
     def test_autotune_cache_bundler_is_compile_context_scoped(self):
         from torch._guards import compile_context, CompileContext
@@ -5357,6 +6540,77 @@ class TestAutotuneCache(TestCase):
         self.assertEqual(len(cache2.puts), 1)
         self.assertEqual(cache2.puts[0][1], {"entry2.best_config": {"ctx": 2}})
 
+    @requires_triton()
+    def test_read_best_keeps_bundled_entry_intact(self):
+        from triton import Config
+
+        from torch._guards import compile_context, CompileContext
+        from torch._inductor.remote_cache import (
+            RemoteCache,
+            RemoteCacheBackend,
+            RemoteCacheJsonSerde,
+        )
+        from torch._inductor.runtime.autotune_cache import (
+            AutotuneCache,
+            AutotuneCacheBundler,
+        )
+
+        entry = {
+            "XBLOCK": 64,
+            "num_warps": 4,
+            "num_stages": 1,
+            "configs_hash": "test_hash",
+        }
+
+        class LocalBackend(RemoteCacheBackend[bytes]):
+            def _get(self, key):
+                return json.dumps(entry).encode()
+
+            def _put(self, key, data):
+                pass
+
+        class FakeBundledCache:
+            def __init__(self):
+                self.puts = []
+
+            def get(self, key):
+                return None
+
+            def put(self, key, data):
+                self.puts.append((key, data))
+
+        bundled_cache = FakeBundledCache()
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "backend_hash": "backend",
+            "bundled_autotune_remote_cache": True,
+            "is_fbcode": False,
+        }
+        cache = AutotuneCache(
+            "test_hash",
+            local_cache=(
+                RemoteCache(LocalBackend(), RemoteCacheJsonSerde()),
+                "/tmp/cache/aa/entry.best_config",
+            ),
+        )
+        with (
+            mock.patch(
+                "torch._inductor.runtime.autotune_cache.create_cache",
+                return_value=bundled_cache,
+            ),
+            compile_context(CompileContext(None)),
+        ):
+            AutotuneCacheBundler.begin_compile(inductor_meta, code_hash="code")
+            best = cache.read_best(
+                inductor_meta, [Config({"XBLOCK": 64}, num_warps=4, num_stages=1)]
+            )
+            AutotuneCacheBundler.end_compile()
+
+        self.assertIsNotNone(best)
+        self.assertEqual(best.kwargs, {"XBLOCK": 64})
+        self.assertEqual(len(bundled_cache.puts), 1)
+        self.assertEqual(list(bundled_cache.puts[0][1].values()), [entry])
+
     @config.patch({"bundled_autotune_remote_cache": True})
     def test_autotune_cache_bundler_runs_in_saved_compile_context(self):
         from torch._guards import compile_context, CompileContext
@@ -5408,7 +6662,11 @@ class TestAutotuneCache(TestCase):
         self.assertIsNone(graph._compile_context)
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
+    @skipIfWindowsXPU(msg="https://github.com/intel/torch-xpu-ops/issues/6167")
     @config.patch({"use_static_triton_launcher": True})
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -5457,7 +6715,10 @@ class TestAutotuneCache(TestCase):
             self.assertRegex(k, r"triton:[0-9a-f]{64}::[0-9a-f]{64}:c[0-9]+")
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"autotune_local_cache": False})
@@ -5498,7 +6759,10 @@ class TestAutotuneCache(TestCase):
             self.assertRegex(k, r"triton:[0-9a-f]{64}::[0-9a-f]{64}:c[0-9]+")
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"autotune_local_cache": True})
@@ -5551,7 +6815,9 @@ class TestAutotuneCache(TestCase):
 
         # Check that the cache entries seem reasonable
         for k in global_stats.autotune_local.cache:
-            self.assertRegex(k, r"tmp[^/]*/([^/]{2})/[^/]{64}\.best_config")
+            self.assertRegex(
+                normalize_path_separator(k), r"tmp[^/]*/([^/]{2})/[^/]{64}\.best_config"
+            )
         for k in global_stats.bundled_autotune.cache:
             self.assertRegex(k, r"pt2:bundled-autotune-v1::[0-9a-z]{64}:c[0-9]+")
         for k in global_stats.triton.cache:
@@ -5559,7 +6825,10 @@ class TestAutotuneCache(TestCase):
 
     @requires_triton()
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": False})
     @config.patch({"bundled_autotune_remote_cache": False})
@@ -5623,7 +6892,10 @@ class TestAutotuneCache(TestCase):
 
 class TestRemoteAOTAutogradCache(TestCase):
     @requires_gpu()
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": True})
     @torch._functorch.config.patch({"enable_autograd_cache": False})
@@ -5662,7 +6934,10 @@ class TestRemoteAOTAutogradCache(TestCase):
             self.assertRegex(k, r"pt2:fx-graph-v1::[0-9a-z]{52}:c[0-9]+")
 
     @requires_gpu_and_triton
-    @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @unittest.skipIf(
+        not HAS_XPU_AND_TRITON and not PLATFORM_SUPPORTS_INDUCTOR_GPU_CODEGEN,
+        "Requires SM80+",
+    )
     @config.patch({"fx_graph_cache": False})
     @config.patch({"fx_graph_remote_cache": True})
     @torch._functorch.config.patch({"enable_autograd_cache": False})
@@ -5733,6 +7008,23 @@ class TestUtils(TestCase):
 
         self.assertEqual(res1, res2)
         self.assertNotEqual(cache_dir1, cache_dir2)
+
+    def test_skip_in_setup_exits_fresh_cache(self):
+        # A fresh_cache() leaked by a skip in setUp exits whenever the garbage
+        # collector finalizes it, which can deadlock on locks clear_caches() takes.
+        class SkipsInSetUp(TestCase):
+            def setUp(self):
+                super().setUp()
+                self.skipTest("skip after entering fresh_cache()")
+
+            def test_nothing(self):
+                pass
+
+        prior = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+        result = unittest.TestResult()
+        SkipsInSetUp("test_nothing").run(result)
+        self.assertEqual(len(result.skipped), 1)
+        self.assertEqual(os.environ.get("TORCHINDUCTOR_CACHE_DIR"), prior)
 
     # This combination of settings exposed a bug where we cleared the
     # PyCodeCache disk artifacts while they were still needed:
@@ -5819,6 +7111,31 @@ class TestCppCodeCacheKey(TestCase):
                 with fresh_cache(), self._torch_root(root), scope():
                     keys.append(self._key())
             self.assertNotEqual(keys[0], keys[1])
+
+    def test_key_tracks_link_flags_of_a_split_build(self):
+        # With optimized code, cpp.extra_ldflags reach only the separate link.
+        from torch.compiler import _runtime_cache
+
+        for scope in (nullcontext, _runtime_cache.capture_scope):
+            keys = set()
+            for flags in ([], ["-Wl,--defsym,a=1"], ["-Wl,--defsym,a=2"]):
+                with (
+                    fresh_cache(),
+                    scope(),
+                    config.patch({"cpp.extra_ldflags": flags}),
+                ):
+                    CppCodeCache.load_async(
+                        self.CODE,
+                        optimized_code="// optimized\n",
+                        needs_vec_isa=False,
+                        kernel_needs_vec_isa=False,
+                    )
+                    if scope is nullcontext:
+                        (key,) = CppCodeCache.cache
+                    else:
+                        (key,) = _runtime_cache._capture.cpp_kernels
+                    keys.add(key)
+            self.assertEqual(len(keys), 3)
 
     def test_frozen_key_tracks_torch_build(self):
         from torch.compiler._runtime_cache import capture_scope
@@ -6070,7 +7387,7 @@ class TestVecISACheckBuild(TestCase):
 
         env = cpu_vec_isa.VecISA._build_probe_env()
 
-        torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        torch_lib = os.path.join(get_file_path("torch"), "lib")
         value = env.get("LD_LIBRARY_PATH", "")
         self.assertEqual(
             value.split(os.pathsep)[0],
@@ -6092,7 +7409,7 @@ class TestVecISACheckBuild(TestCase):
         compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if compiler is None:
             raise unittest.SkipTest("no C compiler available")
-        torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        torch_lib = os.path.join(get_file_path("torch"), "lib")
         if not os.path.isfile(os.path.join(torch_lib, "libc10.so")):
             raise unittest.SkipTest("libc10.so not found in torch lib dir")
 
@@ -6642,6 +7959,97 @@ class TestAutotuneCacheExtraOptions(TestCase):
         mock_local_backend.put.assert_called_once()
         saved_data = mock_local_backend.put.call_args[0][1]
         self.assertNotIn("extra_options", saved_data)
+
+
+@instantiate_parametrized_tests
+class TestAutotuneCacheClusterShape(TestCase):
+    @staticmethod
+    def _configs():
+        from triton import Config
+
+        # Set as an attribute, so the code that only reads ctas_per_cga runs with
+        # any Triton; rebuilding a Config with it needs a Triton that has it. A
+        # list, as users write it, which triton.Config keeps as given.
+        plain = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
+        clustered = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
+        clustered.ctas_per_cga = [2, 1, 1]
+        return [plain, clustered]
+
+    @staticmethod
+    def _cache(configs, directory, coordinate_descent_tuning=False):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+        from torch._inductor.runtime.triton_heuristics import hash_configs
+
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "autotune_remote_cache": False,
+            "is_fbcode": False,
+            "coordinate_descent_tuning": coordinate_descent_tuning,
+        }
+        filename = os.path.join(directory, "kernel.py")
+        cache = AutotuneCache.create(inductor_meta, filename, hash_configs(configs))
+        return cache, inductor_meta
+
+    @requires_triton()
+    @parametrize("winner", [0, 1])
+    def test_cache_hit_matches_ctas_per_cga(self, winner):
+        configs = self._configs()
+        with tempfile.TemporaryDirectory() as directory:
+            cache, inductor_meta = self._cache(configs, directory)
+            self.assertIsNotNone(cache)
+            cache.save(configs[winner], time_taken_ns=1000)
+            result = cache.read_best(inductor_meta, configs)
+        self.assertIs(result, configs[winner])
+
+    @requires_triton()
+    def test_cache_saves_ctas_per_cga_only_when_set(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+
+        saved = []
+        for cfg in self._configs():
+            cache = AutotuneCache.__new__(AutotuneCache)
+            cache.configs_hash = "test_hash"
+            backend = mock.MagicMock()
+            cache.local_cache = (backend, "test_key")
+            cache.remote_cache = None
+            with mock.patch(
+                "torch._inductor.runtime.autotune_cache.AutotuneCacheBundler"
+            ):
+                cache.save(cfg, time_taken_ns=1000)
+            saved.append(backend.put.call_args[0][1])
+        self.assertNotIn("ctas_per_cga", saved[0])
+        self.assertEqual(saved[1]["ctas_per_cga"], [2, 1, 1])
+
+    @requires_triton()
+    def test_coordesc_cache_hit_keeps_ctas_per_cga(self):
+        from torch._inductor.runtime.triton_compat import _triton_config_has
+
+        if not _triton_config_has("ctas_per_cga"):
+            raise unittest.SkipTest("triton.Config has no ctas_per_cga")
+        configs = self._configs()
+        with tempfile.TemporaryDirectory() as directory:
+            cache, inductor_meta = self._cache(configs, directory, True)
+            self.assertIsNotNone(cache)
+            cache.save(configs[1], time_taken_ns=1000, found_by_coordesc=True)
+            result = cache.read_best(inductor_meta, configs)
+        self.assertIsInstance(result.ctas_per_cga, tuple)
+        self.assertEqual(result.ctas_per_cga, (2, 1, 1))
+
+    @requires_triton()
+    def test_configs_differing_in_ctas_per_cga_or_maxnreg_stay_distinct(self):
+        from triton import Config
+
+        from torch._inductor.runtime.triton_heuristics import (
+            hash_configs,
+            unique_configs,
+        )
+
+        plain, clustered = self._configs()
+        capped = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
+        capped.maxnreg = 64
+        configs = [plain, clustered, capped]
+        self.assertEqual(unique_configs(configs), configs)
+        self.assertEqual(len({hash_configs([cfg]) for cfg in configs}), 3)
 
 
 if __name__ == "__main__":

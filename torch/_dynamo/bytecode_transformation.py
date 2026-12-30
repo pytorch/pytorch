@@ -25,6 +25,8 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, cast, Optional, TYPE_CHECKING
 
+from torch._C._dynamo.eval_frame import py_opcode_caches
+
 from . import config
 from .bytecode_analysis import (
     get_indexof,
@@ -67,7 +69,8 @@ class InstructionExnTabEntry:
         )
 
 
-@dataclasses.dataclass(slots=True)
+# eq=False keeps the default __eq__ and __hash__, which compare by identity.
+@dataclasses.dataclass(slots=True, eq=False)
 class Instruction:
     """A mutable version of dis.Instruction"""
 
@@ -84,12 +87,6 @@ class Instruction:
     target: Optional["Instruction"] = None
     exn_tab_entry: InstructionExnTabEntry | None = None
     argrepr: str | None = None
-
-    def __hash__(self) -> int:
-        return id(self)
-
-    def __eq__(self, other: object) -> bool:
-        return id(self) == id(other)
 
     def short_inst_repr(self) -> str:
         return f"Instruction(opname={self.opname}, offset={self.offset})"
@@ -563,6 +560,37 @@ def encode_varint(n: int) -> list[int]:
     return b
 
 
+# Consecutive functions generated after graph breaks have mostly the same locations.
+@functools.lru_cache(maxsize=4096)
+def _encode_location(
+    positions: dis.Positions | None, line_delta: int, size: int
+) -> tuple[int, ...]:
+    if not (0 < size <= 8):
+        raise AssertionError(f"size must be in range (0, 8], got {size}")
+    # encode signed int
+    varints = [((-line_delta) << 1) | 1 if line_delta < 0 else line_delta << 1]
+    # first byte - use 13 (no column info) is positions is
+    # malformed, otherwise use 14 (long form)
+    if (
+        positions
+        and positions.lineno is not None
+        and positions.end_lineno is not None
+        and positions.col_offset is not None
+        and positions.end_col_offset is not None
+    ):
+        first = 0b1_1110_000 + size - 1
+        # for whatever reason, column offset needs `+ 1`
+        # https://github.com/python/cpython/blob/1931c2a438c50e6250725c84dff94fc760b9b951/Python/compile.c#L7603
+        varints += [
+            positions.end_lineno - positions.lineno,
+            positions.col_offset + 1,
+            positions.end_col_offset + 1,
+        ]
+    else:
+        first = 0b1_1101_000 + size - 1
+    return (first, *(b for n in varints for b in encode_varint(n)))
+
+
 def linetable_311_writer(
     first_lineno: int,
 ) -> tuple[list[int], Callable[[dis.Positions | None, int], None]]:
@@ -571,55 +599,21 @@ def linetable_311_writer(
     See https://github.com/python/cpython/blob/3.11/Objects/locations.md
     This is the internal format of the line number table for Python 3.11
     """
-    linetable = []
+    linetable: list[int] = []
     lineno = first_lineno
 
     def update(positions: dis.Positions | None, inst_size: int) -> None:
         nonlocal lineno
         lineno_new = positions.lineno if positions else None
-
-        def _update(delta: int, size: int) -> None:
-            if not (0 < size <= 8):
-                raise AssertionError(f"size must be in range (0, 8], got {size}")
-            # first byte - use 13 (no column info) is positions is
-            # malformed, otherwise use 14 (long form)
-            other_varints: tuple[int, ...] = ()
-            if (
-                positions
-                and positions.lineno is not None
-                and positions.end_lineno is not None
-                and positions.col_offset is not None
-                and positions.end_col_offset is not None
-            ):
-                linetable.append(0b1_1110_000 + size - 1)
-                # for whatever reason, column offset needs `+ 1`
-                # https://github.com/python/cpython/blob/1931c2a438c50e6250725c84dff94fc760b9b951/Python/compile.c#L7603
-                other_varints = (
-                    positions.end_lineno - positions.lineno,
-                    positions.col_offset + 1,
-                    positions.end_col_offset + 1,
-                )
-            else:
-                linetable.append(0b1_1101_000 + size - 1)
-            # encode signed int
-            if delta < 0:
-                delta = ((-delta) << 1) | 1
-            else:
-                delta <<= 1
-            # encode unsigned int
-            linetable.extend(encode_varint(delta))
-            for n in other_varints:
-                linetable.extend(encode_varint(n))
-
         if lineno_new is None:
             lineno_delta = 0
         else:
             lineno_delta = lineno_new - lineno
             lineno = lineno_new
         while inst_size > 8:
-            _update(lineno_delta, 8)
+            linetable.extend(_encode_location(positions, lineno_delta, 8))
             inst_size -= 8
-        _update(lineno_delta, inst_size)
+        linetable.extend(_encode_location(positions, lineno_delta, inst_size))
 
     return linetable, update
 
@@ -909,6 +903,83 @@ def virtualize_exception_table(
                 inst.exn_tab_entry = copy.copy(inst_entry)
     except StopIteration:
         pass
+
+
+# Opcodes, other than conditional jumps, that CPython may leave without an
+# exception table entry even though they sit inside a protected region, so
+# being uncovered does not mean the region was exited. Used for two decisions:
+# InstructionTranslatorBase.update_block_stack does not pop the block stack at
+# them, and restore_conditional_jump_exception_entries allows them in the gaps
+# whose conditional jumps it covers. Adding an opcode here affects both.
+UNCOVERED_IN_BLOCK_OPNAMES = frozenset({"NOP", "NOT_TAKEN", "JUMP_BACKWARD"})
+
+_RESTORABLE_JUMP_OPNAMES = frozenset(
+    {
+        "POP_JUMP_IF_TRUE",
+        "POP_JUMP_IF_FALSE",
+        "POP_JUMP_IF_NONE",
+        "POP_JUMP_IF_NOT_NONE",
+    }
+)
+_RESTORABLE_GAP_OPNAMES = _RESTORABLE_JUMP_OPNAMES | UNCOVERED_IN_BLOCK_OPNAMES
+
+
+def restore_conditional_jump_exception_entries(
+    instructions: list[Instruction],
+) -> None:
+    """
+    Python 3.13+ can emit a conditional jump with no exception table entry even
+    when the instructions around it are covered by the same entry (seen with
+    comprehension filters inside a `with` block). Dynamo's block stack tracking
+    treats an uncovered instruction as leaving the block. With one block on
+    the stack, it drops the live `with` and resumes after a graph break
+    without re-entering it; with nested blocks, update_block_stack raises an
+    AssertionError instead.
+
+    For each run of uncovered instructions that contains only conditional
+    jumps and UNCOVERED_IN_BLOCK_OPNAMES, and whose covered neighbors share a
+    handler target, depth, and lasti, give each conditional jump a singleton
+    entry for that handler. Must run before remove_jump_if_none, whose
+    LOAD_CONST/IS_OP/POP_JUMP_IF_TRUE replacement inherits the entry.
+
+    The entries are written into the emitted exception table by
+    compute_exception_table. Without instrumentation, none of the newly covered
+    jumps can raise: on 3.13+ POP_JUMP_IF_TRUE/FALSE consume an
+    exact bool, and the None tests and their lowering only compare identity.
+    JUMP_BACKWARD may appear in the run but stays uncovered: it can raise via
+    the eval breaker, and a `continue` in a `try` body really leaves the block.
+
+    The entries also change how Dynamo traces these jumps. Dynamo treats
+    TO_BOOL as a no-op and evaluates truthiness, including a user `__bool__`,
+    at the POP_JUMP_IF_* itself. With an entry on the jump, an exception raised
+    there is routed to the handler by exception_handler, and a graph break at
+    the jump goes through the same path as at its covered neighbors (e.g.
+    should_compile_partial_graph returns False when the handler is not the
+    innermost `with` block's). This is intended: it matches CPython, where the
+    covered TO_BOOL is what raises.
+    """
+    previous: InstructionExnTabEntry | None = None
+    gap: list[Instruction] = []
+    for inst in instructions:
+        entry = inst.exn_tab_entry
+        if entry is None:
+            gap.append(inst)
+            continue
+        if (
+            gap
+            and previous is not None
+            and previous.target is entry.target
+            and previous.depth == entry.depth
+            and previous.lasti == entry.lasti
+            and all(item.opname in _RESTORABLE_GAP_OPNAMES for item in gap)
+        ):
+            for item in gap:
+                if item.opname in _RESTORABLE_JUMP_OPNAMES:
+                    item.exn_tab_entry = InstructionExnTabEntry(
+                        item, item, entry.target, entry.depth, entry.lasti
+                    )
+        previous = entry
+        gap.clear()
 
 
 def compute_exception_table(
@@ -1309,30 +1380,37 @@ def explicit_super(code: types.CodeType, instructions: list[Instruction]) -> Non
 
 
 def fix_extended_args(instructions: list[Instruction]) -> int:
-    """Fill in correct argvals for EXTENDED_ARG ops"""
+    """Update EXTENDED_ARG prefixes and return the number added.
+
+    Reuse existing prefixes in place and never remove them.
+    A return value of zero means the existing offsets remain valid.
+    """
     output: list[Instruction] = []
 
-    def maybe_pop_n(n: int) -> None:
-        for _ in range(n):
-            if output and output[-1].opcode == dis.EXTENDED_ARG:
-                output.pop()
+    def set_extended_args(*args: int) -> None:
+        # Reuse existing prefixes so they keep their offsets on the final pass.
+        start = len(output)
+        for _ in args:
+            if start == 0 or output[start - 1].opcode != dis.EXTENDED_ARG:
+                break
+            start -= 1
+
+        for i, arg in enumerate(args, start):
+            if i < len(output):
+                output[i].arg = arg
+            else:
+                output.append(create_instruction("EXTENDED_ARG", arg=arg))
 
     for inst in instructions:
         if inst.opcode == dis.EXTENDED_ARG:
             # Leave this instruction alone for now so we never shrink code
             inst.arg = 0
         elif inst.arg and inst.arg > 0xFFFFFF:
-            maybe_pop_n(3)
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 24))
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 16))
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 8))
+            set_extended_args(inst.arg >> 24, inst.arg >> 16, inst.arg >> 8)
         elif inst.arg and inst.arg > 0xFFFF:
-            maybe_pop_n(2)
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 16))
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 8))
+            set_extended_args(inst.arg >> 16, inst.arg >> 8)
         elif inst.arg and inst.arg > 0xFF:
-            maybe_pop_n(1)
-            output.append(create_instruction("EXTENDED_ARG", arg=inst.arg >> 8))
+            set_extended_args(inst.arg >> 8)
         output.append(inst)
 
     added = len(output) - len(instructions)
@@ -1345,10 +1423,12 @@ def fix_extended_args(instructions: list[Instruction]) -> int:
     return added
 
 
-def instruction_size(inst: Instruction) -> int:
-    import torch
+# Bytes taken by an instruction and its inline cache entries, by opcode.
+_INSTRUCTION_SIZES = [2 * (n + 1) for n in py_opcode_caches]
 
-    return 2 * (torch._C._dynamo.eval_frame.py_opcode_caches[inst.opcode] + 1)
+
+def instruction_size(inst: Instruction) -> int:
+    return _INSTRUCTION_SIZES[inst.opcode]
 
 
 def check_offsets(instructions: Sequence[Instruction]) -> None:
@@ -1736,6 +1816,8 @@ def _cached_cleaned_instructions(
     if not safe:
         if sys.version_info < (3, 12):
             explicit_super(code, instructions)
+        if sys.version_info >= (3, 13):
+            restore_conditional_jump_exception_entries(instructions)
         remove_jump_if_none(instructions)
         if sys.version_info >= (3, 12):
             remove_binary_store_slice(instructions)

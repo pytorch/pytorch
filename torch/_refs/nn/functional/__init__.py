@@ -327,17 +327,15 @@ def channel_shuffle(input: TensorLikeType, groups: int) -> TensorLikeType:
     cg = c // groups
     dhw = input.shape[2:]
 
-    if input.numel() == 0 or (
-        device_hint(input) == "cuda" and (groups == 1 or groups == c)
-    ):
+    if input.numel() == 0:
         return input.view(input.shape)
 
-    return (
-        input.reshape(n, groups, cg, *dhw)
-        .transpose(1, 2)
-        .reshape(input.shape)
-        .contiguous()
-    )
+    out = input.reshape(n, groups, cg, *dhw).transpose(1, 2).reshape(input.shape)
+    if device_hint(input) == "cpu":
+        # channel_shuffle_cpu preserves suggest_memory_format and allocates fresh storage,
+        # whereas non-CPU backends dispatch to math_channel_shuffle (contiguous).
+        return out.clone(memory_format=utils.suggest_memory_format(input))
+    return out.contiguous()
 
 
 def group_norm(
@@ -623,6 +621,7 @@ def l1_loss(
     size_average: bool | None = None,
     reduce: bool | None = None,
     reduction: str = "mean",
+    weight: TensorLikeType | None = None,
 ) -> TensorLikeType:
     """
     Reference implementation of torch.nn.functional.l1_loss
@@ -634,6 +633,17 @@ def l1_loss(
         reduction = _get_string_reduction_arg(size_average=size_average, reduce=reduce)
     _check_reduction_value(reduction)
     loss = torch.abs(input - target)
+    if weight is not None:
+        torch._check(
+            weight.shape == input.shape,
+            lambda: "Weights and input must have the same size.",
+        )
+        weighted_loss = loss * weight
+        if reduction == "sum":
+            return torch.sum(weighted_loss)
+        elif reduction == "mean":
+            return torch.sum(weighted_loss) / torch.sum(weight)
+        return weighted_loss
     return _apply_loss_reduction(loss, reduction)
 
 

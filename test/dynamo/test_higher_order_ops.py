@@ -5,7 +5,6 @@ import pprint
 import re
 import unittest
 import warnings
-from copy import deepcopy
 
 import functorch.experimental.control_flow as control_flow
 import torch
@@ -16,6 +15,7 @@ import torch.nn as nn
 import torch.utils._pytree as pytree
 import torch.utils.checkpoint
 from torch._dynamo.backends.common import aot_autograd
+from torch._dynamo.exc import Unsupported
 from torch._dynamo.testing import (
     check_dynamic_shape_capture,
     CompileCounter,
@@ -29,20 +29,14 @@ from torch._functorch.apis import _DYNAMO_WRAPPER_ATTRS
 from torch._higher_order_ops.hints_wrap import hints_wrapper
 from torch._higher_order_ops.strict_mode import strict_mode
 from torch._higher_order_ops.wrap import wrap
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    ops,
-)
 from torch.testing._internal.common_utils import (
     IS_LINUX,
     munge_exc,
-    parametrize,
     skipIfXpu,
     TEST_WITH_SLOW,
     TEST_WITH_TORCHDYNAMO,
     xfailIfTorchDynamo,
 )
-from torch.testing._internal.hop_db import hop_db
 from torch.testing._internal.inductor_utils import GPU_TYPE
 from torch.testing._internal.logging_utils import LoggingTestCase, make_logging_test
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
@@ -1493,6 +1487,68 @@ class GraphModule(torch.nn.Module):
 
         x = torch.zeros([])
         self._assert_wrap_fallback(f, (x,))
+
+    def test_side_effect_set_new_attr_outer_obj_in_checkpoint(self):
+        # Snapshot-reading a missing attribute on an outer-scope object fails,
+        # so Dynamo can't defer validation and falls back to reporting an unsafe
+        # side effect.
+        obj = Obj()
+
+        def f(x):
+            def g(x):
+                obj.val = 1
+                return x.sin()
+
+            return torch.utils.checkpoint.checkpoint(g, x, use_reentrant=False).cos()
+
+        x = torch.randn(4, requires_grad=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "HOP: Unsafe side effect"
+        ):
+            torch.compile(f, backend="eager", fullgraph=True)(x)
+
+        # Without fullgraph, checkpoint breaks the graph and the trailing cos()
+        # still compiles.
+        torch._dynamo.reset()
+        cnt = CompileCounter()
+        out = torch.compile(f, backend=cnt)(x)
+        self.assertEqual(out, x.sin().cos())
+        self.assertEqual(obj.val, 1)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.op_count, 1)
+
+    def test_side_effect_set_attr_outer_obj_getattr_raises_in_checkpoint(self):
+        # Dynamo reads the old value before the store, but Python's setattr
+        # doesn't, so the KeyError from that read must not reach `except KeyError`.
+        class RaisesKeyError:
+            def __getattr__(self, name):
+                raise KeyError(name)
+
+        obj = RaisesKeyError()
+
+        def f(x):
+            def g(x):
+                try:
+                    obj.val = 1
+                except KeyError:
+                    return x * 100.0
+                return x.sin()
+
+            return torch.utils.checkpoint.checkpoint(g, x, use_reentrant=False).cos()
+
+        x = torch.randn(4, requires_grad=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "HOP: Unsafe side effect"
+        ):
+            torch.compile(f, backend="eager", fullgraph=True)(x)
+
+        torch._dynamo.reset()
+        cnt = CompileCounter()
+        out = torch.compile(f, backend=cnt)(x)
+        self.assertEqual(out, x.sin().cos())
+        self.assertEqual(obj.val, 1)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cnt.op_count, 1)
 
     def test_side_effect_set_existing_attr_nonlocal_obj(self):
         def f(x):
@@ -3645,6 +3701,56 @@ class GraphModule(torch.nn.Module):
             )
         self.assertEqual(actual, expected)
 
+    # Cloned into the compiled-autograd suite, which can't trace create_fw_bw_graph
+    @torch._dynamo.compiled_autograd._disable()
+    def test_flex_attention_backward_joint_graph_warns(self):
+        from torch._higher_order_ops.flex_attention import create_fw_bw_graph
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.nn.attention.flex_attention import create_block_mask
+
+        def score_mod(score, b, h, q, k):
+            return score
+
+        block_mask = create_block_mask(
+            lambda b, h, q, k: q >= k, B=1, H=1, Q_LEN=2, KV_LEN=2, device="cpu"
+        )
+        x = torch.randn(1, 1, 2, 4)
+        logsumexp = torch.zeros(1, 1, 2)
+        idx = torch.zeros((), dtype=torch.int)
+        example_vals = (torch.zeros((), requires_grad=True), idx, idx, idx, idx)
+        _, joint_graph = create_fw_bw_graph(score_mod, example_vals, ())
+
+        def backward(x, logsumexp, joint_graph):
+            return torch.ops.higher_order.flex_attention_backward(
+                x,
+                x,
+                x,
+                x,
+                logsumexp,
+                x,
+                None,
+                score_mod,
+                joint_graph,
+                block_mask.as_tuple(),
+                0.5,
+                {},
+                (),
+                (),
+            )
+
+        msg = "graph-breaks on flex_attention_backward with a precomputed joint_graph"
+        compiled = torch.compile(backward, backend="eager")
+        with torch.no_grad():
+            traced = make_fx(lambda x, lse: backward(x, lse, joint_graph))(x, logsumexp)
+            with warnings.catch_warnings():
+                warnings.filterwarnings("error", message=f".*{msg}")
+                expected = compiled(x, logsumexp, None)
+                # make_fx graphs hold pretraced submodules but don't graph-break
+                torch.compile(traced, backend="eager", fullgraph=True)(x, logsumexp)
+            with self.assertWarnsRegex(UserWarning, msg):
+                actual = compiled(x, logsumexp, joint_graph)
+        self.assertEqual(actual, expected)
+
     def test_flex_attention_backward_score_mod_input_mutation_rejected(self):
         from torch._higher_order_ops.flex_attention import (
             flex_attention as flex_attention_hop,
@@ -3723,6 +3829,83 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(x, torch.ones(()))
         self.assertEqual(out, x)
 
+    def test_hops_with_proxied_args(self):
+        hops = torch.ops.higher_order
+        x = torch.tensor([0.25, 0.5, 0.75])
+        rng_state = torch.get_rng_state()
+        bernoulli = torch.ops.aten.bernoulli.default
+
+        def inc_(x):
+            x.add_(1)
+
+        def tracepoint(x):
+            return hops._export_tracepoint(x, kind="module_call_inputs", path="a")
+
+        def with_rng_state(x):
+            return hops.run_with_rng_state(rng_state, bernoulli, x)
+
+        def functionalized(x):
+            return hops.auto_functionalized(inc_op, x=x)
+
+        with torch.library._scoped_library("test_hops_with_proxied_args", "DEF") as lib:
+            lib.define("inc_(Tensor(a!) x) -> ()")
+            lib.impl("inc_", inc_, "CompositeExplicitAutograd")
+            inc_op = torch.ops.test_hops_with_proxied_args.inc_.default
+
+            for fn, hop, expected in (
+                (
+                    tracepoint,
+                    hops._export_tracepoint,
+                    (("placeholder",), {"kind": "module_call_inputs", "path": "a"}),
+                ),
+                (
+                    with_rng_state,
+                    hops.run_with_rng_state,
+                    (("placeholder", bernoulli, "placeholder"), {}),
+                ),
+                (
+                    functionalized,
+                    hops.auto_functionalized,
+                    ((inc_op,), {"x": "placeholder"}),
+                ),
+            ):
+                backend = EagerAndRecordGraphs()
+                out = torch.compile(fn, backend=backend, fullgraph=True)(x)
+                self.assertEqual(out, fn(x))
+                graph = backend.graphs[0].graph
+                (node,) = graph.find_nodes(op="call_function", target=hop)
+                call = pytree.tree_map_only(
+                    torch.fx.Node, lambda n: n.op, (node.args, node.kwargs)
+                )
+                self.assertEqual(call, expected)
+
+    def test_hops_with_proxied_args_torch_function(self):
+        hops = torch.ops.higher_order
+
+        class HandlesHops(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if isinstance(func, torch._ops.HigherOrderOperator):
+                    return "handled"
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        for hop, handled in (
+            (hops.run_with_rng_state, True),
+            (hops.inline_asm_elementwise, True),
+            (hops.auto_functionalized, True),
+            (hops._export_tracepoint, False),
+        ):
+            backend = EagerAndRecordGraphs()
+
+            @torch.compile(backend=backend, fullgraph=True)
+            def fn(x):
+                return hop(x, kind="module_call_inputs", path="a")
+
+            out = fn(torch.ones(3).as_subclass(HandlesHops))
+            self.assertEqual(len(backend.graphs), 0 if handled else 1)
+            if handled:
+                self.assertEqual(out, "handled")
+
     def test_wrap_with_set_grad_enabled_allows_aliasing_and_input_mutation(self):
         from torch._higher_order_ops.wrap import wrap_with_set_grad_enabled
 
@@ -3752,6 +3935,61 @@ class GraphModule(torch.nn.Module):
         out = torch.compile(fn, backend="eager", fullgraph=True)(x)
         self.assertEqual(x, torch.ones(()))
         self.assertEqual(out, x)
+
+    def _check_wrap_in_context_hop(self, hop, constants, non_constant_error):
+        n = len(constants)
+        # Scalars, because with dynamic shapes the sizes would be freevars
+        x = torch.tensor(2.0)
+        captured = torch.ones(())
+
+        def body(x, y):
+            return x * y, x + 1
+
+        def fn(x, y):
+            return hop(*constants, body, x, y)
+
+        backend = EagerAndRecordGraphs()
+        out = torch.compile(fn, backend=backend, fullgraph=True)(x, x + 1)
+        self.assertEqual(out, fn(x, x + 1))
+        (node,) = backend.graphs[0].graph.find_nodes(op="call_function", target=hop)
+        self.assertEqual(node.args[:n], constants)
+        self.assertEqual(
+            [arg.op for arg in node.args[n:]],
+            ["get_attr", "placeholder", "placeholder"],
+        )
+
+        def unexpected_kwargs(x):
+            return hop(*constants, body, x, y=x)
+
+        def non_constant_arg(x):
+            return hop(x, *constants[1:], body, x, x)
+
+        def unexpected_freevars(x):
+            return hop(*constants, lambda x: x + captured, x)
+
+        for bad_fn, error in (
+            (unexpected_kwargs, "unexpected kwargs"),
+            (non_constant_arg, non_constant_error),
+            (unexpected_freevars, "unexpected freevars"),
+        ):
+            with self.assertRaisesRegex(Unsupported, f"{hop.__name__}: {error}"):
+                torch.compile(bad_fn, backend="eager", fullgraph=True)(x)
+
+    def test_wrap_with_set_grad_enabled_args(self):
+        from torch._higher_order_ops.wrap import wrap_with_set_grad_enabled
+
+        self._check_wrap_in_context_hop(
+            wrap_with_set_grad_enabled, (False,), "non-constant grad_enabled"
+        )
+
+    def test_wrap_with_autocast_args(self):
+        from torch._higher_order_ops.wrap import wrap_with_autocast
+
+        self._check_wrap_in_context_hop(
+            wrap_with_autocast,
+            ("cpu", torch.bfloat16, True, None),
+            "expected constant arg",
+        )
 
     @requires_gpu_and_triton
     def test_wrap_inductor_compiled_regions_option(self):
@@ -4245,11 +4483,9 @@ class GraphModule(torch.nn.Module):
 
         _unpack_dual = torch._functorch.predispatch._unpack_dual(view_2, level = 0);  view_2 = None
         getitem_2: "f32[4, 3, 4, 3]" = _unpack_dual[0]
-
-        _unwrap_for_grad_1: "f32[4, 3, 4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_2, 2);  getitem_2 = _unwrap_for_grad_1 = None
-
         getitem_3: "f32[4, 3, 4, 3]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad_1: "f32[4, 3, 4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_2, 2);  getitem_2 = _unwrap_for_grad_1 = None
         _unwrap_for_grad_2: "f32[4, 3, 4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_3, 2);  getitem_3 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -4374,10 +4610,9 @@ class GraphModule(torch.nn.Module):
         _unpack_dual = torch._functorch.predispatch._unpack_dual(view_2, level = 0);  view_2 = None
         getitem_2: "f32[4, 3, 3, 4]" = _unpack_dual[0];  _unpack_dual = None
 
-        _unwrap_for_grad_1: "f32[4, 3, 3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem_2, 2);  _unwrap_for_grad_1 = None
+        zeros_like: "f32[4, 3, 3, 4]" = torch.zeros_like(getitem_2)
 
-        zeros_like: "f32[4, 3, 3, 4]" = torch.zeros_like(getitem_2);  getitem_2 = None
-
+        _unwrap_for_grad_1: "f32[4, 3, 3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem_2, 2);  getitem_2 = _unwrap_for_grad_1 = None
         _unwrap_for_grad_2: "f32[4, 3, 3, 4]" = torch._functorch.predispatch._unwrap_for_grad(zeros_like, 2);  zeros_like = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -4577,10 +4812,9 @@ class GraphModule(torch.nn.Module):
 
         set_inplace_requires_grad_allowed_1 = torch._C._functorch.set_inplace_requires_grad_allowed(False);  set_inplace_requires_grad_allowed_1 = None
 
-        _unwrap_for_grad: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(_wrap_for_grad, 1);  _wrap_for_grad = None
-
         sin: "f32[3, 4]" = _wrap_for_grad_1.sin()
 
+        _unwrap_for_grad: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(_wrap_for_grad, 1);  _wrap_for_grad = None
         _unwrap_for_grad_1: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(sin, 1)
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
@@ -4700,19 +4934,17 @@ class GraphModule(torch.nn.Module):
         set_inplace_requires_grad_allowed_1 = torch._C._functorch.set_inplace_requires_grad_allowed(False);  set_inplace_requires_grad_allowed_1 = None
 
         cos: "f32[5]" = _wrap_for_grad.cos()
-
-        _unwrap_for_grad: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1)
-
         sin: "f32[5]" = _wrap_for_grad.sin();  _wrap_for_grad = None
 
-        _unwrap_for_grad_1: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(sin, 1)
+        _unwrap_for_grad: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(sin, 1)
+        _unwrap_for_grad_1: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1)
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad([sin, cos], [_set_tensor_requires_grad], [l_v_, l_v_], retain_graph = True, create_graph = True);  sin = cos = _set_tensor_requires_grad = l_v_ = None
         getitem: "f32[5]" = _autograd_grad[0];  _autograd_grad = None
-        return (_unwrap_for_grad_1, _unwrap_for_grad, getitem)
+        return (_unwrap_for_grad, _unwrap_for_grad_1, getitem)
 """,
         )
 
@@ -4754,12 +4986,10 @@ class GraphModule(torch.nn.Module):
         set_inplace_requires_grad_allowed_1 = torch._C._functorch.set_inplace_requires_grad_allowed(False);  set_inplace_requires_grad_allowed_1 = None
 
         cos: "f32[5]" = _wrap_for_grad.cos()
-
-        _unwrap_for_grad: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1)
-
         sin: "f32[5]" = _wrap_for_grad.sin();  _wrap_for_grad = None
 
-        _unwrap_for_grad_1: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(sin, 1)
+        _unwrap_for_grad: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(sin, 1)
+        _unwrap_for_grad_1: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1)
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
@@ -4768,7 +4998,7 @@ class GraphModule(torch.nn.Module):
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad([sin, cos], [_set_tensor_requires_grad], [l_v_, sin_1], retain_graph = True, create_graph = True);  sin = cos = _set_tensor_requires_grad = l_v_ = sin_1 = None
         getitem: "f32[5]" = _autograd_grad[0];  _autograd_grad = None
-        return (_unwrap_for_grad_1, _unwrap_for_grad, getitem)
+        return (_unwrap_for_grad, _unwrap_for_grad_1, getitem)
 """,
         )
 
@@ -4809,11 +5039,10 @@ class GraphModule(torch.nn.Module):
 
         set_inplace_requires_grad_allowed_1 = torch._C._functorch.set_inplace_requires_grad_allowed(False);  set_inplace_requires_grad_allowed_1 = None
 
-        _unwrap_for_grad: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(_wrap_for_grad, 1);  _unwrap_for_grad = None
-
-        sin: "f32[5]" = _wrap_for_grad.sin();  _wrap_for_grad = None
+        sin: "f32[5]" = _wrap_for_grad.sin()
         sum_1: "f32[]" = sin.sum();  sin = None
 
+        _unwrap_for_grad: "f32[5]" = torch._functorch.predispatch._unwrap_for_grad(_wrap_for_grad, 1);  _wrap_for_grad = _unwrap_for_grad = None
         _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
@@ -4943,16 +5172,14 @@ class GraphModule(torch.nn.Module):
         sum_1: "f32[]" = sin.sum();  sin = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((sum_1,), [_wrap_for_grad], create_graph = True);  _wrap_for_grad = None
-
-        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad = None
-
         getitem: "f32[3, 3, 3]" = _autograd_grad[0];  _autograd_grad = None
 
-        _unwrap_for_grad_1: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_1,)
+        return (_unwrap_for_grad,)
 """,
         )
 
@@ -5027,16 +5254,14 @@ class GraphModule(torch.nn.Module):
         sum_1: "f32[]" = add.sum();  add = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((sum_1,), [_wrap_for_grad], create_graph = True);  _wrap_for_grad = None
-
-        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad = None
-
         getitem: "f32[3, 3, 3]" = _autograd_grad[0];  _autograd_grad = None
 
-        _unwrap_for_grad_1: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_1,)
+        return (_unwrap_for_grad,)
 """,
         )
 
@@ -5085,16 +5310,14 @@ class GraphModule(torch.nn.Module):
         sum_1: "f32[]" = add.sum();  add = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((sum_1,), [_wrap_for_grad], create_graph = True);  _wrap_for_grad = None
-
-        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad = None
-
         getitem: "f32[3, 3, 3]" = _autograd_grad[0];  _autograd_grad = None
 
-        _unwrap_for_grad_1: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_1,)
+        return (_unwrap_for_grad,)
 """,
         )
 
@@ -5143,16 +5366,14 @@ class GraphModule(torch.nn.Module):
         sum_1: "f32[]" = add.sum();  add = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((sum_1,), [_wrap_for_grad], create_graph = True);  _wrap_for_grad = None
-
-        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad = None
-
         getitem: "f32[3, 3, 3]" = _autograd_grad[0];  _autograd_grad = None
 
-        _unwrap_for_grad_1: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_1,)
+        return (_unwrap_for_grad,)
 """,
         )
 
@@ -5194,24 +5415,20 @@ class GraphModule(torch.nn.Module):
         set_inplace_requires_grad_allowed_1 = torch._C._functorch.set_inplace_requires_grad_allowed(False);  set_inplace_requires_grad_allowed_1 = None
 
         cos: "f32[3, 3, 3]" = _wrap_for_grad.cos()
-
-        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1);  cos = None
-
         sin: "f32[3, 3, 3]" = _wrap_for_grad.sin()
         add: "f32[3, 3, 3]" = sin + 3.14;  sin = None
         sum_1: "f32[]" = add.sum();  add = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((sum_1,), [_wrap_for_grad], create_graph = True);  _wrap_for_grad = None
-
-        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
-
         getitem: "f32[3, 3, 3]" = _autograd_grad[0];  _autograd_grad = None
 
-        _unwrap_for_grad_2: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
+        _unwrap_for_grad_2: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1);  cos = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_2, _unwrap_for_grad)
+        return (_unwrap_for_grad, _unwrap_for_grad_2)
 """,
         )
 
@@ -5254,24 +5471,20 @@ class GraphModule(torch.nn.Module):
         set_inplace_requires_grad_allowed_1 = torch._C._functorch.set_inplace_requires_grad_allowed(False);  set_inplace_requires_grad_allowed_1 = None
 
         cos: "f32[3, 3, 3]" = _wrap_for_grad.cos()
-
-        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1);  cos = None
-
         sin: "f32[3, 3, 3]" = _wrap_for_grad.sin()
         add: "f32[3, 3, 3]" = sin + _wrap_for_grad_1;  sin = _wrap_for_grad_1 = None
         sum_1: "f32[]" = add.sum();  add = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((sum_1,), [_wrap_for_grad], create_graph = True);  _wrap_for_grad = None
-
-        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
-
         getitem: "f32[3, 3, 3]" = _autograd_grad[0];  _autograd_grad = None
 
-        _unwrap_for_grad_2: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
+        _unwrap_for_grad_2: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1);  cos = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_2, _unwrap_for_grad)
+        return (_unwrap_for_grad, _unwrap_for_grad_2)
 """,
         )
 
@@ -5330,28 +5543,22 @@ class GraphModule(torch.nn.Module):
         set_inplace_requires_grad_allowed_3 = torch._C._functorch.set_inplace_requires_grad_allowed(False);  set_inplace_requires_grad_allowed_3 = None
 
         cos: "f32[3, 3, 3]" = _wrap_for_grad.cos()
-
-        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1);  cos = None
-
         sin: "f32[3, 3, 3]" = _wrap_for_grad.sin()
         add: "f32[3, 3, 3]" = sin + _wrap_for_grad_1;  sin = None
         sum_1: "f32[]" = add.sum();  add = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((sum_1,), [_wrap_for_grad, _wrap_for_grad_1], create_graph = True);  _wrap_for_grad = _wrap_for_grad_1 = None
-
-        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
-
         getitem: "f32[3, 3, 3]" = _autograd_grad[0]
-
-        _unwrap_for_grad_2: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
-
         getitem_1: "f32[3, 3, 3]" = _autograd_grad[1];  _autograd_grad = None
 
-        _unwrap_for_grad_3: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad_1: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
+        _unwrap_for_grad_2: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_2 = None
+        _unwrap_for_grad_3: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1);  cos = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_2, _unwrap_for_grad_3, _unwrap_for_grad)
+        return (_unwrap_for_grad, _unwrap_for_grad_1, _unwrap_for_grad_3)
 """,
         )
         self.assertExpectedInline(
@@ -5380,28 +5587,22 @@ class GraphModule(torch.nn.Module):
         set_inplace_requires_grad_allowed_3 = torch._C._functorch.set_inplace_requires_grad_allowed(False);  set_inplace_requires_grad_allowed_3 = None
 
         cos: "f32[3, 3, 3]" = _wrap_for_grad.cos()
-
-        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1);  cos = None
-
         sin: "f32[3, 3, 3]" = _wrap_for_grad.sin()
         add: "f32[3, 3, 3]" = sin + _wrap_for_grad_1;  sin = None
         sum_1: "f32[]" = add.sum();  add = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((sum_1,), [_wrap_for_grad, _wrap_for_grad_1], create_graph = True);  _wrap_for_grad = _wrap_for_grad_1 = None
-
-        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_1 = None
-
         getitem: "f32[3, 3, 3]" = _autograd_grad[0]
-
-        _unwrap_for_grad_2: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
-
         getitem_1: "f32[3, 3, 3]" = _autograd_grad[1];  _autograd_grad = None
 
-        _unwrap_for_grad_3: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad_1: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
+        _unwrap_for_grad_2: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 1);  sum_1 = _unwrap_for_grad_2 = None
+        _unwrap_for_grad_3: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(cos, 1);  cos = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_2, _unwrap_for_grad_3, _unwrap_for_grad)
+        return (_unwrap_for_grad, _unwrap_for_grad_1, _unwrap_for_grad_3)
 """,
         )
 
@@ -5453,27 +5654,23 @@ class GraphModule(torch.nn.Module):
         sum_1: "f32[]" = sin.sum();  sin = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((sum_1,), [_wrap_for_grad_1], create_graph = True);  _wrap_for_grad_1 = None
-
-        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 2);  sum_1 = _unwrap_for_grad = None
-
         getitem: "f32[]" = _autograd_grad[0];  _autograd_grad = None
 
-        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = None
+        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = None
+        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(sum_1, 2);  sum_1 = _unwrap_for_grad_1 = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_disable_2 = torch._C._autograd._saved_tensors_hooks_disable("torch.func.{grad, vjp, jacrev, hessian} don't yet support saved tensor hooks. Please open an issue with your use case.");  _saved_tensors_hooks_disable_2 = None
 
-        _autograd_grad_1 = torch._functorch.eager_transforms._autograd_grad((_unwrap_for_grad_1,), [_wrap_for_grad], create_graph = True);  _wrap_for_grad = None
-
-        _unwrap_for_grad_2: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(_unwrap_for_grad_1, 1);  _unwrap_for_grad_1 = _unwrap_for_grad_2 = None
-
+        _autograd_grad_1 = torch._functorch.eager_transforms._autograd_grad((_unwrap_for_grad,), [_wrap_for_grad], create_graph = True);  _wrap_for_grad = None
         getitem_1: "f32[]" = _autograd_grad_1[0];  _autograd_grad_1 = None
 
-        _unwrap_for_grad_3: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
+        _unwrap_for_grad_2: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
+        _unwrap_for_grad_3: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(_unwrap_for_grad, 1);  _unwrap_for_grad = _unwrap_for_grad_3 = None
 
         _grad_decrement_nesting_1 = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting_1 = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_3,)
+        return (_unwrap_for_grad_2,)
 """,
         )
 
@@ -5571,16 +5768,14 @@ class GraphModule(torch.nn.Module):
         add: "f32[]" = sum_1 + 3.0;  sum_1 = None
 
         _autograd_grad = torch._functorch.eager_transforms._autograd_grad((add,), [_wrap_for_grad], create_graph = True);  _wrap_for_grad = None
-
-        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(add, 1);  add = _unwrap_for_grad = None
-
         getitem: "f32[3, 3, 3]" = _autograd_grad[0];  _autograd_grad = None
 
-        _unwrap_for_grad_1: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
+        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(add, 1);  add = _unwrap_for_grad_1 = None
 
         _grad_decrement_nesting = torch._C._functorch._grad_decrement_nesting();  _grad_decrement_nesting = None
         _saved_tensors_hooks_enable = torch._C._autograd._saved_tensors_hooks_enable();  _saved_tensors_hooks_enable = None
-        return (_unwrap_for_grad_1,)
+        return (_unwrap_for_grad,)
 """,
         )
 
@@ -5645,11 +5840,9 @@ class GraphModule(torch.nn.Module):
 
         _unpack_dual = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
         getitem: "f32[4, 3]" = _unpack_dual[0]
-
-        _unwrap_for_grad: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad = None
-
         getitem_1: "f32[4, 3]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad = None
         _unwrap_for_grad_1: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -5723,11 +5916,9 @@ class GraphModule(torch.nn.Module):
 
         _unpack_dual = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
         getitem: "f32[3, 4]" = _unpack_dual[0]
-
-        _unwrap_for_grad: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad = None
-
         getitem_1: "f32[3, 4]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad = None
         _unwrap_for_grad_1: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -5795,20 +5986,17 @@ class GraphModule(torch.nn.Module):
         _make_dual: "f32[3, 4]" = torch._functorch.predispatch._make_dual(l_y_, _add_batch_dim, level = 0);  _add_batch_dim = None
 
         _wrap_for_grad: "f32[4, 3]" = torch._C._functorch._wrap_for_grad(l_x_, 2);  l_x_ = None
-
-        _unwrap_for_grad: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(_wrap_for_grad, 2);  _wrap_for_grad = None
-
         _wrap_for_grad_1: "f32[3, 4]" = torch._C._functorch._wrap_for_grad(l_y_, 2);  l_y_ = _wrap_for_grad_1 = None
 
         sin: "f32[3, 4]" = _make_dual.sin();  _make_dual = None
 
+        _unwrap_for_grad: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(_wrap_for_grad, 2);  _wrap_for_grad = None
+
         _unpack_dual = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
         getitem: "f32[3, 4]" = _unpack_dual[0]
-
-        _unwrap_for_grad_1: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad_1 = None
-
         getitem_1: "f32[3, 4]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad_1: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad_1 = None
         _unwrap_for_grad_2: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -5878,36 +6066,31 @@ class GraphModule(torch.nn.Module):
 
         _make_dual: "f32[4, 3]" = torch._functorch.predispatch._make_dual(l_x_, _add_batch_dim, level = 0);  _add_batch_dim = None
 
-        _unpack_dual = torch._functorch.predispatch._unpack_dual(_make_dual, level = 0);  _make_dual = None
-
         _wrap_for_grad: "f32[4, 3]" = torch._C._functorch._wrap_for_grad(l_x_, 2);  l_x_ = _wrap_for_grad = None
         _wrap_for_grad_1: "f32[3, 4]" = torch._C._functorch._wrap_for_grad(l_y_, 2);  l_y_ = None
 
-        getitem: "f32[4, 3]" = _unpack_dual[0]
-
-        _unwrap_for_grad: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad = None
-
-        getitem_1: "f32[4, 3]" = _unpack_dual[1];  _unpack_dual = None
-
-        _unwrap_for_grad_1: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = None
-
         sin: "f32[3, 4]" = _wrap_for_grad_1.sin();  _wrap_for_grad_1 = None
 
-        _unpack_dual_1 = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
-        getitem_2: "f32[3, 4]" = _unpack_dual_1[0];  _unpack_dual_1 = None
+        _unpack_dual = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
+        getitem: "f32[3, 4]" = _unpack_dual[0];  _unpack_dual = None
 
-        _unwrap_for_grad_2: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem_2, 2);  _unwrap_for_grad_2 = None
+        zeros_like: "f32[3, 4]" = torch.zeros_like(getitem)
 
-        zeros_like: "f32[3, 4]" = torch.zeros_like(getitem_2);  getitem_2 = None
+        _unpack_dual_1 = torch._functorch.predispatch._unpack_dual(_make_dual, level = 0);  _make_dual = None
+        getitem_1: "f32[4, 3]" = _unpack_dual_1[0]
+        getitem_2: "f32[4, 3]" = _unpack_dual_1[1];  _unpack_dual_1 = None
 
-        _unwrap_for_grad_3: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(zeros_like, 2);  zeros_like = None
+        _unwrap_for_grad: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad = None
+        _unwrap_for_grad_1: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = _unwrap_for_grad_1 = None
+        _unwrap_for_grad_2: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(zeros_like, 2);  zeros_like = None
+        _unwrap_for_grad_3: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_2, 2);  getitem_2 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
         _set_fwd_grad_enabled_1 = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled_1 = None
         _jvp_decrement_nesting = torch._functorch.predispatch._jvp_decrement_nesting();  _jvp_decrement_nesting = None
 
-        _remove_batch_dim: "f32[12, 3, 4]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad_3, 1, 12, 0);  _unwrap_for_grad_3 = None
-        _remove_batch_dim_1: "f32[12, 4, 3]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad_1, 1, 12, 0);  _unwrap_for_grad_1 = None
+        _remove_batch_dim: "f32[12, 3, 4]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad_2, 1, 12, 0);  _unwrap_for_grad_2 = None
+        _remove_batch_dim_1: "f32[12, 4, 3]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad_3, 1, 12, 0);  _unwrap_for_grad_3 = None
 
         _vmap_decrement_nesting = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting = None
 
@@ -5964,11 +6147,9 @@ class GraphModule(torch.nn.Module):
 
         _unpack_dual = torch._functorch.predispatch._unpack_dual(sum_1, level = 0);  sum_1 = None
         getitem: "f32[]" = _unpack_dual[0]
-
-        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
-
         getitem_1: "f32[]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
         _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -6012,18 +6193,16 @@ class GraphModule(torch.nn.Module):
 
         _make_dual: "f32[3, 3]" = torch._functorch.predispatch._make_dual(l_x_, l_v_, level = 0);  l_x_ = l_v_ = None
 
-        _unwrap_for_grad: "f32[3, 3]" = torch._functorch.predispatch._unwrap_for_grad(_make_dual, 1)
-
-        sin: "f32[3, 3]" = _make_dual.sin();  _make_dual = None
+        sin: "f32[3, 3]" = _make_dual.sin()
         sum_1: "f32[]" = sin.sum();  sin = None
+
+        _unwrap_for_grad: "f32[3, 3]" = torch._functorch.predispatch._unwrap_for_grad(_make_dual, 1);  _make_dual = None
 
         _unpack_dual = torch._functorch.predispatch._unpack_dual(sum_1, level = 0);  sum_1 = None
         getitem: "f32[]" = _unpack_dual[0]
-
-        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
-
         getitem_1: "f32[]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
         _unwrap_for_grad_2: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -6073,20 +6252,18 @@ class GraphModule(torch.nn.Module):
 
         _make_dual_1: "f32[3, 3]" = torch._functorch.predispatch._make_dual(l_y_, l_v_, level = 0);  l_y_ = l_v_ = None
 
-        _unwrap_for_grad: "f32[3, 3]" = torch._functorch.predispatch._unwrap_for_grad(_make_dual, 1)
-
         cos: "f32[3, 3]" = _make_dual_1.cos();  _make_dual_1 = None
-        sin: "f32[3, 3]" = _make_dual.sin();  _make_dual = None
+        sin: "f32[3, 3]" = _make_dual.sin()
         sum_1: "f32[]" = sin.sum();  sin = None
         add: "f32[3, 3]" = sum_1 + cos;  sum_1 = cos = None
 
+        _unwrap_for_grad: "f32[3, 3]" = torch._functorch.predispatch._unwrap_for_grad(_make_dual, 1);  _make_dual = None
+
         _unpack_dual = torch._functorch.predispatch._unpack_dual(add, level = 0);  add = None
         getitem: "f32[3, 3]" = _unpack_dual[0]
-
-        _unwrap_for_grad_1: "f32[3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
-
         getitem_1: "f32[3, 3]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad_1: "f32[3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
         _unwrap_for_grad_2: "f32[3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -6137,11 +6314,9 @@ class GraphModule(torch.nn.Module):
 
         _unpack_dual = torch._functorch.predispatch._unpack_dual(sum_1, level = 0);  sum_1 = None
         getitem: "f32[]" = _unpack_dual[0]
-
-        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
-
         getitem_1: "f32[]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
         _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -6206,11 +6381,9 @@ class GraphModule(torch.nn.Module):
 
         _unpack_dual = torch._functorch.predispatch._unpack_dual(sum_1, level = 0);  sum_1 = None
         getitem: "f32[]" = _unpack_dual[0]
-
-        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
-
         getitem_1: "f32[]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 1);  getitem = None
         _unwrap_for_grad_1: "f32[]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 1);  getitem_1 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
@@ -6284,38 +6457,30 @@ class GraphModule(torch.nn.Module):
 
         _unpack_dual = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
         getitem: "f32[3, 3, 3]" = _unpack_dual[0]
-
-        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = None
-
         getitem_1: "f32[3, 3, 3]" = _unpack_dual[1];  _unpack_dual = None
 
+        _unwrap_for_grad: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = None
         _unwrap_for_grad_1: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = None
 
         _set_fwd_grad_enabled_2 = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled_2 = None
         _jvp_decrement_nesting = torch._functorch.predispatch._jvp_decrement_nesting();  _jvp_decrement_nesting = None
 
         _unpack_dual_1 = torch._functorch.predispatch._unpack_dual(_unwrap_for_grad, level = 0);  _unwrap_for_grad = None
-        _unpack_dual_2 = torch._functorch.predispatch._unpack_dual(_unwrap_for_grad_1, level = 0);  _unwrap_for_grad_1 = None
         getitem_2: "f32[3, 3, 3]" = _unpack_dual_1[0]
-
-        _unwrap_for_grad_2: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_2, 1);  getitem_2 = None
-
         getitem_3: "f32[3, 3, 3]" = _unpack_dual_1[1];  _unpack_dual_1 = None
-
-        _unwrap_for_grad_3: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_3, 1);  getitem_3 = None
-
+        _unpack_dual_2 = torch._functorch.predispatch._unpack_dual(_unwrap_for_grad_1, level = 0);  _unwrap_for_grad_1 = None
         getitem_4: "f32[3, 3, 3]" = _unpack_dual_2[0]
-
-        _unwrap_for_grad_4: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_4, 1);  getitem_4 = None
-
         getitem_5: "f32[3, 3, 3]" = _unpack_dual_2[1];  _unpack_dual_2 = None
 
+        _unwrap_for_grad_2: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_2, 1);  getitem_2 = None
+        _unwrap_for_grad_3: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_4, 1);  getitem_4 = None
+        _unwrap_for_grad_4: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_3, 1);  getitem_3 = None
         _unwrap_for_grad_5: "f32[3, 3, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_5, 1);  getitem_5 = None
 
         _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
         _set_fwd_grad_enabled_3 = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled_3 = None
         _jvp_decrement_nesting_1 = torch._functorch.predispatch._jvp_decrement_nesting();  _jvp_decrement_nesting_1 = None
-        return (_unwrap_for_grad_2, _unwrap_for_grad_4, _unwrap_for_grad_3, _unwrap_for_grad_5)
+        return (_unwrap_for_grad_2, _unwrap_for_grad_3, _unwrap_for_grad_4, _unwrap_for_grad_5)
 """,
         )
 
@@ -7689,58 +7854,6 @@ class ActivationCheckpointingTests(torch._dynamo.test_case.TestCase):
             },
         )
 
-
-xfail_hops_compile = {
-    # aot_eager
-    "map",  # assert type(args[1].realize()) is TensorVariable
-    "scan",  # scan is not an OpOverload
-    "local_map_hop",  # can't retrace
-    "register_hook",  # only generated internally by Dynamo, not callable directly
-    # inductor
-    "while_loop",  # LoweringException: AssertionError
-    "flex_attention",  # LoweringException: AssertionError
-    "switch",  # no inductor lowering registered
-}
-
-
-class TestHigherOrderOpsOpInfo(torch._dynamo.test_case.TestCase):
-    @requires_gpu_and_triton
-    @parametrize("backend", ("aot_eager", "inductor"))
-    @ops(
-        list(filter(lambda op: op.name not in xfail_hops_compile, hop_db)),
-        allowed_dtypes=(torch.float,),
-    )
-    def test_hops_compile(self, device, dtype, op, backend):
-        # Ensure HOPs can be compiled
-
-        if backend == "aot_eager" and op.name == "invoke_quant":
-            raise unittest.SkipTest(
-                "TODO: partitioner fails. migrate canonicalization to aot eager backend"
-            )
-
-        sample_inputs_itr = op.sample_inputs(
-            device, dtype, requires_grad=op.supports_autograd
-        )
-        for inp in sample_inputs_itr:
-            input = inp.input if isinstance(inp.input, tuple) else (inp.input,)
-            eager_args = (*input, *inp.args)
-            eager_kwargs = inp.kwargs
-            compiled_args = deepcopy(eager_args)
-            compiled_kwargs = deepcopy(eager_kwargs)
-
-            def fn(args, kwargs):
-                return op.op(*args, **(kwargs))
-
-            compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
-
-            eager_out = fn(eager_args, eager_kwargs)
-            compiled_out = compiled_fn(compiled_args, compiled_kwargs)
-            self.assertEqual(eager_out, compiled_out)
-
-
-instantiate_device_type_tests(
-    TestHigherOrderOpsOpInfo, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-)
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
