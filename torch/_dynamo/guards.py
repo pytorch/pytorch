@@ -90,6 +90,14 @@ from torch._dynamo._guard_shape_env import (
     cpp_shape_guard_source,
     produce_shape_guard_code_parts,
 )
+from torch._dynamo._guard_tensor_match import (
+    _guard_device_index_is_current,
+    convert_int_to_concrete_values,
+    convert_to_concrete_values,
+    dimension_marking_guard_parts,
+    get_tensor_guard_code_part,
+    match_on_id_for_tensor,
+)
 from torch._dynamo._guards_pickle_support import _is_shared_constant
 from torch._dynamo._guards_state_pickler import (
     _GUARDS_PROTOCOL,
@@ -138,13 +146,9 @@ from torch._subclasses.fake_tensor import (
     maybe_get_fake_pytype,
 )
 from torch._utils_internal import justknobs_check
-from torch.fx.experimental.sym_node import SymNode
 from torch.fx.experimental.symbolic_shapes import (
     _CppShapeGuardsHelper,
-    _get_placeholder_expr,
     _ShapeGuardsHelper,
-    has_free_unbacked_symbols,
-    is_symbolic,
     SYMPY_INTERP,
 )
 from torch.utils import _pytree as pytree
@@ -610,60 +614,6 @@ def _get_closure_var_hint(source: Source | None) -> str | None:
     return None
 
 
-def convert_int_to_concrete_values(dim: Any) -> int | None:
-    if dim is None:
-        return None
-    if not is_symbolic(dim):
-        return dim
-    else:
-        if not isinstance(dim, torch.SymInt):
-            raise AssertionError(f"Expected torch.SymInt, got {type(dim)}")
-        node = dim.node
-        if isinstance(node, SymNode) and node.shape_env is not None:
-            expr = _get_placeholder_expr(node)
-            # An unbacked input dim refined to a constant (e.g. by
-            # torch._check(x.shape[0] == 1)) stays None, so TENSOR_MATCH does not
-            # check it and the runtime assert enforces the value instead.
-            if expr.is_Symbol and has_free_unbacked_symbols(expr):
-                return None
-        return node.maybe_as_int()
-
-
-def convert_to_concrete_values(size_or_stride: Sequence[Any]) -> list[int | None]:
-    return [convert_int_to_concrete_values(dim) for dim in size_or_stride]
-
-
-def _guard_device_index_is_current(
-    value: torch.Tensor, compile_on_one_rank: bool
-) -> bool:
-    """Whether this tensor's device index may be guarded as "the current device".
-
-    Only under compile_on_one_rank, and only for an accelerator tensor. There the
-    index is just the compiling rank's and carries no information: any tensor on a
-    different accelerator was already refused while tracing, by
-    _coor_check_tensor_device. cpu is left alone -- it is portable across ranks
-    already, and its index is not a rank identity. Outside CooR several accelerator
-    devices can legitimately be live at once, so there the index stays pinned.
-
-    *compile_on_one_rank* comes from the traced graph's recorded state, not from the
-    ambient config. Loading a serialized guard rebuilds it through here, and the two
-    kinds of guard are not interchangeable: a relaxed one reloaded with CooR off
-    would be rebuilt pinned and reject the very device it was saved to accept, and a
-    pinned one reloaded with CooR on would be rebuilt relaxed and accept a device it
-    was saved to reject.
-
-    This deliberately does not compare against the current index. Guards are rebuilt
-    when a serialized state is loaded on another rank, where the saved tensor carries
-    the *saving* rank's device; anything derived from that comparison would be the
-    wrong answer there. Keyed on the device type alone, the answer is the same on
-    every rank, so there is nothing to record and replay.
-    """
-    if not compile_on_one_rank:
-        return False
-    acc = torch.accelerator.current_accelerator()
-    return acc is not None and value.device.type == acc.type
-
-
 def _stream_is_current(stream: torch.Stream) -> bool:
     # Identity only: the stream's type is guarded separately, while subclasses such
     # as torch.cuda.Stream override __eq__ to compare types too.
@@ -671,32 +621,6 @@ def _stream_is_current(stream: torch.Stream) -> bool:
     if acc is None or stream.device.type != acc.type:
         return False
     return torch.Stream.__eq__(stream, get_current_stream(torch.device(acc.type)))
-
-
-def get_tensor_guard_code_part(
-    value: torch.Tensor,
-    name: str,
-    sizes: list[int | None],
-    strides: list[int | None],
-    pytype: type,
-    dispatch_keys: DispatchKeySet,
-    device_index_is_current: bool = False,
-) -> str:
-    dispatch_key = (
-        dispatch_keys | torch._C._dispatch_tls_local_include_set()
-    ) - torch._C._dispatch_tls_local_exclude_set()
-    dtype = value.dtype
-    # Render the relaxed form as "current" so diagnostics describe the
-    # rank-relative runtime check rather than the compiling rank's device index.
-    device_index: int | str | None = (
-        "current" if device_index_is_current else value.device.index
-    )
-    requires_grad = value.requires_grad
-    guard_str = (
-        f"check_tensor({name}, {pytype.__qualname__}, {dispatch_key}, {dtype}, "
-        f"device={device_index}, requires_grad={requires_grad}, size={sizes}, stride={strides})"
-    )
-    return guard_str
 
 
 def get_key_index(dct: dict[Any, Any], key: object) -> int:
@@ -774,19 +698,6 @@ def getitem_on_dict_manager(
         example_value=example_value,
         guard_manager_enum=guard_manager_enum,
     )
-
-
-def match_on_id_for_tensor(guard: Guard) -> bool:
-    source = guard.originating_source
-    # For numpy tensors, always use TENSOR_MATCH because __from_numpy leads
-    # to a new tensor every time and therefore id differs.
-    if isinstance(source, NumpyTensorSource):
-        return False
-
-    if guard.is_specialized_nn_module():
-        return True
-
-    return source.is_dict_key() and not isinstance(source, GradSource)
 
 
 # The ready to eval generated code (possibly multiple parts) for a guard, plus
@@ -3259,247 +3170,224 @@ class GuardBuilder(GuardBuilderBase):
         # ID_MATCH suffices.
         if match_on_id_for_tensor(guard):
             self.ID_MATCH(guard)
+            return
+        if isinstance(value, TensorWeakRef):
+            value = value()
+
+        value = value if value is not None else self.get(guard)
+
+        pytype = type(value)
+        dispatch_keys = maybe_get_fake_dispatch_keys(value)
+        if dispatch_keys is None:
+            dispatch_keys = torch._C._dispatch_keys(value)
+        fake_pytype = maybe_get_fake_pytype(value)
+        if fake_pytype is not None:
+            pytype = fake_pytype
+
+        if not isinstance(value, torch.Tensor):
+            raise AssertionError(f"Expected torch.Tensor, got {type(value)}")
+
+        if config.log_compilation_metrics and isinstance(value, torch.nn.Parameter):
+            metrics_context = get_metrics_context()
+            if metrics_context.in_progress():
+                metrics_context.increment("param_numel", value.numel())
+                metrics_context.increment("param_bytes", value.nbytes)
+                metrics_context.increment("param_count", 1)
+
+        tensor_name = self.arg_ref(guard)
+        # [Note - On Export Tensor Guards]
+        #
+        # In eager mode, tensor guards are evaluated through C++, in guards.cpp
+        # see [Note - On Eager Tensor Guards] for more info.
+        #
+        # In export mode, we instead maintain parallel logic between C++ and python
+        # here, with an exception of checking the dispatch key - with the idea that a dispatch key
+        # is an entirely runtime notion that would make no sense to keep in an exported graph.
+        #
+        # Now, this idea is okay, but to paraphrase @ezyang, this mental model is sufficient for now, although
+        # not entirely true.
+        # For example, suppose one of the input tensors had the negative dispatch key.
+        # You should end up with a graph that is specialized for tensors that have a negative dispatch key.
+        # If you allow a Tensor that does NOT have this bit set, you will accidentally run it "as if" it were negated.
+        # Now, negative key only shows up for complex numbers, and most likely, the exported to target doesn't
+        # support this feature at all, but the point stands that :some: tensor state only shows up on dispatch key.
+        # TODO(voz): Either populate a dispatch_key check into the guards, or error on users passing in an unsupported
+        # subset of keys during export.
+        #
+        # The list of tensor fields and calls we care about can be found in `terms` below.
+        # TODO(voz): We are missing storage offset in all our tensor guards?
+        code: list[str] = []
+        output_graph = self.check_fn_manager.output_graph
+        if output_graph is None:
+            raise AssertionError("check_fn_manager.output_graph must not be None")
+        if output_graph.export:
+            code.extend(self._export_tensor_match_code(guard, tensor_name))
         else:
-            if isinstance(value, TensorWeakRef):
-                value = value()
+            self._add_tensor_match_guard(
+                guard, value, tensor_name, pytype, dispatch_keys, output_graph
+            )
 
-            value = value if value is not None else self.get(guard)
+        if guard.source is None:
+            raise AssertionError("guard.source must not be None")
 
-            pytype = type(value)
-            dispatch_keys = maybe_get_fake_dispatch_keys(value)
-            if dispatch_keys is None:
-                dispatch_keys = torch._C._dispatch_keys(value)
-            fake_pytype = maybe_get_fake_pytype(value)
-            if fake_pytype is not None:
-                pytype = fake_pytype
+        # [Note: Dimension Marking Guards]
+        # Guards for user explicit dynamism (mark_dynamic, mark_unbacked, mark_static..).
+        #
+        # Marking APIs express additive constraints: mark_dynamic(x, [0]) means
+        # "ensure dim 0 is dynamic" — it says nothing about other dims. If you
+        # want a dim to NOT be dynamic, explicitly mark it static (or unbacked).
+        #
+        # Guard semantics (subset matching):
+        #   - Compiled WITH attribute, runtime HAS attribute → runtime markings
+        #     must be a SUBSET of compiled markings. This means the compiled graph
+        #     can satisfy the requested marking.
+        #   - Compiled WITH attribute, runtime NO attribute → pass (unspecified = don't care)
+        #   - Compiled WITHOUT attribute, runtime HAS attribute → recompile (new marking)
+        #
+        # Passing an empty list [] to any marking API is a no-op (same as not calling
+        # the function at all). Calls are additive.
+        #
+        # Examples:
+        #   1. Compile with mark_dynamic(x, [0,1]), call with mark_dynamic(x, [0]) → no recompile (subset)
+        #   2. Compile with mark_dynamic(x, [0]), call with mark_dynamic(x, [0,1]) → recompile (not a subset)
+        #   3. Compile with mark_dynamic(x, [0]), call with plain tensor → no recompile (unspecified = don't care)
+        #   4. Compile with plain tensor, call with mark_dynamic(x, [0]) → recompile (new marking added)
+        #
+        # _dynamo_weak_dynamic_indices vs _dynamo_propagated_dynamic_indices:
+        #   _dynamo_weak_dynamic_indices is the user-facing attribute, set via
+        #   maybe_mark_dynamic(), and guarded on like the other dimension marking
+        #   attributes above.
+        #   _dynamo_dynamic_range holds the min/max declared through
+        #   mark_dynamic() or maybe_mark_dynamic(). It is compared by VALUE, as one
+        #   set, so declaring a different range for a dim recompiles instead of
+        #   silently reusing a graph built for another range. Comparing the set as a
+        #   whole also means a graph compiled from {dim 0: [2, 5], dim 1: [3, 7]} is
+        #   not reused by a tensor declaring only {dim 0: [2, 5]}, even though the
+        #   marking indices of that tensor would match. TODO we can optimize that
+        #   recompilation by comparing value per dim.
+        #   _dynamo_propagated_dynamic_indices is a compiler-internal attribute set by
+        #   AOTAutograd's mark_dynamo_propagated_dynamic_indices() to propagate dynamism across
+        #   graph breaks. It is NOT guarded on. When AOTAutograd discovers that an
+        #   output dimension is symbolic, it stamps this attribute on the output tensor
+        #   so that Dynamo treats those dims as weakly dynamic when the tensor appears
+        #   as input to a subsequent graph. Using a separate unguarded attribute avoids
+        #   spurious guard failures when the compiler mutates an input tensor's
+        #   attributes through an input-aliased output.
+        #
+        # Collect dimension marking guard info for a single C++ guard.
+        guard_tree_values = self.guard_tree_values if self.save_guards else None
+        expected_attrs, absent_attrs, dependent_attrs, marking_code = (
+            dimension_marking_guard_parts(value, tensor_name, guard_tree_values)
+        )
+        code.extend(marking_code)
 
-            if not isinstance(value, torch.Tensor):
-                raise AssertionError(f"Expected torch.Tensor, got {type(value)}")
+        # Install a single C++ guard for all dimension marking attributes.
+        if expected_attrs or absent_attrs or dependent_attrs:
+            self.get_guard_manager(guard).add_dimension_marking_guard(
+                expected_attrs,
+                absent_attrs,
+                dependent_attrs,
+                get_verbose_code_parts(code, guard),
+                guard.user_stack,
+            )
 
-            if config.log_compilation_metrics and isinstance(value, torch.nn.Parameter):
-                metrics_context = get_metrics_context()
-                if metrics_context.in_progress():
-                    metrics_context.increment("param_numel", value.numel())
-                    metrics_context.increment("param_bytes", value.nbytes)
-                    metrics_context.increment("param_count", 1)
+        if len(code) > 0:
+            self._set_guard_export_info(guard, code)
 
-            tensor_name = self.arg_ref(guard)
-            # [Note - On Export Tensor Guards]
-            #
-            # In eager mode, tensor guards are evaluated through C++, in guards.cpp
-            # see [Note - On Eager Tensor Guards] for more info.
-            #
-            # In export mode, we instead maintain parallel logic between C++ and python
-            # here, with an exception of checking the dispatch key - with the idea that a dispatch key
-            # is an entirely runtime notion that would make no sense to keep in an exported graph.
-            #
-            # Now, this idea is okay, but to paraphrase @ezyang, this mental model is sufficient for now, although
-            # not entirely true.
-            # For example, suppose one of the input tensors had the negative dispatch key.
-            # You should end up with a graph that is specialized for tensors that have a negative dispatch key.
-            # If you allow a Tensor that does NOT have this bit set, you will accidentally run it "as if" it were negated.
-            # Now, negative key only shows up for complex numbers, and most likely, the exported to target doesn't
-            # support this feature at all, but the point stands that :some: tensor state only shows up on dispatch key.
-            # TODO(voz): Either populate a dispatch_key check into the guards, or error on users passing in an unsupported
-            # subset of keys during export.
-            #
-            # The list of tensor fields and calls we care about can be found in `terms` below.
-            # TODO(voz): We are missing storage offset in all our tensor guards?
-            code: list[str] = []
-            if self.check_fn_manager.output_graph is None:
-                raise AssertionError("check_fn_manager.output_graph must not be None")
-            if self.check_fn_manager.output_graph.export:
-                self.TYPE_MATCH(guard)
-                terms = [
-                    "dtype",
-                    "device",
-                    "requires_grad",
-                    "ndimension",
-                ]
+    def _export_tensor_match_code(self, guard: Guard, tensor_name: str) -> list[str]:
+        code: list[str] = []
+        self.TYPE_MATCH(guard)
+        terms = [
+            "dtype",
+            "device",
+            "requires_grad",
+            "ndimension",
+        ]
 
-                for term in terms:
-                    term_src = AttrSource(guard.originating_source, term)
-                    if term == "ndimension":
-                        term = "ndimension()"
-                        term_src = CallFunctionNoArgsSource(term_src)
-                    real_value = self.get(term_src)
-                    if istype(real_value, (torch.device, torch.dtype)):
-                        # copy pasted from EQUALS_MATCH
-                        code.append(f"str({tensor_name}.{term}) == {str(real_value)!r}")
-                    else:
-                        code.append(f"{tensor_name}.{term} == {real_value}")
+        for term in terms:
+            term_src = AttrSource(guard.originating_source, term)
+            if term == "ndimension":
+                term = "ndimension()"
+                term_src = CallFunctionNoArgsSource(term_src)
+            real_value = self.get(term_src)
+            if istype(real_value, (torch.device, torch.dtype)):
+                # copy pasted from EQUALS_MATCH
+                code.append(f"str({tensor_name}.{term}) == {str(real_value)!r}")
             else:
-                guard_manager = self.get_guard_manager(guard)
+                code.append(f"{tensor_name}.{term} == {real_value}")
+        return code
 
-                # skip_no_tensor_aliasing_guards_on_parameters bring
-                # unsoundness. If you compile a function with two different
-                # parameters, but later on you pass on same tensor as two
-                # different outputs (aliasing), Dynamo will not detect this.
-                # But we deliberately take this soundness hit because this
-                # usecase is quite rare and there is substantial reduction in
-                # guard overhead.
-                # For numpy tensors, since those are ephemeral, we don't have to
-                # insert aliasing guards on them
-                if not (
-                    config.skip_no_tensor_aliasing_guards_on_parameters
-                    and (
-                        istype(value, torch.nn.Parameter)
-                        or is_from_unspecialized_builtin_nn_module_source(
-                            guard.originating_source
-                        )
-                    )
-                ) and not isinstance(guard.originating_source, NumpyTensorSource):
-                    # Keep track of all the tensor guard managers to insert
-                    # NoAliasing check at the end.
-                    self.no_tensor_aliasing_names.append(tensor_name)
-                    self.no_tensor_aliasing_sources.append(guard.originating_source)
-                    self.no_tensor_aliasing_guard_managers.append(guard_manager)
+    def _add_tensor_match_guard(
+        self,
+        guard: Guard,
+        value: torch.Tensor,
+        tensor_name: str,
+        pytype: type,
+        dispatch_keys: DispatchKeySet,
+        output_graph: OutputGraphCommon,
+    ) -> None:
+        guard_manager = self.get_guard_manager(guard)
 
-                output_graph = self.check_fn_manager.output_graph
-                metadata = output_graph.input_source_to_sizes_strides[
+        # skip_no_tensor_aliasing_guards_on_parameters bring
+        # unsoundness. If you compile a function with two different
+        # parameters, but later on you pass on same tensor as two
+        # different outputs (aliasing), Dynamo will not detect this.
+        # But we deliberately take this soundness hit because this
+        # usecase is quite rare and there is substantial reduction in
+        # guard overhead.
+        # For numpy tensors, since those are ephemeral, we don't have to
+        # insert aliasing guards on them
+        if not (
+            config.skip_no_tensor_aliasing_guards_on_parameters
+            and (
+                istype(value, torch.nn.Parameter)
+                or is_from_unspecialized_builtin_nn_module_source(
                     guard.originating_source
-                ]
-                size = convert_to_concrete_values(metadata["size"])
-                stride = convert_to_concrete_values(metadata["stride"])
-                device_index_is_current = _guard_device_index_is_current(
-                    value, output_graph.compile_on_one_rank
                 )
-
-                verbose_code_parts = get_verbose_code_parts(
-                    get_tensor_guard_code_part(
-                        value,
-                        tensor_name,
-                        size,
-                        stride,
-                        pytype,
-                        dispatch_keys,
-                        device_index_is_current,
-                    ),
-                    guard,
-                )
-                user_stack = guard.user_stack
-                guard_manager.add_tensor_match_guard(
-                    value,
-                    size,  # type: ignore[arg-type]
-                    stride,  # type: ignore[arg-type]
-                    tensor_name,
-                    verbose_code_parts,
-                    user_stack,
-                    pytype,
-                    dispatch_keys,
-                    device_index_is_current,
-                )
-
-                # We consider TENSOR_MATCH guard to be important enough to be
-                # included in diff guard manager by default.
-                if not isinstance(value, torch.nn.Parameter):
-                    self.guard_manager.diff_guard_sources.add(guard.name)
-
-            if guard.source is None:
-                raise AssertionError("guard.source must not be None")
-
-            # [Note: Dimension Marking Guards]
-            # Guards for user explicit dynamism (mark_dynamic, mark_unbacked, mark_static..).
-            #
-            # Marking APIs express additive constraints: mark_dynamic(x, [0]) means
-            # "ensure dim 0 is dynamic" — it says nothing about other dims. If you
-            # want a dim to NOT be dynamic, explicitly mark it static (or unbacked).
-            #
-            # Guard semantics (subset matching):
-            #   - Compiled WITH attribute, runtime HAS attribute → runtime markings
-            #     must be a SUBSET of compiled markings. This means the compiled graph
-            #     can satisfy the requested marking.
-            #   - Compiled WITH attribute, runtime NO attribute → pass (unspecified = don't care)
-            #   - Compiled WITHOUT attribute, runtime HAS attribute → recompile (new marking)
-            #
-            # Passing an empty list [] to any marking API is a no-op (same as not calling
-            # the function at all). Calls are additive.
-            #
-            # Examples:
-            #   1. Compile with mark_dynamic(x, [0,1]), call with mark_dynamic(x, [0]) → no recompile (subset)
-            #   2. Compile with mark_dynamic(x, [0]), call with mark_dynamic(x, [0,1]) → recompile (not a subset)
-            #   3. Compile with mark_dynamic(x, [0]), call with plain tensor → no recompile (unspecified = don't care)
-            #   4. Compile with plain tensor, call with mark_dynamic(x, [0]) → recompile (new marking added)
-            #
-            # _dynamo_weak_dynamic_indices vs _dynamo_propagated_dynamic_indices:
-            #   _dynamo_weak_dynamic_indices is the user-facing attribute, set via
-            #   maybe_mark_dynamic(), and guarded on like the other dimension marking
-            #   attributes above.
-            #   _dynamo_dynamic_range holds the min/max declared through
-            #   mark_dynamic() or maybe_mark_dynamic(). It is compared by VALUE, as one
-            #   set, so declaring a different range for a dim recompiles instead of
-            #   silently reusing a graph built for another range. Comparing the set as a
-            #   whole also means a graph compiled from {dim 0: [2, 5], dim 1: [3, 7]} is
-            #   not reused by a tensor declaring only {dim 0: [2, 5]}, even though the
-            #   marking indices of that tensor would match. TODO we can optimize that
-            #   recompilation by comparing value per dim.
-            #   _dynamo_propagated_dynamic_indices is a compiler-internal attribute set by
-            #   AOTAutograd's mark_dynamo_propagated_dynamic_indices() to propagate dynamism across
-            #   graph breaks. It is NOT guarded on. When AOTAutograd discovers that an
-            #   output dimension is symbolic, it stamps this attribute on the output tensor
-            #   so that Dynamo treats those dims as weakly dynamic when the tensor appears
-            #   as input to a subsequent graph. Using a separate unguarded attribute avoids
-            #   spurious guard failures when the compiler mutates an input tensor's
-            #   attributes through an input-aliased output.
-            #
-            # Collect dimension marking guard info for a single C++ guard.
-            dim_marking_attrs = (
-                "_dynamo_dynamic_indices",
-                "_dynamo_weak_dynamic_indices",
-                "_dynamo_unbacked_indices",
-                "_dynamo_strict_unbacked_indices",
-                "_dynamo_static_indices",
             )
+        ) and not isinstance(guard.originating_source, NumpyTensorSource):
+            # Keep track of all the tensor guard managers to insert
+            # NoAliasing check at the end.
+            self.no_tensor_aliasing_names.append(tensor_name)
+            self.no_tensor_aliasing_sources.append(guard.originating_source)
+            self.no_tensor_aliasing_guard_managers.append(guard_manager)
 
-            def read_marking(attr_name: str) -> Any:
-                marking = getattr(value, attr_name, None)
-                if self.save_guards and marking is not None:
-                    self.guard_tree_values[id(marking)] = marking
-                return marking
+        metadata = output_graph.input_source_to_sizes_strides[guard.originating_source]
+        size = convert_to_concrete_values(metadata["size"])
+        stride = convert_to_concrete_values(metadata["stride"])
+        device_index_is_current = _guard_device_index_is_current(
+            value, output_graph.compile_on_one_rank
+        )
 
-            expected_attrs: dict[str, set[int]] = {}
-            absent_attrs: list[str] = []
-            for attr_name in dim_marking_attrs:
-                if hasattr(value, attr_name):
-                    expected_attrs[attr_name] = read_marking(attr_name)
-                    code_part = f"((getattr({tensor_name}, '{attr_name}', set()).issubset({expected_attrs[attr_name]!r})) if hasattr({tensor_name}, '{attr_name}') else True)"
-                    code.append(code_part)
-                else:
-                    absent_attrs.append(attr_name)
-                    code_part = f"hasattr({tensor_name}, '{attr_name}') == False"
-                    code.append(code_part)
+        verbose_code_parts = get_verbose_code_parts(
+            get_tensor_guard_code_part(
+                value,
+                tensor_name,
+                size,
+                stride,
+                pytype,
+                dispatch_keys,
+                device_index_is_current,
+            ),
+            guard,
+        )
+        user_stack = guard.user_stack
+        guard_manager.add_tensor_match_guard(
+            value,
+            size,  # type: ignore[arg-type]
+            stride,  # type: ignore[arg-type]
+            tensor_name,
+            verbose_code_parts,
+            user_stack,
+            pytype,
+            dispatch_keys,
+            device_index_is_current,
+        )
 
-            # Dependent attributes: compared by value, and only when their gate
-            # attribute is present.
-            dependent_attrs: dict[str, tuple[Any, str]] = {}
-            gated_attrs = (
-                (
-                    "_dynamo_unbacked_indices",
-                    ("_dynamo_shape_ids", "_dynamo_unbacked_bounds"),
-                ),
-                ("_has_dynamo_dim_marking", ("_dynamo_dynamic_range",)),
-            )
-            for gate_attr, dep_attr_names in gated_attrs:
-                if not hasattr(value, gate_attr):
-                    continue
-                for attr_name in dep_attr_names:
-                    attr_value = read_marking(attr_name)
-                    dependent_attrs[attr_name] = (attr_value, gate_attr)
-                    code_part = f"((getattr({tensor_name}, '{attr_name}', None) == {attr_value!r}) if hasattr({tensor_name}, '{gate_attr}') else True)"
-                    code.append(code_part)
-
-            # Install a single C++ guard for all dimension marking attributes.
-            if expected_attrs or absent_attrs or dependent_attrs:
-                self.get_guard_manager(guard).add_dimension_marking_guard(
-                    expected_attrs,
-                    absent_attrs,
-                    dependent_attrs,
-                    get_verbose_code_parts(code, guard),
-                    guard.user_stack,
-                )
-
-            if len(code) > 0:
-                self._set_guard_export_info(guard, code)
+        # We consider TENSOR_MATCH guard to be important enough to be
+        # included in diff guard manager by default.
+        if not isinstance(value, torch.nn.Parameter):
+            self.guard_manager.diff_guard_sources.add(guard.name)
 
     # A util that in the case of export, adds data onto guards
     def _set_guard_export_info(
