@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.utils._pytree as pytree
 import torch.utils.checkpoint
 from torch._dynamo.backends.common import aot_autograd
+from torch._dynamo.exc import Unsupported
 from torch._dynamo.testing import (
     check_dynamic_shape_capture,
     CompileCounter,
@@ -3828,6 +3829,83 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(x, torch.ones(()))
         self.assertEqual(out, x)
 
+    def test_hops_with_proxied_args(self):
+        hops = torch.ops.higher_order
+        x = torch.tensor([0.25, 0.5, 0.75])
+        rng_state = torch.get_rng_state()
+        bernoulli = torch.ops.aten.bernoulli.default
+
+        def inc_(x):
+            x.add_(1)
+
+        def tracepoint(x):
+            return hops._export_tracepoint(x, kind="module_call_inputs", path="a")
+
+        def with_rng_state(x):
+            return hops.run_with_rng_state(rng_state, bernoulli, x)
+
+        def functionalized(x):
+            return hops.auto_functionalized(inc_op, x=x)
+
+        with torch.library._scoped_library("test_hops_with_proxied_args", "DEF") as lib:
+            lib.define("inc_(Tensor(a!) x) -> ()")
+            lib.impl("inc_", inc_, "CompositeExplicitAutograd")
+            inc_op = torch.ops.test_hops_with_proxied_args.inc_.default
+
+            for fn, hop, expected in (
+                (
+                    tracepoint,
+                    hops._export_tracepoint,
+                    (("placeholder",), {"kind": "module_call_inputs", "path": "a"}),
+                ),
+                (
+                    with_rng_state,
+                    hops.run_with_rng_state,
+                    (("placeholder", bernoulli, "placeholder"), {}),
+                ),
+                (
+                    functionalized,
+                    hops.auto_functionalized,
+                    ((inc_op,), {"x": "placeholder"}),
+                ),
+            ):
+                backend = EagerAndRecordGraphs()
+                out = torch.compile(fn, backend=backend, fullgraph=True)(x)
+                self.assertEqual(out, fn(x))
+                graph = backend.graphs[0].graph
+                (node,) = graph.find_nodes(op="call_function", target=hop)
+                call = pytree.tree_map_only(
+                    torch.fx.Node, lambda n: n.op, (node.args, node.kwargs)
+                )
+                self.assertEqual(call, expected)
+
+    def test_hops_with_proxied_args_torch_function(self):
+        hops = torch.ops.higher_order
+
+        class HandlesHops(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if isinstance(func, torch._ops.HigherOrderOperator):
+                    return "handled"
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        for hop, handled in (
+            (hops.run_with_rng_state, True),
+            (hops.inline_asm_elementwise, True),
+            (hops.auto_functionalized, True),
+            (hops._export_tracepoint, False),
+        ):
+            backend = EagerAndRecordGraphs()
+
+            @torch.compile(backend=backend, fullgraph=True)
+            def fn(x):
+                return hop(x, kind="module_call_inputs", path="a")
+
+            out = fn(torch.ones(3).as_subclass(HandlesHops))
+            self.assertEqual(len(backend.graphs), 0 if handled else 1)
+            if handled:
+                self.assertEqual(out, "handled")
+
     def test_wrap_with_set_grad_enabled_allows_aliasing_and_input_mutation(self):
         from torch._higher_order_ops.wrap import wrap_with_set_grad_enabled
 
@@ -3857,6 +3935,61 @@ class GraphModule(torch.nn.Module):
         out = torch.compile(fn, backend="eager", fullgraph=True)(x)
         self.assertEqual(x, torch.ones(()))
         self.assertEqual(out, x)
+
+    def _check_wrap_in_context_hop(self, hop, constants, non_constant_error):
+        n = len(constants)
+        # Scalars, because with dynamic shapes the sizes would be freevars
+        x = torch.tensor(2.0)
+        captured = torch.ones(())
+
+        def body(x, y):
+            return x * y, x + 1
+
+        def fn(x, y):
+            return hop(*constants, body, x, y)
+
+        backend = EagerAndRecordGraphs()
+        out = torch.compile(fn, backend=backend, fullgraph=True)(x, x + 1)
+        self.assertEqual(out, fn(x, x + 1))
+        (node,) = backend.graphs[0].graph.find_nodes(op="call_function", target=hop)
+        self.assertEqual(node.args[:n], constants)
+        self.assertEqual(
+            [arg.op for arg in node.args[n:]],
+            ["get_attr", "placeholder", "placeholder"],
+        )
+
+        def unexpected_kwargs(x):
+            return hop(*constants, body, x, y=x)
+
+        def non_constant_arg(x):
+            return hop(x, *constants[1:], body, x, x)
+
+        def unexpected_freevars(x):
+            return hop(*constants, lambda x: x + captured, x)
+
+        for bad_fn, error in (
+            (unexpected_kwargs, "unexpected kwargs"),
+            (non_constant_arg, non_constant_error),
+            (unexpected_freevars, "unexpected freevars"),
+        ):
+            with self.assertRaisesRegex(Unsupported, f"{hop.__name__}: {error}"):
+                torch.compile(bad_fn, backend="eager", fullgraph=True)(x)
+
+    def test_wrap_with_set_grad_enabled_args(self):
+        from torch._higher_order_ops.wrap import wrap_with_set_grad_enabled
+
+        self._check_wrap_in_context_hop(
+            wrap_with_set_grad_enabled, (False,), "non-constant grad_enabled"
+        )
+
+    def test_wrap_with_autocast_args(self):
+        from torch._higher_order_ops.wrap import wrap_with_autocast
+
+        self._check_wrap_in_context_hop(
+            wrap_with_autocast,
+            ("cpu", torch.bfloat16, True, None),
+            "expected constant arg",
+        )
 
     @requires_gpu_and_triton
     def test_wrap_inductor_compiled_regions_option(self):
