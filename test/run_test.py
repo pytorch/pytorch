@@ -1374,15 +1374,41 @@ def test_distributed_mpi(test_module, test_directory, options):
         print_to_stderr("mpiexec or mpirun not available -- MPI tests will be skipped")
         return 0
 
+    world_size = max(2, torch.cuda.device_count())
+    env = os.environ.copy()
+    env["TEST_REPORT_SOURCE_OVERRIDE"] = "dist-mpi"
     launcher_opts = []
+    slurm_job = "SLURM_JOBID" in env or "SLURM_JOB_ID" in env
+    local_launch = slurm_job and shutil.which("srun") is None
+    if local_launch:
+        env = {key: value for key, value in env.items() if not key.startswith("SLURM_")}
+        env.pop("I_MPI_PMI_LIBRARY", None)
+        for key in (
+            "HYDRA_BOOTSTRAP",
+            "HYDRA_LAUNCHER",
+            "HYDRA_RMK",
+            "I_MPI_HYDRA_BOOTSTRAP",
+            "I_MPI_HYDRA_RMK",
+            "OMPI_MCA_plm",
+            "OMPI_MCA_ras",
+            "PRTE_MCA_plm",
+            "PRTE_MCA_ras",
+        ):
+            if env.get(key) == "slurm":
+                del env[key]
+
     with open(os.devnull, "w") as devnull:
-        for flag in ("--allow-run-as-root", "--noprefix"):
+        flags = ["--allow-run-as-root", "--noprefix"]
+        if local_launch:
+            flags.append("--oversubscribe")
+        for flag in flags:
             try:
                 result = subprocess.call(
                     [launcher, *launcher_opts, flag, "-n", "1", "bash", "-c", ""],
                     stdout=devnull,
                     stderr=subprocess.STDOUT,
                     timeout=30,
+                    env=env,
                 )
             except subprocess.TimeoutExpired:
                 print_to_stderr(f"MPI launcher probe timed out: {flag}")
@@ -1390,9 +1416,6 @@ def test_distributed_mpi(test_module, test_directory, options):
             if result == 0:
                 launcher_opts.append(flag)
 
-    world_size = max(2, torch.cuda.device_count())
-    env = os.environ.copy()
-    env["TEST_REPORT_SOURCE_OVERRIDE"] = "dist-mpi"
     return run_test(
         test_module,
         test_directory,
