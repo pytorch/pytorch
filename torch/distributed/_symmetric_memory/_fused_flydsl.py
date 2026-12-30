@@ -53,6 +53,7 @@ from __future__ import annotations
 import collections
 import functools
 import os
+import warnings
 import weakref
 
 import torch
@@ -122,7 +123,12 @@ AUTO_MAX_LM = 2048
 AUTO_MAX_N = 14336
 _AGREE = f"TORCH_SYMM_MEM_ENABLE_FLYDSL_ASYNC_TP, {TILE_ENV}, TORCH_DISABLE_NATIVE_JIT, the FlyDSL and triton installs"
 
+# States per (group, device), and bytes of their symmetric buffers, past which _store_state warns. A model has about 8
+# shapes per M (two matmuls of each op, forward and backward); at M 65536, K = N = 16384 and TP 8 those hold 10 GiB.
+STATES_WARN = 32
+STATES_WARN_BYTES = 16 << 30
 _states: dict = {}
+_states_held: dict = {}  # (group name, device index) -> (states, bytes)
 _states_built: collections.Counter = collections.Counter()
 
 
@@ -499,6 +505,26 @@ def _rendezvous(buf, group_name):
     return hdl
 
 
+def _store_state(skey, st, group_name, device_index):
+    """Keep a new state. States are never evicted, so warn once per (group, device) on going past STATES_WARN states or
+    STATES_WARN_BYTES."""
+    where = (group_name, device_index)
+    count, held = _states_held.get(where, (0, 0))
+    warned = count > STATES_WARN or held > STATES_WARN_BYTES
+    # A state of a re-created group replaces one of the same size.
+    if skey not in _states:
+        count, held = count + 1, held + st.buf.nbytes
+    _states[skey] = st
+    _states_held[where] = count, held
+    if not warned and (count > STATES_WARN or held > STATES_WARN_BYTES):
+        warnings.warn(
+            f"FlyDSL AsyncTP holds {count} states with {held / 2**30:.1f} GiB of symmetric memory for group {group_name} "
+            f"on cuda:{device_index}. Each distinct call (shape, B layout, tile, dtype) keeps a symmetric buffer and a "
+            "compiled kernel for the life of the process; a varying number of rows per rank causes this, so pad or "
+            "bucket the rows"
+        )
+
+
 def _group_m(tpr):
     # XCD x starts on order positions [x * GROUP_M, (x + 1) * GROUP_M): this rank's own rows, which wait for no chunk,
     # only if 8 * GROUP_M <= tpr (tile rows per rank). Smaller groups reuse B less, so take the largest that fits.
@@ -655,9 +681,8 @@ def _ag_2d(a, b, k, n, b_t, group, scales=None, return_a=True):
                     "under CUDA graph capture; it compiles and rendezvouses, so make one eager call first"
                 )
             kc = KC.get((k, n, world), KC_DEFAULT[world])
-            st = _states[skey] = _AGState(
-                lm * world, k, n, cols, b_t, kc, group, b, tile
-            )
+            st = _AGState(lm * world, k, n, cols, b_t, kc, group, b, tile)
+            _store_state(skey, st, group.group_name, a.device.index)
         _order_streams(st)
         gat, c = st(a, b, scales)
     return (gat[:, :out_k].contiguous() if return_a else None), c
@@ -821,7 +846,7 @@ def _rs_2d(a, b, k, n, b_t, group, scales=None):
                     "call first"
                 )
             st = _RSState(m, k, n, b_t, r, (g, c), group, a, b)
-            _states[skey] = st
+            _store_state(skey, st, group.group_name, a.device.index)
         _order_streams(st)
         out = st(a, b, scales)
     return out[:, :cols].contiguous()

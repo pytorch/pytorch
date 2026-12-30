@@ -3713,6 +3713,41 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
             store.set_timeout(timedelta(seconds=-1))
             self.assertEqual(_fused_flydsl.barrier_ms(group), 0)
 
+    def test_states_warning(self) -> None:
+        """One warning per (group, device), when it goes past STATES_WARN states or STATES_WARN_BYTES; replacing a state
+        adds none."""
+        limit, max_bytes = _fused_flydsl.STATES_WARN, _fused_flydsl.STATES_WARN_BYTES
+
+        def store(rows, group="g", device=0, nbytes=1):
+            # The helper takes the group and device, not their places in a key: the two ops' keys differ.
+            st = mock.Mock(buf=mock.Mock(nbytes=nbytes))
+            _fused_flydsl._store_state((rows, group, device), st, group, device)
+
+        with (
+            mock.patch.dict(_fused_flydsl._states, clear=True),
+            mock.patch.dict(_fused_flydsl._states_held, clear=True),
+            mock.patch.object(_fused_flydsl.warnings, "warn") as warn,
+        ):
+            for rows in range(limit):
+                store(rows)
+                store(rows, "other")
+                store(rows, device=1)
+            store(0)
+            warn.assert_not_called()
+            for rows in (limit, limit, limit + 1):
+                store(rows)
+            warn.assert_called_once()
+            self.assertIn(f"{limit + 1} states", warn.call_args.args[0])
+            self.assertIn("group g on cuda:0", warn.call_args.args[0])
+            warn.reset_mock()
+            for rows in (0, 0, 1):
+                store(rows, "large", nbytes=max_bytes // 2)
+            warn.assert_not_called()
+            for rows in (2, 3):
+                store(rows, "large", nbytes=max_bytes // 2)
+            warn.assert_called_once()
+            self.assertIn("3 states with 24.0 GiB", warn.call_args.args[0])
+
 
 # [READ ME FIRST]
 # The `SymmMemEmptySetDeviceTest` suite parameterizes whether user sets the
