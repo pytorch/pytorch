@@ -335,6 +335,10 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
             hash_value,
         )
 
+    def test_compile_ignored_keys(self):
+        self.assertEqual(config._compile_ignored_keys, {"e_compile_ignored"})
+        self.assertEqual(config2._compile_ignored_keys, set())
+
     def test_dict_copy_semantics(self):
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=FutureWarning)

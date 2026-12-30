@@ -245,9 +245,10 @@ def register_run_with_rng_state_op():
         device = _rng_device(args, kwargs, "cuda")
         current_state = torch.cuda.get_rng_state(device)
         torch.cuda.set_rng_state(rng_state.cpu(), device)
-        out = op(*args, **kwargs)
-        torch.cuda.set_rng_state(current_state, device)
-        return out
+        try:
+            return op(*args, **kwargs)
+        finally:
+            torch.cuda.set_rng_state(current_state, device)
 
     @run_with_rng_state.py_impl(DispatchKey.CPU)
     def impl_cpu(rng_state, op, *args, **kwargs):
@@ -272,9 +273,10 @@ def register_run_with_rng_state_op():
         device = _rng_device(args, kwargs, "xpu")
         current_state = torch.xpu.get_rng_state(device)
         torch.xpu.set_rng_state(rng_state, device)
-        out = op(*args, **kwargs)
-        torch.xpu.set_rng_state(current_state, device)
-        return out
+        try:
+            return op(*args, **kwargs)
+        finally:
+            torch.xpu.set_rng_state(current_state, device)
 
     @run_with_rng_state.py_impl(ProxyTorchDispatchMode)
     def impl_proxy_dispatch_mode(mode, rng_state, op, *args, **kwargs):

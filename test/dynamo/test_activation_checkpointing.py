@@ -28,6 +28,10 @@ from torch._dynamo.testing import (
     CompileCounterWithBackend,
     normalize_gm,
 )
+from torch._functorch._aot_autograd.descriptors import (
+    PlainAOTOutput,
+    SavedForBackwardsNoVcCheckAOTOutput,
+)
 from torch._functorch._aot_autograd.utils import get_device_rng_state
 from torch._functorch.partitioners import has_recomputable_rng_ops, is_rng_op
 from torch._higher_order_ops.wrap import tag_activation_checkpoint
@@ -3923,6 +3927,40 @@ class ActivationCheckpointingRngStateTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(x.grad, x_ref.grad)
         # A recompile for the second size would skip the size check under test.
         self.assertEqual(cnt.frame_count, 1)
+
+    @torch._functorch.config.patch(graphsafe_rng_functionalization=False)
+    def test_compile_checkpoint_random_op_forward_output_descs(self, device):
+        def gn(x):
+            return F.dropout(torch.sin(x), p=0.5, training=True)
+
+        def fn(x):
+            y = torch.utils.checkpoint.checkpoint(gn, x, use_reentrant=False)
+            return y.reshape(x.shape[0] * x.shape[1]) * x.shape[0]
+
+        fw_graphs = []
+
+        def fw_compiler(gm, example_inputs):
+            fw_graphs.append(gm)
+            return gm
+
+        backend = aot_autograd(fw_compiler=fw_compiler, bw_compiler=nop)
+        x = torch.randn(8, 16, device=device, requires_grad=True)
+        compiled_fn = torch.compile(fn, backend=backend, fullgraph=True, dynamic=True)
+        compiled_fn(x).sum().backward()
+
+        output = fw_graphs[0].graph.output_node()
+        outputs, descs = output.args[0], output.meta["desc"]
+        self.assertEqual(len(descs), len(outputs))
+        self.assertEqual(len(output.meta["output_stack_traces"]), len(outputs))
+        # The RNG state is the last saved tensor; the saved symints follow it.
+        state = [type(d) for d in descs].index(SavedForBackwardsNoVcCheckAOTOutput)
+        save_op = torch._prims.rng_prims.run_and_save_rng_state
+        self.assertIs(outputs[state].args[0].target, save_op)
+        symints = [n.meta["val"] for n in outputs[state + 1 :]]
+        self.assertGreater(len(symints), 0)
+        self.assertTrue(all(isinstance(val, torch.SymInt) for val in symints))
+        saved = [d.idx for d in descs if not isinstance(d, PlainAOTOutput)]
+        self.assertEqual(saved, list(range(len(saved))))
 
 
 instantiate_device_type_tests(

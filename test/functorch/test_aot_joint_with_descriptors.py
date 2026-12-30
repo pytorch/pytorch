@@ -21,6 +21,7 @@ from torch._functorch._aot_autograd.descriptors import (
     ParamAOTInput,
     PlainAOTInput,
     PlainAOTOutput,
+    SavedForBackwardsNoVcCheckAOTOutput,
 )
 from torch._functorch._aot_autograd.fx_utils import (
     get_all_input_and_grad_nodes,
@@ -48,6 +49,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    parametrize,
     run_tests,
     skipIfCrossRef,
     skipIfTorchDynamo,
@@ -1359,70 +1361,102 @@ class TestAOTJointWithDescriptorsDevice(TestCase):
             in custom_metadata
         )
 
-    @onlyAccelerator
+    def _compile_with_descriptors(self, model, inputs):
+        graphs = {}
+
+        def compiler(name):
+            def compile_fn(gm, example_inputs):
+                graphs[name] = gm
+                return boxed_nop_preserve_node_meta(gm, example_inputs)
+
+            return compile_fn
+
+        gm = dynamo_graph_capture_for_export(model)(*inputs)
+        with tracing(gm.meta.get("tracing_context", None)), ExitStack() as stack:
+            jd = aot_export_joint_with_descriptors(stack, gm, inputs)
+            compiled_fn = aot_compile_joint_with_descriptors(
+                jd, fw_compiler=compiler("fw"), bw_compiler=compiler("bw")
+            )
+        return compiled_fn, graphs
+
+    @parametrize("in_hop", [False, True])
     @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
-    def test_export_compile_rng_hop_has_no_graphsafe_rng_inputs(self, device):
+    def test_export_compile_checkpointed_rng(self, device, in_hop):
         def inner(x):
             return torch.nn.functional.dropout(torch.sin(x), p=0.5)
 
-        @torch.compiler.nested_compile_region
         def region(x):
             return torch.utils.checkpoint.checkpoint(inner, x, use_reentrant=False)
+
+        if in_hop:
+            region = torch.compiler.nested_compile_region(region)
 
         class CheckpointedDropout(nn.Module):
             def forward(self, x):
                 return region(x)
 
-        model = CheckpointedDropout().to(device)
-        inputs = (torch.randn(8, device=device, requires_grad=True),)
-        fw_graphs = []
-        bw_graphs = []
+        x = torch.randn(64, device=device, requires_grad=True)
+        model = CheckpointedDropout()
+        compiled_fn, graphs = self._compile_with_descriptors(model, (x,))
+        out = compiled_fn(x)
+        out.sum().backward()
+        # The recomputed dropout reuses the forward mask.
+        self.assertEqual(x.grad, (out != 0) * 2 * torch.cos(x))
 
-        def fw_compiler(gm, example_inputs):
-            fw_graphs.append(gm)
-            return boxed_nop_preserve_node_meta(gm, example_inputs)
+        def nodes(gm, op):
+            gms = [m for m in gm.modules() if isinstance(m, torch.fx.GraphModule)]
+            return [n for m in gms for n in m.graph.nodes if n.op == op]
 
-        def bw_compiler(gm, example_inputs):
-            bw_graphs.append(gm)
-            return boxed_nop_preserve_node_meta(gm, example_inputs)
+        rng_prims = torch._prims.rng_prims
+        fw_targets = {n.target for n in nodes(graphs["fw"], "call_function")}
+        bw_targets = {n.target for n in nodes(graphs["bw"], "call_function")}
+        self.assertIn(rng_prims.run_and_save_rng_state, fw_targets)
+        self.assertIn(rng_prims.run_with_rng_state, bw_targets)
+        # Graphsafe RNG would add Generator inputs that have no descriptor.
+        for gm in graphs.values():
+            names = [n.name for n in nodes(gm, "placeholder")]
+            graphsafe = [s for s in names if s.startswith(("fwd_rng", "bwd_rng"))]
+            self.assertEqual(graphsafe, [])
 
-        gm = dynamo_graph_capture_for_export(model)(*inputs)
-        with tracing(gm.meta.get("tracing_context", None)):
-            with ExitStack() as stack:
-                joint_with_descriptors = aot_export_joint_with_descriptors(
-                    stack, gm, inputs
-                )
-                compiled_fn = aot_compile_joint_with_descriptors(
-                    joint_with_descriptors,
-                    fw_compiler=fw_compiler,
-                    bw_compiler=bw_compiler,
-                )
+        fw_output = graphs["fw"].graph.output_node()
+        descs = fw_output.meta["desc"]
+        self.assertEqual(len(descs), len(fw_output.args[0]))
+        self.assertEqual(len(fw_output.meta["output_stack_traces"]), len(descs))
+        self.assertIsInstance(descs[0], PlainAOTOutput)
+        self.assertEqual([d.idx for d in descs[1:]], list(range(len(descs) - 1)))
+        if not in_hop:
+            # The RNG state is the last saved tensor.
+            self.assertIsInstance(descs[-1], SavedForBackwardsNoVcCheckAOTOutput)
 
-        compiled_fn(*inputs).sum().backward()
-        self.assertEqual(len(fw_graphs), 1)
-        self.assertEqual(len(bw_graphs), 1)
+    def test_export_compile_checkpointed_rng_with_stashed_tensor(self, device):
+        class Stash(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, b, z):
+                ctx.b = b  # Not save_for_backward: eager does not check its version.
+                return z * 2
 
-        fw_placeholder_names = [
-            node.name
-            for module in fw_graphs[0].modules()
-            if isinstance(module, torch.fx.GraphModule)
-            for node in module.graph.find_nodes(op="placeholder")
-        ]
-        self.assertFalse(
-            any("fwd_rng_state" in name for name in fw_placeholder_names),
-            fw_placeholder_names,
-        )
+            @staticmethod
+            def backward(ctx, grad):
+                return None, grad * 2 + ctx.b
 
-        bw_placeholder_names = [
-            node.name
-            for module in bw_graphs[0].modules()
-            if isinstance(module, torch.fx.GraphModule)
-            for node in module.graph.find_nodes(op="placeholder")
-        ]
-        self.assertFalse(
-            any("bwd_rng_state" in name for name in bw_placeholder_names),
-            bw_placeholder_names,
-        )
+        def inner(z):
+            return torch.nn.functional.dropout(torch.sin(z), p=0.5)
+
+        class StashAfterCheckpointedDropout(nn.Module):
+            def forward(self, b, z):
+                z = torch.utils.checkpoint.checkpoint(inner, z, use_reentrant=False)
+                return Stash.apply(b, z)
+
+        b = torch.zeros(64, device=device)
+        z = torch.randn(64, device=device, requires_grad=True)
+        model = StashAfterCheckpointedDropout()
+        compiled_fn, _ = self._compile_with_descriptors(model, (b, z))
+        out = compiled_fn(b, z)
+        # The RNG state must not take the stashed tensor's place among the saved
+        # tensors that the runtime does not version-check.
+        b.add_(1)
+        out.sum().backward()
+        self.assertEqual(z.grad, (out != 0) * 6 * torch.cos(z))
 
 
 instantiate_device_type_tests(

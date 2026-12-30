@@ -19,6 +19,7 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     OpDTypes,
     onlyAccelerator,
+    deviceCountAtLeast,
 )
 from torch.testing._internal.common_methods_invocations import (
     op_db,
@@ -393,28 +394,38 @@ class TestPrimsDevice(TestCase):
         self.assertEqual(ref1, res3)
         self.assertEqual(ref2, res4)
 
-    @dtypes(torch.float32)
-    def test_functional_rng_wrappers_non_current_device(self, device, dtype):
-        device_type = torch.device(device).type
-        if device_type == "cpu":
-            self.skipTest("requires an accelerator")
-        device_mod = torch.get_device_module(device_type)
-        if device_mod.device_count() < 2:
-            self.skipTest("requires two devices")
-        other = torch.device(device_type, 1)
+    @parametrize("device_from_tensor", [False, True])
+    @deviceCountAtLeast(2)
+    @onlyAccelerator
+    def test_functional_rng_wrappers_non_current_device(self, devices, device_from_tensor):
+        current, other = torch.device(devices[0]), torch.device(devices[1])
+        device_mod = torch.get_device_module(current)
+        run_and_save_rng_state = torch._prims.rng_prims.run_and_save_rng_state
+        run_with_rng_state = torch._prims.rng_prims.run_with_rng_state
+        if device_from_tensor:
+            op, args, kwargs = torch.rand_like, (torch.empty(10, device=other),), {}
+        else:
+            op, args, kwargs = torch.rand, (10,), {"device": other}
 
-        torch.manual_seed(123)
-        ref = torch.rand(10, device=other, dtype=dtype)
+        def seed():
+            torch.manual_seed(123)
+            # manual_seed leaves all generators in the same state; make them differ.
+            torch.rand(3, device=current)
 
-        torch.manual_seed(123)
-        with device_mod.device(0):
-            current_before = device_mod.get_rng_state(0)
-            rng_state, res = torch._prims.rng_prims.run_and_save_rng_state(torch.rand, 10, device=other, dtype=dtype)
+        seed()
+        ref = op(*args, **kwargs)
+
+        seed()
+        with device_mod.device(current):
+            current_state = device_mod.get_rng_state(current)
+            rng_state, res = run_and_save_rng_state(op, *args, **kwargs)
             self.assertEqual(res, ref)
-            self.assertEqual(device_mod.get_rng_state(0), current_before)
-            replay = torch._prims.rng_prims.run_with_rng_state(rng_state, torch.rand, 10, device=other, dtype=dtype)
-            self.assertEqual(replay, ref)
-            self.assertEqual(device_mod.get_rng_state(0), current_before)
+            op(*args, **kwargs)
+            other_state = device_mod.get_rng_state(other)
+            self.assertEqual(run_with_rng_state(rng_state, op, *args, **kwargs), ref)
+            # The replay restores the generator it used and leaves the current one alone.
+            self.assertEqual(device_mod.get_rng_state(other), other_state)
+            self.assertEqual(device_mod.get_rng_state(current), current_state)
 
 
 class TestPrimsBasic(TestCase):

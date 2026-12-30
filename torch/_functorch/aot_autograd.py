@@ -164,13 +164,14 @@ from .partitioners import default_partition
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from torch._inductor.compile_fx import CompilerConfigExtra
     from torch._inductor.output_code import OutputCode
     from torch._inductor.utils import InputType
     from torch._ops import OperatorBase, OpOverload
     from torch._subclasses.fake_tensor import CppFakeTensorMode
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 _P = ParamSpec("_P")
@@ -537,10 +538,15 @@ def create_aot_state(
     # TODO: Chillee argues that dynamo itself should pass in fake tensors to
     # the list of arguments when compiling; at the moment we do not do this
 
-    decompositions = aot_config.decompositions or {}
-    decompositions = {
-        **aot_autograd_decompositions,
-        **decompositions,
+    decompositions: dict[Any, Any] = {
+        **cast(
+            "Mapping[OperatorBase, Callable[..., Any]]",
+            aot_autograd_decompositions,
+        ),
+        **cast(
+            "Mapping[OperatorBase, Callable[..., Any]]",
+            aot_config.decompositions or {},
+        ),
     }
 
     if config.functionalize_rng_ops:
@@ -552,7 +558,7 @@ def create_aot_state(
 
     aot_config = dataclasses.replace(
         aot_config,
-        decompositions=cast("dict[OpOverload, Callable[..., Any]]", decompositions),
+        decompositions=cast("dict[OperatorBase, Callable[..., Any]]", decompositions),
     )
 
     # Check flat_args to see if they're already fake.  If so, use that fake
@@ -748,7 +754,7 @@ def aot_function(
     fw_compiler: AOTDispatchCompiler,
     bw_compiler: AOTDispatchCompiler | None = None,
     partition_fn: Callable[..., Any] = default_partition,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     num_params_buffers: int = 0,
     keep_inference_input_mutations: bool = False,
     inference_compiler: AOTDispatchCompiler | None = None,
@@ -978,7 +984,7 @@ def autograd_cache_key(
 def prepare_aot_config(
     mod: nn.Module,
     args: Iterable[Any],
-    decompositions: dict[OpOverload, Callable[..., Any]] | None,
+    decompositions: _DecompositionTable | None,
     keep_inference_input_mutations: bool,
     ignore_shape_env: bool,
     *,
@@ -1078,7 +1084,7 @@ def prepare_aot_module_simplified(
     mod: nn.Module,
     args: Iterable[Any],
     kwargs: dict[str, Any] | None,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None,
+    decompositions: _DecompositionTable | None,
     keep_inference_input_mutations: bool,
     ignore_shape_env: bool,
     flatten: bool,
@@ -1179,7 +1185,7 @@ def aot_module_simplified(
     fw_compiler: AOTDispatchCompiler,
     bw_compiler: AOTDispatchCompiler | None = None,
     partition_fn: Callable[..., Any] = default_partition,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     keep_inference_input_mutations: bool = False,
     inference_compiler: AOTDispatchCompiler | None = None,
     # TODO: This doesn't seem to be used in any nontrivial way, check if it's
@@ -1355,7 +1361,7 @@ def aot_export_joint_with_descriptors(
     args: tuple[Any, ...],
     kwargs: dict[str, Any] | None = None,
     *,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     keep_inference_input_mutations: bool = False,
     ignore_shape_env: bool = False,
     disable_functionalization: bool = False,
@@ -1503,6 +1509,11 @@ def aot_compile_joint_with_descriptors(
     Note: We do NOT instantiate the module; this gives you the flexibility to subclass it and
     customize its behavior without having to worry about FQN rebinding.
 
+    Note: A recomputed RNG op (e.g. dropout under activation checkpointing) saves the
+    device's RNG state in the forward graph and restores it in the backward graph, also
+    on devices with graphsafe RNG, whose Generator inputs have no descriptor. Inductor
+    runs these ops outside of CUDA graphs.
+
     Args:
         serializable: If True, configures the compilation to produce a serializable
             callable by leveraging AOTAutogradCache machinery. This sets up the
@@ -1583,8 +1594,8 @@ def aot_compile_joint_with_descriptors(
 
 @contextlib.contextmanager
 def _aot_export_decomposition_context(
-    decompositions: dict[OpOverload, Callable[..., Any]] | None,
-) -> Iterator[dict[OpOverload, Callable[..., Any]] | None]:
+    decompositions: _DecompositionTable | None,
+) -> Iterator[_DecompositionTable | None]:
     if decompositions is None:
         yield decompositions
         return
@@ -1604,14 +1615,14 @@ def _aot_export_decomposition_context(
         decomp_table
     )
     with _override_composite_implicit_decomp(cia_to_decomp):
-        yield cast("dict[OpOverload, Callable[..., Any]]", python_decomp_table)
+        yield python_decomp_table
 
 
 def aot_export_module(
     mod: nn.Module,
     args: Iterable[Any],
     *,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     # If true, we'll return a joint forward-backward graph,
     # As well as metadata on the loss + gradients in the backward.
     trace_joint: bool,
@@ -1834,7 +1845,7 @@ def aot_export_joint_simple(
     # it will assume that params/buffers are static.
     # With the new inferred dynamic shapes API, maybe this doesn't matter?
     num_params_buffers: int = 0,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
 ) -> Callable[..., Any]:
     """
     A simplified version of export. Used by higher order operators.
@@ -1946,7 +1957,7 @@ def _aot_export_function(
     args: tuple[Any, ...],
     *,
     num_params_buffers: int = 0,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     # If we're exporting a joint graph and we don't want any tangent inputs in the graph
     # (because we are backpropping through a scalar 1 loss),
     # we need to explicitly specify not to include tangents in the graph.
