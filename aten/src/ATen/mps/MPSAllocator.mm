@@ -399,13 +399,16 @@ bool MPSHeapAllocatorImpl::coalesce_free_blocks(AllocParams& params) {
 }
 
 bool MPSHeapAllocatorImpl::alloc_heap(AllocParams& params) {
-  const size_t allocated = current_allocated_size();
-  if (allocated >= m_max_total_allowed_size) {
+  if (m_max_total_allowed_size != std::numeric_limits<size_t>::max() &&
+      current_allocated_size() + params.size() > m_max_total_allowed_size) {
     return false;
   }
+  // Use a request-sized heap if a 1 GiB one would not fit in the working set or the process limit
+  if (current_allocated_size() + kXLargeHeap > std::min(m_max_total_allowed_size, max_device_size())) {
+    params.has_memory_pressure = true;
+  }
   BufferPool& pool = *params.pool;
-  HeapBlock* heap =
-      HeapBlock::createHeapBlock(params, pool.device, pool.usage, allocated, m_max_total_allowed_size - allocated);
+  HeapBlock* heap = HeapBlock::createHeapBlock(params, pool.device, pool.usage);
   if (!heap) {
     return false; // this will cause releasing pool buffers to free up memory
   }
