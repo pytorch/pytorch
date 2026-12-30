@@ -92,10 +92,7 @@ typename FlightRecorder<EventType>::TraceIdentifier FlightRecorder<EventType>::
   auto traceback =
       torch::CapturedTraceback::gather(true, true, capture_cpp_stack_);
   std::lock_guard<std::mutex> guard(mutex_);
-  if (!all_pg_status_.contains(pg_id)) {
-    // Current pg_status is not in FR.
-    all_pg_status_[pg_id] = std::move(pg_status);
-  }
+  all_pg_status_.try_emplace(pg_id, std::move(pg_status));
 
   TORCH_CHECK(reset_epoch_start_idx_.contains(reset_epoch_));
 
@@ -169,7 +166,7 @@ void FlightRecorder<EventType>::record_pg_ranks(
 
 template <typename EventType>
 void FlightRecorder<EventType>::record_accelerator_version(
-    const std::string comm_lib_version) {
+    std::string comm_lib_version) {
   if (!enabled_) {
     return;
   }
