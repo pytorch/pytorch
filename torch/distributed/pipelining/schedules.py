@@ -2034,6 +2034,7 @@ def _send_edges(
     sends: list[tuple[tuple[int, int], _Action]],
     targets: dict[_PeerKey, tuple[int, int]],
     *,
+    require_match: bool,
     stage_to_rank: Callable[[int], int] | None = None,
 ) -> dict[tuple[int, int], tuple[int, int]]:
     """Match sends to peer nodes by receive type, stage and microbatch.
@@ -2046,7 +2047,7 @@ def _send_edges(
         stage, recv = _send_destination(send)
         peer = stage_to_rank(stage) if stage_to_rank is not None else None
         target = targets.get((peer, recv, stage, send.microbatch_index))
-        if stage_to_rank is not None and target is None:
+        if require_match and target is None:
             raise ValueError(f"Pipeline send {send} has no matching receive")
         if target is not None:
             edges[node] = target
@@ -2075,8 +2076,7 @@ def _topological_order(
         rank, index = next(node for node, degree in in_degree.items() if degree)
         raise ValueError(
             f"Pipeline dependency cycle blocks rank {rank}, action {index} "
-            f"({comm_actions[rank][index]}). Check the wait and receive order "
-            "in the compute_comms schedule."
+            f"({comm_actions[rank][index]}). Check the order of dependent actions."
         )
     return ordered
 
@@ -2114,32 +2114,36 @@ def _backward_send_wait_positions(
             if action.computation_type in (SEND_F, SEND_B):
                 sends.append((node, action))
 
-    send_consumers = _send_edges(sends, consumers)
+    send_consumers = _send_edges(sends, consumers, require_match=False)
     for node, consumer in send_consumers.items():
         successors[node].append(consumer)
 
-    reverse_order = [
-        (node, send_consumers.get(node))
-        for node in reversed(_topological_order(comm_actions, successors))
-    ]
+    # Only sends can cross ranks. Link each send to the next send on its
+    # own rank and the next one after its peer's consumer. Index zero marks
+    # the end of a rank. Reverse order puts both links before their user.
+    next_send = {rank: [0] * (len(ops) + 1) for rank, ops in comm_actions.items()}
+    links = []
+    for node in reversed(_topological_order(comm_actions, successors)):
+        owner, index = node
+        local = next_send[owner][index + 1]
+        consumer = send_consumers.get(node)
+        if consumer is None:
+            next_send[owner][index] = local
+        else:
+            peer, compute = consumer
+            links.append((local, peer, compute, next_send[peer][compute]))
+            next_send[owner][index] = len(links)
+
     waits: dict[tuple[int, int], list[_Action]] = defaultdict(list)
-    # Only the sender's column is needed for each wait. Compute one column
-    # at a time to keep temporary storage linear in the number of actions.
     for rank, actions in comm_actions.items():
         end = len(actions)
-        first_reachable = {
-            owner: [end] * (len(ops) + 1) for owner, ops in comm_actions.items()
-        }
-        for (owner, index), consumer in reverse_order:
-            first = first_reachable[owner]
-            if owner == rank:
-                first[index] = index
-                continue
-            # Follow local order and, for sends, the edge to the peer's compute.
-            first[index] = first[index + 1]
-            if consumer is not None:
-                peer, compute = consumer
-                first[index] = min(first[index], first_reachable[peer][compute])
+        # A path enters the target rank at a consumer. Otherwise continue
+        # from the next send, keeping just one rank's column at a time.
+        first_reachable = [end]
+        for local, peer, compute, remote in links:
+            via_peer = compute if peer == rank else first_reachable[remote]
+            via_local = first_reachable[local]
+            first_reachable.append(min(via_local, via_peer))
 
         for i, action in enumerate(actions):
             if action.computation_type != SEND_B:
@@ -2148,7 +2152,9 @@ def _backward_send_wait_positions(
             if consumer is None:
                 continue
             peer, compute = consumer
-            after = first_reachable[peer][compute]
+            after = (
+                compute if peer == rank else first_reachable[next_send[peer][compute]]
+            )
             if i < after < end:
                 waits[(rank, after)].append(
                     _Action(action.stage_index, WAIT_SEND_B, action.microbatch_index)
@@ -2314,7 +2320,9 @@ def _add_wait_send_budget(
                 )
             ] = node
 
-    send_edges = _send_edges(sends, recv_nodes, stage_to_rank=stage_to_rank)
+    send_edges = _send_edges(
+        sends, recv_nodes, require_match=True, stage_to_rank=stage_to_rank
+    )
     matching_recv: dict[_SendKey, tuple[int, int]] = {}
     for node, send in sends:
         if send.microbatch_index is None:
@@ -2367,18 +2375,15 @@ def _add_wait_send_budget(
     rank_columns = {rank: i for i, rank in enumerate(ranks)}
     clocks: dict[tuple[int, int], list[int]] = {}
 
-    def update_clock(source: tuple[int, int], target: tuple[int, int]) -> bool:
+    def update_clock(source: tuple[int, int], target: tuple[int, int]) -> None:
         incoming = clocks[source]
         if target not in clocks:
             clocks[target] = incoming.copy()
-            return True
+            return
         clock = clocks[target]
-        changed = False
         for column, value in enumerate(incoming):
             if value > clock[column]:
                 clock[column] = value
-                changed = True
-        return changed
 
     for node in _topological_order(comm_actions, edges):
         rank, index = node
@@ -2414,13 +2419,26 @@ def _add_wait_send_budget(
         if old_before_node is not None:
             remove_edge(recv_node, old_before_node)
         add_edge(recv_node, before_node)
-        # The earlier wait still implies the old dependency through local
-        # order. Only propagate increases caused by the new edge.
-        pending = deque([(recv_node, before_node)])
-        while pending:
-            source, target = pending.popleft()
-            if update_clock(source, target):
-                pending.extend((target, successor) for successor in edges[target])
+        # The earlier wait still implies the old dependency via local order.
+        # Only propagate ancestors of the receive that are new at this wait.
+        # Once a node already depends on the receive, so do its successors.
+        if not is_reachable(recv_node, before_node):
+            current = clocks[before_node]
+            changes = [
+                (column, value)
+                for column, value in enumerate(clocks[recv_node])
+                if value > current[column]
+            ]
+            pending = [before_node]
+            while pending:
+                target = pending.pop()
+                if is_reachable(recv_node, target):
+                    continue
+                clock = clocks[target]
+                for column, value in changes:
+                    if value > clock[column]:
+                        clock[column] = value
+                pending.extend(edges[target])
         wait_before[send_key] = before_node
         moved_waits.add(send_key)
 

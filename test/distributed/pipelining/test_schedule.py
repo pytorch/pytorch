@@ -4,6 +4,7 @@ import copy
 import csv
 import logging
 import os
+from collections import defaultdict
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -2256,7 +2257,7 @@ class TestSchedulePlan(TestCase):
         with self.assertRaisesRegex(
             ValueError,
             r"Pipeline dependency cycle blocks rank 0, action 3 \(0RECV_B0\)\. "
-            "Check the wait and receive order in the compute_comms schedule",
+            "Check the order of dependent actions",
         ):
             _add_wait_send_budget(
                 cyclic_waits, stage_to_rank=lambda stage: stage, max_outstanding_sends=1
@@ -3643,6 +3644,46 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
         )
         self.assertEqual(result[1], expected)
 
+    @parametrize(
+        "ScheduleClass",
+        [
+            ScheduleInterleaved1F1B,
+            ScheduleInterleavedZeroBubble,
+            ScheduleZBVZeroBubble,
+            ScheduleLoopedBFS,
+            ScheduleDualPipeV,
+        ],
+    )
+    def test_deferred_receives_match_peer_sends(self, ScheduleClass):
+        for pp in (2, 3, 4, 8):
+            for batches in (2 * pp, 4 * pp, 8 * pp, 16 * pp):
+                with self.subTest(pp=pp, microbatches=batches):
+                    stages = [
+                        MockPipelineStage(
+                            group_size=pp, group_rank=0, num_stages=2 * pp
+                        )
+                        for _ in range(2)
+                    ]
+                    schedule = ScheduleClass(stages, batches, defer_pp_recv=True)
+                    ranks = schedule.stage_index_to_group_rank
+                    sends = defaultdict(list)
+                    receives = defaultdict(list)
+                    # Forward and backward messages share a peer stream. Match
+                    # the ordered (source stage, destination stage, microbatch)
+                    # sequence without relying on the simulator's readiness check.
+                    for rank, actions in schedule.pipeline_order_with_comms.items():
+                        for action in actions:
+                            op = action.computation_type
+                            stage = action.stage_index
+                            mb = action.microbatch_index
+                            if op in (SEND_F, SEND_B):
+                                dst = stage + (1 if op == SEND_F else -1)
+                                sends[rank, ranks[dst]].append((stage, dst, mb))
+                            elif op in (RECV_F, RECV_B):
+                                src = stage + (-1 if op == RECV_F else 1)
+                                receives[ranks[src], rank].append((src, stage, mb))
+                    self.assertEqual(receives, sends)
+
     def test_defer_recv_ops_no_deadlock(self):
         """Tests the issue from pytorch/pytorch#172668: RECV_F for stage 2 should not
         be placed before unrelated compute op 0F1 on the same rank, and the deferred
@@ -3697,11 +3738,9 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
         recv_f0_pos_no_overlap = find_action(rank0_no_overlap, 2, RECV_F, 0)
         self.assertGreater(recv_f0_pos_no_overlap, recv_f0_pos_overlap)
 
-        # On rank 1 (higher rank, no flush constraint) the strict invariant
-        # holds: every standalone RECV is placed immediately before the
-        # compute op that consumes it. Apply the strict
-        # assertEqual(recv_pos, consumer_pos - 1) check that is the core
-        # invariant _defer_recv_ops is supposed to guarantee.
+        # In this schedule rank 1 can post each receive just before use.
+        # Other schedules may need to post earlier receives from the same
+        # peer together to preserve their order.
         rank1_no_overlap = schedule_ops_no_overlap[1]
         rank1_overlap = schedule_ops_overlap[1]
 
