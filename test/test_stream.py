@@ -6,7 +6,7 @@ import unittest
 
 import torch
 from torch.testing._internal.common_device_type import (
-    expectedFailureMPS,
+    expectedFailureCUDA,
     expectedFailureXPU,
     instantiate_device_type_tests,
     skipXPUIf,
@@ -18,6 +18,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipCUDANonDefaultStreamIf,
+    subtest,
     TEST_ACCELERATOR,
     TEST_CUDA,
     TestCase,
@@ -62,13 +63,32 @@ class TestStream(TestCase):
         else:
             raise NotImplementedError(f"stream '{stream}' not recognized")
 
-    def test_stream(self, device):
+    # If use_generic_stream is set, create stream with `torch.Stream`.
+    # Otherwise, use the module-specific `torch.<device>.Stream`.
+    def _get_user_stream(self, use_generic_stream):
+        if use_generic_stream:
+            return torch.Stream(device=self.device_type)
+        else:
+            return torch.get_device_module(self.device_type).Stream()
+
+    def _get_event(self, generic, **kwargs):
+        if generic:
+            return torch.Event(device=self.device_type, **kwargs)
+        else:
+            return torch.get_device_module(self.device_type).Event(**kwargs)
+
+    @parametrize(
+        "use_generic_stream",
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
+    )
+    def test_stream(self, device, use_generic_stream):
         m = torch.get_device_module(device)
-        s0 = m.Stream()
-        s1 = m.Stream()
+        s0 = self._get_user_stream(use_generic_stream)
+        s1 = self._get_user_stream(use_generic_stream)
         self.assertNotEqual(s0, s1)
 
-        if self.device_type == "cuda":
+        if self.device_type == "cuda" and not use_generic_stream:
             self.assertEqual(m.default_stream().cuda_stream, 0)
             self.assertNotEqual(s0.cuda_stream, 0)
 
@@ -79,13 +99,18 @@ class TestStream(TestCase):
         with m.stream(None):
             self.assertEqual(m.current_stream(), prev_stream)
 
-    def test_set_stream(self, device):
+    @parametrize(
+        "use_generic_stream",
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
+    )
+    def test_set_stream(self, device, use_generic_stream):
         m = torch.get_device_module(device)
-        s0 = m.Stream()
+        s0 = self._get_user_stream(use_generic_stream)
         m.set_stream(s0)
         s1 = m.current_stream()
         self.assertEqual(s0, s1)
-        s2 = m.Stream()
+        s2 = self._get_user_stream(use_generic_stream)
         self.assertFalse(s0 == s2)
         m.set_stream(s2)
         with m.stream(s0):
@@ -98,7 +123,6 @@ class TestStream(TestCase):
         self.assertTrue(f"torch.{self.device_type}.Stream" in str(s))
 
     # torch.mps.Event.__repr__ does not produce the correct output
-    @expectedFailureMPS
     def test_stream_event_repr(self, device):
         m = torch.get_device_module(device)
         e = m.Event()
@@ -107,10 +131,11 @@ class TestStream(TestCase):
         self.assertTrue(f"torch.{self.device_type}.Event" in str(e))
 
     @skipCUDANonDefaultStreamIf(True)
-    def test_stream_query(self, device):
+    @parametrize("use_generic_stream", [True, False])
+    def test_stream_query(self, device, use_generic_stream):
         m = torch.get_device_module(device)
         current_stream = m.current_stream()
-        user_stream = m.Stream()
+        user_stream = self._get_user_stream(use_generic_stream)
         self.assertTrue(user_stream.query())
         tensor1 = torch.ByteTensor(5).pin_memory()
         current_stream.synchronize()
@@ -197,9 +222,14 @@ class TestStream(TestCase):
 
     # Check that the stream is reset correctly if an exception is raised within
     # another stream's context.
-    def test_exception_reset(self, device):
+    @parametrize(
+        "use_generic_stream",
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
+    )
+    def test_exception_reset(self, device, use_generic_stream):
         m = torch.get_device_module(device)
-        s1 = m.Stream()
+        s1 = self._get_user_stream(use_generic_stream)
 
         # Note: Use a custom exception type so that any unexpected errors inside
         # the `try` block pass through to fail the test
@@ -217,20 +247,30 @@ class TestStream(TestCase):
             self.assertEqual(m.current_stream(), prev_stream)
 
     @parametrize("stream_init", ["default", "user"])
-    def test_stream_context_manager(self, device, stream_init):
+    @parametrize(
+        "use_generic_stream",
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
+    )
+    def test_stream_context_manager(self, device, stream_init, use_generic_stream):
         m = torch.get_device_module(device)
         m.set_stream(self._get_stream_by_name(stream_init))
         prev_stream = m.current_stream()
-        with m.Stream() as stream:
+        with self._get_user_stream(use_generic_stream) as stream:
             self.assertEqual(stream, m.current_stream())
         self.assertEqual(prev_stream, m.current_stream())
 
     # Check that the stream is reset correctly with nested contexts
-    def test_nested_reset(self, device):
+    @parametrize(
+        "use_generic_stream",
+        # `torch.(xpu|cuda).Stream` do not support comparison to `torch.Stream`
+        [subtest(True, decorators=[expectedFailureXPU, expectedFailureCUDA]), False],
+    )
+    def test_nested_reset(self, device, use_generic_stream):
         m = torch.get_device_module(device)
         s0 = m.current_stream()
-        s1 = m.Stream()
-        s2 = m.Stream()
+        s1 = self._get_user_stream(use_generic_stream)
+        s2 = self._get_user_stream(use_generic_stream)
 
         with m.stream(s1):
             self.assertEqual(m.current_stream(), s1)
@@ -251,10 +291,11 @@ class TestStream(TestCase):
 
     # Check that two separate workloads run on separate streams gives the same
     # result as running them on one stream.
-    def test_separate_workloads(self, device):
+    @parametrize("use_generic_stream", [True, False])
+    def test_separate_workloads(self, device, use_generic_stream):
         m = torch.get_device_module(device)
-        s1 = m.Stream()
-        s2 = m.Stream()
+        s1 = self._get_user_stream(use_generic_stream)
+        s2 = self._get_user_stream(use_generic_stream)
 
         def concurrent_sine_loop(a1, a2, s1=None, s2=None, n=100):
             r1 = a1
@@ -322,6 +363,106 @@ class TestStream(TestCase):
             with m.stream(stream):
                 tmp3 = torch.empty(t.size(), dtype=torch.float, device=device)
                 self.assertEqual(tmp3.data_ptr(), ptr[0], msg="allocation not reused")
+
+    def test_event_record_wait_errors(self, device):
+        m = torch.get_device_module(device)
+        e = m.Event()
+
+        with self.assertRaisesRegex(
+            RuntimeError, r"expected stream to be a torch.Stream"
+        ):
+            e.record(1)
+
+        with self.assertRaisesRegex(
+            RuntimeError, r"expected stream to be a torch.Stream"
+        ):
+            e.wait(1)
+
+    @parametrize("generic", [True, False])
+    def test_event(self, device, generic):
+        stream = self._get_user_stream(generic)
+        event = self._get_event(generic)
+        self.assertTrue(event.query())
+        event.synchronize()
+        self.assertTrue(event.query())
+        stream.record_event(event)
+        event.synchronize()
+        self.assertTrue(event.query())
+
+    @parametrize("generic", [True, False])
+    @skipXPUIf(not Xe2_Or_Later, "torch.xpu._sleep is not supported")
+    def test_event_elapsed_time(self, device, generic):
+        m = torch.get_device_module(device)
+        stream = self._get_user_stream(generic)
+        start_event = self._get_event(generic, enable_timing=True)
+        end_event = self._get_event(generic, enable_timing=True)
+
+        a_cpu = torch.randn(1000)
+        b_cpu = torch.randn(1000)
+        with m.stream(stream):
+            a = a_cpu.to(device, non_blocking=True)
+            b = b_cpu.to(device, non_blocking=True)
+
+        stream.record_event(start_event)
+        m.current_stream().wait_stream(stream)
+        c = a + b
+
+        with m.stream(stream):
+            m._sleep(int(50 * get_cycles_per_ms(device)))
+
+        stream.record_event(end_event)
+        self.assertFalse(end_event.query())
+
+        end_event.synchronize()
+        self.assertTrue(end_event.query())
+        self.assertGreater(start_event.elapsed_time(end_event), 0)
+        self.assertEqual(c.cpu(), a_cpu + b_cpu)
+
+    @parametrize("generic", [True, False])
+    @parametrize(
+        "start_timing,end_timing",
+        [(None, None), (False, True), (True, False), (True, True)],
+    )
+    def test_event_elapsed_time_errors(self, device, generic, start_timing, end_timing):
+        def get_event(enable_timing):
+            if enable_timing is None:
+                return self._get_event(generic)
+            else:
+                return self._get_event(generic, enable_timing=enable_timing)
+
+        start_event = get_event(start_timing)
+        end_event = get_event(end_timing)
+
+        if start_timing and end_timing:
+            with self.assertRaisesRegex(
+                ValueError,
+                "Both events must be recorded before calculating elapsed time",
+            ):
+                start_event.elapsed_time(end_event)
+
+            start_event.record()
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "Both events must be recorded before calculating elapsed time",
+            ):
+                start_event.elapsed_time(end_event)
+
+        else:
+            start_event.record()
+            end_event.record()
+            with self.assertRaisesRegex(
+                ValueError,
+                "Both events must be created with argument 'enable_timing=True'",
+            ):
+                start_event.elapsed_time(end_event)
+
+    def test_event_inheritance(self, device):
+        m = torch.get_device_module(device)
+        event = m.Event()
+        self.assertIsInstance(event, torch.Event)
+        self.assertTrue(issubclass(type(event), torch.Event))
+        self.assertTrue(torch.Event in type(event).mro())
 
 
 instantiate_device_type_tests(
