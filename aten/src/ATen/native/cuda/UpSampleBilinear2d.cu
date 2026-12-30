@@ -1734,24 +1734,26 @@ __global__ void upsample_gen2d_aa_backward_out_frame_deterministic(
     PackedTensorAccessor64<scalar_t, 4> idata,
     const PackedTensorAccessor64<const scalar_t, 4> odata,
     const interp_filter_t interp_filter) {
-  const int batchsize = idata.size(0);
-  const int channels = idata.size(1);
-  const int input_height = idata.size(2);
-  const int input_width = idata.size(3);
-  const int output_height = odata.size(2);
-  const int output_width = odata.size(3);
+  const int64_t batchsize = idata.size(0);
+  const int64_t channels = idata.size(1);
+  const int64_t input_height = idata.size(2);
+  const int64_t input_width = idata.size(3);
+  const int64_t output_height = odata.size(2);
+  const int64_t output_width = odata.size(3);
 
-  const int x_start = threadIdx.x + blockIdx.x * blockDim.x;
-  const int y_start = threadIdx.y + blockIdx.y * blockDim.y;
-  const int x_stride = blockDim.x * gridDim.x;
-  const int y_stride = blockDim.y * gridDim.y;
+  const int64_t x_start =
+      static_cast<int64_t>(threadIdx.x) + static_cast<int64_t>(blockIdx.x) * blockDim.x;
+  const int64_t y_start =
+      static_cast<int64_t>(threadIdx.y) + static_cast<int64_t>(blockIdx.y) * blockDim.y;
+  const int64_t x_stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  const int64_t y_stride = static_cast<int64_t>(blockDim.y) * gridDim.y;
 
   if (input_height == output_height && input_width == output_width) {
-    for (int input_y = y_start; input_y < input_height; input_y += y_stride) {
-      for (int input_x = x_start; input_x < input_width; input_x += x_stride) {
-        for (int i = blockIdx.z; i < batchsize * channels; i += gridDim.z) {
-          int n = i / channels;
-          int c = i % channels;
+    for (int64_t input_y = y_start; input_y < input_height; input_y += y_stride) {
+      for (int64_t input_x = x_start; input_x < input_width; input_x += x_stride) {
+        for (int64_t i = blockIdx.z; i < batchsize * channels; i += gridDim.z) {
+          int64_t n = i / channels;
+          int64_t c = i % channels;
           idata[n][c][input_y][input_x] = odata[n][c][input_y][input_x];
         }
       }
@@ -1772,9 +1774,9 @@ __global__ void upsample_gen2d_aa_backward_out_frame_deterministic(
       ? static_cast<accscalar_t>(1.0) / width_scale
       : static_cast<accscalar_t>(1.0);
 
-  for (int input_y = y_start; input_y < input_height; input_y += y_stride) {
+  for (int64_t input_y = y_start; input_y < input_height; input_y += y_stride) {
     int out_y_min = 0;
-    int out_y_max = output_height;
+    int out_y_max = static_cast<int>(output_height);
     if (height_scale > 0) {
       double lo_y = floor(
           (static_cast<double>(input_y) - static_cast<double>(support_h) - 0.5) /
@@ -1792,9 +1794,9 @@ __global__ void upsample_gen2d_aa_backward_out_frame_deterministic(
           fmin(static_cast<double>(output_height), fmax(0.0, hi_y)));
     }
 
-    for (int input_x = x_start; input_x < input_width; input_x += x_stride) {
+    for (int64_t input_x = x_start; input_x < input_width; input_x += x_stride) {
       int out_x_min = 0;
-      int out_x_max = output_width;
+      int out_x_max = static_cast<int>(output_width);
       if (width_scale > 0) {
         double lo_x = floor(
             (static_cast<double>(input_x) - static_cast<double>(support_w) - 0.5) /
@@ -1812,16 +1814,16 @@ __global__ void upsample_gen2d_aa_backward_out_frame_deterministic(
             fmin(static_cast<double>(output_width), fmax(0.0, hi_x)));
       }
 
-      for (int i = blockIdx.z; i < batchsize * channels; i += gridDim.z) {
-        int n = i / channels;
-        int c = i % channels;
+      for (int64_t i = blockIdx.z; i < batchsize * channels; i += gridDim.z) {
+        int64_t n = i / channels;
+        int64_t c = i % channels;
         accscalar_t sum = 0;
         for (int oy = out_y_min; oy < out_y_max; oy++) {
           accscalar_t wy = 0;
           if (!_compute_aa_weight_for_input(
                   oy,
-                  input_y,
-                  input_height,
+                  static_cast<int>(input_y),
+                  static_cast<int>(input_height),
                   height_scale,
                   support_h,
                   invscale_h,
@@ -1834,8 +1836,8 @@ __global__ void upsample_gen2d_aa_backward_out_frame_deterministic(
             accscalar_t wx = 0;
             if (!_compute_aa_weight_for_input(
                     ox,
-                    input_x,
-                    input_width,
+                    static_cast<int>(input_x),
+                    static_cast<int>(input_width),
                     width_scale,
                     support_w,
                     invscale_w,
