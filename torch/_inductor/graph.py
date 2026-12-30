@@ -3453,7 +3453,7 @@ class SubgraphLowering(GraphLowering):
         # allocations inherit the current caller's pool.
         #
         # Dynamo traces nested_compile_region bodies without the ambient pool.
-        # AOT clears it again on retrace and propagates the flag through
+        # AOT clears it on retrace and propagates MEMPOOL_TRACE_FLAG through
         # partitioning. The call site mirrors the flag in case FX rebuilds
         # the module. All pool tags in these bodies are explicit, even when
         # they match the first caller's pool.

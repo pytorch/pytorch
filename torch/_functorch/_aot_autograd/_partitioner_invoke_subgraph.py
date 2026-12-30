@@ -313,6 +313,7 @@ def _partition_hop(
     # Both partitions come from the same region. Save its metadata
     # before prepare_for_partitioner rebuilds the joint module. The call
     # nodes retain the flag if FX already rebuilt either module.
+    # See Note [CUDA MemPool inheritance in subgraphs].
     mempool_sources = (
         fw_hop_gm.meta,
         fw_hop_node.meta,
