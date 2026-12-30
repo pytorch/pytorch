@@ -5923,58 +5923,8 @@ class ShapeEnv:
             ]
 
         if dynamic_dim is DimDynamic.UNBACKED:
-            # Check if this unbacked dimension has a shape_id.
-            # If so, we allocate a fresh symbol but add a runtime equality check
-            # via torch._check against the existing symbols with the same shape_id.
-            shape_id = None
-            unbacked_min = None
-            unbacked_max = None
-            if (
-                isinstance(symbolic_context, StatelessSymbolicContext)
-                and symbolic_context.shape_ids is not None
-            ):
-                from torch._dynamo.source import TensorPropertySource
-
-                if isinstance(source, TensorPropertySource) and source.idx is not None:
-                    shape_id = symbolic_context.shape_ids.get(source.idx)
-
-            # Check for unbacked bounds
-            if (
-                isinstance(symbolic_context, StatelessSymbolicContext)
-                and symbolic_context.unbacked_bounds is not None
-            ):
-                from torch._dynamo.source import TensorPropertySource
-
-                if isinstance(source, TensorPropertySource) and source.idx is not None:
-                    bounds = symbolic_context.unbacked_bounds.get(source.idx)
-                    if bounds is not None:
-                        unbacked_min, unbacked_max = bounds
-
-            # Always allocate a fresh unbacked symbol
-            out = self.create_unbacked_symint(source).node.expr
-            self._constrain_range_for_size(out)
-
-            # Apply min/max bounds via torch._check if specified
-            if unbacked_min is not None or unbacked_max is not None:
-                out_symint = self.create_symintnode(out, hint=None)
-                if unbacked_min is not None:
-                    torch._check(out_symint >= unbacked_min)
-                if unbacked_max is not None:
-                    torch._check(out_symint <= unbacked_max)
-
-            # Add runtime equality check for shape_id if applicable
-            if shape_id is not None:
-                # `out` is freshly created from an unbacked symbol, so
-                # create_symintnode always wraps it as a SymInt (never an int).
-                out_sym = cast(SymInt, self.create_symintnode(out, hint=None))
-                self._add_shape_id_eq_check(out_sym, shape_id)
-
-            self.unbacked_inputs.add(out)
-
-            if isinstance(symbolic_context, StatefulSymbolicContext) and source_name:
-                symbolic_context.shape_env_to_source_to_symbol_cache[id(self)][
-                    source_name
-                ] = out
+            out = self._create_unbacked_input_symbol(source, symbolic_context)
+            self._cache_symbol_for_source(symbolic_context, source_name, out)
             return out
 
         if do_not_specialize_zero_one:
@@ -5994,10 +5944,7 @@ class ShapeEnv:
 
         if dynamic_dim is DimDynamic.STATIC:
             out = sympy.Integer(val)
-            if isinstance(symbolic_context, StatefulSymbolicContext) and source_name:
-                symbolic_context.shape_env_to_source_to_symbol_cache[id(self)][
-                    source_name
-                ] = out
+            self._cache_symbol_for_source(symbolic_context, source_name, out)
             return out
 
         elif dynamic_dim is DimDynamic.DUCK:
@@ -6020,97 +5967,16 @@ class ShapeEnv:
             # If we're not duck shaping, we always create a new symbol
             # Even if we're duck shaping, if we haven't seen this particular
             # value before, we also create a new symbol
-            symbol_id = self._generate_unique_id(source.name)
-            if type(val) is int or is_nested_int(val):
-                sympy_expr = make_symbol(
-                    SymT.SIZE, symbol_id, positive=positive, integer=True
-                )
-            else:
-                sympy_expr = make_symbol(
-                    SymT.FLOAT, symbol_id, positive=positive, real=True
-                )
-            self.name_to_symbol[sympy_expr.name] = sympy_expr
-            self.source_to_var[source_name] = sympy_expr
-            # We always associate vars to vals
-            if isinstance(val, int):
-                self.backed_var_to_val[sympy_expr] = sympy.Integer(val)
-            elif isinstance(val, float):
-                self.backed_var_to_val[sympy_expr] = sympy.Float(val)
-            else:
-                # Only used for jagged layout nested tensors
-                self.backed_var_to_val[sympy_expr] = SingletonInt(
-                    val.node.nested_int(),
-                    # pyrefly: ignore [missing-attribute]
-                    coeff=val.node.nested_int_coeff(),
-                )
-
-            # Do the appending later, because we always want to populate this
-            self.var_to_sources[sympy_expr] = []
-            # Create a Z3 variable for the new symbol.
-            self._add_z3var(sympy_expr, int)
-
-            if duck:
-                # Make sure to reuse this symbol for subsequent duck shaping
-
-                self.val_to_var[val] = sympy_expr
-
-            if isinstance(val, int):
-                if positive:
-                    # Add assertions for the newly created symbols
-                    self._add_assertion(sympy_expr > 1)
-
-                    # Apply default range, which assumes not zero-one
-                    self.var_to_range[sympy_expr] = self._default_value_range(
-                        do_not_specialize_zero_one
-                    )
-                    self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(
-                        self._get_sloc(
-                            "user code shown is first use of this value--the guard itself is not "
-                            "due user code but due to 0/1 specialization in the framework; to "
-                            "avoid specialization try torch._dynamo.decorators.mark_unbacked(tensor, dim)"
-                            if self.specialize_zero_one
-                            else None
-                        ),
-                        sloc,
-                    )
-                else:
-                    self.var_to_range[sympy_expr] = (
-                        self._default_unspecified_value_range()
-                    )
-                    self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(sloc, sloc)
-
-                # Small performance optimization: if we have a min-max constraint,
-                # we can proactively narrow to that range
-                if isinstance(constraint_dim, StrictMinMaxConstraint):
-                    if duck:
-                        raise AssertionError(
-                            "duck must be False for StrictMinMaxConstraint"
-                        )
-                    self._update_var_to_range(
-                        sympy_expr, constraint_dim.vr, is_constraint=True
-                    )
-
-                vr = self.var_to_range[sympy_expr]
-                if not vr.is_int:
-                    raise AssertionError("vr must be int")
-
-                if val not in vr:
-                    raise ConstraintViolationError(
-                        f"{val} not in range [{vr.lower}, {vr.upper}]"
-                    )
-
-                range_str = f"[{vr.lower}, {vr.upper}]"
-            elif isinstance(val, float):
-                self.var_to_range[sympy_expr] = vr = ValueRanges(-sympy.oo, sympy.oo)
-                self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(sloc, sloc)
-                range_str = f"[{vr.lower}, {vr.upper}]"
-                if not vr.is_float:
-                    raise AssertionError("vr must be float")
-            else:
-                # Skip var_range logic for SingletonInt
-                # Only used for jagged layout nested tensors
-                range_str = ""
-
+            sympy_expr, range_str = self._create_backed_symbol(
+                val,
+                source,
+                source_name,
+                positive,
+                duck,
+                constraint_dim,
+                do_not_specialize_zero_one,
+                sloc,
+            )
             r = sympy_expr
 
             is_debug = config.extended_debug_create_symbol is not None and str(
@@ -6175,11 +6041,173 @@ class ShapeEnv:
             # way)
             self.symbol_guard_counter[r] = 0
 
+        self._cache_symbol_for_source(symbolic_context, source_name, r)
+        return r
+
+    def _create_unbacked_input_symbol(
+        self, source: Source, symbolic_context: SymbolicContext | None
+    ) -> sympy.Expr:
+        # Check if this unbacked dimension has a shape_id.
+        # If so, we allocate a fresh symbol but add a runtime equality check
+        # via torch._check against the existing symbols with the same shape_id.
+        shape_id = None
+        unbacked_min = None
+        unbacked_max = None
+        if (
+            isinstance(symbolic_context, StatelessSymbolicContext)
+            and symbolic_context.shape_ids is not None
+        ):
+            from torch._dynamo.source import TensorPropertySource
+
+            if isinstance(source, TensorPropertySource) and source.idx is not None:
+                shape_id = symbolic_context.shape_ids.get(source.idx)
+
+        # Check for unbacked bounds
+        if (
+            isinstance(symbolic_context, StatelessSymbolicContext)
+            and symbolic_context.unbacked_bounds is not None
+        ):
+            from torch._dynamo.source import TensorPropertySource
+
+            if isinstance(source, TensorPropertySource) and source.idx is not None:
+                bounds = symbolic_context.unbacked_bounds.get(source.idx)
+                if bounds is not None:
+                    unbacked_min, unbacked_max = bounds
+
+        # Always allocate a fresh unbacked symbol
+        out = self.create_unbacked_symint(source).node.expr
+        self._constrain_range_for_size(out)
+
+        # Apply min/max bounds via torch._check if specified
+        if unbacked_min is not None or unbacked_max is not None:
+            out_symint = self.create_symintnode(out, hint=None)
+            if unbacked_min is not None:
+                torch._check(out_symint >= unbacked_min)
+            if unbacked_max is not None:
+                torch._check(out_symint <= unbacked_max)
+
+        # Add runtime equality check for shape_id if applicable
+        if shape_id is not None:
+            # `out` is freshly created from an unbacked symbol, so
+            # create_symintnode always wraps it as a SymInt (never an int).
+            out_sym = cast(SymInt, self.create_symintnode(out, hint=None))
+            self._add_shape_id_eq_check(out_sym, shape_id)
+
+        self.unbacked_inputs.add(out)
+        return out
+
+    def _create_backed_symbol(
+        self,
+        val: IntLikeType | FloatLikeType,
+        source: Source,
+        source_name: str,
+        positive: bool | None,
+        duck: bool,
+        constraint_dim: DimConstraint,
+        do_not_specialize_zero_one: bool,
+        sloc: SLoc,
+    ) -> tuple[sympy.Symbol, str]:
+        symbol_id = self._generate_unique_id(source.name)
+        if type(val) is int or is_nested_int(val):
+            sympy_expr = make_symbol(
+                SymT.SIZE, symbol_id, positive=positive, integer=True
+            )
+        else:
+            sympy_expr = make_symbol(
+                SymT.FLOAT, symbol_id, positive=positive, real=True
+            )
+        self.name_to_symbol[sympy_expr.name] = sympy_expr
+        self.source_to_var[source_name] = sympy_expr
+        # We always associate vars to vals
+        if isinstance(val, int):
+            self.backed_var_to_val[sympy_expr] = sympy.Integer(val)
+        elif isinstance(val, float):
+            self.backed_var_to_val[sympy_expr] = sympy.Float(val)
+        else:
+            # Only used for jagged layout nested tensors
+            self.backed_var_to_val[sympy_expr] = SingletonInt(
+                val.node.nested_int(),
+                # pyrefly: ignore [missing-attribute]
+                coeff=val.node.nested_int_coeff(),
+            )
+
+        # Do the appending later, because we always want to populate this
+        self.var_to_sources[sympy_expr] = []
+        # Create a Z3 variable for the new symbol.
+        self._add_z3var(sympy_expr, int)
+
+        if duck:
+            # Make sure to reuse this symbol for subsequent duck shaping
+
+            self.val_to_var[val] = sympy_expr
+
+        if isinstance(val, int):
+            if positive:
+                # Add assertions for the newly created symbols
+                self._add_assertion(sympy_expr > 1)
+
+                # Apply default range, which assumes not zero-one
+                self.var_to_range[sympy_expr] = self._default_value_range(
+                    do_not_specialize_zero_one
+                )
+                self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(
+                    self._get_sloc(
+                        "user code shown is first use of this value--the guard itself is not "
+                        "due user code but due to 0/1 specialization in the framework; to "
+                        "avoid specialization try torch._dynamo.decorators.mark_unbacked(tensor, dim)"
+                        if self.specialize_zero_one
+                        else None
+                    ),
+                    sloc,
+                )
+            else:
+                self.var_to_range[sympy_expr] = self._default_unspecified_value_range()
+                self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(sloc, sloc)
+
+            # Small performance optimization: if we have a min-max constraint,
+            # we can proactively narrow to that range
+            if isinstance(constraint_dim, StrictMinMaxConstraint):
+                if duck:
+                    raise AssertionError(
+                        "duck must be False for StrictMinMaxConstraint"
+                    )
+                self._update_var_to_range(
+                    sympy_expr, constraint_dim.vr, is_constraint=True
+                )
+
+            vr = self.var_to_range[sympy_expr]
+            if not vr.is_int:
+                raise AssertionError("vr must be int")
+
+            if val not in vr:
+                raise ConstraintViolationError(
+                    f"{val} not in range [{vr.lower}, {vr.upper}]"
+                )
+
+            range_str = f"[{vr.lower}, {vr.upper}]"
+        elif isinstance(val, float):
+            self.var_to_range[sympy_expr] = vr = ValueRanges(-sympy.oo, sympy.oo)
+            self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(sloc, sloc)
+            range_str = f"[{vr.lower}, {vr.upper}]"
+            if not vr.is_float:
+                raise AssertionError("vr must be float")
+        else:
+            # Skip var_range logic for SingletonInt
+            # Only used for jagged layout nested tensors
+            range_str = ""
+        return sympy_expr, range_str
+
+    def _cache_symbol_for_source(
+        self,
+        symbolic_context: SymbolicContext | None,
+        source_name: str,
+        expr: sympy.Expr,
+    ) -> None:
+        # see note [Tensor Fakification and Symbol Caching]
         if isinstance(symbolic_context, StatefulSymbolicContext) and source_name:
             symbolic_context.shape_env_to_source_to_symbol_cache[id(self)][
                 source_name
-            ] = r
-        return r
+            ] = expr
 
     def add_backed_var_to_val(self, expr: sympy.Symbol, val: int) -> None:
         """Adds a new symbol to the symbolic environment."""
