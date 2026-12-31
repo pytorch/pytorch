@@ -145,6 +145,14 @@ test_failures = {
     "test_index_propagation_abs_dynamic_shapes": TestFailure(("mps",)),
     "test_index_propagation_floordiv_dynamic_shapes": TestFailure(("mps",)),
     "test_index_propagation_remainder_dynamic_shapes": TestFailure(("mps",)),
+    # "topological sort did not consume all nodes", see
+    # https://github.com/pytorch/pytorch/issues/210796
+    "test_index_put_randperm_values_read_self_op_accumulate_dynamic_shapes": TestFailure(
+        ("cpu", "cuda", "mps", "xpu")
+    ),
+    "test_index_put_randperm_values_read_self_op_index_add__dynamic_shapes": TestFailure(
+        ("cpu", "cuda", "mps", "xpu")
+    ),
     "test_reflection_pad2d_backward_dynamic_shapes": TestFailure(
         ("mps",), is_skip=True
     ),

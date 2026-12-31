@@ -5475,12 +5475,20 @@ def _unsafe_index_put_(self, indices, values, accumulate=False):
 
 
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
+    """Lower an index_put into a Scatter that writes values into self in place.
+
+    With may_realize, values that read self are realized first, unless every
+    index is a view of a randperm and values reads self only at the element
+    being written (see ir.reads_only_where_it_writes).
+    """
+    check_values_reads = False
     if may_realize:
 
         def indice_slice_from_randperm(indice):
             # Refer to: https://github.com/pytorch/pytorch/pull/139366#discussion_r1825424660
-            # For this specific pattern, indices is unique as coming from torch.randperm.
-            # However, as the content of the indices is unknown, we have to check this specific pattern.
+            # The content of the indices is unknown, so look for this specific pattern:
+            # a plain slice of torch.randperm has no duplicates. Other views of it are
+            # accepted too, and a stride-0 expand or overlapping as_strided does repeat.
             if isinstance(indice, TensorBox) and isinstance(indice.data, ir.BaseView):
                 indice = indice.data.unwrap_view()
                 return (
@@ -5491,15 +5499,18 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
                 )
             return False
 
-        if ir.try_get_name(self) in values.get_read_names() and not all(
-            indice_slice_from_randperm(indice) for indice in indices
-        ):
+        if ir.try_get_name(self) in values.get_read_names():
             # Fix issue: https://github.com/pytorch/pytorch/issues/138908
             # When self and values have memory overlapping, indices may
             # contain duplicate values, potentially causing incorrect results since
             # the load of `values` might contain modified value from the store of `self`.
             # To address this, store values in a temporary buffer in such cases.
-            values.realize()
+            # Without duplicates, values can still read an element that another
+            # index writes; that is checked once the scatter is known.
+            if all(indice_slice_from_randperm(indice) for indice in indices):
+                check_values_reads = True
+            else:
+                values.realize()
 
     # Dispatch to masked fill for single boolean index with single value
     if (
@@ -5576,6 +5587,10 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
     # see expand()
     values = expand(values, expected_vals_size, graph_fanout=True)
     # all guards are set above during broadcast_tensors and expand
+    if check_values_reads and not ir.reads_only_where_it_writes(
+        self, values.make_loader(), expected_vals_size, inner_fn
+    ):
+        values.realize()
 
     device = self.get_device()
     if device is None:
