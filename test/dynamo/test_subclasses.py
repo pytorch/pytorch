@@ -23,7 +23,6 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.nested._internal.nested_tensor import (
     jagged_from_list,
-    jagged_from_tensor_and_lengths,
     nested_view_from_values_offsets,
 )
 from torch.testing._internal.common_utils import (
@@ -479,14 +478,6 @@ class EagerRecordGraphAndInputs:
         return gm
 
 
-GLOBAL_TEST_SUBCLASSES = {
-    MockSubclass,
-    DummyNDim,
-    SigmoidToExpSubclass,
-    BaseTorchFunction,
-}
-
-
 # Returns True if the function recompiles between inputs1 and inputs2 with the
 # specified dynamic setting.
 def _recompiles_for_inputs(fn, inputs1, inputs2, dynamic=True):
@@ -580,14 +571,7 @@ class _OpBeforeFunc(torch.Tensor):
             return func(*args, **(kwargs or {}))
 
 
-class SubclassTests(_SubclassCompileCheckMixin, torch._dynamo.test_case.TestCase):
-    @classmethod
-    def tearDownClass(cls):
-        cls._exit_stack.close()
-
-    def _check_recompiles(self, fn, inputs1, inputs2, expected_recompiles):
-        _check_recompiles(self, fn, inputs1, inputs2, expected_recompiles)
-
+class SubclassTests(torch._dynamo.test_case.TestCase):
     def test_no_call_to_new(self):
         class BadNewTorchFunction(torch.Tensor):
             def __new__(cls, *args, **kwargs):
@@ -4775,19 +4759,6 @@ class TestNestedTensor(
             assert_equal_fn=self.assertEqualIgnoringNestedInts,
             **kwargs,
         )
-
-    def _get_nc_jagged_tensor(self, inner_dim, starts, lengths, requires_grad=True):
-        # Makes a jagged tensor with N constituent tensors with size
-        # as specified ((S0, S1, S2), D)
-        max_dim = (starts + lengths).max()
-        values_tensor = torch.randn(
-            starts.shape[0],
-            max_dim.item(),
-            inner_dim,
-            requires_grad=requires_grad,
-            dtype=torch.float64,
-        )
-        return jagged_from_tensor_and_lengths(values_tensor, starts, lengths)
 
     def _check_recompiles(self, fn, inputs1, inputs2, expected_recompiles):
         _check_recompiles(self, fn, inputs1, inputs2, expected_recompiles)
