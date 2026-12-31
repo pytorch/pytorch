@@ -36,6 +36,7 @@ try:
         test_misc_isinstance,
         test_misc_mark_dynamic,
         test_misc_setattr,
+        test_misc_shape_env,
         test_misc_torch_check,
         test_modules,
         test_namedtuples,
@@ -74,6 +75,7 @@ except ImportError:
     import test_misc_isinstance
     import test_misc_mark_dynamic
     import test_misc_setattr
+    import test_misc_shape_env
     import test_misc_torch_check
 
     import test_modules
@@ -142,6 +144,7 @@ tests = [
     test_misc_mark_dynamic.MarkDynamicTests,
     test_misc_setattr.SetattrTests,
     test_misc_torch_check.TorchCheckTests,
+    test_misc_shape_env.ShapeEnvRecordingTests,
     test_modules.NNModuleTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
