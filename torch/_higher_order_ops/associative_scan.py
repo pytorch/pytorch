@@ -940,7 +940,7 @@ def _fake_associative_scan(combine_fn, xs, dim, reverse=False):
 
     for ind in op(range(inp_leaves[0].size(dim))):
         r = [
-            inp_leaves[leave_ind][(slice(None),) * dim + (ind,)]
+            inp_leaves[leave_ind].select(dim, ind)
             for leave_ind in range(num_leaves)
         ]
         if (ind > 0 and not reverse) or (

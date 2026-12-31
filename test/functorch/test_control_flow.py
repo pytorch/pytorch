@@ -5460,6 +5460,47 @@ class GraphModule(torch.nn.Module):
         out = associative_scan(combine_fn, (z, w), dim=-1, combine_mode=combine_mode)
         self.assertEqual(out, (torch.cumsum(z, -1), torch.cumsum(w, -1)))
 
+    def test_fake_associative_scan_negative_dim(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        # Single-leaf and multi-leaf pytrees with size(dim) > size(0),
+        # reverse=True/False, 1D/2D shapes, empty scan axis, and FakeTensorMode.
+        for dim in (-1, -2):
+            for reverse in (False, True):
+                x = torch.arange(10.0).reshape(2, 5)
+                out = _fake_associative_scan(
+                    lambda a, b: a + b, x, dim=dim, reverse=reverse
+                )
+                expected = (
+                    x.flip(dim).cumsum(dim).flip(dim) if reverse else x.cumsum(dim)
+                )
+                self.assertEqual(out, expected)
+
+        v = torch.arange(5.0)
+        self.assertEqual(
+            _fake_associative_scan(lambda a, b: a + b, v, dim=-1),
+            v.cumsum(-1),
+        )
+
+        a = torch.arange(10.0).reshape(2, 5)
+        b = torch.arange(15.0).reshape(3, 5)
+        out_a, out_b = _fake_associative_scan(
+            lambda x, y: (x[0] + y[0], x[1] + y[1]), (a, b), dim=-1
+        )
+        self.assertEqual(out_a, a.cumsum(-1))
+        self.assertEqual(out_b, b.cumsum(-1))
+
+        empty = torch.empty(2, 0)
+        self.assertEqual(
+            _fake_associative_scan(lambda x, y: x + y, empty, dim=-1), empty
+        )
+
+        with FakeTensorMode() as fm:
+            fx = fm.from_tensor(torch.ones(2, 5))
+            fout = _fake_associative_scan(lambda x, y: x + y, fx, dim=-1)
+            self.assertEqual(fout.shape, fx.shape)
+            self.assertEqual(fout.dtype, fx.dtype)
+
     @parametrize("combine_mode", ["pointwise", "generic"])
     def test_associative_scan_mixed_rank_non_negative_dim(self, combine_mode):
         def combine_fn(a, b):
