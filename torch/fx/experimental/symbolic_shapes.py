@@ -4061,6 +4061,112 @@ class DimConstraints:
         return ""
 
 
+# Keep these cheap checks ahead of bound_sympy; Min/Max
+# simplification is hot and full interval analysis is noticeably
+# more expensive on unprovable comparisons.
+def _is_nonnegative_value(value: sympy.Expr) -> bool:
+    try:
+        return bool(value >= 0)
+    except TypeError:
+        return False
+
+
+def _is_nonnegative_term(
+    term: sympy.Expr, range_env: Mapping[sympy.Symbol, ValueRanges[sympy.Expr]]
+) -> bool:
+    if term.is_number:
+        return _is_nonnegative_value(term)
+    if term.is_nonnegative:
+        return True
+    if term.is_Symbol:
+        vr = range_env.get(term)
+        return vr is not None and _is_nonnegative_value(vr.lower)
+    return False
+
+
+def _is_nonnegative_sum(
+    expr: sympy.Expr, range_env: Mapping[sympy.Symbol, ValueRanges[sympy.Expr]]
+) -> bool:
+    if not isinstance(expr, sympy.Add):
+        return _is_nonnegative_term(expr, range_env)
+    return all(_is_nonnegative_term(term, range_env) for term in expr.args)
+
+
+def _lower_bound_term(
+    term: sympy.Expr, range_env: Mapping[sympy.Symbol, ValueRanges[sympy.Expr]]
+) -> sympy.Expr | None:
+    if term.is_number:
+        return term
+
+    coeff, base = term.as_coeff_Mul()
+    if base == 1:
+        return coeff
+    if not coeff.is_number:
+        return None
+
+    if base.is_Symbol:
+        vr = range_env.get(base)
+        if vr is not None:
+            try:
+                if bool(coeff >= 0):
+                    return coeff * vr.lower
+                return coeff * vr.upper
+            except TypeError:
+                return None
+        if base.is_nonnegative and _is_nonnegative_value(coeff):
+            return sympy.Integer(0)
+    return None
+
+
+def _lower_bound(
+    expr: sympy.Expr, range_env: Mapping[sympy.Symbol, ValueRanges[sympy.Expr]]
+) -> sympy.Expr | None:
+    if not isinstance(expr, sympy.Add):
+        return _lower_bound_term(expr, range_env)
+
+    result = sympy.Integer(0)
+    for term in expr.args:
+        term_bound = _lower_bound_term(term, range_env)
+        if term_bound is None:
+            return None
+        result += term_bound
+    return result
+
+
+def _simplify_trunc_to_int(expr: sympy.Basic) -> sympy.Basic:
+    trunc_replacements: dict[sympy.Basic, sympy.Basic] = {}
+    for atom in expr.atoms(TruncToInt):
+        if isinstance(atom.args[0], IntTrueDiv):
+            base, divisor = atom.args[0].args
+            if Mod(base, divisor) == 0:
+                trunc_replacements[atom] = CleanDiv(base, divisor)
+            else:
+                # TruncToInt(IntTrueDiv(a,b)) == FloorDiv(a, b)
+                trunc_replacements[atom] = FloorDiv(base, divisor)
+    if trunc_replacements:
+        expr = expr.xreplace(trunc_replacements)
+    return expr
+
+
+# Cancel matching factors in the same product, for example
+# C * CleanDiv(x, C) -> x.
+def _cancel_clean_div(mul: sympy.Expr) -> sympy.Expr:
+    args = list(mul.args)
+    # Each cancellation shrinks args, so there are O(len(args)) iterations.
+    while True:
+        for clean_div in args:
+            if not isinstance(clean_div, CleanDiv):
+                continue
+            base, divisor = clean_div.args
+            if divisor in args:
+                args.remove(clean_div)
+                args.remove(divisor)
+                args.append(base)
+                break
+        else:
+            return sympy.Mul(*args)
+
+
 TLS = threading.local()
 
 
@@ -7057,67 +7163,70 @@ class ShapeEnv:
         expr = safe_expand(expr)
         expr = self.replace(expr)
 
+        expr = self._simplify_min_max(expr, axioms, var_to_range)
+
+        if expr.has(TruncToInt):
+            expr = _simplify_trunc_to_int(expr)
+
+        # TODO it would seem that this pass is not necessary given the
+        # below replacement of // with /, but for nested FloorDivs
+        # the non-recursive replacement doesn't work, and
+        # recursive makes it hard to look up divisibility,
+        # because existing divisibility info has FloorDiv in it, not /
+        # for now just do a separate pass to catch common nested case
+        if expr.has(FloorDiv):
+            self._update_divisible()
+            div_replacements: dict[sympy.Basic, sympy.Basic] = {}
+            for atom in expr.atoms(FloorDiv):
+                base, divisor = atom.args
+                if isinstance(divisor, FloorDiv):
+                    base1, divisor1 = divisor.args
+                    if (
+                        self.replace(Mod(base, divisor)) in self.divisible
+                        and base == base1
+                        and self.replace(Mod(base1, divisor1)) in self.divisible
+                    ):
+                        div_replacements[atom] = divisor1
+            if div_replacements:
+                expr = expr.xreplace(div_replacements)
+                expr = safe_expand(expr)
+        if expr.has(FloorDiv):
+            div_replacements: dict[sympy.Basic, sympy.Basic] = {}
+            pows = expr.atoms(sympy.Pow)
+            rationals = expr.atoms(sympy.Rational).difference(expr.atoms(sympy.Integer))
+            for fd in expr.atoms(FloorDiv):
+                base, divisor = fd.args
+                if self.replace(Mod(base, divisor)) in self.divisible:
+                    div_replacements[fd] = CleanDiv(base, divisor)
+            if div_replacements:
+                new_expr = safe_expand(expr.xreplace(div_replacements))
+                new_pows = new_expr.atoms(sympy.Pow)
+                new_rationals = new_expr.atoms(sympy.Rational).difference(
+                    new_expr.atoms(sympy.Integer)
+                )
+                if new_pows.issubset(pows) and new_rationals.issubset(rationals):
+                    expr = new_expr
+
+        if expr.has(CleanDiv):
+            expr = expr.replace(
+                lambda node: node.is_Mul
+                and any(isinstance(arg, CleanDiv) for arg in node.args),
+                _cancel_clean_div,
+            )
+        return expr
+
+    def _simplify_min_max(
+        self,
+        expr: sympy.Basic,
+        axioms: tuple[SympyBoolean] | None,
+        var_to_range: tuple[tuple[sympy.Symbol, ValueRanges[sympy.Expr]]] | None,
+    ) -> sympy.Basic:
+        """
+        Step of simplify: drops the arguments of the Min and Max atoms of expr that
+        are provably not the result, for example Max(s0, 1) -> s0 if s0 >= 1.
+        """
         range_env = self.var_to_range if var_to_range is None else dict(var_to_range)
         le_cache: dict[tuple[sympy.Basic, sympy.Basic, bool], bool] = {}
-
-        # Keep these cheap checks ahead of bound_sympy; Min/Max
-        # simplification is hot and full interval analysis is noticeably
-        # more expensive on unprovable comparisons.
-        def is_nonnegative_value(value: sympy.Expr) -> bool:
-            try:
-                return bool(value >= 0)
-            except TypeError:
-                return False
-
-        def is_nonnegative_term(term: sympy.Expr) -> bool:
-            if term.is_number:
-                return is_nonnegative_value(term)
-            if term.is_nonnegative:
-                return True
-            if term.is_Symbol:
-                vr = range_env.get(term)
-                return vr is not None and is_nonnegative_value(vr.lower)
-            return False
-
-        def is_nonnegative_sum(expr: sympy.Expr) -> bool:
-            if not isinstance(expr, sympy.Add):
-                return is_nonnegative_term(expr)
-            return all(is_nonnegative_term(term) for term in expr.args)
-
-        def lower_bound_term(term: sympy.Expr) -> sympy.Expr | None:
-            if term.is_number:
-                return term
-
-            coeff, base = term.as_coeff_Mul()
-            if base == 1:
-                return coeff
-            if not coeff.is_number:
-                return None
-
-            if base.is_Symbol:
-                vr = range_env.get(base)
-                if vr is not None:
-                    try:
-                        if bool(coeff >= 0):
-                            return coeff * vr.lower
-                        return coeff * vr.upper
-                    except TypeError:
-                        return None
-                if base.is_nonnegative and is_nonnegative_value(coeff):
-                    return sympy.Integer(0)
-            return None
-
-        def lower_bound(expr: sympy.Expr) -> sympy.Expr | None:
-            if not isinstance(expr, sympy.Add):
-                return lower_bound_term(expr)
-
-            result = sympy.Integer(0)
-            for term in expr.args:
-                term_bound = lower_bound_term(term)
-                if term_bound is None:
-                    return None
-                result += term_bound
-            return result
 
         def definitely_le(
             a: sympy.Basic,
@@ -7133,11 +7242,11 @@ class ShapeEnv:
                 le_cache[cache_key] = True
                 return True
             diff = b - a  # type: ignore[operator]
-            diff_lower = lower_bound(diff)
-            if diff_lower is not None and is_nonnegative_value(diff_lower):
+            diff_lower = _lower_bound(diff, range_env)
+            if diff_lower is not None and _is_nonnegative_value(diff_lower):
                 le_cache[cache_key] = True
                 return True
-            if is_nonnegative_sum(diff):
+            if _is_nonnegative_sum(diff, range_env):
                 le_cache[cache_key] = True
                 return True
 
@@ -7220,83 +7329,6 @@ class ShapeEnv:
                 min_max_replacements[atom] = atom.func(*new_args, evaluate=False)
         if min_max_replacements:
             expr = expr.xreplace(min_max_replacements)
-
-        if expr.has(TruncToInt):
-            trunc_replacements: dict[sympy.Basic, sympy.Basic] = {}
-            for atom in expr.atoms(TruncToInt):
-                if isinstance(atom.args[0], IntTrueDiv):
-                    base, divisor = atom.args[0].args
-                    if Mod(base, divisor) == 0:
-                        trunc_replacements[atom] = CleanDiv(base, divisor)
-                    else:
-                        # TruncToInt(IntTrueDiv(a,b)) == FloorDiv(a, b)
-                        trunc_replacements[atom] = FloorDiv(base, divisor)
-            if trunc_replacements:
-                expr = expr.xreplace(trunc_replacements)
-
-        # TODO it would seem that this pass is not necessary given the
-        # below replacement of // with /, but for nested FloorDivs
-        # the non-recursive replacement doesn't work, and
-        # recursive makes it hard to look up divisibility,
-        # because existing divisibility info has FloorDiv in it, not /
-        # for now just do a separate pass to catch common nested case
-        if expr.has(FloorDiv):
-            self._update_divisible()
-            div_replacements: dict[sympy.Basic, sympy.Basic] = {}
-            for atom in expr.atoms(FloorDiv):
-                base, divisor = atom.args
-                if isinstance(divisor, FloorDiv):
-                    base1, divisor1 = divisor.args
-                    if (
-                        self.replace(Mod(base, divisor)) in self.divisible
-                        and base == base1
-                        and self.replace(Mod(base1, divisor1)) in self.divisible
-                    ):
-                        div_replacements[atom] = divisor1
-            if div_replacements:
-                expr = expr.xreplace(div_replacements)
-                expr = safe_expand(expr)
-        if expr.has(FloorDiv):
-            div_replacements: dict[sympy.Basic, sympy.Basic] = {}
-            pows = expr.atoms(sympy.Pow)
-            rationals = expr.atoms(sympy.Rational).difference(expr.atoms(sympy.Integer))
-            for fd in expr.atoms(FloorDiv):
-                base, divisor = fd.args
-                if self.replace(Mod(base, divisor)) in self.divisible:
-                    div_replacements[fd] = CleanDiv(base, divisor)
-            if div_replacements:
-                new_expr = safe_expand(expr.xreplace(div_replacements))
-                new_pows = new_expr.atoms(sympy.Pow)
-                new_rationals = new_expr.atoms(sympy.Rational).difference(
-                    new_expr.atoms(sympy.Integer)
-                )
-                if new_pows.issubset(pows) and new_rationals.issubset(rationals):
-                    expr = new_expr
-
-        if expr.has(CleanDiv):
-            # Cancel matching factors in the same product, for example
-            # C * CleanDiv(x, C) -> x.
-            def cancel_clean_div(mul: sympy.Expr) -> sympy.Expr:
-                args = list(mul.args)
-                # Each cancellation shrinks args, so there are O(len(args)) iterations.
-                while True:
-                    for clean_div in args:
-                        if not isinstance(clean_div, CleanDiv):
-                            continue
-                        base, divisor = clean_div.args
-                        if divisor in args:
-                            args.remove(clean_div)
-                            args.remove(divisor)
-                            args.append(base)
-                            break
-                    else:
-                        return sympy.Mul(*args)
-
-            expr = expr.replace(
-                lambda node: node.is_Mul
-                and any(isinstance(arg, CleanDiv) for arg in node.args),
-                cancel_clean_div,
-            )
         return expr
 
     # TODO: overload for allow_none literal
