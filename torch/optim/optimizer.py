@@ -59,13 +59,8 @@ required = _RequiredParameter()
 def _use_grad_for_differentiable(func: Callable[_P, _T]) -> Callable[_P, _T]:
     def _use_grad(*args: _P.args, **kwargs: _P.kwargs) -> _T:
         self = cast(Optimizer, args[0])  # assume first positional arg is `self`
-        prev_grad = torch.is_grad_enabled()
-        try:
-            torch.set_grad_enabled(self.defaults["differentiable"])
-            ret = func(*args, **kwargs)
-        finally:
-            torch.set_grad_enabled(prev_grad)
-        return ret
+        with torch.set_grad_enabled(self.defaults["differentiable"]):
+            return func(*args, **kwargs)
 
     functools.update_wrapper(_use_grad, func)
     return _use_grad
