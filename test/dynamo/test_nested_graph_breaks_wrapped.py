@@ -32,6 +32,7 @@ try:
         test_misc,
         test_misc_build_class,
         test_misc_builtins,
+        test_misc_cache_entries,
         test_misc_constant_folding,
         test_misc_copy,
         test_misc_descriptors,
@@ -83,6 +84,7 @@ except ImportError:
     import test_misc
     import test_misc_build_class
     import test_misc_builtins
+    import test_misc_cache_entries
     import test_misc_constant_folding
     import test_misc_copy
     import test_misc_descriptors
@@ -175,6 +177,7 @@ tests = [
     test_misc_global_state.GlobalStateTests,
     test_misc_grad.GradTests,
     test_misc_unbacked.UnbackedTests,
+    test_misc_cache_entries.CacheEntryTests,
     test_modules.NNModuleTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
@@ -215,6 +218,7 @@ NestedGraphBreaksFunctionMethodTests = test_classes[
 NestedGraphBreaksFunctionTests = test_classes["NestedGraphBreaksFunctionTests"]
 NestedGraphBreaksGuardTests = test_classes["NestedGraphBreaksGuardTests"]
 NestedGraphBreaksMiscTests = test_classes["NestedGraphBreaksMiscTests"]
+NestedGraphBreaksCacheEntryTests = test_classes["NestedGraphBreaksCacheEntryTests"]
 NestedGraphBreaksReproTests = test_classes["NestedGraphBreaksReproTests"]
 NestedGraphBreaksSubGraphTests = test_classes["NestedGraphBreaksSubGraphTests"]
 NestedGraphBreaksTupleTests = test_classes["NestedGraphBreaksTupleTests"]
@@ -232,18 +236,18 @@ xfails = [
     NestedGraphBreaksMiscTests.test_replay_side_effects_model_attr_nested_graph_breaks,
     # caching_precompile initializes the package before debug_force_nested_calls
     # replaces the top frame, so the package is keyed to a different code object
-    NestedGraphBreaksMiscTests.test_cache_entry_survives_reset_getter_debug_isolate_recompiles_False_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_cache_entry_survives_reset_getter_debug_isolate_recompiles_True_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_cache_entry_survives_reset_getter_region_isolate_recompiles_False_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_cache_entry_survives_reset_getter_region_isolate_recompiles_True_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_dynamo_cache_move_to_front_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_dynamo_reset_clears_cache_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_fail_on_recompile_error_message_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_get_cache_entry_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_precompile_entries_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_precompile_entry_hit_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_precompile_entry_survives_reset_nested_graph_breaks,
-    NestedGraphBreaksMiscTests.test_precompile_fail_on_recompile_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_cache_entry_survives_reset_getter_debug_isolate_recompiles_False_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_cache_entry_survives_reset_getter_debug_isolate_recompiles_True_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_cache_entry_survives_reset_getter_region_isolate_recompiles_False_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_cache_entry_survives_reset_getter_region_isolate_recompiles_True_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_dynamo_cache_move_to_front_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_dynamo_reset_clears_cache_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_fail_on_recompile_error_message_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_get_cache_entry_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_precompile_entries_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_precompile_entry_hit_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_precompile_entry_survives_reset_nested_graph_breaks,
+    NestedGraphBreaksCacheEntryTests.test_precompile_fail_on_recompile_nested_graph_breaks,
     NestedGraphBreaksDecoratorTests.test_compile_staticmethod_caching_precompile_nested_graph_breaks,
     NestedGraphBreaksDecoratorTests.test_compile_class_caching_precompile_nested_graph_breaks,
     NestedGraphBreaksDecoratorTests.test_refuse_recompile_with_nonrecursive_disable_nested_graph_breaks,

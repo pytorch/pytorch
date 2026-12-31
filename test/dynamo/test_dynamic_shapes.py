@@ -29,6 +29,7 @@ try:
         test_misc,
         test_misc_build_class,
         test_misc_builtins,
+        test_misc_cache_entries,
         test_misc_constant_folding,
         test_misc_copy,
         test_misc_descriptors,
@@ -75,6 +76,7 @@ except ImportError:
     import test_misc
     import test_misc_build_class
     import test_misc_builtins
+    import test_misc_cache_entries
     import test_misc_constant_folding
     import test_misc_copy
     import test_misc_descriptors
@@ -165,6 +167,7 @@ tests = [
     test_misc_global_state.GlobalStateTests,
     test_misc_grad.GradTests,
     test_misc_unbacked.UnbackedTests,
+    test_misc_cache_entries.CacheEntryTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
