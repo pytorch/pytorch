@@ -161,8 +161,7 @@ struct ConcreteAutogradMetaFactory : public c10::impl::AutogradMetaFactory {
 
 ConcreteAutogradMetaFactory meta_factory;
 
-static c10::impl::AutogradMetaFactoryRegisterer meta_factory_registerer(
-    &meta_factory);
+c10::impl::AutogradMetaFactoryRegisterer meta_factory_registerer(&meta_factory);
 
 } // namespace
 
