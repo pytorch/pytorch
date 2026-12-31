@@ -14,11 +14,11 @@ from enum import Enum
 from typing import Any, ClassVar, Generic, TYPE_CHECKING, TypeVar
 
 from .schemas import MutationType
+from .utils import _get_inner_meta
 
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from typing import Self
 
     from .schemas import SubclassMeta, ViewAndMutationMeta
 
@@ -360,28 +360,6 @@ class SegmentLayout(Generic[S]):
         self.check_len(seq)
         return seq[self[seg].single_index()]
 
-    def strip_prefix(self, seg: S) -> Self:
-        """Return a new layout with leading segment ``seg`` removed and offsets rebased to 0."""
-        self._validate_segment_type(seg)
-        if not self._segments or self._segments[0] is not seg:
-            raise ValueError(
-                f"{seg} is not the leading segment of {type(self).__name__} "
-                f"(segments={self._segments!r})"
-            )
-        return type(self)([(s, len(self._slices[s])) for s in self._segments[1:]])
-
-    def without(self, seg: S) -> Self:
-        """Return a new layout with ``seg`` removed and subsequent offsets shifted down."""
-        self._validate_segment_type(seg)
-        if seg not in self._slices:
-            present = [s.value for s in self._segments]
-            raise SegmentNotInLayoutError(
-                f"Segment {seg.value!r} is not in {type(self).__name__} (present: {present})"
-            )
-        return type(self)(
-            [(s, len(self._slices[s])) for s in self._segments if s is not seg]
-        )
-
     def __eq__(self, other: object) -> bool:
         if type(self) is not type(other) or not isinstance(other, SegmentLayout):
             return NotImplemented
@@ -458,15 +436,6 @@ class ForwardOutputLayout(SegmentLayout[FwOut]):
     def saved_tensors(self) -> SegmentSlice[FwOut]:
         """Span covering both ``SAVED_TENSORS_VC`` and ``SAVED_TENSORS_NO_VC``."""
         return self.contiguous_span(FwOut.SAVED_TENSORS_VC, FwOut.SAVED_TENSORS_NO_VC)
-
-    def saved_outputs(self) -> SegmentSlice[FwOut]:
-        """Span covering all four saved-for-backward segments (``SAVED_TENSORS_VC``..``SAVED_SYMINTS``)."""
-        return self.contiguous_span(
-            FwOut.SAVED_TENSORS_VC,
-            FwOut.SAVED_TENSORS_NO_VC,
-            FwOut.SAVED_OPAQUE,
-            FwOut.SAVED_SYMINTS,
-        )
 
 
 class BackwardInputLayout(SegmentLayout[BwIn]):
@@ -605,6 +574,10 @@ def _rng_offset_count(meta: ViewAndMutationMeta) -> int:
     return meta.num_outputs_rng_offset if meta.is_rng_op_functionalized else 0
 
 
+def _rng_seed_offset_count(meta: ViewAndMutationMeta) -> int:
+    return 2 if meta.is_rng_op_functionalized else 0
+
+
 def compiled_fw_in_layout(
     fw_metadata: ViewAndMutationMeta,
     maybe_subclass_meta: SubclassMeta | None = None,
@@ -618,18 +591,14 @@ def compiled_fw_in_layout(
     training forward graphs (which may append graphsafe RNG state inputs) and
     ``False`` for inference graphs.
     """
-    inner_meta = (
-        fw_metadata if maybe_subclass_meta is None else maybe_subclass_meta.fw_metadata
-    )
+    inner_meta = _get_inner_meta(maybe_subclass_meta, fw_metadata)
     segs: list[tuple[FwIn, int]] = [
         (FwIn.FW_TOKENS, len(fw_metadata.tokens)),
         (FwIn.PRIMALS, len(inner_meta.input_info)),
     ]
     if include_graphsafe_rng:
         segs.append((FwIn.GRAPHSAFE_RNG, fw_metadata.num_graphsafe_rng_states))
-    segs.append(
-        (FwIn.RNG_SEED_OFFSET, 2 if fw_metadata.is_rng_op_functionalized else 0)
-    )
+    segs.append((FwIn.RNG_SEED_OFFSET, _rng_seed_offset_count(fw_metadata)))
     return ForwardInputLayout(segs)
 
 
@@ -772,7 +741,7 @@ def compiled_bw_in_layout(
         (BwIn.SAVED_OPAQUE, num_opaque),
         (BwIn.TANGENTS, num_tangents),
         (BwIn.BW_TOKENS, fw_metadata.num_backward_tokens),
-        (BwIn.RNG_SEED_OFFSET, 2 if fw_metadata.is_rng_op_functionalized else 0),
+        (BwIn.RNG_SEED_OFFSET, _rng_seed_offset_count(fw_metadata)),
         (BwIn.BACKWARD_STATE, 1 if has_backward_state else 0),
     ]
     if include_graphsafe_rng:

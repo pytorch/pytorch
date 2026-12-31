@@ -90,6 +90,7 @@ from torch.utils._sympy.functions import (
 )
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
+from torch.utils._triton import get_triton_version
 
 from . import config, dependencies
 from .codegen.common import (
@@ -159,16 +160,6 @@ if TYPE_CHECKING:
 
 else:
     CUTLASSTemplate: TypeAlias = object
-
-
-try:
-    import triton
-
-    triton_version = triton.__version__
-    has_triton = True
-except ImportError:
-    triton_version = None
-    has_triton = False
 
 
 _P = ParamSpec("_P")
@@ -3730,8 +3721,7 @@ class Scan(Loops):
         scan_type = Scan
         if num_splits > 1:
             triton_supports_split = (
-                # pyrefly: ignore [unsupported-operation]
-                torch.version.hip is None or (has_triton and triton_version >= "3.3.0")
+                torch.version.hip is None or get_triton_version() >= (3, 3)
             )
             supports_split = (
                 triton_supports_split
@@ -11139,6 +11129,7 @@ class FallbackKernel(ExternKernelAlloc):
         cls, kernel: torch._ops.OpOverload, *args: Any, **kwargs: Any
     ) -> None:
         """Realize symm_mem args as comm buffers based on registry metadata."""
+        # See Note [Custom op registrations in cache keys]
         from torch._library.simple_registry import singleton
 
         qualname = kernel.__qualname__
@@ -11430,17 +11421,12 @@ class FallbackKernel(ExternKernelAlloc):
             and isinstance(example_output, torch.Tensor)
         ):
             from torch._library._out_variant import (
-                _is_functional,
                 get_out_arg_names,
-                lookup_manual_out_variant,
-                to_out_variant,
+                resolve_out_variant,
             )
 
-            out_op = None
-            if _is_functional(kernel._schema):
-                out_op = to_out_variant(kernel)
-            if out_op is None:
-                out_op = lookup_manual_out_variant(kernel)
+            # See Note [Custom op registrations in cache keys]
+            out_op = resolve_out_variant(kernel)
 
             if out_op is not None and len(get_out_arg_names(out_op)) == 1:
                 layout = cls.tensor_to_layout(example_output)
@@ -13046,6 +13032,7 @@ class EffectfulKernel(FallbackKernel):
 
         from torch._higher_order_ops.effects import _get_effect
 
+        # See Note [Custom op registrations in cache keys]
         effect_type = _get_effect(kernel)
         if effect_type is None:
             raise AssertionError("Expected effect_type is not None")

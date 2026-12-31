@@ -296,20 +296,24 @@ def decode_dtype(dtype: int | torch.dtype) -> torch.dtype:
     return dtype
 
 
-def is_integer_type(x: object) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int]:
+def is_integer_type(
+    x: object,
+) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int | torch.SymInt | torch.SymBool]:
     if isinstance(x, (TensorBox, IRNode)):
         return is_integer_dtype(x.get_dtype()) or is_boolean_dtype(x.get_dtype())
     elif isinstance(x, sympy.Expr):
         return x.is_integer is True  # type: ignore[attr-defined]
     else:
-        return isinstance(x, int)
+        return isinstance(x, (int, torch.SymInt, torch.SymBool))
 
 
-def is_boolean_type(x: object) -> TypeGuard[TensorBox | IRNode | bool]:
+def is_boolean_type(
+    x: object,
+) -> TypeGuard[TensorBox | IRNode | bool | torch.SymBool]:
     if isinstance(x, (TensorBox, IRNode)):
         return is_boolean_dtype(x.get_dtype())
     else:
-        return isinstance(x, bool)
+        return isinstance(x, (bool, torch.SymBool))
 
 
 def get_promoted_dtype(
@@ -379,6 +383,9 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     to Triton. Realized zero-dimensional CPU buffers can instead be registered
     by the scheduler and unwrapped by `should_unwrap_unspec_arg`. Immutable
     tensor constants are already safe: codegen loads a copy on the kernel's device.
+
+    A nested lowering can see a CPU scalar already broadcast to [1]. Keep
+    that view so codegen can still recognize the underlying scalar.
     """
     cur_device = x.get_device()
     if not isinstance(x.data, ir.ReinterpretView):
@@ -413,6 +420,10 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
         and cur_device != device
         and (len(size) == 0 or (len(size) == 1 and size[0] == 1))
     ):
+        # A 0-dim view can have a different storage offset from its backing
+        # buffer, so it still needs the copy.
+        if len(size) == 1 and V.graph.is_zero_dim_cpu_buffer(x.data.get_name()):
+            return x
         return TensorBox(ir.StorageBox(ir.DeviceCopy.create(x, cur_device, False)))
     return x
 
@@ -8468,7 +8479,7 @@ def _floor_div_floating(a, b):
     return make_pointwise(fn)(a, b, nan, neg_one, zero)
 
 
-@register_lowering(aten.div, broadcast=True)
+@register_lowering(aten.div, broadcast=True, symint_args=True)
 def div_mode(a, b, rounding_mode=None):
     both_integer = is_integer_type(a) and is_integer_type(b)
     both_boolean = is_boolean_type(a) and is_boolean_type(b)
@@ -8494,7 +8505,7 @@ def div_mode(a, b, rounding_mode=None):
     return div(a, b)
 
 
-@register_lowering([aten.mul], broadcast=True)
+@register_lowering([aten.mul], broadcast=True, symint_args=True)
 def mul(a, b):
     both_bool = is_boolean_type(a) and is_boolean_type(b)
     if both_bool:
@@ -8573,6 +8584,7 @@ register_pointwise_op("truediv")
     [aten.true_divide, aten.div.Tensor],
     broadcast=True,
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+    symint_args=True,
 )
 def div(a, b):
     a, b = promote_constants(
@@ -9397,8 +9409,56 @@ logical_xor = register_pointwise(
 )
 maximum = register_pointwise(aten.maximum)
 minimum = register_pointwise(aten.minimum)
-register_lowering(aten.clamp_min)(maximum)
-register_lowering(aten.clamp_max)(minimum)
+
+
+def _saturate_clamp_bound(x, bound):
+    """Saturate an integer scalar bound to an integral result dtype's range. Eager
+    drops a bound outside that range (or raises if no value is representable)
+    instead of wrapping it into the dtype."""
+    symbolic = isinstance(bound, sympy.Expr)
+    if isinstance(bound, bool) or not (
+        isinstance(bound, int) or (symbolic and bound.is_integer)
+    ):
+        return bound
+    dtype = get_promoted_dtype(
+        x, bound, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if not is_integer_dtype(dtype):
+        return bound
+    limits = torch.iinfo(dtype)
+    if not symbolic:
+        return min(max(bound, limits.min), limits.max)
+    # SymInt bounds are int64, so only narrower limits apply (uint64's max does not fit).
+    int64 = torch.iinfo(torch.int64)
+    if limits.min > int64.min:
+        bound = Max(bound, limits.min)
+    if limits.max < int64.max:
+        bound = Min(bound, limits.max)
+    return bound
+
+
+@register_lowering(aten.clamp_min, type_promotion_kind=None)
+def clamp_min(x, min):
+    return maximum(x, _saturate_clamp_bound(x, min))
+
+
+@register_lowering(aten.clamp_max, type_promotion_kind=None)
+def clamp_max(x, max):
+    return minimum(x, _saturate_clamp_bound(x, max))
+
+
+@register_lowering(aten.threshold, type_promotion_kind=None)
+def threshold(x, threshold, value):
+    # CUDA compares against the threshold converted to x's dtype; CPU compares
+    # reduced floating types in float32.
+    threshold, value = promote_constants(
+        [x, threshold, value], round_scalar_constants=x.get_device().type == "cuda"
+    )[1:]
+    return make_pointwise(lambda a, t, v: ops.where(ops.le(a, t), v, a))(
+        x, threshold, value
+    )
+
+
 register_op_dtype_propagation_rules(
     "fmaximum",
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
@@ -9442,12 +9502,12 @@ def signbit(x):
 
 register_lowering(aten._neg_view)(neg)
 
-register_pointwise(aten.le, override_return_dtype=torch.bool)
-register_pointwise(aten.lt, override_return_dtype=torch.bool)
-register_pointwise(aten.ge, override_return_dtype=torch.bool)
-gt = register_pointwise(aten.gt, override_return_dtype=torch.bool)
-register_pointwise(aten.eq, override_return_dtype=torch.bool)
-register_pointwise(aten.ne, override_return_dtype=torch.bool)
+register_pointwise(aten.le, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.lt, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.ge, override_return_dtype=torch.bool, symint_args=True)
+gt = register_pointwise(aten.gt, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.eq, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.ne, override_return_dtype=torch.bool, symint_args=True)
 
 register_pointwise_numeric(aten.cosh)
 register_pointwise_numeric(aten.sinh)
@@ -10279,7 +10339,7 @@ def with_effects(token, op, *args, **kwargs):
     """
     from torch._higher_order_ops.effects import _get_effect, _get_schema
 
-    # Get effect type
+    # See Note [Custom op registrations in cache keys]
     effect_type = _get_effect(op)
     if effect_type is None and op is torch.ops.higher_order.invoke_subgraph:
         from torch._guards import InvokeSubgraphCache, TracingContext
