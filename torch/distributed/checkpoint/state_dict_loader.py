@@ -125,12 +125,15 @@ def load(
             a checkpoint without using cross-rank synchronization. (Default: ``False``)
         generation_id (Optional[Union[str, int]]):
             Optional expected generation identifier recorded in checkpoint metadata
-            when saving (e.g., step number or monotonically increasing token). When
-            loading per-rank checkpoints saved with ``use_collectives=False``, DCP
-            verifies across all ranks that every rank's metadata agrees on the same
-            ``generation_id`` (and matches this expected value when provided) before
-            mutating ``state_dict``. Raises ``CheckpointException`` on mismatch.
-            (Default: ``None``)
+            when saving. Every rank in a save must pass the same identifier and must
+            not reuse an identifier for the same ``checkpoint_id`` directory (a
+            training step alone is not safe across restarts or rollbacks; combine the
+            step with a per-run/per-attempt ID broadcast by rank 0 on job start and
+            after any rollback). When loading per-rank checkpoints saved with
+            ``use_collectives=False``, DCP verifies across all ranks that every rank's
+            metadata agrees on the same ``generation_id`` (and matches this expected
+            value when provided) before mutating ``state_dict``. Raises
+            ``RuntimeError`` on mismatch. (Default: ``None``)
     Returns:
         None.
 

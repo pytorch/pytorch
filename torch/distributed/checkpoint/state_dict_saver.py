@@ -155,11 +155,16 @@ def save(
             This configuration is experimental and should be used with caution.
             It will change the format of the saved checkpoint and may not be backward compatible.
         generation_id (Optional[Union[str, int]]):
-            Optional caller-supplied generation identifier (for example, a training step)
-            stored in each rank's checkpoint metadata without requiring collectives during
-            save. On load, per-rank checkpoints verify that all ranks share the same
-            ``generation_id``, rejecting mixed-generation overwrites caused by crashes.
-            (Default: ``None``)
+            Optional caller-supplied generation identifier stored in each rank's
+            checkpoint metadata without requiring collectives during save. Every rank
+            participating in a save must pass the same identifier, and an identifier
+            must not be reused when overwriting the same ``checkpoint_id`` directory
+            (a training step alone is not safe if a restarted or rolled-back run can
+            save the same step into the same directory again; combine the step with a
+            per-run/per-attempt ID broadcast by rank 0 on job start and after any
+            rollback). On load, per-rank checkpoints verify that all ranks share the
+            same ``generation_id``, rejecting mixed-generation overwrites caused by
+            crashes. (Default: ``None``)
 
     Returns:
         Metadata: Metadata object for the saved checkpoint.
@@ -281,6 +286,13 @@ def async_save(
         use_collectives: If False, Save the checkpoint without rank coordination. (Default: ``True``)
             This configuration is experimental and should be used with caution.
             It will change the format of the saved checkpoint and may not be backward compatible.
+        generation_id (Optional[Union[str, int]]):
+            Optional caller-supplied generation identifier stored in each rank's
+            checkpoint metadata without requiring collectives during save. Every rank
+            participating in a save must pass the same identifier, and an identifier
+            must not be reused when overwriting the same ``checkpoint_id`` directory
+            (for example, combine the step with a per-run/per-attempt ID broadcast by
+            rank 0 on job start and after any rollback). (Default: ``None``)
 
     Returns:
         Future: A future holding the resultant Metadata object from `save`.
