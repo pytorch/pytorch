@@ -33,7 +33,7 @@ import math
 import re
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from typing import Any, TYPE_CHECKING, TypeVar, Union
+from typing import Any, NoReturn, TYPE_CHECKING, TypeVar, Union
 from typing_extensions import TypeIs
 
 import torch._C
@@ -112,6 +112,8 @@ except ModuleNotFoundError:
 if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch.utils._pytree import TreeSpec
+
+    from .tensor import TensorVariable
 
 
 T = TypeVar("T")
@@ -977,84 +979,18 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             return dispatch_torch_function(tx, self, args, kwargs)
 
         if self.can_constant_fold_through():
-            from .tensor import CurrentDeviceVariable
-
-            if any(
-                isinstance(a, CurrentDeviceVariable) for a in (*args, *kwargs.values())
-            ):
-                # Under CooR the current device's index is only known at runtime, so
-                # there is no constant to fold to. Breaking is correct rather than
-                # merely conservative: get_device_properties mixes rank-invariant
-                # hardware facts with per-card identity (uuid, pci_bus_id), so the
-                # compiling rank's answer is not right for every rank. The eager
-                # fallback reads the running rank's.
-                unimplemented(
-                    gb_type="Constant fold with a rank-relative device",
-                    context=fqn(self.value),
-                    explanation=(
-                        f"`{fqn(self.value)}` was called with the current device, "
-                        "whose index is only known at runtime under "
-                        "compile_on_one_rank, so the result cannot be folded into "
-                        "the graph."
-                    ),
-                    hints=[
-                        "This graph break is expected under compile_on_one_rank.",
-                        "The resumed eager call observes the running rank's device.",
-                        "Pass an explicit device if the value is the same on every rank.",
-                    ],
-                )
+            self._check_constant_fold_device(args, kwargs)
 
         if self.can_constant_fold_through() and check_constant_args(args, kwargs):
-            # constant fold functions need to be guarded.
-            if self.value in constant_fold_functions_need_guards:
-                if self.source is None:
-                    raise AssertionError(
-                        "Expected source to be set for constant fold function needing guards"
-                    )
-                source = CallFunctionNoArgsSource(self.source)
-                install_guard(source.make_guard(GuardBuilder.EQUALS_MATCH))
-            # constant fold
-            try:
-                return VariableTracker.build(
-                    tx,
-                    self.as_python_constant()(
-                        *[x.as_python_constant() for x in args],
-                        **{k: v.as_python_constant() for k, v in kwargs.items()},
-                    ),
-                )
-            except (OverflowError, TypeError, ValueError) as exc:
-                raise_observed_exception(
-                    type(exc),
-                    tx,
-                    args=list(exc.args),
-                )
+            return self._constant_fold(tx, args, kwargs)
 
         if self.is_tensor_method():
             from .tensor import TensorVariable
 
             name = self.value.__name__
             # Guard against inplace view op on input tensor (not supported)
-            if args and isinstance(args[0], TensorVariable):
-                tensor_var = args[0]
-                # Check if input tensor and inplace_view op specifically
-                if name.endswith("_") and hasattr(torch.ops.aten, name):
-                    fn = getattr(torch.ops.aten, name)
-                    if (
-                        hasattr(fn, "overloads")
-                        and hasattr(fn, fn.overloads()[0])
-                        and torch.Tag.inplace_view
-                        in getattr(fn, fn.overloads()[0]).tags
-                        and tensor_var.graph_input_source(tx) is not None
-                    ):
-                        unimplemented(
-                            gb_type="Inplace op on input tensor",
-                            context="",
-                            explanation=f"Attempted to trace an inplace view op on input tensor {typestr(self.value)}.",
-                            hints=[
-                                *graph_break_hints.SUPPORTABLE,
-                                "Ensure you do not modify input tensor in place.",
-                            ],
-                        )
+            if args and isinstance(args[0], TensorVariable) and name.endswith("_"):
+                self._check_inplace_view_on_graph_input(tx, args[0], name)
             # call_tensor_method records `x.<name>(...)`, which resolves on
             # type(x) when the graph runs. If a tensor subclass overrides the
             # method, fall through so the graph calls the descriptor itself.
@@ -1090,23 +1026,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             and all_ints_or_floats
             and not _is_tensorify_enabled()
         ):
-            msg = f"""\
-Calling {str(self.value)} on only torch.SymInt arguments is not yet supported.
-To support this behavior, we need to allow const-propping tensors that store symint data.
-For now, dynamo will explicitly graph break when it encounters user code with this behavior.
-"""
-            log.warning(msg)
-            unimplemented(
-                gb_type="Attempted to call torch in-graph function on only torch.SymInt arguments",
-                context=f"fn={self.value}, args={args}, kwargs={kwargs}",
-                explanation=(
-                    f"Attempted to call {str(self.value)} (that should be put in the FX graph) on only torch.SymInt arguments. "
-                    "Dynamo does not support this."
-                ),
-                hints=[
-                    *graph_break_hints.SUPPORTABLE,
-                ],
-            )
+            self._unimplemented_symint_only_bin_op(args, kwargs)
 
         # TODO(voz): Replace w/ dynamic shape rewrite table.
         # Ideally, we would be able to do this at ctor time, but alas we need a combination
@@ -1312,6 +1232,107 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                     )
 
         return tensor_variable
+
+    def _check_constant_fold_device(
+        self, args: list[VariableTracker], kwargs: "dict[str, VariableTracker]"
+    ) -> None:
+        from .tensor import CurrentDeviceVariable
+
+        if any(isinstance(a, CurrentDeviceVariable) for a in (*args, *kwargs.values())):
+            # Under CooR the current device's index is only known at runtime, so
+            # there is no constant to fold to. Breaking is correct rather than
+            # merely conservative: get_device_properties mixes rank-invariant
+            # hardware facts with per-card identity (uuid, pci_bus_id), so the
+            # compiling rank's answer is not right for every rank. The eager
+            # fallback reads the running rank's.
+            unimplemented(
+                gb_type="Constant fold with a rank-relative device",
+                context=fqn(self.value),
+                explanation=(
+                    f"`{fqn(self.value)}` was called with the current device, "
+                    "whose index is only known at runtime under "
+                    "compile_on_one_rank, so the result cannot be folded into "
+                    "the graph."
+                ),
+                hints=[
+                    "This graph break is expected under compile_on_one_rank.",
+                    "The resumed eager call observes the running rank's device.",
+                    "Pass an explicit device if the value is the same on every rank.",
+                ],
+            )
+
+    def _constant_fold(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+    ) -> VariableTracker:
+        # constant fold functions need to be guarded.
+        if self.value in constant_fold_functions_need_guards:
+            if self.source is None:
+                raise AssertionError(
+                    "Expected source to be set for constant fold function needing guards"
+                )
+            source = CallFunctionNoArgsSource(self.source)
+            install_guard(source.make_guard(GuardBuilder.EQUALS_MATCH))
+        # constant fold
+        try:
+            return VariableTracker.build(
+                tx,
+                self.as_python_constant()(
+                    *[x.as_python_constant() for x in args],
+                    **{k: v.as_python_constant() for k, v in kwargs.items()},
+                ),
+            )
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise_observed_exception(
+                type(exc),
+                tx,
+                args=list(exc.args),
+            )
+
+    def _check_inplace_view_on_graph_input(
+        self, tx: "InstructionTranslatorBase", tensor_var: "TensorVariable", name: str
+    ) -> None:
+        # Check if input tensor and inplace_view op specifically
+        if hasattr(torch.ops.aten, name):
+            fn = getattr(torch.ops.aten, name)
+            if (
+                hasattr(fn, "overloads")
+                and hasattr(fn, fn.overloads()[0])
+                and torch.Tag.inplace_view in getattr(fn, fn.overloads()[0]).tags
+                and tensor_var.graph_input_source(tx) is not None
+            ):
+                unimplemented(
+                    gb_type="Inplace op on input tensor",
+                    context="",
+                    explanation=f"Attempted to trace an inplace view op on input tensor {typestr(self.value)}.",
+                    hints=[
+                        *graph_break_hints.SUPPORTABLE,
+                        "Ensure you do not modify input tensor in place.",
+                    ],
+                )
+
+    def _unimplemented_symint_only_bin_op(
+        self, args: list[VariableTracker], kwargs: "dict[str, VariableTracker]"
+    ) -> NoReturn:
+        msg = f"""\
+Calling {str(self.value)} on only torch.SymInt arguments is not yet supported.
+To support this behavior, we need to allow const-propping tensors that store symint data.
+For now, dynamo will explicitly graph break when it encounters user code with this behavior.
+"""
+        log.warning(msg)
+        unimplemented(
+            gb_type="Attempted to call torch in-graph function on only torch.SymInt arguments",
+            context=f"fn={self.value}, args={args}, kwargs={kwargs}",
+            explanation=(
+                f"Attempted to call {str(self.value)} (that should be put in the FX graph) on only torch.SymInt arguments. "
+                "Dynamo does not support this."
+            ),
+            hints=[
+                *graph_break_hints.SUPPORTABLE,
+            ],
+        )
 
     def _call_nonstrict_traceable_function(
         self,
