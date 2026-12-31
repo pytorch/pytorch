@@ -175,7 +175,7 @@ struct DeviceThreadHandlePool : public std::enable_shared_from_this<DeviceThread
         // If this thread already has a handle for this device, return it
         auto mine = my_handles.find(device);
         if(mine != my_handles.end())
-        return mine->second;
+            return mine->second;
 
         // otherwise, either grab a handle from the pool if one is available,
         // or if not, create a new one.
@@ -211,7 +211,7 @@ struct DeviceThreadHandlePool : public std::enable_shared_from_this<DeviceThread
         // If this thread already has a handle for this (device, stream), return it
         auto mine = my_stream_handles.find(key);
         if(mine != my_stream_handles.end())
-        return mine->second;
+            return mine->second;
 
         // otherwise, take a handle this stream used before, or one that no
         // stream has used, or create a new one.
