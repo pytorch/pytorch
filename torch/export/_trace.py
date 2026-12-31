@@ -411,10 +411,32 @@ def _convert_to_positional_args(orig_arg_names, args, kwargs):
     )
 
 
-def _normalize_nn_module_stack(gm_torch_level, root_cls):
-    # Append a root module to every nn_module_stack.
+def _normalize_nn_module_stack(gm_torch_level, mod: torch.nn.Module):
+    root_cls = type(mod)
+    module_paths: dict[str, list[str]] = {}
     root = "L['self']"
     root_key = re.sub(r"[^a-zA-Z0-9]", "_", root)
+
+    def normalize_path(key: str, path: str) -> str | None:
+        if path == root:
+            return ""
+        path = path.removeprefix(f"{root}.")
+        if ".__self__." not in path and not path.endswith(".__self__"):
+            return path
+
+        # For wrapper.fn = block.forward, Dynamo can trace a call to
+        # wrapper.fn.__self__.leaf. Its stack key is id(leaf) with an
+        # optional @N call suffix. Preserve real children named __self__.
+        if not module_paths:
+            for name, child in mod.named_modules(remove_duplicate=False):
+                module_paths.setdefault(str(id(child)), []).append(name)
+        paths = module_paths.get(key.partition("@")[0], [])
+        if path in paths:
+            return path
+        # Leave unregistered or ambiguous calls in the enclosing module.
+        return paths[0] if len(paths) == 1 else None
+
+    # Append a root module to every nn_module_stack.
     for gm in gm_torch_level.modules():
         if not isinstance(gm, torch.fx.GraphModule):
             continue
@@ -434,22 +456,15 @@ def _normalize_nn_module_stack(gm_torch_level, root_cls):
                     if not isinstance(ty, str):
                         raise AssertionError(f"expected ty to be str, got {type(ty)}")
             if add_root:
-
-                def normalize_path(path):
-                    if path == "L['self']":
-                        return ""
-                    if path.startswith("L['self']."):
-                        return path[len("L['self'].") :]
-                    return path
-
                 nn_module_stack = {
                     root_key: (root, root_cls.__module__ + "." + root_cls.__qualname__),
                     # pyrefly: ignore [unbound-name]
                     **nn_module_stack,
                 }
                 node.meta["nn_module_stack"] = {
-                    key: (normalize_path(path), ty)
+                    key: (fqn, ty)
                     for key, (path, ty) in nn_module_stack.items()
+                    if (fqn := normalize_path(key, path)) is not None
                 }
 
 
@@ -1865,7 +1880,7 @@ def _strict_export(
 
     gm_torch_level.recompile()
 
-    _normalize_nn_module_stack(gm_torch_level, type(mod))
+    _normalize_nn_module_stack(gm_torch_level, mod)
 
     params_buffers_to_node_meta = _collect_param_buffer_metadata(gm_torch_level)
 

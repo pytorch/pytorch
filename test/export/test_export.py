@@ -19607,28 +19607,59 @@ def forward(self, x):
 
     def test_lifted_constant_bound_forward(self):
         class Leaf(torch.nn.Module):
+            def __init__(self, bias):
+                super().__init__()
+                self.bias = bias
+
             def forward(self, x):
-                return x + torch.tensor(2.0)
+                return 2 * x + torch.tensor(self.bias)
 
         class Block(torch.nn.Module):
-            def __init__(self):
+            def __init__(self, bias):
                 super().__init__()
-                self.leaf = Leaf()
+                self.leaf = Leaf(bias)
 
             def forward(self, x):
                 return self.leaf(x)
 
+        class Wrapper(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = Block(3.0)
+                self.fn = self.block.forward
+
+            def forward(self, x):
+                return self.fn(x)
+
         wrapper = torch.nn.Module()
-        wrapper.block = Block()
+        wrapper.block = Block(2.0)
         wrapper.forward = wrapper.block.forward
-        model = torch.nn.Sequential(Block(), wrapper)
+        external = torch.nn.Module()
+        external.forward = Block(4.0).forward
+        model = torch.nn.Sequential(Block(1.0), wrapper, Wrapper(), external)
         x = torch.ones(3)
         ep = export(model, (x,), strict=True)
         self.assertEqual(ep.module()(x), model(x))
-        self.assertEqual(
-            ep.graph_signature.lifted_tensor_constants,
-            ["0.leaf.lifted_tensor_0", "1.lifted_tensor_1"],
+        self.assertEqual(unflatten(ep)(x), model(x))
+        self.assertEqual(ep.constants, export(model, (x,), strict=False).constants)
+
+    def test_registered_self_module(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.child = torch.nn.Module()
+                self.child.__self__ = torch.nn.ReLU()
+                self.alias = self.child.__self__
+
+            def forward(self, x):
+                return self.child.__self__(x)
+
+        ep = export(Model(), (torch.ones(3),), strict=True)
+        relu = next(
+            n for n in ep.graph.nodes if n.target == torch.ops.aten.relu.default
         )
+        paths = [path for path, _ in relu.meta["nn_module_stack"].values()]
+        self.assertIn("child.__self__", paths)
 
     def test_constant_name(self):
         class Nested(torch.nn.Module):
