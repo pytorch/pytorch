@@ -450,8 +450,8 @@ IF(USE_MSLK)
     )
 
     target_include_directories(mslk PRIVATE
-      ${MSLK_THIRD_PARTY}/cutlass/include
-      ${MSLK_THIRD_PARTY}/cutlass/tools/util/include
+      ${PROJECT_SOURCE_DIR}/third_party/cutlass/include
+      ${PROJECT_SOURCE_DIR}/third_party/cutlass/tools/util/include
       ${mslk_cuh}
       ${MSLK_INCLUDE} # includes mslk/gemm/gemm_torch.h, mslk/utils/utils.h, mslk/utils/tuning_cache.hpp
     )

@@ -63,6 +63,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
     instantiate_parametrized_tests,
+    IS_FBCODE,
     IS_MACOS,
     IS_WINDOWS,
     parametrize,
@@ -2984,12 +2985,35 @@ class TestPrecompile(TestCase):
         members = set(_PRECOMPILE_PUBLIC_MEMBERS)
         self.assertEqual(set(torch.compiler.precompile.__all__), exported)
         self.assertEqual(members, exported | {"PrecompileError"})
-        # A public API under the compiler namespace, deliberately NOT a top-level
-        # torch.* verb. __all__ membership and the attribute are independent, so pin
-        # both: re-adding the re-export alone would resurrect torch.precompile.
         self.assertIn("precompile", torch.compiler.__all__)
+
+    def test_torch_precompile_is_torch_compiler_precompile(self):
+        # One module under two names, not a copy. It is a namespace like
+        # torch.compiler, so it stays out of torch.__all__.
+        self.assertIs(torch.precompile, torch.compiler.precompile)
         self.assertNotIn("precompile", torch.__all__)
-        self.assertFalse(hasattr(torch, "precompile"))
+        # "import torch.precompile" and "from torch.precompile import ..." go
+        # through sys.modules, which the attribute alone does not fill.
+        imported = importlib.import_module("torch.precompile")
+        self.assertIs(imported, torch.compiler.precompile)
+
+    def test_torch_precompile_stub_matches_the_module(self):
+        # Type checkers resolve "import torch.precompile" through this stub,
+        # because no precompile.py exists; it has to keep up with the module.
+        stub = pathlib.Path(torch.__file__).with_name("precompile.pyi")
+        if IS_FBCODE and not stub.exists():
+            self.skipTest("this build does not package type stubs")
+        # Only re-exports and __all__: the stub declares nothing of its own.
+        *imports, exported = ast.parse(stub.read_text()).body
+        self.assertEqual({type(node) for node in imports}, {ast.ImportFrom})
+        # PrecompileError comes from torch.compiler, which exports it by name.
+        public = torch.compiler.precompile.__all__
+        expected = {(name, name, "torch.compiler.precompile") for name in public}
+        expected.add(("PrecompileError", "PrecompileError", "torch.compiler"))
+        found = {(a.name, a.asname, n.module) for n in imports for a in n.names}
+        self.assertEqual(found, expected)
+        # PrecompileError stays out of __all__, as it does at runtime.
+        self.assertEqual(ast.unparse(exported), f"__all__ = {public!r}")
 
     @parametrize("name", _PRECOMPILE_PUBLIC_MEMBERS)
     def test_precompile_public_members_resolve(self, name):
@@ -9676,6 +9700,7 @@ class TestPrecompileRuntimeCache(TestCase):
         self.assertEqual(owner.triton_kernels, {})
         self.assertIsNone(reference())
 
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
     def test_capture_ships_late_native_dependency(self):
         from pathlib import Path
 
