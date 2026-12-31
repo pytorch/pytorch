@@ -1020,6 +1020,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 # if default is not given, raise KeyError
                 raise_observed_exception(KeyError, tx, args=[args[0]])
             return args[1]
+        if is_proxy:
+            self.install_dict_contains_guard(tx, key, key_present=True)
         self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
         if is_proxy:
@@ -2493,19 +2495,14 @@ class DunderDictVariable(ConstDictVariable):
         "copy": Method(dict_copy),
     }
 
-    # Mutations to __dict__ are tracked through side effects (SideEffectsProxyDict),
-    # so we don't need to install guards. Guard installation is overridden to no-op.
-    def install_dict_keys_match_guard(
-        self, *, recompile_hint: str | None = None
-    ) -> None:
-        pass
-
     def install_dict_contains_guard(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: HashableTracker,
-        *,
-        key_present: bool | None = None,
-        recompile_hint: str | None = None,
+        self, tx: "InstructionTranslatorBase", key: HashableTracker, **kwargs: Any
     ) -> None:
-        pass
+        # The traced code already decided these keys; the input's do not matter.
+        pending = tx.output.side_effects.has_pending_mutation_of_attr
+        owner = self.items.item
+        if pending(owner, "__dict__") or (
+            key.vt.is_python_constant() and pending(owner, key.vt.as_python_constant())
+        ):
+            return
+        super().install_dict_contains_guard(tx, key, **kwargs)
