@@ -2602,6 +2602,51 @@ class TestFlexFlash(InductorTestCase):
         )
         flash_vs_triton(q, k, v, score_mod=score_mod_fn)
 
+    @xfailIfSM8X
+    @xfailIfSM120OrLater
+    @torch._inductor.config.patch(max_autotune=True)
+    def test_max_autotune_block_mask_sliced_in_graph(self, device):
+        # CuteDSL kernels take their benchmark tensors as given, so autotuning
+        # must hand them the sliced mask, not the buffer under it.
+        from torch._inductor.codegen.cutedsl.cutedsl_template import (
+            CuteDSLTemplateCaller,
+        )
+
+        q, k, v = create_test_tensors(
+            batch_size=1, num_heads=4, seq_len=512, device=device
+        )
+        bm = _create_block_mask_for_device(_causal_mask, 2, 4, 512, 512, device=device)
+
+        def f(q, k, v, bm):
+            sliced = bm[1:]
+            sliced.mask_mod = _causal_mask  # batch-independent
+            return flex_attention(
+                q,
+                k,
+                v,
+                score_mod=_times_two,
+                block_mask=sliced,
+                kernel_options={"BACKEND": "FLASH"},
+            )
+
+        benchmark = CuteDSLTemplateCaller.benchmark
+        mask_args = []
+
+        def record(choice, *args, out):
+            mask_args.append(args[4:6])
+            return benchmark(choice, *args, out=out)
+
+        with mock.patch.object(CuteDSLTemplateCaller, "benchmark", record):
+            out = torch.compile(f)(q, k, v, bm)
+        self.assertEqual(out, f(q, k, v, bm), atol=2e-2, rtol=2e-2)
+
+        sliced = bm[1:]
+        self.assertGreater(len(mask_args), 1)
+        for kv_num_blocks, kv_indices in mask_args:
+            self.assertEqual(kv_num_blocks.shape, sliced.kv_num_blocks.shape)
+            self.assertEqual(kv_indices.shape, sliced.kv_indices.shape)
+            self.assertEqual(kv_indices.stride(), sliced.kv_indices.stride())
+
 
 instantiate_device_type_tests(TestFlexFlash, globals(), only_for="cuda")
 
