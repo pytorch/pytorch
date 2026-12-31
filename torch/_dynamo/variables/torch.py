@@ -1793,6 +1793,13 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         if data.source:
             return cls._nn_param_via_prefix_insert(tx, data, requires_grad)
 
+        cls._check_nn_param_ctor_supported(data)
+        return cls._nn_param_via_tracable_create_parameter(tx, data, requires_grad)
+
+    @staticmethod
+    def _check_nn_param_ctor_supported(data: Any) -> None:
+        """Graph breaks if torch.nn.Parameter(data) cannot be traced into the
+        graph for a `data` without a source"""
         if config.graph_break_on_nn_param_ctor:
             # Need user to manually move since we cannot
             unimplemented(
@@ -1831,6 +1838,13 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                 ],
             )
 
+    @staticmethod
+    def _nn_param_via_tracable_create_parameter(
+        tx: "InstructionTranslatorBase", data: Any, requires_grad: bool
+    ) -> VariableTracker:
+        # Alternate version if data has no .source: a placeholder parameter
+        # without storage becomes a graph input, and tracable_create_parameter
+        # sets it to data inside the graph
         try:
             shape = tuple(data.tp_getattro_impl(tx, "shape").as_python_constant())
             dtype = data.tp_getattro_impl(tx, "dtype").as_python_constant()
