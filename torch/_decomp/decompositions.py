@@ -2158,10 +2158,16 @@ def native_batch_norm_helper(
     new_running_var = running_var
     if training:
         computation_dtype = utils.get_computation_dtype(input.dtype)
-        input_acc = input.to(dtype=computation_dtype)
+        # Accumulate CPU float32 training statistics in double to reduce
+        # cancellation for channels with a large common offset.
+        widen = input.device.type == "cpu" and input.dtype == torch.float32
+        input_acc = input.to(dtype=torch.float64 if widen else computation_dtype)
         biased_var, mean = torch.var_mean(
             input_acc, dim=reduction_dims, correction=0, keepdim=True
         )
+        if widen:
+            biased_var = biased_var.to(computation_dtype)
+            mean = mean.to(computation_dtype)
         rstd = torch.rsqrt(biased_var + eps)
 
         output = (input - mean) * rstd

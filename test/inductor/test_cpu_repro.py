@@ -166,6 +166,16 @@ class CPUReproTests(TestCase):
     hw_classification = HardwareClassification.CPU
     common = check_model
 
+    def test_batch_norm_training_large_offset(self):
+        def fn(x):
+            return torch.nn.functional.batch_norm(x, None, None, training=True)
+
+        with set_num_threads(1):
+            generator = torch.Generator().manual_seed(20260932)
+            x = torch.randn(2, 16, 128, 128, generator=generator) * 2 + 300
+            actual = torch.compile(fn, fullgraph=True)(x)
+            self.assertTrue(same(fn(x), actual, fp64_ref=fn(x.double())))
+
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_backed_symint_compile(self):
         def fn(x):
