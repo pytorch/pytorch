@@ -1935,15 +1935,14 @@ def gen_aggregated_headers(
             ),
         },
     )
-    declarations = get_native_function_declarations(
-        grouped_native_functions=grouped_native_functions,
-        backend_indices=backend_indices,
-    )
     cpu_fm.write(
         "NativeFunctions.h",
         lambda: {
             "NativeFunctions_includes": ["#include <ATen/NativeMetaFunctions.h>"],
-            "NativeFunctions_declarations": declarations,
+            "NativeFunctions_declarations": get_native_function_declarations(
+                grouped_native_functions=grouped_native_functions,
+                backend_indices=backend_indices,
+            ),
         },
     )
 
@@ -2066,11 +2065,6 @@ def gen_per_operator_headers(
                     ),
                 },
             )
-        declarations = get_native_function_declarations(
-            grouped_native_functions=grouped_functions,
-            backend_indices=backend_indices,
-            native_function_decl_gen=dest.compute_native_function_declaration,
-        )
         ops_fm.write_with_template(
             f"{name}_native.h",
             "NativeFunction.h",
@@ -2078,7 +2072,11 @@ def gen_per_operator_headers(
                 "extra_includes": (
                     f"#include <ATen/ops/{name}_meta.h>" if is_structured else []
                 ),
-                "native_function_declarations": declarations,
+                "native_function_declarations": get_native_function_declarations(
+                    grouped_native_functions=grouped_functions,
+                    backend_indices=backend_indices,
+                    native_function_decl_gen=dest.compute_native_function_declaration,
+                ),
             },
         )
 
