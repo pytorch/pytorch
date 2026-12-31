@@ -4,6 +4,7 @@ import contextlib
 import copy
 import dataclasses
 import functools
+import inspect
 import multiprocessing
 import operator
 import os
@@ -59,6 +60,7 @@ from torch._subclasses import FakeTensorMode
 from torch.compiler._cache import CacheArtifactManager
 from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.library import triton_op
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16
 from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
@@ -2065,14 +2067,19 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
             grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)  # noqa: E731
             capture_triton(nested_kernel)[grid](y, n_elements, BLOCK_SIZE=256)
 
-        @torch._library.triton_op("test::recursive_func_triton_op", mutates_args=())
-        def recursive_func_triton_op(x: torch.Tensor) -> torch.Tensor:
-            y = x.clone()
-            n_elements = y.numel()
-            # The kernel is hidden inside helper_that_calls_kernel
-            helper_that_calls_kernel(y, n_elements)
-            return y
+        with patch("torch._library.triton.inspect", wraps=inspect) as inspector:
 
+            @triton_op("test::recursive_func_triton_op", mutates_args=())
+            def recursive_func_triton_op(x: torch.Tensor) -> torch.Tensor:
+                y = x.clone()
+                n_elements = y.numel()
+                # The kernel is hidden inside helper_that_calls_kernel
+                helper_that_calls_kernel(y, n_elements)
+                return y
+
+        self.assertNotIn(
+            unittest.mock.call(triton_op), inspector.getsource.call_args_list
+        )
         kernels = triton_ops_to_kernels.get("test::recursive_func_triton_op", [])
         self.assertGreater(
             len(kernels),
