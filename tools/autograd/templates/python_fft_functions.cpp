@@ -13,6 +13,7 @@
 #include "torch/csrc/utils/out_types.h"
 #include "torch/csrc/utils/pycfunction_helpers.h"
 #include "torch/csrc/utils/python_arg_parser.h"
+#include "torch/csrc/utils/python_arg_parser_fast.h"
 #include "torch/csrc/utils/structseq.h"
 #include "torch/csrc/utils/device_lazy_init.h"
 

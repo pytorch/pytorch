@@ -6255,7 +6255,9 @@ def forward(self, tangents_1):
         self.assertGreater(max_users, 1)
 
     def test_saved_tensors_hooks_pack_placement_aliases_and_outputs(self):
-        from torch._functorch._aot_autograd.graph_compile import _pack_insert_points
+        from torch._functorch._aot_autograd._saved_tensors_hooks import (
+            _pack_insert_points,
+        )
 
         aten = torch.ops.aten
         g = torch.fx.Graph()
@@ -6319,7 +6321,7 @@ def forward(self, tangents_1):
             self.assertIsNone(points[n])
 
     def test_saved_tensors_hooks_unpack_placement(self):
-        from torch._functorch._aot_autograd.graph_compile import _first_use
+        from torch._functorch._aot_autograd._saved_tensors_hooks import _first_use
 
         aten = torch.ops.aten
         g = torch.fx.Graph()
@@ -6338,7 +6340,7 @@ def forward(self, tangents_1):
         self.assertIsNone(_first_use(list(p2.users), order))
 
     def test_saved_tensors_hooks_placement_detects_streams(self):
-        from torch._functorch._aot_autograd.graph_compile import _uses_streams
+        from torch._functorch._aot_autograd._saved_tensors_hooks import _uses_streams
 
         aten = torch.ops.aten
 
