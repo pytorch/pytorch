@@ -38,6 +38,9 @@ try:
         test_namedtuples,
         test_numpy,
         test_repros,
+        test_repros_models,
+        test_repros_mutation,
+        test_repros_out,
         test_sdpa,
         test_sets,
         test_subgraphs,
@@ -72,6 +75,9 @@ except ImportError:
     import test_namedtuples
     import test_numpy
     import test_repros
+    import test_repros_models
+    import test_repros_mutation
+    import test_repros_out
     import test_sdpa
     import test_sets
     import test_subgraphs
@@ -135,6 +141,9 @@ tests = [
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
+    test_repros_models.ReproModelTests,
+    test_repros_out.ReproOutTests,
+    test_repros_mutation.ReproMutationTests,
     test_modules.NNModuleTests,
     test_export.ExportTests,
     test_sets.SetTracingTests,
