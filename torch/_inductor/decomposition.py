@@ -24,7 +24,7 @@ from torch._decomp.decompositions import (
     embedding_dense_backward as decomp_embedding_dense_backward,
     fill_tensor as decomp_fill_tensor,
     pw_cast_for_opmath,
-    type_casts,
+    pw_cast_for_opmath_non_tensor_args,
 )
 from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
@@ -134,7 +134,6 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten._softmax_backward_data,
     aten.clamp_max,
     aten.clamp_min,
-    aten.threshold.default,
     aten.embedding_dense_backward,  # we fall back on xpu
     aten.fill.Tensor,  # we conditionally call this decomp
     aten.native_layer_norm,  # we fall back on mtia
@@ -452,18 +451,12 @@ def sym_constrain_range_for_size(
     return
 
 
-# TensorIterator converts tensor bounds to the result dtype; the kernel then reads
-# them in opmath.
 @register_decomposition([aten.clamp])
-@functools.partial(
-    type_casts,
-    type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH,
-    include_non_tensor_args=True,
-)
+@pw_cast_for_opmath_non_tensor_args
 def clamp(
     x: torch.Tensor,
-    min: torch.types.Number | torch.Tensor | None = None,
-    max: torch.types.Number | torch.Tensor | None = None,
+    min: torch.types.Number | None = None,
+    max: torch.types.Number | None = None,
 ) -> torch.Tensor:
     if min is not None:
         x = x.clamp_min(min)
