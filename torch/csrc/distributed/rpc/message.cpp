@@ -109,7 +109,7 @@ namespace {
 // NB: add this line here instead of in rpc/init.cpp because 1) we have C++
 // only tests that won't run rpc/init.cpp; 2) Message is not meant to be
 // visible from Python.
-static const auto message = torch::class_<Message>("rpc", "_Message");
+const auto message = torch::class_<Message>("rpc", "_Message");
 
 } // namespace
 
