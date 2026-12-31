@@ -3031,7 +3031,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager")
         x = torch.zeros(4)
         self.assertEqual(fn(x), opt_fn(x))
-        # See https://github.com/pytorch/pytorch/issues/161010
 
     # Extension of https://github.com/pytorch/pytorch/issues/161010
     # in the non memory dense case
