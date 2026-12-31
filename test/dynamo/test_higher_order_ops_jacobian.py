@@ -506,6 +506,321 @@ class GraphModule(torch.nn.Module):
 """,
         )
 
+    def test_jacfwd(self):
+        counters.clear()
+
+        def wrapper_fn(x):
+            return torch.func.jacfwd(torch.sin)(x)
+
+        x = torch.randn(4, 3)
+        wrapped_gm = self._compile_check(wrapper_fn, (x,))
+        # Dynamic shapes produce a slightly different graph.
+        if check_dynamic_shape_capture():
+            return
+
+        actual = normalize_gm(wrapped_gm.print_readable(print_output=False))
+        self.assertExpectedInline(
+            actual,
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[4, 3]"):
+        l_x_ = L_x_
+
+        new_zeros: "f32[12, 12]" = l_x_.new_zeros(12, 12)
+
+        diagonal: "f32[12]" = new_zeros.diagonal(0)
+        fill_: "f32[12]" = diagonal.fill_(1);  diagonal = fill_ = None
+
+        view: "f32[12, 4, 3]" = new_zeros.view(12, 4, 3);  new_zeros = None
+
+        lazy_load_decompositions = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions = None
+
+        _vmap_increment_nesting = torch._functorch.predispatch._vmap_increment_nesting(12, 'error');  _vmap_increment_nesting = None
+
+        _add_batch_dim: "f32[4, 3]" = torch._functorch.predispatch._add_batch_dim(view, 0, 1);  view = None
+
+        _jvp_increment_nesting = torch._functorch.predispatch._jvp_increment_nesting();  _jvp_increment_nesting = None
+        _set_fwd_grad_enabled = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled = None
+        _enter_dual_level = torch._functorch.predispatch._enter_dual_level();  _enter_dual_level = None
+
+        _maybe_load_decompositions = torch.autograd.forward_ad._maybe_load_decompositions();  _maybe_load_decompositions = None
+
+        _make_dual: "f32[4, 3]" = torch._functorch.predispatch._make_dual(l_x_, _add_batch_dim, level = 0);  _add_batch_dim = None
+
+        _wrap_for_grad: "f32[4, 3]" = torch._C._functorch._wrap_for_grad(l_x_, 2);  l_x_ = _wrap_for_grad = None
+
+        sin: "f32[4, 3]" = torch.sin(_make_dual);  _make_dual = None
+
+        _unpack_dual = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
+        getitem: "f32[4, 3]" = _unpack_dual[0]
+        getitem_1: "f32[4, 3]" = _unpack_dual[1];  _unpack_dual = None
+
+        _unwrap_for_grad: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad = None
+        _unwrap_for_grad_1: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = None
+
+        _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
+        _set_fwd_grad_enabled_1 = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled_1 = None
+        _jvp_decrement_nesting = torch._functorch.predispatch._jvp_decrement_nesting();  _jvp_decrement_nesting = None
+
+        _remove_batch_dim: "f32[12, 4, 3]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad_1, 1, 12, 0);  _unwrap_for_grad_1 = None
+
+        _vmap_decrement_nesting = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting = None
+
+        movedim: "f32[4, 3, 12]" = _remove_batch_dim.movedim(0, -1);  _remove_batch_dim = None
+
+        split = torch.functional.split(movedim, [12], dim = -1);  movedim = None
+        getitem_2: "f32[4, 3, 12]" = split[0];  split = None
+
+        unflatten: "f32[4, 3, 4, 3]" = getitem_2.unflatten(-1, (4, 3));  getitem_2 = None
+        return (unflatten,)
+""",
+        )
+
+    def test_jacfwd_two_tensors_argnums(self):
+        counters.clear()
+
+        def fn(x, y):
+            return y.sin()
+
+        def wrapper_fn(x, y):
+            return torch.func.jacfwd(fn, argnums=1)(x, y)
+
+        x = torch.randn(4, 3)
+        y = torch.randn(3, 4)
+        wrapped_gm = self._compile_check(wrapper_fn, (x, y))
+        # Dynamic shapes produce a slightly different graph.
+        if check_dynamic_shape_capture():
+            return
+
+        actual = normalize_gm(wrapped_gm.print_readable(print_output=False))
+        self.assertExpectedInline(
+            actual,
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[4, 3]", L_y_: "f32[3, 4]"):
+        l_x_ = L_x_
+        l_y_ = L_y_
+
+        new_zeros: "f32[12, 12]" = l_y_.new_zeros(12, 12)
+
+        diagonal: "f32[12]" = new_zeros.diagonal(0)
+        fill_: "f32[12]" = diagonal.fill_(1);  diagonal = fill_ = None
+
+        view: "f32[12, 3, 4]" = new_zeros.view(12, 3, 4);  new_zeros = None
+
+        lazy_load_decompositions = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions = None
+
+        _vmap_increment_nesting = torch._functorch.predispatch._vmap_increment_nesting(12, 'error');  _vmap_increment_nesting = None
+
+        _add_batch_dim: "f32[3, 4]" = torch._functorch.predispatch._add_batch_dim(view, 0, 1);  view = None
+
+        _jvp_increment_nesting = torch._functorch.predispatch._jvp_increment_nesting();  _jvp_increment_nesting = None
+        _set_fwd_grad_enabled = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled = None
+        _enter_dual_level = torch._functorch.predispatch._enter_dual_level();  _enter_dual_level = None
+
+        _maybe_load_decompositions = torch.autograd.forward_ad._maybe_load_decompositions();  _maybe_load_decompositions = None
+
+        _make_dual: "f32[3, 4]" = torch._functorch.predispatch._make_dual(l_y_, _add_batch_dim, level = 0);  _add_batch_dim = None
+
+        _wrap_for_grad: "f32[4, 3]" = torch._C._functorch._wrap_for_grad(l_x_, 2);  l_x_ = _wrap_for_grad = None
+        _wrap_for_grad_1: "f32[3, 4]" = torch._C._functorch._wrap_for_grad(l_y_, 2);  l_y_ = _wrap_for_grad_1 = None
+
+        sin: "f32[3, 4]" = _make_dual.sin();  _make_dual = None
+
+        _unpack_dual = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
+        getitem: "f32[3, 4]" = _unpack_dual[0]
+        getitem_1: "f32[3, 4]" = _unpack_dual[1];  _unpack_dual = None
+
+        _unwrap_for_grad: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad = None
+        _unwrap_for_grad_1: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = None
+
+        _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
+        _set_fwd_grad_enabled_1 = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled_1 = None
+        _jvp_decrement_nesting = torch._functorch.predispatch._jvp_decrement_nesting();  _jvp_decrement_nesting = None
+
+        _remove_batch_dim: "f32[12, 3, 4]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad_1, 1, 12, 0);  _unwrap_for_grad_1 = None
+
+        _vmap_decrement_nesting = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting = None
+
+        movedim: "f32[3, 4, 12]" = _remove_batch_dim.movedim(0, -1);  _remove_batch_dim = None
+
+        split = torch.functional.split(movedim, [12], dim = -1);  movedim = None
+        getitem_2: "f32[3, 4, 12]" = split[0];  split = None
+
+        unflatten: "f32[3, 4, 3, 4]" = getitem_2.unflatten(-1, (3, 4));  getitem_2 = None
+        return (unflatten,)
+""",
+        )
+
+    def test_jacfwd_has_aux(self):
+        counters.clear()
+
+        def fn(x, y):
+            return y.sin(), x
+
+        def wrapper_fn(x, y):
+            return torch.func.jacfwd(fn, argnums=1, has_aux=True)(x, y)
+
+        x = torch.randn(4, 3)
+        y = torch.randn(3, 4)
+        wrapped_gm = self._compile_check(wrapper_fn, (x, y))
+        # Dynamic shapes produce a slightly different graph.
+        if check_dynamic_shape_capture():
+            return
+
+        actual = normalize_gm(wrapped_gm.print_readable(print_output=False))
+        self.assertExpectedInline(
+            actual,
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[4, 3]", L_y_: "f32[3, 4]"):
+        l_x_ = L_x_
+        l_y_ = L_y_
+
+        new_zeros: "f32[12, 12]" = l_y_.new_zeros(12, 12)
+
+        diagonal: "f32[12]" = new_zeros.diagonal(0)
+        fill_: "f32[12]" = diagonal.fill_(1);  diagonal = fill_ = None
+
+        view: "f32[12, 3, 4]" = new_zeros.view(12, 3, 4);  new_zeros = None
+
+        lazy_load_decompositions = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions = None
+
+        _vmap_increment_nesting = torch._functorch.predispatch._vmap_increment_nesting(12, 'error');  _vmap_increment_nesting = None
+
+        _add_batch_dim: "f32[3, 4]" = torch._functorch.predispatch._add_batch_dim(view, 0, 1);  view = None
+
+        _jvp_increment_nesting = torch._functorch.predispatch._jvp_increment_nesting();  _jvp_increment_nesting = None
+        _set_fwd_grad_enabled = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled = None
+        _enter_dual_level = torch._functorch.predispatch._enter_dual_level();  _enter_dual_level = None
+
+        _maybe_load_decompositions = torch.autograd.forward_ad._maybe_load_decompositions();  _maybe_load_decompositions = None
+
+        _make_dual: "f32[3, 4]" = torch._functorch.predispatch._make_dual(l_y_, _add_batch_dim, level = 0);  _add_batch_dim = None
+
+        _wrap_for_grad: "f32[4, 3]" = torch._C._functorch._wrap_for_grad(l_x_, 2);  l_x_ = None
+        _wrap_for_grad_1: "f32[3, 4]" = torch._C._functorch._wrap_for_grad(l_y_, 2);  l_y_ = _wrap_for_grad_1 = None
+
+        sin: "f32[3, 4]" = _make_dual.sin();  _make_dual = None
+
+        _unwrap_for_grad: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(_wrap_for_grad, 2);  _wrap_for_grad = None
+
+        _unpack_dual = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
+        getitem: "f32[3, 4]" = _unpack_dual[0]
+        getitem_1: "f32[3, 4]" = _unpack_dual[1];  _unpack_dual = None
+
+        _unwrap_for_grad_1: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad_1 = None
+        _unwrap_for_grad_2: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = None
+
+        _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
+        _set_fwd_grad_enabled_1 = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled_1 = None
+        _jvp_decrement_nesting = torch._functorch.predispatch._jvp_decrement_nesting();  _jvp_decrement_nesting = None
+
+        _remove_batch_dim: "f32[12, 3, 4]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad_2, 1, 12, 0);  _unwrap_for_grad_2 = None
+        _remove_batch_dim_1: "f32[12, 4, 3]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad, 1, 12, 0);  _unwrap_for_grad = None
+
+        _vmap_decrement_nesting = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting = None
+
+        getitem_2: "f32[4, 3]" = _remove_batch_dim_1[0];  _remove_batch_dim_1 = None
+
+        movedim: "f32[3, 4, 12]" = _remove_batch_dim.movedim(0, -1);  _remove_batch_dim = None
+
+        split = torch.functional.split(movedim, [12], dim = -1);  movedim = None
+        getitem_3: "f32[3, 4, 12]" = split[0];  split = None
+
+        unflatten: "f32[3, 4, 3, 4]" = getitem_3.unflatten(-1, (3, 4));  getitem_3 = None
+        return (unflatten, getitem_2)
+""",
+        )
+
+    def test_jacfwd_randomness(self):
+        counters.clear()
+
+        def fn(x, y):
+            return y.sin(), x
+
+        def wrapper_fn(x, y):
+            return torch.func.jacfwd(fn, randomness="same")(x, y)
+
+        x = torch.randn(4, 3)
+        y = torch.randn(3, 4)
+        wrapped_gm = self._compile_check(wrapper_fn, (x, y))
+        # Dynamic shapes produce a slightly different graph.
+        if check_dynamic_shape_capture():
+            return
+
+        actual = normalize_gm(wrapped_gm.print_readable(print_output=False))
+        self.assertExpectedInline(
+            actual,
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[4, 3]", L_y_: "f32[3, 4]"):
+        l_x_ = L_x_
+        l_y_ = L_y_
+
+        new_zeros: "f32[12, 12]" = l_x_.new_zeros(12, 12)
+
+        diagonal: "f32[12]" = new_zeros.diagonal(0)
+        fill_: "f32[12]" = diagonal.fill_(1);  diagonal = fill_ = None
+
+        view: "f32[12, 4, 3]" = new_zeros.view(12, 4, 3);  new_zeros = None
+
+        lazy_load_decompositions = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions = None
+
+        _vmap_increment_nesting = torch._functorch.predispatch._vmap_increment_nesting(12, 'same');  _vmap_increment_nesting = None
+
+        _add_batch_dim: "f32[4, 3]" = torch._functorch.predispatch._add_batch_dim(view, 0, 1);  view = None
+
+        _jvp_increment_nesting = torch._functorch.predispatch._jvp_increment_nesting();  _jvp_increment_nesting = None
+        _set_fwd_grad_enabled = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled = None
+        _enter_dual_level = torch._functorch.predispatch._enter_dual_level();  _enter_dual_level = None
+
+        _maybe_load_decompositions = torch.autograd.forward_ad._maybe_load_decompositions();  _maybe_load_decompositions = None
+
+        _make_dual: "f32[4, 3]" = torch._functorch.predispatch._make_dual(l_x_, _add_batch_dim, level = 0);  _add_batch_dim = None
+
+        _wrap_for_grad: "f32[4, 3]" = torch._C._functorch._wrap_for_grad(l_x_, 2);  l_x_ = _wrap_for_grad = None
+        _wrap_for_grad_1: "f32[3, 4]" = torch._C._functorch._wrap_for_grad(l_y_, 2);  l_y_ = None
+
+        sin: "f32[3, 4]" = _wrap_for_grad_1.sin();  _wrap_for_grad_1 = None
+
+        _unpack_dual = torch._functorch.predispatch._unpack_dual(sin, level = 0);  sin = None
+        getitem: "f32[3, 4]" = _unpack_dual[0];  _unpack_dual = None
+
+        zeros_like: "f32[3, 4]" = torch.zeros_like(getitem)
+
+        _unpack_dual_1 = torch._functorch.predispatch._unpack_dual(_make_dual, level = 0);  _make_dual = None
+        getitem_1: "f32[4, 3]" = _unpack_dual_1[0]
+        getitem_2: "f32[4, 3]" = _unpack_dual_1[1];  _unpack_dual_1 = None
+
+        _unwrap_for_grad: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(getitem, 2);  getitem = _unwrap_for_grad = None
+        _unwrap_for_grad_1: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_1, 2);  getitem_1 = _unwrap_for_grad_1 = None
+        _unwrap_for_grad_2: "f32[3, 4]" = torch._functorch.predispatch._unwrap_for_grad(zeros_like, 2);  zeros_like = None
+        _unwrap_for_grad_3: "f32[4, 3]" = torch._functorch.predispatch._unwrap_for_grad(getitem_2, 2);  getitem_2 = None
+
+        _exit_dual_level = torch._functorch.predispatch._exit_dual_level(level = 0);  _exit_dual_level = None
+        _set_fwd_grad_enabled_1 = torch._C._set_fwd_grad_enabled(True);  _set_fwd_grad_enabled_1 = None
+        _jvp_decrement_nesting = torch._functorch.predispatch._jvp_decrement_nesting();  _jvp_decrement_nesting = None
+
+        _remove_batch_dim: "f32[12, 3, 4]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad_2, 1, 12, 0);  _unwrap_for_grad_2 = None
+        _remove_batch_dim_1: "f32[12, 4, 3]" = torch._functorch.predispatch._remove_batch_dim(_unwrap_for_grad_3, 1, 12, 0);  _unwrap_for_grad_3 = None
+
+        _vmap_decrement_nesting = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting = None
+
+        movedim: "f32[3, 4, 12]" = _remove_batch_dim.movedim(0, -1);  _remove_batch_dim = None
+        movedim_1: "f32[4, 3, 12]" = _remove_batch_dim_1.movedim(0, -1);  _remove_batch_dim_1 = None
+
+        split = torch.functional.split(movedim, [12], dim = -1);  movedim = None
+        getitem_3: "f32[3, 4, 12]" = split[0];  split = None
+        split_1 = torch.functional.split(movedim_1, [12], dim = -1);  movedim_1 = None
+        getitem_4: "f32[4, 3, 12]" = split_1[0];  split_1 = None
+
+        unflatten: "f32[3, 4, 4, 3]" = getitem_3.unflatten(-1, (4, 3));  getitem_3 = None
+        unflatten_1: "f32[4, 3, 4, 3]" = getitem_4.unflatten(-1, (4, 3));  getitem_4 = None
+        return (unflatten, unflatten_1)
+""",
+        )
+
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
