@@ -33,6 +33,14 @@ name: !{{ build_environment }}
     these, so it must wait on manywheel-build only when such configs exist. -#}
 {%- set matrix_standard_configs = matrix_build_configs | rejectattr('gpu_arch_type', 'in', ['rocm', 'xpu']) | list %}
 
+{%- set img_ns = namespace(images=[]) %}
+{%- for cfg in unified_build_configs + matrix_build_configs %}
+  {%- set img = "pytorch/" ~ cfg['container_image'] ~ ":" ~ cfg['container_image_tag_prefix'] %}
+  {%- if img not in img_ns.images %}
+    {%- set _ = img_ns.images.append(img) %}
+  {%- endif %}
+{%- endfor %}
+
 {#- Group unified configs by (gpu_arch_type, desired_cuda). Containers differ
     per CUDA version, so each (arch, cuda) needs its own job; within a group
     only the Python version varies. -#}
@@ -215,18 +223,24 @@ jobs:
             suffix="-$(git rev-parse HEAD:.ci/docker)"
             registry_host="308535385114.dkr.ecr.us-east-1.amazonaws.com/"
 {%- if ns.groups %}
-            # build-manywheel-images builds and pushes all variants together, so
-            # probe a single representative image. The tag API needs no login;
+            # Docker Hub only if every builder image of this workflow is there;
             # any failure (404, outage) keeps the ECR path.
-            repo="pytorch/!{{ ns.groups[0]['configs'][0]['container_image'] }}"
-            tag="!{{ ns.groups[0]['configs'][0]['container_image_tag_prefix'] }}${suffix}"
+            images=("!{{ img_ns.images | join('" "') }}")
             if git ls-remote --exit-code --tags origin "refs/tags/ciflow/docker/${GITHUB_REF##*/}" >/dev/null; then
               echo "ciflow/docker is attached to this PR, so its images are rebuilt; using ECR"
-            elif curl -fsS --retry 3 -o /dev/null "https://hub.docker.com/v2/repositories/${repo}/tags/${tag}"; then
-              echo "docker.io/${repo}:${tag} exists; using Docker Hub"
-              registry_host=""
             else
-              echo "docker.io/${repo}:${tag} not on Docker Hub; using ECR"
+              missing=""
+              for image in "${images[@]}"; do
+                repo="${image%%:*}"
+                tag="${image#*:}${suffix}"
+                curl -fsS --retry 3 -o /dev/null "https://hub.docker.com/v2/repositories/${repo}/tags/${tag}" || missing+=" ${repo}:${tag}"
+              done
+              if [[ -z "${missing}" ]]; then
+                echo "all builder images are on Docker Hub; using Docker Hub"
+                registry_host=""
+              else
+                echo "not on Docker Hub:${missing}; using ECR"
+              fi
             fi
 {%- endif %}
           elif [[ "${REF_TYPE}" == "tag" && "${REF_NAME}" == v* ]]; then
@@ -253,26 +267,27 @@ jobs:
           set -euo pipefail
           # Drop the leading dash: "-<hash>" -> "<hash>".
           tree_hash="${DOCKER_IMAGE_SUFFIX#-}"
-          # build-manywheel-images builds and pushes all variants together, so
-          # wait on a single representative image as the readiness signal.
-          repo="pytorch/!{{ ns.groups[0]['configs'][0]['container_image'] }}"
-          tag="!{{ ns.groups[0]['configs'][0]['container_image_tag_prefix'] }}-${tree_hash}"
-          echo "Waiting for ${repo}:${tag} to be pushed to ECR by build-manywheel-images..."
-          # Poll every 5 min, up to 60 min.
+          images=("!{{ img_ns.images | join('" "') }}")
+          # Poll every 5 min, up to 60 min in total.
           deadline=$(( SECONDS + 60 * 60 ))
-          until aws ecr describe-images \
-              --region us-east-1 \
-              --repository-name "${repo}" \
-              --image-ids imageTag="${tag}" >/dev/null 2>&1; do
-            if (( SECONDS > deadline )); then
-              echo "ERROR: timed out (60 min) waiting for ${repo}:${tag} in ECR." >&2
-              echo "Is build-manywheel-images / build-almalinux-images still running or did it fail?" >&2
-              exit 1
-            fi
-            echo "  not in ECR yet (build-manywheel-images still running); retrying in 5 min..."
-            sleep 300
+          for image in "${images[@]}"; do
+            repo="${image%%:*}"
+            tag="${image#*:}-${tree_hash}"
+            echo "Waiting for ${repo}:${tag} to be pushed to ECR by build-manywheel-images..."
+            until aws ecr describe-images \
+                --region us-east-1 \
+                --repository-name "${repo}" \
+                --image-ids imageTag="${tag}" >/dev/null 2>&1; do
+              if (( SECONDS > deadline )); then
+                echo "ERROR: timed out (60 min) waiting for ${repo}:${tag} in ECR." >&2
+                echo "Is build-manywheel-images / build-almalinux-images still running or did it fail?" >&2
+                exit 1
+              fi
+              echo "  not in ECR yet (build-manywheel-images still running); retrying in 5 min..."
+              sleep 300
+            done
+            echo "Found ${repo}:${tag}"
           done
-          echo "Found ${repo}:${tag}"
 {%- endif %}
 {%- endif %}
 
