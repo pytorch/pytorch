@@ -154,20 +154,18 @@ def _flatten_combine_graph_outputs(combine_graph: torch.fx.Graph) -> None:
     combine_graph.lint()
 
 
-def _call_while_loop(
-    self: Union[
-        "WhileLoopHigherOrderVariable", "WhileLoopStackOutputHigherOrderVariable"
-    ],
+def _unpack_while_loop_args(
     tx: "InstructionTranslatorBase",
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
-    stack_output: bool,
-    hop_name: str,
-) -> VariableTracker:
-    from torch._higher_order_ops.while_loop import _create_unbacked_symint
-    from torch._subclasses.fake_tensor import maybe_clear_fake_constant
-
-    args, kwargs = LazyVariableTracker.realize_all((args, kwargs))
+) -> tuple[
+    VariableTracker,
+    VariableTracker,
+    VariableTracker,
+    list[VariableTracker],
+    list[VariableTracker],
+]:
+    """Check the arguments and unpack operands and additional_inputs."""
     cond_fn, body_fn, operands, additional_inputs = args
 
     # Input checks
@@ -209,6 +207,159 @@ def _call_while_loop(
             ],
         )
     additional_inputs_seq = unpack_iterable(tx, additional_inputs)
+
+    return cond_fn, body_fn, operands, operands_seq, additional_inputs_seq
+
+
+def _speculate_while_loop_fn(
+    self: Union[
+        "WhileLoopHigherOrderVariable", "WhileLoopStackOutputHigherOrderVariable"
+    ],
+    tx: "InstructionTranslatorBase",
+    fn: VariableTracker,
+    sub_args: list[VariableTracker],
+    hop_name: str,
+    should_flatten_outputs: bool,
+) -> tuple[tuple[VariableTracker, OutputSpec], torch.fx.Graph, dict[Proxy, Proxy]]:
+    return speculate_subgraph(
+        tx,
+        fn,
+        sub_args,
+        {},
+        hop_name,
+        source_target=self.value,
+        # NOTE [why we cannot use "automatic" for while_loop]:
+        # The reason is that we want to enforce
+        # the ordering of inputs and outputs to be consistent and the ordering
+        # of cond_fn and body_fn to the consistent.
+        # e.g. suppose we use "automatic" and we have:
+        #
+        # def body_fn(ph1, ph2):
+        #   new_a, new_b = ph2.cos(), ph1.sin()
+        #   return new_a, new_b
+        #
+        # a, b = torch.randn(3), torch.randn(3)
+        # new_a, new_b = body_fn(a, b)
+        #
+        # Using automatic, the ordering of arguments will be the order that they're
+        # used. In this example, the capture graph looks like:
+        #
+        # def captured_body(ph1, ph2):
+        #   new_a, new_b = ph1.cos(), ph2.add_(1)
+        #   return new_a, new_b
+        #
+        # This is fine when we change the calling convention of captured_body to be
+        # new_a, new_b = captured_body(b, a).
+        # But for while_loop, the next iteration's input is previous iteration output
+        # we'll end up feeding captured_body(new_a, new_b) instead.
+        # So it's best we always enforce the ordering of carried_inputs the same as outputs
+        # with "flatten_manual".
+        set_subgraph_inputs="flatten_manual",
+        should_flatten_outputs=should_flatten_outputs,
+        supports_input_mutation=self.supports_input_mutation,
+        supports_aliasing=self.supports_aliasing,
+        remove_consts_from_outputs=False,
+    )
+
+
+def _check_while_loop_cond_output(cond_r: VariableTracker) -> bool:
+    """Check the output of cond_fn; return True if it is a constant false value."""
+    validate_subgraph_output_types(cond_r)
+    if cond_r.is_tensor():
+        cond_r_meta = _extract_tensor_metadata(
+            # type: ignore[attr-defined]
+            cond_r.proxy.node.meta["example_value"],
+            include_contiguity=False,
+        )
+        if cond_r_meta.dtype != torch.bool or cond_r_meta.shape != torch.Size([]):
+            unimplemented(
+                gb_type="torch.while_loop: unsupported cond_fn return type",
+                context=str(cond_r),
+                explanation=f"Expected cond_fn to return a scalar tensor or a bool but got {cond_r_meta.shape}.",
+                hints=[
+                    *graph_break_hints.USER_ERROR,
+                ],
+            )
+    elif cond_r.is_python_constant():
+        # short-circuiting while_loop when cond_fn returns a constant such as 0, 1 True or False
+        pred = cond_r.as_python_constant()
+        if pred:
+            unimplemented(
+                gb_type="torch.while_loop: infinite loop detected",
+                context=str(cond_r),
+                explanation=f"Infinite loop detected because while_loop's cond_fn always returns the same value {pred}.",
+                hints=[
+                    *graph_break_hints.USER_ERROR,
+                ],
+            )
+        else:
+            return True
+    return False
+
+
+def _while_loop_lifted_inputs(
+    cond_graph: torch.fx.Graph,
+    body_graph: torch.fx.Graph,
+    cond_lifted_freevars: dict[Proxy, Proxy],
+    body_lifted_freevars: dict[Proxy, Proxy],
+    operands_seq: list[VariableTracker],
+    additional_inputs_seq: list[VariableTracker],
+    mutated_input_storages: set[StorageWeakRef],
+) -> tuple[list[Proxy], str]:
+    """Merge the inputs lifted by cond_fn and body_fn; return them and mutated_arg_indices."""
+    shared, (cond_unique, body_unique) = _merge_graph_inputs(
+        [cond_graph, body_graph],
+        [cond_lifted_freevars, body_lifted_freevars],
+        ["cond_fn", "body_fn"],
+    )
+
+    additional_lifted_inputs = shared + cond_unique + body_unique
+    all_while_loop_inputs: list[VariableTracker | Proxy] = (
+        list(operands_seq)
+        + list(additional_inputs_seq)
+        + list(additional_lifted_inputs)
+    )
+    mutated_inputs = parent_mutated_input_indices(
+        all_while_loop_inputs, mutated_input_storages
+    )
+
+    mutated_arg_indices = ",".join(str(i) for i in mutated_inputs)
+    return additional_lifted_inputs, mutated_arg_indices
+
+
+def _install_while_loop_subgraphs(
+    tx: "InstructionTranslatorBase",
+    cond_graph: torch.fx.Graph,
+    cond_nn_modules: dict[str, Any],
+    body_graph: torch.fx.Graph,
+) -> tuple[Proxy, Proxy]:
+    body_nn_modules = dict(tx.output.nn_modules)
+
+    cond_gm = torch.fx.GraphModule(cond_nn_modules, cond_graph)
+    body_gm = torch.fx.GraphModule(body_nn_modules, body_graph)
+    cond_name = tx.output.install_subgraph("cond_fn", cond_gm)
+    body_name = tx.output.install_subgraph("body_fn", body_gm)
+
+    return make_attr(tx, cond_name), make_attr(tx, body_name)
+
+
+def _call_while_loop(
+    self: Union[
+        "WhileLoopHigherOrderVariable", "WhileLoopStackOutputHigherOrderVariable"
+    ],
+    tx: "InstructionTranslatorBase",
+    args: list[VariableTracker],
+    kwargs: dict[str, VariableTracker],
+    stack_output: bool,
+    hop_name: str,
+) -> VariableTracker:
+    from torch._higher_order_ops.while_loop import _create_unbacked_symint
+    from torch._subclasses.fake_tensor import maybe_clear_fake_constant
+
+    args, kwargs = LazyVariableTracker.realize_all((args, kwargs))
+    cond_fn, body_fn, operands, operands_seq, additional_inputs_seq = (
+        _unpack_while_loop_args(tx, args, kwargs)
+    )
 
     with discard_graph_changes(tx):
         # Note: this must be run under discard graph changes.
@@ -260,97 +411,30 @@ def _call_while_loop(
         ]
 
     # create cond subgrpahs
-    (
-        (cond_r, _cond_treespec),
-        cond_graph,
-        cond_lifted_freevars,
-    ) = speculate_subgraph(
-        tx,
-        cond_fn,
-        cond_operands_seq + additional_inputs_seq,
-        {},
-        hop_name,
-        source_target=self.value,
-        # NOTE [why we cannot use "automatic" for while_loop]:
-        # The reason is that we want to enforce
-        # the ordering of inputs and outputs to be consistent and the ordering
-        # of cond_fn and body_fn to the consistent.
-        # e.g. suppose we use "automatic" and we have:
-        #
-        # def body_fn(ph1, ph2):
-        #   new_a, new_b = ph2.cos(), ph1.sin()
-        #   return new_a, new_b
-        #
-        # a, b = torch.randn(3), torch.randn(3)
-        # new_a, new_b = body_fn(a, b)
-        #
-        # Using automatic, the ordering of arguments will be the order that they're
-        # used. In this example, the capture graph looks like:
-        #
-        # def captured_body(ph1, ph2):
-        #   new_a, new_b = ph1.cos(), ph2.add_(1)
-        #   return new_a, new_b
-        #
-        # This is fine when we change the calling convention of captured_body to be
-        # new_a, new_b = captured_body(b, a).
-        # But for while_loop, the next iteration's input is previous iteration output
-        # we'll end up feeding captured_body(new_a, new_b) instead.
-        # So it's best we always enforce the ordering of carried_inputs the same as outputs
-        # with "flatten_manual".
-        set_subgraph_inputs="flatten_manual",
-        supports_input_mutation=self.supports_input_mutation,
-        supports_aliasing=self.supports_aliasing,
-        remove_consts_from_outputs=False,
+    (cond_r, _cond_treespec), cond_graph, cond_lifted_freevars = (
+        _speculate_while_loop_fn(
+            self,
+            tx,
+            cond_fn,
+            cond_operands_seq + additional_inputs_seq,
+            hop_name,
+            should_flatten_outputs=False,
+        )
     )
     cond_nn_modules = dict(tx.output.nn_modules)
-    validate_subgraph_output_types(cond_r)
-    if cond_r.is_tensor():
-        cond_r_meta = _extract_tensor_metadata(
-            # type: ignore[attr-defined]
-            cond_r.proxy.node.meta["example_value"],
-            include_contiguity=False,
-        )
-        if cond_r_meta.dtype != torch.bool or cond_r_meta.shape != torch.Size([]):
-            unimplemented(
-                gb_type="torch.while_loop: unsupported cond_fn return type",
-                context=str(cond_r),
-                explanation=f"Expected cond_fn to return a scalar tensor or a bool but got {cond_r_meta.shape}.",
-                hints=[
-                    *graph_break_hints.USER_ERROR,
-                ],
-            )
-    elif cond_r.is_python_constant():
-        # short-circuiting while_loop when cond_fn returns a constant such as 0, 1 True or False
-        pred = cond_r.as_python_constant()
-        if pred:
-            unimplemented(
-                gb_type="torch.while_loop: infinite loop detected",
-                context=str(cond_r),
-                explanation=f"Infinite loop detected because while_loop's cond_fn always returns the same value {pred}.",
-                hints=[
-                    *graph_break_hints.USER_ERROR,
-                ],
-            )
-        else:
-            return operands
+    if _check_while_loop_cond_output(cond_r):
+        return operands
 
     # create body subgraph
-    (
-        (body_r, body_treespec),
-        body_graph,
-        body_lifted_freevars,
-    ) = speculate_subgraph(
-        tx,
-        body_fn,
-        body_operands_seq + additional_inputs_seq,
-        {},
-        hop_name,
-        source_target=self.value,
-        set_subgraph_inputs="flatten_manual",
-        should_flatten_outputs=True,
-        supports_input_mutation=self.supports_input_mutation,
-        supports_aliasing=self.supports_aliasing,
-        remove_consts_from_outputs=False,
+    (body_r, body_treespec), body_graph, body_lifted_freevars = (
+        _speculate_while_loop_fn(
+            self,
+            tx,
+            body_fn,
+            body_operands_seq + additional_inputs_seq,
+            hop_name,
+            should_flatten_outputs=True,
+        )
     )
     validate_subgraph_output_types(body_r)
     cond_mutated_inputs = set(getattr(cond_graph, "_dynamo_mutated_input_indices", ()))
@@ -373,33 +457,19 @@ def _call_while_loop(
         include_contiguity=False,
     )
 
-    shared, (cond_unique, body_unique) = _merge_graph_inputs(
-        [cond_graph, body_graph],
-        [cond_lifted_freevars, body_lifted_freevars],
-        ["cond_fn", "body_fn"],
+    additional_lifted_inputs, mutated_arg_indices = _while_loop_lifted_inputs(
+        cond_graph,
+        body_graph,
+        cond_lifted_freevars,
+        body_lifted_freevars,
+        operands_seq,
+        additional_inputs_seq,
+        mutated_input_storages,
     )
 
-    additional_lifted_inputs = shared + cond_unique + body_unique
-    all_while_loop_inputs: list[VariableTracker | Proxy] = (
-        list(operands_seq)
-        + list(additional_inputs_seq)
-        + list(additional_lifted_inputs)
+    cond_node, body_node = _install_while_loop_subgraphs(
+        tx, cond_graph, cond_nn_modules, body_graph
     )
-    mutated_inputs = parent_mutated_input_indices(
-        all_while_loop_inputs, mutated_input_storages
-    )
-
-    mutated_arg_indices = ",".join(str(i) for i in mutated_inputs)
-
-    body_nn_modules = dict(tx.output.nn_modules)
-
-    cond_gm = torch.fx.GraphModule(cond_nn_modules, cond_graph)
-    body_gm = torch.fx.GraphModule(body_nn_modules, body_graph)
-    cond_name = tx.output.install_subgraph("cond_fn", cond_gm)
-    body_name = tx.output.install_subgraph("body_fn", body_gm)
-
-    cond_node = make_attr(tx, cond_name)
-    body_node = make_attr(tx, body_name)
 
     operands_proxy = tuple(operand.as_proxy() for operand in operands_seq)
     additional_inputs_proxy = tuple(
