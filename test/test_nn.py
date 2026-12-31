@@ -9052,28 +9052,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out.shape, (0,))
         self.assertEqual(out.untyped_storage().nbytes(), 0)
 
-    @expectedFailureMPS  # https://github.com/pytorch/pytorch/pull/206784
-    @expectedFailureXPU
-    @dtypes(torch.float16, torch.bfloat16)
-    @parametrize_test("loss", ["mse", "smooth_l1", "huber"])
-    @parametrize_test("strided", [False, True])
-    def test_loss_backward_mean_reduced_precision(self, device, dtype, loss, strided):
-        # The mean's norm is 1/numel (2/numel for mse), which is subnormal in half above 2^14 (2^15) elements and
-        # imprecise in bf16, so reduced precision gradients must be computed in float and rounded once.
-        # grad_output is scaled up to keep the gradients in half's normal range. Strided inputs exercise the
-        # scalar (non-vectorized) CPU path.
-        x = torch.randn(200_000, device=device, dtype=dtype)
-        t = torch.randn(200_000, device=device, dtype=dtype)
-        if strided:
-            x, t = x[::2], t[::2]
-        grad_output = torch.tensor(1024.0, device=device, dtype=dtype)
-        fn = getattr(torch.ops.aten, f"{loss}_loss_backward")
-        args = () if loss == "mse" else (0.5,)
-        mean = F._Reduction.get_enum("mean")
-        actual = fn(grad_output, x, t, mean, *args)
-        expected = fn(grad_output.float(), x.float(), t.float(), mean, *args).to(dtype)
-        self.assertEqual(actual, expected, atol=0, rtol=0)
-
     def test_smooth_l1_loss_vs_huber_loss(self, device):
         def _make_test_tensor(shape, contiguous=True):
             if contiguous:

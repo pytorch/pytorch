@@ -2,10 +2,10 @@
 """Common utilities and functions for flex attention kernels"""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING, TypeVar
 
 import sympy
 
@@ -43,7 +43,7 @@ from ...lowering import (
     index_output_size_and_inner_fn,
     to_dtype,
 )
-from ...select_algorithm import realize_inputs
+from ...select_algorithm import AlgorithmSelectorCache, realize_inputs
 from ...utils import load_template
 
 
@@ -409,12 +409,32 @@ def infer_dense_strides(
     return strides
 
 
+def _fake_with_node_strides(x, values: torch.Tensor) -> torch.Tensor:
+    """Build a benchmark input for x: x's view, holding `values`.
+
+    The templates compile in the node's real strides and offset, so the fake
+    must have x's layout; a dense fake would be read out of bounds when the
+    node is strided (e.g. a head-sliced block mask). `values` is broadcast to
+    x's size. The view sits in a buffer allocated like the default benchmark
+    input, which autotuning passes to templates that take the buffer.
+    """
+    view = AlgorithmSelectorCache.benchmark_example_view(
+        x, AlgorithmSelectorCache.benchmark_example_value(x)
+    )
+    # Broadcast (stride 0) dims alias one element; write through a view without them.
+    idx = tuple(
+        0 if s == 0 and n > 0 else slice(None)
+        for n, s in zip(view.shape, view.stride())
+    )
+    view[idx].copy_(values.expand(view.shape)[idx])
+    return view
+
+
 def create_indices_fake(x) -> torch.Tensor:
     """Create a fake indices that is used for autotuning."""
     size = V.graph.sizevars.optimization_hints(x.get_size())
     indices = torch.arange(0, size[-1], dtype=x.get_dtype(), device=x.get_device())
-    indices = indices.expand(size).contiguous()
-    return indices
+    return _fake_with_node_strides(x, indices)
 
 
 def create_num_blocks_fake_generator(sparse_indices):
@@ -436,23 +456,49 @@ def create_num_blocks_fake_generator(sparse_indices):
         num_blocks_for_autotuning = V.graph.sizevars.optimization_hint(
             sparse_indices.shape[-1]
         )
-        size = V.graph.sizevars.optimization_hints(x.get_size())
-        return torch.full(
-            size,
-            num_blocks_for_autotuning,
-            dtype=x.get_dtype(),
-            device=x.get_device(),
+        num_blocks = torch.tensor(
+            num_blocks_for_autotuning, dtype=x.get_dtype(), device=x.get_device()
         )
+        return _fake_with_node_strides(x, num_blocks)
 
     return create_num_blocks_fake
 
 
-def contiguous_last_dim(x):
-    """Ensure that realized IR node has a contiguous stride in the last dimension."""
+def block_mask_input_gen_fns(
+    first_index: int, sparse_indices: Sequence[IRNode | None]
+) -> dict[int, Callable[[Any], torch.Tensor]]:
+    """Autotune fakes for consecutive (num_blocks, indices) template inputs.
+
+    Inputs first_index + 2 * i and first_index + 2 * i + 1 are the num_blocks
+    and indices tensors of sparse_indices[i].
+    """
+    input_gen_fns: dict[int, Callable[[Any], torch.Tensor]] = {}
+    for i, indices in enumerate(sparse_indices):
+        input_gen_fns[first_index + 2 * i] = create_num_blocks_fake_generator(indices)
+        input_gen_fns[first_index + 2 * i + 1] = create_indices_fake
+    return input_gen_fns
+
+
+_IRNodeT = TypeVar("_IRNodeT", bound=IRNode)
+
+
+def contiguous_last_dim(x: _IRNodeT) -> _IRNodeT:
+    """Ensure that a realized IR node has stride 1 in its last dimension.
+
+    A size-1 last dim needs no stride. Otherwise a node with another last stride
+    is copied to dense strides that keep its outer dims' order.
+    """
     strides = x.maybe_get_stride()
-    if strides and strides[-1] != 1:
-        contiguous_stride_order = list(reversed(range(len(x.get_size()))))
-        return ExternKernel.require_stride_order(x, contiguous_stride_order)
+    sizevars = V.graph.sizevars
+    if (
+        strides
+        and not sizevars.statically_known_equals(strides[-1], 1)
+        and not sizevars.statically_known_equals(x.get_size()[-1], 1)
+    ):
+        # Exact strides: require_stride_order ignores size-1 dims, so it would
+        # keep e.g. strides (2M, 1, 2) for size (B, 1, M).
+        dense_strides = infer_dense_strides(x.get_size(), strides)
+        return cast(_IRNodeT, ExternKernel.require_exact_strides(x, dense_strides))
     return x
 
 
