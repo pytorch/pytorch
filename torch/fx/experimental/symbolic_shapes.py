@@ -8371,6 +8371,55 @@ class ShapeEnv:
             extra,
         )
 
+    def _compute_concrete_val(
+        self, orig_expr: sympy.Basic, hint: bool | int | float | None
+    ) -> sympy.Basic:
+        if hint is None:
+            # This is only ever called for expressions WITHOUT unbacked
+            # symbols.  guarding_hint_or_throw returns Python bool for
+            # boolean expressions and int for integer expressions;
+            # sympify converts them to the proper sympy types
+            # (True -> sympy.true, 5 -> Integer(5)).
+            try:
+                return sympy.sympify(self.guarding_hint_or_throw(orig_expr))
+            except GuardOnDataDependentSymNode:
+                # guarding_hint_or_throw only does backed-symbol replacement.
+                # For expressions with unbacked symbols resolvable via axioms
+                # (e.g. Eq(x, 0) when torch._check(Ne(x, 0)) was previously
+                # asserted), fall back to static evaluation with compute_hint.
+                r = self._maybe_evaluate_static(orig_expr, compute_hint=True)
+                if r is not None:
+                    return r
+                raise
+        else:
+            return sympy.sympify(hint)
+
+    def _add_fx_guard_assertion(
+        self, fx_node: torch.fx.Node, concrete_val: sympy.Basic
+    ) -> tuple[torch.fx.Node, bool]:
+        """
+        For translation validation: adds the FX assertion that fx_node evaluates
+        to concrete_val, and returns it and whether it is a new node.
+        """
+        if concrete_val is sympy.true:
+            node, fresh = self._create_fx_call_function(torch._assert, (fx_node,))
+        elif concrete_val is sympy.false:
+            neg, _ = self._create_fx_call_function(operator.not_, (fx_node,))
+            node, fresh = self._create_fx_call_function(torch._assert, (neg,))
+        else:
+            eql, _ = self._create_fx_call_function(operator.eq, (fx_node, concrete_val))
+            node, fresh = self._create_fx_call_function(torch._assert, (eql,))
+
+        if node is None:
+            raise AssertionError("node must not be None")
+        # If this is a fresh node, we have to remember the event index that
+        # corresponds to this assertion node.
+        # Reason: so that, given an assertion node, we can replay the ShapeEnv
+        # events until the point where this assertion node was freshly created.
+        if fresh:
+            self._add_fx_node_metadata(node)
+        return node, fresh
+
     def _evaluate_expr(
         self,
         orig_expr: sympy.Basic,
@@ -8391,31 +8440,9 @@ class ShapeEnv:
         ):
             return orig_expr
 
-        # Don't track this one. (Because this cache is inside this function the
-        # cache only lasts for the invocation of this function call)
-        @functools.cache
-        def compute_concrete_val() -> sympy.Basic:
-            if hint is None:
-                # This is only ever called for expressions WITHOUT unbacked
-                # symbols.  guarding_hint_or_throw returns Python bool for
-                # boolean expressions and int for integer expressions;
-                # sympify converts them to the proper sympy types
-                # (True -> sympy.true, 5 -> Integer(5)).
-                try:
-                    return sympy.sympify(self.guarding_hint_or_throw(orig_expr))
-                except GuardOnDataDependentSymNode:
-                    # guarding_hint_or_throw only does backed-symbol replacement.
-                    # For expressions with unbacked symbols resolvable via axioms
-                    # (e.g. Eq(x, 0) when torch._check(Ne(x, 0)) was previously
-                    # asserted), fall back to static evaluation with compute_hint.
-                    r = self._maybe_evaluate_static(orig_expr, compute_hint=True)
-                    if r is not None:
-                        return r
-                    raise
-            else:
-                return sympy.sympify(hint)
-
-        concrete_val: sympy.Basic | None
+        # Computed at most once per call: here for translation validation, or
+        # below once the expression is known to have no unbacked symbols left.
+        concrete_val: sympy.Basic | None = None
 
         # Check if:
         #   1. 'translation_validation' is set
@@ -8436,26 +8463,8 @@ class ShapeEnv:
             and not allow_fallback
         ):
             # TODO: does this even worked with unbacked :think:
-            concrete_val = compute_concrete_val()
-            if concrete_val is sympy.true:
-                node, fresh = self._create_fx_call_function(torch._assert, (fx_node,))
-            elif concrete_val is sympy.false:
-                neg, _ = self._create_fx_call_function(operator.not_, (fx_node,))
-                node, fresh = self._create_fx_call_function(torch._assert, (neg,))
-            else:
-                eql, _ = self._create_fx_call_function(
-                    operator.eq, (fx_node, concrete_val)
-                )
-                node, fresh = self._create_fx_call_function(torch._assert, (eql,))
-
-            if node is None:
-                raise AssertionError("node must not be None")
-            # If this is a fresh node, we have to remember the event index that
-            # corresponds to this assertion node.
-            # Reason: so that, given an assertion node, we can replay the ShapeEnv
-            # events until the point where this assertion node was freshly created.
-            if fresh:
-                self._add_fx_node_metadata(node)
+            concrete_val = self._compute_concrete_val(orig_expr, hint)
+            node, fresh = self._add_fx_guard_assertion(fx_node, concrete_val)
 
         # After creating the FX node corresponding to orig_expr, we must make sure that
         # no error will be raised until the end of this function.
@@ -8521,56 +8530,45 @@ class ShapeEnv:
 
             transmute_into_runtime_assert = False
 
-            concrete_val = None
             if not (expr.free_symbols <= self.backed_var_to_val.keys()):
                 # TODO: dedupe this with _maybe_evaluate_static
                 # Attempt to eliminate the unbacked SymInt
                 new_expr = self._maybe_evaluate_static(expr, unbacked_only=True)
                 if new_expr is None:
                     raise AssertionError("new_expr must not be None")
-                if not (new_expr.free_symbols <= self.backed_var_to_val.keys()):
-                    ok = False
-
-                    # allow_fallback is set when guard_or_true or guard_or_false are used.
-                    if not ok and allow_fallback:
-                        return _USE_FALLBACK
-
-                    # real_tensor_prop_unbacked_vals is not None iff propagate_real_tensors is on.
-                    # if propagate_real_tensors is on, we check the example values to generate (unsound_result)
-                    # and if they pass we add a runtime assertions and continue.
-                    if (
-                        not ok
-                        and self.real_tensor_prop_unbacked_vals
-                        and not (
-                            unsound_result := orig_expr.xreplace(
-                                self.real_tensor_prop_unbacked_vals
-                            ).xreplace(self.backed_var_to_val)
-                        ).free_symbols
-                    ):
-                        self._log_real_tensor_propagation(orig_expr, unsound_result)
-                        transmute_into_runtime_assert = True
-
-                        concrete_val = unsound_result
-                        ok = True
-
-                    # Check if this is coming from a python assert statement, if so, convert it to a runtime assertion
-                    # instead of failing.
-                    if not ok and self.trace_asserts and self._is_python_assert():
-                        concrete_val = sympy.true
-                        transmute_into_runtime_assert = True
-                        ok = True
-
-                    if not ok:
-                        raise self._make_data_dependent_error(
-                            expr.xreplace(self.backed_var_to_val),
-                            expr,
-                            expr_sym_node_id=self._expr_sym_node_id,
-                        )
-                else:
+                if new_expr.free_symbols <= self.backed_var_to_val.keys():
                     expr = new_expr
+                # allow_fallback is set when guard_or_true or guard_or_false are used.
+                elif allow_fallback:
+                    return _USE_FALLBACK
+                # real_tensor_prop_unbacked_vals is not None iff propagate_real_tensors is on.
+                # if propagate_real_tensors is on, we check the example values to generate (unsound_result)
+                # and if they pass we add a runtime assertions and continue.
+                elif (
+                    self.real_tensor_prop_unbacked_vals
+                    and not (
+                        unsound_result := orig_expr.xreplace(
+                            self.real_tensor_prop_unbacked_vals
+                        ).xreplace(self.backed_var_to_val)
+                    ).free_symbols
+                ):
+                    self._log_real_tensor_propagation(orig_expr, unsound_result)
+                    transmute_into_runtime_assert = True
+                    concrete_val = unsound_result
+                # Check if this is coming from a python assert statement, if so, convert it to a runtime assertion
+                # instead of failing.
+                elif self.trace_asserts and self._is_python_assert():
+                    concrete_val = sympy.true
+                    transmute_into_runtime_assert = True
+                else:
+                    raise self._make_data_dependent_error(
+                        expr.xreplace(self.backed_var_to_val),
+                        expr,
+                        expr_sym_node_id=self._expr_sym_node_id,
+                    )
 
             if concrete_val is None:
-                concrete_val = compute_concrete_val()
+                concrete_val = self._compute_concrete_val(orig_expr, hint)
             self._check_frozen(expr, concrete_val)
 
             if (
