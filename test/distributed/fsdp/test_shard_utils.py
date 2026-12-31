@@ -19,11 +19,6 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 class TestShardUtilsDistributed(FSDPTest):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def setUp(self):
-        if self.device_type == "cpu":
-            self.skipTest("requires an accelerator")
-        super().setUp()
-
     @property
     def world_size(self):
         return 2
@@ -56,11 +51,6 @@ class TestShardUtilsDistributed(FSDPTest):
 
 class TestShardUtilsDistributedDTensor(DTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    def setUp(self):
-        if self.device_type == "cpu":
-            self.skipTest("requires an accelerator")
-        super().setUp()
 
     @property
     def world_size(self):
