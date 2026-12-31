@@ -5791,6 +5791,7 @@ skipped_tests.add("test_compile_dtensor_local_tensor_act_backward_passthrough")
 test_autograd = load_test_module("test_autograd")
 test_custom_ops = load_test_module("test_custom_ops")
 test_higher_order_ops = load_test_module("dynamo/test_higher_order_ops")
+test_higher_order_ops_vmap = load_test_module("dynamo/test_higher_order_ops_vmap")
 
 # grad_dtype is not supported in compile (every eager test here is already
 # skipIfTorchDynamo). Most of them also report the dtype they observed by
@@ -5810,6 +5811,9 @@ HigherOrderOpTestsWithCompiledAutograd = wrap_test_class(
 )
 FuncTorchHigherOrderOpTestsWithCompiledAutograd = wrap_test_class(
     test_higher_order_ops.FuncTorchHigherOrderOpTests
+)
+FuncTorchVmapTestsWithCompiledAutograd = wrap_test_class(
+    test_higher_order_ops_vmap.FuncTorchVmapTests
 )
 ActivationCheckpointingTestsWithCompiledAutograd = wrap_test_class(
     test_higher_order_ops.ActivationCheckpointingTests
