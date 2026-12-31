@@ -1943,13 +1943,6 @@ class FxGraphHashDetails:
             # Unset when empty, so graphs without custom ops add nothing to the key.
             self.custom_op_output_metadata = custom_op_output_metadata
 
-        no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
-        # This device index is usually already encoded by the device of the inputs
-        # but fx graphs don't necessarily have tensor inputs. If there aren't any,
-        # we need to guard on the device index in case we allocate cuda tensors
-        if no_tensor_inputs and torch.accelerator.is_available():
-            self.default_cuda_device_index = torch.accelerator.current_device_index()
-
         # 'Deterministic algorithms' can affect codegen via lowering to cuda kernels.
         self.deterministic_algorithms_settings = (
             torch.are_deterministic_algorithms_enabled(),
@@ -2026,6 +2019,30 @@ class FxGraphHashDetails:
         from torch.fx.experimental.proxy_tensor import _coor_enabled
 
         self.compile_on_one_rank = _coor_enabled()
+
+        # Deliberately conservative: after fake-tensor propagation an
+        # unqualified accelerator device (e.g. "cuda") cannot be distinguished
+        # from an explicit indexed device (e.g. "cuda:0"), so any graph that
+        # touches the current accelerator keys on the current device index
+        # (including graphs with only explicit indexed accelerator tensors).
+        # The `gm is None` branch preserves #147405 behavior when no graph and
+        # no tensor inputs are present. Pure-CPU graphs are skipped to preserve
+        # cross-device CPU cache sharing and avoid lazy accelerator init, and
+        # compile_on_one_rank is skipped to preserve cross-rank cache reuse.
+        acc = torch.accelerator.current_accelerator()
+        if (
+            not self.compile_on_one_rank
+            and acc is not None
+            and (
+                acc.type in device_types
+                or (
+                    gm is None
+                    and not any(isinstance(x, torch.Tensor) for x in example_inputs)
+                )
+            )
+            and torch.accelerator.is_available()
+        ):
+            self.default_cuda_device_index = torch.accelerator.current_device_index()
 
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
