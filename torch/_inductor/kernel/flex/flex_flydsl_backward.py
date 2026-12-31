@@ -21,8 +21,7 @@ from ..vendored_templates.flydsl.kernels.flex_attn_bwd_utils import (
     MAX_DQ_WORKSPACE_BYTES,
 )
 from .common import (
-    create_indices_fake,
-    create_num_blocks_fake_generator,
+    block_mask_input_gen_fns,
     freeze_irnodes,
     infer_dense_strides,
     load_flex_template,
@@ -456,12 +455,7 @@ def create_flydsl_flex_attention_backward_kernel(
         choices,
         input_nodes,
         output_layout,
-        input_gen_fns={
-            8: create_num_blocks_fake_generator(kv_indices),
-            9: create_indices_fake,
-            10: create_num_blocks_fake_generator(full_kv_indices),
-            11: create_indices_fake,
-        },
+        input_gen_fns=block_mask_input_gen_fns(8, [kv_indices, full_kv_indices]),
         return_multi_template=False,
     )
     return (template_output, grad_key, grad_value, tuple())

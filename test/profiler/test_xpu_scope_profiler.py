@@ -3,16 +3,16 @@
 import json
 import os
 import tempfile
-import unittest
 from collections import defaultdict
 from pathlib import Path
 
 import torch
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     lazy_skip_if,
     preserves_unittest_skip_marks,
+    requires_xpu,
     run_tests,
-    TEST_XPU,
     TestCase,
 )
 from torch.testing._internal.common_xpu import _pti_version_at_least
@@ -21,8 +21,11 @@ from torch.testing._internal.common_xpu import _pti_version_at_least
 Verbose = False
 
 
+@requires_xpu
 @preserves_unittest_skip_marks()
 class XpuScopeProfilerTest(TestCase):
+    hw_classification = HardwareClassification.XPU
+
     def __init__(self, arg):
         super().__init__(arg)
 
@@ -137,10 +140,8 @@ class XpuScopeProfilerTest(TestCase):
             ]
         )
 
-    @unittest.skipIf(not TEST_XPU, "test requires XPU")
     @lazy_skip_if(
-        lambda: TEST_XPU
-        and os.environ.get("ZET_ENABLE_METRICS") != "1"
+        lambda: os.environ.get("ZET_ENABLE_METRICS") != "1"
         and not _pti_version_at_least(1, 2, 0),
         "ZET_ENABLE_METRICS=1 required for PTI version < 1.2.0",
     )
@@ -152,11 +153,17 @@ class XpuScopeProfilerTest(TestCase):
         b = torch.rand([200, 300]).to("xpu")
         # Hardware metrics are requested through the fine-grained activity dict:
         # {ProfilerActivity.XPU: [<metric names>]} enables the XPUPTI scope
-        # profiler and forwards the metric names to it.
+        # profiler and forwards the metric names to it. The dict collects only
+        # what it lists, so XPU_RUNTIME is listed for the check below.
         with torch.profiler.profile(
             activities=[
                 torch.profiler.ProfilerActivity.CPU,
-                {torch.profiler.ProfilerActivity.XPU: self.metrics_names},
+                {
+                    torch.profiler.ProfilerActivity.XPU: [
+                        "XPU_RUNTIME",
+                        *self.metrics_names,
+                    ]
+                },
             ],
         ) as p:
             r1 = torch.matmul(a, b)
@@ -181,7 +188,6 @@ class XpuScopeProfilerTest(TestCase):
         )
         self.assertTrue(count_metrics > 0)
 
-    @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_activity_type_filter_does_not_enable_scope_profiler(self):
         """A fine-grained XPU dict that lists only activity type names (no
         hardware metric names) filters activities as in #176351 and must not

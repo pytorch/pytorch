@@ -283,7 +283,7 @@ class TracerBase:
             node.meta["nn_module_stack"] = copy.copy(self.module_stack)
 
         if self.record_stack_traces and not node.stack_trace:
-            user_stack_summary = CapturedTraceback.extract().summary()
+            user_stack_summary = CapturedTraceback.extract().summary(lookup_lines=False)
             if user_stack_summary:
                 user_stack_summary = self._filter_traceback_frames(user_stack_summary)
                 if user_stack_summary:
@@ -295,8 +295,8 @@ class TracerBase:
     def _filter_traceback_frames(
         self, user_stack_summary: traceback.StackSummary
     ) -> traceback.StackSummary:
-        # This method can be overridden to customize the frame filtering logic
-        # for the recorded stack trace
+        # Overrides receive the full stack. Reading frame.line here loads the
+        # source even for frames that the filter later discards.
         user_frames: list[traceback.FrameSummary] = []
         if self._record_forward_stack_traces_only:
             user_frames = [
@@ -979,3 +979,11 @@ _create_arg_bypass[list] = lambda self, a: [self.create_arg(elem) for elem in a]
 _create_arg_bypass[dict] = _create_arg_dict
 _create_arg_bypass[immutable_list] = _create_arg_bypass[list]
 _create_arg_bypass[immutable_dict] = _create_arg_bypass[dict]
+
+# The types that no TracerBase.create_arg override in torch treats specially, so
+# the overrides can look these up before running their own, slower checks.
+_create_arg_common = {
+    t: handler
+    for t, handler in _create_arg_bypass.items()
+    if t not in (torch.Tensor, torch.SymInt, torch.SymFloat, torch.SymBool)
+}

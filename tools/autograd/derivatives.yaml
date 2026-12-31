@@ -463,6 +463,11 @@
   # (If dtype IS nullopt, we rely on the regular check that any input requires grad).
   output_differentiability: ["!dtype || isDifferentiableType(*dtype)"]
 
+# Rounding is treated as the identity, like a plain dtype conversion.
+- name: _to_dtype_rounded(Tensor self, ScalarType dtype, str round, *, MemoryFormat? memory_format=None) -> Tensor
+  self: grad.to(self.scalar_type())
+  result: self_t.to(dtype, /*non_blocking=*/false, /*copy=*/false, memory_format)
+
 - name: _coalesce(Tensor self) -> Tensor
   self: grad
 
@@ -1424,6 +1429,11 @@
   key: non_differentiable
   mean, std: philox_normal_params_backward(grad, key, mean.sym_sizes(), std.sym_sizes(), grad_input_mask)
   result: self_t.copy_(philox_normal_params_jvp(mean_t, std_t, key, result))
+
+- name: _philox_dropout(Tensor self, Tensor key, float p) -> Tensor
+  self: _philox_dropout(grad, key, p)
+  key: non_differentiable
+  result: auto_linear
 
 - name: linalg_householder_product(Tensor input, Tensor tau) -> Tensor
   input, tau: householder_product_backward(grad, result, input, tau)

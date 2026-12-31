@@ -45,18 +45,18 @@
 namespace torch::autograd {
 
 namespace {
-static bool in_bad_autograd_fork =
+bool in_bad_autograd_fork =
     false; // True for children forked after engine's thread pool init
 
 // Called in the forked child if engine's thread pool has already been
 // initialized
-static void forked_autograd_child() {
+void forked_autograd_child() {
   in_bad_autograd_fork = true;
 }
 
 // Should be called before unsafe for forks (thread pool) calls
-static void track_bad_autograd_forks() {
-#if !defined(WIN32)
+void track_bad_autograd_forks() {
+#if !defined(_WIN32)
   static auto result [[maybe_unused]] =
       pthread_atfork(nullptr, nullptr, forked_autograd_child);
 #endif

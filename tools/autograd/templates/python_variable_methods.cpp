@@ -13,6 +13,7 @@
 #include "torch/csrc/Exceptions.h"
 #include "torch/csrc/Size.h"
 #include "torch/csrc/autograd/generated/VariableType.h"
+#include "torch/csrc/autograd/python_torch_functions.h"
 #include "torch/csrc/autograd/python_variable.h"
 #include "torch/csrc/autograd/utils/python_arg_parsing.h"
 #include "torch/csrc/autograd/utils/error_messages.h"
@@ -26,6 +27,7 @@
 #include "torch/csrc/utils/object_ptr.h"
 #include "torch/csrc/utils/pycfunction_helpers.h"
 #include "torch/csrc/utils/python_arg_parser.h"
+#include "torch/csrc/utils/python_arg_parser_fast.h"
 #include "torch/csrc/utils/python_numbers.h"
 #include "torch/csrc/utils/python_strings.h"
 #include "torch/csrc/utils/tensor_apply.h"
@@ -39,6 +41,8 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/core/grad_mode.h>
 #include <ATen/FuncTorchTLS.h>
+#include <ATen/core/dispatch/Dispatcher.h>
+#include <ATen/native/RoundedConversion.h>
 #include "c10/core/Stream.h"
 
 #include <optional>
@@ -49,6 +53,7 @@
 #else
 $ops_headers
 #include <ATen/ops/_local_scalar_dense.h>
+#include <ATen/ops/_to_dtype_rounded.h>
 #endif
 
 using at::device_of;
@@ -414,6 +419,43 @@ static Tensor dispatch_to(const Tensor & self, Device device, ScalarType dtype, 
   pybind11::gil_scoped_release no_gil;
   // TODO: Make this call the TensorOptions version, maybe?
   return self.to(device, dtype, non_blocking, copy, optional_memory_format);
+}
+
+// Tensor.to(..., round=...): _to_dtype_rounded converts, and a device change is a
+// separate transfer. The conversion runs on a device with a kernel, preferring
+// an accelerator and, between two, the source, so that less data is
+// transferred.
+static Tensor dispatch_to_rounded(const Tensor & self, std::optional<Device> device, std::optional<ScalarType> dtype, bool non_blocking, std::optional<c10::MemoryFormat> optional_memory_format, std::string_view mode) {
+  pybind11::gil_scoped_release no_gil;
+  const auto target_dtype = dtype.value_or(self.scalar_type());
+  // Fail before any transfer.
+  at::native::check_to_dtype_rounded(self, target_dtype, mode);
+  const auto convert = [&](const Tensor& t) {
+    return at::_to_dtype_rounded(t, target_dtype, mode, optional_memory_format);
+  };
+  if (!device.has_value()) {
+    return convert(self);
+  }
+  static const auto op = c10::Dispatcher::singleton().findSchemaOrThrow("aten::_to_dtype_rounded", "out");
+  const auto has_kernel = [](Device d) {
+    return op.hasKernelForDispatchKey(c10::computeDispatchKey(std::nullopt, std::nullopt, d));
+  };
+  const auto target = *device;
+  // For a target of the same type (e.g. "cuda" for a tensor on cuda:0), dispatch
+  // decides where to convert.
+  if (target.type() == self.device().type() ||
+      (has_kernel(self.device()) && (!self.is_cpu() || !has_kernel(target)))) {
+    const auto result = convert(self);
+    return result.to(result.options().device(target), non_blocking);
+  }
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      has_kernel(target),
+      "Tensor.to(..., round=...) converts on a device with a kernel for it (e.g. CPU or CUDA), but got a conversion from ",
+      self.device(), " to ", target);
+  // The conversion reads the transferred tensor at once, and the caller cannot
+  // synchronize with it: a transfer to the CPU must complete first.
+  return convert(
+      self.to(self.options().device(target), non_blocking && !target.is_cpu()));
 }
 
 static PyObject * THPVariable_cpu(PyObject* self, PyObject* args, PyObject* kwargs)
@@ -971,24 +1013,27 @@ static PyObject * THPVariable_to(PyObject* self, PyObject* args, PyObject* kwarg
 {
   HANDLE_TH_ERRORS
   static PythonArgParser parser({
-    "to(Device device=None, ScalarType dtype=None, bool non_blocking=False, bool copy=False, *, MemoryFormat? memory_format=None)",
-    "to(ScalarType dtype, bool non_blocking=False, bool copy=False, *, MemoryFormat? memory_format=None)",
-    "to(Tensor tensor, bool non_blocking=False, bool copy=False, *, MemoryFormat? memory_format=None)",
+    "to(Device device=None, ScalarType dtype=None, bool non_blocking=False, bool copy=False, *, MemoryFormat? memory_format=None, c10::string_view? round=None)",
+    "to(ScalarType dtype, bool non_blocking=False, bool copy=False, *, MemoryFormat? memory_format=None, c10::string_view? round=None)",
+    "to(Tensor tensor, bool non_blocking=False, bool copy=False, *, MemoryFormat? memory_format=None, c10::string_view? round=None)",
   });
-  ParsedArgs<5> parsed_args;
+  ParsedArgs<6> parsed_args;
   auto r = parser.parse(self, args, kwargs, parsed_args);
   if (r.has_torch_function()) {
     return handle_torch_function(r, self, args, kwargs, THPVariableClass, "torch.Tensor");
   }
-  auto parsed = parse_to_conversion(r, /*allow_copy*/ true);
+  auto parsed = parse_to_conversion(r, /*allow_copy*/ true, /*allow_round*/ true);
   auto& device = std::get<0>(parsed);
   auto& scalarType = std::get<1>(parsed);
   auto non_blocking = std::get<2>(parsed);
   auto copy = std::get<3>(parsed);
   auto opt_memory_format = std::get<4>(parsed);
+  auto round = std::get<5>(parsed);
   auto& self_ = THPVariable_Unpack(self);
   torch::utils::maybe_initialize_device(device);
-  if (!device && !scalarType && !copy && !opt_memory_format.has_value()) {
+  if (round.has_value()) {
+    return THPVariable_Wrap(dispatch_to_rounded(self_, device, scalarType, non_blocking, opt_memory_format, *round));
+  } else if (!device && !scalarType && !copy && !opt_memory_format.has_value()) {
     Py_INCREF(self);
     return self;
   } else if (!device && !scalarType) {
@@ -1084,7 +1129,7 @@ static PyObject * THPVariable_bool_scalar(PyObject* self, PyObject* args) {
   return THPVariable_is_nonzero(self, args);
 }
 
-static PyObject * THPVariable___eq__(PyObject* self_, PyObject* args, PyObject* kwargs)
+static PyObject * THPVariable___eq__(PyObject* self_, PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames)
 {
   HANDLE_TH_ERRORS
 #ifdef USE_NUMPY
@@ -1094,9 +1139,9 @@ static PyObject * THPVariable___eq__(PyObject* self_, PyObject* args, PyObject* 
     }, /*traceable=*/true);
 
     ParsedArgs<1> parsed_args;
-    auto _r = parser.parse(self_, args, kwargs, parsed_args);
+    auto _r = parser.parse(self_, args, nargs, kwnames, parsed_args);
     if(_r.has_torch_function()) {
-      return handle_torch_function(_r, self_, args, kwargs, THPVariableClass, "torch.Tensor");
+      return handle_torch_function(_r, self_, args, nargs, kwnames, THPVariableClass, "torch.Tensor");
     }
     switch (_r.idx) {
       case 0: {
@@ -1114,23 +1159,9 @@ static PyObject * THPVariable___eq__(PyObject* self_, PyObject* args, PyObject* 
     }
   }
 #endif
-  return THPVariable_eq(self_, args, kwargs);
+  return THPVariable_eq(self_, args, nargs, kwnames);
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
-}
-
-// Wrapper converts a raised TypeError into returning NotImplemented
-// Used to implement binary arithmetic operators
-template <PyObject* (*Func)(PyObject*, PyObject*, PyObject*)>
-static PyObject * TypeError_to_NotImplemented_(PyObject* self, PyObject* args, PyObject* kwargs) {
-
-  PyObject* ret = Func(self, args, kwargs);
-  if (!ret && PyErr_ExceptionMatches(PyExc_TypeError)) {
-    PyErr_Clear();
-    Py_INCREF(Py_NotImplemented);
-    ret = Py_NotImplemented;
-  }
-  return ret;
 }
 
 // set_ has to be defined in the template because the c10::Storage object
@@ -1235,30 +1266,30 @@ static PyObject* THPVariable_set_(
 // being registered through native_functions.yaml, and be tagged cpp / JIT
 PyMethodDef variable_methods[] = {
   // These magic methods are all implemented on python object to wrap NotImplementedError
-  {"__add__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_add>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__radd__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_add>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__iadd__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_add_>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__rmul__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_mul>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__mul__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_mul>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__imul__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_mul_>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__sub__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_sub>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__isub__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_sub_>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__div__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_div>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__truediv__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_div>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__floordiv__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_floor_divide>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__idiv__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_div_>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__ifloordiv__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_floor_divide_>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__mod__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_remainder>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__imod__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_remainder_>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__eq__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable___eq__>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__ne__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_ne>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__lt__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_lt>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__le__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_le>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__gt__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_gt>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__ge__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_ge>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__rand__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_bitwise_and>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__ror__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_bitwise_or>), METH_VARARGS | METH_KEYWORDS, nullptr},
-  {"__rxor__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_bitwise_xor>), METH_VARARGS | METH_KEYWORDS, nullptr},
+  {"__add__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_add>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__radd__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_add>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__iadd__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_add_>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__rmul__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_mul>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__mul__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_mul>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__imul__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_mul_>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__sub__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_sub>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__isub__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_sub_>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__div__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_div>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__truediv__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_div>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__floordiv__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_floor_divide>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__idiv__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_div_>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__ifloordiv__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_floor_divide_>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__mod__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_remainder>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__imod__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_remainder_>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__eq__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable___eq__>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__ne__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_ne>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__lt__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_lt>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__le__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_le>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__gt__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_gt>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__ge__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_ge>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__rand__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_bitwise_and>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__ror__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_bitwise_or>), METH_FASTCALL | METH_KEYWORDS, nullptr},
+  {"__rxor__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_bitwise_xor>), METH_FASTCALL | METH_KEYWORDS, nullptr},
   {"__bool__", THPVariable_bool_scalar, METH_NOARGS, nullptr},
   {"__float__", THPVariable_float_scalar, METH_NOARGS, nullptr},
   {"__complex__", THPVariable_complex_scalar, METH_NOARGS, nullptr},
@@ -1267,7 +1298,7 @@ PyMethodDef variable_methods[] = {
   {"__index__", THPVariable_index_scalar, METH_NOARGS, nullptr},
   {"__nonzero__", THPVariable_bool_scalar, METH_NOARGS, nullptr},
   {"__invert__", THPVariable_invert, METH_NOARGS, nullptr},
-  {"__matmul__", castPyCFunctionWithKeywords(TypeError_to_NotImplemented_<THPVariable_matmul>), METH_VARARGS | METH_KEYWORDS, nullptr},
+  {"__matmul__", castPyCFunctionFastWithKeywords(TypeError_to_NotImplemented_<THPVariable_matmul>), METH_FASTCALL | METH_KEYWORDS, nullptr},
   {"_is_view", THPVariable__is_view, METH_NOARGS, nullptr},
   {"apply_", THPVariable_apply_, METH_O, nullptr},
   {"bfloat16", castPyCFunctionWithKeywords(THPVariable_bfloat16), METH_VARARGS | METH_KEYWORDS, nullptr},

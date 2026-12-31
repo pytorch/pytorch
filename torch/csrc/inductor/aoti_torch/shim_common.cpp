@@ -68,7 +68,7 @@
 using namespace torch::aot_inductor;
 
 namespace {
-static c10::Device c10_device(int32_t device_type, int32_t device_index) {
+c10::Device c10_device(int32_t device_type, int32_t device_index) {
   if (device_type == aoti_torch_device_type_cpu()) {
     return c10::Device(static_cast<c10::DeviceType>(device_type));
   } else {
@@ -570,7 +570,7 @@ AOTITorchError aoti_torch_create_tensor_from_blob_v2(
           opaque_metadata,
           opaque_metadata_size));
     } else {
-      aoti_torch_create_tensor_from_blob(
+      return aoti_torch_create_tensor_from_blob(
           data,
           ndim,
           sizes_ptr,

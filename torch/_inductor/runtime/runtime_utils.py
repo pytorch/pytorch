@@ -15,6 +15,7 @@ from torch._dynamo import callback as compilation_callback  # noqa: F401
 from torch._inductor.runtime.cache_dir_utils import (  # noqa: F401
     cache_dir,
     default_cache_dir,
+    relocate_to_cache_dir,
     triton_cache_dir,
 )
 
@@ -104,6 +105,10 @@ def triton_config_to_hashable(cfg: Config) -> Hashable:
         items.append(("maxnreg", cfg.maxnreg))
     if (ctas_per_cga := config_ctas_per_cga(cfg)) is not None:
         items.append(("ctas_per_cga", ctas_per_cga))
+    if (num_ctas := getattr(cfg, "num_ctas", 1)) != 1:
+        items.append(("num_ctas", num_ctas))
+    if num_cpu_threads := getattr(cfg, "num_cpu_threads", None):
+        items.append(("num_cpu_threads", num_cpu_threads))
     if extra_options := getattr(cfg, "extra_options", None):
         # Match the cache's JSON representation, including nested options and
         # tuples that are restored as lists. Dict insertion order is irrelevant.

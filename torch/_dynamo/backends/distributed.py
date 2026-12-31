@@ -169,8 +169,17 @@ def propagate_metadata(orig_gm: fx.GraphModule, split_gm: fx.GraphModule) -> Non
 
 def propagate_dynamo_source(orig_gm: fx.GraphModule, split_gm: fx.GraphModule) -> None:
     name_to_dynamo_source = {}
-    for node in orig_gm.graph.find_nodes(op="placeholder"):
-        name_to_dynamo_source[node.name] = node._dynamo_source
+    static_key = "_dynamo_static_input_type"
+    static_input_types = {}
+    for node in orig_gm.graph.nodes:
+        if node.op == "placeholder":
+            name_to_dynamo_source[node.name] = node._dynamo_source
+        elif node.op != "get_attr":
+            continue
+        tensor = node.meta.get("example_value")
+        static_type = node.meta.get("tensor_dict", {}).get(static_key)
+        if isinstance(tensor, torch.Tensor) and static_type:
+            static_input_types[id(tensor)] = static_type
 
     partition_names = split_gm.meta["partition_names"]
     for name, module in split_gm.named_modules():
@@ -178,6 +187,11 @@ def propagate_dynamo_source(orig_gm: fx.GraphModule, split_gm: fx.GraphModule) -
             for node in module.graph.find_nodes(op="placeholder"):
                 # non-placeholder in original_gm may become placeholder in submodules
                 node._dynamo_source = name_to_dynamo_source.get(node.name)
+                # In-place results can be input aliases under a different node name.
+                tensor = node.meta.get("example_value")
+                static_type = static_input_types.get(id(tensor))
+                if static_type:
+                    node.meta.setdefault("tensor_dict", {})[static_key] = static_type
 
 
 class DDPOptimizerContext:

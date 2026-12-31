@@ -39,6 +39,7 @@ from torch.fx.passes.shape_prop import ShapeProp
 from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -185,6 +186,7 @@ class LocalTensorWorldTest(LocalTensorTestBase):
 
 
 class TestLocalTensorDistribute(LocalTensorWorldTest):
+    hw_classification = HardwareClassification.ACCELERATOR
     world_size = 4
 
     @parametrize("mesh_shape", [subtest((4,), "flat"), subtest((2, 2), "grid")])
@@ -236,18 +238,16 @@ instantiate_device_type_tests(TestLocalTensorDistribute, globals())
 
 @instantiate_parametrized_tests
 class TestLocalTensorWorld2(LocalTensorWorldTest):
+    hw_classification = HardwareClassification.GENERIC
     world_size = 2
 
     def test_local_tensor_dtype_consistency(self):
         """Test that LocalTensor enforces dtype consistency."""
-        device = torch.device("cpu")
         shape = (2, 3)
 
         inconsistent_tensors = {
-            0: torch.randn(shape, dtype=torch.float32, device=device),
-            1: torch.randn(
-                shape, dtype=torch.float64, device=device
-            ),  # Different dtype
+            0: torch.randn(shape, dtype=torch.float32),
+            1: torch.randn(shape, dtype=torch.float64),  # Different dtype
         }
 
         with self.assertRaises(AssertionError):
@@ -255,14 +255,13 @@ class TestLocalTensorWorld2(LocalTensorWorldTest):
 
     def test_local_tensor_creation_fails_with_grad_tensors(self):
         """Test that LocalTensor creation fails when local tensors have requires_grad=True."""
-        device = torch.device("cpu")
         shape = (2, 3)
         dtype = torch.float32
 
         # Create sample local tensors for different ranks
         local_tensors = {
-            0: torch.randn(shape, dtype=dtype, device=device, requires_grad=True),
-            1: torch.randn(shape, dtype=dtype, device=device, requires_grad=True),
+            0: torch.randn(shape, dtype=dtype, requires_grad=True),
+            1: torch.randn(shape, dtype=dtype, requires_grad=True),
         }
 
         with self.assertRaises(AssertionError):
@@ -270,12 +269,11 @@ class TestLocalTensorWorld2(LocalTensorWorldTest):
 
     def test_local_tensor_mode(self):
         """Test LocalTensorMode functionality."""
-        device = torch.device("cpu")
         shape = (2, 3)
         dtype = torch.float32
 
         # Create identical local tensors for consistency tests
-        base_tensor = torch.randn(shape, dtype=dtype, device=device)
+        base_tensor = torch.randn(shape, dtype=dtype)
         identical_local_tensors = {
             0: base_tensor.clone(),
             1: base_tensor.clone(),
@@ -812,8 +810,21 @@ class TestLocalTensorWorld2(LocalTensorWorldTest):
         for r in range(self.world_size):
             self.assertEqual(tensor._local_tensors[r], torch.full((2,), float(r)))
 
+    def test_chunk_pads_empty_ranks_with_their_own_shape(self):
+        # Under LocalTensor, torch.chunk becomes a per-rank split, which gives
+        # rank 1 (empty on dim 0) a single chunk. Its padding chunk must keep
+        # rank 1's sizes on the other dims.
+        lt = LocalTensor({0: torch.zeros(4, 2, 4), 1: torch.zeros(0, 0, 4)})
+        with LocalTensorMode(lt._ranks):
+            chunks = torch.chunk(lt, 2)
+        self.assertEqual(len(chunks), 2)
+        for chunk in chunks:
+            self.assertEqual(chunk._local_tensors[0].shape, (2, 2, 4))
+            self.assertEqual(chunk._local_tensors[1].shape, (0, 0, 4))
+
 
 class TestLocalTensorRankWorld2(LocalTensorRankTest):
+    hw_classification = HardwareClassification.GENERIC
     world_size = 2
 
     def test_standalone_rank_map_and_tensor_map(self):
@@ -826,17 +837,13 @@ class TestLocalTensorRankWorld2(LocalTensorRankTest):
 
     def test_flatten_unflatten(self):
         """Test that LocalTensor can be flattened and unflattened correctly."""
-        device = torch.device("cpu")
         dtype = torch.float32
         # test samples
         test_cases = [
+            {i: torch.randn(2, 3, dtype=dtype) for i in range(self.world_size)},
             {
-                i: torch.randn(2, 3, dtype=dtype, device=device)
-                for i in range(self.world_size)
-            },
-            {
-                0: torch.randn(2, 3, dtype=dtype, device=device),
-                1: torch.randn(3, 3, dtype=dtype, device=device),
+                0: torch.randn(2, 3, dtype=dtype),
+                1: torch.randn(3, 3, dtype=dtype),
             },
         ]
 
@@ -854,12 +861,11 @@ class TestLocalTensorRankWorld2(LocalTensorRankTest):
 
     def test_basic_arithmetic_operations(self):
         """Test basic arithmetic operations on LocalTensors."""
-        device = torch.device("cpu")
         shape = (2, 3)
         dtype = torch.float32
 
         # Create identical local tensors for consistency tests
-        base_tensor = torch.randn(shape, dtype=dtype, device=device)
+        base_tensor = torch.randn(shape, dtype=dtype)
         identical_local_tensors = {
             0: base_tensor.clone(),
             1: base_tensor.clone(),
@@ -887,8 +893,7 @@ class TestLocalTensorRankWorld2(LocalTensorRankTest):
 
     def test_view_ops(self):
         """Test that view operations work correctly on LocalTensor (standard subclass style)."""
-        device = torch.device("cpu")
-        base_tensor = torch.arange(8, device=device).reshape(2, 4).float()
+        base_tensor = torch.arange(8).reshape(2, 4).float()
         local_tensors = {
             0: base_tensor.clone(),
             1: base_tensor.clone(),
@@ -921,12 +926,11 @@ class TestLocalTensorRankWorld2(LocalTensorRankTest):
 
     def test_mixed_operations_with_regular_tensors(self):
         """Test operations between LocalTensors and regular tensors."""
-        device = torch.device("cpu")
         shape = (2, 3)
         dtype = torch.float32
 
         # Create identical local tensors for consistency tests
-        base_tensor = torch.randn(shape, dtype=dtype, device=device)
+        base_tensor = torch.randn(shape, dtype=dtype)
         identical_local_tensors = {
             0: base_tensor.clone(),
             1: base_tensor.clone(),
@@ -978,6 +982,7 @@ class TestLocalTensorRankWorld2(LocalTensorRankTest):
 
 @instantiate_parametrized_tests
 class TestLocalTensorRankWorld3(LocalTensorRankTest):
+    hw_classification = HardwareClassification.GENERIC
     world_size = 3
 
     def test_collective_reduction_operations(self):
@@ -1182,6 +1187,7 @@ class TestLocalTensorRankWorld3(LocalTensorRankTest):
 
 @instantiate_parametrized_tests
 class TestLocalTensorWorld3(LocalTensorWorldTest):
+    hw_classification = HardwareClassification.GENERIC
     world_size = 3
 
     def test_reduce_scatter_tensor_collective(self):
@@ -1368,6 +1374,7 @@ class TestLocalTensorWorld3(LocalTensorWorldTest):
 
 @instantiate_parametrized_tests
 class TestLocalTensorWorld4(LocalTensorWorldTest):
+    hw_classification = HardwareClassification.GENERIC
     world_size = 4
 
     def test_dist_get_rank_default_group(self):
@@ -1572,6 +1579,7 @@ class TestLocalTensorWorld4(LocalTensorWorldTest):
 
 
 class TestLocalTensorWorld12(LocalTensorWorldTest):
+    hw_classification = HardwareClassification.GENERIC
     world_size = 12
 
     def test_dist_get_rank_permuted_row(self):
@@ -1724,6 +1732,7 @@ class TestLocalTensorWorld12(LocalTensorWorldTest):
 
 
 class TestLocalTensorWorld12Rank4(LocalTensorWorldTest):
+    hw_classification = HardwareClassification.GENERIC
     world_size = 12
     rank = 4
 
@@ -1806,6 +1815,7 @@ class TestLocalTensorWorld12Rank4(LocalTensorWorldTest):
 
 
 class TestLocalTensorWorld8(LocalTensorWorldTest):
+    hw_classification = HardwareClassification.GENERIC
     world_size = 8
 
     def test_dtensor_addmm(self):
@@ -1827,11 +1837,25 @@ class TestLocalTensorWorld8(LocalTensorWorldTest):
             full_tensor = dist_res.full_tensor()
             self.assertEqual(full_tensor, local_res)
 
+    def test_redistribute_uneven_with_empty_shards(self):
+        # (1, 1, 4) [S1, S1, S0] on 2x2x2 leaves some ranks empty on dim 0 while
+        # dim 1 is gathered; this raised "narrow unexpectedly changed concrete size".
+        with LocalTensorMode(self.world_size):
+            mesh = init_device_mesh("cpu", (2, 2, 2))
+            x = torch.arange(4.0).reshape(1, 1, 4)
+            dt = distribute_tensor(x, mesh, [Shard(1), Shard(1), Shard(0)])
+            out = dt.redistribute(mesh, [Replicate(), Replicate(), Shard(0)])
+            self.assertEqual(out.full_tensor(), x)
+            self.assertEqual(
+                out.to_local(), distribute_tensor(x, mesh, out.placements).to_local()
+            )
+
 
 from torch.distributed._local_tensor._c10d import local_p2p_op, wait_all
 
 
 class TestLocalRunner(LocalTensorWorldTest):
+    hw_classification = HardwareClassification.GENERIC
     world_size = 6
 
     @staticmethod

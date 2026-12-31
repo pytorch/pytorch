@@ -15,6 +15,9 @@
 #include <functional>
 #include <unordered_map>
 #include <vector>
+
+#include <rocprofiler-sdk/rocprofiler.h>
+
 #include "ApproximateClock.h"
 #include "Demangle.h"
 #include "DeviceUtil.h"
@@ -100,25 +103,29 @@ inline bool RocprofActivityApi::isLogged(libkineto::ActivityType atype) const {
 
 timestamp_t getTimeOffset() {
   int64_t t0, t00;
-  timespec t1;
+  rocprofiler_timestamp_t ts = 0;
   t0 = libkineto::getApproximateTime();
-  clock_gettime(CLOCK_MONOTONIC, &t1);
+  if (rocprofiler_get_timestamp(&ts) != ROCPROFILER_STATUS_SUCCESS) {
+    // Fall back to the SDK's default clock (CLOCK_BOOTTIME).
+    timespec t1{};
+    clock_gettime(CLOCK_BOOTTIME, &t1);
+    ts = timespec_to_ns(t1);
+  }
   t00 = libkineto::getApproximateTime();
 
-  // Confvert to ns (if necessary)
+  // Convert to ns (if necessary)
   t0 = libkineto::get_time_converter()(t0);
   t00 = libkineto::get_time_converter()(t00);
 
-  // Our stored timestamps (from roctracer and generated) are in CLOCK_MONOTONIC
-  // domain (in ns).
-  return (t0 >> 1) + (t00 >> 1) - timespec_to_ns(t1);
+  // GPU records are in the SDK's CLOCK_BOOTTIME domain (in ns).
+  return (t0 >> 1) + (t00 >> 1) - ts;
 }
 
 int RocprofActivityApi::processActivities(
     std::function<void(const rocprofBase*)> handler,
     std::function<void(uint64_t, uint64_t, RocLogger::CorrelationDomain)>
         correlationHandler) {
-  // Find offset to map from monotonic clock to system clock.
+  // Find offset to map from the SDK clock to system clock.
   // This will break time-ordering of events but is status quo.
 
   int count = 0;
@@ -160,7 +167,7 @@ int RocprofActivityApi::processActivities(
   // per call; records in separate batches are not associated across calls.
   detail::classifyRuntimeInternalDispatches(rows);
 
-  // Async ops are in CLOCK_MONOTONIC rather than junk clock.
+  // Async ops are in the SDK clock rather than junk clock.
   // Convert these timestamps, poorly.
   // These accurate timestamps will skew when converted to approximate time
   // The time_converter is not available at collection time.  Or we could do a
@@ -201,10 +208,10 @@ int RocprofActivityApi::processActivities(
       }
     }
     if (!filtered) {
-      // Convert the begin and end timestamps from monotonic clock to system
+      // Convert the begin and end timestamps from SDK clock to system
       // clock.
       if (item->type == ROCTRACER_ACTIVITY_ASYNC) {
-        // Async ops are in CLOCK_MONOTONIC, apply offset to converted
+        // Async ops are in the SDK clock, apply offset to converted
         // approximate
         item->begin += toffset;
         item->end += toffset;

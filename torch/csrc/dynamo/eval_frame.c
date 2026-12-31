@@ -1,5 +1,6 @@
 #define PY_SSIZE_T_CLEAN
 #include <signal.h>
+#include <stdatomic.h>
 #include <torch/csrc/dynamo/cpp_shim.h>
 #include <torch/csrc/dynamo/cpython_defs.h>
 #include <torch/csrc/dynamo/cpython_includes.h>
@@ -20,11 +21,11 @@ PyObject* guard_error_hook = NULL;
 PyObject* guard_complete_hook = NULL;
 
 typedef struct {
-  int active_dynamo_threads;
+  atomic_int active_dynamo_threads;
   // Whether disabled regions run in run-only mode (the eager_on_recompile
   // stance). Only eval_frame.py's _set_stance writes it, under _stance_lock;
-  // readers are unsynchronized, so a stale read is possible (and benign).
-  int disabled_region_run_only;
+  // readers take no lock, so a stale read is possible (and benign).
+  atomic_int disabled_region_run_only;
 } ModuleState;
 
 static Py_tss_t eval_frame_callback_key = Py_tss_NEEDS_INIT;
@@ -616,13 +617,17 @@ static PyObject* set_eval_frame(PyObject* new_callback, ModuleState* state) {
   // reference counts.
   if (old_callback != new_callback) {
     if (Py_IsNone(new_callback)) {
-      if (state->active_dynamo_threads) {
-        if (!(--state->active_dynamo_threads)) {
-          enable_eval_frame_default(PyThreadState_GET());
-        }
+      int active = atomic_load(&state->active_dynamo_threads);
+      // Decrement only while positive (clear_state may have reset the count).
+      while (active > 0 &&
+             !atomic_compare_exchange_weak(
+                 &state->active_dynamo_threads, &active, active - 1)) {
+      }
+      if (active == 1) {
+        enable_eval_frame_default(PyThreadState_GET());
       }
     } else {
-      ++state->active_dynamo_threads;
+      atomic_fetch_add(&state->active_dynamo_threads, 1);
       enable_eval_frame_shim(PyThreadState_GET());
     }
 
@@ -669,16 +674,16 @@ static PyObject* set_disabled_region_run_only_py(
     PyErr_SetString(PyExc_TypeError, "expected True/False");
     return NULL;
   }
-  ((ModuleState*)PyModule_GetState(module))->disabled_region_run_only =
-      Py_IsTrue(run_only);
+  ModuleState* state = PyModule_GetState(module);
+  atomic_store(&state->disabled_region_run_only, Py_IsTrue(run_only));
   Py_RETURN_NONE;
 }
 
 static PyObject* get_disabled_region_run_only_py(
     PyObject* module,
     PyObject* unused) {
-  return PyBool_FromLong(
-      ((ModuleState*)PyModule_GetState(module))->disabled_region_run_only);
+  ModuleState* state = PyModule_GetState(module);
+  return PyBool_FromLong(atomic_load(&state->disabled_region_run_only));
 }
 
 // Calls args[0] with the remaining arguments the way torch._dynamo.disable's
@@ -699,7 +704,7 @@ static PyObject* call_disabled_py(
   // only matters if it is turned off while a compiled region is running.
   ModuleState* state = PyModule_GetState(module);
   PyObject* prior = set_eval_frame(Py_None, state);
-  bool run_only = state->disabled_region_run_only;
+  bool run_only = atomic_load(&state->disabled_region_run_only);
   if (run_only) {
     Py_DECREF(set_eval_frame(Py_False, state));
   }
@@ -806,7 +811,7 @@ static PyObject* raise_sigtrap(PyObject* dummy, PyObject* obj) {
 static int clear_state(PyObject* module) {
   ModuleState* state = PyModule_GetState(module);
   if (state) {
-    state->active_dynamo_threads = 0;
+    atomic_store(&state->active_dynamo_threads, 0);
     return 0;
   }
   return -1;

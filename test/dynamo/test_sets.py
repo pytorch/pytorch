@@ -9,8 +9,9 @@ from collections.abc import Iterable
 
 import torch
 import torch._dynamo.test_case
+from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.exc import Unsupported
-from torch._dynamo.testing import CompileCounter
+from torch._dynamo.testing import CompileCounter, same
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -41,6 +42,8 @@ class BadCmp:
 
 
 class _BaseSetTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         self.old = torch._dynamo.config.enable_trace_unittest
         torch._dynamo.config.enable_trace_unittest = True
@@ -58,6 +61,8 @@ class _BaseSetTests(torch._dynamo.test_case.TestCase):
 
 
 class CustomSetTests(_BaseSetTests):
+    hw_classification = HardwareClassification.GENERIC
+
     class CustomSet(set):
         def add(self, item):
             return super().add(item + 1)
@@ -80,6 +85,8 @@ class CustomSetTests(_BaseSetTests):
 
 
 class CustomNewSetTests(_BaseSetTests):
+    hw_classification = HardwareClassification.GENERIC
+
     # No class between the leaf and set/frozenset overrides __new__ at all
     # -- tp_new must resolve the owner by walking the MRO, not by checking
     # self.value.__new__ identity for a fixed list of known base types.
@@ -138,6 +145,8 @@ class CustomNewSetTests(_BaseSetTests):
 
 
 class MiscTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_isdisjoint_with_generator(self):
         n = 0
 
@@ -181,6 +190,23 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         y, results = fn(x)
         self.assertEqual(y, x.sin())
         self.assertEqual(results, [3, 2, 2, 1, 1, 0, 0])
+
+    def test_hash_table_iterator_types(self):
+        from torch.utils._ordered_set import OrderedSet
+
+        def fn(x, input_keys):
+            d = {"a": 1}
+            od = OrderedDict(a=1)
+            iterables = [
+                *(d, d.keys(), d.values(), d.items()),
+                *(od, od.keys(), od.values(), od.items()),
+                *({1}, frozenset({1}), OrderedSet([1]), input_keys),
+            ]
+            return x + 1, [type(iter(obj)).__name__ for obj in iterables]
+
+        args = (torch.zeros(1), {"a": 1}.keys())
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(*args), opt_fn(*args))
 
     def test_id_arithmetic_in_custom_hash_fullgraph(self):
         # id() of an object created inside the compiled region is a fake,
@@ -399,6 +425,8 @@ class DictSetOperandTests(torch._dynamo.test_case.TestCase):
 
 
 class TestSetGuards(LoggingTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_set_with_function(self):
         s = {
             torch._C._set_grad_enabled,
@@ -640,6 +668,8 @@ from user code:
 
 
 class _FrozensetBase:
+    hw_classification = HardwareClassification.GENERIC
+
     # Frozenset methods
     # + copy
     # + difference
@@ -892,6 +922,8 @@ class _FrozensetBase:
 
 
 class _SetBase(_FrozensetBase):
+    hw_classification = HardwareClassification.GENERIC
+
     # Set Methods
     # + add
     # + clear
@@ -1019,6 +1051,8 @@ class _SetBase(_FrozensetBase):
 
 
 class FrozensetTests(_FrozensetBase, _BaseSetTests):
+    hw_classification = HardwareClassification.GENERIC
+
     thetype = frozenset
 
     @make_dynamo_test
@@ -1029,6 +1063,8 @@ class FrozensetTests(_FrozensetBase, _BaseSetTests):
 
 
 class _SetKeyCoercionMixin:
+    hw_classification = HardwareClassification.GENERIC
+
     # set/frozenset allow an (unhashable) set key for remove/discard by
     # coercing it to a frozenset for the lookup, mirroring the set-key
     # fallback in CPython set_remove_impl / set_discard_impl.
@@ -1050,6 +1086,8 @@ class _SetKeyCoercionMixin:
 
 
 class SetTests(_SetBase, _SetKeyCoercionMixin, _BaseSetTests):
+    hw_classification = HardwareClassification.GENERIC
+
     thetype = set
 
     def test_in_frozenset(self):
@@ -1057,6 +1095,8 @@ class SetTests(_SetBase, _SetKeyCoercionMixin, _BaseSetTests):
 
 
 class UserDefinedSetTests(_SetBase, _SetKeyCoercionMixin, _BaseSetTests):
+    hw_classification = HardwareClassification.GENERIC
+
     class CustomSet(set):
         pass
 
@@ -1070,6 +1110,8 @@ class UserDefinedSetTests(_SetBase, _SetKeyCoercionMixin, _BaseSetTests):
 
 
 class UserDefinedFrozensetTests(_FrozensetBase, _BaseSetTests):
+    hw_classification = HardwareClassification.GENERIC
+
     class CustomFrozenset(frozenset):
         pass
 
@@ -1091,6 +1133,8 @@ class UserDefinedFrozensetTests(_FrozensetBase, _BaseSetTests):
 
 
 class OrderedSetTests(_SetBase, _BaseSetTests):
+    hw_classification = HardwareClassification.GENERIC
+
     from torch.utils._ordered_set import OrderedSet
 
     thetype = OrderedSet
@@ -1194,6 +1238,8 @@ class OrderedSetTests(_SetBase, _BaseSetTests):
 
 class FrozensetHierarchyTests(_BaseSetTests):
     """frozenset must not be a subclass of set (CPython parity). Part of #192874."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_frozenset_not_a_set_variable(self):
         from torch._dynamo.variables.sets import (
@@ -1312,6 +1358,8 @@ class OrderedSetHierarchyTests(torch._dynamo.test_case.TestCase):
     here. What differs is that insertion order is observable and that the
     in-place operators are ``collections.abc.MutableSet``'s.
     """
+
+    hw_classification = HardwareClassification.GENERIC
 
     # Deliberately not in hash order. A result that comes back as [1, 2, 3]
     # was rebuilt from a set, not from the OrderedSet's own order.
@@ -1920,6 +1968,8 @@ class DictKeySetHierarchyTests(torch._dynamo.test_case.TestCase):
     `set`'s named methods.
     """
 
+    hw_classification = HardwareClassification.GENERIC
+
     # dir(set) - dir(dict.keys()), i.e. everything a dict_keys must not have.
     SET_ONLY_METHODS = (
         "union",
@@ -2106,6 +2156,8 @@ class DictKeySetHierarchyTests(torch._dynamo.test_case.TestCase):
 
 
 class SetSubclassSideEffectTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_set_subclass_input_mutation(self):
         def fn(s, x):
             s.add(9)
@@ -2145,6 +2197,268 @@ class SetSubclassSideEffectTests(torch._dynamo.test_case.TestCase):
         torch.compile(fn, backend="eager", fullgraph=True)(res, x)
         self.assertEqual(sorted(res), [1, 2, 9])
         self.assertEqual(calls, [])
+
+
+_REMOVAL_ONLY_MUTATIONS = {
+    "discard": lambda s: s.discard(2),
+    "remove": lambda s: s.remove(2),
+    "pop": lambda s: s.pop(),
+    "clear": lambda s: s.clear(),
+    "difference_update": lambda s: s.difference_update([2]),
+    "intersection_update": lambda s: s.intersection_update([1]),
+    "isub": lambda s: s.__isub__({2}),
+}
+
+
+@instantiate_parametrized_tests
+class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def _check(self, make, mutate):
+        def fn(s, x):
+            mutate(s)
+            return x + 1
+
+        ref, res = make(), make()
+        fn(ref, torch.ones(1))
+        torch.compile(fn, backend="eager", fullgraph=True)(res, torch.ones(1))
+        self.assertEqual(list(ref), list(res))
+
+    def test_explicit_init_removes_elements(self):
+        self._check(lambda: {1, 2, 3}, lambda s: s.__init__([1]))
+
+    @parametrize("op", sorted(_REMOVAL_ONLY_MUTATIONS))
+    def test_removal_only_mutations(self, op):
+        self._check(lambda: {1, 2, 3}, _REMOVAL_ONLY_MUTATIONS[op])
+
+    def test_ordered_set_reinsert_moves_to_end(self):
+        def mutate(s):
+            s.discard(1)
+            s.add(1)
+
+        from torch.utils._ordered_set import OrderedSet
+
+        self._check(lambda: OrderedSet([1, 2, 3]), mutate)
+
+    def test_unchanged_contents_skip_replay(self):
+        def fn(s, x):
+            s.add(1)
+            return x + 1
+
+        s = {1, 2}
+        torch.compile(fn, backend="eager", fullgraph=True)(s, torch.ones(1))
+        self.assertEqual(s, {1, 2})
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("update", entry.code.co_names)
+
+
+class SetTracingTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_set_discard(self):
+        def fn(y):
+            items = ["bar"]
+            x = set(items)
+            x.discard("bar")
+            x.discard("foo")
+            return y + len(x)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
+        x = torch.randn(3)
+        self.assertEqual(opt_fn(x), x)
+        self.assertEqual(cnts.op_count, 1)
+
+    def test_set_update(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def run(x, int_set, int_list):
+            int_set.update(map(int, int_list))
+            return x + 1
+
+        int_set = set()
+        int_list = [1, 2, 1]
+        res = run(torch.ones(1), int_set, int_list)
+        self.assertTrue(same(res, torch.ones(1) + 1))
+        self.assertEqual(int_set, {1, 2})
+        self.assertEqual(int_list, [1, 2, 1])
+
+    def test_frozenset_torch_func_contains(self):
+        funcs = frozenset([torch.add])
+
+        def fn(x, func):
+            if func in funcs:
+                x = torch.add(x, 1.0)
+            x = torch.mul(x, 1.0)
+            return x
+
+        x = torch.randn(1)
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
+        opt_fn(x, torch.add)
+        self.assertEqual(cnts.op_count, 2)
+
+        torch._dynamo.reset()
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
+        opt_fn(x, torch.mul)
+        self.assertEqual(cnts.op_count, 1)
+
+    def test_simple_set_usage(self):
+        def foo(x, y):
+            setty = {x, y}
+            return setty.pop() * setty.pop()
+
+        counter = CompileCounter()
+        foo = torch.compile(foo, backend=counter, fullgraph=True)
+        x = torch.randn(10, 10)
+        y = torch.randn(10, 10)
+        foo(x, y)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_add_to_set(self):
+        def foo(x, y):
+            setty = set()
+            setty.add(x[0])
+            setty.add(x[1])
+            setty.add(x[2])
+            setty.add(y)
+            return y * len(setty)
+
+        x = torch.randn(10, 10)
+        y = torch.randn(2, 2)
+        eager_result = foo([x, x, x, x, y], y)
+
+        counter = CompileCounter()
+        foo = torch.compile(foo, backend=counter, fullgraph=True)
+        result = foo([x, x, x, x, y], y)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(result, eager_result)
+
+    def test_remove_set(self):
+        def fn(x):
+            items = (4, 5)
+            set_a = set(items)
+            set_a.remove(4)
+            return x * len(set_a)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        ref = fn(x)
+        res = opt_fn(x)
+        self.assertEqual(ref, res)
+
+    def test_iter_set(self):
+        def foo(x, y):
+            setty = set()
+            for t in x:
+                setty.add(t)
+            return y * len(setty)
+
+        x = torch.randn(10, 10)
+        y = torch.randn(2, 2)
+        eager_result = foo([x, x, x, x, y], y)
+
+        counter = CompileCounter()
+        foo = torch.compile(foo, backend=counter, fullgraph=True)
+        result = foo([x, x, x, x, y], y)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(result, eager_result)
+
+    def test_reconstruct_set_across_graph_break(self):
+        def foo(x, y):
+            setty = set()
+            for t in x:
+                setty.add(t)
+            print("Break!")
+            return y * len(setty)
+
+        x = torch.randn(10, 10)
+        y = torch.randn(2, 2)
+        eager_result = foo([x, x, x, x, y], y)
+
+        counter = CompileCounter()
+        foo = torch.compile(foo, backend=counter)
+        result = foo([x, x, x, x, y], y)
+        self.assertEqual(result, eager_result)
+
+    def test_set_aliasing_recompiles(self):
+        g1 = torch.randn(10)
+        g2 = torch.randn(10)
+        g3 = torch.randn(10)
+        g4 = torch.randn(10)
+
+        def foo(a, b, c):
+            myset = {g1, a, b, c}
+            return a + len(myset)
+
+        counter = CompileCounter()
+        foo = torch.compile(foo, backend=counter)
+        # first call with no aliasing
+        foo(g2, g3, g4)
+        self.assertEqual(counter.frame_count, 1)
+
+        # no aliasing again
+        foo(g3, g2, g4)
+        # assert no recompile
+        self.assertEqual(counter.frame_count, 1)
+
+        # aliasing changes, we should recompile
+        foo(g2, g2, g2)
+        self.assertEqual(counter.frame_count, 2)
+
+        # same aliasing, different tensor
+        foo(g3, g3, g3)
+        self.assertEqual(counter.frame_count, 2)
+
+        # aliasing between global and arg, should recompile again
+        foo(g1, g1, g1)
+        self.assertEqual(counter.frame_count, 3)
+
+        # Reset
+        torch._dynamo.reset()
+
+        # aliasing between global and arg, first call
+        foo(g1, g1, g1)
+        self.assertEqual(counter.frame_count, 4)
+
+        # same aliasing, different tensor, all local, recompile
+        foo(g3, g3, g3)
+        self.assertEqual(counter.frame_count, 5)
+
+        # aliasing same tensor, we shouldn't recompile
+        foo(g2, g2, g2)
+        self.assertEqual(counter.frame_count, 5)
+
+        # No aliasing
+        foo(g2, g3, g4)
+        self.assertEqual(counter.frame_count, 6)
+
+        # No aliasing again
+        foo(g3, g2, g4)
+        # assert no recompile
+        self.assertEqual(counter.frame_count, 6)
+
+    def test_frozenset_of_non_literals(self):
+        class Foo:
+            pass
+
+        foo = Foo()
+        foo.x = 0
+        s = frozenset([foo])
+
+        @torch.compile(backend="eager")
+        def run(x, s, foo0):
+            # Dynamo must have the same representation for `foo0` and `foo1`,
+            # otherwise the update to `foo0.x` won't be reflected in the read of
+            # `foo1.x`.
+            elements = list(s)
+            foo1 = elements[0]
+            foo0.x += 1
+            return x + 1, foo1.x
+
+        res = run(torch.ones(1), s, foo)
+        self.assertTrue(same(res[0], torch.ones(1) + 1))
+        self.assertEqual(res[1], 1)
 
 
 if __name__ == "__main__":
