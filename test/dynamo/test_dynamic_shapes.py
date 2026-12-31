@@ -29,6 +29,7 @@ try:
         test_misc,
         test_misc_build_class,
         test_misc_builtins,
+        test_misc_constant_folding,
         test_misc_copy,
         test_misc_descriptors,
         test_misc_dynamic_sources,
@@ -65,6 +66,7 @@ except ImportError:
     import test_misc
     import test_misc_build_class
     import test_misc_builtins
+    import test_misc_constant_folding
     import test_misc_copy
     import test_misc_descriptors
     import test_misc_dynamic_sources
@@ -141,6 +143,7 @@ tests = [
     test_misc_shape_env.ShapeEnvRecordingTests,
     test_misc_build_class.BuildClassTests,
     test_misc_builtins.BuiltinTests,
+    test_misc_constant_folding.ConstantFoldingTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
