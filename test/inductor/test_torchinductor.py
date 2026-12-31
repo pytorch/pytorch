@@ -3839,6 +3839,7 @@ class CommonTemplate:
             ),
         )
 
+    @skip_if_mps  # MPS does not support float64.
     def test_clamp_tensor_bound_rounds_to_result_dtype(self):
         # TensorIterator converts a float64 bound to the float16 result dtype once;
         # going through float32 first rounds this bound down to 1.0 instead.
