@@ -37,6 +37,11 @@ class PointwiseSubgraphLowering(torch.fx.Interpreter):
     graph_outputs: list[ir.IRNode] | None
     root_graph: GraphLowering
     _current_op: TargetType | None
+    # The fx node currently being lowered in this subgraph. Lowerings read
+    # V.graph.current_node, so without this the subgraph reads the outer
+    # graph's current node (e.g. the flex_attention node, whose
+    # meta["val"] is a tuple of outputs).
+    current_node: torch.fx.Node | None
     # For backwards of buffer_grads with scatters we allow mutations
     allowed_mutations: OrderedSet[OpOverload] | None
     additional_lowerings: LoweringDict | None
@@ -56,11 +61,20 @@ class PointwiseSubgraphLowering(torch.fx.Interpreter):
         self.allowed_mutations = allowed_mutations
         self.additional_lowerings = additional_lowerings
         self._current_op = None
+        self.current_node = root_graph_lowering.current_node
 
         # Seeded from the root graph so we don't inline buffers it mutated
         self.mutated_buffers = OrderedSet(root_graph_lowering.mutated_buffers)
         # Used to track buffers created during lowering
         self.buffers = []
+
+    def run_node(self, n: torch.fx.Node) -> Any:
+        previous = self.current_node
+        self.current_node = n
+        try:
+            return super().run_node(n)
+        finally:
+            self.current_node = previous
 
     @contextmanager
     def _op_context(self, op: TargetType) -> Generator[None, None, None]:
