@@ -41,7 +41,7 @@ import unittest
 import warnings
 import weakref
 from collections.abc import Generator, Sized
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from os.path import dirname, join
 from typing import (
@@ -146,6 +146,7 @@ if TYPE_CHECKING:
 
     from torch._dynamo.package import CompilePackage
     from torch._dynamo.repro.after_dynamo import WrapBackendDebug
+    from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
     from torch.export._trace import _DynamicShapesInput
     from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.fx.node import Target
@@ -2257,6 +2258,19 @@ class ExportResult(NamedTuple):
     # destructuring so it is BC-breaking
 
 
+@dataclass
+class _ExportCapture:
+    """What export's backend, its guard hook and the function its backend returns record while Dynamo traces and runs f."""
+
+    graph: torch.fx.GraphModule | None = None
+    out_guards: _guards.GuardsSet | None = None
+    fake_mode: FakeTensorMode | CppFakeTensorMode | None = None
+    example_inputs: list[Any] = field(default_factory=list)
+    # The arguments of the call of the compiled graph, and its result on fake tensors.
+    graph_captured_input: tuple[Any, ...] | None = None
+    graph_captured_result: tuple[torch.Tensor, ...] | None = None
+
+
 def export(
     f: Callable[..., Any],
     *extra_args: Any,
@@ -2393,47 +2407,36 @@ def export(
         f = innermost_fn(f)
         call_to_inspect = f.forward if isinstance(f, torch.nn.Module) else f
         original_signature = inspect.signature(call_to_inspect)  # type: ignore[arg-type]
-        graph = None
-        out_guards = None
-        graph_captured_input = None
-        graph_captured_result: tuple[torch.Tensor, ...] | None = None
-        fake_mode = None
+        capture = _ExportCapture()
         result_traced = None
 
         def guard_export_print(guards: _guards.GuardsSet) -> None:
-            nonlocal out_guards
-            if out_guards is not None:
+            if capture.out_guards is not None:
                 raise AssertionError(
                     "whole graph export entails exactly one guard export"
                 )
-            out_guards = guards
-
-        example_inputs: list[Any] = []
+            capture.out_guards = guards
 
         def dynamo_normalization_capturing_compiler(
             gm: torch.fx.GraphModule, inner_example_inputs: list[Any]
         ) -> Callable[..., Any]:
-            nonlocal graph
-            if graph is not None:
+            if capture.graph is not None:
                 raise AssertionError(
                     "Tried to emit a second graph during export. Tracing through 'f' must produce a single graph."
                 )
-            graph = gm
+            capture.graph = gm
 
-            nonlocal fake_mode, example_inputs
             # NB: do NOT pass inner_example_inputs here, we are detecting the
             # Dynamo allocated fake mode, which should be DISTINCT from a
             # potential outer ambient fake mode which the user provided.
             # example_inputs is always the user specified inputs, so they
             # would have the wrong fake mode attached to them
-            fake_mode = _guards.detect_fake_mode()
-            example_inputs = inner_example_inputs
+            capture.fake_mode = _guards.detect_fake_mode()
+            capture.example_inputs = inner_example_inputs
 
             def result_capturing_wrapper(*graph_inputs: Any) -> Any:
-                nonlocal graph_captured_result
-                nonlocal graph_captured_input
-
-                graph_captured_input = graph_inputs
+                capture.graph_captured_input = graph_inputs
+                graph = capture.graph
                 if graph is None:
                     raise AssertionError(
                         "graph must not be None in result_capturing_wrapper"
@@ -2442,7 +2445,9 @@ def export(
                 named_parameters = dict(graph.named_parameters(remove_duplicate=False))
                 named_buffers = dict(graph.named_buffers(remove_duplicate=False))
 
-                ambient_fake_mode = _guards.detect_fake_mode(graph_inputs) or fake_mode
+                ambient_fake_mode = (
+                    _guards.detect_fake_mode(graph_inputs) or capture.fake_mode
+                )
 
                 # We reran fake tensor propagation, but we didn't do
                 # anything with the resulting unbacked SymInts.  Drop them
@@ -2505,13 +2510,13 @@ def export(
                     fake_graph_inputs = pytree.tree_map_with_path(
                         fakify_with_ambient, graph_inputs
                     )
-                    graph_captured_result = torch.func.functional_call(
+                    capture.graph_captured_result = torch.func.functional_call(
                         graph,
                         fake_params_buffers,  # type: ignore[arg-type]
                         fake_graph_inputs,  # type: ignore[arg-type]
                     )
 
-                return graph_captured_result
+                return capture.graph_captured_result
 
             return result_capturing_wrapper
 
@@ -2556,6 +2561,12 @@ def export(
             except ConstraintViolationError as e:
                 constraint_violation_error = e
         remove_from_cache(f)
+        graph = capture.graph
+        out_guards = capture.out_guards
+        fake_mode = capture.fake_mode
+        example_inputs = capture.example_inputs
+        graph_captured_input = capture.graph_captured_input
+        graph_captured_result = capture.graph_captured_result
 
         if (
             not disable_constraint_solver
