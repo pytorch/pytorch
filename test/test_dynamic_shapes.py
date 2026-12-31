@@ -82,6 +82,7 @@ from torch.utils._sympy.functions import (
     CleanDiv,
     FloatTrueDiv,
     FloorDiv,
+    IntTrueDiv,
     IsNonOverlappingAndDenseIndicator,
     Max,
     Min,
@@ -89,6 +90,7 @@ from torch.utils._sympy.functions import (
     OpaqueUnaryFn_sqrt,
     PythonMod,
     ToFloat,
+    TruncToInt,
 )
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.singleton_int import SingletonInt
@@ -722,6 +724,50 @@ class TestPySymInt(TestCase):
         r = math.trunc(a1 / 1)
         self.assertIsInstance(r, torch.SymInt, msg=type(r))
         self.assertEqual(r.node.expr, a1.node.expr)
+
+    def test_trunc_int_div_negative_dividend(self):
+        # https://github.com/pytorch/pytorch/issues/211242
+        shape_env = ShapeEnv()
+        s0 = create_symint(shape_env, 5).node.expr
+        s1 = create_symint(shape_env, 3).node.expr
+        # Nonnegative quotients still simplify to FloorDiv.
+        self.assertEqual(
+            shape_env.simplify(TruncToInt(IntTrueDiv(s0, 2))),
+            FloorDiv(s0, 2),
+        )
+        self.assertEqual(
+            shape_env.simplify(TruncToInt(IntTrueDiv(-s0, -2))),
+            FloorDiv(-s0, -2),
+        )
+        # Zero-lower-bound unbacked divisors also simplify (0 is invalid).
+        u0 = shape_env.create_unbacked_symint().node.expr
+        u1 = shape_env.create_unbacked_symint().node.expr
+        shape_env.var_to_range[u0] = ValueRanges(0, int_oo)
+        shape_env.var_to_range[u1] = ValueRanges(0, int_oo)
+        self.assertEqual(
+            shape_env.simplify(TruncToInt(IntTrueDiv(u0, u1))),
+            FloorDiv(u0, u1),
+        )
+        # Signed / negative quotients must not be rewritten to FloorDiv.
+        signed_expr = TruncToInt(IntTrueDiv(s0 - s1, 2))
+        self.assertEqual(shape_env.simplify(signed_expr), signed_expr)
+        neg_expr = TruncToInt(IntTrueDiv(s0, -2))
+        self.assertEqual(shape_env.simplify(neg_expr), neg_expr)
+
+        def f(x, y):
+            d = x.shape[0] - y.shape[0]
+            return x.sum() + 1 if int(d / 2) == d // 2 else x.sum() - 1
+
+        cnt = CompileCounter()
+        compiled = torch.compile(f, backend=cnt, dynamic=True)
+        self.assertEqual(
+            compiled(torch.zeros(6), torch.zeros(4)),
+            f(torch.zeros(6), torch.zeros(4)),
+        )
+        # d = -3: int(-3 / 2) == -1, while -3 // 2 == -2
+        pair = (torch.zeros(2), torch.zeros(5))
+        self.assertEqual(compiled(*pair), f(*pair))
+        self.assertEqual(cnt.frame_count, 2)
 
     def test_sym_ceil(self):
         shape_env = ShapeEnv()

@@ -7131,8 +7131,14 @@ class ShapeEnv:
                     base, divisor = atom.args[0].args
                     if Mod(base, divisor) == 0:
                         trunc_replacements[atom] = CleanDiv(base, divisor)
-                    else:
-                        # TruncToInt(IntTrueDiv(a,b)) == FloorDiv(a, b)
+                    elif (
+                        definitely_le(S.Zero, divisor) and definitely_le(S.Zero, base)
+                    ) or (
+                        definitely_le(divisor, S.Zero) and definitely_le(base, S.Zero)
+                    ):
+                        # Truncation toward zero and floor division agree on
+                        # nonnegative quotients (may still differ when |a| or
+                        # |b| >= 2**53; see #211242).
                         trunc_replacements[atom] = FloorDiv(base, divisor)
             if trunc_replacements:
                 expr = expr.xreplace(trunc_replacements)
