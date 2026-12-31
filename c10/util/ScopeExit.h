@@ -30,6 +30,7 @@ class scope_exit {
     Engaged = false;
   }
 
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~scope_exit() {
     if (Engaged) {
       ExitFunction();

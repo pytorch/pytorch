@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 import collections
 import importlib
+import inspect
 import os
 import sys
 import types
@@ -9,6 +10,7 @@ from contextlib import contextmanager
 
 import torch
 import torch._dynamo
+import torch._dynamo.testing
 import torch._inductor.test_case
 from torch._dynamo.aot_compile import ModelInput
 from torch._dynamo.guards import CheckFunctionManager
@@ -77,6 +79,28 @@ def install_guard_manager_testing_hook(hook_fn):
         yield
     finally:
         torch._dynamo.guards.guard_manager_testing_hook_fn = old_value
+
+
+def make_test(fn=None, expected_frame_count=1):
+    if fn is None:
+        return lambda fn: make_test(fn, expected_frame_count=expected_frame_count)
+
+    nargs = len(inspect.signature(fn).parameters)
+
+    def test_fn(self):
+        return torch._dynamo.testing.standard_test(
+            self,
+            fn=fn,
+            nargs=nargs,
+            expected_frame_count=expected_frame_count,
+        )
+
+    return test_fn
+
+
+class WithIndex:
+    def __index__(self):
+        return 5
 
 
 class BottomlessReduce:

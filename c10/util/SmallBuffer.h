@@ -30,7 +30,7 @@ class SmallBuffer {
     if (size > N) {
       data_ = new T[size];
     } else {
-      data_ = &storage_[0];
+      data_ = storage_.data();
     }
   }
 
@@ -45,7 +45,7 @@ class SmallBuffer {
       rhs.data_ = nullptr;
     } else {
       storage_ = std::move(rhs.storage_);
-      data_ = &storage_[0];
+      data_ = storage_.data();
     }
   }
 
