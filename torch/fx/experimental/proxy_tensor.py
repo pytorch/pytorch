@@ -3520,6 +3520,77 @@ class _MakefxTracer:
         # args_pytree_spec wraps (args, {}); unflatten and take the args.
         return pytree.tree_unflatten(fake_leaves, args_pytree_spec)[0]  # type: ignore[return-value]
 
+    def _enter_tracing_contexts(
+        self, stack: ExitStack, args: tuple[object, ...]
+    ) -> None:
+        # We disable the autocast cache as the autocast cache causes type conversions on parameters to
+        # check a cache, which introduces untracked tensors into the graph
+        #
+        # We also disable tracing by any other tensor proxy-based tracers except the current. The
+        # purpose of `make_fx` is to produce graphmodules as a side effect; its internal execution is
+        # thus irrelevant to any external functional trace.
+        proxy_mode: ProxyTorchDispatchMode = typing.cast(
+            ProxyTorchDispatchMode, self.proxy_mode
+        )
+        if self.tracing_mode == "cuda_graph":
+            stack.enter_context(
+                _capture_cuda_graph(
+                    args, allow_missing_kernels=self.allow_missing_kernels
+                )
+            )
+        if self.fake_tensor_mode:
+            stack.enter_context(self.fake_tensor_mode)
+        stack.enter_context(self.python_dispatcher_mode)
+        stack.enter_context(self.proxy_function_mode)
+        stack.enter_context(self.torch_fn_metadata_mode)
+        stack.enter_context(proxy_mode)
+        if isinstance(self.proxy_function_mode, PreDispatchTorchFunctionMode):
+            # Restore the autocast state the trace started with, also after
+            # an error. A Dynamo graph has no finally block, so an error can
+            # leave a replayed autocast open, and the state it saved is stale
+            # once a torch.autocast block around it has exited.
+            stack.enter_context(torch.amp.autocast_mode._preserve_autocast_state())
+        stack.enter_context(disable_autocast_cache())
+        stack.enter_context(_set_make_fx_tracer(self))
+
+        # Under compile-on-one-rank, redirect legacy in-place c10d
+        # collectives to functional collectives so the ProcessGroup flows
+        # into the graph as a (serializable) op argument instead of being
+        # baked in as a torchbind constant by the in-place op.
+        if (
+            torch.compiler.config.compile_on_one_rank
+            and torch.distributed.is_available()
+        ):
+            from torch.distributed._functional_collectives import (
+                _LegacyToFunctionalCollectiveMode,
+            )
+
+            stack.enter_context(_LegacyToFunctionalCollectiveMode())
+
+    def _maybe_insert_deferred_runtime_asserts(
+        self, t: GraphModule, args: tuple[object, ...]
+    ) -> None:
+        if (
+            # TODO: consider running this unconditionally so data-dependent ops
+            # (e.g. ``.item()``, ``nonzero``) get runtime asserts in plain
+            # make_fx traces too, not only when an explicit ``dynamic_shapes``
+            # spec or a HOP subgraph is involved.
+            (self.is_hop_subgraph_tracer() or self.dynamic_shapes is not None)
+            and (fake_mode := torch._guards.detect_fake_mode(args))
+            and fake_mode.shape_env is not None
+        ):
+            from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
+
+            if self.dynamic_shapes is not None:
+                # Attach ``unbacked_bindings`` to input placeholders so the
+                # runtime-assert pass can resolve deferred asserts keyed by
+                # spec-introduced unbacked symbols.
+                from torch.export._trace import _add_input_unbacked_bindings
+
+                _add_input_unbacked_bindings(t)
+            insert_deferred_runtime_asserts(t, fake_mode.shape_env, "reenter_make_fx")
+            t.recompile()
+
     def _trace_inner(self, f: Callable[..., Any], *args: object) -> GraphModule:
         # TODO: We need to explicitly import torch._dynamo before calling dispatch_trace,
         # because dispatch_trace will introduce the lazy import of torch._dynamo,
@@ -3540,50 +3611,8 @@ class _MakefxTracer:
             or inspect.unwrap(f).__code__.co_flags & inspect.CO_VARARGS
         ):
             func = fake_signature(f, len(phs))
-        # We disable the autocast cache as the autocast cache causes type conversions on parameters to
-        # check a cache, which introduces untracked tensors into the graph
-        #
-        # We also disable tracing by any other tensor proxy-based tracers except the current. The
-        # purpose of `make_fx` is to produce graphmodules as a side effect; its internal execution is
-        # thus irrelevant to any external functional trace.
-        proxy_mode: ProxyTorchDispatchMode = typing.cast(
-            ProxyTorchDispatchMode, self.proxy_mode
-        )
         with ExitStack() as stack:
-            if self.tracing_mode == "cuda_graph":
-                stack.enter_context(
-                    _capture_cuda_graph(
-                        args, allow_missing_kernels=self.allow_missing_kernels
-                    )
-                )
-            if self.fake_tensor_mode:
-                stack.enter_context(self.fake_tensor_mode)
-            stack.enter_context(self.python_dispatcher_mode)
-            stack.enter_context(self.proxy_function_mode)
-            stack.enter_context(self.torch_fn_metadata_mode)
-            stack.enter_context(proxy_mode)
-            if isinstance(self.proxy_function_mode, PreDispatchTorchFunctionMode):
-                # Restore the autocast state the trace started with, also after
-                # an error. A Dynamo graph has no finally block, so an error can
-                # leave a replayed autocast open, and the state it saved is stale
-                # once a torch.autocast block around it has exited.
-                stack.enter_context(torch.amp.autocast_mode._preserve_autocast_state())
-            stack.enter_context(disable_autocast_cache())
-            stack.enter_context(_set_make_fx_tracer(self))
-
-            # Under compile-on-one-rank, redirect legacy in-place c10d
-            # collectives to functional collectives so the ProcessGroup flows
-            # into the graph as a (serializable) op argument instead of being
-            # baked in as a torchbind constant by the in-place op.
-            if (
-                torch.compiler.config.compile_on_one_rank
-                and torch.distributed.is_available()
-            ):
-                from torch.distributed._functional_collectives import (
-                    _LegacyToFunctionalCollectiveMode,
-                )
-
-                stack.enter_context(_LegacyToFunctionalCollectiveMode())
+            self._enter_tracing_contexts(stack, args)
 
             if self.fx_tracer is None:
                 raise AssertionError("fx_tracer should not be None")
@@ -3609,26 +3638,7 @@ class _MakefxTracer:
                 )
                 raise
 
-        if (
-            # TODO: consider running this unconditionally so data-dependent ops
-            # (e.g. ``.item()``, ``nonzero``) get runtime asserts in plain
-            # make_fx traces too, not only when an explicit ``dynamic_shapes``
-            # spec or a HOP subgraph is involved.
-            (self.is_hop_subgraph_tracer() or self.dynamic_shapes is not None)
-            and (fake_mode := torch._guards.detect_fake_mode(args))
-            and fake_mode.shape_env is not None
-        ):
-            from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
-
-            if self.dynamic_shapes is not None:
-                # Attach ``unbacked_bindings`` to input placeholders so the
-                # runtime-assert pass can resolve deferred asserts keyed by
-                # spec-introduced unbacked symbols.
-                from torch.export._trace import _add_input_unbacked_bindings
-
-                _add_input_unbacked_bindings(t)
-            insert_deferred_runtime_asserts(t, fake_mode.shape_env, "reenter_make_fx")
-            t.recompile()
+        self._maybe_insert_deferred_runtime_asserts(t, args)
         # TODO: kind of a bad way to do it, should maybe figure out a better way
         if self.tracing_mode == "symbolic":
             if self.fake_tensor_mode is None:
