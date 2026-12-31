@@ -1614,7 +1614,7 @@ static void upsample_gen2d_aa_out_cuda_template(
 }
 
 template <typename scalar_t, typename accscalar_t>
-struct BilinearAAAxis {
+struct AAFilterAxis {
   int input_size;
   accscalar_t scale;
   accscalar_t support;
@@ -1623,10 +1623,10 @@ struct BilinearAAAxis {
 };
 
 // Share the forward filter spans and normalized weights across all N*C planes.
-template <typename scalar_t, typename accscalar_t>
-__global__ void bilinear_aa_weights(
-    BilinearAAAxis<scalar_t, accscalar_t> height,
-    BilinearAAAxis<scalar_t, accscalar_t> width) {
+template <typename scalar_t, typename accscalar_t, typename InterpFilter>
+__global__ void aa_weights(
+    AAFilterAxis<scalar_t, accscalar_t> height,
+    AAFilterAxis<scalar_t, accscalar_t> width) {
   auto& [input_size, scale, support, spans, weights] =
       blockIdx.y == 0 ? height : width;
   const int64_t out =
@@ -1644,7 +1644,7 @@ __global__ void bilinear_aa_weights(
   spans[1][out] = start + size;
   upsample_antialias::_compute_weights<scalar_t, accscalar_t>(
       weights[out].data(), scale, weights.size(1),
-      upsample_antialias::BilinearFilterFunctor(), start - center, size);
+      InterpFilter(), start - center, size);
 }
 
 // The half-open spans have monotone endpoints. Search the actual rounded
@@ -1663,7 +1663,7 @@ __device__ int first_aa_output(const int* ends, int count, int input) {
 }
 
 template <typename scalar_t, typename accscalar_t>
-__global__ void upsample_bilinear2d_aa_backward_gather(
+__global__ void upsample_gen2d_aa_backward_gather(
     int64_t numel,
     PackedTensorAccessor64<scalar_t, 4> grad_input,
     PackedTensorAccessor64<const scalar_t, 4> grad_output,
@@ -1694,7 +1694,8 @@ __global__ void upsample_bilinear2d_aa_backward_gather(
   }
 }
 
-static void upsample_bilinear2d_aa_backward_deterministic(
+template <typename InterpFilter>
+static void upsample_gen2d_aa_backward_deterministic(
     const Tensor& grad_input,
     const Tensor& grad_output,
     bool align_corners,
@@ -1712,19 +1713,20 @@ static void upsample_bilinear2d_aa_backward_deterministic(
   const auto stream = at::cuda::getCurrentCUDAStream();
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half, at::ScalarType::BFloat16, grad_output.scalar_type(),
-      "upsample_bilinear2d_aa_backward_gather", [&] {
+      "upsample_gen2d_aa_backward_gather", [&] {
         using accscalar_t = at::acc_type<scalar_t, true>;
         auto axis = [&](int dim, std::optional<double> factor) {
           const int in = c10::checked_convert<int>(grad_input.size(dim), "int");
           const int out = c10::checked_convert<int>(grad_output.size(dim), "int");
           const auto scale = area_pixel_compute_scale<accscalar_t>(
               in, out, align_corners, factor);
-          const auto support = std::max(scale, accscalar_t(1));
+          const auto support =
+              InterpFilter::size * accscalar_t(0.5) * std::max(scale, accscalar_t(1));
           const int pitch = static_cast<int>(
               std::min<double>(in, 2 * std::ceil(support) + 1));
           auto spans = at::empty({2, out}, grad_input.options().dtype(at::kInt));
           auto weights = at::empty({out, pitch}, grad_input.options());
-          BilinearAAAxis<scalar_t, accscalar_t> params{
+          AAFilterAxis<scalar_t, accscalar_t> params{
               in, scale, support, spans.packed_accessor64<int, 2>(),
               weights.packed_accessor64<scalar_t, 2>()};
           return std::make_tuple(spans, weights, params);
@@ -1733,18 +1735,18 @@ static void upsample_bilinear2d_aa_backward_deterministic(
         const auto [xs, wx, width] = axis(3, scales_w);
         const dim3 grid(
             gather_num_blocks(std::max(wy.size(0), wx.size(0)), threads), 2);
-        bilinear_aa_weights<scalar_t, accscalar_t>
+        aa_weights<scalar_t, accscalar_t, InterpFilter>
             <<<grid, threads, 0, stream>>>(height, width);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         const auto numel = grad_input.numel();
-        upsample_bilinear2d_aa_backward_gather<scalar_t, accscalar_t>
+        upsample_gen2d_aa_backward_gather<scalar_t, accscalar_t>
             <<<gather_num_blocks(numel, threads), threads, 0, stream>>>(
                 numel, grad_input.packed_accessor64<scalar_t, 4>(),
                 grad_output.packed_accessor64<const scalar_t, 4>(),
-                ys.packed_accessor64<const int, 2>(),
-                wy.packed_accessor64<const scalar_t, 2>(),
-                xs.packed_accessor64<const int, 2>(),
-                wx.packed_accessor64<const scalar_t, 2>());
+                ys.template packed_accessor64<const int, 2>(),
+                wy.template packed_accessor64<const scalar_t, 2>(),
+                xs.template packed_accessor64<const int, 2>(),
+                wx.template packed_accessor64<const scalar_t, 2>());
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       });
 }
@@ -1778,7 +1780,7 @@ static void upsample_gen2d_aa_backward_out_cuda_template(
   if constexpr (
       std::is_same_v<InterpFilter, upsample_antialias::BilinearFilterFunctor>) {
     if (globalContext().deterministicAlgorithms()) {
-      return upsample_bilinear2d_aa_backward_deterministic(
+      return upsample_gen2d_aa_backward_deterministic<InterpFilter>(
           grad_input, grad_output_, align_corners, scales_h, scales_w);
     }
   }
