@@ -48,8 +48,6 @@ def _codegen_backward_prologue(
     codegen_unwrap_fn: Callable[..., Any] | None,
 ) -> Callable[..., Any]:
     returns_layout = raw_returns_layout(fw_metadata)
-    mutated = returns_layout.mutated_inputs()
-    user_outputs = returns_layout.user_outputs()
     expected_grad_outs = returns_layout.total
     deterministic = fw_metadata.deterministic
     num_backward_tokens = fw_metadata.num_backward_tokens
@@ -60,11 +58,13 @@ def _codegen_backward_prologue(
     )
     input_info = fw_metadata.input_info
 
+    mutated = returns_layout.mutated_inputs()
     inp_surviving: list[int] = []
     for i, info_idx in enumerate(fw_metadata.mutated_inp_runtime_indices):
         if input_info[info_idx].mutates_data and input_info[info_idx].requires_grad:
             inp_surviving.append(mutated.index(i))
 
+    user_outputs = returns_layout.user_outputs()
     out_surviving: list[int] = []
     for i, info in enumerate(fw_metadata.output_info):
         if (

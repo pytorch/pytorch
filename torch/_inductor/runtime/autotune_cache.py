@@ -719,6 +719,8 @@ def _serialize_best_config(
     # Likewise in their cluster shape.
     if (ctas_per_cga := config_ctas_per_cga(config)) is not None:
         data["ctas_per_cga"] = list(ctas_per_cga)
+    if (num_ctas := getattr(config, "num_ctas", 1)) != 1:
+        data["num_ctas"] = num_ctas
     # Save extra_options if present on the config. This allows third-party
     # backends to store custom tuned options alongside the standard config.
     if extra_options := getattr(config, "extra_options", None):
@@ -738,6 +740,7 @@ def _reconstruct_triton_config(
     extra_options: JsonDataTy | None,
     maxnreg: JsonDataTy = None,
     ctas_per_cga: tuple[JsonDataTy, ...] | None = None,
+    num_ctas: JsonDataTy = 1,
 ) -> Config:
     num_warps = best_config.pop("num_warps")
     num_stages = best_config.pop("num_stages")
@@ -749,6 +752,8 @@ def _reconstruct_triton_config(
         config_args["maxnreg"] = maxnreg
     if ctas_per_cga is not None:
         config_args["ctas_per_cga"] = ctas_per_cga
+    if num_ctas != 1:
+        config_args["num_ctas"] = num_ctas
     if HAS_WARP_SPEC:
         config_args.update(
             {
@@ -793,6 +798,7 @@ def _load_cached_autotuning(
     # JSON reads the cluster shape back as a list; config_ctas_per_cga returns a tuple.
     cluster = best_config.pop("ctas_per_cga", None)
     ctas_per_cga = tuple(cluster) if isinstance(cluster, list) else None
+    num_ctas = best_config.pop("num_ctas", 1)
 
     if not found_by_coordesc:
         matching_configs = [
@@ -806,6 +812,7 @@ def _load_cached_autotuning(
             and cfg.num_stages == best_config.get("num_stages")
             and getattr(cfg, "maxnreg", None) == maxnreg
             and config_ctas_per_cga(cfg) == ctas_per_cga
+            and getattr(cfg, "num_ctas", 1) == num_ctas
         ]
         if len(matching_configs) > 1:
             extra_options_key = extra_options_to_hashable(extra_options)
@@ -825,7 +832,7 @@ def _load_cached_autotuning(
     # cached config was found by coordinate descent.
     best_config.pop("found_by_coordesc", None)
     triton_config = _reconstruct_triton_config(
-        best_config, extra_options, maxnreg, ctas_per_cga
+        best_config, extra_options, maxnreg, ctas_per_cga, num_ctas
     )
     if found_by_coordesc:
         # pyrefly: ignore [missing-attribute]

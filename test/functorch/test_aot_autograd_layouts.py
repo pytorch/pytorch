@@ -639,6 +639,9 @@ class TestAOTAutogradLayouts(TestCase):
         self.assertEqual(seen_sub_metas[0].inner_fw_raw_return_counts, (0, 4, 0))
 
     def test_debug_validate_fw_output_descriptors(self):
+        from torch._library.fake_class_registry import FakeScriptObject
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
         meta = _make_meta(
             num_inputs=2,
             num_mutated=1,
@@ -651,6 +654,9 @@ class TestAOTAutogradLayouts(TestCase):
         # 1 token + 1 mutated + 2 outputs + 1 intermediate + 1 rng + 1 vc + 1 no_vc + 1 opaque + 1 sym = 10
         g = fx.Graph()
         xs = [g.placeholder(f"p{i}") for i in range(10)]
+        xs[7].meta["saved_tensor_with_no_vc_check"] = True
+        xs[8].meta["val"] = FakeScriptObject(object(), "dummy_opaque", None)
+        xs[9].meta["val"] = ShapeEnv().create_unbacked_symint()
         out_n = g.output(tuple(xs))
         fw_mod = fx.GraphModule({}, g)
 
@@ -673,47 +679,89 @@ class TestAOTAutogradLayouts(TestCase):
         out_n.meta["desc"] = [None, DummyAOTOutput(0), *valid_descs[2:]]
         _debug_validate_fw_output_descriptors(fw_mod, meta, None)
 
-        # Missing or mismatched-length desc is skipped gracefully
+        # Missing or mismatched-length desc still validates saved node classification
         out_n.meta.pop("desc")
         _debug_validate_fw_output_descriptors(fw_mod, meta, None)
         out_n.meta["desc"] = valid_descs[:-1]
         _debug_validate_fw_output_descriptors(fw_mod, meta, None)
 
-        # Misaligned descriptor raises AssertionError
+        # Misaligned descriptor raises AssertionError naming the segment
         bad_descs = list(valid_descs)
         bad_descs[7] = SavedForBackwardsAOTOutput(
             1
         )  # VC desc inside SAVED_TENSORS_NO_VC
         out_n.meta["desc"] = bad_descs
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(AssertionError, r"FwOut\.SAVED_TENSORS_NO_VC"):
             _debug_validate_fw_output_descriptors(fw_mod, meta, None)
 
+        # Swapping SAVED_OPAQUE and SAVED_SYMINTS is caught even though both use
+        # SavedForBackwardsAOTOutput, and also when desc is absent.
+        out_n.meta["desc"] = valid_descs
+        swapped = list(xs)
+        swapped[8], swapped[9] = swapped[9], swapped[8]
+        out_n.args = (tuple(swapped),)
+        with self.assertRaisesRegex(
+            AssertionError, r"FwOut\.SAVED_SYMINTS.*FwOut\.SAVED_OPAQUE"
+        ):
+            _debug_validate_fw_output_descriptors(fw_mod, meta, None)
+        out_n.meta.pop("desc")
+        with self.assertRaisesRegex(
+            AssertionError, r"FwOut\.SAVED_SYMINTS.*FwOut\.SAVED_OPAQUE"
+        ):
+            _debug_validate_fw_output_descriptors(fw_mod, meta, None)
+
+    @skipIfTorchDynamo(
+        "Invokes aot_function/torch.compile directly on tensor subclasses"
+    )
     def test_debug_assert_end_to_end_training_and_subclass(self):
         with functorch_config.patch(debug_assert=True):
 
-            @torch.compile(backend="aot_eager_decomp_partition")
-            def f(x, y):
+            def f_eager(x, y):
                 x.add_(1)
                 z = (x * y).sin()
                 return z, z.view(-1)
 
-            x = torch.randn(4, 4, requires_grad=True)
-            y = torch.randn(4, 4, requires_grad=True)
+            f = torch.compile(f_eager, backend="aot_eager_decomp_partition")
+            x0 = torch.randn(4, 4)
+            y0 = torch.randn(4, 4)
+
+            x = x0.clone().requires_grad_(True)
+            y = y0.clone().requires_grad_(True)
             x_in = x + 0
             z, zv = f(x_in, y)
             (z.sum() + zv.sum()).backward()
-            self.assertIsNotNone(y.grad)
 
-            @torch.compile(backend="aot_eager")
-            def g(t):
+            xe = x0.clone().requires_grad_(True)
+            ye = y0.clone().requires_grad_(True)
+            xe_in = xe + 0
+            ze, zve = f_eager(xe_in, ye)
+            (ze.sum() + zve.sum()).backward()
+            self.assertEqual(z, ze)
+            self.assertEqual(zv, zve)
+            self.assertEqual(x_in, xe_in)
+            self.assertEqual(x.grad, xe.grad)
+            self.assertEqual(y.grad, ye.grad)
+
+            def g_eager(t):
                 return t * 2 + 1
 
-            a = torch.randn(4, requires_grad=True)
-            b = torch.randn(4, requires_grad=True)
-            tt = TwoTensor(a, b)
+            g = torch.compile(g_eager, backend="aot_eager")
+            a0, b0 = torch.randn(4), torch.randn(4)
+            tt = TwoTensor(
+                a0.clone().requires_grad_(True), b0.clone().requires_grad_(True)
+            )
             out = g(tt)
             out.sum().backward()
+            tte = TwoTensor(
+                a0.clone().requires_grad_(True), b0.clone().requires_grad_(True)
+            )
+            oute = g_eager(tte)
+            oute.sum().backward()
             self.assertIsInstance(tt.grad, TwoTensor)
+            self.assertEqual(out.a, oute.a)
+            self.assertEqual(out.b, oute.b)
+            self.assertEqual(tt.grad.a, tte.grad.a)
+            self.assertEqual(tt.grad.b, tte.grad.b)
 
     @skipIfTorchDynamo(
         "Invokes aot_function/torch.compile directly on tensor subclasses"
@@ -729,45 +777,86 @@ class TestAOTAutogradLayouts(TestCase):
                 x_in.add_(1.0)
                 return x_in, y_in * 2
 
-            b2 = TwoTensor(torch.randn(4, 6), torch.randn(4, 6))
-            x2 = (b2 * 2)[:, :1]
-            y2 = torch.randn(4, 1, requires_grad=True)
+            ba, bb = torch.randn(4, 6), torch.randn(4, 6)
+            y0 = torch.randn(4, 1)
+            x2 = (TwoTensor(ba.clone(), bb.clone()) * 2)[:, :1]
+            y2 = y0.clone().requires_grad_(True)
             out_x, out_y = aot_function(
                 f_xy, fw_compiler=nop, bw_compiler=nop, dynamic=True
             )(x2, y2)
             out_y.sum().backward()
-            self.assertIsInstance(out_x, TwoTensor)
-            self.assertIsNotNone(y2.grad)
 
-            # Nested TwoTensor under dynamic=True: Pass-1 subclass_fw_graph_out_meta
-            # records upper-bound arg_count (25) while Pass-2 inner graph emits 4.
-            t1 = TwoTensor(
-                torch.randn(4, 5, requires_grad=True),
-                torch.randn(4, 5, requires_grad=True),
+            x2e = (TwoTensor(ba.clone(), bb.clone()) * 2)[:, :1]
+            y2e = y0.clone().requires_grad_(True)
+            out_xe, out_ye = f_xy(x2e, y2e)
+            out_ye.sum().backward()
+            self.assertIsInstance(out_x, TwoTensor)
+            self.assertEqual(out_x.a, out_xe.a)
+            self.assertEqual(out_x.b, out_xe.b)
+            self.assertEqual(x2.a, x2e.a)
+            self.assertEqual(x2.b, x2e.b)
+            self.assertEqual(out_y, out_ye)
+            self.assertEqual(y2.grad, y2e.grad)
+
+            # Nested TwoTensor training under dynamic=True validates end-to-end
+            # forward/backward values and grads across all four leaves with debug_assert.
+            a1, b1, a2, b2 = (torch.randn(4, 5) for _ in range(4))
+            nt = TwoTensor(
+                TwoTensor(
+                    a1.clone().requires_grad_(True), b1.clone().requires_grad_(True)
+                ),
+                TwoTensor(
+                    a2.clone().requires_grad_(True), b2.clone().requires_grad_(True)
+                ),
             )
-            t2 = TwoTensor(
-                torch.randn(4, 5, requires_grad=True),
-                torch.randn(4, 5, requires_grad=True),
-            )
-            nt = TwoTensor(t1, t2)
-            out_nt = torch.compile(
-                lambda z: (z * 2).sin(), backend="aot_eager", dynamic=True
-            )(nt)
+            fn_nt = lambda z: (z * 2).sin()  # noqa: E731
+            out_nt = torch.compile(fn_nt, backend="aot_eager", dynamic=True)(nt)
             out_nt.sum().backward()
+            nte = TwoTensor(
+                TwoTensor(
+                    a1.clone().requires_grad_(True), b1.clone().requires_grad_(True)
+                ),
+                TwoTensor(
+                    a2.clone().requires_grad_(True), b2.clone().requires_grad_(True)
+                ),
+            )
+            out_nte = fn_nt(nte)
+            out_nte.sum().backward()
             self.assertIsInstance(out_nt, TwoTensor)
+            for leaf in (
+                lambda t: t.a.a,
+                lambda t: t.a.b,
+                lambda t: t.b.a,
+                lambda t: t.b.b,
+            ):
+                self.assertEqual(leaf(out_nt), leaf(out_nte))
+                self.assertEqual(leaf(nt.grad), leaf(nte.grad))
 
             # Nested TwoTensor inference with out-of-graph mutation under dynamic=True
+            # (aot_function defaults to keep_inference_input_mutations=False).
+            ia1, ib1, ia2, ib2 = (torch.randn(3, 5) for _ in range(4))
             nt_inf = TwoTensor(
-                TwoTensor(torch.randn(3, 5), torch.randn(3, 5)),
-                TwoTensor(torch.randn(3, 5), torch.randn(3, 5)),
+                TwoTensor(ia1.clone(), ib1.clone()),
+                TwoTensor(ia2.clone(), ib2.clone()),
             )
-            out_nt_inf = torch.compile(
-                lambda z: (z.mul_(2), z + 1)[1],
-                backend="aot_eager",
-                dynamic=True,
-                fullgraph=True,
+            fn_inf = lambda z: (z.mul_(2), z + 1)[1]  # noqa: E731
+            out_nt_inf = aot_function(
+                fn_inf, fw_compiler=nop, bw_compiler=nop, dynamic=True
             )(nt_inf)
+            nt_infe = TwoTensor(
+                TwoTensor(ia1.clone(), ib1.clone()),
+                TwoTensor(ia2.clone(), ib2.clone()),
+            )
+            out_nt_infe = fn_inf(nt_infe)
             self.assertIsInstance(out_nt_inf, TwoTensor)
+            for leaf in (
+                lambda t: t.a.a,
+                lambda t: t.a.b,
+                lambda t: t.b.a,
+                lambda t: t.b.b,
+            ):
+                self.assertEqual(leaf(out_nt_inf), leaf(out_nt_infe))
+                self.assertEqual(leaf(nt_inf), leaf(nt_infe))
 
 
 if __name__ == "__main__":

@@ -1782,6 +1782,86 @@ class TestGetInputsAddmmBias(TestCase):
         self.assertEqual(args.extern.input_tensors[0].shape, torch.Size([self.N]))
 
 
+class TestGetInputsGeneratedView(TestCase):
+    """
+    input_gen_fns return the tensor an input holds at runtime. For a view input,
+    layout-preserving choices (CuteDSL here) take that view, while Triton
+    templates take the buffer under it and add the view's offset themselves.
+    """
+
+    def _get_inputs(self, gen_fn):
+        from torch._inductor import ir
+        from torch._inductor.codegen.cutedsl.cutedsl_template import (
+            CuteDSLTemplateCaller,
+        )
+
+        device = torch.device("cpu")
+        dtype = torch.float32
+
+        mock_graph = unittest.mock.MagicMock()
+        mock_graph.sizevars.optimization_hints_with_override = (
+            lambda exprs, hint_override=None: tuple(int(e) for e in exprs)
+        )
+        mock_graph.sizevars.optimization_hint_with_override = (
+            lambda expr, hint_override=None: int(expr)
+        )
+        mock_graph.sizevars.optimization_hint = (
+            lambda expr, fallback=None: int(expr) if expr is not None else fallback
+        )
+        mock_graph.buffer_layout_constraints = {}
+        mock_graph.get_allocation_size = lambda node: node.get_size()
+
+        with V.set_graph_handler(mock_graph):
+            buf = ir.Buffer(
+                name="buf",
+                layout=ir.FixedLayout(
+                    device=device, dtype=dtype, size=[4, 8], stride=[8, 1]
+                ),
+            )
+            # Rows 2-3, every other column.
+            view = ir.ReinterpretView(
+                data=buf,
+                layout=ir.FixedLayout(
+                    device=device, dtype=dtype, size=[2, 4], stride=[8, 2], offset=16
+                ),
+            )
+            choice = unittest.mock.create_autospec(CuteDSLTemplateCaller, instance=True)
+            choice.input_nodes = [view]
+            return select_algorithm.AlgorithmSelectorCache.get_inputs(
+                choices=[choice],
+                input_nodes=[view],
+                layout=ir.FixedLayout(
+                    device=device, dtype=dtype, size=[2, 4], stride=[4, 1]
+                ),
+                input_gen_fns={0: gen_fn},
+            )
+
+    def test_view_over_benchmark_buffer(self):
+        def gen_fn(node):
+            cache = select_algorithm.AlgorithmSelectorCache
+            value = cache.benchmark_example_view(
+                node, cache.benchmark_example_value(node)
+            )
+            value.copy_(torch.arange(8.0).view(2, 4))
+            return value
+
+        args = self._get_inputs(gen_fn)
+        (logical,) = args.extern.input_tensors
+        (buffer,) = args.triton.input_tensors
+        self.assertEqual(logical, torch.arange(8.0).view(2, 4))
+        self.assertEqual(buffer.shape, torch.Size([4, 8]))
+        self.assertEqual(buffer.stride(), (8, 1))
+        self.assertEqual(buffer[2:, ::2], logical)
+
+    def test_fresh_tensor(self):
+        # A generator that allocates its own tensor has no buffer around it;
+        # every choice gets the tensor itself.
+        value = torch.arange(8.0).view(2, 4)
+        args = self._get_inputs(lambda node: value)
+        self.assertIs(args.triton.input_tensors[0], value)
+        self.assertEqual(args.extern.input_tensors[0], value)
+
+
 class TestTemplateRender(TestCase):
     @staticmethod
     def _template_kernel_has_atomic_add(code):
