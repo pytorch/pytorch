@@ -2525,6 +2525,207 @@ class OutputGraph(OutputGraphCommon):
             )
             self.add_output_instructions(random_calls_instructions)
 
+    def _can_use_fast_path(
+        self,
+        tx: "InstructionTranslatorBase",
+        stack_values_flat: list[VariableTracker],
+        root_frame_meta: StackLocalsMetadata,
+    ) -> bool:
+        """
+        Whether the graph outputs can be the stack values directly: a single
+        frame whose stack values are distinct tensors, with nothing else to
+        restore.
+        """
+        return bool(
+            self.root_tx is tx  # single frame
+            and stack_values_flat
+            and all(
+                not isinstance(
+                    v,
+                    (
+                        UnspecializedPythonVariable,
+                        NumpyNdarrayVariable,
+                        TensorWithTFOverrideVariable,
+                    ),
+                )
+                and not (isinstance(v, SymNodeVariable) and v.python_type() is float)
+                for v in stack_values_flat
+            )
+            and all(x.is_tensor() for x in stack_values_flat)
+            and len(set(stack_values_flat)) == len(stack_values_flat)
+            and self.side_effects.is_empty()
+            and not tx.debug_locals
+            and not self.backward_state
+            and not root_frame_meta.stack_null_idxes
+            and not root_frame_meta.locals_null_keys
+        )
+
+    def _codegen_fast_path(
+        self,
+        tx: "InstructionTranslatorBase",
+        stack_values_flat: list[VariableTracker],
+        root: FakeRootModule,
+    ) -> None:
+        # optimization to generate better code in a common case
+
+        # codegen cells
+        # no side effects, so no new cells created - no need to call side_effects.codegen_save_tempvars
+        cell_cg = PyCodegen(self.root_tx)
+        self.codegen_cells(tx, cell_cg)
+        instructions, pycode = self.compile_and_call_fx_graph(
+            tx, list(reversed(stack_values_flat)), root
+        )
+        self.add_output_instructions(
+            [
+                # load in reverse since UNPACK_SEQUENCE will reverse
+                *instructions,
+                *cell_cg.get_instructions(),
+                *create_swap(2),
+                create_instruction("UNPACK_SEQUENCE", arg=len(stack_values_flat)),
+            ],
+            pycode=pycode,
+        )
+        # function output will be moved to the correct places below
+
+    def _codegen_graph_call_and_values(
+        self,
+        tx: "InstructionTranslatorBase",
+        stack_values_flat: list[VariableTracker],
+        root: FakeRootModule,
+        graph_output_var: str,
+        overridden_sources: dict[Source, Source],
+        eager_resume_args: VariableTracker | None,
+    ) -> bool:
+        """
+        Emits the call of the compiled graph and the code that loads all stack
+        and locals values, reading graph outputs from graph_output_var.
+        Returns whether the graph outputs were stored in graph_output_var.
+        """
+        stored_graph_output_var = False
+        # load stack values in a flat manner - we will codegen bytecode to place them correctly
+        # according to our convention above
+        pass1 = PyCodegen(
+            self.root_tx,
+            root,
+            graph_output_var,
+            overridden_sources=overridden_sources,
+            eager_resume_args=eager_resume_args,
+        )
+        self.codegen_suffix(tx, stack_values_flat, pass1, False)
+
+        # Close all generators opened while tracing. Needs to be done after
+        # pass1, as PyCodegen might try to reconstruct the generator, which
+        # sets LocalGeneratorObjectVariable.remaining_items
+        self.close_local_generators(tx)
+
+        # Use `pass1.uses` to selectively cache multi-user variables into a
+        # temporary local source. This (a). speeds up loading VTs with long
+        # chained source, and (b). avoids redundantly saving single-user VT
+        # into a temporary local.
+        tempvars = {}  # type: ignore[var-annotated]
+        for val, count in pass1.uses.items():
+            # If it's already a local source, no need to cache it
+            if count > 1 and not istype(val, (SyntheticLocalSource, LocalSource)):
+                tempvars[val] = None
+        pass2 = PyCodegen(
+            self.root_tx,
+            root,
+            graph_output_var,
+            tempvars=tempvars,
+            overridden_sources=overridden_sources,
+            eager_resume_args=eager_resume_args,
+        )
+        self.codegen_suffix(tx, stack_values_flat, pass2, True)
+
+        self._record_export_output_metadata(stack_values_flat, pass2)
+
+        output = []
+        subgraph_pycode = None
+        if count_calls(self.graph) != 0 or len(pass2.graph_outputs) != 0:
+            instructions, subgraph_pycode = self.compile_and_call_fx_graph(
+                tx, pass2.graph_output_vars(), root
+            )
+            output.extend(instructions)
+
+            if len(pass2.graph_outputs) != 0:
+                output.append(pass2.create_store(graph_output_var))
+                stored_graph_output_var = True
+            else:
+                output.append(create_instruction("POP_TOP"))
+        else:
+            # NB: Important to run compiler collective even when there is
+            # a graph break
+            self.run_compiler_collective()
+        self.add_output_instructions(output, pycode=subgraph_pycode)
+        self.add_output_instructions(
+            pass2.get_instructions(), pycode=pass2.get_pycode()
+        )
+        return stored_graph_output_var
+
+    def _record_export_output_metadata(
+        self, stack_values_flat: list[VariableTracker], pass2: PyCodegen
+    ) -> None:
+        if (
+            torch._dynamo.config.log_graph_in_out_metadata
+            and stack_values_flat
+            and len(stack_values_flat) == 1
+        ):
+            vt = stack_values_flat[0]
+            if (
+                isinstance(vt, torch._dynamo.variables.NamedTupleVariable)
+                and vt.tuple_cls is torch._dynamo.functional_export.ExportTracerOutput
+            ):
+                flat_returns = vt.items[0]
+                out_spec = vt.items[1]
+                if not isinstance(flat_returns, torch._dynamo.variables.ListVariable):
+                    raise AssertionError("flat_returns must be a ListVariable")
+
+                vt_to_graph_out_idx: dict[VariableTracker, int] = {}
+                for value in pass2.graph_outputs.values():
+                    if not isinstance(value, torch._dynamo.codegen.GraphOutputEntry):
+                        raise AssertionError(
+                            f"graph output value must be a GraphOutputEntry, got {type(value)}"
+                        )
+                    variable: VariableTracker = value.variable
+                    vt_to_graph_out_idx[variable] = value.index
+
+                output_return_type = self.export_metadata.output_return_type
+                for idx, vt in enumerate(flat_returns.items):
+                    if vt in vt_to_graph_out_idx:
+                        output_return_type[idx] = OutputReturnInfo(
+                            "graph_out", vt_to_graph_out_idx[vt]
+                        )
+                    elif (
+                        vt.source is not None
+                        and (source := getattr(vt.source, "base", None))  # type: ignore[assignment]
+                        and getattr(source, "is_input", False)
+                    ):
+                        output_return_type[idx] = OutputReturnInfo("input", vt.source)
+                    elif vt.is_python_constant():
+                        output_return_type[idx] = OutputReturnInfo(
+                            "constant", vt.as_python_constant()
+                        )
+                    else:
+                        raise AssertionError(
+                            f"Encountered unrecognized type {vt} at output {idx}"
+                        )
+                try:
+                    self.export_metadata.out_spec = out_spec.as_python_constant()
+                except ClosureConversionError as e:
+                    unimplemented(
+                        gb_type="nested function with non-constructible closure in output",
+                        context=f"as_python_constant for out_spec {out_spec}",
+                        explanation=(
+                            "Cannot return a nested function with closure from a compiled function. "
+                            "Dynamo failed to construct the function defined in the compiled region with closure objects."
+                        ),
+                        hints=[
+                            "Define the function at module scope instead of inside another function ",
+                            "Ensure that all closure variables are constants.",
+                        ],
+                        from_exc=e,
+                    )
+
     def compile_subgraph(
         self,
         tx: "InstructionTranslatorBase",
@@ -2641,28 +2842,8 @@ class OutputGraph(OutputGraphCommon):
         graph_output_var = None
 
         # call compiled fx graph and codegen all values - stack and locals
-        can_use_fast_path = (
-            self.root_tx is tx  # single frame
-            and stack_values_flat
-            and all(
-                not isinstance(
-                    v,
-                    (
-                        UnspecializedPythonVariable,
-                        NumpyNdarrayVariable,
-                        TensorWithTFOverrideVariable,
-                    ),
-                )
-                and not (isinstance(v, SymNodeVariable) and v.python_type() is float)
-                for v in stack_values_flat
-            )
-            and all(x.is_tensor() for x in stack_values_flat)
-            and len(set(stack_values_flat)) == len(stack_values_flat)
-            and self.side_effects.is_empty()
-            and not tx.debug_locals
-            and not self.backward_state
-            and not all_stack_locals_metas[-1].stack_null_idxes
-            and not all_stack_locals_metas[-1].locals_null_keys
+        can_use_fast_path = self._can_use_fast_path(
+            tx, stack_values_flat, all_stack_locals_metas[-1]
         )
 
         # Generators that don't escape the frame must still have their finally
@@ -2672,151 +2853,16 @@ class OutputGraph(OutputGraphCommon):
             can_use_fast_path = self.side_effects.is_empty()
 
         if can_use_fast_path:
-            # optimization to generate better code in a common case
-
-            # codegen cells
-            # no side effects, so no new cells created - no need to call side_effects.codegen_save_tempvars
-            cell_cg = PyCodegen(self.root_tx)
-            self.codegen_cells(tx, cell_cg)
-            instructions, pycode = self.compile_and_call_fx_graph(
-                tx, list(reversed(stack_values_flat)), root
-            )
-            self.add_output_instructions(
-                [
-                    # load in reverse since UNPACK_SEQUENCE will reverse
-                    *instructions,
-                    *cell_cg.get_instructions(),
-                    *create_swap(2),
-                    create_instruction("UNPACK_SEQUENCE", arg=len(stack_values_flat)),
-                ],
-                pycode=pycode,
-            )
-            # function output will be moved to the correct places below
+            self._codegen_fast_path(tx, stack_values_flat, root)
         else:
             graph_output_var = self.new_var("graph_out")
-            # load stack values in a flat manner - we will codegen bytecode to place them correctly
-            # according to our convention above
-            pass1 = PyCodegen(
-                self.root_tx,
+            stored_graph_output_var = self._codegen_graph_call_and_values(
+                tx,
+                stack_values_flat,
                 root,
                 graph_output_var,
-                overridden_sources=overridden_sources,
-                eager_resume_args=eager_resume_args,
-            )
-            self.codegen_suffix(tx, stack_values_flat, pass1, False)
-
-            # Close all generators opened while tracing. Needs to be done after
-            # pass1, as PyCodegen might try to reconstruct the generator, which
-            # sets LocalGeneratorObjectVariable.remaining_items
-            self.close_local_generators(tx)
-
-            # Use `pass1.uses` to selectively cache multi-user variables into a
-            # temporary local source. This (a). speeds up loading VTs with long
-            # chained source, and (b). avoids redundantly saving single-user VT
-            # into a temporary local.
-            tempvars = {}  # type: ignore[var-annotated]
-            for val, count in pass1.uses.items():
-                # If it's already a local source, no need to cache it
-                if count > 1 and not istype(val, (SyntheticLocalSource, LocalSource)):
-                    tempvars[val] = None
-            pass2 = PyCodegen(
-                self.root_tx,
-                root,
-                graph_output_var,
-                tempvars=tempvars,
-                overridden_sources=overridden_sources,
-                eager_resume_args=eager_resume_args,
-            )
-            self.codegen_suffix(tx, stack_values_flat, pass2, True)
-
-            if (
-                torch._dynamo.config.log_graph_in_out_metadata
-                and stack_values_flat
-                and len(stack_values_flat) == 1
-            ):
-                vt = stack_values_flat[0]
-                if (
-                    isinstance(vt, torch._dynamo.variables.NamedTupleVariable)
-                    and vt.tuple_cls
-                    is torch._dynamo.functional_export.ExportTracerOutput
-                ):
-                    flat_returns = vt.items[0]
-                    out_spec = vt.items[1]
-                    if not isinstance(
-                        flat_returns, torch._dynamo.variables.ListVariable
-                    ):
-                        raise AssertionError("flat_returns must be a ListVariable")
-
-                    vt_to_graph_out_idx: dict[VariableTracker, int] = {}
-                    for value in pass2.graph_outputs.values():
-                        if not isinstance(
-                            value, torch._dynamo.codegen.GraphOutputEntry
-                        ):
-                            raise AssertionError(
-                                f"graph output value must be a GraphOutputEntry, got {type(value)}"
-                            )
-                        variable: VariableTracker = value.variable
-                        vt_to_graph_out_idx[variable] = value.index
-
-                    output_return_type = self.export_metadata.output_return_type
-                    for idx, vt in enumerate(flat_returns.items):
-                        if vt in vt_to_graph_out_idx:
-                            output_return_type[idx] = OutputReturnInfo(
-                                "graph_out", vt_to_graph_out_idx[vt]
-                            )
-                        elif (
-                            vt.source is not None
-                            and (source := getattr(vt.source, "base", None))  # type: ignore[assignment]
-                            and getattr(source, "is_input", False)
-                        ):
-                            output_return_type[idx] = OutputReturnInfo(
-                                "input", vt.source
-                            )
-                        elif vt.is_python_constant():
-                            output_return_type[idx] = OutputReturnInfo(
-                                "constant", vt.as_python_constant()
-                            )
-                        else:
-                            raise AssertionError(
-                                f"Encountered unrecognized type {vt} at output {idx}"
-                            )
-                    try:
-                        self.export_metadata.out_spec = out_spec.as_python_constant()
-                    except ClosureConversionError as e:
-                        unimplemented(
-                            gb_type="nested function with non-constructible closure in output",
-                            context=f"as_python_constant for out_spec {out_spec}",
-                            explanation=(
-                                "Cannot return a nested function with closure from a compiled function. "
-                                "Dynamo failed to construct the function defined in the compiled region with closure objects."
-                            ),
-                            hints=[
-                                "Define the function at module scope instead of inside another function ",
-                                "Ensure that all closure variables are constants.",
-                            ],
-                            from_exc=e,
-                        )
-
-            output = []
-            subgraph_pycode = None
-            if count_calls(self.graph) != 0 or len(pass2.graph_outputs) != 0:
-                instructions, subgraph_pycode = self.compile_and_call_fx_graph(
-                    tx, pass2.graph_output_vars(), root
-                )
-                output.extend(instructions)
-
-                if len(pass2.graph_outputs) != 0:
-                    output.append(pass2.create_store(graph_output_var))
-                    stored_graph_output_var = True
-                else:
-                    output.append(create_instruction("POP_TOP"))
-            else:
-                # NB: Important to run compiler collective even when there is
-                # a graph break
-                self.run_compiler_collective()
-            self.add_output_instructions(output, pycode=subgraph_pycode)
-            self.add_output_instructions(
-                pass2.get_instructions(), pycode=pass2.get_pycode()
+                overridden_sources,
+                eager_resume_args,
             )
 
         # store all stack and locals for each frame
