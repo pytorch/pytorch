@@ -83,7 +83,7 @@ T env_to_value(std::string_view env_key, const T& default_value) {
     return default_value; // Environment variable not set, return default
   }
 
-  std::string value = trim_whitespace(std::string(env_value));
+  std::string value = trim_whitespace(env_value);
 
   // If the trimmed value is empty, return the default
   if (value.empty()) {

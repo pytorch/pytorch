@@ -2698,7 +2698,7 @@ void PerfettoTraceLogger::emitResourceSlice(
 // pairs so the writer can drop the `architecture` field rather than
 // guess.
 //
-// Covers Maxwell (5.x) through Rubin (10.7). Pre-Maxwell
+// Covers Maxwell (5.x) through Rubin (10.7) and Blackwell (12.x). Pre-Maxwell
 // architectures (Fermi 2.x, Kepler 3.x — there is no 4.x) are
 // excluded intentionally; CUDA 11+ dropped support for those, and
 // no current device producing kineto traces falls in that range.
@@ -2718,6 +2718,9 @@ const char* nvidiaArchitectureForComputeCapability(int major, int minor) {
       return "Hopper";
     case 10:
       return minor >= 7 ? "Rubin" : "Blackwell";
+    case 11:
+    case 12:
+      return "Blackwell";
     default:
       return "";
   }
