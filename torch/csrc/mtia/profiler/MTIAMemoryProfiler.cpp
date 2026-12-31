@@ -13,7 +13,6 @@ void MTIAMemoryProfiler::start() {
 
 void MTIAMemoryProfiler::export_memory_history(const std::string& path) {
   at::detail::getMTIAHooks().memorySnapshot(path);
-  return;
 }
 
 void MTIAMemoryProfiler::stop() {
