@@ -3779,6 +3779,144 @@ class OutputGraph(OutputGraphCommon):
             self.tracing_context.fake_mode = backend_fake_mode
         return old_fake_mode
 
+    def _wrap_for_torch_function_state(self, compiled_fn: CompiledFn) -> CompiledFn:
+        # Clear the compile-time mode stack while running the graph so its
+        # effects are not applied twice. Keep mode dispatch enabled because
+        # the backend may install its own modes while the graph runs.
+        if self.torch_function_mode_stack:
+            mode_compiled_fn = compiled_fn
+
+            def _clear_modes_wrapper(*args, **kwargs):
+                with temporarily_clear_torch_function_mode_stack():
+                    return mode_compiled_fn(*args, **kwargs)
+
+            compiled_fn = _clear_modes_wrapper
+
+        if self.torch_function_subclass_inlined:
+            # Subclass inputs would otherwise re-trigger the override that
+            # the graph already handles.
+            subclass_compiled_fn = compiled_fn
+
+            def _tf_subclass_disabled_wrapper(*args, **kwargs):
+                with torch._C.DisableTorchFunctionSubclass():
+                    return subclass_compiled_fn(*args, **kwargs)
+
+            compiled_fn = _tf_subclass_disabled_wrapper
+        return compiled_fn
+
+    def _make_specialized_dispatch(
+        self,
+        gm: fx.GraphModule,
+        compiled_fn: CompiledFn,
+        specializations: OrderedSet[Specialization],
+    ) -> Callable[..., Any]:
+        """
+        Returns a function that calls a graph compiled for the first
+        specialization whose check passes on the arguments, compiling it on
+        first use, and compiled_fn if none passes.
+        """
+        specialization_guards = []
+        specialization_cache: dict[Specialization, Callable[[Any], Any]] = {}
+        sources = [a.source for a in self.graphargs]
+        for specialization in specializations:
+            source_index = sources.index(specialization.source)
+            check_fn_source = inspect.getsource(specialization.check_fn).strip()
+            # Required because the LABDA_GUARD API requires a root guard manager
+            unused_root_guard_manager = RootGuardManager()
+            check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]  # noqa: LAMBDA_GUARD
+                unused_root_guard_manager,
+                specialization.check_fn,
+                [check_fn_source],
+                None,  # user_stack
+            )
+
+            log.debug(
+                "Compiling backend specialized graph with specialization=%s",
+                check_fn_source,
+            )
+
+            specialization_guards.append(
+                (
+                    functools.partial(
+                        lambda idx, args, check_fn=check_fn: check_fn(args[idx]),
+                        source_index,
+                    ),
+                    specialization,
+                )
+            )
+
+        @torch._dynamo.disable(reason="do not trace Dynamo-compiled graph")  # type: ignore[misc]
+        def specialized_dispatch(*args: Any, **kwargs: Any) -> Any:
+            for check_fn, specialization in specialization_guards:
+                if check_fn(args):
+                    if specialization in specialization_cache:
+                        return specialization_cache[specialization](*args, **kwargs)
+
+                    with self.shape_env.patch_source_specialization(
+                        specialization.source, specialization.check_fn
+                    ):
+                        # Modify gm so AOTAutogradCache key changes per specialization
+                        gm.meta["specialization"] = specialization
+                        example_inputs: list[Tensor] = list(args)
+                        with tracing(self.tracing_context):
+                            specialization_cache[specialization] = (
+                                self.call_user_compiler(gm, example_inputs)
+                            )
+
+                    return specialization_cache[specialization](*args, **kwargs)
+            return compiled_fn(*args, **kwargs)
+
+        return specialized_dispatch
+
+    def _codegen_call_compiled_graph(
+        self, name: str
+    ) -> tuple[list[Instruction], list[str] | None]:
+        """
+        Generates the code that calls the compiled graph installed as the
+        global name. It first stores the user objects the graph reads, if
+        there are any, and records the source of each graph input in
+        export_metadata.
+        """
+        if self.root_tx is None:
+            raise AssertionError("root_tx must not be None")
+        cg = PyCodegen(self.root_tx)
+
+        if self.user_objects.needs_pre_graph_store():
+            # NB: This is where we store possible user objects before running the graph
+            # index_to_user_object_weakref is the function used in the graph to translate
+            # the dynamo-generated index into the actual object passed to the compiled function.
+            # We generate bytecode to store all user objects at the proper index in the below
+            # call.
+            cg.add_push_null(
+                lambda: cg.load_import_from(
+                    torch._dynamo.graph_bytecode_inputs.__name__,
+                    "store_user_object_weakrefs",
+                )
+            )
+
+            tmp_vars = []
+            for constructor in self.user_objects.bytecode_constructors:
+                constructor(cg)
+                var_name = (
+                    self.new_var()
+                )  # keep alive any user objects for the rest of the frame
+                # TODO: we could omit this for objects we create but shouldn't be too much overhead for now
+                cg.store(var_name)
+                tmp_vars.append(var_name)
+
+            for var_name in tmp_vars:
+                cg.append_output(cg.create_load(var_name))
+
+            cg.call_function(len(tmp_vars), False)
+            cg.pop_top()
+
+        for idx, arg in enumerate(self.graphargs):
+            self.export_metadata.graph_input_idx_to_local_source[idx] = arg.source
+
+        cg.make_call_generated_code(name)
+
+        return cg.get_instructions(), cg.get_pycode()
+
     def compile_and_call_fx_graph(
         self,
         tx: "InstructionTranslatorBase",
@@ -3890,29 +4028,7 @@ class OutputGraph(OutputGraphCommon):
             if self.package is not None:
                 self.package.add_backend_id(name, compiled_fn)
 
-            # Clear the compile-time mode stack while running the graph so its
-            # effects are not applied twice. Keep mode dispatch enabled because
-            # the backend may install its own modes while the graph runs.
-            if self.torch_function_mode_stack:
-                mode_compiled_fn = compiled_fn
-
-                def _clear_modes_wrapper(*args, **kwargs):
-                    with temporarily_clear_torch_function_mode_stack():
-                        return mode_compiled_fn(*args, **kwargs)
-
-                compiled_fn = _clear_modes_wrapper
-
-            if self.torch_function_subclass_inlined:
-                # Subclass inputs would otherwise re-trigger the override that
-                # the graph already handles.
-                subclass_compiled_fn = compiled_fn
-
-                def _tf_subclass_disabled_wrapper(*args, **kwargs):
-                    with torch._C.DisableTorchFunctionSubclass():
-                        return subclass_compiled_fn(*args, **kwargs)
-
-                compiled_fn = _tf_subclass_disabled_wrapper
-
+            compiled_fn = self._wrap_for_torch_function_state(compiled_fn)
             compiled_fn = _disable_compiled_graph(
                 compiled_fn, reason="do not trace Dynamo-compiled graph"
             )
@@ -3921,106 +4037,13 @@ class OutputGraph(OutputGraphCommon):
             if old_fake_mode.shape_env is None:
                 raise AssertionError("old_fake_mode.shape_env must not be None")
             if specializations := old_fake_mode.shape_env.specializations:
-                specialization_guards = []
-                specialization_cache: dict[Specialization, Callable[[Any], Any]] = {}
-                sources = [a.source for a in self.graphargs]
-                for specialization in specializations:
-                    source_index = sources.index(specialization.source)
-                    check_fn_source = inspect.getsource(specialization.check_fn).strip()
-                    # Required because the LABDA_GUARD API requires a root guard manager
-                    unused_root_guard_manager = RootGuardManager()
-                    check_fn = guards.LAMBDA_GUARD(  # type: ignore[attr-defined]  # noqa: LAMBDA_GUARD
-                        unused_root_guard_manager,
-                        specialization.check_fn,
-                        [check_fn_source],
-                        None,  # user_stack
-                    )
-
-                    log.debug(
-                        "Compiling backend specialized graph with specialization=%s",
-                        check_fn_source,
-                    )
-
-                    specialization_guards.append(
-                        (
-                            functools.partial(
-                                lambda idx, args, check_fn=check_fn: check_fn(
-                                    args[idx]
-                                ),
-                                source_index,
-                            ),
-                            specialization,
-                        )
-                    )
-
-                @torch._dynamo.disable(reason="do not trace Dynamo-compiled graph")  # type: ignore[misc]
-                def specialized_dispatch(*args: Any, **kwargs: Any) -> Any:
-                    for check_fn, specialization in specialization_guards:
-                        if check_fn(args):
-                            if specialization in specialization_cache:
-                                return specialization_cache[specialization](
-                                    *args, **kwargs
-                                )
-
-                            with self.shape_env.patch_source_specialization(
-                                specialization.source, specialization.check_fn
-                            ):
-                                # Modify gm so AOTAutogradCache key changes per specialization
-                                gm.meta["specialization"] = specialization
-                                example_inputs: list[Tensor] = list(args)
-                                with tracing(self.tracing_context):
-                                    specialization_cache[specialization] = (
-                                        self.call_user_compiler(gm, example_inputs)
-                                    )
-
-                            return specialization_cache[specialization](*args, **kwargs)
-                    return compiled_fn(*args, **kwargs)
-
-                # This is safe because we pre-process name to be unique
-                self.install_global_unsafe(name, specialized_dispatch)
-            else:
-                # This is safe because we pre-process name to be unique
-                self.install_global_unsafe(name, compiled_fn)
-
-            if self.root_tx is None:
-                raise AssertionError("root_tx must not be None")
-            cg = PyCodegen(self.root_tx)
-
-            if self.user_objects.needs_pre_graph_store():
-                # NB: This is where we store possible user objects before running the graph
-                # index_to_user_object_weakref is the function used in the graph to translate
-                # the dynamo-generated index into the actual object passed to the compiled function.
-                # We generate bytecode to store all user objects at the proper index in the below
-                # call.
-                cg.add_push_null(
-                    lambda: cg.load_import_from(
-                        torch._dynamo.graph_bytecode_inputs.__name__,
-                        "store_user_object_weakrefs",
-                    )
+                compiled_fn = self._make_specialized_dispatch(
+                    gm, compiled_fn, specializations
                 )
+            # This is safe because we pre-process name to be unique
+            self.install_global_unsafe(name, compiled_fn)
 
-                tmp_vars = []
-                for constructor in self.user_objects.bytecode_constructors:
-                    constructor(cg)
-                    var_name = (
-                        self.new_var()
-                    )  # keep alive any user objects for the rest of the frame
-                    # TODO: we could omit this for objects we create but shouldn't be too much overhead for now
-                    cg.store(var_name)
-                    tmp_vars.append(var_name)
-
-                for var_name in tmp_vars:
-                    cg.append_output(cg.create_load(var_name))
-
-                cg.call_function(len(tmp_vars), False)
-                cg.pop_top()
-
-            for idx, arg in enumerate(self.graphargs):
-                self.export_metadata.graph_input_idx_to_local_source[idx] = arg.source
-
-            cg.make_call_generated_code(name)
-
-            return cg.get_instructions(), cg.get_pycode()
+            return self._codegen_call_compiled_graph(name)
 
     @property
     def placeholders(self) -> list[fx.Node]:
