@@ -24,6 +24,7 @@ from torch.testing._internal.common_distributed import (
     at_least_x_gpu,
     DynamoDistributedMultiProcTestCase,
     requires_accelerator_dist_backend,
+    skip_if_lt_x_gpu,
 )
 from torch.utils import _pytree as pytree
 
@@ -1407,6 +1408,8 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             )
 
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    # A fake process group repeats the local graph hash for every rank.
+    @skip_if_lt_x_gpu(2)
     @torch._inductor.config.patch(
         {
             **get_bucket_patches(),
@@ -1433,7 +1436,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             self.rank,
             self.world_size,
             self.backend(device_type),
-            fake_pg=not at_least_x_gpu(2),
             rdvz_file=self.file_name,
         ):
             world_size = self.world_size
