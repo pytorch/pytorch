@@ -492,7 +492,6 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
         kwargs: "dict[str, VariableTracker]",
     ) -> "VariableTracker":
         from . import (
-            CUDAMemPoolContextVariable,
             DisabledSavedTensorsHooksVariable,
             DualLevelContextManager,
             FSDPParamGroupUseTrainingStateVariable,
@@ -502,67 +501,16 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             GradModeVariable,
             InferenceModeVariable,
             JvpIncrementNestingCtxManagerVariable,
-            SDPAKernelVariable,
             SetFwdGradEnabledContextManager,
-            StreamVariable,
             VmapIncrementNestingCtxManagerVariable,
         )
 
         if self.value is torch.no_grad:
-            if len(args) == 1 and isinstance(
-                args[0], variables.functions.BaseUserFunctionVariable
-            ):
-                ctx = GradModeVariable.create(tx, False)
-                return ctx.call_function(tx, args, kwargs)
-            else:
-                return GradModeVariable.create(tx, False)
+            return self._call_grad_mode(tx, False, args, kwargs)
         elif self.value is torch.cuda.use_mem_pool:
-            no_grow = kwargs.pop("no_grow", None)
-            if no_grow is not None and not (
-                no_grow.is_python_constant() and no_grow.as_python_constant() is False
-            ):
-                unimplemented(
-                    gb_type="torch.cuda.use_mem_pool with no_grow",
-                    context=f"no_grow={no_grow}",
-                    explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
-                    hints=["Enter the context outside the compiled region."],
-                )
-            unexpected_kwargs = [k for k in kwargs if k not in ("pool", "device")]
-            if unexpected_kwargs:
-                raise_type_error(
-                    tx,
-                    "use_mem_pool() got an unexpected keyword argument "
-                    f"'{unexpected_kwargs[0]}'",
-                )
-            if args and "pool" in kwargs:
-                raise_type_error(
-                    tx, "use_mem_pool() got multiple values for argument 'pool'"
-                )
-            if len(args) > 1 and "device" in kwargs:
-                raise_type_error(
-                    tx, "use_mem_pool() got multiple values for argument 'device'"
-                )
-            if len(args) > 2:
-                raise_type_error(
-                    tx,
-                    "use_mem_pool() takes from 1 to 2 positional arguments "
-                    f"but {len(args)} were given",
-                )
-            if not args and "pool" not in kwargs:
-                raise_type_error(
-                    tx,
-                    "use_mem_pool() missing 1 required positional argument: 'pool'",
-                )
-            mempool = args[0] if args else kwargs["pool"]
-            device = args[1] if len(args) > 1 else kwargs.get("device")
-            return CUDAMemPoolContextVariable.create(tx, mempool, device)
+            return self._call_use_mem_pool(tx, args, kwargs)
         elif self.value is torch.enable_grad:
-            if len(args) == 1 and isinstance(
-                args[0], variables.functions.BaseUserFunctionVariable
-            ):
-                ctx = GradModeVariable.create(tx, True)
-                return ctx.call_function(tx, args, kwargs)
-            return GradModeVariable.create(tx, True)
+            return self._call_grad_mode(tx, True, args, kwargs)
         elif self.value is torch.set_grad_enabled and len(args) == 1:
             return GradModeVariable.create(
                 tx, args[0].as_python_constant(), initialized=True
@@ -582,60 +530,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             torch.fx.traceback.annotate,
             torch.fx.traceback.annotate.__wrapped__,  # type: ignore[attr-defined]
         ):
-            if len(args) > 1:
-                raise AssertionError(
-                    f"torch.fx.traceback.annotate expects at most 1 arg, got {len(args)}"
-                )
-            if len(kwargs) != 0:
-                raise AssertionError(
-                    f"torch.fx.traceback.annotate expects no kwargs, got {len(kwargs)}"
-                )
-
-            def annotation_constant(value: VariableTracker) -> Any:
-                value = value.realize()
-                if isinstance(value, variables.SymNodeVariable):
-                    if value.python_type() is not float:
-                        unimplemented(
-                            gb_type="dynamic value in torch.fx.traceback.annotate",
-                            context=str(value),
-                            explanation="Annotation values are stored as constants in the graph. "
-                            "Dynamic floats are specialized, but other dynamic values are not, "
-                            "since specializing them (e.g. a tensor size) can cause a recompile "
-                            "for every distinct value.",
-                            hints=[
-                                "Compute the annotation value from configuration rather than from tensors or sizes.",
-                            ],
-                        )
-                    # e.g. per-layer float settings sharing one forward
-                    value = specialize_symnode(value)
-                return value.as_python_constant()
-
-            annotation = args[0].realize()
-            if isinstance(annotation, variables.UserDefinedDictVariable):
-                unimplemented(
-                    gb_type="dict subclass in torch.fx.traceback.annotate",
-                    context=str(annotation),
-                    explanation="Dynamo reads annotation entries directly, which would bypass "
-                    "overridden mapping methods (e.g. __getitem__) on a dict subclass.",
-                    hints=[
-                        "Pass a plain dict to torch.fx.traceback.annotate.",
-                    ],
-                )
-            if isinstance(annotation, variables.ConstDictVariable):
-                if annotation.source and not is_constant_source(annotation.source):
-                    if not isinstance(
-                        annotation,
-                        (variables.OrderedDictVariable, variables.DunderDictVariable),
-                    ):
-                        tx.output.guard_on_key_order.add(annotation.source)
-                    annotation.install_dict_keys_match_guard()
-                annotation_dict = {
-                    k.vt.as_python_constant(): annotation_constant(v)
-                    for k, v in annotation.items.items()
-                }
-            else:
-                annotation_dict = annotation.as_python_constant()
-            return FxTracebackAnnotateVariable.create(annotation_dict)
+            return self._call_fx_traceback_annotate(tx, args, kwargs)
         elif self.value in (
             torch.fx.traceback._dynamo_annotate,
             torch.fx.traceback._dynamo_annotate.__wrapped__,  # type: ignore[attr-defined]
@@ -649,32 +544,9 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             torch.fx.traceback._dynamo_region_activation_memory_budget,
             torch.fx.traceback._dynamo_region_activation_memory_budget.__wrapped__,  # type: ignore[attr-defined]
         ):
-            if len(args) != 1 or kwargs:
-                raise AssertionError(
-                    "_dynamo_region_activation_memory_budget expects "
-                    "one positional argument"
-                )
-            budget = guard_if_dyn(args[0])
-            if type(budget) is not float:
-                raise AssertionError(
-                    f"expected a float budget, got {type(budget).__name__}"
-                )
-            return FxTracebackAnnotateVariable.create(
-                {torch.fx.traceback.MEMORY_BUDGET_ANNOTATION_KEY: budget}
-            )
+            return self._call_region_activation_memory_budget(args, kwargs)
         elif inspect.isclass(self.value) and issubclass(self.value, torch.Stream):
-            from torch._dynamo.variables.builder import wrap_fx_proxy_cls
-
-            return wrap_fx_proxy_cls(
-                StreamVariable,
-                tx,
-                tx.output.create_proxy(
-                    "call_function",
-                    self.value,
-                    (),
-                    {},
-                ),
-            )
+            return self._call_stream_class(tx)
         elif self.value in (
             torch.amp.autocast_mode.autocast,
             torch.cuda.amp.autocast,
@@ -771,19 +643,197 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                 tx, args[0], args[1].as_python_constant()
             )
         elif self.value is torch.nn.attention.sdpa_kernel.__wrapped__:  # type: ignore[attr-defined]
-            name_to_arg_map = bind_args_cached(
-                self,
-                self.value,
-                tx,
-                self.source,
-                args,
-                kwargs,
-            )
-            backends = name_to_arg_map["backends"].as_python_constant()
-            set_priority = name_to_arg_map["set_priority"].as_python_constant()
-            return SDPAKernelVariable.create(tx, backends, set_priority)
+            return self._call_sdpa_kernel(tx, args, kwargs)
 
         return super().call_function(tx, args, kwargs)
+
+    @staticmethod
+    def _call_grad_mode(
+        tx: "InstructionTranslatorBase",
+        enabled: bool,
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+    ) -> VariableTracker:
+        """torch.no_grad and torch.enable_grad, as a context manager or as a
+        decorator of a function"""
+        from . import GradModeVariable
+
+        if len(args) == 1 and isinstance(
+            args[0], variables.functions.BaseUserFunctionVariable
+        ):
+            ctx = GradModeVariable.create(tx, enabled)
+            return ctx.call_function(tx, args, kwargs)
+        return GradModeVariable.create(tx, enabled)
+
+    @staticmethod
+    def _call_use_mem_pool(
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+    ) -> VariableTracker:
+        from . import CUDAMemPoolContextVariable
+
+        no_grow = kwargs.pop("no_grow", None)
+        if no_grow is not None and not (
+            no_grow.is_python_constant() and no_grow.as_python_constant() is False
+        ):
+            unimplemented(
+                gb_type="torch.cuda.use_mem_pool with no_grow",
+                context=f"no_grow={no_grow}",
+                explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+                hints=["Enter the context outside the compiled region."],
+            )
+        unexpected_kwargs = [k for k in kwargs if k not in ("pool", "device")]
+        if unexpected_kwargs:
+            raise_type_error(
+                tx,
+                "use_mem_pool() got an unexpected keyword argument "
+                f"'{unexpected_kwargs[0]}'",
+            )
+        if args and "pool" in kwargs:
+            raise_type_error(
+                tx, "use_mem_pool() got multiple values for argument 'pool'"
+            )
+        if len(args) > 1 and "device" in kwargs:
+            raise_type_error(
+                tx, "use_mem_pool() got multiple values for argument 'device'"
+            )
+        if len(args) > 2:
+            raise_type_error(
+                tx,
+                "use_mem_pool() takes from 1 to 2 positional arguments "
+                f"but {len(args)} were given",
+            )
+        if not args and "pool" not in kwargs:
+            raise_type_error(
+                tx,
+                "use_mem_pool() missing 1 required positional argument: 'pool'",
+            )
+        mempool = args[0] if args else kwargs["pool"]
+        device = args[1] if len(args) > 1 else kwargs.get("device")
+        return CUDAMemPoolContextVariable.create(tx, mempool, device)
+
+    @staticmethod
+    def _annotation_constant(value: VariableTracker) -> Any:
+        value = value.realize()
+        if isinstance(value, variables.SymNodeVariable):
+            if value.python_type() is not float:
+                unimplemented(
+                    gb_type="dynamic value in torch.fx.traceback.annotate",
+                    context=str(value),
+                    explanation="Annotation values are stored as constants in the graph. "
+                    "Dynamic floats are specialized, but other dynamic values are not, "
+                    "since specializing them (e.g. a tensor size) can cause a recompile "
+                    "for every distinct value.",
+                    hints=[
+                        "Compute the annotation value from configuration rather than from tensors or sizes.",
+                    ],
+                )
+            # e.g. per-layer float settings sharing one forward
+            value = specialize_symnode(value)
+        return value.as_python_constant()
+
+    @classmethod
+    def _call_fx_traceback_annotate(
+        cls,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+    ) -> VariableTracker:
+        from . import FxTracebackAnnotateVariable
+
+        if len(args) > 1:
+            raise AssertionError(
+                f"torch.fx.traceback.annotate expects at most 1 arg, got {len(args)}"
+            )
+        if len(kwargs) != 0:
+            raise AssertionError(
+                f"torch.fx.traceback.annotate expects no kwargs, got {len(kwargs)}"
+            )
+
+        annotation = args[0].realize()
+        if isinstance(annotation, variables.UserDefinedDictVariable):
+            unimplemented(
+                gb_type="dict subclass in torch.fx.traceback.annotate",
+                context=str(annotation),
+                explanation="Dynamo reads annotation entries directly, which would bypass "
+                "overridden mapping methods (e.g. __getitem__) on a dict subclass.",
+                hints=[
+                    "Pass a plain dict to torch.fx.traceback.annotate.",
+                ],
+            )
+        if isinstance(annotation, variables.ConstDictVariable):
+            if annotation.source and not is_constant_source(annotation.source):
+                if not isinstance(
+                    annotation,
+                    (variables.OrderedDictVariable, variables.DunderDictVariable),
+                ):
+                    tx.output.guard_on_key_order.add(annotation.source)
+                annotation.install_dict_keys_match_guard()
+            annotation_dict = {
+                k.vt.as_python_constant(): cls._annotation_constant(v)
+                for k, v in annotation.items.items()
+            }
+        else:
+            annotation_dict = annotation.as_python_constant()
+        return FxTracebackAnnotateVariable.create(annotation_dict)
+
+    @staticmethod
+    def _call_region_activation_memory_budget(
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+    ) -> VariableTracker:
+        from . import FxTracebackAnnotateVariable
+
+        if len(args) != 1 or kwargs:
+            raise AssertionError(
+                "_dynamo_region_activation_memory_budget expects "
+                "one positional argument"
+            )
+        budget = guard_if_dyn(args[0])
+        if type(budget) is not float:
+            raise AssertionError(
+                f"expected a float budget, got {type(budget).__name__}"
+            )
+        return FxTracebackAnnotateVariable.create(
+            {torch.fx.traceback.MEMORY_BUDGET_ANNOTATION_KEY: budget}
+        )
+
+    def _call_stream_class(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        from torch._dynamo.variables.builder import wrap_fx_proxy_cls
+
+        from . import StreamVariable
+
+        return wrap_fx_proxy_cls(
+            StreamVariable,
+            tx,
+            tx.output.create_proxy(
+                "call_function",
+                self.value,
+                (),
+                {},
+            ),
+        )
+
+    def _call_sdpa_kernel(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+    ) -> VariableTracker:
+        from . import SDPAKernelVariable
+
+        name_to_arg_map = bind_args_cached(
+            self,
+            self.value,
+            tx,
+            self.source,
+            args,
+            kwargs,
+        )
+        backends = name_to_arg_map["backends"].as_python_constant()
+        set_priority = name_to_arg_map["set_priority"].as_python_constant()
+        return SDPAKernelVariable.create(tx, backends, set_priority)
 
 
 class AllowInGraphKind(enum.Enum):
@@ -1743,6 +1793,13 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         if data.source:
             return cls._nn_param_via_prefix_insert(tx, data, requires_grad)
 
+        cls._check_nn_param_ctor_supported(data)
+        return cls._nn_param_via_tracable_create_parameter(tx, data, requires_grad)
+
+    @staticmethod
+    def _check_nn_param_ctor_supported(data: Any) -> None:
+        """Graph breaks if torch.nn.Parameter(data) cannot be traced into the
+        graph for a `data` without a source"""
         if config.graph_break_on_nn_param_ctor:
             # Need user to manually move since we cannot
             unimplemented(
@@ -1781,6 +1838,13 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                 ],
             )
 
+    @staticmethod
+    def _nn_param_via_tracable_create_parameter(
+        tx: "InstructionTranslatorBase", data: Any, requires_grad: bool
+    ) -> VariableTracker:
+        # Alternate version if data has no .source: a placeholder parameter
+        # without storage becomes a graph input, and tracable_create_parameter
+        # sets it to data inside the graph
         try:
             shape = tuple(data.tp_getattro_impl(tx, "shape").as_python_constant())
             dtype = data.tp_getattro_impl(tx, "dtype").as_python_constant()
