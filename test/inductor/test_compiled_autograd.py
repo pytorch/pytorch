@@ -5796,6 +5796,7 @@ test_higher_order_ops_grad = load_test_module("dynamo/test_higher_order_ops_grad
 test_higher_order_ops_jacobian = load_test_module(
     "dynamo/test_higher_order_ops_jacobian"
 )
+test_higher_order_ops_jvp_vjp = load_test_module("dynamo/test_higher_order_ops_jvp_vjp")
 
 # grad_dtype is not supported in compile (every eager test here is already
 # skipIfTorchDynamo). Most of them also report the dtype they observed by
@@ -5824,6 +5825,9 @@ FuncTorchGradTestsWithCompiledAutograd = wrap_test_class(
 )
 FuncTorchJacobianTestsWithCompiledAutograd = wrap_test_class(
     test_higher_order_ops_jacobian.FuncTorchJacobianTests
+)
+FuncTorchJvpVjpTestsWithCompiledAutograd = wrap_test_class(
+    test_higher_order_ops_jvp_vjp.FuncTorchJvpVjpTests
 )
 ActivationCheckpointingTestsWithCompiledAutograd = wrap_test_class(
     test_higher_order_ops.ActivationCheckpointingTests
