@@ -2726,6 +2726,138 @@ class OutputGraph(OutputGraphCommon):
                         from_exc=e,
                     )
 
+    def _codegen_frame_value_lists(
+        self,
+        stack_values_flat: list[VariableTracker],
+        all_stack_locals_metas: list[StackLocalsMetadata],
+    ) -> None:
+        """
+        Emits the code that packs the stack and locals values loaded by
+        compile_subgraph into one list per frame, leaving the stack of the
+        current frame on top. Adds the unmodified locals of the root frame to
+        the locals_names of its metadata.
+        """
+        # store all stack and locals for each frame
+        # current state of the stack:
+        # all cells,
+        # *(frame N stack), *(frame N locals),
+        # ...,
+        # *(frame 1 stack), *(frame 1 locals)
+
+        self.add_output_instructions(
+            [
+                create_instruction(
+                    "BUILD_LIST",
+                    arg=len(stack_values_flat) - all_stack_locals_metas[0].num_stack,
+                ),
+            ]
+        )
+
+        # current state of the stack:
+        # all cells,
+        # *(frame N stack), [
+        #     *(frame N locals),
+        #     *(frame N-1 stack), *(frame N-1 locals),
+        #     ...
+        #     *(frame 1 stack), *(frame 1 locals),
+        # ]
+        # iterate current frame (N) to root frame (1)
+        # sliding window over frame stack/locals
+        start_idx = 0
+        end_idx = 0
+        for i, meta in enumerate(all_stack_locals_metas):
+            # do not pack frame N's stack into the value list
+            n_vals = len(meta.locals_names)
+            if i != 0:
+                n_vals += meta.num_stack
+            if n_vals == 0:
+                self.add_output_instructions(
+                    [
+                        create_instruction("BUILD_LIST", arg=0),
+                        *create_swap(2),
+                    ]
+                )
+                # [], stack_values_flat
+            else:
+                end_idx += n_vals
+                self.add_output_instructions(
+                    [
+                        create_dup_top(),
+                        *create_binary_slice(start_idx, end_idx),
+                        *create_swap(2),
+                    ]
+                )
+                start_idx += n_vals
+                # stack_values_flat[x:y], stack_values_flat
+
+            # add root frame's unmodified locals here
+            if i == len(all_stack_locals_metas) - 1:
+                root_cg = PyCodegen(self.root_tx)
+                unmodified_locals_names: dict[str, int] = {}
+                for k, v in self.root_tx.symbolic_locals.items():
+                    if isinstance(v.source, LocalSource) and v.source.local_name == k:
+                        root_cg.append_output(root_cg.create_load(k))
+                        unmodified_locals_names[k] = len(meta.locals_names) + len(
+                            unmodified_locals_names
+                        )
+                self.add_output_instructions(
+                    root_cg.get_instructions()
+                    + [
+                        create_instruction(
+                            "BUILD_LIST", arg=len(unmodified_locals_names)
+                        ),
+                        # arg=2 because we already swapped the locals list back
+                        create_instruction("LIST_EXTEND", arg=2),
+                    ]
+                )
+                meta.locals_names.update(unmodified_locals_names)
+
+            # *(frame N stack), metas[0] stack + locals, ..., metas[i] stack + locals, stack_values_flat
+
+        # current state of the stack:
+        # all cells,
+        # *(frame N stack),
+        # frame N locals,
+        # frame N-1 stack, frame N-1 locals,
+        # ...
+        # frame 1 stack, frame 1 locals,
+        # stack_values_flat
+        #
+
+        self.add_output_instructions(
+            [
+                create_instruction("POP_TOP"),
+                create_instruction("BUILD_LIST", arg=len(all_stack_locals_metas)),
+                *create_rot_n(all_stack_locals_metas[0].num_stack + 1),
+            ]
+        )
+
+        # final state of the stack before running the unsupported bytecode:
+        # all cells,
+        # [
+        #   [frame N locals],
+        #   [frame N-1 stack + locals],
+        #   ...,
+        #   [frame 1 stack + locals],
+        # ], *(frame N stack)
+
+    def _check_side_effect_replay_policy(self) -> None:
+        if torch._dynamo.config.side_effect_replay_policy in ["warn", "error"]:
+            side_effect_refs = self.get_replayed_side_effect_source_refs(
+                populate_export_metadata=True
+            )
+            if side_effect_refs:
+                if torch._dynamo.config.side_effect_replay_policy == "warn":
+                    warnings.warn(
+                        f"While compiling, we found certain side effects happened in the model.forward. "
+                        f"Here are the list of potential sources you can double check: {side_effect_refs}"
+                    )
+                else:
+                    raise RuntimeError(
+                        f"While compiling, we found certain side effects happened in the model.forward. "
+                        f"Here are the list of potential sources you can double check: {side_effect_refs}"
+                    )
+
     def compile_subgraph(
         self,
         tx: "InstructionTranslatorBase",
@@ -2865,130 +2997,14 @@ class OutputGraph(OutputGraphCommon):
                 eager_resume_args,
             )
 
-        # store all stack and locals for each frame
-        # current state of the stack:
-        # all cells,
-        # *(frame N stack), *(frame N locals),
-        # ...,
-        # *(frame 1 stack), *(frame 1 locals)
-
-        self.add_output_instructions(
-            [
-                create_instruction(
-                    "BUILD_LIST",
-                    arg=len(stack_values_flat) - all_stack_locals_metas[0].num_stack,
-                ),
-            ]
-        )
-
-        # current state of the stack:
-        # all cells,
-        # *(frame N stack), [
-        #     *(frame N locals),
-        #     *(frame N-1 stack), *(frame N-1 locals),
-        #     ...
-        #     *(frame 1 stack), *(frame 1 locals),
-        # ]
-        # iterate current frame (N) to root frame (1)
-        # sliding window over frame stack/locals
-        start_idx = 0
-        end_idx = 0
-        for i, meta in enumerate(all_stack_locals_metas):
-            # do not pack frame N's stack into the value list
-            n_vals = len(meta.locals_names)
-            if i != 0:
-                n_vals += meta.num_stack
-            if n_vals == 0:
-                self.add_output_instructions(
-                    [
-                        create_instruction("BUILD_LIST", arg=0),
-                        *create_swap(2),
-                    ]
-                )
-                # [], stack_values_flat
-            else:
-                end_idx += n_vals
-                self.add_output_instructions(
-                    [
-                        create_dup_top(),
-                        *create_binary_slice(start_idx, end_idx),
-                        *create_swap(2),
-                    ]
-                )
-                start_idx += n_vals
-                # stack_values_flat[x:y], stack_values_flat
-
-            # add root frame's unmodified locals here
-            if i == len(all_stack_locals_metas) - 1:
-                root_cg = PyCodegen(self.root_tx)
-                unmodified_locals_names: dict[str, int] = {}
-                for k, v in self.root_tx.symbolic_locals.items():
-                    if isinstance(v.source, LocalSource) and v.source.local_name == k:
-                        root_cg.append_output(root_cg.create_load(k))
-                        unmodified_locals_names[k] = len(meta.locals_names) + len(
-                            unmodified_locals_names
-                        )
-                self.add_output_instructions(
-                    root_cg.get_instructions()
-                    + [
-                        create_instruction(
-                            "BUILD_LIST", arg=len(unmodified_locals_names)
-                        ),
-                        # arg=2 because we already swapped the locals list back
-                        create_instruction("LIST_EXTEND", arg=2),
-                    ]
-                )
-                meta.locals_names.update(unmodified_locals_names)
-
-            # *(frame N stack), metas[0] stack + locals, ..., metas[i] stack + locals, stack_values_flat
-
-        # current state of the stack:
-        # all cells,
-        # *(frame N stack),
-        # frame N locals,
-        # frame N-1 stack, frame N-1 locals,
-        # ...
-        # frame 1 stack, frame 1 locals,
-        # stack_values_flat
-        #
-
-        self.add_output_instructions(
-            [
-                create_instruction("POP_TOP"),
-                create_instruction("BUILD_LIST", arg=len(all_stack_locals_metas)),
-                *create_rot_n(all_stack_locals_metas[0].num_stack + 1),
-            ]
-        )
-
-        # final state of the stack before running the unsupported bytecode:
-        # all cells,
-        # [
-        #   [frame N locals],
-        #   [frame N-1 stack + locals],
-        #   ...,
-        #   [frame 1 stack + locals],
-        # ], *(frame N stack)
+        self._codegen_frame_value_lists(stack_values_flat, all_stack_locals_metas)
 
         if graph_output_var and stored_graph_output_var:
             self.add_output_instructions(
                 [create_instruction("DELETE_FAST", argval=graph_output_var)]
             )
 
-        if torch._dynamo.config.side_effect_replay_policy in ["warn", "error"]:
-            side_effect_refs = self.get_replayed_side_effect_source_refs(
-                populate_export_metadata=True
-            )
-            if side_effect_refs:
-                if torch._dynamo.config.side_effect_replay_policy == "warn":
-                    warnings.warn(
-                        f"While compiling, we found certain side effects happened in the model.forward. "
-                        f"Here are the list of potential sources you can double check: {side_effect_refs}"
-                    )
-                else:
-                    raise RuntimeError(
-                        f"While compiling, we found certain side effects happened in the model.forward. "
-                        f"Here are the list of potential sources you can double check: {side_effect_refs}"
-                    )
+        self._check_side_effect_replay_policy()
 
         # close_local_generators and generator reconstruction during
         # codegen_suffix trace generator finally bytecode after the
