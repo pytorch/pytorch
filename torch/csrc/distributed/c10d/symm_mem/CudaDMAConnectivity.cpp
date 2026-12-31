@@ -130,7 +130,7 @@ struct RegisterDetector {
   }
 };
 
-static RegisterDetector register_detector_;
+RegisterDetector register_detector_;
 
 } // namespace
 #endif
