@@ -768,10 +768,10 @@ def reinplace_inplaceable_ops_core(
             # Key a copy by its producer only for the destination's own result.
             if src.target is operator.getitem:
                 producer, index = src.args
-                # Foreach copy-backs are matched at the foreach rewrite
-                # site instead: an earlier reinplacement can redirect the
-                # foreach inputs after this scan, so a key recorded here
-                # would name the getitem, not the foreach node.
+                # Foreach copy-backs are not keyed by producer here. They
+                # are matched at the foreach rewrite site against the
+                # current inputs, since an earlier reinplacement can
+                # redirect those inputs after this scan.
                 if (
                     is_user_kernel_functional_hop(producer.target)
                     and producer.kwargs["kwargs"][index] is dst
@@ -1657,14 +1657,17 @@ def reinplace_inplaceable_ops_core(
                     can_rewire_results = False
                     break
 
-            # Match each copy-back at the rewrite site: an earlier
-            # reinplacement may have redirected this node's inputs to the
-            # graph inputs after copy-backs were first recorded, so a
-            # recorded key would name the copy's getitem source rather
-            # than this node. A copy only counts when its source is this
+            if not can_rewire_results:
+                continue
+
+            # Match each copy-back at the rewrite site against the
+            # current inputs: an earlier reinplacement may have
+            # redirected them to the graph inputs after copy-backs were
+            # first recorded. A copy only counts when its source is this
             # node's result for the same list position as its
             # destination, so a copy of another input's updated value
-            # stays.
+            # stays. can_rewire_results already checked that every
+            # getitem user of this node has an in-range index.
             foreach_copybacks = OrderedSet[torch.fx.Node]()
             for arg in mutated_args:
                 candidates = [
@@ -1674,10 +1677,6 @@ def reinplace_inplaceable_ops_core(
                     and isinstance(copy_node.args[1], torch.fx.Node)
                     and copy_node.args[1].target is operator.getitem
                     and copy_node.args[1].args[0] is node
-                    and isinstance(copy_node.args[1].args[1], int)
-                    and -len(mutated_args)
-                    <= copy_node.args[1].args[1]
-                    < len(mutated_args)
                     and mutated_args[copy_node.args[1].args[1]] is arg
                 ]
                 if not candidates:
@@ -1686,9 +1685,7 @@ def reinplace_inplaceable_ops_core(
             if len(foreach_copybacks) != len(mutated_args):
                 continue
 
-            if can_rewire_results and can_inplace(
-                node, mutated_args, foreach_copybacks
-            ):
+            if can_inplace(node, mutated_args, foreach_copybacks):
                 for copy_node in foreach_copybacks:
                     replacements[copy_node] = copy_node.args[0]
                 replacements.update(result_replacements)
