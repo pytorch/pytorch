@@ -848,6 +848,24 @@ class TestBenchmarkUtils(TestCase):
             Total: 236089""",
         )
 
+    def test_measurement_env(self):
+        default = benchmark_utils.Timer("pass").timeit(1)
+        named = benchmark_utils.Timer("pass", env="reference").timeit(1)
+        self.assertEqual(default.env, "Unspecified env")
+        self.assertEqual(named.env, "reference")
+
+    def test_compare_mixed_envs(self):
+        default = benchmark_utils.Timer(
+            "pass", label="test", description="timing"
+        ).timeit(1)
+        named = benchmark_utils.Timer(
+            "pass", label="test", description="timing", env="reference"
+        ).timeit(1)
+        for results in ([default, named], [named, default]):
+            table = str(benchmark_utils.Compare(results))
+            self.assertIn("(Unspecified env)", table)
+            self.assertIn("(reference)", table)
+
     def test_compare(self):
         # Simulate several approaches.
         costs = (
