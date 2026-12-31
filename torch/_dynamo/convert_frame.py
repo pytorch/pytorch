@@ -171,6 +171,7 @@ if typing.TYPE_CHECKING:
     from torch.utils.weak import WeakIdKeyDictionary
 
     from .backends.registry import CompilerFn
+    from .output_graph import OutputGraph
     from .package import CompilePackage
     from .repro.after_dynamo import WrapBackendDebug
     from .types import BytecodeHook, CacheEntry, DynamoFrameType
@@ -1817,6 +1818,117 @@ def _compile_inner(
     return wrap_guarded_code(guarded_code), tracer_output
 
 
+@dataclass
+class _CompileFailure:
+    """What the compile metrics report about the exception that failed a
+    `_compile` call; all None if it did not fail."""
+
+    fail_type: str | None = None
+    fail_reason: str | None = None
+    exception_stack_trace: list[str] | None = None
+    fail_user_frame_filename: str | None = None
+    fail_user_frame_lineno: int | None = None
+
+
+def _record_compile_failure(
+    failure: _CompileFailure,
+    e: Exception,
+    code: CodeType,
+    frame: DynamoFrameType | None,
+    export: bool,
+    compile_id: CompileId,
+) -> None:
+    # NB: e's msg is mutated here to add user stack, but we DON'T want
+    # that stack in the Scuba logged fail_reason. So we grab the fail
+    # info here and add it to the metrics in _frame_compile_metrics.
+    failure.fail_type = type(e).__qualname__
+    failure.fail_reason = str(e)
+    failure.exception_stack_trace = [traceback.format_exc()]
+    exception_handler(e, code, frame, export=export)
+    # NB: this is the post-mutation exception
+    torch._logging.trace_structured(
+        "artifact",
+        metadata_fn=lambda: {
+            "name": "dynamo_error",
+            "encoding": "string",
+        },
+        payload_fn=lambda: traceback.format_exc(),
+    )
+    failure.fail_user_frame_filename, failure.fail_user_frame_lineno = (
+        exc.get_exc_message(e, compile_id)
+    )
+
+
+def _frame_compile_metrics(
+    code: CodeType,
+    cache_size: CacheSizeRelevantForFrame,
+    output: OutputGraph | None,
+    failure: _CompileFailure,
+    restart_reasons: set[str],
+    dynamo_time_before_restart: float,
+    start_time_ns: int,
+    has_guarded_code: bool,
+    stack_trace: list[str],
+) -> dict[str, object]:
+    # Runs in the finally of _compile: a bug here suppresses writing to the
+    # dynamo_compile table, and we will not have telemetry.
+    from .utils import curr_frame
+
+    frame_key = str(curr_frame)
+    if failure.fail_reason is None and output is not None:
+        guard_count = len(output.guards)
+        shape_env_guard_count = len(output.shape_env.guards)
+        graph_op_count = output.count_calls()
+        graph_node_count = len(output.graph.nodes)
+        graph_node_shapes = output.get_graph_sizes_structured()
+        graph_input_count = len(output.placeholders)
+        non_compliant_ops = {op.__qualname__ for op in output.non_compliant_ops}
+        compliant_custom_ops = {op.__qualname__ for op in output.compliant_custom_ops}
+        torch._dynamo.utils.ReinplaceCounters.log()
+    else:
+        guard_count = None
+        shape_env_guard_count = None
+        graph_op_count = None
+        graph_node_count = None
+        # pyrefly: ignore [implicit-any]
+        graph_node_shapes = {}
+        graph_input_count = None
+        non_compliant_ops = set({})
+        compliant_custom_ops = set({})
+        restart_reasons = set()
+        # If compilation failed, the entire time is wasted
+        dynamo_time_before_restart = (time.perf_counter_ns() - start_time_ns) / 1e9
+
+    return {
+        "frame_key": frame_key,
+        "co_name": code.co_name,
+        "co_filename": code.co_filename,
+        "co_firstlineno": code.co_firstlineno,
+        "cache_size": cache_size.num_cache_entries_with_same_id_matched_objs,
+        "accumulated_cache_size": cache_size.num_cache_entries,
+        "guard_count": guard_count,
+        "shape_env_guard_count": shape_env_guard_count,
+        "graph_op_count": graph_op_count,
+        "graph_node_count": graph_node_count,
+        "graph_input_count": graph_input_count,
+        "fail_type": failure.fail_type,
+        "fail_reason": failure.fail_reason,
+        "fail_user_frame_filename": failure.fail_user_frame_filename,
+        "fail_user_frame_lineno": failure.fail_user_frame_lineno,
+        "non_compliant_ops": non_compliant_ops,
+        "compliant_custom_ops": compliant_custom_ops,
+        "restart_reasons": restart_reasons,
+        "dynamo_time_before_restart_s": dynamo_time_before_restart,
+        "has_guarded_code": has_guarded_code,
+        "specialize_float": config.specialize_float,
+        "is_forward": True,
+        "dynamo_compile_time_before_restart_us": to_int_us(dynamo_time_before_restart),
+        "stack_trace": stack_trace,
+        "graph_node_shapes": str(graph_node_shapes),
+        "exception_stack_trace": failure.exception_stack_trace,
+    }
+
+
 def _compile(
     code: CodeType,
     globals: dict[str, object],
@@ -1935,11 +2047,7 @@ def _compile(
         # torch/_dynamo/convert_frame.py:780 in <lambda>
         stack_trace = log_dynamo_start(code, skip)
         start_time_ns = time.perf_counter_ns()
-        fail_type: str | None = None
-        fail_reason: str | None = None
-        exception_stack_trace: list[str] | None = None
-        fail_user_frame_filename: str | None = None
-        fail_user_frame_lineno: int | None = None
+        failure = _CompileFailure()
         torch._dynamo.utils.ReinplaceCounters.clear()
         guarded_code = None
         tracer_output = None
@@ -1989,25 +2097,7 @@ def _compile(
             clear_compile_context_weakrefs(tracer_output, compiler_fn)
             return guarded_code
         except Exception as e:
-            # NB: e's msg is mutated here to add user stack, but we DON'T want
-            # that stack in the Scuba logged fail_reason. So we grab the fail
-            # info here and add it to the metrics context below.
-            fail_type = type(e).__qualname__
-            fail_reason = str(e)
-            exception_stack_trace = [traceback.format_exc()]
-            exception_handler(e, code, frame, export=export)
-            # NB: this is the post-mutation exception
-            torch._logging.trace_structured(
-                "artifact",
-                metadata_fn=lambda: {
-                    "name": "dynamo_error",
-                    "encoding": "string",
-                },
-                payload_fn=lambda: traceback.format_exc(),
-            )
-            fail_user_frame_filename, fail_user_frame_lineno = exc.get_exc_message(
-                e, compile_id
-            )
+            _record_compile_failure(failure, e, code, frame, export, compile_id)
             error_tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
             tracer_output_for_cleanup = state.tracer_output_for_cleanup
             tracer_output = tracer_output_for_cleanup or error_tracer_output
@@ -2063,67 +2153,17 @@ def _compile(
                     # pyrefly: ignore [implicit-any]
                     tracer.f_locals = {}
 
-            from .utils import curr_frame
-
-            frame_key = str(curr_frame)
-            if fail_reason is None and output is not None:
-                guard_count = len(output.guards)
-                shape_env_guard_count = len(output.shape_env.guards)
-                graph_op_count = output.count_calls()
-                graph_node_count = len(output.graph.nodes)
-                graph_node_shapes = output.get_graph_sizes_structured()
-                graph_input_count = len(output.placeholders)
-                non_compliant_ops = {op.__qualname__ for op in output.non_compliant_ops}
-                compliant_custom_ops = {
-                    op.__qualname__ for op in output.compliant_custom_ops
-                }
-                torch._dynamo.utils.ReinplaceCounters.log()
-            else:
-                guard_count = None
-                shape_env_guard_count = None
-                graph_op_count = None
-                graph_node_count = None
-                # pyrefly: ignore [implicit-any]
-                graph_node_shapes = {}
-                graph_input_count = None
-                non_compliant_ops = set({})
-                compliant_custom_ops = set({})
-                restart_reasons = set()
-                # If compilation failed, the entire time is wasted
-                state.dynamo_time_before_restart = (
-                    time.perf_counter_ns() - start_time_ns
-                ) / 1e9
-
-            metrics = {
-                "frame_key": frame_key,
-                "co_name": code.co_name,
-                "co_filename": code.co_filename,
-                "co_firstlineno": code.co_firstlineno,
-                "cache_size": cache_size.num_cache_entries_with_same_id_matched_objs,
-                "accumulated_cache_size": cache_size.num_cache_entries,
-                "guard_count": guard_count,
-                "shape_env_guard_count": shape_env_guard_count,
-                "graph_op_count": graph_op_count,
-                "graph_node_count": graph_node_count,
-                "graph_input_count": graph_input_count,
-                "fail_type": fail_type,
-                "fail_reason": fail_reason,
-                "fail_user_frame_filename": fail_user_frame_filename,
-                "fail_user_frame_lineno": fail_user_frame_lineno,
-                "non_compliant_ops": non_compliant_ops,
-                "compliant_custom_ops": compliant_custom_ops,
-                "restart_reasons": restart_reasons,
-                "dynamo_time_before_restart_s": state.dynamo_time_before_restart,
-                "has_guarded_code": guarded_code is not None,
-                "specialize_float": config.specialize_float,
-                "is_forward": True,
-                "dynamo_compile_time_before_restart_us": to_int_us(
-                    state.dynamo_time_before_restart
-                ),
-                "stack_trace": stack_trace,
-                "graph_node_shapes": str(graph_node_shapes),
-                "exception_stack_trace": exception_stack_trace,
-            }
+            metrics = _frame_compile_metrics(
+                code,
+                cache_size,
+                output,
+                failure,
+                restart_reasons,
+                state.dynamo_time_before_restart,
+                start_time_ns,
+                guarded_code is not None,
+                stack_trace,
+            )
             # TODO: replace with CompileEventLogger.compilation_metrics
             # There are some columns here not in PT2 Compile Events
             # so we need to slightly change it
