@@ -270,14 +270,20 @@ Tensor _bincount_cuda_template(
     TORCH_CHECK(false, "weights should be 1-d and have the same length as input");
   }
 
-  auto [self_min, self_max] = at::aminmax(self);
+  // Write min, max into one buffer for a single D-to-H transfer
+  auto extrema = at::empty({2}, self.options());
+  auto min_tensor = extrema.select(0, 0);
+  auto max_tensor = extrema.select(0, 1);
+  at::aminmax_out(min_tensor, max_tensor, self);
+  auto extrema_cpu = extrema.cpu();
+
+  const auto* values = extrema_cpu.const_data_ptr<input_t>();
   if constexpr (!std::is_same_v<input_t, uint8_t>) {
-    TORCH_CHECK(*self_min.cpu().const_data_ptr<input_t>() >= 0,
+    TORCH_CHECK(values[0] >= 0,
                 "bincount only supports 1-d non-negative integral inputs.");
   }
 
-  const int64_t nbins =
-      std::max(self_max.item<input_t>() + (int64_t)1, minlength);
+  const int64_t nbins = std::max(values[1] + (int64_t)1, minlength);
 
   // we are using acc_type for the bounds, in particular int64_t for integers
   // in order to avoid overflows (e.g. using 256 bins for dtype uint8)
