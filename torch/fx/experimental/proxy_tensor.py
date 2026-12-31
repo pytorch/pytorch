@@ -2679,10 +2679,142 @@ class _ModuleNotInstalledAsSubmoduleError(NameError):
     pass
 
 
-# Base class for inline _ModuleStackTracer.__init__.AttrProxy
+# Base class of the AttrProxy classes that _make_attr_proxy_type creates
 class _AttrProxy:
     def reset_proxy_mapping(self, base: Module, path: str) -> None:
         pass
+
+
+def _make_attr_proxy_type(
+    tracer: _ModuleStackTracer,
+) -> Callable[[Module | _AttrProxy, str], _AttrProxy]:
+    # Build a wrapper around _AttrProxy to provide the tracer. We can't
+    # store it on _AttrProxy itself because we mimic the underlying class
+    # (including its attributes).
+    class AttrProxy(_AttrProxy):
+        def __init__(self, base: Module | _AttrProxy, path: str) -> None:
+            if isinstance(base, _AttrProxy):
+                base = base.get_base()  # type: ignore[attr-defined]
+
+            if not isinstance(base, Module):
+                raise AssertionError(f"Expected Module, got {type(base)}")
+            # Class is modified to be a subclass of torch.nn.Module
+            # Warning: We blow away our own attributes here to mimic the base class
+            # - so don't expect `self.x` to do anything useful.
+            # pyrefly: ignore [no-matching-overload]
+
+            self.__class__ = type(
+                base.__class__.__name__,
+                (self.__class__, base.__class__),
+                {},
+            )
+            self.__dict__ = base.__dict__
+            self.__class__.__module__ = base.__class__.__module__
+            self.__class__.__qualname__ = base.__class__.__qualname__
+
+            # This overwrites any existing paths if `base` is an AttrProxy
+            tracer.proxy_paths[self] = path
+            tracer.proxy_modules[self] = base
+
+        def __getattr__(self, name: str) -> AttrProxy:
+            if not isinstance(self, Module):
+                raise AssertionError(f"Expected Module, got {type(self)}")
+            # Calling into torch.nn.Module.__getattr__ with super(),
+            # That __getattr__ is patched to be module_getattr_wrapper in _symbolic_trace.py.
+            # which then calls into _ModuleStackTracer.getattr
+            attr_val = super().__getattr__(name)  # type: ignore[misc]
+            if not isinstance(attr_val, Module):
+                return attr_val
+
+            return AttrProxy(attr_val, tracer.proxy_paths[self] + "." + name)
+
+        def get_base(self) -> Module:
+            return tracer.proxy_modules[self]
+
+        def __getitem__(self, idx: int | slice) -> AttrProxy:
+            if isinstance(idx, slice):
+                if isinstance(self, torch.nn.Sequential):
+                    # Copied from nn/modules/container.py
+                    res = torch.nn.Sequential(
+                        OrderedDict(list(self._modules.items())[idx])
+                    )
+
+                    return AttrProxy(res, f"{tracer.proxy_paths[self]}.{idx}")
+                elif isinstance(self, torch.nn.ModuleList):
+                    # Copied from nn/modules/container.py
+                    res = torch.nn.ModuleList(list(self._modules.values())[idx])
+
+                    return AttrProxy(res, f"{tracer.proxy_paths[self]}.{idx}")
+
+            return super().__getitem__(idx)  # type: ignore[misc]
+
+        @property
+        def _modules(self) -> dict[str, AttrProxy]:
+            if "_modules" not in self.__dict__:
+                raise AssertionError("_modules not in __dict__")
+            submodules = self.__dict__["_modules"]
+            if not isinstance(submodules, dict):
+                raise AssertionError(f"Expected dict, got {type(submodules)}")
+            # pyrefly: ignore [bad-return]
+            return {
+                key: (
+                    AttrProxy(value, tracer.proxy_paths[self] + "." + str(key))  # type: ignore[misc]
+                    if value is not None
+                    else value
+                )
+                for key, value in submodules.items()
+            }
+
+    return AttrProxy
+
+
+def _collect_submodule_paths(scope_root: Module) -> tuple[dict[Module, str], bool]:
+    """Map each submodule of ``scope_root`` to the first path that reaches it, and
+    report whether some submodule is reachable by more than one path."""
+    paths: dict[Module, str] = {}
+    has_shared_module = False
+    for name, m in scope_root.named_modules(remove_duplicate=False):
+        if m in paths:
+            log.info(
+                "Shared module found between %s and %s, AttrProxy is enabled.",
+                paths[m],
+                name,
+            )
+            has_shared_module = True
+        else:
+            paths[m] = name
+    return paths, has_shared_module
+
+
+def _delete_proxy_attr(obj: Module, target: str) -> bool:
+    # Copied from fx/graph_module.py
+    # Customized it for proxy type
+    atoms = target.split(".")
+    path, target_submod = atoms[:-1], atoms[-1]
+    if not isinstance(obj, Module):
+        raise AssertionError(f"Expected Module, got {type(obj)}")
+    mod = obj
+
+    # Get the parent module
+    # pyrefly: ignore [bad-assignment]
+    for item in path:
+        if not hasattr(mod, item):
+            return False
+
+        mod = getattr(mod, item)
+
+        if not isinstance(mod, (_AttrProxy, Module)):
+            return False
+
+    if not hasattr(mod, target_submod):
+        return False
+
+    # At least the leaf module should be proxy type.
+    if not isinstance(getattr(mod, target_submod), _AttrProxy):
+        return False
+
+    delattr(mod, target_submod)
+    return True
 
 
 class _ModuleStackTracer(PythonKeyTracer):
@@ -2732,99 +2864,11 @@ class _ModuleStackTracer(PythonKeyTracer):
             self.enable_attr_proxy = parent.enable_attr_proxy
             self.submodule_paths = parent.submodule_paths
         else:
-            self.enable_attr_proxy = False
-            self.submodule_paths = {}
-            for name, m in self.scope_root.named_modules(remove_duplicate=False):
-                if m in self.submodule_paths:
-                    log.info(
-                        "Shared module found between %s and %s, AttrProxy is enabled.",
-                        self.submodule_paths[m],
-                        name,
-                    )
-                    self.enable_attr_proxy = True
-                else:
-                    self.submodule_paths[m] = name
+            paths, has_shared_module = _collect_submodule_paths(self.scope_root)
+            self.enable_attr_proxy = has_shared_module
+            self.submodule_paths = paths
 
-        # Build a wrapper around _AttrProxy to provide the tracer. We can't
-        # store it on _AttrProxy itself because we mimic the underlying class
-        # (including its attributes).
-        tracer = self
-
-        class AttrProxy(_AttrProxy):
-            def __init__(self, base: Module | _AttrProxy, path: str) -> None:
-                if isinstance(base, _AttrProxy):
-                    base = base.get_base()  # type: ignore[attr-defined]
-
-                if not isinstance(base, Module):
-                    raise AssertionError(f"Expected Module, got {type(base)}")
-                # Class is modified to be a subclass of torch.nn.Module
-                # Warning: We blow away our own attributes here to mimic the base class
-                # - so don't expect `self.x` to do anything useful.
-                # pyrefly: ignore [no-matching-overload]
-
-                self.__class__ = type(
-                    base.__class__.__name__,
-                    (self.__class__, base.__class__),
-                    {},
-                )
-                self.__dict__ = base.__dict__
-                self.__class__.__module__ = base.__class__.__module__
-                self.__class__.__qualname__ = base.__class__.__qualname__
-
-                # This overwrites any existing paths if `base` is an AttrProxy
-                tracer.proxy_paths[self] = path
-                tracer.proxy_modules[self] = base
-
-            def __getattr__(self, name: str) -> AttrProxy:
-                if not isinstance(self, Module):
-                    raise AssertionError(f"Expected Module, got {type(self)}")
-                # Calling into torch.nn.Module.__getattr__ with super(),
-                # That __getattr__ is patched to be module_getattr_wrapper in _symbolic_trace.py.
-                # which then calls into _ModuleStackTracer.getattr
-                attr_val = super().__getattr__(name)  # type: ignore[misc]
-                if not isinstance(attr_val, Module):
-                    return attr_val
-
-                return AttrProxy(attr_val, tracer.proxy_paths[self] + "." + name)
-
-            def get_base(self) -> Module:
-                return tracer.proxy_modules[self]
-
-            def __getitem__(self, idx: int | slice) -> AttrProxy:
-                if isinstance(idx, slice):
-                    if isinstance(self, torch.nn.Sequential):
-                        # Copied from nn/modules/container.py
-                        res = torch.nn.Sequential(
-                            OrderedDict(list(self._modules.items())[idx])
-                        )
-
-                        return AttrProxy(res, f"{tracer.proxy_paths[self]}.{idx}")
-                    elif isinstance(self, torch.nn.ModuleList):
-                        # Copied from nn/modules/container.py
-                        res = torch.nn.ModuleList(list(self._modules.values())[idx])
-
-                        return AttrProxy(res, f"{tracer.proxy_paths[self]}.{idx}")
-
-                return super().__getitem__(idx)  # type: ignore[misc]
-
-            @property
-            def _modules(self) -> dict[str, AttrProxy]:
-                if "_modules" not in self.__dict__:
-                    raise AssertionError("_modules not in __dict__")
-                submodules = self.__dict__["_modules"]
-                if not isinstance(submodules, dict):
-                    raise AssertionError(f"Expected dict, got {type(submodules)}")
-                # pyrefly: ignore [bad-return]
-                return {
-                    key: (
-                        AttrProxy(value, tracer.proxy_paths[self] + "." + str(key))  # type: ignore[misc]
-                        if value is not None
-                        else value
-                    )
-                    for key, value in submodules.items()
-                }
-
-        self.proxy_type = AttrProxy
+        self.proxy_type = _make_attr_proxy_type(self)
 
     def path_of_module(self, mod: Module) -> str:
         """
@@ -2898,6 +2942,11 @@ class _ModuleStackTracer(PythonKeyTracer):
             for key, val in self.tensor_tracker.items():
                 _FAKE_TENSOR_ID_TO_PROXY_MAP_FOR_EXPORT[id(key)] = val.proxy.node
 
+        self._replace_proxy_submodules()
+
+        return res
+
+    def _replace_proxy_submodules(self) -> None:
         # Since we are making _AttrProxy mimic the original
         # submodule, when someone registers a module directly
         # to the tracer while tracing, the proxy object gets registered
@@ -2908,42 +2957,10 @@ class _ModuleStackTracer(PythonKeyTracer):
             if module in self.proxy_modules:
                 proxy_module_names_to_be_replaced.append((name, module))
 
-        def _delete_proxy_attr(obj: Module, target: str) -> bool:
-            # Copied from fx/graph_module.py
-            # Customized it for proxy type
-            atoms = target.split(".")
-            path, target_submod = atoms[:-1], atoms[-1]
-            if not isinstance(obj, Module):
-                raise AssertionError(f"Expected Module, got {type(obj)}")
-            mod = obj
-
-            # Get the parent module
-            # pyrefly: ignore [bad-assignment]
-            for item in path:
-                if not hasattr(mod, item):
-                    return False
-
-                mod = getattr(mod, item)
-
-                if not isinstance(mod, (_AttrProxy, Module)):
-                    return False
-
-            if not hasattr(mod, target_submod):
-                return False
-
-            # At least the leaf module should be proxy type.
-            if not isinstance(getattr(mod, target_submod), _AttrProxy):
-                return False
-
-            delattr(mod, target_submod)
-            return True
-
         for proxy_module_name, proxy_module in proxy_module_names_to_be_replaced:
             _delete_proxy_attr(self.root, proxy_module_name)
             actual_module = self.proxy_modules[proxy_module]
             _assign_attr(actual_module, self.root, proxy_module_name)
-
-        return res
 
     def call_module(
         self,
@@ -3387,6 +3404,68 @@ class _MakefxTracer:
         finally:
             self._restore_modes(*prev_modes)
 
+    def _fakify_leaf(self, x: object, source: Source, leaf_spec: LeafSpec) -> object:
+        """Fakify one flat input leaf for ``_convert_args_to_fake``."""
+        # Imported here, not at module level, for the reason given in
+        # _convert_args_to_fake.
+        from torch.fx.experimental.symbolic_shapes import (
+            _symbolic_context_from_shapes_spec,
+            _wire_spec_slot,
+            _wire_tensor_spec_dims,
+        )
+
+        if self.fake_tensor_mode is None:
+            raise AssertionError("fake_tensor_mode should not be None")
+
+        if isinstance(x, Tensor):
+            if leaf_spec is None:
+                return self.fake_tensor_mode.from_tensor(x, source=source)
+            # leaf_spec is guaranteed to be a TensorSpec by _walk_spec.
+            tensor_spec = cast(TensorSpec, leaf_spec)
+            ctx = _symbolic_context_from_shapes_spec(x, source, tensor_spec, None, {})
+            fake_x = self.fake_tensor_mode.from_tensor(
+                x, static_shapes=False, source=source, symbolic_context=ctx
+            )
+            _wire_tensor_spec_dims(tensor_spec, fake_x)
+            return fake_x
+
+        # NB: don't match on bools.
+        if type(x) is int:
+            if isinstance(leaf_spec, (IntVar, SymInt)):
+                shape_env = self.fake_tensor_mode.shape_env
+                if shape_env is None:
+                    raise AssertionError("shape_env should be set for spec inputs")
+                sym_node = shape_env.create_unbacked_symint(source=source)
+                _wire_spec_slot(leaf_spec, sym_node)
+                return sym_node
+            if self.tracing_mode == "symbolic":
+                shape_env = self.fake_tensor_mode.shape_env
+                if shape_env is None:
+                    raise AssertionError(
+                        "shape_env should be set if tracing with 'symbolic'"
+                    )
+                return shape_env.create_symintnode(
+                    shape_env.create_symbol(x, source, positive=None),
+                    hint=x,
+                    source=source,
+                )
+            # Otherwise: an int not declared in the spec stays static.
+
+        if isinstance(x, torch.ScriptObject) or is_custom_class_obj(x):
+            if is_opaque_constant_type(
+                type(x)  # pyrefly: ignore[bad-argument-type]
+            ):
+                return x
+            return torch._library.fake_class_registry.maybe_to_fake_obj(
+                self.fake_tensor_mode, x
+            )
+
+        if isinstance(x, FakeScriptObject):
+            raise AssertionError(
+                f"ScriptObject {x} has been fakified. Cannot wrap_fake it again."
+            )
+        return x
+
     def _convert_args_to_fake(self, f: Callable[..., Any], args: T) -> T:
         """Fakify ``args``. If ``self.dynamic_shapes`` is set, create
         tensors with dynamic dims accordingly.
@@ -3403,67 +3482,8 @@ class _MakefxTracer:
         # and break test_not_import_sympy.
         from torch.fx.experimental.symbolic_shapes import (
             _finalize_spec_wiring,
-            _symbolic_context_from_shapes_spec,
             _wire_spec_assumptions,
-            _wire_spec_slot,
-            _wire_tensor_spec_dims,
         )
-
-        def fakify_leaf(x: object, source: Source, leaf_spec: LeafSpec) -> object:
-            """Fakify a single flat input leaf (closes over the helpers above)."""
-            if self.fake_tensor_mode is None:
-                raise AssertionError("fake_tensor_mode should not be None")
-
-            if isinstance(x, Tensor):
-                if leaf_spec is None:
-                    return self.fake_tensor_mode.from_tensor(x, source=source)
-                # leaf_spec is guaranteed to be a TensorSpec by _walk_spec.
-                tensor_spec = cast(TensorSpec, leaf_spec)
-                ctx = _symbolic_context_from_shapes_spec(
-                    x, source, tensor_spec, None, {}
-                )
-                fake_x = self.fake_tensor_mode.from_tensor(
-                    x, static_shapes=False, source=source, symbolic_context=ctx
-                )
-                _wire_tensor_spec_dims(tensor_spec, fake_x)
-                return fake_x
-
-            # NB: don't match on bools.
-            if type(x) is int:
-                if isinstance(leaf_spec, (IntVar, SymInt)):
-                    shape_env = self.fake_tensor_mode.shape_env
-                    if shape_env is None:
-                        raise AssertionError("shape_env should be set for spec inputs")
-                    sym_node = shape_env.create_unbacked_symint(source=source)
-                    _wire_spec_slot(leaf_spec, sym_node)
-                    return sym_node
-                if self.tracing_mode == "symbolic":
-                    shape_env = self.fake_tensor_mode.shape_env
-                    if shape_env is None:
-                        raise AssertionError(
-                            "shape_env should be set if tracing with 'symbolic'"
-                        )
-                    return shape_env.create_symintnode(
-                        shape_env.create_symbol(x, source, positive=None),
-                        hint=x,
-                        source=source,
-                    )
-                # Otherwise: an int not declared in the spec stays static.
-
-            if isinstance(x, torch.ScriptObject) or is_custom_class_obj(x):
-                if is_opaque_constant_type(
-                    type(x)  # pyrefly: ignore[bad-argument-type]
-                ):
-                    return x
-                return torch._library.fake_class_registry.maybe_to_fake_obj(
-                    self.fake_tensor_mode, x
-                )
-
-            if isinstance(x, FakeScriptObject):
-                raise AssertionError(
-                    f"ScriptObject {x} has been fakified. Cannot wrap_fake it again."
-                )
-            return x
 
         # Pass an empty ShapesSpec when no user spec was supplied so the
         # binding path is uniform (yields all-None leaf_specs aligned to the
@@ -3491,7 +3511,7 @@ class _MakefxTracer:
         )
         with unbacked_ctx:
             fake_leaves = [
-                fakify_leaf(x, ConstantSource(f"input{i}"), leaf_specs[i])
+                self._fakify_leaf(x, ConstantSource(f"input{i}"), leaf_specs[i])
                 for i, x in enumerate(flat_args)
             ]
 
@@ -3502,6 +3522,77 @@ class _MakefxTracer:
 
         # args_pytree_spec wraps (args, {}); unflatten and take the args.
         return pytree.tree_unflatten(fake_leaves, args_pytree_spec)[0]  # type: ignore[return-value]
+
+    def _enter_tracing_contexts(
+        self, stack: ExitStack, args: tuple[object, ...]
+    ) -> None:
+        # We disable the autocast cache as the autocast cache causes type conversions on parameters to
+        # check a cache, which introduces untracked tensors into the graph
+        #
+        # We also disable tracing by any other tensor proxy-based tracers except the current. The
+        # purpose of `make_fx` is to produce graphmodules as a side effect; its internal execution is
+        # thus irrelevant to any external functional trace.
+        proxy_mode: ProxyTorchDispatchMode = typing.cast(
+            ProxyTorchDispatchMode, self.proxy_mode
+        )
+        if self.tracing_mode == "cuda_graph":
+            stack.enter_context(
+                _capture_cuda_graph(
+                    args, allow_missing_kernels=self.allow_missing_kernels
+                )
+            )
+        if self.fake_tensor_mode:
+            stack.enter_context(self.fake_tensor_mode)
+        stack.enter_context(self.python_dispatcher_mode)
+        stack.enter_context(self.proxy_function_mode)
+        stack.enter_context(self.torch_fn_metadata_mode)
+        stack.enter_context(proxy_mode)
+        if isinstance(self.proxy_function_mode, PreDispatchTorchFunctionMode):
+            # Restore the autocast state the trace started with, also after
+            # an error. A Dynamo graph has no finally block, so an error can
+            # leave a replayed autocast open, and the state it saved is stale
+            # once a torch.autocast block around it has exited.
+            stack.enter_context(torch.amp.autocast_mode._preserve_autocast_state())
+        stack.enter_context(disable_autocast_cache())
+        stack.enter_context(_set_make_fx_tracer(self))
+
+        # Under compile-on-one-rank, redirect legacy in-place c10d
+        # collectives to functional collectives so the ProcessGroup flows
+        # into the graph as a (serializable) op argument instead of being
+        # baked in as a torchbind constant by the in-place op.
+        if (
+            torch.compiler.config.compile_on_one_rank
+            and torch.distributed.is_available()
+        ):
+            from torch.distributed._functional_collectives import (
+                _LegacyToFunctionalCollectiveMode,
+            )
+
+            stack.enter_context(_LegacyToFunctionalCollectiveMode())
+
+    def _maybe_insert_deferred_runtime_asserts(
+        self, t: GraphModule, args: tuple[object, ...]
+    ) -> None:
+        if (
+            # TODO: consider running this unconditionally so data-dependent ops
+            # (e.g. ``.item()``, ``nonzero``) get runtime asserts in plain
+            # make_fx traces too, not only when an explicit ``dynamic_shapes``
+            # spec or a HOP subgraph is involved.
+            (self.is_hop_subgraph_tracer() or self.dynamic_shapes is not None)
+            and (fake_mode := torch._guards.detect_fake_mode(args))
+            and fake_mode.shape_env is not None
+        ):
+            from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
+
+            if self.dynamic_shapes is not None:
+                # Attach ``unbacked_bindings`` to input placeholders so the
+                # runtime-assert pass can resolve deferred asserts keyed by
+                # spec-introduced unbacked symbols.
+                from torch.export._trace import _add_input_unbacked_bindings
+
+                _add_input_unbacked_bindings(t)
+            insert_deferred_runtime_asserts(t, fake_mode.shape_env, "reenter_make_fx")
+            t.recompile()
 
     def _trace_inner(self, f: Callable[..., Any], *args: object) -> GraphModule:
         # TODO: We need to explicitly import torch._dynamo before calling dispatch_trace,
@@ -3523,50 +3614,8 @@ class _MakefxTracer:
             or inspect.unwrap(f).__code__.co_flags & inspect.CO_VARARGS
         ):
             func = fake_signature(f, len(phs))
-        # We disable the autocast cache as the autocast cache causes type conversions on parameters to
-        # check a cache, which introduces untracked tensors into the graph
-        #
-        # We also disable tracing by any other tensor proxy-based tracers except the current. The
-        # purpose of `make_fx` is to produce graphmodules as a side effect; its internal execution is
-        # thus irrelevant to any external functional trace.
-        proxy_mode: ProxyTorchDispatchMode = typing.cast(
-            ProxyTorchDispatchMode, self.proxy_mode
-        )
         with ExitStack() as stack:
-            if self.tracing_mode == "cuda_graph":
-                stack.enter_context(
-                    _capture_cuda_graph(
-                        args, allow_missing_kernels=self.allow_missing_kernels
-                    )
-                )
-            if self.fake_tensor_mode:
-                stack.enter_context(self.fake_tensor_mode)
-            stack.enter_context(self.python_dispatcher_mode)
-            stack.enter_context(self.proxy_function_mode)
-            stack.enter_context(self.torch_fn_metadata_mode)
-            stack.enter_context(proxy_mode)
-            if isinstance(self.proxy_function_mode, PreDispatchTorchFunctionMode):
-                # Restore the autocast state the trace started with, also after
-                # an error. A Dynamo graph has no finally block, so an error can
-                # leave a replayed autocast open, and the state it saved is stale
-                # once a torch.autocast block around it has exited.
-                stack.enter_context(torch.amp.autocast_mode._preserve_autocast_state())
-            stack.enter_context(disable_autocast_cache())
-            stack.enter_context(_set_make_fx_tracer(self))
-
-            # Under compile-on-one-rank, redirect legacy in-place c10d
-            # collectives to functional collectives so the ProcessGroup flows
-            # into the graph as a (serializable) op argument instead of being
-            # baked in as a torchbind constant by the in-place op.
-            if (
-                torch.compiler.config.compile_on_one_rank
-                and torch.distributed.is_available()
-            ):
-                from torch.distributed._functional_collectives import (
-                    _LegacyToFunctionalCollectiveMode,
-                )
-
-                stack.enter_context(_LegacyToFunctionalCollectiveMode())
+            self._enter_tracing_contexts(stack, args)
 
             if self.fx_tracer is None:
                 raise AssertionError("fx_tracer should not be None")
@@ -3592,26 +3641,7 @@ class _MakefxTracer:
                 )
                 raise
 
-        if (
-            # TODO: consider running this unconditionally so data-dependent ops
-            # (e.g. ``.item()``, ``nonzero``) get runtime asserts in plain
-            # make_fx traces too, not only when an explicit ``dynamic_shapes``
-            # spec or a HOP subgraph is involved.
-            (self.is_hop_subgraph_tracer() or self.dynamic_shapes is not None)
-            and (fake_mode := torch._guards.detect_fake_mode(args))
-            and fake_mode.shape_env is not None
-        ):
-            from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
-
-            if self.dynamic_shapes is not None:
-                # Attach ``unbacked_bindings`` to input placeholders so the
-                # runtime-assert pass can resolve deferred asserts keyed by
-                # spec-introduced unbacked symbols.
-                from torch.export._trace import _add_input_unbacked_bindings
-
-                _add_input_unbacked_bindings(t)
-            insert_deferred_runtime_asserts(t, fake_mode.shape_env, "reenter_make_fx")
-            t.recompile()
+        self._maybe_insert_deferred_runtime_asserts(t, args)
         # TODO: kind of a bad way to do it, should maybe figure out a better way
         if self.tracing_mode == "symbolic":
             if self.fake_tensor_mode is None:
