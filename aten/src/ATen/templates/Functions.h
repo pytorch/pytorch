@@ -56,7 +56,6 @@
 //   #include <ATen/ops/sum.h>
 //   #endif
 
-#include <ATen/Context.h>
 #include <ATen/DeviceGuard.h>
 #include <ATen/TensorUtils.h>
 #include <ATen/TracerMode.h>
