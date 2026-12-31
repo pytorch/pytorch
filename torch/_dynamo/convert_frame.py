@@ -1448,6 +1448,83 @@ def compile_frame(  # type: ignore[return]
             raise
 
 
+def _raise_recompile_limit_hit(
+    code: CodeType, limit_type: str, recompile_reason: str | None, one_graph: bool
+) -> NoReturn:
+    def format_func_info(code: CodeType) -> str:
+        return f"'{code.co_name}' ({code.co_filename}:{code.co_firstlineno})"
+
+    # NS: Don't add period at the end of string, as it'll be added to URL
+    # rendering it incorrect
+    log.warning(
+        "torch._dynamo hit config.%s (%s)\n"
+        "   function: %s\n"
+        "   last reason: %s\n"
+        'To log all recompilation reasons, use TORCH_LOGS="recompiles".\n'
+        "To diagnose recompilation issues, see %s",
+        limit_type,
+        getattr(config, limit_type),
+        format_func_info(code),
+        recompile_reason,
+        troubleshooting_url,
+    )
+
+    def raise_unimplemented_cache_limit_exceeded() -> NoReturn:
+        unimplemented(
+            gb_type="Dynamo recompile limit exceeded",
+            context=f"Limit type: {limit_type}",
+            explanation="Dynamo attempted to recompile the code object too many times, "
+            f"exceeding the {limit_type} cache size limit (currently set to {getattr(config, limit_type)}). "
+            "Excessive recompilations can degrade "
+            "performance due to the compilation overhead of each recompilation.",
+            hints=[
+                "To monitor recompilations, enable TORCH_LOGS=recompiles. "
+                "If recompilations are expected, consider "
+                f"increasing torch._dynamo.config.{limit_type} to an appropriate value.",
+                f"See {troubleshooting_url} for tips on dealing with recompilations.",
+            ],
+        )
+
+    try:
+        raise_unimplemented_cache_limit_exceeded()
+    except Unsupported as e:
+        if config.fail_on_recompile_limit_hit:
+            raise FailOnRecompileLimitHit(
+                "Hard failure due to fail_on_recompile_limit_hit"
+            ) from e
+        elif one_graph:
+            raise FailOnRecompileLimitHit("Hard failure due to fullgraph=True") from e
+        else:
+            # Set frame execution strategy to RUN_ONLY for this recompile limit case
+            e.frame_exec_strategy = FrameExecStrategy(
+                FrameAction.RUN_ONLY, FrameAction.RUN_ONLY
+            )
+            raise
+
+
+def _validate_debug_config_overrides() -> None:
+    if (
+        config.debug_backend_override
+        or config.debug_dynamo_config_override
+        or config.debug_inductor_config_override
+    ):
+        # Eagerly validate config override strings before entering the
+        # compilation try/except so that typos surface as clean ValueErrors
+        # instead of being wrapped as InternalTorchDynamoError.
+        from .graph_id_filter import (
+            _validate_backend_names,
+            _validate_dynamo_config_keys,
+            _validate_inductor_config_keys,
+        )
+
+        if err := _validate_backend_names(config.debug_backend_override):
+            raise ValueError(err)
+        if err := _validate_dynamo_config_keys(config.debug_dynamo_config_override):
+            raise ValueError(err)
+        if err := _validate_inductor_config_keys(config.debug_inductor_config_override):
+            raise ValueError(err)
+
+
 def _compile(
     code: CodeType,
     globals: dict[str, object],
@@ -1823,58 +1900,7 @@ def _compile(
 
         exceeded, limit_type = exceeds_recompile_limit(cache_size, compile_id)
         if exceeded:
-
-            def format_func_info(code: CodeType) -> str:
-                return f"'{code.co_name}' ({code.co_filename}:{code.co_firstlineno})"
-
-            # NS: Don't add period at the end of string, as it'll be added to URL
-            # rendering it incorrect
-            log.warning(
-                "torch._dynamo hit config.%s (%s)\n"
-                "   function: %s\n"
-                "   last reason: %s\n"
-                'To log all recompilation reasons, use TORCH_LOGS="recompiles".\n'
-                "To diagnose recompilation issues, see %s",
-                limit_type,
-                getattr(config, limit_type),
-                format_func_info(code),
-                recompile_reason,
-                troubleshooting_url,
-            )
-
-            def raise_unimplemented_cache_limit_exceeded() -> NoReturn:
-                unimplemented(
-                    gb_type="Dynamo recompile limit exceeded",
-                    context=f"Limit type: {limit_type}",
-                    explanation="Dynamo attempted to recompile the code object too many times, "
-                    f"exceeding the {limit_type} cache size limit (currently set to {getattr(config, limit_type)}). "
-                    "Excessive recompilations can degrade "
-                    "performance due to the compilation overhead of each recompilation.",
-                    hints=[
-                        "To monitor recompilations, enable TORCH_LOGS=recompiles. "
-                        "If recompilations are expected, consider "
-                        f"increasing torch._dynamo.config.{limit_type} to an appropriate value.",
-                        f"See {troubleshooting_url} for tips on dealing with recompilations.",
-                    ],
-                )
-
-            try:
-                raise_unimplemented_cache_limit_exceeded()
-            except Unsupported as e:
-                if config.fail_on_recompile_limit_hit:
-                    raise FailOnRecompileLimitHit(
-                        "Hard failure due to fail_on_recompile_limit_hit"
-                    ) from e
-                elif one_graph:
-                    raise FailOnRecompileLimitHit(
-                        "Hard failure due to fullgraph=True"
-                    ) from e
-                else:
-                    # Set frame execution strategy to RUN_ONLY for this recompile limit case
-                    e.frame_exec_strategy = FrameExecStrategy(
-                        FrameAction.RUN_ONLY, FrameAction.RUN_ONLY
-                    )
-                    raise
+            _raise_recompile_limit_hit(code, limit_type, recompile_reason, one_graph)
 
         if log.isEnabledFor(logging.DEBUG):
             log.debug(
@@ -1914,28 +1940,7 @@ def _compile(
         guarded_code = None
         tracer_output = None
 
-        if (
-            config.debug_backend_override
-            or config.debug_dynamo_config_override
-            or config.debug_inductor_config_override
-        ):
-            # Eagerly validate config override strings before entering the
-            # compilation try/except so that typos surface as clean ValueErrors
-            # instead of being wrapped as InternalTorchDynamoError.
-            from .graph_id_filter import (
-                _validate_backend_names,
-                _validate_dynamo_config_keys,
-                _validate_inductor_config_keys,
-            )
-
-            if err := _validate_backend_names(config.debug_backend_override):
-                raise ValueError(err)
-            if err := _validate_dynamo_config_keys(config.debug_dynamo_config_override):
-                raise ValueError(err)
-            if err := _validate_inductor_config_keys(
-                config.debug_inductor_config_override
-            ):
-                raise ValueError(err)
+        _validate_debug_config_overrides()
 
         try:
             guarded_code, tracer_output = compile_inner(code, one_graph, hooks)
