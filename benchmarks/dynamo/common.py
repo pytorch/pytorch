@@ -2835,9 +2835,9 @@ class BenchmarkRunner:
                         "dynamo",
                         niters=1,
                     )
-                # If we use warm peak memory, the AOT model loading transient memory
-                # won't be present on the warm measurement.  We only have to account for
-                # it when using cold memory.
+                # A warm measurement has no AOT model loading transient, so only the
+                # cold one has to account for it. With --export-aot-inductor the warm
+                # pass does not call the model either: it reports what is resident.
                 elif self.args.export_aot_inductor:
                     dynamo_peak_mem -= AOTInductorModelCache.get_excess_memory(model)
 
@@ -3053,9 +3053,9 @@ class BenchmarkRunner:
                         "dynamo",
                         measure_iters=1,
                     )
-                # If we use warm peak memory, the AOT model loading transient memory
-                # won't be present on the warm measurement.  We only have to account for
-                # it when using cold memory.
+                # A warm measurement has no AOT model loading transient, so only the
+                # cold one has to account for it. With --export-aot-inductor the warm
+                # pass does not call the model either: it reports what is resident.
                 elif self.args.export_aot_inductor:
                     dynamo_peak_mem -= AOTInductorModelCache.get_excess_memory(model)
 
@@ -3584,7 +3584,8 @@ def parse_args(args=None):
         "--use-warm-peak-memory",
         "--use_warm_peak_memory",
         action="store_true",
-        help="Measure peak memory using a warm run to reduce autotuning noise",
+        help="Measure peak memory using a warm run to reduce autotuning noise. "
+        "The number is too low with cudagraphs and with --export-aot-inductor.",
     )
     parser.add_argument(
         "--print-memory",
