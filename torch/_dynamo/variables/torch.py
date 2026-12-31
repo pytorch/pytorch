@@ -149,6 +149,11 @@ def _is_supported_out_tensor_layout(
     )
 
 
+# Writable output arguments of a call (`out=` and the like), each with the shape
+# of its tensor or the shapes of its list or tuple of tensors before the call.
+_SavedOutArgs = list[tuple[VariableTracker, torch.Size | list[torch.Size | None]]]
+
+
 supported_ctx_manager_classes = dict.fromkeys(
     [
         torch.profiler.profiler.profile,
@@ -1050,6 +1055,62 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         # prior to tracing, which is essential for creating right
         # guards. So save the shape now, and check later if it has
         # changed. If it has, graph break.
+        saved_out_args: _SavedOutArgs = []
+        auto_functionalizes = False
+        if kwargs:
+            saved_out_args, auto_functionalizes = self._save_out_arg_shapes(
+                tx, args, kwargs
+            )
+
+        ctx = nullcontext
+        if fn_ in ops_consuming_unbacked_scalars:
+            if tx.fake_mode and tx.fake_mode.shape_env:
+                ctx = tx.fake_mode.shape_env.ignore_fresh_unbacked_symbols
+
+        with ctx(), detect_generator_reconstruction_tensor_mutations(tx, args, kwargs):
+            tensor_variable = wrap_fx_proxy(
+                tx=tx,
+                proxy=tx.output.create_proxy(
+                    "call_function",
+                    fn_,
+                    *proxy_args_kwargs(args, kwargs),
+                ),
+            )
+
+        # Handle e.g., `torch.ones(10, requires_grad=True)`
+        if (
+            tensor_variable.is_tensor()
+            and "requires_grad" in kwargs
+            and kwargs["requires_grad"].as_python_constant()
+        ):
+            unimplemented(
+                gb_type="Attempted to use tensor creation function with requires_grad=True",
+                context=f"fn={self.value}, args={args}, kwargs={kwargs}",
+                explanation="Dynamo does not support this.",
+                hints=[
+                    "Create the tensor outside the compiled region.",
+                    "Do not set `requires_grad=True`.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+            )
+
+        # Handle e.g., `torch.add(a, b, out=result)` and operators whose writable
+        # output arguments have schema-specific names such as `values` or `out0`.
+        if saved_out_args:
+            self._check_out_args_after_call(
+                args, kwargs, saved_out_args, auto_functionalizes
+            )
+
+        return tensor_variable
+
+    def _save_out_arg_shapes(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+    ) -> tuple[_SavedOutArgs, bool]:
+        """Returns the writable output arguments in `kwargs` with their shapes
+        before the call, and whether the call auto-functionalizes them."""
         out_arg_names: list[str] = ["out"] if "out" in kwargs else []
         selected_overload: torch._ops.OpOverload | None = None
         if isinstance(self.value, torch._ops.OpOverload):
@@ -1105,41 +1166,15 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
 
             if saved_out_shapes is not None:
                 saved_out_args.append((out_kwarg_vt, saved_out_shapes))
+        return saved_out_args, auto_functionalizes
 
-        ctx = nullcontext
-        if fn_ in ops_consuming_unbacked_scalars:
-            if tx.fake_mode and tx.fake_mode.shape_env:
-                ctx = tx.fake_mode.shape_env.ignore_fresh_unbacked_symbols
-
-        with ctx(), detect_generator_reconstruction_tensor_mutations(tx, args, kwargs):
-            tensor_variable = wrap_fx_proxy(
-                tx=tx,
-                proxy=tx.output.create_proxy(
-                    "call_function",
-                    fn_,
-                    *proxy_args_kwargs(args, kwargs),
-                ),
-            )
-
-        # Handle e.g., `torch.ones(10, requires_grad=True)`
-        if (
-            tensor_variable.is_tensor()
-            and "requires_grad" in kwargs
-            and kwargs["requires_grad"].as_python_constant()
-        ):
-            unimplemented(
-                gb_type="Attempted to use tensor creation function with requires_grad=True",
-                context=f"fn={self.value}, args={args}, kwargs={kwargs}",
-                explanation="Dynamo does not support this.",
-                hints=[
-                    "Create the tensor outside the compiled region.",
-                    "Do not set `requires_grad=True`.",
-                    *graph_break_hints.SUPPORTABLE,
-                ],
-            )
-
-        # Handle e.g., `torch.add(a, b, out=result)` and operators whose writable
-        # output arguments have schema-specific names such as `values` or `out0`.
+    def _check_out_args_after_call(
+        self,
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+        saved_out_args: _SavedOutArgs,
+        auto_functionalizes: bool,
+    ) -> None:
         for out_kwarg_vt, saved_out_shapes in saved_out_args:
             # Out variants of torch operators like torch.sort and torch.sigmoid
             # mutate the tensors passed as writable outputs.
@@ -1230,8 +1265,6 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                             *graph_break_hints.SUPPORTABLE,
                         ],
                     )
-
-        return tensor_variable
 
     def _check_constant_fold_device(
         self, args: list[VariableTracker], kwargs: "dict[str, VariableTracker]"
