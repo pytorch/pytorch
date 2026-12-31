@@ -904,7 +904,7 @@ class IValueMetadataVisitor final : public libkineto::ITypedMetadataVisitor {
 
 // Assumption: Total threads number will not exceed 2^16-1, and total ops will
 // not exceed 2^48 -1.
-static uint64_t getForwardThreadKey(uint64_t tid, uint64_t seqNr) {
+uint64_t getForwardThreadKey(uint64_t tid, uint64_t seqNr) {
   return ((tid << 48) | (seqNr & (((uint64_t)1 << 48) - 1)));
 }
 
@@ -1013,9 +1013,9 @@ void generateForwardBackwardLinks(
 }
 #endif // USE_KINETO
 
-static constexpr const char* indexKey = "Ev Idx";
+constexpr const char* indexKey = "Ev Idx";
 
-static std::string sanitizeNameForKinetoJSON(std::string name) {
+std::string sanitizeNameForKinetoJSON(std::string name) {
   // Kineto's Chrome trace writer quotes names itself but does not escape '"'.
   std::replace(name.begin(), name.end(), '"', '\'');
   return name;
@@ -1758,14 +1758,9 @@ RecordQueue::getRecords(
   }
 
   // A worker thread can still start an event after a trace stopped early.
-  out.erase(
-      std::remove_if(
-          out.begin(),
-          out.end(),
-          [end_time_ns](const auto& r) {
-            return r->start_time_ns_ > static_cast<c10::time_t>(end_time_ns);
-          }),
-      out.end());
+  std::erase_if(out, [end_time_ns](const auto& r) {
+    return r->start_time_ns_ > static_cast<c10::time_t>(end_time_ns);
+  });
 
   if (config_.experimental_config.adjust_timestamps) {
     std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) {

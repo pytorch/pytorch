@@ -1198,8 +1198,7 @@ class DeferredTritonCallWrapper:
             # In AOTI mode on CUDA/HIP, pass the loaded_modules_ vector so
             # CUmodule handles are tracked and can be unloaded on destruction,
             # preventing GPU code object leaks. XPU is excluded because its
-            # loadKernel returns std::unique_ptr<sycl::kernel> and manages
-            # cleanup via RAII.
+            # loadKernel returns a std::unique_ptr and manages cleanup via RAII.
             if V.graph.aot_mode and V.graph.device_type != "xpu":
                 load_kernel_args = load_kernel_args + ["&kernels_.loaded_modules_"]
 
@@ -1252,6 +1251,12 @@ class DeferredTritonCallWrapper:
         ]
         if wrapper.device_codegen.cpp_kernel_launch_supports_pdl():
             launch_kernel_args.append(_launch_pdl_cpp_literal(triton_meta))
+            if num_ctas != 1:
+                launch_kernel_args.append(str(num_ctas))
+        elif num_ctas != 1:
+            raise NotImplementedError(
+                f"num_ctas={num_ctas} needs a cluster launch, unsupported by this device's cpp_wrapper"
+            )
 
         enable_kernel_profile = config.cpp.enable_kernel_profile and sys.platform in [
             "linux",

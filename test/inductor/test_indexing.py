@@ -25,6 +25,7 @@ from torch._inductor.codegen.wrapper import pexpr
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.sizevars import (
+    _join_dimensions_cached,
     join_dimensions,
     simplify_index_in_vec_range,
     SizeVarAllocator,
@@ -286,13 +287,13 @@ class TestIndexingSimplification(InductorTestCase):
                 features=SIMDKernelFeatures([], xnumel, rnumel),
                 override_persistent_reduction=False,
                 override_cooperative_reduction=False,
+                override_index_dtype=torch.int64,
             )
 
             with V.set_kernel_handler(kernel):
                 x_index = kernel.range_trees[0].full_range().symbol()
                 self.assertTrue(_index_expr_fits_in_int32(x_index))
                 self.assertFalse(_index_expr_fits_in_int32(x_index + 2**31))
-                kernel._index_dtype = torch.int64
                 with config.patch({"triton.mask_aware_index_simplification": True}):
                     narrowed = TritonKernelOverrides.value_expr(x_index, torch.int32)
                     out_of_range = TritonKernelOverrides.value_expr(
@@ -740,6 +741,34 @@ class TestIndexingSimplification(InductorTestCase):
         # the matching term has no FloorDiv
         expr8 = ModularIndexing(64 * i0, 1, 64, evaluate=False) + 64 * i0
         self.assertEqual(join_dimensions(expr8), 64 * i0)
+
+    def test_join_terms_with_other_factors(self):
+        i0, i1, i2 = sympy.symbols("i0 i1 i2", integer=True)
+        expr = ModularIndexing(i0, 1, 32) + 32 * ModularIndexing(i0, 32, 4)
+        joined = ModularIndexing(i0, 1, 128)
+        for scale in (i1, i1 * i2, 4 * i1, sympy.Rational(1, 2)):
+            with self.subTest(scale=scale):
+                scaled = sympy.expand(scale * expr + i2)
+                self.assertEqual(join_dimensions(scaled), scale * joined + i2)
+
+        wrong_scale = ModularIndexing(i0, 1, 32) + 64 * ModularIndexing(i0, 32, 4)
+        self.assertEqual(join_dimensions(wrong_scale), wrong_scale)
+
+    def test_join_does_not_solve_products(self):
+        _join_dimensions_cached.cache_clear()
+        self.addCleanup(_join_dimensions_cached.cache_clear)
+        i0, i1 = sympy.symbols("i0 i1", integer=True, nonnegative=True)
+        low = 3 * ModularIndexing(i0, 2, 32)
+        other = 5 * ModularIndexing(i1, 7, 9) + 2 * FloorDiv(i1, 3)
+        with patch.object(sympy.Mul, "matches", side_effect=AssertionError("slow")):
+            pair = ModularIndexing(i0, 2, 32) + 32 * ModularIndexing(i0, 64, 4)
+            self.assertEqual(join_dimensions(pair), ModularIndexing(i0, 2, 128))
+            joined = join_dimensions(low + 96 * ModularIndexing(i0, 64, 4) + other)
+            self.assertEqual(joined, 3 * ModularIndexing(i0, 2, 128) + other)
+            joined = join_dimensions(low + 96 * FloorDiv(i0, 64) + other)
+            self.assertEqual(joined, 3 * FloorDiv(i0, 2) + other)
+            unrelated = low + 95 * ModularIndexing(i0, 64, 4) + other
+            self.assertEqual(join_dimensions(unrelated), unrelated)
 
     def test_modular_indexing_pairs_merged(self):
         sizevars = SizeVarAllocator()
@@ -1312,6 +1341,84 @@ class TestIndexExprUpperBounds(InductorTestCase):
         )
         regular.indexing_node_schedule = [overflow]
         self.assertTrue(regular.any_index_expr_overflows_int32())
+
+
+class TestIntegerEquality(InductorTestCase):
+    def test_integers_do_not_build_a_relation(self):
+        sizevars = SizeVarAllocator()
+        values = [f(n) for n in (-1, 0, 1, 7, 2**40) for f in (int, sympy.Integer)]
+        for left in values:
+            with self.subTest(left=left):
+                size_one = bool(sizevars.guard_or_false(sympy.Eq(left, 1)))
+                equal = [
+                    sizevars.statically_known_true(sympy.Eq(left, right))
+                    for right in values
+                ]
+                with patch.object(sympy, "Eq", side_effect=AssertionError("built")):
+                    self.assertIs(sizevars.is_size_one_or_false(left), size_one)
+                    self.assertEqual(
+                        [sizevars.statically_known_equals(left, r) for r in values],
+                        equal,
+                    )
+
+    def test_simplify_does_not_expand_atoms(self):
+        sizevars = SizeVarAllocator()
+        x, y = sympy.symbols("x y", integer=True, positive=True)
+        sizevars.replacements[x] = 2 * y
+        cases = [(sympy.Integer(8), 8), (sympy.Integer(-1), -1), (x, 2 * y), (y, y)]
+        with patch.object(sympy, "expand", side_effect=AssertionError("expanded")):
+            for expr, expected in cases:
+                with self.subTest(expr=expr):
+                    self.assertEqual(sizevars.simplify(expr), expected)
+            for expr in (sympy.Integer(8), y):
+                self.assertIs(sizevars.simplify(expr), expr)
+        self.assertIsInstance(sizevars.simplify(8), sympy.Integer)
+        self.assertEqual(sizevars.simplify(y * (x + 1)), 2 * y**2 + y)
+
+    def test_symbolic_sizes_still_use_the_shape_env(self):
+        sizevars = SizeVarAllocator()
+        u0 = sizevars.shape_env.create_unbacked_symint().node.expr
+        self.assertFalse(sizevars.statically_known_equals(u0, 1))
+        self.assertFalse(sizevars.is_size_one_or_false(u0))
+        sizevars.check(sympy.Eq(u0, 1))
+        self.assertTrue(sizevars.statically_known_equals(u0, 1))
+        self.assertTrue(sizevars.is_size_one_or_false(u0))
+
+
+class TestSymbolicEquality(InductorTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sizevars = SizeVarAllocator()
+        symbols = [
+            self.sizevars.shape_env.create_symbolic_sizes_strides_storage_offset(
+                torch.empty(size), source=ConstantSource(f"x{size}")
+            )[0][0].node.expr
+            for size in (5, 7, 10)
+        ]
+        self.s5, self.s7, self.s10 = symbols
+
+    def test_different_hints_do_not_build_a_relation(self):
+        s5, s7, s10 = self.s5, self.s7, self.s10
+        pairs = [(s5, s7), (s5, 1), (6, s5), (2 * s5, s7), (s5 * s7, 36), (s10, s5)]
+        with patch.object(sympy, "Eq", side_effect=AssertionError("built")):
+            for left, right in pairs:
+                with self.subTest(left=left, right=right):
+                    self.assertFalse(self.sizevars.statically_known_equals(left, right))
+                    self.assertFalse(self.sizevars.statically_known_equals(right, left))
+
+    def test_equal_hints_need_a_proof(self):
+        s5, s10, sizevars = self.s5, self.s10, self.sizevars
+        self.assertTrue(sizevars.statically_known_equals(s5 * (s10 + 1), s5 * s10 + s5))
+        self.assertFalse(sizevars.statically_known_equals(2 * s5, s10))
+        self.assertFalse(sizevars.statically_known_equals(s5, 5))
+        sizevars.check(sympy.Eq(2 * s5, s10))
+        self.assertTrue(sizevars.statically_known_equals(2 * s5, s10))
+
+    def test_hints_that_can_not_be_evaluated(self):
+        s5, s7 = self.s5, self.s7
+        equals = self.sizevars.statically_known_equals
+        self.assertFalse(equals(FloorDiv(s7, s5 - 5), 3))
+        self.assertTrue(equals(FloorDiv(s7, s5 - 5), FloorDiv(s7, s5 - 5)))
 
 
 class TestEvaluateMinMax(InductorTestCase):

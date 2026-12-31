@@ -1,20 +1,19 @@
 # mypy: allow-untyped-defs
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from typing import Any, cast
 
 import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
 from torch._inductor.codegen.flydsl.flydsl_template import FlyDSLTemplate
-from torch._inductor.heuristics.template.cutedsl import get_groupgemm_configs
-from torch._inductor.runtime.triton_compat import tl
 from torch._inductor.virtualized import V
 from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
 
 from ..codegen.wrapper import PythonWrapperCodegen
 from ..ir import ChoiceCaller, FlexibleLayout, is_unaligned, Layout, TensorBox
+from ..kernel_inputs import GroupedMMKernelInputs
 from ..lowering import fallback_handler, register_lowering
 from ..select_algorithm import (
     autotune_select_algorithm,
@@ -23,14 +22,9 @@ from ..select_algorithm import (
     TritonTemplate,
 )
 from ..utils import (
-    _descriptor_shape_fits_in_int32,
-    _tma_descriptor_max_offset_fits_in_int32,
     flydsl_device_properties,
     flydsl_xcc_count,
-    get_gpu_shared_memory,
-    get_num_sms,
     GPU_ALIGN_BYTES,
-    has_free_symbols,
     is_bf16x9_matmul,
     use_aten_gemm_kernels,
     use_blackwell_cutedsl_grouped_mm,
@@ -51,85 +45,18 @@ log = logging.getLogger(__name__)
 aten = torch.ops.aten
 
 
-@dataclass
-class Config:
-    kwargs: dict[str, int]
-    num_stages: int
-    num_warps: int
-
-
-_NV_CONFIGS = [
-    Config(
-        {
-            "BLOCK_M": block_size_m,
-            "BLOCK_N": block_size_n,
-            "BLOCK_K": block_size_k,
-        },
-        num_stages=num_stages,
-        num_warps=num_warps,
-    )
-    for block_size_m in [16, 32, 64, 128]
-    for block_size_n in [64, 128, 256]
-    for block_size_k in [64, 128, 256]
-    for num_stages in [3, 4]
-    for num_warps in [4, 8]
-]
-
-
-def grouped_mm_configs():
-    return _NV_CONFIGS
-
-
-def early_config_prune(g, m, dtsize, configs, named_args):
-    pruned_configs = []
-    for config in configs:
-        kw = config.kwargs
-        BLOCK_M, BLOCK_N, BLOCK_K, num_stages = (
-            kw["BLOCK_M"],
-            kw["BLOCK_N"],
-            kw["BLOCK_K"],
-            config.num_stages,
-        )
-
-        # 1. Prune NV configs depending on g and m.
-        if not has_free_symbols((g, m)):
-            a_is_2d, b_is_2d = named_args["A_IS_2D"], named_args["B_IS_2D"]
-            m_avg = m // g if a_is_2d and not b_is_2d else m
-            if m_avg <= 16:
-                if BLOCK_M > 32:
-                    continue
-            elif m_avg <= 32:
-                if BLOCK_M > 64:
-                    continue
-            elif m_avg <= 64:
-                if BLOCK_M <= 16:
-                    continue
-            else:
-                if BLOCK_M <= 32:
-                    continue
-
-        # 2. make sure we have enough smem
-        max_shared_memory = get_gpu_shared_memory()
-
-        required_shared_memory = (BLOCK_M + BLOCK_N) * BLOCK_K * num_stages * dtsize
-        if required_shared_memory > max_shared_memory:
-            continue
-
-        pruned_configs.append(config)
-
-    return pruned_configs
-
-
 triton_grouped_mm_template = TritonTemplate(
     name="grouped_mm",
     grid=persistent_grouped_mm_grid,
-    source=load_kernel_template("triton_mm_grouped"),
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("triton_mm_grouped"),
 )
 
 triton_scaled_grouped_mm_template = TritonTemplate(
     name="scaled_grouped_mm",
     grid=persistent_grouped_mm_grid,
-    source=load_kernel_template("triton_mm_grouped"),
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("triton_mm_grouped"),
 )
 
 cutedsl_grouped_mm_template = CuteDSLTemplate(
@@ -265,29 +192,29 @@ def get_flydsl_grouped_mm_template_kwargs(
     ]
 
 
-def has_grouped_mm_triton_support() -> bool:
+def has_grouped_mm_triton_support(device: torch.device | None = None) -> bool:
     if not torch.cuda.is_available():
+        return False
+    if device is not None and device.type != "cuda":
         return False
     if torch.version.hip:
         # The grouped GEMM Triton template is supported on ROCm too. ATen
         # remains a separate autotune choice when fallback kernels are enabled.
         return True
-    return torch.cuda.get_device_capability() >= (9, 0)
+    return torch.cuda.get_device_capability(device) >= (9, 0)
 
 
-def _rocm_gcn_arch() -> str:
-    return torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).gcnArchName.split(":", 1)[0]
+def _rocm_gcn_arch(device: torch.device | None) -> str:
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
 
 
-def has_rocm_fp8_hardware_support() -> bool:
+def has_rocm_fp8_hardware_support(device: torch.device | None) -> bool:
     if not torch.version.hip:
         return False
 
     # Keep this in sync with torch.testing._internal.common_cuda.PLATFORM_SUPPORTS_FP8;
     # this is the production-side equivalent used to gate Triton FP8 lowering.
-    arch = _rocm_gcn_arch()
+    arch = _rocm_gcn_arch(device)
     rocm_version_str = getattr(torch.version, "rocm", None) or torch.version.hip
     rocm_version = tuple(int(v) for v in rocm_version_str.split(".")[:2])
     if arch.startswith("gfx94"):
@@ -302,10 +229,11 @@ def has_rocm_fp8_hardware_support() -> bool:
 def has_scaled_grouped_mm_triton_support(mat_a: TensorBox, mat_b: TensorBox) -> bool:
     if not torch.version.hip:
         return True
-    if not has_rocm_fp8_hardware_support():
+    device = mat_a.get_device()
+    if not has_rocm_fp8_hardware_support(device):
         return False
 
-    arch = _rocm_gcn_arch()
+    arch = _rocm_gcn_arch(device)
     # Match ATen's ROCm rowwise scaled grouped GEMM contract: gfx94 uses the
     # FNUZ FP8 encoding, while newer FP8-capable arches use OCP FP8.
     expected_dtype = (
@@ -405,7 +333,7 @@ def can_use_triton_kernel(
     bias: TensorBox | None,
     scale_result: TensorBox | None,
 ) -> bool:
-    if not has_grouped_mm_triton_support():
+    if not has_grouped_mm_triton_support(mat_a.get_device()):
         return False
     if not has_triton():
         return False
@@ -441,6 +369,7 @@ def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
         end_hint / noffs_hint
     )
     offs[:-1] = (offs[:-1] / alignment).round() * alignment
+    offs = offs.clamp(max=end_hint)  # Ensure non-decreasing up to end_hint
     offs[-1] = end_hint
     return offs.to(dtype=offs_box.get_dtype(), device=offs_box.get_device())
 
@@ -566,51 +495,20 @@ def _tuned_grouped_mm_common(
         and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
         and (not scaled or has_scaled_grouped_mm_triton_support(mat_a, mat_b))
     ):
-        a_is_k_major = mat_a.get_stride()[-1] == 1
-        b_is_k_major = mat_b.get_stride()[-2] == 1
-
-        triton_has_make_tensor_descriptor = hasattr(tl, "make_tensor_descriptor")
-        triton_has_experimental_make_tensor_descriptor = hasattr(
-            tl, "_experimental_make_tensor_descriptor"
+        kernel_inputs = GroupedMMKernelInputs(
+            input_nodes, layout, g, scalars=dict(use_fast_accum=use_fast_accum)
         )
-        use_tma_load = (
-            (
-                triton_has_make_tensor_descriptor
-                or triton_has_experimental_make_tensor_descriptor
+        choices.extend(
+            V.choices.get_template_configs(
+                kernel_inputs, [kernel_template], algorithm_name
             )
-            and _descriptor_shape_fits_in_int32(mat_a.get_size(), add_guards=True)
-            and _descriptor_shape_fits_in_int32(mat_b.get_size(), add_guards=True)
-            and _tma_descriptor_max_offset_fits_in_int32(mat_a, add_guards=True)
-            and _tma_descriptor_max_offset_fits_in_int32(mat_b, add_guards=True)
         )
-        kwargs = {
-            "SCALED": scaled,
-            "A_IS_2D": a_is_2d,
-            "B_IS_2D": b_is_2d,
-            "A_IS_K_MAJOR": a_is_k_major,
-            "B_IS_K_MAJOR": b_is_k_major,
-            "USE_FAST_ACCUM": use_fast_accum,
-            "NUM_SMS": get_num_sms(),
-            "USE_TMA_LOAD": use_tma_load,
-            "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": triton_has_experimental_make_tensor_descriptor,
-        }
-
-        for config in early_config_prune(
-            g, m, mat_a.dtype.itemsize, grouped_mm_configs(), kwargs
-        ):
-            kernel_template.maybe_append_choice(
-                choices,
-                input_nodes=input_nodes,
-                layout=layout,
-                num_stages=config.num_stages,
-                num_warps=config.num_warps,
-                **kwargs,
-                **config.kwargs,
-            )
 
     if use_blackwell_cutedsl_grouped_mm(
         mat_a, mat_b, layout, a_is_2d, b_is_2d, offs, bias, scale_result
     ):
+        from torch._inductor.heuristics.template.cutedsl import get_groupgemm_configs
+
         for config in get_groupgemm_configs():
             kwargs = dict(
                 ACC_DTYPE="cutlass.Float32",
