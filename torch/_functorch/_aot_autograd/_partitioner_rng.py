@@ -30,6 +30,7 @@ from .utils import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from contextlib import AbstractContextManager
 
 
 def get_schema_arg_idx(target: object, arg_name: str) -> int | None:
@@ -89,9 +90,11 @@ def has_recomputable_rng_ops(fx_g: fx.GraphModule) -> bool:
 def _find_fw_graphsafe_rng_insert_after(
     placeholders: Sequence[fx.Node],
 ) -> fx.Node | None:
-    """Return the last forward placeholder before fwd_seed/fwd_base_offset.
+    """Return the last forward placeholder before fwd_seed/fwd_base_offset, or None
+    to insert at the start of the graph (e.g. zero-primal graphs).
 
-    Runtime forward wrappers append graphsafe RNG states before
+    Canonical forward input order is (tokens, primals, graphsafe_rng,
+    rng_seed_offset): _AutogradRngStateTracker appends generator states before
     FunctionalizedRngRuntimeWrapper appends (seed, offset), so forward
     fwd_rng_state_* placeholders must sit before _is_fwd_seed_offset inputs.
     """
@@ -101,6 +104,16 @@ def _find_fw_graphsafe_rng_insert_after(
             break
         last_before_seed = p
     return last_before_seed
+
+
+def _inserting_after_or_start(
+    graph: fx.Graph, node: fx.Node | None
+) -> AbstractContextManager[None]:
+    return (
+        graph.inserting_after(node)
+        if node is not None
+        else graph.inserting_before(None)
+    )
 
 
 def apply_graphsafe_rng_functionalization(
@@ -153,12 +166,7 @@ def apply_graphsafe_rng_functionalization(
     # Note: [Generator arguments in AOTDispatcher]
     # Generator arguments in AOTDispatcher are added to support graphsafe rng
     # functionalization. See note above [CUDA Graph Safe RNG Functionalization]
-    fw_insert_ctx = (
-        fw_module.graph.inserting_after(last_fwd_input)
-        if last_fwd_input is not None
-        else fw_module.graph.inserting_before(next(iter(fw_module.graph.nodes)))
-    )
-    with fw_insert_ctx:
+    with _inserting_after_or_start(fw_module.graph, last_fwd_input):
         fwd_rng_state = fw_module.graph.placeholder(f"fwd_rng_state_{rng_count}")
         fwd_rng_state.meta["val"] = get_default_generator(device).clone_state()
         last_fwd_input = fwd_rng_state
@@ -475,14 +483,7 @@ def thread_graphsafe_rng_from_hops(
                 if rng_string in placeholder_node.name:
                     # Found a rng state placeholder in the hop graph, lets add
                     # the corresponding node in the outer graph
-                    insert_ctx = (
-                        module.graph.inserting_after(last_input)
-                        if last_input is not None
-                        else module.graph.inserting_before(
-                            next(iter(module.graph.nodes))
-                        )
-                    )
-                    with insert_ctx:
+                    with _inserting_after_or_start(module.graph, last_input):
                         rng_state = module.graph.placeholder(
                             f"{rng_string}_{rng_count}"
                         )

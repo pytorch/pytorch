@@ -405,7 +405,7 @@ void WorkNCCL::synchronizeInternal() {
   }
 
   TracingGuard tracingGuard(
-      std::string(state_->comm->getCommName()),
+      state_->comm->getCommName(),
       state_->comm->getSize(),
       "wait",
       state_->comm->getRank(),

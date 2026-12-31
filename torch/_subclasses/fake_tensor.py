@@ -69,7 +69,20 @@ from torch.utils._stats import count
 from torch.utils._traceback import CapturedTraceback
 from torch.utils.weak import WeakIdKeyDictionary
 
-from ._fake_tensor_utils import _CacheKeyState, _PySymInputStub, _SymIntOutputStub
+from ._fake_tensor_utils import (
+    _BypassDispatchCache,
+    _CacheKeyState,
+    _DispatchCacheBypassEntry,
+    _DispatchCacheEntryOutputInfo,
+    _DispatchCacheKey,
+    _DispatchCacheValidEntry,
+    _PySymInputStub,
+    _set_cache_key,
+    _set_cache_key_for_shape_env,
+    _SymIntOutputStub,
+    _validate_symbolic_output_for_caching,
+    SingletonConstant,
+)
 
 
 if TYPE_CHECKING:
@@ -137,14 +150,6 @@ class _FakeTensorConstructorIgnoredState(TypedDict, total=False):
 _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS = frozenset(
     _FakeTensorConstructorIgnoredState.__annotations__
 )
-
-
-# What SymNumberMemoDescriptor stores for all memos of a tensor when they are None.
-_EMPTY_MEMO_STATE = {
-    f"_{memo}_memo{suffix}": None
-    for memo in ("nonzero", "item", "unique", "unique_consecutive", "nested_int")
-    for suffix in ("", "_vc", "_epoch")
-}
 
 
 # Check if device type supports device index
@@ -1979,6 +1984,9 @@ class FakeTensorConfig:
 # required for testing version counter and epoch validity.
 class SymNumberMemoDescriptor:
     _name: str
+    _memo_name: str
+    _memo_vc_name: str
+    _memo_epoch_name: str
 
     # By default, SymInts in this memo are invalidated across versions/epochs.
     # nested_ints however are preserved across epochs and across versions.
@@ -1990,21 +1998,26 @@ class SymNumberMemoDescriptor:
     def __init__(self, *, is_nested_int: bool = False) -> None:
         self._is_nested_int = is_nested_int
 
-    def __set_name__(self, owner: str, name: str) -> None:
+    def __set_name__(self, owner: type, name: str) -> None:
         self._name = name
+        self._memo_name = f"_{name}"
+        self._memo_vc_name = f"_{name}_vc"
+        self._memo_epoch_name = f"_{name}_epoch"
+        # An unset memo reads as None, so a new tensor doesn't need to store one.
+        setattr(owner, self._memo_name, None)
 
     def _memo(self, obj: FakeTensor) -> str:
-        return f"_{self._name}"
+        return self._memo_name
 
     def _memo_vc(self, obj: FakeTensor) -> str:
-        return f"_{self._name}_vc"
+        return self._memo_vc_name
 
     # When we retrace, we need to invalidate all the memos so that we can
     # accurately identify the first time unbacked SymInts are allocated.
     # This is only relevant for inputs; for intermediates, they will get fresh
     # fake tensors so you won't have a memo anyway
     def _memo_epoch(self, obj: FakeTensor) -> str:
-        return f"_{self._name}_epoch"
+        return self._memo_epoch_name
 
     def __get__(
         self, obj: FakeTensor, objtype: type[FakeTensor] | None = None
@@ -2279,7 +2292,7 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         else:
             torch._C._set_warn_deprecated_on_mutable_data_ptr(self)
 
-        if elem.device.type != "meta":
+        if not elem.is_meta:
             raise AssertionError(
                 f"elem.device.type must be 'meta', got {elem.device.type}"
             )
@@ -2303,8 +2316,6 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         if is_python_fake_tensor(real_tensor):
             raise AssertionError("real_tensor must not be a FakeTensor")
         self.real_tensor = real_tensor
-        # The same as setting every memo to None, but much cheaper.
-        self.__dict__.update(_EMPTY_MEMO_STATE)
 
         if _is_param:
             self._is_param = _is_param
@@ -2696,82 +2707,6 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
     )
 
 
-@dataclass(slots=True)
-class _DispatchCacheKey:
-    """
-    Key for the FakeTensor dispatch cache.
-    """
-
-    key: tuple[object, ...]
-    hashvalue: int
-
-    def __init__(self, tup: tuple[object, ...]) -> None:
-        self.key = tup
-        self.hashvalue = hash(tup)
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _DispatchCacheKey) and self.key == other.key
-
-    def __hash__(self) -> int:
-        return self.hashvalue
-
-    def strip_shape_env(self) -> None:
-        # We need to strip the ShapeEnv from any values before we store in the
-        # cache so the cache doesn't keep our ShapeEnvs alive.
-        for v in self.key:
-            if isinstance(v, _PySymInputStub):
-                v.strip_shape_env()
-
-
-# Default value for constant_value in _DispatchCacheEntryOutputInfo. This is
-# only for checking and differentiates from None.
-class SingletonConstant:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class _DispatchCacheEntryOutputInfo:
-    """
-    Entry type for the FakeTensor dispatch cache for an output. Accounts for three
-    possibilities:
-    1) The op is inplace, and a hit means we need to alias the argument at a
-       given index.
-    2) We need to synthesize a new FakeTensor given tensor metadata. For view
-       ops, we further capture the index of the arg to alias.
-    3) if the tensor related fields are None, then it is a constant value (e.g.
-    None or integer)
-    """
-
-    inplace_idx: int | None
-    metadata: TensorMetadata | None
-    view_idx: int | None
-    is_canonical_contiguous: bool = False
-    constant_value: Any | None = SingletonConstant
-
-
-@dataclass(frozen=True, slots=True)
-class _DispatchCacheValidEntry:
-    """
-    Entry type for the FakeTensor dispatch cache. It supports two types of outputs
-    1) tensor
-    2) tuple of tensors
-
-    is_output_tuple flag helps in differentiating the return type
-    """
-
-    output_infos: tuple[_DispatchCacheEntryOutputInfo]
-    is_output_tuple: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class _DispatchCacheBypassEntry:
-    """
-    Entry type for a negative cache entry.
-    """
-
-    reason: str
-
-
 if TYPE_CHECKING:
     _DispatchCacheEntry = _DispatchCacheValidEntry | _DispatchCacheBypassEntry
     # State restored on exit: whether entry installed a mode, the mode it
@@ -2779,15 +2714,6 @@ if TYPE_CHECKING:
     _FakeModeEnterRecord = tuple[
         bool, TorchDispatchMode | CppFakeTensorMode | None, bool | None
     ]
-
-
-@dataclass(frozen=True, slots=True)
-class _BypassDispatchCache(Exception):
-    """
-    Signals cases that should skip FakeTensor caching.
-    """
-
-    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -4512,67 +4438,6 @@ FakeTensorMode.register(CppFakeTensorMode)
 _StoragePointer = object
 
 
-def _validate_symbolic_output_for_caching(
-    state: _CacheKeyState, output: FakeTensor
-) -> None:
-    """
-    Validate symbolic content in output and raise _BypassDispatchCache if
-    caching should be bypassed.
-
-    Args:
-        state: Cache key state containing known symbols
-        output: Output to validate
-        proxy_mode_active: Whether PROXY dispatch mode is currently active
-
-    Raises: _BypassDispatchCache: If output contains symbolic content that
-        prevents caching
-
-    Details:
-
-    If our output contains any symbols that didn't appear in the input then we
-    need to bypass. Usually this will be unbacked symbols which can't be
-    properly reconstructed but there could be "weird" cases where backed symbols
-    spontaneously appear (from non-input state)?
-
-    If we're proxy (symbol) tracing and the output contains ANY symbols then we
-    need to bypass. The problem is that ProxyTorchDispatchMode relies on SymNode
-    object identity and being able to see the construction of SymNodes.
-
-    We could improve the proxy tracing case in a few ways:
-
-    1. If the output SymNodes are directly copied from inputs then this is
-       actually fine - they're already tracked. This would probably be the
-       biggest bang/buck.
-
-    2. If the output (tensors) are all direct copies of the inputs then this is
-       also fine - since they're inputs they must be tracked. We already compute
-       this we just don't plumb it around enough.
-
-    3. If the output SymNodes are already tracked by the proxy then this is also
-       actually fine - they're properly tracked. This probably wouldn't be
-       common since for most outputs we use torch.empty_strided() and recompute
-       strides.
-
-    4. We could use the proxy to track "how" the SymNodes were computed and when
-       using the cache we could "replay" them properly to teach the proxy how to
-       build them.
-    """
-    from torch.fx.experimental.symbolic_shapes import _iterate_exprs, _iterate_nodes
-
-    is_tracing = torch.fx.experimental.proxy_tensor.get_proxy_mode() is not None
-    if is_tracing:
-        # Check for SymNode types in PROXY mode - this should bypass caching
-        # regardless of whether symbols are known or not
-        for _ in _iterate_nodes(output):
-            raise _BypassDispatchCache("Proxy mode with SymNode output")
-    else:
-        # Check for unrepresented symbols in tensor expressions
-        for s in _iterate_exprs(output):
-            for symbol in s.free_symbols:
-                if symbol not in state.known_symbols:
-                    raise _BypassDispatchCache("unrepresented symbol in output")
-
-
 # NB: returns fake tensors
 def run_fallback_kernel(
     fake_mode: FakeTensorMode | CppFakeTensorMode,
@@ -4637,23 +4502,6 @@ def run_fallback_kernel(
             return e
 
     return pytree.tree_map(map_out, r)
-
-
-def _set_cache_key_for_shape_env(
-    cache: dict[_DispatchCacheKey, _DispatchCacheEntry],
-    key: _DispatchCacheKey,
-    entry: _DispatchCacheEntry,
-) -> None:
-    key.strip_shape_env()
-    cache[key] = entry
-
-
-def _set_cache_key(
-    cache: dict[_DispatchCacheKey, _DispatchCacheEntry],
-    key: _DispatchCacheKey,
-    entry: _DispatchCacheEntry,
-) -> None:
-    cache[key] = entry
 
 
 # Just for use to allow copying a module to fake tensors,
