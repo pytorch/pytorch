@@ -997,6 +997,92 @@ def guard_collectives_hook(guard_eval_result: bool) -> bool:
 _not_set = object()
 
 
+def _maybe_wrap_inline(fn: Callable[..., Any]) -> Callable[..., Any]:
+    # NOTE [Top-level TorchInGraph and polyfilled functions]
+    # Some callables (e.g. torch.exp) are represented as TorchInGraphFunctionVariable
+    # when traced inside a frame. When such a function is passed directly to
+    # torch.compile, we detect it here so we can force it through wrap_inline.
+    # Similarly, functions registered via substitute_in_graph have a polyfill
+    # that Dynamo can trace, so they also need wrap_inline.
+    from .variables import TorchInGraphFunctionVariable
+
+    rule = trace_rules.lookup(fn)
+    top_level_in_graph = isinstance(rule, type) and issubclass(
+        rule, TorchInGraphFunctionVariable
+    )
+    has_polyfill = trace_rules.is_polyfilled_callable(fn)
+
+    try:
+        filename = inspect.getsourcefile(fn)
+    except TypeError:
+        filename = None
+    should_wrap_module_call_impl = OptimizedModule._should_wrap_module_call_impl(fn)
+    if config.debug_force_nested_calls and filename not in DONT_WRAP_FILES:
+        fn = external_utils.wrap_inline(fn)
+        # Create a new code object for `fn` so that functions have different
+        # recompilation caches.
+        # Copy hack since deepcopy doesn't actually give a new code object
+        fn.__code__ = fn.__code__.replace(co_varnames=fn.__code__.co_varnames)  # type: ignore[attr-defined]
+    elif config.wrap_top_frame or (
+        (
+            # exec/eval'd Python functions also report no source file
+            # but can be traced directly; wrapping collapses them onto
+            # wrap_inline's shared `inner` code (#124269).
+            (filename is None and not inspect.isfunction(fn))
+            or trace_rules.check(fn)
+            or top_level_in_graph
+            or has_polyfill
+        )
+        and (
+            getattr(fn, "__name__", "")
+            not in ["_call_impl", "_wrapped_call_impl", "_lazy_forward"]
+            or should_wrap_module_call_impl
+        )
+        and filename not in DONT_WRAP_FILES
+    ):
+        # call to a builtin without a frame for us to capture
+        fn = external_utils.wrap_inline(fn)
+    return fn
+
+
+def _always_optimize(fn: Any) -> None:
+    if not hasattr(fn, "__code__"):
+        raise RuntimeError(
+            textwrap.dedent(
+                """
+
+                torch._dynamo.optimize is called on a non function object.
+                If this is a callable class, please wrap the relevant code into a function and optimize the
+                wrapper function.
+
+                >> class CallableClass:
+                >>     def __init__(self) -> None:
+                >>         super().__init__()
+                >>         self.relu = torch.nn.ReLU()
+                >>
+                >>     def __call__(self, x):
+                >>         return self.relu(torch.sin(x))
+                >>
+                >>     def print_hello(self):
+                >>         print("Hello world")
+                >>
+                >> mod = CallableClass()
+
+                If you want to optimize the __call__ function and other code, wrap that up in a function
+
+                >> def wrapper_fn(x):
+                >>     y = mod(x)
+                >>     return y.sum()
+
+                and then optimize the wrapper_fn
+
+                >> opt_wrapper_fn = torch._dynamo.optimize(wrapper_fn)
+                """
+            )
+        )
+    always_optimize_code_objects[fn.__code__] = True
+
+
 class _TorchDynamoContext:
     def __init__(
         self,
@@ -1117,46 +1203,16 @@ class _TorchDynamoContext:
 
         if inspect.isclass(fn):
             # User has wrapped the class with a compile decorator. Apply to
-            # __call__. Must run before the caching_precompile block below,
-            # which would otherwise access fn.__code__ on the class and raise
+            # __call__. Must run before _initialize_lazy_package below, which
+            # would otherwise access fn.__code__ on the class and raise
             # AttributeError at decoration time.
-            cls_obj = fn
-            call = cls_obj.__call__
-            if config.caching_precompile and not hasattr(call, "__code__"):
-                call = external_utils.wrap_inline(call)
-            cls_obj.__call__ = self(call)
-            if issubclass(cls_obj, torch.nn.Module):
-                # NN module variable tracker directly inlines the _call_impl.
-                cls_obj._call_impl = self(cls_obj._call_impl)
-            return cls_obj
+            return self._compile_class(fn)
 
         # public api for compiler config/options
         def get_compiler_config() -> CompilerConfig | None:
             return self.compiler_config
 
-        from .package import DynamoCache
-
-        # If self._package is lazily initialized, we should check the dynamo cache now
-        if config.caching_precompile:
-            if self._package is not None and not self._package.is_initialized():
-                fn_key = fn.forward if isinstance(fn, torch.nn.Module) else fn
-                result = DynamoCache.load(fn_key)
-                if result is None:
-                    # Create a fresh CompilePackage
-                    self._package.initialize(fn_key, None, ignore_inlined_sources=False)
-                else:
-                    try:
-                        self._package.initialize(
-                            fn_key, result.dynamo, ignore_inlined_sources=False
-                        )
-                        self._package.install(result.backends)
-                    except RuntimeError:
-                        log.warning(
-                            "Failed to load entry from dynamo cache", exc_info=True
-                        )
-                        self._package.initialize(
-                            fn_key, None, ignore_inlined_sources=False
-                        )
+        self._initialize_lazy_package(fn)
 
         fn = innermost_fn(fn)
 
@@ -1196,83 +1252,14 @@ class _TorchDynamoContext:
 
         # Optimize the forward method of torch.nn.Module object
         if isinstance(fn, torch.nn.Module):
-            if type(fn) is torch.jit._script.RecursiveScriptModule:
-                raise RuntimeError(
-                    "torch.compile does not support compiling torch.jit.script or "
-                    "torch.jit.freeze models directly.\n\n"
-                    "Workaround: compile the original eager module instead:\n"
-                    "  model = torch.nn.Linear(3, 3)\n"
-                    "  compiled_model = torch.compile(model)  # compile the eager module\n\n"
-                    "torch.jit.script and torch.jit.freeze are deprecated in favor of "
-                    "torch.compile. See https://pytorch.org/docs/main/jit.html for details."
-                )
-            mod = fn
-            new_mod = OptimizedModule(mod, self)
-            # Save the function pointer to find the original callable while nesting
-            # of decorators.
-            new_mod._torchdynamo_orig_callable = mod.forward
-            new_mod._torchdynamo_wrapper_id = id(new_mod)
-
-            # when compiling torch.nn.Module,
-            # provide public api OptimizedModule.get_compiler_config()
-            # check mod, not new_mod: OptimizedModule.__getattr__ delegates to mod
-            if _static_getattr(mod, "get_compiler_config") is not None:
-                raise AssertionError(
-                    "new_mod already has a get_compiler_config attribute"
-                )
-            new_mod.get_compiler_config = get_compiler_config
-
-            return new_mod
+            return self._optimize_module(fn, get_compiler_config)
 
         if not callable(fn):
             raise AssertionError(
                 f"A callable function is expected, but {type(fn)} is provided."
             )
 
-        # NOTE [Top-level TorchInGraph and polyfilled functions]
-        # Some callables (e.g. torch.exp) are represented as TorchInGraphFunctionVariable
-        # when traced inside a frame. When such a function is passed directly to
-        # torch.compile, we detect it here so we can force it through wrap_inline.
-        # Similarly, functions registered via substitute_in_graph have a polyfill
-        # that Dynamo can trace, so they also need wrap_inline.
-        from .variables import TorchInGraphFunctionVariable
-
-        rule = trace_rules.lookup(fn)
-        top_level_in_graph = isinstance(rule, type) and issubclass(
-            rule, TorchInGraphFunctionVariable
-        )
-        has_polyfill = trace_rules.is_polyfilled_callable(fn)
-
-        try:
-            filename = inspect.getsourcefile(fn)
-        except TypeError:
-            filename = None
-        should_wrap_module_call_impl = OptimizedModule._should_wrap_module_call_impl(fn)
-        if config.debug_force_nested_calls and filename not in DONT_WRAP_FILES:
-            fn = external_utils.wrap_inline(fn)
-            # Create a new code object for `fn` so that functions have different
-            # recompilation caches.
-            # Copy hack since deepcopy doesn't actually give a new code object
-            fn.__code__ = fn.__code__.replace(co_varnames=fn.__code__.co_varnames)  # type: ignore[attr-defined]
-        elif config.wrap_top_frame or (
-            (
-                # exec/eval'd Python functions also report no source file
-                # but can be traced directly; wrapping collapses them onto
-                # wrap_inline's shared `inner` code (#124269).
-                (filename is None and not inspect.isfunction(fn))
-                or trace_rules.check(fn)
-                or top_level_in_graph
-                or has_polyfill
-            )
-            and (
-                getattr(fn, "__name__", "")
-                not in ["_call_impl", "_wrapped_call_impl", "_lazy_forward"]
-                or should_wrap_module_call_impl
-            )
-            and filename not in DONT_WRAP_FILES
-        ):
-            # call to a builtin without a frame for us to capture
-            fn = external_utils.wrap_inline(fn)
+        fn = _maybe_wrap_inline(fn)
 
         def do_nothing(*arg: Any, **kwargs: Any) -> None:
             pass
@@ -1493,43 +1480,74 @@ class _TorchDynamoContext:
         # If the function is called using torch._dynamo.optimize decorator, we
         # should prevent any type of skipping.
         if callback not in (None, False):
-            if not hasattr(fn, "__code__"):
-                raise RuntimeError(
-                    textwrap.dedent(
-                        """
-
-                        torch._dynamo.optimize is called on a non function object.
-                        If this is a callable class, please wrap the relevant code into a function and optimize the
-                        wrapper function.
-
-                        >> class CallableClass:
-                        >>     def __init__(self) -> None:
-                        >>         super().__init__()
-                        >>         self.relu = torch.nn.ReLU()
-                        >>
-                        >>     def __call__(self, x):
-                        >>         return self.relu(torch.sin(x))
-                        >>
-                        >>     def print_hello(self):
-                        >>         print("Hello world")
-                        >>
-                        >> mod = CallableClass()
-
-                        If you want to optimize the __call__ function and other code, wrap that up in a function
-
-                        >> def wrapper_fn(x):
-                        >>     y = mod(x)
-                        >>     return y.sum()
-
-                        and then optimize the wrapper_fn
-
-                        >> opt_wrapper_fn = torch._dynamo.optimize(wrapper_fn)
-                        """
-                    )
-                )
-            always_optimize_code_objects[fn.__code__] = True
+            _always_optimize(fn)
 
         return compile_wrapper
+
+    def _compile_class(self, cls_obj: type[Any]) -> type[Any]:
+        call = cls_obj.__call__
+        if config.caching_precompile and not hasattr(call, "__code__"):
+            call = external_utils.wrap_inline(call)
+        cls_obj.__call__ = self(call)
+        if issubclass(cls_obj, torch.nn.Module):
+            # NN module variable tracker directly inlines the _call_impl.
+            cls_obj._call_impl = self(cls_obj._call_impl)
+        return cls_obj
+
+    def _initialize_lazy_package(self, fn: Any) -> None:
+        from .package import DynamoCache
+
+        # If self._package is lazily initialized, we should check the dynamo cache now
+        if config.caching_precompile:
+            if self._package is not None and not self._package.is_initialized():
+                fn_key = fn.forward if isinstance(fn, torch.nn.Module) else fn
+                result = DynamoCache.load(fn_key)
+                if result is None:
+                    # Create a fresh CompilePackage
+                    self._package.initialize(fn_key, None, ignore_inlined_sources=False)
+                else:
+                    try:
+                        self._package.initialize(
+                            fn_key, result.dynamo, ignore_inlined_sources=False
+                        )
+                        self._package.install(result.backends)
+                    except RuntimeError:
+                        log.warning(
+                            "Failed to load entry from dynamo cache", exc_info=True
+                        )
+                        self._package.initialize(
+                            fn_key, None, ignore_inlined_sources=False
+                        )
+
+    def _optimize_module(
+        self,
+        mod: torch.nn.Module,
+        get_compiler_config: Callable[[], CompilerConfig | None],
+    ) -> OptimizedModule:
+        if type(mod) is torch.jit._script.RecursiveScriptModule:
+            raise RuntimeError(
+                "torch.compile does not support compiling torch.jit.script or "
+                "torch.jit.freeze models directly.\n\n"
+                "Workaround: compile the original eager module instead:\n"
+                "  model = torch.nn.Linear(3, 3)\n"
+                "  compiled_model = torch.compile(model)  # compile the eager module\n\n"
+                "torch.jit.script and torch.jit.freeze are deprecated in favor of "
+                "torch.compile. See https://pytorch.org/docs/main/jit.html for details."
+            )
+        new_mod = OptimizedModule(mod, self)
+        # Save the function pointer to find the original callable while nesting
+        # of decorators.
+        new_mod._torchdynamo_orig_callable = mod.forward
+        new_mod._torchdynamo_wrapper_id = id(new_mod)
+
+        # when compiling torch.nn.Module,
+        # provide public api OptimizedModule.get_compiler_config()
+        # check mod, not new_mod: OptimizedModule.__getattr__ delegates to mod
+        if _static_getattr(mod, "get_compiler_config") is not None:
+            raise AssertionError("new_mod already has a get_compiler_config attribute")
+        new_mod.get_compiler_config = get_compiler_config
+
+        return new_mod
 
 
 class OptimizeContext(_TorchDynamoContext):
