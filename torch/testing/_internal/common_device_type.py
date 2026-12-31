@@ -2653,6 +2653,17 @@ def expectedFailureXPU(fn):
     return expectedFailure("xpu")(fn)
 
 
+def _test_case_device_type(slf) -> str | None:
+    # Device-generic classes carry device_type; inductor-style TestCases carry a
+    # device string; the rest run on whatever accelerator is current.
+    for attr in ("device_type", "device"):
+        value = getattr(slf, attr, None)
+        if isinstance(value, str):
+            return torch.device(value).type
+    acc = torch.accelerator.current_accelerator()
+    return None if acc is None else acc.type
+
+
 def xfailOn(
     device_type: str | Sequence[str],
     *,
@@ -2671,9 +2682,9 @@ def xfailOn(
 
     ``condition``, if given, receives the test's parameters (e.g. ``dtype``,
     ``op``, parametrized args) and narrows the xfail to the instances where it
-    returns True. It makes this a parametrizer, so it must then be used as a
-    direct decorator on a generic test, not inside ``DecorateInfo`` or
-    ``subtest(decorators=[...])``, where parametrizers are a no-op.
+    returns True. It requires the test class to be instantiated by
+    ``instantiate_device_type_tests`` or ``instantiate_parametrized_tests``;
+    without ``condition`` the decorator works on any TestCase.
 
     Example::
 
