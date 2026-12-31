@@ -115,6 +115,8 @@ from .runtime.benchmarking import benchmarker
 from .runtime.hints import DeviceProperties, ReductionHint
 from .sizevars import is_range_bound
 from .utils import (
+    _extern_grouped_mm_needs_offsets_on_host,
+    _grouped_mm_ops,
     argsort,
     argsort_sym,
     cache_on_self,
@@ -8303,6 +8305,19 @@ class ExternKernel(InputsKernel):
         self.fx_node = V.graph.current_node
         # Annotations dict for storing metadata (e.g., KernelTemplateChoice)
         self.annotations: dict[str, object] = {}
+        if (
+            isinstance(self.op_overload, torch._ops.OpOverload)
+            and self.op_overload in _grouped_mm_ops()
+            and not V.graph.partition_plan.cudagraphs_per_partition
+            and not V.graph.disable_cudagraphs_reason
+            and _extern_grouped_mm_needs_offsets_on_host(self)
+        ):
+            msg = "aten._grouped_mm fallback copies offsets to host and is not compatible with CUDA graphs"
+            if self.fx_node is not None and (
+                stack_trace := self.fx_node.meta.get("stack_trace", None)
+            ):
+                msg = f"{msg} Found from : \n {stack_trace}"
+            V.graph.disable_cudagraphs_reason = msg
 
     def get_outputs(self) -> list[Buffer]:
         return [self, *self.mutation_outputs]

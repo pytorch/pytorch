@@ -12,6 +12,8 @@
 namespace at::native {
 
 #if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 13030
+// Keep in sync with `_MAX_CUBLASLT_GROUPED_BATCH_COUNT` in
+// `torch/_inductor/utils.py`.
 constexpr int kMaxCublasGroupedBatchCount = 1024;
 
 struct cublasGroupedArgs {

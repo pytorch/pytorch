@@ -12,14 +12,7 @@ from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
 
 from ..codegen.wrapper import PythonWrapperCodegen
-from ..ir import (
-    ChoiceCaller,
-    ExternKernel,
-    FlexibleLayout,
-    is_unaligned,
-    Layout,
-    TensorBox,
-)
+from ..ir import ChoiceCaller, FlexibleLayout, is_unaligned, Layout, TensorBox
 from ..kernel_inputs import GroupedMMKernelInputs
 from ..lowering import fallback_handler, register_lowering
 from ..select_algorithm import (
@@ -32,7 +25,6 @@ from ..utils import (
     flydsl_device_properties,
     flydsl_xcc_count,
     GPU_ALIGN_BYTES,
-    grouped_mm_needs_offsets_on_host,
     is_bf16x9_matmul,
     use_aten_gemm_kernels,
     use_blackwell_cutedsl_grouped_mm,
@@ -378,40 +370,6 @@ def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
     return offs.to(dtype=offs_box.get_dtype(), device=offs_box.get_device())
 
 
-def _maybe_disable_cudagraphs_for_grouped_mm(
-    node: TensorBox,
-    extern_kernel_choice: ExternKernelChoice,
-    mat_a: TensorBox,
-    offs: TensorBox | None,
-) -> None:
-    # Skip when partitioning splits off cudagraph-unsafe ops: is_cudagraph_unsafe_op
-    # handles ATen extern _grouped_mm per partition. In whole-graph / AOTI mode,
-    # disable CUDA graphs only if ATen extern was selected (template kernels do
-    # not copy `offs` to host).
-    if (
-        extern_kernel_choice is not aten__grouped_mm
-        or offs is None
-        or V.graph.partition_plan.cudagraphs_per_partition
-        or V.graph.disable_cudagraphs_reason
-        or not isinstance(node.get_defining_op(), ExternKernel)
-    ):
-        return
-    offs_size = offs.get_size()
-    num_groups = offs_size[0] if len(offs_size) >= 1 else None
-    if grouped_mm_needs_offsets_on_host(
-        mat_a.get_dtype(),
-        device=mat_a.get_device(),
-        num_groups=num_groups,
-    ):
-        msg = "aten._grouped_mm fallback copies offsets to host and is not compatible with CUDA graphs"
-        fx_node = V.graph.current_node
-        if fx_node is not None and (
-            stack_trace := fx_node.meta.get("stack_trace", None)
-        ):
-            msg = f"{msg} Found from : \n {stack_trace}"
-        V.graph.disable_cudagraphs_reason = msg
-
-
 def _tuned_grouped_mm_common(
     operator_name: str,
     algorithm_name: str,
@@ -485,9 +443,6 @@ def _tuned_grouped_mm_common(
         choices.append(aten_choice)
         node, _ = autotune_select_algorithm(
             algorithm_name, choices, input_nodes, layout
-        )
-        _maybe_disable_cudagraphs_for_grouped_mm(
-            node, extern_kernel_choice, mat_a, offs
         )
         return node
     if use_aten_gemm_kernels():
@@ -611,7 +566,6 @@ def _tuned_grouped_mm_common(
     node, _ = autotune_select_algorithm(
         algorithm_name, choices, input_nodes, layout, input_gen_fns=input_gen_fns
     )
-    _maybe_disable_cudagraphs_for_grouped_mm(node, extern_kernel_choice, mat_a, offs)
     return node
 
 

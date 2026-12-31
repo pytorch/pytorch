@@ -2821,21 +2821,25 @@ _MAX_CUBLASLT_GROUPED_BATCH_COUNT = 1024
 def grouped_mm_needs_offsets_on_host(
     dtype: torch.dtype,
     device: torch.device | None = None,
-    num_groups: int | SymInt | sympy.Expr | None = None,
+    num_groups: int | SymInt | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> bool:
-    """Whether ATen's `_grouped_mm` must read `offs` on the host for this call.
+    """Whether ATen's `_grouped_mm` must read `offs` on the host on CUDA.
+
+    Returns `False` on non-CUDA devices and on ROCm (ROCm is intentionally left
+    unchanged).
 
     Keep in sync with `select_grouped_mm_kernel` in
     `aten/src/ATen/native/cuda/GroupedBlas.cpp` and
     `kMaxCublasGroupedBatchCount` in
     `aten/src/ATen/native/cuda/CublasGroupedArgs.h`.
 
-    `select_grouped_mm_kernel` picks a fused kernel from arch, dtype, compiled
-    CUDA version, and (for cuBLASLt) group count. Everything else lands in
-    `_grouped_mm_fallback`, which does `offs.cpu()` followed by one `mm` per
-    group (`GroupedMMUtils.h`), and that device-to-host copy cannot be captured
-    by a CUDA graph. The 3D x 3D case is exempt: it has no `offs` and falls
-    through to a plain `bmm`.
+    `select_grouped_mm_kernel` picks a fused kernel from arch, dtype,
+    `out_dtype`, compiled CUDA version, and (for cuBLASLt) group count.
+    Everything else lands in `_grouped_mm_fallback`, which does `offs.cpu()`
+    followed by one `mm` per group (`GroupedMMUtils.h`), and that
+    device-to-host copy cannot be captured by a CUDA graph. The 3D x 3D case is
+    exempt: it has no `offs` and falls through to a plain `bmm`.
     """
     if not torch.cuda.is_available():
         return False
@@ -2846,6 +2850,8 @@ def grouped_mm_needs_offsets_on_host(
         return False
     if device is not None and torch.device(device).type != "cuda":
         return False
+    if out_dtype is not None and out_dtype != dtype:
+        return True
     major = torch.cuda.get_device_capability(device)[0]
     # CUTLASS grouped GEMM: bf16 only, sm90/sm100 only (no group-count cap).
     if major in (9, 10) and dtype == torch.bfloat16:
@@ -2866,35 +2872,18 @@ def grouped_mm_needs_offsets_on_host(
             and torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
         )
         if cublaslt_dtype and num_groups is not None:
-            if isinstance(num_groups, sympy.Basic):
-                if isinstance(num_groups, sympy.Integer):
-                    if 1 <= int(num_groups) <= _MAX_CUBLASLT_GROUPED_BATCH_COUNT:
-                        return False
-                else:
-                    from .virtualized import V
+            from torch.fx.experimental.symbolic_shapes import (
+                statically_known_true,
+                sym_and,
+            )
 
-                    sizevars = getattr(V.graph, "sizevars", None)
-                    if (
-                        sizevars is not None
-                        and sizevars.statically_known_geq(num_groups, 1)
-                        and sizevars.statically_known_leq(
-                            num_groups, _MAX_CUBLASLT_GROUPED_BATCH_COUNT
-                        )
-                    ):
-                        return False
-            else:
-                from torch.fx.experimental.symbolic_shapes import (
-                    statically_known_true,
-                    sym_and,
+            if statically_known_true(
+                sym_and(
+                    num_groups >= 1,
+                    num_groups <= _MAX_CUBLASLT_GROUPED_BATCH_COUNT,
                 )
-
-                if statically_known_true(
-                    sym_and(
-                        num_groups >= 1,
-                        num_groups <= _MAX_CUBLASLT_GROUPED_BATCH_COUNT,
-                    )
-                ):
-                    return False
+            ):
+                return False
     return True
 
 
@@ -5801,84 +5790,58 @@ def fx_node_crosses_devices(fx_node: torch.fx.Node) -> bool:
     return len(devices) > 1
 
 
+@functools.cache
+def _grouped_mm_ops() -> tuple[torch._ops.OpOverload, ...]:
+    return (
+        torch.ops.aten._grouped_mm.default,
+        torch.ops.aten._grouped_mm.out,
+    )
+
+
 def _extern_grouped_mm_needs_offsets_on_host(node: ExternKernel) -> bool:
     """Whether a lowered ATen `_grouped_mm` extern node will copy `offs` to host.
 
     Checked post-lowering on extern/fallback kernels only, so template lowerings
     (e.g. `triton_grouped_mm_template`) remain cudagraphable.
     """
-    from torch.fx.operator_schemas import normalize_function
-
-    from . import ir
-
-    grouped_mm_ops = tuple(
-        op
-        for op in (
-            torch.ops.aten._grouped_mm.default,
-            getattr(torch.ops.aten._grouped_mm, "out", None),
-        )
-        if op is not None
-    )
-    op_overload = getattr(node, "op_overload", None)
-    if op_overload not in grouped_mm_ops:
+    op_overload = node.op_overload
+    if (
+        not isinstance(op_overload, torch._ops.OpOverload)
+        or op_overload not in _grouped_mm_ops()
+    ):
         return False
 
     fx_node = getattr(node, "fx_node", None)
-    if fx_node is not None and fx_node.target in grouped_mm_ops:
-        normalized = normalize_function(
-            fx_node.target,
-            fx_node.args,
-            fx_node.kwargs,
-            normalize_to_only_use_kwargs=True,
-        )
-        if normalized is not None:
-            _, kwargs = normalized
-            offs = kwargs.get("offs")
-            if offs is None:
-                return False
-            input_node = kwargs.get("input", kwargs.get("self"))
-            if input_node is None:
-                return True
-            input_val = input_node.meta["val"]
-            offs_val = offs.meta["val"]
-            num_groups = offs_val.shape[0] if offs_val.ndim >= 1 else None
-            return grouped_mm_needs_offsets_on_host(
-                input_val.dtype,
-                device=input_val.device,
-                num_groups=num_groups,
-            )
+    if not isinstance(fx_node, torch.fx.Node):
+        return False
+    target = fx_node.target
+    if not isinstance(target, torch._ops.OpOverload) or target not in _grouped_mm_ops():
+        return False
 
-    if isinstance(node, ir.FallbackKernel):
-        args, kwargs = node.unflatten_args(node.inputs, node.constant_args)
-        normalized = normalize_function(
-            op_overload,
-            tuple(args),
-            kwargs,
-            normalize_to_only_use_kwargs=True,
-        )
-        if normalized is None:
-            return True
-        _, norm_kwargs = normalized
-        offs = norm_kwargs.get("offs")
-        if offs is None:
-            return False
-        mat_a = norm_kwargs.get("input", norm_kwargs.get("self"))
-        if mat_a is None:
-            return True
-    else:
-        # When fx_node is absent (e.g. deferred MultiTemplateBuffer
-        # finalization), `aten__grouped_mm` binds inputs as [mat_a, mat_b] or
-        # [mat_a, mat_b, offs].
-        if len(node.inputs) < 3:
-            return False
-        mat_a, offs = node.inputs[0], node.inputs[2]
+    from torch.fx.operator_schemas import normalize_function
 
-    offs_size = offs.get_size()
-    num_groups = offs_size[0] if len(offs_size) >= 1 else None
+    normalized = normalize_function(
+        target,
+        fx_node.args,
+        fx_node.kwargs,
+        normalize_to_only_use_kwargs=True,
+    )
+    if normalized is None:
+        return True
+    _, kwargs = normalized
+    offs = kwargs.get("offs")
+    if offs is None:
+        return False
+    input_node = kwargs["input"]
+    input_val = input_node.meta["val"]
+    offs_val = offs.meta["val"]
+    num_groups = offs_val.shape[0] if offs_val.ndim >= 1 else None
+    out_dtype = kwargs.get("out_dtype")
     return grouped_mm_needs_offsets_on_host(
-        mat_a.get_dtype(),
-        device=mat_a.get_device(),
+        input_val.dtype,
+        device=input_val.device,
         num_groups=num_groups,
+        out_dtype=out_dtype if isinstance(out_dtype, torch.dtype) else None,
     )
 
 

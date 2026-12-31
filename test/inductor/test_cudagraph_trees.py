@@ -6624,14 +6624,16 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @onlyCUDA
         @torch._inductor.config.patch("graph_partition", False)
         @skipIfRocm
-        def test_grouped_mm_whole_graph_cudagraph_fallback_vs_triton(self, device):
-            from unittest import mock
-
+        @parametrize("fallback_by_default", [False, True])
+        def test_grouped_mm_whole_graph_cudagraph_disables_on_aten_fallback(
+            self, device, fallback_by_default
+        ):
             import torch.nn.functional as F
-            from torch._inductor.kernel.mm_grouped import has_grouped_mm_triton_support
 
             # ATen fallback (fp32 always copies offs to host): whole-graph mode
-            # must disable CUDA graphs cleanly instead of crashing capture.
+            # must disable CUDA graphs cleanly instead of crashing capture, both
+            # when selected via tuned_grouped_mm (ExternKernelAlloc) and when
+            # lowered via make_fallback / fallback_by_default (FallbackKernel).
             num_groups = 4
             weight_fp32 = torch.randn(
                 num_groups, 64, 32, device=device, dtype=torch.float32
@@ -6652,7 +6654,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             log_stream, ctx = logs_to_string(
                 "torch._inductor.cudagraph_utils", "cudagraphs"
             )
-            with ctx():
+            with (
+                torch._inductor.config.patch(
+                    "fallback_by_default", fallback_by_default
+                ),
+                ctx(),
+            ):
                 for _ in range(3):
                     actual_fp32 = compiled_fp32(x_fp32, offs)
                     self.assertEqual(actual_fp32, expected_fp32, atol=1e-2, rtol=1e-2)
@@ -6662,43 +6669,51 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
             self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
 
+        @onlyCUDA
+        @torch._inductor.config.patch("graph_partition", False)
+        @skipIfRocm
+        def test_grouped_mm_whole_graph_cudagraph_triton_stays_capturable(self, device):
+            from unittest import mock
+
+            import torch.nn.functional as F
+            from torch._inductor.kernel.mm_grouped import has_grouped_mm_triton_support
+
+            if not has_grouped_mm_triton_support():
+                self.skipTest("Requires Triton grouped_mm support (sm90+)")
+
             # Triton template selection: even when ATen would need a host copy
             # (e.g. fp16 with CUDA < 13.3), choosing the Triton template keeps
             # whole-graph CUDA graphs enabled.
-            if has_grouped_mm_triton_support():
-                weight_fp16 = torch.randn(
-                    num_groups, 64, 64, device=device, dtype=torch.float16
-                )
-                x_fp16 = torch.randn(
-                    num_groups * 32, 64, device=device, dtype=torch.float16
-                )
-                offs_fp16 = torch.arange(
-                    32, num_groups * 32 + 1, 32, device=device, dtype=torch.int32
-                )
+            num_groups = 4
+            weight_fp16 = torch.randn(
+                num_groups, 64, 64, device=device, dtype=torch.float16
+            )
+            x_fp16 = torch.randn(
+                num_groups * 32, 64, device=device, dtype=torch.float16
+            )
+            offs_fp16 = torch.arange(
+                32, num_groups * 32 + 1, 32, device=device, dtype=torch.int32
+            )
 
-                def f_fp16(x, offs):
-                    return F.grouped_mm(x, weight_fp16, offs=offs) * 2.0
+            def f_fp16(x, offs):
+                return F.grouped_mm(x, weight_fp16, offs=offs) * 2.0
 
-                expected_fp16 = f_fp16(x_fp16, offs_fp16)
-                counters.clear()
-                with (
-                    torch._inductor.config.patch(
-                        {"max_autotune_gemm_backends": "TRITON"}
-                    ),
-                    mock.patch("torch._C._cuda_getCompiledVersion", return_value=12080),
-                ):
-                    compiled_fp16 = torch.compile(
-                        f_fp16, mode="max-autotune", fullgraph=True
-                    )
-                    for _ in range(3):
-                        actual_fp16 = compiled_fp16(x_fp16, offs_fp16)
-                        self.assertEqual(
-                            actual_fp16, expected_fp16, atol=1e-1, rtol=1e-1
-                        )
+            expected_fp16 = f_fp16(x_fp16, offs_fp16)
+            counters.clear()
+            with (
+                torch._inductor.config.patch({"max_autotune_gemm_backends": "TRITON"}),
+                mock.patch("torch._C._cuda_getCompiledVersion", return_value=12080),
+            ):
+                compiled_fp16 = torch.compile(
+                    f_fp16, mode="max-autotune", fullgraph=True
+                )
+                for _ in range(3):
+                    actual_fp16 = compiled_fp16(x_fp16, offs_fp16)
+                    self.assertEqual(actual_fp16, expected_fp16, atol=1e-1, rtol=1e-1)
 
-                self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
-                self.assertIsNotNone(self.get_manager())
-                self.assertGreaterEqual(self.get_manager().new_graph_id().id, 1)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+            self.assertIsNotNone(self.get_manager())
+            self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @onlyCUDA
         @skipIfRocm
@@ -6757,6 +6772,31 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertFalse(
                     grouped_mm_needs_offsets_on_host(
                         torch.bfloat16, device=target_dev, num_groups=1025
+                    )
+                )
+                # Mismatched out_dtype forces the host-syncing fallback.
+                self.assertTrue(
+                    grouped_mm_needs_offsets_on_host(
+                        torch.bfloat16,
+                        device=target_dev,
+                        num_groups=4,
+                        out_dtype=torch.float32,
+                    )
+                )
+                self.assertTrue(
+                    grouped_mm_needs_offsets_on_host(
+                        torch.float16,
+                        device=target_dev,
+                        num_groups=4,
+                        out_dtype=torch.float32,
+                    )
+                )
+                self.assertFalse(
+                    grouped_mm_needs_offsets_on_host(
+                        torch.float16,
+                        device=target_dev,
+                        num_groups=4,
+                        out_dtype=torch.float16,
                     )
                 )
 
@@ -6848,141 +6888,6 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     grouped_mm_needs_offsets_on_host(
                         torch.float16, device=device, num_groups=u_bounded
                     )
-                )
-
-                # sympy.Basic inputs (as returned by IR Buffer.get_size()).
-                import sympy
-
-                from torch._inductor import ir
-                from torch._inductor.utils import (
-                    _extern_grouped_mm_needs_offsets_on_host,
-                )
-                from torch._inductor.virtualized import V
-
-                self.assertFalse(
-                    grouped_mm_needs_offsets_on_host(
-                        torch.float16, device=device, num_groups=sympy.Integer(1024)
-                    )
-                )
-                self.assertTrue(
-                    grouped_mm_needs_offsets_on_host(
-                        torch.float16, device=device, num_groups=sympy.Integer(1025)
-                    )
-                )
-
-                g_sym = sympy.Symbol("g")
-                # Outside a graph (V.graph is NullHandler), symbolic sympy.Expr
-                # stays conservatively unsafe.
-                self.assertTrue(
-                    grouped_mm_needs_offsets_on_host(
-                        torch.float16, device=device, num_groups=g_sym
-                    )
-                )
-                mock_sizevars = mock.MagicMock()
-                mock_sizevars.statically_known_geq.return_value = True
-                mock_sizevars.statically_known_leq.return_value = True
-                mock_graph = mock.MagicMock(sizevars=mock_sizevars)
-                with V.set_graph_handler(mock_graph):
-                    self.assertFalse(
-                        grouped_mm_needs_offsets_on_host(
-                            torch.float16, device=device, num_groups=g_sym
-                        )
-                    )
-                    mock_sizevars.statically_known_leq.return_value = False
-                    self.assertTrue(
-                        grouped_mm_needs_offsets_on_host(
-                            torch.float16, device=device, num_groups=g_sym
-                        )
-                    )
-
-                # Direct checks on _extern_grouped_mm_needs_offsets_on_host when
-                # fx_node is None: ExternKernel with/without offs, and
-                # FallbackKernel with offs / without offs / .out overload.
-                def _make_ir_buf(dtype, size):
-                    buf = mock.MagicMock()
-                    buf.get_dtype.return_value = dtype
-                    buf.get_device.return_value = torch.device(device)
-                    buf.get_size.return_value = size
-                    return buf
-
-                mat_a_fp16 = _make_ir_buf(torch.float16, [8, 64])
-                mat_b_fp16 = _make_ir_buf(torch.float16, [4, 64, 32])
-                offs_safe = _make_ir_buf(torch.int32, [sympy.Integer(1024)])
-                offs_unsafe = _make_ir_buf(torch.int32, [sympy.Integer(1025)])
-
-                extern_with_offs_unsafe = mock.MagicMock(
-                    spec=ir.ExternKernelAlloc,
-                    op_overload=torch.ops.aten._grouped_mm.default,
-                    fx_node=None,
-                    inputs=[mat_a_fp16, mat_b_fp16, offs_unsafe],
-                )
-                self.assertTrue(
-                    _extern_grouped_mm_needs_offsets_on_host(extern_with_offs_unsafe)
-                )
-
-                extern_with_offs_safe = mock.MagicMock(
-                    spec=ir.ExternKernelAlloc,
-                    op_overload=torch.ops.aten._grouped_mm.default,
-                    fx_node=None,
-                    inputs=[mat_a_fp16, mat_b_fp16, offs_safe],
-                )
-                self.assertFalse(
-                    _extern_grouped_mm_needs_offsets_on_host(extern_with_offs_safe)
-                )
-
-                extern_no_offs = mock.MagicMock(
-                    spec=ir.ExternKernelAlloc,
-                    op_overload=torch.ops.aten._grouped_mm.default,
-                    fx_node=None,
-                    inputs=[mat_a_fp16, mat_b_fp16],
-                )
-                self.assertFalse(
-                    _extern_grouped_mm_needs_offsets_on_host(extern_no_offs)
-                )
-
-                fallback_with_offs = mock.MagicMock(
-                    spec=ir.FallbackKernel,
-                    op_overload=torch.ops.aten._grouped_mm.default,
-                    fx_node=None,
-                    inputs=[mat_a_fp16, mat_b_fp16, offs_unsafe],
-                    constant_args=(),
-                    unflatten_args=lambda inputs, consts: (
-                        [inputs[0], inputs[1]],
-                        {"offs": inputs[2]},
-                    ),
-                )
-                self.assertTrue(
-                    _extern_grouped_mm_needs_offsets_on_host(fallback_with_offs)
-                )
-
-                fallback_out_with_offs = mock.MagicMock(
-                    spec=ir.FallbackKernel,
-                    op_overload=torch.ops.aten._grouped_mm.out,
-                    fx_node=None,
-                    inputs=[mat_a_fp16, mat_b_fp16, offs_unsafe, mat_a_fp16],
-                    constant_args=(),
-                    unflatten_args=lambda inputs, consts: (
-                        [inputs[0], inputs[1]],
-                        {"offs": inputs[2], "out": inputs[3]},
-                    ),
-                )
-                self.assertTrue(
-                    _extern_grouped_mm_needs_offsets_on_host(fallback_out_with_offs)
-                )
-
-                fallback_no_offs = mock.MagicMock(
-                    spec=ir.FallbackKernel,
-                    op_overload=torch.ops.aten._grouped_mm.default,
-                    fx_node=None,
-                    inputs=[mat_a_fp16, mat_b_fp16],
-                    constant_args=(),
-                    unflatten_args=lambda inputs, consts: (
-                        [inputs[0], inputs[1]],
-                        {"offs": None},
-                    ),
-                )
-                self.assertFalse(
-                    _extern_grouped_mm_needs_offsets_on_host(fallback_no_offs)
                 )
 
         @torch._inductor.config.patch("graph_partition", True)

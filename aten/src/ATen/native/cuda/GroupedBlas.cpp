@@ -1143,6 +1143,9 @@ c10::ScalarType out_dtype) {
 
 enum class GroupedMMKernel { Fallback, CublasLt, Cutlass, CkTile, Ck };
 
+// Keep in sync with `grouped_mm_needs_offsets_on_host` in
+// `torch/_inductor/utils.py` (Inductor relies on this dispatch to decide
+// whether `_grouped_mm` with `offs` falls back to a host sync).
 static GroupedMMKernel select_grouped_mm_kernel(const Tensor& mat_a, const Tensor& mat_b,
 const std::optional<at::Tensor>& offs,
 std::optional<c10::ScalarType> out_dtype) {
