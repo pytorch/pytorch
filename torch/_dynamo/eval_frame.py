@@ -2271,6 +2271,134 @@ class _ExportCapture:
     graph_captured_result: tuple[torch.Tensor, ...] | None = None
 
 
+def _solve_export_dim_constraints(
+    fake_mode: FakeTensorMode | CppFakeTensorMode | None,
+    call_to_inspect: Callable[..., Any],
+    original_signature: inspect.Signature,
+    dynamic_shapes: _DynamicShapesInput,
+    constraint_violation_error: ConstraintViolationError | None,
+) -> ConstraintViolationError | None:
+    """Solves the dim constraints of export's shape env and returns the error to raise, if any."""
+    if (
+        (shape_env := getattr(fake_mode, "shape_env", None)) is not None
+        and (dim_constraints := shape_env.dim_constraints) is not None
+        and not isinstance(
+            call_to_inspect, (torch._ops.OpOverloadPacket, torch._ops.OpOverload)
+        )
+        and not trace_rules.check(call_to_inspect)
+    ):
+        dim_constraints.solve()
+
+        forced_specializations = dim_constraints.forced_specializations()
+
+        msg = dim_constraints.prettify_results(
+            original_signature,
+            dynamic_shapes,
+            constraint_violation_error,
+            forced_specializations,
+        )
+        if constraint_violation_error:
+            constraint_violation_error.args = (
+                constraint_violation_error.args[0] + msg,
+            )
+        else:
+            if forced_specializations:
+                constraint_violation_error = ConstraintViolationError(msg)
+            else:
+                log.info(
+                    "Summary of dimension constraints:%s",
+                    msg,
+                )
+
+        # Error if we have any constraints on static values
+
+        for k in shape_env.var_to_range:
+            if isinstance(k, sympy.Integer):
+                constraint_violation_error = ConstraintViolationError(
+                    f"{''.join(traceback.format_list(shape_env.var_to_stack[k]))}\n"
+                    "It appears that you're trying to set a constraint on a "
+                    f"value which we evaluated to have a static value of {k}. "
+                    'Set TORCH_LOGS="+export" for more information.'
+                )
+    return constraint_violation_error
+
+
+def _export_graph_without_tensor_ops(
+    original_signature: inspect.Signature, flat_args: list[Any]
+) -> tuple[
+    torch.fx.GraphModule, FakeTensorMode, list[Any], tuple[Any, ...], tuple[Any, ...]
+]:
+    """Builds the graph of an f in which Dynamo found no tensor operations, with what export records for it."""
+    # If the module does not contain any tensor computation, we would create a graph with inputs and outputs.
+    # To be consistent with the graph traced by dynamo, `graph` will have only tensor inputs as placeholders
+    # and tensor outputs as output nodes. non-tensor inputs and outputs will be added when rewriting signature.
+    # We will also construct the `example_inputs`, `graph_captured_input`, and `graph_captured_result` corresponding
+    # to `graph`.
+    example_inputs = []
+    graph_captured_input = ()
+    graph_captured_result = ()
+    fake_mode = torch._subclasses.FakeTensorMode(shape_env=ShapeEnv(), export=True)
+    parameter_names = list(original_signature.parameters.keys())
+    fx_graph = torch.fx.Graph()
+    for i, name in enumerate(parameter_names):
+        if torch.is_tensor(flat_args[i]):
+            node = fx_graph.placeholder(name)
+            node.meta["val"] = fake_mode.from_tensor(flat_args[i], static_shapes=True)
+            graph_captured_input = graph_captured_input + (flat_args[i],)
+            example_inputs.append(flat_args[i])
+    fx_graph.output(graph_captured_result)
+    module = torch.nn.Module()
+    graph = torch.fx.GraphModule(module, fx_graph)
+    log.info(
+        "Failed to capture a graph during tracing as no tensor operations were found.:\n\n%s",
+        graph.print_readable(print_output=False, colored=True),
+    )
+    return graph, fake_mode, example_inputs, graph_captured_input, graph_captured_result
+
+
+def _export_aten_graph(
+    graph: torch.fx.GraphModule,
+    fake_mode: FakeTensorMode | CppFakeTensorMode,
+    example_fake_inputs: list[Any],
+    decomposition_table: _DecompositionTable | None,
+    pre_dispatch: bool,
+) -> torch.fx.GraphModule:
+    """Retraces the graph Dynamo captured into a graph of ATen operators with make_fx."""
+
+    # Running graph with interpreter is needed for propagating the stack_trace
+    def graph_with_interpreter(*args: Any) -> Any:
+        with torch.fx.traceback.preserve_node_meta():
+            return torch.fx.Interpreter(graph).run(*args)  # type: ignore[arg-type]
+
+    with unset_fake_temporarily(), enable_python_dispatcher(), fake_mode:
+        try:
+            graph = make_fx(
+                graph_with_interpreter,
+                decomposition_table=decomposition_table,
+                tracing_mode="real",
+                _allow_non_fake_inputs=True,
+                pre_dispatch=pre_dispatch,
+                _allow_fake_constant=False,
+            )(*example_fake_inputs)
+        except CondOpArgsMismatchError as e:
+            # Wrap the internal error to the user-facing error
+            raise UserError(  # noqa: B904
+                UserErrorType.DYNAMIC_CONTROL_FLOW,
+                str(e),
+                case_name="cond_operands",
+            )
+
+    if graph is None:
+        raise AssertionError("graph must not be None after tracing")
+    for node in graph.graph.find_nodes(op="get_attr"):
+        if isinstance(getattr(graph, node.target), torch.Tensor):  # type: ignore[arg-type]
+            node.meta["val"] = fake_mode.from_tensor(
+                getattr(graph, node.target),  # type: ignore[arg-type]
+                static_shapes=True,
+            )
+    return graph
+
+
 def export(
     f: Callable[..., Any],
     *extra_args: Any,
@@ -2568,48 +2696,14 @@ def export(
         graph_captured_input = capture.graph_captured_input
         graph_captured_result = capture.graph_captured_result
 
-        if (
-            not disable_constraint_solver
-            and (shape_env := getattr(fake_mode, "shape_env", None)) is not None
-            and (dim_constraints := shape_env.dim_constraints) is not None
-            and not isinstance(
-                call_to_inspect, (torch._ops.OpOverloadPacket, torch._ops.OpOverload)
-            )
-            and not trace_rules.check(call_to_inspect)
-        ):
-            dim_constraints.solve()
-
-            forced_specializations = dim_constraints.forced_specializations()
-
-            msg = dim_constraints.prettify_results(
+        if not disable_constraint_solver:
+            constraint_violation_error = _solve_export_dim_constraints(
+                fake_mode,
+                call_to_inspect,
                 original_signature,
                 dynamic_shapes,
                 constraint_violation_error,
-                forced_specializations,
             )
-            if constraint_violation_error:
-                constraint_violation_error.args = (
-                    constraint_violation_error.args[0] + msg,
-                )
-            else:
-                if forced_specializations:
-                    constraint_violation_error = ConstraintViolationError(msg)
-                else:
-                    log.info(
-                        "Summary of dimension constraints:%s",
-                        msg,
-                    )
-
-            # Error if we have any constraints on static values
-
-            for k in shape_env.var_to_range:
-                if isinstance(k, sympy.Integer):
-                    constraint_violation_error = ConstraintViolationError(
-                        f"{''.join(traceback.format_list(shape_env.var_to_stack[k]))}\n"
-                        "It appears that you're trying to set a constraint on a "
-                        f"value which we evaluated to have a static value of {k}. "
-                        'Set TORCH_LOGS="+export" for more information.'
-                    )
         if constraint_violation_error:
             raise constraint_violation_error
 
@@ -2618,38 +2712,17 @@ def export(
                 raise AssertionError(
                     "Failed to produce a graph during tracing as no tensor operations were found and same_signature is False."
                 )
-            # If the module does not contain any tensor computation, we would create a graph with inputs and outputs.
-            # To be consistent with the graph traced by dynamo, `graph` will have only tensor inputs as placeholders
-            # and tensor outputs as output nodes. non-tensor inputs and outputs will be added when rewriting signature.
-            # We will also construct the `example_inputs`, `graph_captured_input`, and `graph_captured_result` corresponding
-            # to `graph`.
-            example_inputs = []
-            graph_captured_input = ()
-            graph_captured_result = ()
-            fake_mode = torch._subclasses.FakeTensorMode(
-                shape_env=ShapeEnv(), export=True
-            )
             if out_guards is None:
                 out_guards = _guards.GuardsSet()
             if out_guards is None:  # suppress mypy error
                 raise AssertionError("out_guards must not be None")
-            parameter_names = list(original_signature.parameters.keys())
-            fx_graph = torch.fx.Graph()
-            for i, name in enumerate(parameter_names):
-                if torch.is_tensor(flat_args[i]):
-                    node = fx_graph.placeholder(name)
-                    node.meta["val"] = fake_mode.from_tensor(
-                        flat_args[i], static_shapes=True
-                    )
-                    graph_captured_input = graph_captured_input + (flat_args[i],)
-                    example_inputs.append(flat_args[i])
-            fx_graph.output(graph_captured_result)
-            module = torch.nn.Module()
-            graph = torch.fx.GraphModule(module, fx_graph)
-            log.info(
-                "Failed to capture a graph during tracing as no tensor operations were found.:\n\n%s",
-                graph.print_readable(print_output=False, colored=True),
-            )
+            (
+                graph,
+                fake_mode,
+                example_inputs,
+                graph_captured_input,
+                graph_captured_result,
+            ) = _export_graph_without_tensor_ops(original_signature, flat_args)
         else:
             if out_guards is None:
                 raise AssertionError("Failed to produce guards during tracing")
@@ -2673,37 +2746,9 @@ def export(
         ]
 
         if aten_graph:
-            # Running graph with interpreter is needed for propagating the stack_trace
-            def graph_with_interpreter(*args: Any) -> Any:
-                with torch.fx.traceback.preserve_node_meta():
-                    return torch.fx.Interpreter(graph).run(*args)  # type: ignore[arg-type]
-
-            with unset_fake_temporarily(), enable_python_dispatcher(), fake_mode:
-                try:
-                    graph = make_fx(
-                        graph_with_interpreter,
-                        decomposition_table=decomposition_table,
-                        tracing_mode="real",
-                        _allow_non_fake_inputs=True,
-                        pre_dispatch=pre_dispatch,
-                        _allow_fake_constant=False,
-                    )(*example_fake_inputs)
-                except CondOpArgsMismatchError as e:
-                    # Wrap the internal error to the user-facing error
-                    raise UserError(  # noqa: B904
-                        UserErrorType.DYNAMIC_CONTROL_FLOW,
-                        str(e),
-                        case_name="cond_operands",
-                    )
-
-            if graph is None:
-                raise AssertionError("graph must not be None after tracing")
-            for node in graph.graph.find_nodes(op="get_attr"):
-                if isinstance(getattr(graph, node.target), torch.Tensor):  # type: ignore[arg-type]
-                    node.meta["val"] = fake_mode.from_tensor(
-                        getattr(graph, node.target),  # type: ignore[arg-type]
-                        static_shapes=True,
-                    )
+            graph = _export_aten_graph(
+                graph, fake_mode, example_fake_inputs, decomposition_table, pre_dispatch
+            )
 
         if same_signature:
             flat_args_dynamic_dims = [
