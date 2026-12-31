@@ -29,7 +29,6 @@ from torch._higher_order_ops.while_loop import while_loop
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
 from torch._subclasses.functional_tensor import (
     CppFunctionalizeAPI,
-    FunctionalTensor,
     FunctionalTensorMode,
     PythonFunctionalizeAPI,
 )
@@ -141,23 +140,6 @@ def _check_compile_any_backend_with_cudagraph(test_case, fn, args, backend):
 
 
 # TODO: pull these helpers from AOTAutograd later
-def to_fun(t):
-    if isinstance(t, torch.Tensor):
-        return FunctionalTensor.to_functional(t)
-    return t
-
-
-def from_fun(t):
-    if not isinstance(t, FunctionalTensor):
-        # quick sanity assert
-        if isinstance(t, torch.Tensor):
-            if torch._is_functional_tensor(t):
-                raise AssertionError("Expected tensor to not be a functional tensor")
-        return t
-    torch._sync(t)
-    return torch._from_functional_tensor(t.elem)
-
-
 def to_fun_old(t):
     if isinstance(t, torch.Tensor) and not torch._is_functional_tensor(t):
         out = torch._to_functional_tensor(t)
@@ -223,15 +205,6 @@ def get_scan_combine_fn(name, associative=True, parameters=None):
         A_j, Bu_j = y
         return A_j * A_i, A_j * Bu_i + Bu_j
 
-    def different_input_size_operator(x: torch.Tensor, y: torch.Tensor):
-        x_o, dA_o, dB_o, C_o, y_o = x
-        x_n, dA_n, dB_n, C_n, y_n = y
-
-        x_new = x_n + x_o
-        y_new = torch.einsum("bdn,bn->bd", x_new, C_n)
-
-        return x_new, dA_n + 0.0, dB_n + 0.0, C_n + 0.0, y_new
-
     def tuple_fct(x, y):
         return (x[0] + y[0], x[1] * y[1])
 
@@ -270,8 +243,6 @@ def get_scan_combine_fn(name, associative=True, parameters=None):
         fct = div
     elif name == "s5_operator":
         fct = s5_operator
-    elif name == "different_input_size_operator":
-        fct = different_input_size_operator
     elif name == "tuple_fct":
         fct = tuple_fct
     elif name == "complex_pointwise":
