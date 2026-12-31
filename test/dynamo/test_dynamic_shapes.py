@@ -34,6 +34,7 @@ try:
         test_misc_descriptors,
         test_misc_dynamic_sources,
         test_misc_global_state,
+        test_misc_grad,
         test_misc_isinstance,
         test_misc_mark_dynamic,
         test_misc_setattr,
@@ -72,6 +73,7 @@ except ImportError:
     import test_misc_descriptors
     import test_misc_dynamic_sources
     import test_misc_global_state
+    import test_misc_grad
     import test_misc_isinstance
     import test_misc_mark_dynamic
     import test_misc_setattr
@@ -147,6 +149,7 @@ tests = [
     test_misc_builtins.BuiltinTests,
     test_misc_constant_folding.ConstantFoldingTests,
     test_misc_global_state.GlobalStateTests,
+    test_misc_grad.GradTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
