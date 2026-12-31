@@ -484,7 +484,7 @@ def run_functionalized_fw_and_collect_metadata(
         # Build the full list of forward graph outputs so the subclass wrapping
         # code knows exactly which graph outputs to wrap back into subclasses.
         # Including intermediate_bases unconditionally is safe: they are only
-        # populated when outputs require grad (line ~539), so they are naturally
+        # populated when outputs require grad (see _output_type_and_base_idx), so they are naturally
         # empty during pure inference.  In the "downgrade from training to
         # inference" path, num_intermediate_bases > 0 is already gated behind
         # `assert not req_subclass_dispatch` (aot_autograd.py), so the subclass
@@ -763,6 +763,111 @@ class _OutputAliasAnalysis:
             with FunctionalTensorMode():
                 grad_fn = o.grad_fn
 
+        output_type, base_idx = self._output_type_and_base_idx(
+            o,
+            desc,
+            curr_storage,
+            grad_fn,
+            functional_tensor_storage_changed,
+            outs_with_identical_metadata_that_require_grad,
+        )
+
+        if isinstance(o, torch.Tensor):
+            dynamic_dims = {i for i, s in enumerate(o.shape) if not is_concrete_int(s)}
+        else:
+            dynamic_dims = None
+
+        # Save the current FunctionalTensor output.
+        #
+        # This will be used at runtime for reconstructing output views from
+        # their respective base tensors.
+        #
+        # The FunctionalTensor will be saved if one of the 2 conditions below
+        # is true:
+        view_meta_sequence = None
+        if (
+            # 1. If the output_type is either of:
+            #    (i) alias_of_intermediate;
+            #    (ii) alias_of_intermediate_save_as_output; or
+            #    (iii) alias_of_intermediate_base_is_user_output.
+            #
+            # No need to worry about in-place view operations here, since
+            # this functionalization step eliminates mutations.
+            #
+            # i.e. we have access to the actual base tensor, before the
+            # in-place operation was applied.
+            output_type
+            in (
+                OutputType.alias_of_intermediate,
+                OutputType.alias_of_intermediate_save_as_output,
+                OutputType.alias_of_intermediate_base_is_user_output,
+            )
+        ) or (
+            # 2. If the output_type is alias_of_input, and no in-place view
+            #    operation was run on the input (base tensor).
+            #
+            # In this case, we need to check for metadata mutation because
+            # the runtime explicitly reconstructs the inputs, before actually
+            # reconstructing the outputs. Due to in-place view operations, the
+            # fully reconstructed input may not be this output base tensor
+            # anymore.
+            output_type == OutputType.alias_of_input
+            and base_idx is not None
+            and not input_info[base_idx].mutates_metadata
+        ):
+            if isinstance(o, FunctionalTensor):
+                view_meta_sequence = ViewMetaSequence(o)
+
+        requires_grad = isinstance(o, torch.Tensor) and o.requires_grad
+        requires_grad_for_backward = requires_grad and (
+            o._base is None or grad_fn is not None
+        )
+        out_info = OutputAliasInfo(
+            output_type=output_type,
+            raw_type=type(o),
+            base_idx=base_idx,
+            dynamic_dims=dynamic_dims,
+            requires_grad=requires_grad,
+            # A view created under no_grad() inherits requires_grad from
+            # its base but has no grad_fn and does not participate in
+            # differentiation.
+            requires_grad_for_backward=requires_grad_for_backward,
+            # An in-place view on a fresh intermediate (e.g. t_()) is a
+            # non-view in eager. Functionalization turns it into a view.
+            # Only restore that metadata for a standalone output.
+            detach_in_forward=(
+                output_type is OutputType.non_alias
+                and isinstance(o, FunctionalTensor)
+                and o._base is None
+                and not functional_tensor_storage_changed
+                and self.out_tensor_alias_counts[curr_storage] == 1
+                and torch._functionalize_has_metadata_mutation(o.elem)
+            ),
+            replay_under_no_grad=(
+                output_type
+                in (
+                    OutputType.alias_of_input,
+                    OutputType.alias_of_intermediate,
+                    OutputType.alias_of_intermediate_save_as_output,
+                    OutputType.alias_of_intermediate_base_is_user_output,
+                )
+                and prior_grad_enabled
+                and requires_grad
+                and not requires_grad_for_backward
+            ),
+            view_meta_sequence=view_meta_sequence,
+        )
+        return out_info
+
+    def _output_type_and_base_idx(
+        self,
+        o: Any,
+        desc: AOTOutput,
+        curr_storage: StorageWeakRef | None,
+        grad_fn: Any,
+        functional_tensor_storage_changed: bool,
+        outs_with_identical_metadata_that_require_grad: list[torch.Tensor],
+    ) -> tuple[OutputType, int | None]:
         if not isinstance(o, Tensor):
             output_type = OutputType.non_alias
             base_idx = None
@@ -934,90 +1039,4 @@ from a multi-output view call"
         else:
             output_type = OutputType.non_alias
             base_idx = None
-
-        if isinstance(o, torch.Tensor):
-            dynamic_dims = {i for i, s in enumerate(o.shape) if not is_concrete_int(s)}
-        else:
-            dynamic_dims = None
-
-        # Save the current FunctionalTensor output.
-        #
-        # This will be used at runtime for reconstructing output views from
-        # their respective base tensors.
-        #
-        # The FunctionalTensor will be saved if one of the 2 conditions below
-        # is true:
-        view_meta_sequence = None
-        if (
-            # 1. If the output_type is either of:
-            #    (i) alias_of_intermediate;
-            #    (ii) alias_of_intermediate_save_as_output; or
-            #    (iii) alias_of_intermediate_base_is_user_output.
-            #
-            # No need to worry about in-place view operations here, since
-            # this functionalization step eliminates mutations.
-            #
-            # i.e. we have access to the actual base tensor, before the
-            # in-place operation was applied.
-            output_type
-            in (
-                OutputType.alias_of_intermediate,
-                OutputType.alias_of_intermediate_save_as_output,
-                OutputType.alias_of_intermediate_base_is_user_output,
-            )
-        ) or (
-            # 2. If the output_type is alias_of_input, and no in-place view
-            #    operation was run on the input (base tensor).
-            #
-            # In this case, we need to check for metadata mutation because
-            # the runtime explicitly reconstructs the inputs, before actually
-            # reconstructing the outputs. Due to in-place view operations, the
-            # fully reconstructed input may not be this output base tensor
-            # anymore.
-            output_type == OutputType.alias_of_input
-            and base_idx is not None
-            and not input_info[base_idx].mutates_metadata
-        ):
-            if isinstance(o, FunctionalTensor):
-                view_meta_sequence = ViewMetaSequence(o)
-
-        requires_grad = isinstance(o, torch.Tensor) and o.requires_grad
-        requires_grad_for_backward = requires_grad and (
-            o._base is None or grad_fn is not None
-        )
-        out_info = OutputAliasInfo(
-            output_type=output_type,
-            raw_type=type(o),
-            base_idx=base_idx,
-            dynamic_dims=dynamic_dims,
-            requires_grad=requires_grad,
-            # A view created under no_grad() inherits requires_grad from
-            # its base but has no grad_fn and does not participate in
-            # differentiation.
-            requires_grad_for_backward=requires_grad_for_backward,
-            # An in-place view on a fresh intermediate (e.g. t_()) is a
-            # non-view in eager. Functionalization turns it into a view.
-            # Only restore that metadata for a standalone output.
-            detach_in_forward=(
-                output_type is OutputType.non_alias
-                and isinstance(o, FunctionalTensor)
-                and o._base is None
-                and not functional_tensor_storage_changed
-                and self.out_tensor_alias_counts[curr_storage] == 1
-                and torch._functionalize_has_metadata_mutation(o.elem)
-            ),
-            replay_under_no_grad=(
-                output_type
-                in (
-                    OutputType.alias_of_input,
-                    OutputType.alias_of_intermediate,
-                    OutputType.alias_of_intermediate_save_as_output,
-                    OutputType.alias_of_intermediate_base_is_user_output,
-                )
-                and prior_grad_enabled
-                and requires_grad
-                and not requires_grad_for_backward
-            ),
-            view_meta_sequence=view_meta_sequence,
-        )
-        return out_info
+        return output_type, base_idx
