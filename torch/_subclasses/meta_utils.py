@@ -1604,133 +1604,11 @@ class MetaConverter(Generic[_TensorT]):
 
             with torch.inference_mode(t.is_inference):
                 if t.is_sparse:
-                    is_leaf = t.is_leaf
-
-                    sparse_size = sym_sparse_sizes(
-                        t, source, shape_env, symbolic_context
+                    r = self._meta_sparse_coo_tensor(
+                        t, shape_env, callback, source, symbolic_context
                     )
-                    if t.sparse_dim is None:
-                        raise AssertionError("t.sparse_dim must not be None")
-                    if t.dense_dim is None:
-                        raise AssertionError("t.dense_dim must not be None")
-
-                    # The lambda function below is similar to
-                    # `t.to(device='meta')` except the latter
-                    # preserves nnz value
-                    r = callback(
-                        lambda: torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors(
-                            t.sparse_dim,
-                            t.dense_dim,
-                            sparse_size,
-                            torch.empty(
-                                (t.sparse_dim, 0),
-                                dtype=torch.int64,
-                                device="meta",
-                            ),
-                            torch.empty(
-                                (0, *sparse_size[t.sparse_dim :]),
-                                dtype=t.dtype,
-                                device="meta",
-                            ),
-                            dtype=t.dtype,
-                            layout=torch.sparse_coo,
-                            device="meta",
-                            is_coalesced=t.is_coalesced,
-                        )
-                    )
-                    if self.copy_data:
-                        # Pray that sparse clone doesn't lose information
-                        if t.data is None:
-                            raise AssertionError(
-                                "t.data must not be None when copy_data is True"
-                            )
-                        with torch.no_grad(), no_dispatch():
-                            if not is_fake_tensor(r):
-                                raise AssertionError("Expected r to be a FakeTensor")
-                            maybe_set_real_tensor(r, _safe_clone(t.data))
-                    if not safe_is_leaf(r):
-                        raise AssertionError(
-                            "the callback you passed in doesn't detach"
-                        )
-                    # Note [is_coalesced is dispatched]
-                    # Strangely enough, is_coalesced() is a dispatched operator,
-                    # which means that it will get caught by fake tensor mode.
-                    # Ordinarily this would error, but there's some logic in
-                    # fake tensor ensure this doesn't happen.
-                    r._coalesced_(bool(t.is_coalesced))
-                    if t.requires_grad:
-                        r.requires_grad = True
-                    if t.requires_grad and not is_leaf:
-                        # This should probably use DelayedError,
-                        # but clone is fine for now for sparse tensors.
-                        # (DelayedError does not work for sparse because it causes
-                        # the Fake sparse tensor to "lose" its fakeness)
-                        r = self._checked_cast_tensor_t(r.clone())
-                        with torch.enable_grad():
-                            r._coalesced_(bool(t.is_coalesced))
                 elif is_sparse_compressed_layout(t.layout):
-                    is_leaf = t.is_leaf
-
-                    if t.layout in {torch.sparse_bsr, torch.sparse_bsc}:
-                        if t.sparse_dim is None:
-                            raise AssertionError(
-                                "t.sparse_dim must not be None for sparse block layout"
-                            )
-                        if t.dense_dim is None:
-                            raise AssertionError(
-                                "t.dense_dim must not be None for sparse block layout"
-                            )
-                        if t.values is None:
-                            raise AssertionError(
-                                "t.values must not be None for sparse block layout"
-                            )
-                        batch_dim = t.ndim - t.sparse_dim - t.dense_dim
-                        blocksize = t.values.shape[batch_dim + 1 : batch_dim + 3]
-                    else:
-                        blocksize = ()
-                    if t.layout in {torch.sparse_csr, torch.sparse_bsr}:
-                        if t.crow_indices is None:
-                            raise AssertionError(
-                                "t.crow_indices must not be None for sparse csr/bsr layout"
-                            )
-                        index_dtype = t.crow_indices.dtype
-                    else:
-                        if t.ccol_indices is None:
-                            raise AssertionError(
-                                "t.ccol_indices must not be None for sparse csc/bsc layout"
-                            )
-                        index_dtype = t.ccol_indices.dtype
-
-                    r = callback(
-                        lambda: torch.ops.aten._sparse_compressed_tensor_with_dims(
-                            0,
-                            t.dense_dim,
-                            t.shape,
-                            blocksize,
-                            index_dtype,
-                            layout=t.layout,
-                            dtype=t.dtype,
-                            device="meta",
-                        )
-                    )
-                    if self.copy_data:
-                        # Pray sparse clone doesn't lose information
-                        if t.data is None:
-                            raise AssertionError(
-                                "t.data must not be None when copy_data is True"
-                            )
-                        with torch.no_grad(), no_dispatch():
-                            if not is_fake_tensor(r):
-                                raise AssertionError("Expected r to be a FakeTensor")
-                            maybe_set_real_tensor(r, _safe_clone(t.data))
-                    if not safe_is_leaf(r):
-                        raise AssertionError(
-                            "the callback you passed in doesn't detach"
-                        )
-                    if t.requires_grad:
-                        r.requires_grad = True
-                    if t.requires_grad and not is_leaf:
-                        r = self._backward_error(r)
+                    r = self._meta_sparse_compressed_tensor(t, callback)
                 elif t.is_nested and not t.is_traceable_wrapper_subclass:
                     # TODO: Handle this better in Dynamo?
                     # There are checks there now, but this can still be triggered by a dense
@@ -1745,50 +1623,9 @@ class MetaConverter(Generic[_TensorT]):
                         hints=[],
                     )
                 elif t.is_mkldnn:
-                    is_leaf = t.is_leaf
-                    (
-                        sizes,
-                        strides,
-                        _storage_offset,
-                    ) = sym_sizes_strides_storage_offset(
-                        t, source, shape_env, symbolic_context
+                    r = self._meta_mkldnn_tensor(
+                        t, shape_env, callback, source, symbolic_context
                     )
-                    # TODO: This doesn't seem right, where's the MKLDNN'ness
-                    # lol
-                    r = callback(
-                        lambda: torch.empty_strided(
-                            sizes, strides, dtype=t.dtype, device="meta"
-                        )
-                    )
-                    if self.copy_data:
-                        with torch.no_grad(), no_dispatch():
-                            if t.size is None:
-                                raise AssertionError(
-                                    "t.size must not be None when copy_data is True"
-                                )
-                            if t.stride is None:
-                                raise AssertionError(
-                                    "t.stride must not be None when copy_data is True"
-                                )
-                            if not is_fake_tensor(r):
-                                raise AssertionError("Expected r to be a FakeTensor")
-                            real_tensor = torch.empty_strided(
-                                t.size, t.stride, dtype=t.dtype, device=t.device
-                            )
-                            maybe_set_real_tensor(r, real_tensor)
-                            if t.data is None:
-                                raise AssertionError(
-                                    "t.data must not be None when copy_data is True"
-                                )
-                            _safe_copy(real_tensor, t.data)
-                    if not safe_is_leaf(r):
-                        raise AssertionError(
-                            "the callback you passed in doesn't detach"
-                        )
-                    if t.requires_grad:
-                        r.requires_grad = True
-                    if t.requires_grad and not is_leaf:
-                        r = self._backward_error(r)
                 elif t.is_functorch_wrapped:
                     if t.is_view:
                         from torch._dynamo.exc import unimplemented
@@ -1919,25 +1756,9 @@ class MetaConverter(Generic[_TensorT]):
                     r = _to_fake_tensor(t)
 
                 elif t.is_functional and t.device.type not in ["xla", "lazy"]:
-                    if t.unwrapped is None:
-                        raise AssertionError(
-                            "t.unwrapped must not be None for functional tensor"
-                        )
-                    if t.is_functorch_wrapped:  # handled above
-                        raise AssertionError(
-                            "Expected non-functorch wrapped functional tensor"
-                        )
-                    unwrapped = self.meta_tensor(
-                        t.unwrapped,
-                        shape_env,
-                        callback,
-                        source,
-                        symbolic_context,
+                    r = self._meta_functional_tensor(
+                        t, shape_env, callback, source, symbolic_context
                     )
-                    r = self._checked_cast_tensor_t(
-                        torch._to_functional_tensor(unwrapped)
-                    )
-                    torch._mirror_autograd_meta_to(t.autograd_meta_from, r)  # type: ignore[attr-defined]
 
                 elif t.is_view:
                     # Construct views in two steps: recursively meta-fy their
@@ -2356,6 +2177,216 @@ class MetaConverter(Generic[_TensorT]):
             self.set_tensor_memo(t, r)
 
         return self._checked_get_tensor_memo(t)
+
+    def _meta_sparse_coo_tensor(
+        self,
+        t: MetaTensorDesc[Any],
+        shape_env: ShapeEnv | None,
+        callback: _MetaTensorCallbackOptDevice[_TensorT],
+        source: Source,
+        symbolic_context: SymbolicContext | None,
+    ) -> _TensorT:
+        from torch._subclasses.fake_tensor import is_fake_tensor, maybe_set_real_tensor
+
+        is_leaf = t.is_leaf
+
+        sparse_size = sym_sparse_sizes(t, source, shape_env, symbolic_context)
+        if t.sparse_dim is None:
+            raise AssertionError("t.sparse_dim must not be None")
+        if t.dense_dim is None:
+            raise AssertionError("t.dense_dim must not be None")
+
+        # The lambda function below is similar to
+        # `t.to(device='meta')` except the latter
+        # preserves nnz value
+        r = callback(
+            lambda: torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors(
+                t.sparse_dim,
+                t.dense_dim,
+                sparse_size,
+                torch.empty(
+                    (t.sparse_dim, 0),
+                    dtype=torch.int64,
+                    device="meta",
+                ),
+                torch.empty(
+                    (0, *sparse_size[t.sparse_dim :]),
+                    dtype=t.dtype,
+                    device="meta",
+                ),
+                dtype=t.dtype,
+                layout=torch.sparse_coo,
+                device="meta",
+                is_coalesced=t.is_coalesced,
+            )
+        )
+        if self.copy_data:
+            # Pray that sparse clone doesn't lose information
+            if t.data is None:
+                raise AssertionError("t.data must not be None when copy_data is True")
+            with torch.no_grad(), no_dispatch():
+                if not is_fake_tensor(r):
+                    raise AssertionError("Expected r to be a FakeTensor")
+                maybe_set_real_tensor(r, _safe_clone(t.data))
+        if not safe_is_leaf(r):
+            raise AssertionError("the callback you passed in doesn't detach")
+        # Note [is_coalesced is dispatched]
+        # Strangely enough, is_coalesced() is a dispatched operator,
+        # which means that it will get caught by fake tensor mode.
+        # Ordinarily this would error, but there's some logic in
+        # fake tensor ensure this doesn't happen.
+        r._coalesced_(bool(t.is_coalesced))
+        if t.requires_grad:
+            r.requires_grad = True
+        if t.requires_grad and not is_leaf:
+            # This should probably use DelayedError,
+            # but clone is fine for now for sparse tensors.
+            # (DelayedError does not work for sparse because it causes
+            # the Fake sparse tensor to "lose" its fakeness)
+            r = self._checked_cast_tensor_t(r.clone())
+            with torch.enable_grad():
+                r._coalesced_(bool(t.is_coalesced))
+        return r
+
+    def _meta_sparse_compressed_tensor(
+        self,
+        t: MetaTensorDesc[Any],
+        callback: _MetaTensorCallbackOptDevice[_TensorT],
+    ) -> _TensorT:
+        from torch._subclasses.fake_tensor import is_fake_tensor, maybe_set_real_tensor
+
+        is_leaf = t.is_leaf
+
+        if t.layout in {torch.sparse_bsr, torch.sparse_bsc}:
+            if t.sparse_dim is None:
+                raise AssertionError(
+                    "t.sparse_dim must not be None for sparse block layout"
+                )
+            if t.dense_dim is None:
+                raise AssertionError(
+                    "t.dense_dim must not be None for sparse block layout"
+                )
+            if t.values is None:
+                raise AssertionError(
+                    "t.values must not be None for sparse block layout"
+                )
+            batch_dim = t.ndim - t.sparse_dim - t.dense_dim
+            blocksize = t.values.shape[batch_dim + 1 : batch_dim + 3]
+        else:
+            blocksize = ()
+        if t.layout in {torch.sparse_csr, torch.sparse_bsr}:
+            if t.crow_indices is None:
+                raise AssertionError(
+                    "t.crow_indices must not be None for sparse csr/bsr layout"
+                )
+            index_dtype = t.crow_indices.dtype
+        else:
+            if t.ccol_indices is None:
+                raise AssertionError(
+                    "t.ccol_indices must not be None for sparse csc/bsc layout"
+                )
+            index_dtype = t.ccol_indices.dtype
+
+        r = callback(
+            lambda: torch.ops.aten._sparse_compressed_tensor_with_dims(
+                0,
+                t.dense_dim,
+                t.shape,
+                blocksize,
+                index_dtype,
+                layout=t.layout,
+                dtype=t.dtype,
+                device="meta",
+            )
+        )
+        if self.copy_data:
+            # Pray sparse clone doesn't lose information
+            if t.data is None:
+                raise AssertionError("t.data must not be None when copy_data is True")
+            with torch.no_grad(), no_dispatch():
+                if not is_fake_tensor(r):
+                    raise AssertionError("Expected r to be a FakeTensor")
+                maybe_set_real_tensor(r, _safe_clone(t.data))
+        if not safe_is_leaf(r):
+            raise AssertionError("the callback you passed in doesn't detach")
+        if t.requires_grad:
+            r.requires_grad = True
+        if t.requires_grad and not is_leaf:
+            r = self._backward_error(r)
+        return r
+
+    def _meta_mkldnn_tensor(
+        self,
+        t: MetaTensorDesc[Any],
+        shape_env: ShapeEnv | None,
+        callback: _MetaTensorCallbackOptDevice[_TensorT],
+        source: Source,
+        symbolic_context: SymbolicContext | None,
+    ) -> _TensorT:
+        from torch._subclasses.fake_tensor import is_fake_tensor, maybe_set_real_tensor
+
+        is_leaf = t.is_leaf
+        (
+            sizes,
+            strides,
+            _storage_offset,
+        ) = sym_sizes_strides_storage_offset(t, source, shape_env, symbolic_context)
+        # TODO: This doesn't seem right, where's the MKLDNN'ness
+        # lol
+        r = callback(
+            lambda: torch.empty_strided(sizes, strides, dtype=t.dtype, device="meta")
+        )
+        if self.copy_data:
+            with torch.no_grad(), no_dispatch():
+                if t.size is None:
+                    raise AssertionError(
+                        "t.size must not be None when copy_data is True"
+                    )
+                if t.stride is None:
+                    raise AssertionError(
+                        "t.stride must not be None when copy_data is True"
+                    )
+                if not is_fake_tensor(r):
+                    raise AssertionError("Expected r to be a FakeTensor")
+                real_tensor = torch.empty_strided(
+                    t.size, t.stride, dtype=t.dtype, device=t.device
+                )
+                maybe_set_real_tensor(r, real_tensor)
+                if t.data is None:
+                    raise AssertionError(
+                        "t.data must not be None when copy_data is True"
+                    )
+                _safe_copy(real_tensor, t.data)
+        if not safe_is_leaf(r):
+            raise AssertionError("the callback you passed in doesn't detach")
+        if t.requires_grad:
+            r.requires_grad = True
+        if t.requires_grad and not is_leaf:
+            r = self._backward_error(r)
+        return r
+
+    def _meta_functional_tensor(
+        self,
+        t: MetaTensorDesc[Any],
+        shape_env: ShapeEnv | None,
+        callback: _MetaTensorCallbackOptDevice[_TensorT],
+        source: Source,
+        symbolic_context: SymbolicContext | None,
+    ) -> _TensorT:
+        if t.unwrapped is None:
+            raise AssertionError("t.unwrapped must not be None for functional tensor")
+        if t.is_functorch_wrapped:  # handled above
+            raise AssertionError("Expected non-functorch wrapped functional tensor")
+        unwrapped = self.meta_tensor(
+            t.unwrapped,
+            shape_env,
+            callback,
+            source,
+            symbolic_context,
+        )
+        r = self._checked_cast_tensor_t(torch._to_functional_tensor(unwrapped))
+        torch._mirror_autograd_meta_to(t.autograd_meta_from, r)  # type: ignore[attr-defined]
+        return r
 
     def __call__(
         self,
