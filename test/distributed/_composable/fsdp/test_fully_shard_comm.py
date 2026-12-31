@@ -881,7 +881,7 @@ class TestFullyShardChunkCatMixedDtype(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardChunkCatMixedDtype, globals(), only_for=("cpu", "cuda", "xpu")
+    TestFullyShardChunkCatMixedDtype, globals(), only_for=("cpu", "cuda", "xpu"), allow_xpu=True
 )
 
 
@@ -932,7 +932,7 @@ class TestFullyShardNativeCollectiveCopy(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardNativeCollectiveCopy, globals(), only_for=("cpu", "cuda", "xpu")
+    TestFullyShardNativeCollectiveCopy, globals(), only_for=("cpu", "cuda", "xpu"), allow_xpu=True
 )
 
 
@@ -1047,7 +1047,7 @@ class TestFullyShardDefaultAllGatherOutputFn(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardDefaultAllGatherOutputFn, globals(), only_for=("cpu", "cuda", "xpu")
+    TestFullyShardDefaultAllGatherOutputFn, globals(), only_for=("cpu", "cuda", "xpu"), allow_xpu=True
 )
 
 
@@ -1080,7 +1080,7 @@ class TestFullyShardNativeReduceScatterInputFn(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardNativeReduceScatterInputFn, globals(), only_for=("cpu", "cuda", "xpu")
+    TestFullyShardNativeReduceScatterInputFn, globals(), only_for=("cpu", "cuda", "xpu"), allow_xpu=True
 )
 
 
@@ -1764,7 +1764,7 @@ class TestFullyShardCustomAllocation(FSDPTestMultiThread):
 
 
 instantiate_device_type_tests(
-    TestFullyShardCustomAllocation, globals(), only_for=("cpu", "cuda", "xpu")
+    TestFullyShardCustomAllocation, globals(), only_for=("cpu", "cuda", "xpu"), allow_xpu=True
 )
 
 
