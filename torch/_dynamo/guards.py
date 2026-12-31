@@ -101,7 +101,13 @@ from torch._dynamo._guard_tensor_match import (
 from torch._dynamo._guards_pickle_support import _is_shared_constant
 from torch._dynamo._guards_state_pickler import (
     _GUARDS_PROTOCOL,
+    _is_nested_named_tuple_type,
+    _namedtuple_identity_key,
+    _namedtuple_new_globals_name,
+    _NamedTupleGuardClassUnavailable,
+    _needs_namedtuple_class_guard,
     _ordered_dict_order,
+    _resolve_namedtuple_identity,
     _resolves_by_reference,
     GuardsStatePicklerBase,
     raise_local_type_error,
@@ -290,7 +296,11 @@ def _try_is_cow_tensor(value: object) -> bool | object:
 
 class FunctionCodeMetadata(NamedTuple):
     code: types.CodeType
+    # The __name__ of the function's globals: a module's name, or, when
+    # is_namedtuple_new, the "namedtuple_<typename>" name of the private
+    # namespace collections.namedtuple builds __new__ in (no such module).
     globals_module: str
+    is_namedtuple_new: bool = False
 
     def qualified_name(self) -> str:
         # co_qualname is new in Python 3.11.
@@ -302,18 +312,22 @@ def _function_code_metadata(value: object) -> FunctionCodeMetadata | None:
     if type(value) is not types.FunctionType:
         return None
     module = _globals_module(value.__globals__)
-    if module is None or value.__builtins__ is not builtins.__dict__:
-        return None
-    return FunctionCodeMetadata(value.__code__, module.__name__)
+    if module is not None and value.__builtins__ is builtins.__dict__:
+        return FunctionCodeMetadata(value.__code__, module.__name__)
+    if (nt_name := _namedtuple_new_globals_name(value)) is not None:
+        return FunctionCodeMetadata(value.__code__, nt_name, is_namedtuple_new=True)
+    return None
 
 
 def _function_code_matches(value: object, expected: FunctionCodeMetadata) -> bool:
     # The code first: a different function fails there, before the globals
     # module is resolved.
+    if type(value) is not types.FunctionType or value.__code__ != expected.code:
+        return False
+    if expected.is_namedtuple_new:
+        return _namedtuple_new_globals_name(value) == expected.globals_module
     return (
-        type(value) is types.FunctionType
-        and value.__code__ == expected.code
-        and value.__builtins__ is builtins.__dict__
+        value.__builtins__ is builtins.__dict__
         and getattr(_globals_module(value.__globals__), "__name__", None)
         == expected.globals_module
     )
@@ -2482,8 +2496,37 @@ class GuardBuilder(GuardBuilderBase):
         get_metadata_fn=lambda guard, value: value,
         eval_fn=lambda value, metadata: value is metadata,
     )
-    def CLASS_MATCH(self, guard: Guard) -> None:
-        """Equals ID_MATCH on classes - better readability than directly calling ID_MATCH"""
+    def CLASS_MATCH(
+        self, guard: Guard, *, expected_class_key: tuple[str, str] | None = None
+    ) -> None:
+        """Equals ID_MATCH on classes - better readability than directly calling ID_MATCH.
+
+        A loaded namedtuple class guard passes expected_class_key, and matches the
+        loading process's class of that name instead of the unpickled value."""
+        if expected_class_key is not None:
+            module, qualname = expected_class_key
+            # The module of a nested class may not have been imported yet.
+            try:
+                importlib.import_module(module)
+            except ModuleNotFoundError:
+                expected_class = None
+            else:
+                expected_class = _resolve_namedtuple_identity(module, qualname)
+            if expected_class is None:
+                code = f"Cannot restore class identity for {module}.{qualname}"
+                self.guard_manager.root.add_false_match_guard(
+                    get_verbose_code_parts(code, guard), guard.user_stack
+                )
+            else:
+                code = f"{self.arg_ref(guard)} is {module}.{qualname}"
+                self._set_guard_export_info(guard, [code])
+                self.get_guard_manager(guard).add_id_match_guard(
+                    self.id_ref(expected_class, guard.name),
+                    get_verbose_code_parts(code, guard),
+                    guard.user_stack,
+                )
+            return
+
         val = self.get(guard)
         if not inspect.isclass(val):
             raise AssertionError(
@@ -2527,21 +2570,27 @@ class GuardBuilder(GuardBuilderBase):
         eval_fn=_function_code_matches,
     )
     def FUNCTION_CODE_MATCH(self, guard: Guard, expected: FunctionCodeMetadata) -> None:
-        """A function by its code and globals module, compared by value so the
-        check survives serialization; defaults and cells keep their own guards."""
+        """A function by its code and globals module (for a namedtuple's
+        exec-built __new__, the name and contents of its private namespace),
+        compared by value so the check survives serialization; defaults and
+        cells keep their own guards."""
 
         last_match: list[tuple[types.CodeType, dict[str, object]]] = []
 
         def guard_fn(value: object) -> bool:
             if type(value) is not types.FunctionType:
                 return False
-            if (
-                last_match
-                and value.__code__ is last_match[0][0]
-                and value.__globals__ is last_match[0][1]
-                and value.__builtins__ is builtins.__dict__
-            ):
-                return True
+            if last_match and value.__code__ is last_match[0][0]:
+                if expected.is_namedtuple_new:
+                    # Re-check the contents: an in-place change to the private
+                    # namespace keeps its identity.
+                    if _namedtuple_new_globals_name(value) == expected.globals_module:
+                        return True
+                elif (
+                    value.__globals__ is last_match[0][1]
+                    and value.__builtins__ is builtins.__dict__
+                ):
+                    return True
             if not _function_code_matches(value, expected):
                 return False
             # Holding both keeps their ids from being reused.
@@ -3457,9 +3506,33 @@ class GuardsStatePickler(GuardsStatePicklerBase):
         # Reconstruct from the Python-facing enum namespace
         return getattr(torch.nn.attention.SDPBackend, name)
 
+    @staticmethod
+    def _apply_named_tuple_defaults(
+        rebuilt: type[NamedTuple], defaults: tuple[Any, ...]
+    ) -> None:
+        # A live class keeps its own defaults.
+        module, qualname = rebuilt.__module__, rebuilt.__qualname__
+        if _resolve_namedtuple_identity(module, qualname) is rebuilt:
+            return
+        cast(types.FunctionType, rebuilt.__new__).__defaults__ = defaults
+        rebuilt._field_defaults = (
+            dict(zip(rebuilt._fields[-len(defaults) :], defaults)) if defaults else {}
+        )
+
+    @staticmethod
+    def _unpickle_named_tuple_reference(module: str, qualname: str) -> type:
+        try:
+            importlib.import_module(module)
+        except ModuleNotFoundError as error:
+            raise _NamedTupleGuardClassUnavailable(f"{module}.{qualname}") from error
+        cls = _resolve_namedtuple_identity(module, qualname)
+        if cls is None:
+            raise _NamedTupleGuardClassUnavailable(f"{module}.{qualname}")
+        return cls
+
 
 # Not used in this file, but imported from it elsewhere. An `__all__` would change what `import *` gives.
-_REEXPORTS = (_Missing,)
+_REEXPORTS = (_Missing, _is_nested_named_tuple_type)
 
 
 _PORTABLE_IDENTITY_GUARD_TYPES = frozenset(
@@ -3470,9 +3543,7 @@ _PORTABLE_IDENTITY_GUARD_TYPES = frozenset(
 def is_portable_identity_guard(
     guard_type: str, derived_guard_types: Sequence[str], value: object
 ) -> bool:
-    """An identity guard on an object pickled by reference survives
-    serialization: the load rebuilds it against the loading process's object.
-    """
+    """Whether load can rebuild the guard against a canonical object."""
     return (
         guard_type in _PORTABLE_IDENTITY_GUARD_TYPES
         and all(
@@ -3480,7 +3551,11 @@ def is_portable_identity_guard(
             or d not in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
             for d in derived_guard_types
         )
-        and _resolves_by_reference(value)
+        and (
+            _namedtuple_identity_key(value) is not None
+            if guard_type == "CLASS_MATCH" and _needs_namedtuple_class_guard(value)
+            else _resolves_by_reference(value)
+        )
     )
 
 
@@ -3697,6 +3772,12 @@ class CheckFunctionManager:
                         ret.append(False)
                     elif g.guard_type == "CLOSURE_MATCH":
                         # Saving rewrites this guard or bypasses packaging.
+                        ret.append(True)
+                    elif (
+                        g.guard_type == "CLASS_MATCH"
+                        and _needs_namedtuple_class_guard(g.value)
+                    ):
+                        # Equal constructor code does not imply equal class identity.
                         ret.append(True)
                     elif g.guard_type not in (
                         "TYPE_MATCH",
@@ -3995,7 +4076,13 @@ class CheckFunctionManager:
 
             return x
 
-        def portable_create_fn(x: Callable[..., None]) -> Callable[..., None]:
+        def portable_create_fn(guard: Guard) -> Callable[..., None]:
+            x = guard.create_fn
+            if x is GuardBuilder.CLASS_MATCH and (
+                key := _namedtuple_identity_key(_guard_value(builder, guard))
+            ):
+                # Only the identity leaf is rebound. Other guards read the snapshot.
+                return functools.partial(x, expected_class_key=key)
             if x is GuardBuilder.AUTOGRAD_SAVED_TENSORS_HOOKS:
                 fingerprint = builder.saved_tensors_hooks_fingerprint
                 if fingerprint is _LIVE_SAVED_TENSORS_HOOKS:
@@ -4032,7 +4119,7 @@ class CheckFunctionManager:
                         guard,
                         obj_weakref=None,
                         guarded_class_weakref=None,
-                        create_fn=portable_create_fn(guard.create_fn),
+                        create_fn=portable_create_fn(guard),
                     )
                     for guard in sorted_guards
                 )

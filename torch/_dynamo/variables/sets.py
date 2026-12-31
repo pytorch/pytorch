@@ -1296,10 +1296,37 @@ class FrozensetVariable(BaseSetVariable):  # noqa: RVT001
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # frozenset is hashable, unlike set (SetVariable.tp_hash_impl raises TypeError).
         # CPython frozenset_hash: https://github.com/python/cpython/blob/e76aa128fe/Objects/setobject.c#L769
+        from ..guards import _needs_namedtuple_class_guard
         from .hashable import RawHash
         from .object_protocol import generic_hash_impl
 
+        def _bypass_for_namedtuple_class(vt: VariableTracker) -> None:
+            if isinstance(vt, variables.UserDefinedClassVariable):
+                vt.bypass_package_on_hash(tx)
+            elif isinstance(vt, variables.TupleVariable):
+                for elt in vt.items:
+                    _bypass_for_namedtuple_class(elt)
+            elif isinstance(vt, FrozensetVariable):
+                for entry in vt.set_items:
+                    _bypass_for_namedtuple_class(entry.vt)
+            elif isinstance(vt, variables.UserMethodVariable):
+                if vt.source:
+                    real_val = tx.output.resolve_source_value(vt.source)
+                    if isinstance(
+                        real_val, (types.MethodType, types.BuiltinMethodType)
+                    ) and _needs_namedtuple_class_guard(real_val.__self__):
+                        tx.output.bypass_package(
+                            "hash() on a namedtuple class is process-local"
+                        )
+                else:
+                    _bypass_for_namedtuple_class(vt.im_self)
+
         if self.is_python_constant():
+            if tx.output.package is not None and not tx.output._in_hashable_tracker:
+                # An item whose hash is process-local has to bypass packaging
+                # without invoking user __hash__ or generic_hash_impl.
+                for item in self.set_items:
+                    _bypass_for_namedtuple_class(item.vt)
             return hash(self.as_python_constant()), False
         is_fake = False
         raw_hashes = []

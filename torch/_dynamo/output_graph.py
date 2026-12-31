@@ -782,6 +782,8 @@ class OutputGraph(OutputGraphCommon):
         # Map from graph input's `Source` to its `VariableTracker` to
         # de-duplicate graph inputs by source and reuse the tracker
         self.input_source_to_var: dict[Source, VariableTracker] = {}
+        # Set while hashing a container key, which is not a user-visible hash()
+        self._in_hashable_tracker: bool = False
         # List of TensorVariables that are leaf tensors created in-graph
         # (e.g., nn.Parameter via tracable_create_parameter). These need to be
         # tracked separately from input_source_to_var for backward() auto-detection.
@@ -1722,6 +1724,15 @@ class OutputGraph(OutputGraphCommon):
 
     def remove_node(self, *args: Any, **kwargs: Any) -> None:
         return self.current_tracer.remove_node(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def set_in_hashable_tracker(self, value: bool) -> Generator[None, None, None]:
+        prev = self._in_hashable_tracker
+        self._in_hashable_tracker = value
+        try:
+            yield
+        finally:
+            self._in_hashable_tracker = prev
 
     @contextlib.contextmanager
     def subtracer(

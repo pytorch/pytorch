@@ -132,7 +132,13 @@ from .exc import (
     UserError,
 )
 from .funcname_cache import get_funcname
-from .guards import GuardBuilder, install_guard, strip_local_scope
+from .guards import (
+    _namedtuple_identity_key,
+    _namedtuple_new_globals_name,
+    GuardBuilder,
+    install_guard,
+    strip_local_scope,
+)
 from .output_graph import (
     CodeOptions,
     GraphCompileReason,
@@ -146,12 +152,15 @@ from .source import (
     AttrSource,
     DictGetItemSource,
     get_global_source_name,
+    GetItemSource,
     GlobalSource,
     GlobalWeakRefSource,
+    ImportModuleSource,
     LocalCellSource,
     LocalSource,
     SkipGuardSource,
     Source,
+    TypeMROSource,
     TypeSource,
 )
 from .trace_rules import is_builtin_constant, is_forbidden
@@ -167,6 +176,7 @@ from .utils import (
     get_type_mro_no_user_code,
     graph_break_dup_warning_checker,
     istype,
+    iter_mro_static_dicts,
     LazyString,
     proxy_args_kwargs,
     unpack_iterable,
@@ -5358,6 +5368,48 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         self.instruction_pointer = None
         raise ReturnValueOp
 
+    def _unnamed_scope_source_from_new_cls(self) -> Source | None:
+        # The inlined frame is a namedtuple's exec-built __new__(_cls, ...)
+        # (collections.namedtuple or typing.NamedTuple), whose globals belong to
+        # no module. Find them again from the class: import its module, walk
+        # __qualname__, then .__new__.__globals__. Only for a class a loading
+        # process can import by name, and only from an already-realized
+        # tracker, so no guards are added here.
+        if self.f_code.co_argcount < 1 or not self.f_code.co_varnames:
+            return None
+        cls_var = self.symbolic_locals.get(self.f_code.co_varnames[0])
+        if isinstance(cls_var, LazyVariableTracker):
+            if not cls_var.is_realized():
+                return None
+            cls_var = cls_var.realize()
+        if not isinstance(cls_var, UserDefinedClassVariable):
+            return None
+        cls = cls_var.value
+        key = _namedtuple_identity_key(cls)
+        if key is None or "torch_package" in key[0]:
+            return None
+        mod_name, qualname = key
+        for idx, (_, namespace) in enumerate(iter_mro_static_dicts(cls)):
+            if "__new__" not in namespace:
+                continue
+            new_fn = namespace["__new__"]
+            if type(new_fn) is staticmethod:
+                new_fn = new_fn.__func__
+            if (
+                type(new_fn) is types.FunctionType
+                and new_fn.__globals__ is self.f_globals
+                and _namedtuple_new_globals_name(new_fn) is not None
+            ):
+                base_source = self.output.get_chained_attr_source(
+                    ImportModuleSource(mod_name), qualname
+                )
+                if idx > 0:
+                    base_source = GetItemSource(TypeMROSource(base_source), idx)
+                return self.output.get_chained_attr_source(
+                    base_source, "__new__.__globals__"
+                )
+        return None
+
     def get_globals_source_and_value(
         self, name: str
     ) -> tuple[Any, VariableTracker, Source]:
@@ -5389,6 +5441,12 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 self.output.unnamed_scope_sources.setdefault(
                     globals_name, AttrSource(source, "__globals__")
                 )
+            elif (
+                self.package is not None
+                and globals_name not in self.output.unnamed_scope_sources
+                and (fallback := self._unnamed_scope_source_from_new_cls()) is not None
+            ):
+                self.output.unnamed_scope_sources[globals_name] = fallback
             globals_source = GlobalSource(globals_name)
             fglobals_value = self.f_globals  # type: ignore[assignment]
             # Don't use lazy vt because we will do a setattr afterwards

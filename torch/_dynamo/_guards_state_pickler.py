@@ -13,6 +13,7 @@ import collections
 import contextlib
 import copyreg
 import enum
+import importlib
 import inspect
 import itertools
 import logging
@@ -39,6 +40,8 @@ from torch._dynamo.utils import (
     enumerate_items_with_dict_position,
     get_type_dict_no_user_code,
     InvalidOrderedDict,
+    iter_mro_static_attrs,
+    iter_mro_static_dicts,
     normalize_count_iter,
 )
 from torch._library.custom_ops import CustomOpDef, OPDEFS
@@ -89,6 +92,10 @@ def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
         return tuple(index for index, _, _ in enumerate_items_with_dict_position(value))
     except InvalidOrderedDict:
         return None
+
+
+class _NamedTupleGuardClassUnavailable(torch._dynamo.exc.PackageError):
+    pass
 
 
 class GuardsStatePicklerBase(FunctionPicklerBase):
@@ -346,10 +353,43 @@ class GuardsStatePicklerBase(FunctionPicklerBase):
 
     @classmethod
     def _unpickle_named_tuple_type(
-        cls, name: str, fields: tuple[str, ...]
+        cls,
+        name: str,
+        fields: tuple[str, ...],
+        key: tuple[str, str] | None = None,
     ) -> type[NamedTuple]:
+        # Prefer the loading process's class: a rebuilt one has another identity
+        # and none of the original's methods, attributes or annotations.
+        if key is not None:
+            module, qualname = key
+            try:
+                importlib.import_module(module)
+            except ModuleNotFoundError:
+                pass
+            else:
+                live = _resolve_namedtuple_identity(module, qualname)
+                if live is not None and getattr(live, "_fields", None) == fields:
+                    return live  # type: ignore[return-value]
         # pyrefly: ignore [bad-return]
         return collections.namedtuple(name, fields)
+
+    @staticmethod
+    def _apply_named_tuple_defaults(
+        rebuilt: type[NamedTuple], defaults: tuple[Any, ...]
+    ) -> None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _unpickle_named_tuple_reference(module: str, qualname: str) -> type:
+        raise NotImplementedError
+
+    def _pruned_function_defaults(
+        self, obj: types.FunctionType
+    ) -> tuple[Any, ...] | None:
+        defaults = obj.__defaults__
+        if defaults is None or self._keep_container_verbatim(defaults):
+            return defaults
+        return tuple(self._prune(v, "unguarded function default") for v in defaults)
 
     # Note [Reconstructing a function a guard is rooted at]
     #
@@ -493,10 +533,7 @@ class GuardsStatePicklerBase(FunctionPicklerBase):
             snapshot = self._globals_snapshot(obj.__globals__)
         # A container (__defaults__/__kwdefaults__/__dict__/__annotations__) is
         # carried whole or pruned per value; see _keep_container_verbatim.
-        defaults = obj.__defaults__
-        if defaults is not None and not self._keep_container_verbatim(defaults):
-            reason = "unguarded function default"
-            defaults = tuple(self._prune(v, reason) for v in defaults)
+        defaults = self._pruned_function_defaults(obj)
 
         kwdefaults = obj.__kwdefaults__
         if kwdefaults is not None and not self._keep_container_verbatim(kwdefaults):
@@ -915,6 +952,24 @@ class GuardsStatePicklerBase(FunctionPicklerBase):
             return (*rv[:2], state, *rv[3:])
         return None
 
+    def _reduce_nested_named_tuple_type(self, obj: Any) -> tuple[Any, ...]:
+        new = inspect.getattr_static(obj, "__new__", None)
+        if type(new) is staticmethod:
+            new = new.__func__
+        defaults = None
+        if type(new) is types.FunctionType:
+            defaults = self._pruned_function_defaults(new)
+        # Defaults travel as state so the setter applies them after the
+        # class is rebuilt; a None state skips the setter.
+        return (
+            type(self)._unpickle_named_tuple_type,
+            (obj.__name__, obj._fields, _namedtuple_identity_key(obj)),
+            defaults,
+            None,
+            None,
+            type(self)._apply_named_tuple_defaults,
+        )
+
     _REDUCERS: tuple[tuple[_Check, _Reducer], ...] = (
         (
             lambda self, obj: id(obj) in self.empty_values,
@@ -967,11 +1022,20 @@ class GuardsStatePicklerBase(FunctionPicklerBase):
             _reduce_sympy_function_class,
         ),
         (
-            lambda self, obj: _is_nested_named_tuple_type(obj),
             lambda self, obj: (
-                type(self)._unpickle_named_tuple_type,
-                (obj.__name__, obj._fields),
+                (key := _namedtuple_identity_key(obj)) is not None
+                and key[0] != "__main__"
+                and type(obj.__name__) is str
+                and key[1] == obj.__name__
             ),
+            lambda self, obj: (
+                type(self)._unpickle_named_tuple_reference,
+                _namedtuple_identity_key(obj),
+            ),
+        ),
+        (
+            lambda self, obj: _is_nested_named_tuple_type(obj),
+            lambda self, obj: self._reduce_nested_named_tuple_type(obj),
         ),
         (
             lambda self, obj: isinstance(
@@ -1162,13 +1226,123 @@ class GuardsStatePicklerBase(FunctionPicklerBase):
 _GUARDS_PROTOCOL = pickle.DEFAULT_PROTOCOL
 
 
+def _namedtuple_new_globals_name(value: types.FunctionType) -> str | None:
+    # collections.namedtuple / typing.NamedTuple builds __new__ via eval into a
+    # private dict with {"_tuple_new": tuple.__new__, "__builtins__": {},
+    # "__name__": f"namedtuple_{typename}"}.
+    g = value.__globals__
+    if type(g) is not dict or len(g) != 3:
+        return None
+    name = g.get("__name__")
+    if type(name) is not str or not name.startswith("namedtuple_"):
+        return None
+    builtins_dict = g.get("__builtins__")
+    if (
+        type(builtins_dict) is not dict
+        or builtins_dict
+        or value.__builtins__ is not builtins_dict
+    ):
+        return None
+    if g.get("_tuple_new") is not tuple.__new__:
+        return None
+    return name
+
+
 def _is_nested_named_tuple_type(obj: object) -> bool:
+    if not (inspect.isclass(obj) and issubclass(obj, tuple)):
+        return False
+    if not hasattr(obj, "_fields"):
+        return False
+    # collections.namedtuple called in a function gives a top-level-looking
+    # qualname that is not a global of __module__, and a loading process's
+    # __main__ is a different program.
+    if obj.__qualname__ != obj.__name__ or obj.__module__ == "__main__":
+        return True
+    # The static lookup first: _fqn_resolves can run a module __getattr__.
+    if _namedtuple_identity_key(obj) is not None:
+        return False
+    return not FunctionPicklerBase._fqn_resolves(obj)
+
+
+def _needs_namedtuple_class_guard(value: object) -> bool:
+    if not issubclass(type(value), type) or not issubclass(cast(type, value), tuple):
+        return False
+    cls = cast(type, value)
+    if type(next(iter_mro_static_attrs(cls, "_fields"), None)) is tuple:
+        return True
+    new = next(iter_mro_static_attrs(cls, "__new__"), None)
+    if type(new) is staticmethod:
+        new = new.__func__
     return (
-        inspect.isclass(obj)
-        and issubclass(obj, tuple)
-        and hasattr(obj, "_fields")
-        and obj.__qualname__ != obj.__name__
+        type(new) is types.FunctionType
+        and _namedtuple_new_globals_name(new) is not None
     )
+
+
+def _resolve_namedtuple_identity(module: str, qualname: str) -> type | None:
+    value: object = sys.modules.get(module)
+    for name in qualname.split("."):
+        owner_type = type(value)
+        if name == "<locals>":
+            return None
+        if owner_type is types.ModuleType:
+            value = vars(value).get(name)
+            continue
+        if not issubclass(owner_type, type) or (
+            next(iter_mro_static_attrs(owner_type, "__getattribute__"), None)
+            is not type.__getattribute__
+        ):
+            return None
+        # A metaclass data descriptor can shadow the raw class attribute.
+        for descriptor in iter_mro_static_attrs(owner_type, name):
+            descriptor_type = type(descriptor)
+            if any(
+                magic in namespace
+                for _, namespace in iter_mro_static_dicts(descriptor_type)
+                for magic in ("__set__", "__delete__")
+            ):
+                return None
+            break
+        value = next(iter_mro_static_attrs(cast(type, value), name), None)
+        if any("__get__" in ns for _, ns in iter_mro_static_dicts(type(value))):
+            return None
+    # A path rebound to a different class must not collapse two captured ids.
+    meta = type(value)
+    if not issubclass(meta, type):
+        return None
+    cls = cast(type, value)
+    if (
+        # abc.ABC and the like are fine; reducer_override refuses a nested one.
+        meta.__qualname__ == meta.__name__
+        and next(iter_mro_static_attrs(meta, "__getattribute__"), None)
+        is type.__getattribute__
+        and issubclass(cls, tuple)
+        and type(cls.__module__) is str
+        and cls.__module__ == module
+        and type(cls.__qualname__) is str
+        and cls.__qualname__ == qualname
+    ):
+        return cls
+    return None
+
+
+def _namedtuple_identity_key(value: object) -> tuple[str, str] | None:
+    """(module, qualname) of a namedtuple class that a loading process can look up
+    by name, else None."""
+    if not _needs_namedtuple_class_guard(value):
+        return None
+    cls = cast(type, value)
+    module, qualname = cls.__module__, cls.__qualname__
+    if type(module) is not str or type(qualname) is not str:
+        return None
+    owner = sys.modules.get(module)
+    if type(owner) is not types.ModuleType or (
+        module != "__main__" and vars(owner).get("__spec__") is None
+    ):
+        return None
+    if _resolve_namedtuple_identity(module, qualname) is value:
+        return module, qualname
+    return None
 
 
 def _is_registered_custom_op_def(value: object) -> bool:
@@ -1192,8 +1366,14 @@ def _resolves_by_reference(value: object) -> bool:
             and getattr(owner, value.name, None) is value
         )
     if _is_nested_named_tuple_type(value):
-        # GuardsStatePickler.reducer_override rebuilds it as a fresh class.
-        return False
+        # GuardsStatePickler.reducer_override rebuilds it as a fresh class
+        # unless it resolves by name in __main__.
+        return (
+            isinstance(value, type)
+            and value.__module__ == "__main__"
+            and value.__qualname__ == value.__name__
+            and _namedtuple_identity_key(value) is not None
+        )
     if isinstance(value, type) and type(value).__qualname__ != type(value).__name__:
         # GuardsStatePickler.reducer_override refuses a nested or local metaclass.
         return False
