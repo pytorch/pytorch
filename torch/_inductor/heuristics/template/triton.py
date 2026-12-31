@@ -5023,6 +5023,24 @@ class XPUScaledMMTemplateConfigHeuristic(ScaledMMConfigMixin, XPUConfigHeuristic
         self.exhaustive_configs = self.scaled_mm_configs
 
 
+@register_template_heuristic("triton::mm_xpu_mxfp", "xpu", op_name="scaled_mm")
+class XPUMXFPScaledMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
+    """MXFP8 tl.dot_scaled template heuristic for Intel XPU."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mm_configs = [
+            GemmConfig(32, 64, 32, 2, 4),
+            GemmConfig(32, 128, 64, 2, 8),
+            GemmConfig(64, 64, 64, 2, 8),
+            GemmConfig(64, 128, 64, 2, 8),
+            GemmConfig(64, 256, 64, 2, 16),
+            GemmConfig(128, 128, 64, 2, 16),
+            GemmConfig(128, 256, 64, 2, 32),
+        ]
+        self.exhaustive_configs = self.mm_configs
+
+
 @register_template_heuristic(mm_template.uid, "xpu", op_name="int_mm")
 class XPUInt8MMTemplateConfigHeuristic(INT8MMTemplateConfigMixin, XPUConfigHeuristic):
     """Int8 MM template heuristic for XPU"""
