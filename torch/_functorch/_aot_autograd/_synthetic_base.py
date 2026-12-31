@@ -5,7 +5,7 @@ runtime_wrappers.py uses this, and does the same to the real inputs of each call
 """
 
 import collections
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor
@@ -27,7 +27,7 @@ from .utils import strict_zip
 zip = strict_zip
 
 
-def _runtime_alias_extent(aliases: list[Tensor]) -> int:
+def _runtime_alias_extent(aliases: list[Tensor]) -> IntLikeType:
     """Match _storage_alias_extent in elements, ignoring empty aliases."""
     # Contiguous runtime tensors need no stride arithmetic.
     extent = 0
@@ -53,7 +53,7 @@ def _storage_alias_extent(aliases: list[Tensor]) -> IntLikeType:
     extent: IntLikeType = 0
     for alias in aliases:
         length = compute_required_storage_length(
-            alias.shape, alias.stride(), alias.storage_offset()
+            alias.shape, alias.stride(), cast(int, alias.storage_offset())
         )
         if symbolic_shapes_config.backed_size_oblivious:
             # A backed size can be zero even though symbolic comparisons
@@ -356,9 +356,9 @@ def merge_view_inputs(
                 )
                 if shape_env is not None:
                     with shape_env.suppress_guards():
-                        synthetic_base.set_(storage, 0, (extent,))
+                        synthetic_base.set_(storage, 0, (extent,), (1,))
                 else:
-                    synthetic_base.set_(storage, 0, (extent,))
+                    synthetic_base.set_(storage, 0, (extent,), (1,))
                 # Record the choice for runtime codegen before appending this base.
                 if dynamic_extent_groups is not None:
                     dynamic_extent_groups.add(len(base_args))
