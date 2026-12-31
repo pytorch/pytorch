@@ -438,6 +438,7 @@ def transform_args(
     broadcast: bool,
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
+    is_comparison: bool = False,
 ) -> tuple[list[Any], dict[str, Any]]:
     """
     Transforms arguments for broadcasting and type promotion
@@ -490,6 +491,15 @@ def transform_args(
                     # add, sub and mul read CPU scalars): Triton's to_dtype now
                     # rounds float64 to dtype once, for explicit conversions.
                     arg = to_dtype(arg, torch.float32)
+                # A dynamic Python float can arrive as a scalar tensor. Eager
+                # comparisons round it to the common dtype before comparing.
+                if (
+                    is_comparison
+                    and dtype in (torch.float16, torch.bfloat16)
+                    and arg.get_dtype() in (torch.float32, torch.float64)
+                    and not arg.get_size()
+                ):
+                    return to_dtype(arg, dtype, use_compute_types=False)
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
                 return ir.Constant(value=arg.value, dtype=dtype, device=device)
@@ -614,6 +624,8 @@ def _register_lowering(
             callers of the lowering may still pass sympy.
     """
 
+    is_comparison = aten_fn in (aten.eq, aten.ne, aten.lt, aten.le, aten.gt, aten.ge)
+
     @functools.wraps(decomp_fn)
     def wrapped(*args, **kwargs):
         args: list[Any] = list(args)
@@ -634,7 +646,12 @@ def _register_lowering(
                 raise AssertionError("out= ops aren't yet supported")
 
         args, kwargs = transform_args(
-            args, kwargs, broadcast, type_promotion_kind, convert_input_to_bool
+            args,
+            kwargs,
+            broadcast,
+            type_promotion_kind,
+            convert_input_to_bool,
+            is_comparison=is_comparison,
         )
 
         if unpacked:

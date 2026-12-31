@@ -3834,6 +3834,30 @@ class CommonTemplate:
         actual = torch.compile(fn)(x)
         self.assertEqual(actual, expected)
 
+    @parametrize("dtype", (torch.float16, torch.bfloat16, torch.float32))
+    def test_comparison_symbolic_float_argument(self, dtype):
+        def fn(x, s):
+            return (
+                x == s,
+                x != s,
+                x < s,
+                x <= s,
+                x > s,
+                x >= s,
+                s == x,
+                s != x,
+                s < x,
+                s <= x,
+                s > x,
+                s >= x,
+            )
+
+        compiled = torch.compile(fn, dynamic=True, fullgraph=True)
+        # Exercise rounding in both directions with the same compiled graph.
+        for s in (5 / 3, 8 / 3):
+            x = torch.full((16,), s, dtype=dtype, device=self.device)
+            self.assertEqual(compiled(x, s), fn(x, s))
+
     def test_add_scalar_type_promotion_bf16(self):
         # https://github.com/pytorch/pytorch/issues/185517
         def fwd(x):
