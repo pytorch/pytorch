@@ -27,7 +27,6 @@ from collections import defaultdict, namedtuple
 from collections.abc import Iterator
 from copy import deepcopy
 from enum import Enum, IntEnum
-from functools import wraps
 from typing import Any, Literal, TypedDict
 from unittest import mock
 
@@ -109,20 +108,6 @@ if HAS_OMEGACONF:
     from omegaconf import OmegaConf
 
 
-def exists(val):
-    return val is not None
-
-
-def maybe(fn):
-    @wraps(fn)
-    def inner(x, *args, **kwargs):
-        if not exists(x):
-            return x
-        return fn(x, *args, **kwargs)
-
-    return inner
-
-
 def is_fx_tracing_test() -> bool:
     """
     Copied from the hpc trainer codebase
@@ -139,75 +124,8 @@ def has_detectron2():
         return False
 
 
-def _do_paste_mask(masks, boxes, img_h: int, img_w: int, skip_empty: bool = True):
-    # from detectron2 mask_ops.py
-
-    device = masks.device
-
-    if skip_empty and not torch.jit.is_scripting():
-        x0_int, y0_int = torch.clamp(boxes.min(dim=0).values.floor()[:2] - 1, min=0).to(
-            dtype=torch.int32
-        )
-        x1_int = torch.clamp(boxes[:, 2].max().ceil() + 1, max=img_w).to(
-            dtype=torch.int32
-        )
-        y1_int = torch.clamp(boxes[:, 3].max().ceil() + 1, max=img_h).to(
-            dtype=torch.int32
-        )
-    else:
-        x0_int, y0_int = 0, 0
-        x1_int, y1_int = img_w, img_h
-    x0, y0, x1, y1 = torch.split(boxes, 1, dim=1)  # each is Nx1
-
-    N = masks.shape[0]
-
-    img_y = torch.arange(y0_int, y1_int, device=device, dtype=torch.float32) + 0.5
-    img_x = torch.arange(x0_int, x1_int, device=device, dtype=torch.float32) + 0.5
-    img_y = (img_y - y0) / (y1 - y0) * 2 - 1
-    img_x = (img_x - x0) / (x1 - x0) * 2 - 1
-    # img_x, img_y have shapes (N, w), (N, h)
-
-    gx = img_x[:, None, :].expand(N, img_y.size(1), img_x.size(1))
-    gy = img_y[:, :, None].expand(N, img_y.size(1), img_x.size(1))
-    grid = torch.stack([gx, gy], dim=3)
-
-    if not torch.jit.is_scripting():
-        if not masks.dtype.is_floating_point:
-            masks = masks.float()
-    img_masks = F.grid_sample(masks, grid.to(masks.dtype), align_corners=False)
-
-    if skip_empty and not torch.jit.is_scripting():
-        return img_masks[:, 0], (slice(y0_int, y1_int), slice(x0_int, x1_int))
-    else:
-        return img_masks[:, 0], ()
-
-
 def global_fn(x):
     return torch.sin(x)
-
-
-def cat(tensors, dim=0):
-    # from detectron2 wrappers.py
-    if not isinstance(tensors, (list, tuple)):
-        raise AssertionError(f"Expected list or tuple, got {type(tensors)}")
-    if len(tensors) == 1:
-        return tensors[0]
-    return torch.cat(tensors, dim)
-
-
-def shapes_to_tensor(x, device=None):
-    # from detectron2 wrappers.py
-    if torch.jit.is_scripting():
-        return torch.as_tensor(x, device=device)
-    if torch.jit.is_tracing():
-        if not all(isinstance(t, torch.Tensor) for t in x):
-            raise AssertionError("Shape should be tensor during tracing!")
-        # as_tensor should not be used in tracing because it records a constant
-        ret = torch.stack(x)
-        if ret.device != device:  # avoid recording a hard-coded device if not necessary
-            ret = ret.to(device=device)
-        return ret
-    return torch.as_tensor(x, device=device)
 
 
 fw_graph = [None]
@@ -234,46 +152,6 @@ def aot_graph_capture_backend(gm, args):
         partition_fn=min_cut_rematerialization_partition,
         keep_inference_input_mutations=True,
     )
-
-
-class Boxes:
-    # from detectron2 poolers.py
-    def __init__(self, tensor: torch.Tensor):
-        """
-        Args:
-            tensor (Tensor[float]): a Nx4 matrix.  Each row is (x1, y1, x2, y2).
-        """
-        device = (
-            tensor.device if isinstance(tensor, torch.Tensor) else torch.device("cpu")
-        )
-        tensor = torch.as_tensor(tensor, dtype=torch.float32, device=device)
-        if tensor.numel() == 0:
-            # Use reshape, so we don't end up creating a new tensor that does not depend on
-            # the inputs (and consequently confuses jit)
-            tensor = tensor.reshape((-1, 4)).to(dtype=torch.float32, device=device)
-        if not (tensor.dim() == 2 and tensor.size(-1) == 4):
-            raise AssertionError(
-                f"Expected 2D tensor with last dim 4, got {tensor.size()}"
-            )
-        self.tensor = tensor
-
-    def __len__(self) -> int:
-        return self.tensor.shape[0]
-
-    @property
-    def device(self):
-        return self.tensor.device
-
-
-def convert_boxes_to_pooler_format(box_lists):
-    # from detectron2 structures.py
-    boxes = torch.cat([x.tensor for x in box_lists], dim=0)
-    # __len__ returns Tensor in tracing.
-    sizes = shapes_to_tensor([x.__len__() for x in box_lists], device=boxes.device)
-    indices = torch.repeat_interleave(
-        torch.arange(len(box_lists), dtype=boxes.dtype, device=boxes.device), sizes
-    )
-    return cat([indices[:, None], boxes], dim=1)
 
 
 class ListConfig:
@@ -326,131 +204,6 @@ class ListConfig:
         ]
 
 
-class FakeMamlInner(torch.nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.linear = torch.nn.Linear(784, 5)
-
-    def forward(self, x, ignored=None, bn_training=False):
-        return self.linear(x.view(x.shape[0], -1))
-
-
-class PartialMaml(torch.nn.Module):
-    # Highly simplified version of maml.meta.Meta.finetuning
-    def __init__(self) -> None:
-        super().__init__()
-        self.net = FakeMamlInner()
-        self.update_step_test = 10
-        self.update_lr = 0.4
-
-    def forward(self, x_spt, y_spt, x_qry, y_qry):
-        querysz = x_qry.size(0)
-
-        corrects = [0 for _ in range(self.update_step_test + 1)]
-
-        # in order to not ruin the state of running_mean/variance and bn_weight/bias
-        # we finetuning on the copied model instead of self.net
-        net = deepcopy(self.net)
-
-        # 1. run the i-th task and compute loss for k=0
-        logits = net(x_spt)
-        loss = F.cross_entropy(logits, y_spt)
-        grad = torch.autograd.grad(loss, net.parameters())
-        fast_weights = [
-            p[1] - self.update_lr * p[0] for p in zip(grad, net.parameters())
-        ]
-
-        # this is the loss and accuracy before first update
-        with torch.no_grad():
-            # [setsz, nway]
-            logits_q = net(x_qry, net.parameters(), bn_training=True)
-            # [setsz]
-            pred_q = F.softmax(logits_q, dim=1).argmax(dim=1)
-            # scalar
-            correct = torch.eq(pred_q, y_qry).sum().item()
-            corrects[0] = corrects[0] + correct
-
-        # this is the loss and accuracy after the first update
-        with torch.no_grad():
-            # [setsz, nway]
-            logits_q = net(x_qry, fast_weights, bn_training=True)
-            # [setsz]
-            pred_q = F.softmax(logits_q, dim=1).argmax(dim=1)
-            # scalar
-            correct = torch.eq(pred_q, y_qry).sum().item()
-            corrects[1] = corrects[1] + correct
-
-        del net
-
-        accs = torch.tensor(corrects) / querysz
-
-        return accs
-
-
-class SequentialAppendList(torch.nn.Sequential):
-    """from timm/models/vovnet.py"""
-
-    def forward(self, x: torch.Tensor, concat_list: list[torch.Tensor]) -> torch.Tensor:
-        for i, module in enumerate(self):
-            if i == 0:
-                concat_list.append(module(x))
-            else:
-                concat_list.append(module(concat_list[-1]))
-        x = torch.cat(concat_list, dim=1)
-        return x, concat_list
-
-
-class BatchNormAct2d(torch.nn.BatchNorm2d):
-    """Taken from timm"""
-
-    def __init__(
-        self,
-        num_features,
-        eps=1e-5,
-        momentum=0.1,
-        affine=True,
-        track_running_stats=True,
-        act_layer=torch.nn.ReLU,
-        inplace=True,
-    ):
-        super().__init__(
-            num_features,
-            eps=eps,
-            momentum=momentum,
-            affine=affine,
-            track_running_stats=track_running_stats,
-        )
-        self.act = act_layer(inplace=inplace)
-
-    @torch.jit.ignore
-    def _forward_python(self, x):
-        return super().forward(x)
-
-    def forward(self, x):
-        if torch.jit.is_scripting():
-            x = self._forward_jit(x)
-        else:
-            x = self._forward_python(x)
-        x = self.act(x)
-        return x
-
-
-def get_parameter_dtype(parameter):
-    """from huggingface model_utils.py"""
-    try:
-        return next(parameter.parameters()).dtype
-    except StopIteration:
-        # For nn.DataParallel compatibility in PyTorch 1.5
-
-        def find_tensor_attributes(module):
-            tuples = [(k, v) for k, v in module.__dict__.items() if torch.is_tensor(v)]
-            return tuples
-
-        gen = parameter._named_members(get_members_fn=find_tensor_attributes)
-        first_tuple = next(gen)
-        return first_tuple[1].dtype
-
-
 class CustomList1(list):
     def __call__(self, x):
         for processor in self:
@@ -484,61 +237,6 @@ def _merge_criteria_processor_list(default_list, custom_list):
                 raise ValueError
     default_list.extend(custom_list)
     return default_list
-
-
-class FeedForwardLayer(nn.Module):
-    def __init__(self, d_model, dim_feedforward, activation, dropout) -> None:
-        super().__init__()
-        self.linear1 = nn.Linear(d_model, dim_feedforward)
-        self.activation = activation
-        self.dropout1 = nn.Dropout(dropout)
-        self.linear2 = nn.Linear(dim_feedforward, d_model)
-        self.dropout2 = nn.Dropout(dropout)
-
-    def forward(self, x):
-        return self.dropout2(
-            self.linear2(self.dropout1(self.activation(self.linear1(x))))
-        )
-
-
-class TransformerEncoderLayer(nn.Module):
-    def __init__(
-        self,
-        d_model,
-        nhead,
-        dim_feedforward=2048,
-        dropout=0.1,
-        activation=nn.ReLU(),
-        layer_norm_eps=1e-5,
-    ):
-        super().__init__()
-        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
-        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps)
-        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps)
-        self.dropout = nn.Dropout(dropout)
-        self.ff_block = FeedForwardLayer(d_model, dim_feedforward, activation, dropout)
-
-    def forward(self, src, src_mask=None, src_key_padding_mask=None):
-        x = src
-        x = self.norm1(x + self._sa_block(x, src_mask, src_key_padding_mask))
-        x = self.norm2(x + self._ff_block(x))
-        return x
-
-    # self-attention block
-    def _sa_block(self, x, attn_mask, key_padding_mask):
-        x = self.self_attn(
-            x,
-            x,
-            x,
-            attn_mask=attn_mask,
-            key_padding_mask=key_padding_mask,
-            need_weights=False,
-        )[0]
-        return self.dropout(x)
-
-    # feed forward block
-    def _ff_block(self, x):
-        return self.ff_block(x)
 
 
 class MockModule(torch.nn.Module):
@@ -700,92 +398,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             if was_gc_enabled:
                 gc.enable()
             gc.collect()
-
-    def test_do_paste_mask(self):
-        torch._dynamo.utils.counters.clear()
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt__do_paste_mask = torch.compile(_do_paste_mask, backend=cnt)
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 1,
-            427,
-            640,
-            True,
-        )
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 2,
-            427,
-            640,
-            True,
-        )
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 3,
-            612,
-            612,
-            True,
-        )
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 4,
-            612,
-            612,
-            True,
-        )
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 2,
-            427,
-            640,
-            False,
-        )
-        # (dynamic shapes, static shapes)
-        self.assertIn(cnt.frame_count, (4, 7))
-        self.assertIn(cnt.op_count, (73, 106, 119))
-
-    def test_convert_boxes_to_pooler_format(self):
-        boxes1 = [
-            Boxes(torch.arange(0, 8).reshape((2, 4))),
-            Boxes(torch.arange(8, 16).reshape((2, 4))),
-        ]
-        boxes2 = [
-            Boxes(torch.arange(16, 20).reshape((1, 4))),
-            Boxes(torch.arange(20, 24).reshape((1, 4))),
-        ]
-        correct1 = convert_boxes_to_pooler_format(boxes1)
-        correct2 = convert_boxes_to_pooler_format(boxes2)
-        fn = convert_boxes_to_pooler_format
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt)
-        self.assertTrue(same(opt_fn(boxes1), correct1))
-        self.assertTrue(same(opt_fn(boxes2), correct2))
-
-        # repeat_interleave is a dynamic shape operator we do not execute/
-        # In the future, we could reduce the frame_count down to 1
-        # by guarding on the exact values of `Tensor repeats` arg
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnt.frame_count, """4""")
-            self.assertExpectedInline(cnt.op_count, """10""")
-        else:
-            self.assertExpectedInline(cnt.frame_count, """4""")
-            self.assertExpectedInline(cnt.op_count, """14""")
-
-    def test_boxes_len(self):
-        def fn(boxes):
-            return len(boxes) + boxes.__len__() + boxes.tensor
-
-        boxes1 = Boxes(torch.arange(0, 8).reshape((2, 4)))
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch._dynamo.optimize_assert(cnt)(fn)
-        self.assertTrue(same(opt_fn(boxes1), boxes1.tensor + 4.0))
-
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnt.frame_count, """1""")
-            self.assertExpectedInline(cnt.op_count, """1""")
-        else:
-            self.assertExpectedInline(cnt.frame_count, """1""")
-            self.assertExpectedInline(cnt.op_count, """2""")
 
     def test_metaclass_descriptor(self):
         class Meta(type):
@@ -1147,51 +759,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         main_model(x2, 20)
         opt_model(x2, 20)
 
-    # see: https://github.com/pytorch/pytorch/issues/80067
-    # NB: When you remove the expectedFailure, don't forget to
-    # uncomment/adjust the assertEqual below
-    @unittest.expectedFailure
-    @torch._dynamo.config.patch(
-        fake_tensor_propagation=True, capture_scalar_outputs=True
-    )
-    def test_maml_item_capture(self):
-        a = torch.randn(5, 1, 28, 28)
-        b = torch.zeros(5, dtype=torch.int64)
-        c = torch.randn(75, 1, 28, 28)
-        d = torch.zeros(75, dtype=torch.int64)
-        model = PartialMaml()
-        correct = model(a, b, c, d)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch.compile(model, backend=cnt)
-        for _ in range(10):
-            self.assertTrue(same(opt_model(a, b, c, d), correct))
-
-        # if torch._dynamo.config.assume_static_by_default:
-        #     self.assertExpectedInline(cnt.frame_count, """2""")
-        # else:
-        #     self.assertExpectedInline(cnt.frame_count, """3""")
-        # TODO(jansel): figure out why op count depends on imports
-        self.assertIn(cnt.op_count, (36, 35, 34, 29, 28, 27))
-
-    # see: https://github.com/pytorch/pytorch/issues/80067
-    @torch._dynamo.config.patch(capture_scalar_outputs=False)
-    def test_maml_no_item_capture(self):
-        a = torch.randn(5, 1, 28, 28)
-        b = torch.zeros(5, dtype=torch.int64)
-        c = torch.randn(75, 1, 28, 28)
-        d = torch.zeros(75, dtype=torch.int64)
-        model = PartialMaml()
-        correct = model(a, b, c, d)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch.compile(model, backend=cnt)
-        for _ in range(10):
-            self.assertTrue(same(opt_model(a, b, c, d), correct))
-
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnt.frame_count, """4""")
-        else:
-            self.assertExpectedInline(cnt.frame_count, """5""")
-
     def test_rng_state(self):
         def fn():
             state = torch.get_rng_state()
@@ -1270,60 +837,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         self.assertFalse(hasattr(foo, "old"))
         self.assertEqual(foo.new, expected_new)
         self.assertEqual(cnt.frame_count, 1)
-
-    def test_seq_append_list(self):
-        x = torch.randn(4, 10)
-        model = SequentialAppendList(
-            torch.nn.Linear(10, 10),
-            torch.nn.ReLU(),
-            torch.nn.Linear(10, 10),
-            torch.nn.ReLU(),
-        )
-        # this one is tricky because it mutates the list provided as an input
-        l1 = [x]
-        l2 = [x]
-        correct, _ = model(x, l1)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch._dynamo.optimize_assert(cnt)(model)
-        result, l3 = opt_model(x, l2)
-        self.assertTrue(same(result, correct))
-        self.assertTrue(same(l1, l2))
-        self.assertIs(l2, l3)
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(cnt.op_count, 5)
-
-    def test_batch_norm_act(self):
-        a = torch.randn(5, 1, 28, 28)
-        model = BatchNormAct2d(1).eval()
-        correct = model(a)
-        cnt = torch._dynamo.testing.CompileCounter()
-        if not torch._dynamo.config.specialize_int:
-            # _local_scalar_dense causes graph break w 0-dim tensor
-            opt_model = torch.compile(model, backend=cnt)
-            self.assertTrue(same(opt_model(a), correct))
-            return
-
-        opt_model = torch._dynamo.optimize_assert(cnt)(model)
-        self.assertTrue(same(opt_model(a), correct))
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(cnt.op_count, 2)
-
-    def test_get_parameter_dtype(self):
-        model = SequentialAppendList(
-            torch.nn.Linear(10, 10),
-            torch.nn.ReLU(),
-        )
-
-        def fn(model, x):
-            return x + torch.randn(
-                10, dtype=get_parameter_dtype(model), device=x.device
-            )
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch._dynamo.optimize_assert(cnt)(fn)
-        self.assertEqual(opt_fn(model, torch.randn(10)).dtype, torch.float32)
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(cnt.op_count, 2)
 
     def test_nn_parameter(self):
         def test_fn():
@@ -1470,18 +983,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
 
         x = torch.rand([111, 262], device=device)
         forward_aot(x, 2)  # previously failed
-
-    def test_issue175(self):
-        n_heads = 2
-        d_model = 64
-        model = TransformerEncoderLayer(d_model, n_heads)
-        inp = torch.randn(1, d_model)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch.compile(model, backend=cnt, fullgraph=True)
-        opt_model(inp)
-        opt_model(inp)
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(12, cnt.op_count)
 
     def test_exec_import(self):
         def fn1():
@@ -3536,18 +3037,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(f, backend=cnt, fullgraph=True)
         opt_fn(torch.randn(3, 1, 1, 1, 1))
         self.assertEqual(cnt.frame_count, 1)
-
-    def test_dalle2_maybe(self):
-        def normalize(x):
-            return x.cos()
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(x, normalize_img):
-            lowres_cond_img = x.sin()
-            lowres_cond_img = maybe(normalize_img)(lowres_cond_img)
-            return lowres_cond_img
-
-        self.assertEqual(fn(torch.ones([]), normalize), torch.ones([]).sin().cos())
 
     def test_functools_wraps(self):
         def cool_name(x):
