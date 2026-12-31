@@ -9633,6 +9633,236 @@ class TestTorch(TestCase):
         self.assertIn("didn't match because: std(): argument 'unbiased' (position 3) must be bool, not str", msg)
         self.assertIn("didn't match because: std() takes", msg)
 
+    @skipIfTorchDynamo("tests mutating a Python list inside __index__ during C++ arg parsing")
+    def test_parsing_intlist_mutated_during_index(self):
+        class MutatingIdx:
+            def __init__(self, target, val, action):
+                self.target = target
+                self.val = val
+                self.action = action
+
+            def __index__(self):
+                self.action(self.target)
+                return self.val
+
+        a = torch.arange(6)
+        # Clearing the list during __index__ must raise instead of reading out of bounds
+        # or silently truncating (is_int_or_symint_list, symintlist, intlistWithDefault).
+        lst = []
+        lst.extend([MutatingIdx(lst, 2, list.clear), 3])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            a.view(lst)
+
+        lst2 = []
+        lst2.extend([1, MutatingIdx(lst2, 2, list.clear), 3])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            a.view(lst2)
+
+        # A shrunk list whose remaining prefix happens to be a valid shape must
+        # still raise instead of silently succeeding with a truncated shape.
+        short_ok = []
+        short_ok.extend([1, MutatingIdx(short_ok, 2, list.clear), 1])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            torch.zeros(2).view(short_ok)
+
+        # Under JIT tracing, shrinking a list must raise rather than feeding
+        # uninitialized memory into ArgumentStash's stashed IntArrayRef slots.
+        traced_lst = []
+        traced_lst.extend([torch.tensor(2), MutatingIdx(traced_lst, 3, list.clear), 1])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            torch.jit._get_trace_graph(lambda x: x.view(traced_lst), a)
+
+        # Clearing before unpacking the second element of intlistWithDefault (permute).
+        m = torch.zeros(2, 3, 4)
+        p = []
+        p.extend([1, MutatingIdx(p, 0, list.clear), 2])
+        with self.assertRaisesRegex(RuntimeError, "list changed size during argument parsing"):
+            m.permute(p)
+
+        # Appending during __index__ must stay bounded by the initial list length.
+        g = []
+        g.extend([2, MutatingIdx(g, 3, lambda x: x.append(99))])
+        self.assertEqual(a.view(g).shape, (2, 3))
+        self.assertEqual(len(g), 3)
+
+        # Unreferenced element clearing lst and failing must stay pinned through error formatting.
+        # Renaming the class in __del__ makes an unpinned object produce "Freed" instead.
+        def make_clear_and_return_non_int():
+            class ClearAndReturnNonInt:
+                def __init__(self, target):
+                    self.target = target
+
+                def __index__(self):
+                    self.target.clear()
+                    return "not_an_int"  # noqa: PLE0305
+
+                def __del__(self):
+                    type(self).__name__ = "Freed"
+
+            return ClearAndReturnNonInt
+
+        class ClearAndRaise:
+            def __init__(self, target):
+                self.target = target
+
+            def __index__(self):
+                self.target.clear()
+                raise ValueError("idx boom")
+
+            def __del__(self):
+                type(self).__name__ = "Freed"
+
+        lst_fail0 = []
+        lst_fail0.append(ClearAndRaise(lst_fail0))
+        lst_fail0.append(3)
+        with self.assertRaisesRegex(TypeError, "ClearAndRaise"):
+            torch.Tensor._make_wrapper_subclass(torch.Tensor, lst_fail0)
+
+        # Returning a non-int drops __index__'s frame before CPython raises TypeError,
+        # exercising owned_item pinning in symintlist and intlistWithDefault directly.
+        cls1 = make_clear_and_return_non_int()
+        lst_fail1 = [2]
+        lst_fail1.append(cls1(lst_fail1))
+        with self.assertRaisesRegex(TypeError, "ClearAndReturnNonInt"):
+            a.view(lst_fail1)
+
+        cls2 = make_clear_and_return_non_int()
+        p_fail1 = [1]
+        p_fail1.append(cls2(p_fail1))
+        p_fail1.append(2)
+        with self.assertRaisesRegex(TypeError, "ClearAndReturnNonInt"):
+            m.permute(p_fail1)
+
+        err_events = []
+
+        class ErrMeta(type):
+            def __subclasscheck__(cls, sub):
+                err_events.append("subcheck")
+                return super().__subclasscheck__(sub)
+
+        class TF1(metaclass=ErrMeta):
+            def __init__(self, target):
+                self.target = target
+                self.n = 0
+
+            def __index__(self):
+                self.n += 1
+                if self.n >= 2:
+                    self.target[0] = 0
+                return 0
+
+            def __del__(self):
+                err_events.append("del1")
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return NotImplemented
+
+        class TF2:
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return NotImplemented
+
+        err_lst = []
+        err_lst.extend([TF1(err_lst), TF2()])
+        with self.assertRaisesRegex(TypeError, "sum"):
+            torch.sum(torch.zeros(2, 3), err_lst, dtype="bad")
+        self.assertEqual(err_events, ["subcheck", "subcheck", "del1"])
+
+    @skipIfCrossRef
+    @skipIfTorchDynamo("tests CPython __index__ list mutation during PythonArgParser intlist parsing")
+    def test_parsing_intlist_mutated_torch_function_pinned(self):
+        # Unreferenced __torch_function__ element evicted from lst during __index__
+        # must stay alive until dispatch and be released immediately afterwards.
+        a = torch.arange(6)
+        events = []
+
+        class ReplaceWithTorchFunction:
+            def __init__(self, target):
+                self.target = target
+
+            def __index__(self):
+                self.target[0] = 0
+                return 2
+
+            def __del__(self):
+                events.append("del")
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                events.append(("tf", cls in types))
+                return "handled"
+
+        tf_lst = []
+        tf_lst.append(ReplaceWithTorchFunction(tf_lst))
+        tf_lst.append(3)
+        self.assertEqual(a.view(tf_lst), "handled")
+        self.assertEqual(events, [("tf", True), "del"])
+
+    def test_primitive_unpacking_overflow_and_edge_cases(self):
+        a = torch.tensor([[-3.0, 0.5, 4.0], [-0.25, 2.0, 5.0]])
+        b = torch.ones_like(a)
+        # Signed int64 boundaries, uint64 boundary, negative overflow, and > UINT64_MAX.
+        i64_max = (1 << 63) - 1
+        i64_min = -(1 << 63)
+        self.assertEqual(torch.tensor([0], dtype=torch.int64).fill_(i64_max).item(), i64_max)
+        self.assertEqual(torch.tensor([0], dtype=torch.int64).fill_(i64_min).item(), i64_min)
+        self.assertEqual(torch.full((1,), i64_max, dtype=torch.int64).item(), i64_max)
+        hi = (1 << 63) + 5
+        u_t = torch.tensor([0], dtype=torch.uint64)
+        self.assertEqual(u_t.fill_(hi).item(), hi)
+
+        # Distinct bool operands so alpha=True vs alpha=False produce distinct results.
+        bt1 = torch.tensor([True, False])
+        bt2 = torch.tensor([False, True])
+        self.assertEqual(torch.add(bt1, bt2, alpha=True), torch.tensor([True, True]))
+        self.assertEqual(torch.add(bt1, bt2, alpha=False), torch.tensor([True, False]))
+        with self.assertRaisesRegex(RuntimeError, "Boolean alpha only supported for Boolean results"):
+            torch.add(a, b, alpha=True)
+
+        # Exact float/int/bool unpacking across scalar, toDouble, toInt64, toSymInt, toSymBool, intlistWithDefault.
+        self.assertEqual(torch.add(a, b, alpha=2.5), a + 2.5 * b)
+        self.assertEqual(torch.add(a, b, alpha=float("nan")), torch.full_like(a, float("nan")))
+        self.assertEqual(torch.clamp(a, min=-1, max=2), torch.tensor([[-1.0, 0.5, 2.0], [-0.25, 2.0, 2.0]]))
+        self.assertEqual(a.clone().uniform_(1.25, 1.25), torch.full_like(a, 1.25))
+        self.assertEqual(a.clone().uniform_(-1, -1), torch.full_like(a, -1.0))
+        self.assertEqual(a.narrow(1, 1, 2).shape, (2, 2))  # toSymInt
+        self.assertEqual(torch.zeros(2, 3).permute([1, 0]).shape, (3, 2))  # intlistWithDefault
+        self.assertEqual(torch.nn.functional.dropout(a, p=0.0, training=False), a)  # toDouble + toBool
+        self.assertEqual(torch.tensor([1.0, 2.0]).clone().copy_(torch.tensor([3.0, 4.0]), non_blocking=False), torch.tensor([3.0, 4.0]))
+
+        # int/float subclasses must still fall back cleanly rather than bypassing *CheckExact.
+        class MyInt(int):
+            pass
+
+        class MyFloat(float):
+            pass
+
+        self.assertEqual(torch.add(a, b, alpha=MyInt(2)), a + 2 * b)
+        self.assertEqual(torch.clamp(a, min=MyFloat(-0.5), max=MyInt(1)), torch.tensor([[-0.5, 0.5, 1.0], [-0.25, 1.0, 1.0]]))
+        self.assertEqual(a.transpose(MyInt(0), MyInt(1)).shape, (3, 2))
+
+        # scalarlist exact-primitive fast path + uint64/int-subclass fallback.
+        fa = [torch.tensor([1.0]), torch.tensor([2.0]), torch.tensor([3.0]), torch.tensor([4.0])]
+        res = torch._foreach_add(fa, [hi, 1.5, True, MyInt(5)])
+        self.assertEqual(res[0], torch.tensor([float(hi)]))
+        self.assertEqual(res[1], torch.tensor([3.5]))
+        self.assertEqual(res[2], torch.tensor([4.0]))
+        self.assertEqual(res[3], torch.tensor([9.0]))
+
+        with self.assertRaisesRegex(ValueError, "Overflow when unpacking long long"):
+            a.transpose(1 << 64, 0)
+        with self.assertRaisesRegex(ValueError, "Overflow when unpacking long long"):
+            a.narrow(0, i64_min - 1, 1)
+        with self.assertRaisesRegex(TypeError, "Overflow when unpacking long long"):
+            a.view([1 << 64])
+        with self.assertRaisesRegex(OverflowError, "can't convert negative int to unsigned"):
+            torch.add(a, b, alpha=i64_min - 1)
+        with self.assertRaisesRegex(OverflowError, "int too big to convert"):
+            torch.add(a, b, alpha=1 << 64)
+        with self.assertRaisesRegex(OverflowError, "int too large to convert to float"):
+            a.clone().uniform_(0, 1 << 1050)
+
     def test_from_buffer(self):
         a = bytearray([1, 2, 3, 4])
         self.assertEqual(torch.ByteStorage.from_buffer(a).tolist(), [1, 2, 3, 4])
