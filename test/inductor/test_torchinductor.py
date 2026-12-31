@@ -3814,6 +3814,69 @@ class CommonTemplate:
 
         self.common(fn, (torch.randint(4, (4,)),))
 
+    def test_clamp_integer_bound_saturates(self):
+        # Eager drops an integer bound outside the dtype's range instead of
+        # converting (wrapping) it to the dtype.
+        def fn(a, b, c):
+            return (
+                a.clamp(-300, 400),
+                torch.clamp_min(a, -1),
+                torch.clamp_max(a, 400),
+                torch.clamp_min(a, a.shape[0] - 300),
+                b.clamp(-300, 50),
+                F.hardtanh(b, -300.5, 400.5),
+                torch.clamp_max(c, 2**63),
+                torch.clamp_max(c, 2**64 - 1),
+            )
+
+        int64 = torch.iinfo(torch.int64)
+        self.common(
+            fn,
+            (
+                torch.tensor([0, 1, 100, 200, 255], dtype=torch.uint8),
+                torch.tensor([-128, -3, 0, 3, 127], dtype=torch.int8),
+                torch.tensor([int64.min, -5, 0, 7, int64.max]),
+            ),
+        )
+
+    def test_clamp_tensor_bound_rounds_to_result_dtype(self):
+        # TensorIterator converts a float64 bound to the float16 result dtype once;
+        # going through float32 first rounds this bound down to 1.0 instead.
+        if self.device != GPU_TYPE:
+            raise unittest.SkipTest("C++ codegen converts float64 to float16 twice")
+
+        def fn(x, lo, hi):
+            return torch.clamp(x, lo, hi), torch.clamp(x, max=hi)
+
+        eps = torch.finfo(torch.float16).eps
+        mid = torch.tensor(1.0 + eps / 2, dtype=torch.float64)
+        args = (
+            torch.tensor([1.0, 1.0009765625, 2.0], dtype=torch.float16),
+            torch.tensor(-1.0),
+            mid.nextafter(torch.tensor(2.0, dtype=torch.float64)),
+        )
+        args = [arg.to(self.device) for arg in args]
+        self.assertEqual(torch.compile(fn)(*args), fn(*args), atol=0, rtol=0)
+
+    @skip_if_halide  # rounds fp16/bf16 constants to their dtype
+    def test_threshold_converts_threshold_to_input_dtype(self):
+        # Eager compares against the threshold converted to the input dtype: int8
+        # truncates -2.5 to -2 and -0.5 to 0, and CUDA rounds 0.7 up to float16
+        # 0.7002 and 0.7015 up to bfloat16 0.7031 (CPU compares those in float32).
+        def fn(a, b, c):
+            return (
+                F.threshold(a, -2.5, 7),
+                F.threshold(a, -0.5, 9),
+                F.threshold(b, 0.7, -1.0),
+                F.threshold(c, 0.7015, -1.0),
+            )
+
+        a = torch.tensor([-128, -3, -2, -1, 0, 2, 3, 127], dtype=torch.int8)
+        b = torch.tensor([0.69970703125, 0.7001953125, 0.0], dtype=torch.float16)
+        c = torch.tensor([0.69921875, 0.703125, 0.0], dtype=torch.bfloat16)
+        a, b, c = a.to(self.device), b.to(self.device), c.to(self.device)
+        self.assertEqual(torch.compile(fn)(a, b, c), fn(a, b, c), atol=0, rtol=0)
+
     @skip_if_device(
         lambda device: device == "mps",
         "MPS codegen doesn't upcast bf16 constants to float32",
@@ -25736,6 +25799,32 @@ if RUN_GPU:
             result, code = run_and_get_code(torch.compile(fn), y, x)
             self.assertEqual(result, fn(y, x), atol=1e-4, rtol=1e-4)
             self.assertIn("reduction_hint=ReductionHint.OUTER", " ".join(code))
+
+        @unittest.skipIf(
+            not TEST_WITH_ROCM, "the split scan Triton version check is ROCm-only"
+        )
+        @parametrize(
+            "version,split", [("3.2.0", False), ("3.3.0", True), ("3.10.0", True)]
+        )
+        @config.patch(fx_graph_cache=False, compile_threads=1)
+        def test_split_scan_triton_version(self, version, split):
+            # On ROCm, split scan needs Triton >= 3.3. As strings, "3.10.0" < "3.3.0".
+            import triton
+
+            from torch._inductor.utils import get_code
+            from torch.utils._triton import get_triton_version
+
+            def fn(x):
+                return x.cumsum(1)
+
+            x = torch.randn(4, 1 << 18, device=GPU_TYPE)
+            get_triton_version.cache_clear()
+            self.addCleanup(get_triton_version.cache_clear)
+            # Only generate the code: no kernel is compiled or launched while
+            # the Triton version is patched.
+            with patch.object(triton, "__version__", version):
+                code = "\n".join(get_code(torch.compile(fn), x))
+            self.assertEqual("exclusive_scan_decoupled_lookback" in code, split)
 
         @unittest.skipIf(
             GPU_TYPE != "cuda" or torch.version.hip is not None,

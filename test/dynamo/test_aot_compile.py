@@ -7,7 +7,6 @@ import copy
 import dataclasses
 import datetime
 import functools
-import gc
 import importlib
 import inspect
 import io
@@ -20,14 +19,13 @@ import sys
 import tempfile
 import threading
 import types
-import typing
 import unittest
 import warnings
 import weakref
 from collections import namedtuple
 from collections.abc import Callable
 from contextlib import contextmanager
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 import torch._dynamo.testing
@@ -42,9 +40,6 @@ import torch.utils.cpp_extension
 from torch._dynamo._aot_guard_failures import _names_a_missing_global
 from torch._dynamo._aot_guard_scope import _GuardScope, _resolve_guard_scope
 from torch._dynamo.aot_compile import (
-    _AOT_COMPILE_FORMAT_VERSION,
-    _AOT_COMPILE_MAGIC,
-    _warn_dropped_module_dispatch,
     AOTCompiledFunction,
     AOTCompiledModel,
     AOTCompileUnpickler,
@@ -56,13 +51,7 @@ from torch._dynamo.exc import PackageError, Unsupported
 from torch._dynamo.graph_utils import _graph_device_types
 from torch._dynamo.guards import CheckFunctionManager
 from torch._dynamo.hooks import Hooks
-from torch._dynamo.package import (
-    _collapse_device_types,
-    DynamoCache,
-    load_guards_state,
-    SystemInfo,
-)
-from torch._dynamo.precompile_context import PrecompileContext
+from torch._dynamo.package import load_guards_state
 from torch._dynamo.utils import CleanupHook
 from torch._functorch.aot_autograd import (
     aot_compile_joint_with_descriptors,
@@ -70,66 +59,54 @@ from torch._functorch.aot_autograd import (
 )
 from torch._guards import tracing, TracingContext
 from torch._inductor.codecache import WritableTempFile
-from torch._inductor.runtime.runtime_utils import cache_dir
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx._graph_pickler import GraphPickler
-from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.passes.regional_inductor import regional_inductor
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from torch.testing._internal.common_utils import (
     decorateIf,
     disable_gc,
     instantiate_parametrized_tests,
-    IS_FBCODE,
     parametrize,
     set_warn_always_context,
     skipIfCppFakeTensor,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
-from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils.checkpoint import checkpoint
 
+
+try:
+    from .utils import (
+        _MINTED_PREFIXES,
+        Accepts,
+        AOTCompileTestCase,
+        BottomlessReduce,
+        compile_with_guard_filter,
+        DictBranchModule,
+        keep_global_guards,
+        RaisesOnCompare,
+        RaisingTree,
+        ScaleModule,
+        skipIfCPicklerOverflowCrashes,
+    )
+except ImportError:
+    from utils import (
+        _MINTED_PREFIXES,
+        Accepts,
+        AOTCompileTestCase,
+        BottomlessReduce,
+        compile_with_guard_filter,
+        DictBranchModule,
+        keep_global_guards,
+        RaisesOnCompare,
+        RaisingTree,
+        ScaleModule,
+        skipIfCPicklerOverflowCrashes,
+    )
 
 MY_LAMBDA = lambda x: x + 1  # noqa: E731
 
 EPS = torch.tensor(1e-7)
-AOT_TEST_TYPEVAR = typing.TypeVar("AOT_TEST_TYPEVAR")
-# The fixed-prefix families Dynamo mints through unique_id,
-# unique_id_unbound_in and make_compiled_fn_name and binds into the module dict
-# of the function being compiled -- this module's dict, for a function defined
-# here -- plus the __import_* aliases a load seeds into its guard scope. Not
-# every name a compile can bind: variables/builtin.py mints under the builtin's
-# own __name__, which no literal tuple can enumerate. A leftover matters only
-# when a later mint tries that exact name -- same prefix, at the index the
-# counter is on -- which is what a test pre-binding the next minted name needs;
-# an __import_* leftover reaches no counter, and is listed because it is
-# indistinguishable from the alias a load has to bind; a ___unnamed_scope_* one,
-# minted by install_global_by_id off id() and compile id rather than a counter,
-# is listed for the same reason, bound to the live dict it stands in for the key
-# a load has to seed.
-_MINTED_PREFIXES = (
-    "__import_",
-    "__builtins_dict__",
-    "___unnamed_scope",
-    "__compiled_fn",
-    "__resume_at",
-    "__comprehension_",
-    "__gen_rand_values",
-    "__warnings_warn_wrapper",
-)
-
-
-def _aot_pep695_generic(body="return x"):
-    # `def inner[T](x: T) -> T`, built via exec so this file parses below 3.12.
-    ns = {"__name__": __name__}
-    exec(
-        "def outer():\n"
-        "    def inner[T](x: T) -> T:\n"
-        f"        {body}\n"
-        "    return inner\n",
-        ns,
-    )
-    return ns["outer"]()
 
 
 def aot_eager_regional_inductor():
@@ -516,74 +493,6 @@ class SimpleLinearModule(torch.nn.Module):
         return self.linear(x)
 
 
-class ScaleModule(torch.nn.Module):
-    def forward(self, x):
-        return x * 2
-
-
-class PairModule(torch.nn.Module):
-    def forward(self, x, y):
-        return x + y
-
-
-class CustomCallModule(torch.nn.Module):
-    def __call__(self, x):
-        return super().__call__(x) + 100
-
-    def forward(self, x):
-        return x * 2
-
-
-# Module-level so its guards serialize: a local class fails the capture with
-# PackageError before the artifact shape it is there to pin can be observed.
-class InheritingLinear(torch.nn.Linear):
-    pass
-
-
-# One hook per per-instance dict nn.Module._call_impl dispatches on, keyed by
-# the wording the dropped-dispatch warning uses for it. The _global_* dicts it
-# also tests are deliberately outside the warning. A hook on the
-# module aot_compile_module was handed is dropped; a FORWARD hook on a CHILD
-# module is traced through nn.Module.__call__ and lands in the graph instead,
-# while a CHILD's backward hook makes fullgraph capture refuse the module
-# outright. All four carry an effect, so a capture that keeps them can be told
-# from one that drops them: the forward ones through the RESULT the redirect's
-# artifact produces, the backward ones through the GRADIENT it produces, which
-# is the only thing they change.
-_HOOK_REGISTRARS = {
-    "forward pre-hooks": lambda m: m.register_forward_pre_hook(
-        lambda mod, args: (args[0] + 1,)
-    ),
-    "forward hooks": lambda m: m.register_forward_hook(lambda mod, args, out: out * 3),
-    "backward pre-hooks": lambda m: m.register_full_backward_pre_hook(
-        lambda mod, grad_output: (grad_output[0] * 10,)
-    ),
-    "backward hooks": lambda m: m.register_full_backward_hook(
-        lambda mod, grad_input, grad_output: (grad_input[0] * 10,)
-    ),
-}
-
-
-class RaisesOnCompare:
-    # Hashes into "foo"'s slot, so a guard's PyDict_Contains(d, "foo") has to
-    # compare against this key; the raise leaves the exception set, which CPython
-    # turns into SystemError at the pybind boundary of the guard tree. Every key
-    # below reaches a raise through that leaf on purpose, so restoring its dead
-    # `result == -1` branch turns their raises into ordinary mismatches and the
-    # tests using them have to be rewritten.
-    # `exc` picks the type: two raises at one index differ only by it, and it is
-    # what the dedup key reads.
-    def __init__(self, message="boom from __eq__", exc=ValueError):
-        self.message = message
-        self.exc = exc
-
-    def __hash__(self):
-        return hash("foo")
-
-    def __eq__(self, other):
-        raise self.exc(self.message)
-
-
 class InterruptsOnCompare:
     # RaisesOnCompare's slot, raising the BaseException it is given -- a
     # KeyboardInterrupt or SystemExit -- which the boundary wraps into
@@ -636,184 +545,6 @@ class RaisesFromAnInterruptOnCompare:
 
     def __eq__(self, other):
         raise ValueError("mid") from KeyboardInterrupt("ctrl-c")
-
-
-class HitsThenRaises:
-    # Same collision, but the first `hits` compares answer: a dict lookup of
-    # "foo" hits that many times and raises on every later probe, so a guard tree
-    # that rejects the call cleanly in both dispatch passes still raises while the
-    # report re-checks it. The message names the compare so a test can pin which
-    # evaluation raised.
-    def __init__(self, hits):
-        self.hits = hits
-        self.compares = 0
-
-    def __hash__(self):
-        return hash("foo")
-
-    def __eq__(self, other):
-        self.compares += 1
-        if self.compares > self.hits:
-            raise ValueError(f"boom on compare {self.compares}")
-        return True
-
-
-class RaisesThenHits:
-    # The mirror of HitsThenRaises: the first `raises` compares raise and every
-    # later one answers, so a tree that raises in the dispatch scan rejects the
-    # call cleanly on the second pass and can explain itself in the report.
-    def __init__(self, raises):
-        self.raises = raises
-        self.compares = 0
-
-    def __hash__(self):
-        return hash("foo")
-
-    def __eq__(self, other):
-        self.compares += 1
-        if self.compares <= self.raises:
-            raise ValueError(f"boom on compare {self.compares}")
-        return True
-
-
-class DictBranchModule(torch.nn.Module):
-    def forward(self, x, d):
-        if d is None:
-            return x * 5
-        if "foo" not in d:
-            return x * 2
-        return x * 3
-
-
-class NeverReChecked:
-    """Base for a stub guard manager whose LAST check() raises in a test that
-    builds a no-match report.
-
-    The report never re-checks an entry whose last evaluation raised, so this
-    check_verbose is unreachable today; a regression that reaches it fails on
-    the message below, which names the re-check, rather than on an
-    AttributeError the report's handler would dress up as the tree's own raise
-    -- and aliasing check_verbose to check would print the raise line the test
-    expects and let that regression pass. The same hazard shapes the other
-    stubs: one that ANSWERS in dispatch and reaches the report defines its own
-    check_verbose, so a regression there quotes its rejection rather than a
-    dressed-up AttributeError; one on a serving path meets no report and needs
-    neither."""
-
-    def check_verbose(self, f_locals):
-        raise RuntimeError("the report re-checked a tree that raised in dispatch")
-
-
-class RaisingTree(NeverReChecked):
-    # A stub guard manager whose every check raises RuntimeError(text): the
-    # dispatch semantics it pins do not depend on how a tree raised.
-    def __init__(self, text):
-        self.text = text
-        self.checks = 0
-
-    def check(self, f_locals):
-        self.checks += 1
-        raise RuntimeError(self.text)
-
-
-class RaisesPerPass(NeverReChecked):
-    # A stub guard manager whose every check raises a message naming the pass it
-    # is on: dispatch evaluates an enabled tree once per pass, so the text says
-    # which of two raises a report quotes.
-    def __init__(self):
-        self.checks = 0
-
-    def check(self, f_locals):
-        self.checks += 1
-        raise RuntimeError(f"pass {self.checks} unhappy")
-
-
-class Accepts:
-    # A stub guard manager that matches every call.
-    def check(self, f_locals):
-        return True
-
-
-class Rejects:
-    # A stub guard manager that refuses every call, with the check_verbose a
-    # report path would quote, as RaisesThenRejects has.
-    def check(self, f_locals):
-        return False
-
-    def check_verbose(self, f_locals):
-        return types.SimpleNamespace(
-            result=False, verbose_code_parts=["Rejects refuses every call"]
-        )
-
-
-class RaisesThenAccepts:
-    # A stub guard manager that raises in the scan and accepts on the second pass.
-    def __init__(self):
-        self.checks = 0
-
-    def check(self, f_locals):
-        self.checks += 1
-        if self.checks == 1:
-            raise RuntimeError("the scan is unhappy")
-        return True
-
-
-class UnprintableError(RuntimeError):
-    # A tree's exception is user code down to its __str__.
-    def __str__(self):
-        raise TypeError("str() of the tree's exception raised")
-
-
-class RaisesUnprintable:
-    # A stub guard manager whose every check raises an UnprintableError.
-    def check(self, f_locals):
-        raise UnprintableError("never printed")
-
-
-class RaisesOnceThenRejects:
-    """Stub guard manager that raises `message` on its first check() and rejects
-    on every later one: raised in the scan, rejected on the second pass, so the
-    report quotes the rejection and the advice standing on it is qualified."""
-
-    def __init__(self, message):
-        self.checks = 0
-        self.message = message
-
-    def check(self, f_locals):
-        self.checks += 1
-        if self.checks == 1:
-            raise RuntimeError(self.message)
-        return False
-
-    def check_verbose(self, f_locals):
-        return types.SimpleNamespace(
-            result=False, verbose_code_parts=["stub guard rejected"]
-        )
-
-
-class RejectsOnceThenRaises(NeverReChecked):
-    """The mirror: rejects on its first check() and raises `message` on every
-    later one, so its last evaluation raised and the report must not re-check
-    it, while the rejection it did give came before any raise."""
-
-    def __init__(self, message):
-        self.checks = 0
-        self.message = message
-
-    def check(self, f_locals):
-        self.checks += 1
-        if self.checks == 1:
-            return False
-        raise RuntimeError(self.message)
-
-
-# The tail of the no-match report's ModelInput advice, from the advice's own last
-# clause through the caveat appended after it when every rejection the advice
-# rests on followed a raise from its own tree: spliced together so an endswith()
-# over it pins the junction of the two, which a caveat-only golden would not. The
-# placeholders are the plural of `raise` and the trees it names, each as
-# `[i] <Kind: reason>`, joined with `; `.
-CAVEAT_AFTER_A_RAISE = "which need not be the one that loaded them. Fix the raise{} out of {} first: every rejection this advice rests on followed a raise from its own tree, and a C++ throw out of a tree can leave that tree's relational guard state stale, so its next check can reject a call it fits or accept one it does not."
 
 
 # Not the identity: an identity weight makes "read the serialized weight" and
@@ -902,116 +633,6 @@ def _set_pooling(mode):
         yield
     finally:
         GLOBAL_POOLING_CONFIG["pooling"] = old
-
-
-AOT_BRANCH_SCALE = 3.0
-
-_ACCEPTED_IN_THE_REPORT = "<guards did not accept this call in dispatch and accepted it here: a guard that does not answer consistently, or guarded state that changed between those evaluations>"
-
-
-class ModeBranchGlobalModule(torch.nn.Module):
-    # Only the mode == 1 branch reads a global, so one ModelInput's guards name
-    # it and the other's do not.
-    def forward(self, x, mode):
-        if mode == 1:
-            return x * AOT_BRANCH_SCALE
-        return x * 2
-
-
-class SetIterModule(torch.nn.Module):
-    # Iterating a set guards each element through a set-index accessor, which
-    # reports a failure with NO verbose code parts when the set it is asked about
-    # is shorter than the index it recorded.
-    def forward(self, x, tags):
-        total = 0
-        for _ in tags:
-            total += 1
-        return x * total
-
-
-def drop_sequence_length_guards(guard_entries):
-    # SEQUENCE_LENGTH is the guard that would otherwise name a set of the wrong
-    # size before the per-element accessors are reached.
-    return [g.guard_type != "SEQUENCE_LENGTH" for g in guard_entries]
-
-
-class FlakyTwoTensor(TwoTensor):
-    # TENSOR_SUBCLASS_METADATA_MATCH installs a LAMBDA_GUARD that calls this on
-    # every check. A raise answers false, and check_verbose quotes str(exc) as
-    # the entry's only verbose code part.
-    metadata_error: Exception | None = None
-
-    @classmethod
-    def __metadata_guard__(cls, saved, current):
-        if cls.metadata_error is not None:
-            raise cls.metadata_error
-        return saved == current
-
-
-def make_masked_forward():
-    # A tensor default makes inspect.Signature equality raise (Parameter.__eq__
-    # takes bool() of `default == default`), whether or not the body reads it.
-    def forward(self, x, mask=torch.ones(3)):
-        return x * 2
-
-    return forward
-
-
-def make_scaling_forward(scale):
-    def forward(self, x):
-        return x * scale
-
-    return forward
-
-
-def make_mode_default_forward(default):
-    # Signatures that differ only in the default they bind for `mode`.
-    def forward(self, x, mode=default):
-        return x * 3 if mode == 1 else x * 2
-
-    return forward
-
-
-def aot_compile_forward(mod, forward, *args):
-    # Compiles `mod` for `forward` bound in place of its class's, so one module
-    # can be compiled for several forwards; a class forward rebinds to itself.
-    mod.forward = types.MethodType(forward, mod)
-    model = torch.compile(mod, fullgraph=True, backend="eager")
-    model._aot_compile([ModelInput(args=args, kwargs={}, contexts=[])])
-    return model.forward.compiled_results[0]
-
-
-def compile_mode_defaults(x, *doubles_call):
-    # Two results of one module whose signatures differ only in the default
-    # for `mode`: [0] defaults it to 1 and is compiled for `x`, [1] defaults it
-    # to 0 and is compiled for `doubles_call`.
-    mod = ScaleModule()
-    triples = aot_compile_forward(mod, make_mode_default_forward(1), x)
-    doubles = aot_compile_forward(mod, make_mode_default_forward(0), *doubles_call)
-    return mod, triples, doubles
-
-
-def compile_two_signatures(x, second_forward, *second_call):
-    # One module, two results: [0] is ScaleModule's own forward compiled for `x`,
-    # [1] is `second_forward` compiled for `second_call`. They bind alike iff
-    # `second_forward`'s parameters (names, kinds, defaults) and closure cells
-    # match forward's, so a caller wanting a non-shared binding varies one.
-    mod = ScaleModule()
-    doubled = aot_compile_forward(mod, ScaleModule.forward, x)
-    second = aot_compile_forward(mod, second_forward, *second_call)
-    return AOTCompiledModel(mod, [doubled, second])
-
-
-class RecordedThread(threading.Thread):
-    # Keeps what its target raised, which threading would only print to stderr,
-    # so the test that joins it can fail on it.
-    failure: Exception | None = None
-
-    def run(self):
-        try:
-            super().run()
-        except Exception as e:
-            self.failure = e
 
 
 class RaisingReprModule(HermeticModule):
@@ -1119,20 +740,6 @@ class ParentWithChildModule(torch.nn.Module):
         if not isinstance(x, torch.Tensor):
             raise TypeError(type(x))
         return self.lin(x)
-
-
-def keep_global_guards(guard_entries):
-    # Keep the global guards the default aot_compile filter drops wholesale, and
-    # drop any guard whose type or derived type the serializer rejects. That is
-    # stricter than the serializer, which lets TYPE_MATCH/BUILTIN_MATCH through
-    # despite a derived ID_MATCH -- see keep_builtin_guards below -- and looser on
-    # a TYPE_MATCH the serializer refuses for a local class.
-    unsupported = CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
-    return [
-        g.guard_type not in unsupported
-        and not any(d in unsupported for d in g.derived_guard_types)
-        for g in guard_entries
-    ]
 
 
 def keep_builtin_guards(guard_entries):
@@ -1354,12 +961,7 @@ def _subprocess_save_child_module_artifact(path, guard_filter_fn):
 
     with config.patch(enable_aot_compile=True):
         mod = ParentWithChildModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": guard_filter_fn},
-        )
+        model = compile_with_guard_filter(mod, guard_filter_fn)
         model._aot_compile(
             [ModelInput(args=(torch.randn(4, 4),), kwargs={}, contexts=[])]
         )
@@ -1475,49 +1077,9 @@ def _aot_wraps_base(x):
 _aot_wraps_helper = _aot_wraps_deco(_aot_wraps_base)
 
 
-class BottomlessReduce:
-    # Every save reduces to a fresh instance, so the pickler recurses without
-    # bound on every Python version (3.14's C pickler no longer overflows on a
-    # merely deep list).
-    def __reduce__(self):
-        return (BottomlessReduce, (BottomlessReduce(),))
-
-
-# On fbcode's Python 3.14 an unbounded recursion through the C pickler can run
-# past the interpreter's stack-address recursion guard and segfault the whole
-# test process instead of raising RecursionError.
-skipIfCPicklerOverflowCrashes = unittest.skipIf(
-    IS_FBCODE and sys.version_info >= (3, 14),
-    "C pickler stack overflow segfaults instead of raising RecursionError",
-)
-
-
-class WritesBackOnReduce:
-    # Reducing it writes onto the function it is stashed on, while that
-    # function's __dict__ is being walked.
-    def __init__(self, fn):
-        self.fn = fn
-
-    def __reduce__(self):
-        self.fn.added = 1
-        raise TypeError("cannot pickle WritesBackOnReduce")
-
-
 @torch._dynamo.config.patch("enable_aot_compile", True)
 @instantiate_parametrized_tests
-class TestAOTCompile(torch._inductor.test_case.TestCase):
-    def path(self):
-        path = os.path.join(cache_dir(), f"package_{self.id()}")
-        os.makedirs(path, exist_ok=True)
-        return os.path.join(path, "model.pt")
-
-    def setUp(self):
-        super().setUp()
-        torch._dynamo.reset()
-        torch._dynamo.utils.counters.clear()
-        DynamoCache.clear()
-        PrecompileContext.clear()
-
+class TestAOTCompile(AOTCompileTestCase):
     def test_aot_compile_rebuilds_a_wraps_wrapper_of_a_module_level_function(self):
         # Pickling the wrapper by reference finds the base function instead
         # ("not the same object"), so it is rebuilt from its code object, the
@@ -1535,10 +1097,7 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         compiled = torch.compile(fn, fullgraph=True, backend="aot_eager").aot_compile(
             ((x,), {})
         )
-        compiled.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled)
         self.assertEqual(loaded(x), fn(x))
 
     def test_aot_compile_rebuilt_wrapper_keeps_its_own_module_scope(self):
@@ -1573,18 +1132,14 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         compiled = torch.compile(fn, fullgraph=True, backend="aot_eager").aot_compile(
             ((x,), {})
         )
-        compiled.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled)
         self.assertEqual(loaded(x)[1](1), (1 + 1) * 100)
 
-    def test_aot_compile_basic_fn(self):
+    def _check_add_round_trip(self, backend):
+        # fn compiled with `backend` matches eager, and so does its artifact,
+        # saved and loaded back without a recompile.
         def fn(x, y):
             return x + y
-
-        def backend(gm, example_inputs):
-            return CustomCompiledFunction(gm, example_inputs)
 
         compiled_fn = torch.compile(fn, fullgraph=True, backend=backend).aot_compile(
             ((torch.randn(3, 4), torch.randn(3, 4)), {})
@@ -1593,13 +1148,16 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         expected = fn(*inputs)
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             actual = compiled_fn(*inputs)
             self.assertEqual(expected, actual)
+
+    def test_aot_compile_basic_fn(self):
+        def backend(gm, example_inputs):
+            return CustomCompiledFunction(gm, example_inputs)
+
+        self._check_add_round_trip(backend)
 
     def test_entry_points_warn_that_they_are_deprecated(self):
         def fn(x):
@@ -1652,11 +1210,8 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         compiled_fn = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
             ((x,), {})
         )
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             y, steps = compiled_fn(x)
         self.assertEqual(y, x + 1)
         self.assertEqual(list(steps), [0, 1, 2])
@@ -1698,11 +1253,8 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         compiled_fn = torch.compile(fn, fullgraph=True, backend=backend).aot_compile(
             (inputs, {})
         )
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             self.assertEqual(expected, compiled_fn(*inputs))
         (cell,) = compiled_fn._artifacts.runtime_env.closure
         loaded = cell.cell_contents
@@ -1742,8 +1294,7 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         self.assertIn("helper.lock (lock) from the artifact", line)
         torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f)
+            loaded = self.load_saved()
             self.assertEqual(loaded(*inputs), expected)
         (cell,) = loaded._artifacts.runtime_env.closure
         self.assertEqual(cell.cell_contents.__dict__, {"tag": 2.0})
@@ -1809,11 +1360,8 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         expected = fn(*inputs)
         compiled_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
         compiled_fn = compiled_fn.aot_compile((inputs, {}))
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f)
+            loaded = self.save_and_load(compiled_fn)
             self.assertEqual(loaded(*inputs), expected)
         (cell,) = loaded._artifacts.runtime_env.closure
         self.assertEqual(
@@ -2025,8 +1573,7 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         self.assertTrue(any("helper.lock (lock)" in l for l in logs.output))
         self.assertTrue(any("base.lock (lock)" in l for l in logs.output))
         self.assertTrue(any("build.<locals>.helper.lock" in l for l in logs.output))
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.load_saved()
         self.assertEqual(loaded(*inputs), expected)
         (cell,) = loaded._artifacts.runtime_env.closure
         rebuilt = cell.cell_contents
@@ -2082,52 +1629,6 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
                 AOTCompiledFunction.deserialize(data)
         self.assertTrue(decoded)
 
-    @parametrize("entry_point", ["function", "model"])
-    @parametrize("format_kind", ["legacy", "newer"])
-    def test_rejects_unsupported_aot_compile_format(self, entry_point, format_kind):
-        if format_kind == "legacy":
-            function_data = pickle.dumps({})
-        else:
-            function_data = _AOT_COMPILE_MAGIC + bytes(
-                [_AOT_COMPILE_FORMAT_VERSION + 1]
-            )
-
-        if entry_point == "model":
-            data = pickle.dumps([function_data])
-            deserialize = functools.partial(
-                AOTCompiledModel.deserialize, torch.nn.Module(), data
-            )
-        else:
-            deserialize = functools.partial(
-                AOTCompiledFunction.deserialize, function_data
-            )
-
-        with patch.object(
-            AOTCompileUnpickler,
-            "load",
-            side_effect=AssertionError("compiled payload was decoded"),
-        ) as load:
-            with self.assertRaisesRegex(
-                RuntimeError, "unsupported serialization format"
-            ):
-                deserialize()
-        load.assert_not_called()
-
-    def test_model_preflights_all_aot_compile_formats(self):
-        supported = _AOT_COMPILE_MAGIC + bytes([_AOT_COMPILE_FORMAT_VERSION])
-        future = _AOT_COMPILE_MAGIC + bytes([_AOT_COMPILE_FORMAT_VERSION + 1])
-        data = pickle.dumps([supported, future])
-        with patch.object(
-            AOTCompileUnpickler,
-            "load",
-            side_effect=AssertionError("compiled payload was decoded"),
-        ) as load:
-            with self.assertRaisesRegex(
-                RuntimeError, "unsupported serialization format"
-            ):
-                AOTCompiledModel.deserialize(torch.nn.Module(), data)
-        load.assert_not_called()
-
     def test_aot_compile_autocast_guard_reload(self):
         def fn(x):
             return x + 1 * x
@@ -2143,10 +1644,7 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
             expected = fn(x)
             self.assertEqual(expected, compiled_fn(x))
 
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.save_and_load(compiled_fn)
         with torch.amp.autocast("cpu", dtype=torch.bfloat16):
             actual = compiled_fn(x)
         self.assertEqual(expected, actual)
@@ -2166,11 +1664,8 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         expected = mod(*inputs)
         actual = compiled_fn(mod, *inputs)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             actual = compiled_fn(mod, *inputs)
             self.assertEqual(expected, actual)
 
@@ -2194,11 +1689,8 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         expected = mod(*inputs)
         actual = compiled_fn(mod, *inputs)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             actual = compiled_fn(mod, *inputs)
             self.assertEqual(expected, actual)
 
@@ -2250,42 +1742,10 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
             self.assertEqual(expected, actual)
 
     def test_eager_backend(self):
-        def fn(x, y):
-            return x + y
-
-        compiled_fn = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
-            ((torch.randn(3, 4), torch.randn(3, 4)), {})
-        )
-        inputs = (torch.randn(3, 4), torch.randn(3, 4))
-        expected = fn(*inputs)
-        actual = compiled_fn(*inputs)
-        self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
-            actual = compiled_fn(*inputs)
-            self.assertEqual(expected, actual)
+        self._check_add_round_trip("eager")
 
     def test_aot_eager_backend(self):
-        def fn(x, y):
-            return x + y
-
-        compiled_fn = torch.compile(
-            fn, fullgraph=True, backend="aot_eager"
-        ).aot_compile(((torch.randn(3, 4), torch.randn(3, 4)), {}))
-        inputs = (torch.randn(3, 4), torch.randn(3, 4))
-        expected = fn(*inputs)
-        actual = compiled_fn(*inputs)
-        self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
-            actual = compiled_fn(*inputs)
-            self.assertEqual(expected, actual)
+        self._check_add_round_trip("aot_eager")
 
     def test_decorated_function_with_functools_wrap_aot(self):
         def check_inputs(fn):
@@ -2342,11 +1802,8 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         expected = batched_grad(x)
         actual = compiled_fn(x)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                loaded_fn = torch.compiler.load_compiled_function(f)
+            loaded_fn = self.save_and_load(compiled_fn)
             actual = loaded_fn(x)
             self.assertEqual(expected, actual)
 
@@ -2365,8 +1822,7 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         self.assertEqual(len(source_info.inlined_sources), 2)
         self.assertEqual(next(iter(source_info.inlined_sources)).module, __name__)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         source_info = compiled_fn.source_info()
         self.assertIsInstance(source_info, SourceInfo)
         self.assertEqual(len(source_info.inlined_sources), 2)
@@ -2396,8 +1852,7 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         self.assertEqual(compiled_fn(*test_inputs), fn(*test_inputs))
         compiled_fn(*test_inputs).sum().backward()
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
 
         self.assertEqual(compiled_fn(*test_inputs), fn(*test_inputs))
         compiled_fn(*test_inputs).sum().backward()
@@ -2465,10 +1920,7 @@ from user code:
                     ]
                 },
             ).aot_compile((example_inputs, {}))
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled_fn)
         self.assertEqual(loaded(*example_inputs), expected)
 
     def test_guard_filter_override_aot_refuses_a_function_no_module_owns(self):
@@ -2514,10 +1966,7 @@ from user code:
             backend=backend,
             options={"guard_filter_fn": torch.compiler.skip_guard_on_globals_unsafe},
         ).aot_compile(((obj, x), {}))
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled_fn)
         self.assertEqual(loaded(obj, x), fn(obj, x))
 
         original = MethodHolder.scale.__code__
@@ -2529,23 +1978,7 @@ from user code:
             MethodHolder.scale.__code__ = original
 
     def test_aot_compile_basic_fn_inductor(self):
-        def fn(x, y):
-            return x + y
-
-        compiled_fn = torch.compile(fn, fullgraph=True, backend="inductor").aot_compile(
-            ((torch.randn(3, 4), torch.randn(3, 4)), {})
-        )
-        inputs = (torch.randn(3, 4), torch.randn(3, 4))
-        expected = fn(*inputs)
-        actual = compiled_fn(*inputs)
-        self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
-            actual = compiled_fn(*inputs)
-            self.assertEqual(expected, actual)
+        self._check_add_round_trip("inductor")
 
     def test_aot_compile_loaded_graph_does_not_rerun_inlined_saved_tensors_hooks(self):
         def fn(x, w):
@@ -2569,54 +2002,12 @@ from user code:
         with torch.autograd.graph.saved_tensors_hooks(*hooks):
             compiled_fn = compiled.aot_compile((example_args, {}))
         expected = grads(compiled_fn)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f)
+            loaded = self.save_and_load(compiled_fn)
             self.assertEqual(grads(loaded), expected)
 
     def test_aot_compile_module(self):
         _run_in_subprocess(_subprocess_aot_compile_module)
-
-    def _hide_leaked_dynamo_globals(self):
-        # A capture in this process leaks Dynamo's synthetic globals into this
-        # module dict. Pop every name at a _MINTED_PREFIXES prefix for the
-        # duration of the test, and in cleanup strip whatever the test added
-        # before putting the originals back. A test that LOADS an artifact needs
-        # the __import_* half popped as well: its guards are rooted at those
-        # aliases, so a leaked one resolves and hides the seeding the test
-        # covers.
-        g = globals()
-        # Disown before popping: the hook that installed each name still owns it
-        # and fires whenever its code object is collected, which after the
-        # update below would take the restored name with it.
-        leaked = {}
-        for k in [k for k in g if k.startswith(_MINTED_PREFIXES)]:
-            CleanupHook.disown(g, k)
-            leaked[k] = g.pop(k)
-        preexisting = frozenset(g)
-
-        def restore():
-            torch._dynamo.reset()
-            for k in [k for k in g if k not in preexisting]:
-                CleanupHook.disown(g, k)
-                del g[k]
-            g.update(leaked)
-
-        self.addCleanup(restore)
-
-    def _model_with_stub_trees(self, *stubs, opt_out=False):
-        # One ScaleModule result per stub, each swapped in for the real guard
-        # tree and opted out when asked: the artifact the stub-tree tests share.
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        inputs = [ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[])]
-        model._aot_compile(inputs * len(stubs))
-        for result, stub in zip(model.forward.compiled_results, stubs):
-            result._artifacts.guard_manager = stub
-            if opt_out:
-                result.disable_guard_check()
-        return model
 
     def _check_module_global_guard_dispatch(self, make_mod, set_mode):
         # Shared body of the module global-guard tests: capture one ModelInput
@@ -2798,477 +2189,6 @@ from user code:
             self.assertEqual(out[0], x + 1)
             self.assertIs(out[1], AOT_GLOBAL_LOG)
 
-    def test_aot_compile_module_no_match_error(self):
-        # Two inputs, so the message has to account for both rather than
-        # reporting only the first one's guard failure. Vary dtype rather than
-        # shape: aot_compile_module does not forward `dynamic`, so a second
-        # shape goes automatic-dynamic and would subsume the unmatched input.
-        # No graph runs on this path, so eager keeps the report identical.
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [
-                ModelInput(
-                    args=(torch.randn(3, 3, dtype=torch.float32),),
-                    kwargs={},
-                    contexts=[],
-                ),
-                ModelInput(
-                    args=(torch.randn(3, 3, dtype=torch.float64),),
-                    kwargs={},
-                    contexts=[],
-                ),
-            ]
-        )
-        with self.assertRaises(RuntimeError) as ctx:
-            model(torch.randn(3, 3, dtype=torch.float16))
-        message = str(ctx.exception)
-        self.assertIn("No AOT compiled graph matched this call", message)
-        self.assertIn("Tried 2 compiled input(s)", message)
-        # One line per input, not a multi-line GuardDebugInfo repr per input: the
-        # two entries are the two lines after the header, each says something
-        # after its index, and the advice that follows is not indented, so it
-        # is not a continuation of the second.
-        lines = message.splitlines()
-        self.assertEqual([line[:6] for line in lines[1:3]], ["  [0] ", "  [1] "])
-        for line in lines[1:3]:
-            self.assertTrue(line[6:].strip(), f"entry says nothing: {line!r}")
-        self.assertFalse(lines[3].startswith(" "), lines[3])
-        self.assertIn("Add a ModelInput", message)
-
-    def test_no_match_report_joins_every_verbose_part_of_an_entry(self):
-        # A symbolic-shape refusal is the ordinary multi-part entry: the SHAPE_ENV
-        # guard is one lambda over every relation the tree holds, and a failure
-        # quotes all of its exprs, satisfied ones included, so the line has to
-        # carry each of them joined with "; " for the reader to find the one
-        # this call broke.
-        class TwoDynamicModule(torch.nn.Module):
-            def forward(self, x, y):
-                return x[: y.size(0)] + y
-
-        x, y = torch.randn(4, 3), torch.randn(2, 3)
-        torch._dynamo.mark_dynamic(x, 0)
-        torch._dynamo.mark_dynamic(y, 0)
-        model = torch.compile(TwoDynamicModule(), fullgraph=True, backend="eager")
-        model._aot_compile([ModelInput(args=(x, y), kwargs={}, contexts=[])])
-        with self.assertRaises(RuntimeError) as ctx:
-            model(torch.randn(2, 3), torch.randn(4, 3))
-        lines = str(ctx.exception).splitlines()
-        self.assertEqual(len(lines), 3, lines)
-        self.assertTrue(lines[1].startswith("  [0] "), lines[1])
-        # The relation this call broke and the two bounds it satisfies, on the
-        # one entry line.
-        self.assertIn("L['y'].size()[0] <= L['x'].size()[0]", lines[1])
-        self.assertIn("2 <= L['y'].size()[0]", lines[1])
-        self.assertIn("2 <= L['x'].size()[0]", lines[1])
-        # At least the two separators the join adds; a part's own free text (the
-        # 0/1-specialization note) carries a "; " of its own, so not exactly two.
-        self.assertGreaterEqual(lines[1].count("; "), 2, lines[1])
-
-    def test_no_match_report_keeps_an_entry_on_one_line_past_odd_separators(self):
-        # A verbose code part embeds the guard's own source line, which the read
-        # producing it ends only at \n, so every other separator splitlines()
-        # breaks on -- a comment can carry the three below -- survives into the
-        # report, where splitlines() reads the entry-per-line format back.
-        src = (
-            "import torch\n"
-            "\n"
-            "\n"
-            "class OddSepModule(torch.nn.Module):\n"
-            "    def forward(self, x, mode):\n"
-            "        if mode == 1:  # page\x0cbreak\x1erec\u2028sep\n"
-            "            return x * 2\n"
-            "        return x * 3\n"
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            path = os.path.join(tmp, "aot_odd_sep_mod.py")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(src)
-            sys.path.insert(0, tmp)
-            self.addCleanup(sys.path.remove, tmp)
-            self.addCleanup(sys.modules.pop, "aot_odd_sep_mod", None)
-            mod = importlib.import_module("aot_odd_sep_mod")
-            x = torch.randn(3, 3)
-            model = torch.compile(mod.OddSepModule(), fullgraph=True, backend="eager")
-            model._aot_compile([ModelInput(args=(x, 1), kwargs={}, contexts=[])])
-            with self.assertRaises(RuntimeError) as ctx:
-                model(x, 2)
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual(len(lines), 3, message)
-        self.assertTrue(lines[1].startswith("  [0] L['mode'] == 1"), lines[1])
-        self.assertIn("Add a ModelInput", lines[2])
-        # The source has no spaces there, so this says all three separators
-        # arrived in the part and were collapsed -- without which the test is
-        # vacuous, and the last two a form-feed replace would not cover.
-        self.assertIn("page break rec sep", message)
-
-    def test_no_match_report_keeps_a_raise_on_one_line_past_odd_separators(self):
-        # The raise line is the report's other entry carrying arbitrary user
-        # text, so it needs the collapse a verbose part gets: a separator
-        # splitlines() breaks on splits an entry over lines, which the count and
-        # whole-line read below fail on. None of the five is \n and the text
-        # holds no space, so that read says all five arrived and were collapsed.
-        # The kind is user text too -- a class built with type() names itself
-        # whatever it likes -- so it is collapsed with the reason, not
-        # interpolated raw.
-        model, x = self._aot_compile_dict_branches({})
-        text = "page\x0cbreak\rrec\x1esep\u2028line\u2029"
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, {RaisesOnCompare(text, type("Odd\nKind", (ValueError,), {})): 1})
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        # Header, entry, fix-or-drop advice: one raiser and no answer, so neither
-        # the ModelInput advice nor the every-tree-raised footer. A split entry
-        # adds lines here; a count of entries starting with "  [" would still
-        # read 1, the first fragment being the only one that does.
-        self.assertEqual(len(lines), 3, message)
-        # The raised text holds no spaces, so the whole line says all five
-        # separators arrived and were collapsed -- without which the test is
-        # vacuous; none of the five is \n, so a \n replace would cover none of
-        # them. The last ends the text: collapsed before the boundary clause is
-        # appended, it leaves no stray space before it.
-        raised = "  [0] <guard check raised Odd Kind: page break rec sep line (through the guard tree's pybind boundary)>"
-        self.assertEqual(lines[1], raised)
-
-    def test_no_match_message_survives_a_raising_guard(self):
-        # Dispatch recorded [0]'s raise as no answer, and the report quotes that
-        # record for [0] and still describes [1]; at the parent the scan's raise
-        # left __call__ with no report at all. A DICT_NOT_CONTAINS guard is a
-        # real way in: RaisesOnCompare above says how its leaf raises.
-        model, x = self._aot_compile_dict_branches({}, None)
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, {RaisesOnCompare(): 1})
-        message = str(ctx.exception)
-        self.assertIn("No AOT compiled graph matched this call", message)
-        # The SystemError names only a bound method, so the line quotes its cause.
-        raised = "  [0] <guard check raised ValueError: boom from __eq__ (through the guard tree's pybind boundary)>"
-        self.assertIn(raised, message.splitlines())
-        # [1] was traced with d=None, so its guards never look inside the evil dict.
-        self.assertIn("[1] L['d'] is None", message)
-        # Two independent things to do: fix or drop [0], cover [1] with an input.
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        self.assertIn("Add a ModelInput", message)
-        # [1]'s rejection followed no raise, so the advice rests on a trusted
-        # answer and carries no post-throw caveat.
-        self.assertNotIn("every rejection this advice rests on", message)
-        # One line per input, not a multi-line GuardDebugInfo repr per input.
-        # Counted rather than read off the report's total, which an advice line
-        # moves without changing what an entry looks like.
-        self.assertEqual(sum(ln.startswith("  [") for ln in message.splitlines()), 2)
-
-    def test_no_match_message_names_the_first_raise_recorded(self):
-        # `raised` is in recording order, so the raiser the report names and the
-        # raise it chains are the first RECORDED, not the lowest index: [0] was
-        # traced with d=None and rejects the dict inline, then raises on the
-        # second pass, after [1] raised through the leaf in the scan. Both lines
-        # are raise lines, and the footer and the chain are [1]'s.
-        model, x = self._aot_compile_dict_branches(None, {})
-        manager = model.forward.compiled_results[0]._live_guard_manager()
-        answers = [False, RuntimeError("zero boom")]
-        with patch.object(manager, "check", side_effect=answers):
-            with self.assertRaises(RuntimeError) as ctx:
-                model(x, {RaisesOnCompare(): 1})
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertIn("  [0] <guard check raised RuntimeError: zero boom>", lines)
-        raised = "  [1] <guard check raised ValueError: boom from __eq__ (through the guard tree's pybind boundary)>"
-        self.assertIn(raised, lines)
-        self.assertIn("[1]'s guard check raised while checking this call", message)
-        self.assertIsInstance(ctx.exception.__cause__, SystemError)
-        self.assertEqual(str(ctx.exception.__cause__.__cause__), "boom from __eq__")
-
-    def test_no_match_message_quotes_a_raise_whose_str_raises(self):
-        # The exception is the tree's down to its __str__, so quoting it is the
-        # last place a raise can still take the report with it; what __str__
-        # raises is caught as the handlers catch, so an interrupt out of it
-        # propagates as itself, as one out of the tree does. Not a RuntimeError,
-        # so a Boom that escapes the call fails assertRaises rather than the pin.
-        class Boom(Exception):
-            def __init__(self, exc):
-                self.exc = exc
-
-            def __str__(self):
-                raise self.exc
-
-        model, x = self._aot_compile_dict_branches({})
-        manager = model.forward.compiled_results[0]._live_guard_manager()
-        boom = Boom(ValueError("unread"))
-        with patch.object(manager, "check", side_effect=boom):
-            with self.assertRaises(RuntimeError) as ctx:
-                model(x, {})
-        raised = "  [0] <guard check raised Boom: <str() raised ValueError>>"
-        self.assertIn(raised, str(ctx.exception).splitlines())
-        self.assertIs(ctx.exception.__cause__, boom)
-        for exc in (KeyboardInterrupt, SystemExit):
-            interrupt = exc("inside __str__")
-            with self.subTest(exc=exc.__name__):
-                with patch.object(manager, "check", side_effect=Boom(interrupt)):
-                    with self.assertRaises(exc) as ctx:
-                        model(x, {})
-                self.assertIs(ctx.exception, interrupt)
-
-    def test_aot_compile_module_report_replaces_the_systemerror_a_caller_caught(self):
-        # At the parent the boundary's SystemError left __call__ as itself, so a
-        # caller who saw it and wrote `except SystemError` catches nothing now:
-        # the call raises the report, that SystemError one hop down its chain
-        # and the ValueError from __eq__ one further.
-        model, x = self._aot_compile_dict_branches({})
-        caught: BaseException | None = None
-        try:
-            model(x, {RaisesOnCompare(): 1})
-        except SystemError as e:
-            caught = e
-        except RuntimeError as e:
-            caught = e
-        self.assertIsInstance(caught, RuntimeError)
-        self.assertIn("No AOT compiled graph matched this call", str(caught))
-        self.assertIsInstance(caught.__cause__, SystemError)
-        self.assertEqual(str(caught.__cause__.__cause__), "boom from __eq__")
-
-    def test_no_match_message_drops_the_input_advice_when_the_one_tree_raised(self):
-        # Nothing here rejected the call, so the usual "add a ModelInput" advice
-        # is wrong: an input covering this call would guard the same dict and
-        # raise the same way. The one raiser's fix-or-drop line is the report's
-        # last word: an every-tree-raised footer under it would say "[0] raised"
-        # a third time.
-        model = torch.compile(DictBranchModule(), fullgraph=True, backend="eager")
-        x = torch.randn(3, 3)
-        model._aot_compile([ModelInput(args=(x, {}), kwargs={}, contexts=[])])
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, {RaisesOnCompare(): 1})
-        lines = str(ctx.exception).splitlines()
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 1, lines)
-        advice = "[0]'s guard check raised while checking this call; fix or drop that artifact."
-        self.assertEqual(lines[-1], advice)
-        self.assertNotIn("Add a ModelInput", str(ctx.exception))
-        self.assertNotIn("Every guard tree raised", str(ctx.exception))
-
-    def test_no_match_message_when_every_guard_tree_raised(self):
-        # Two enabled trees, both raising in dispatch, and no opt-out: the shape
-        # that earns the footer. The fix-or-drop line names only the FIRST
-        # raiser, so without the footer [1]'s line would be the only word on [1],
-        # and nothing would say that no guard rejected this call.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        x = torch.randn(3, 3)
-        inputs = [ModelInput(args=(x,), kwargs={}, contexts=[]) for _ in range(2)]
-        model._aot_compile(inputs)
-
-        class Raises(NeverReChecked):
-            def __init__(self, message):
-                self.message = message
-
-            def check(self, f_locals):
-                raise RuntimeError(self.message)
-
-        results = model.forward.compiled_results
-        results[0]._artifacts.guard_manager = Raises("the first tree is unhappy")
-        results[1]._artifacts.guard_manager = Raises("the second tree is unhappy")
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x)
-        self.assertEqual(
-            str(ctx.exception).splitlines(),
-            [
-                "No AOT compiled graph matched this call. Tried 2 compiled input(s):",
-                "  [0] <guard check raised RuntimeError: the first tree is unhappy>",
-                "  [1] <guard check raised RuntimeError: the second tree is unhappy>",
-                "[0]'s guard check raised while checking this call; fix or drop that artifact.",
-                "Every guard tree raised while checking this call; the reasons above are those raises, not guards this call failed.",
-            ],
-        )
-        self.assertEqual(str(ctx.exception.__cause__), "the first tree is unhappy")
-
-    def test_no_match_message_advises_an_input_when_one_of_two_raisers_answered(self):
-        # Two raisers again, but [1] rejected on the second pass: a ModelInput
-        # could cover that rejection, so the advice stays and the footer, which
-        # would call the reasons above nothing but raises, stays off.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        x = torch.randn(3, 3)
-        inputs = [ModelInput(args=(x,), kwargs={}, contexts=[]) for _ in range(2)]
-        model._aot_compile(inputs)
-
-        class Raises(NeverReChecked):
-            def check(self, f_locals):
-                raise RuntimeError("the first tree is unhappy")
-
-        results = model.forward.compiled_results
-        results[0]._artifacts.guard_manager = Raises()
-        stub = RaisesOnceThenRejects("the second tree's first pass is unhappy")
-        results[1]._artifacts.guard_manager = stub
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x)
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual(stub.checks, 2)
-        raised = "  [0] <guard check raised RuntimeError: the first tree is unhappy>"
-        self.assertIn(raised, lines)
-        self.assertIn("  [1] stub guard rejected", lines)
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        self.assertIn("Add a ModelInput", message)
-        # [1]'s rejection followed its own raise, so the advice is qualified.
-        self.assertIn("followed a raise from its own tree", message)
-        self.assertNotIn("Every guard tree raised", message)
-
-    def test_no_match_report_claims_no_raise_for_an_artifact_with_no_inputs(self):
-        # deserialize() accepts the empty list aot_compile_module refuses: no
-        # entry raised and no entry answered, and the one advice that fits is to
-        # add an input.
-        model = ScaleModule()
-        compiled = AOTCompiledModel.deserialize(model, pickle.dumps([]))
-        self.assertEqual(compiled.compiled_results, [])
-        with self.assertRaises(RuntimeError) as ctx:
-            compiled(torch.randn(3, 3))
-        message = str(ctx.exception)
-        self.assertIn("Tried 0 compiled input(s):", message)
-        self.assertNotIn("Every guard tree raised", message)
-        self.assertIn("Add a ModelInput", message)
-        # No entry answered, so there is no rejection for the advice to rest on:
-        # the caveat's `coverable` term is what keeps it off this report, where
-        # the advice itself is printed by the no-results disjunct beside it.
-        self.assertNotIn("every rejection this advice rests on", message)
-
-    def test_no_match_message_when_only_the_report_raises(self):
-        # The other of _raised_line's two call sites: the report's own handler
-        # around check_verbose, not the branch that quotes what dispatch's
-        # handler recorded. Here both dispatch passes got a clean answer out of
-        # the tree -- the DICT_NOT_CONTAINS guard found the key and rejected the
-        # call -- and only the re-check that explains why raised. That is an
-        # ordinary mismatch missing its reason, so the advice a new ModelInput
-        # would satisfy still applies and "every guard tree raised" would be the
-        # opposite of what happened. It is the only report-side raise here that
-        # crosses the pybind boundary, so the clause on this line is the report
-        # caller's own unwrap.
-        model, x = self._aot_compile_dict_branches({})
-        key = HitsThenRaises(hits=2)
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, {key: 1})
-        message = str(ctx.exception)
-        # Compare 3 is the report asking rather than reusing a dispatch answer,
-        # and only a raise from dispatch is chained onto the report, so a report
-        # raise has to carry what it was raised from in the line itself. hits=2
-        # rests on codegen probing the key once per evaluation: codegen that
-        # probed it twice per check() would move the raise into dispatch pass 2
-        # with this entry line reading the same, and only the last two
-        # assertions tell that apart (measured with a wrapper that calls check()
-        # twice).
-        raised = "[0] <guard check raised ValueError: boom on compare 3 (through the guard tree's pybind boundary)>"
-        self.assertIn(f"  {raised}", message.splitlines())
-        self.assertNotIn("Every guard tree raised", message)
-        self.assertIn("Add a ModelInput", message)
-        # Nothing raised in dispatch, so nothing is chained and no artifact is
-        # named for fixing: the two readings a dispatch raise would change.
-        self.assertIsNone(ctx.exception.__cause__)
-        self.assertNotIn("fix or drop that artifact", message)
-
-    def test_no_match_message_when_a_raise_did_not_cross_the_pybind_boundary(self):
-        # Not every raise arrives as a SystemError with the real exception
-        # chained behind it: a TORCH_CHECK inside the tree surfaces as a plain
-        # RuntimeError with nothing to unwrap, pybind having translated it there,
-        # and this stub's raise never reaches pybind at all. Either way the line
-        # reports the exception itself and leaves the boundary clause off.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[])]
-        )
-
-        class RaisingGuardManager(NeverReChecked):
-            def check(self, f_locals):
-                raise RuntimeError("guard tree is unhappy")
-
-        artifacts = model.forward.compiled_results[0]._artifacts
-        artifacts.guard_manager = RaisingGuardManager()
-        with self.assertRaises(RuntimeError) as ctx:
-            model(torch.randn(3, 3))
-        message = str(ctx.exception)
-        raised = "[0] <guard check raised RuntimeError: guard tree is unhappy>"
-        self.assertIn(f"  {raised}", message.splitlines())
-        self.assertNotIn("pybind boundary", message)
-        # One raiser, whose fix-or-drop line closes the report on its own.
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        self.assertNotIn("Every guard tree raised", message)
-
-    def test_no_match_message_reads_the_cause_not_the_handled_exception(self):
-        # The SystemError CPython raises for a tree that returned with an
-        # exception set carries that exception as its __cause__:
-        # _PyErr_FormatFromCause sets __cause__ and __context__ alike. Only
-        # __cause__ is evidence of that boundary, though -- PEP 3134 sets
-        # __context__ for ANY exception raised while another is being handled --
-        # so reading __context__ quotes what the CALLER was handling and
-        # decorates it as the guard's reason.
-        self._hide_leaked_dynamo_globals()
-
-        class Boom(Exception):
-            pass
-
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[])]
-        )
-
-        class RaisingGuardManager(NeverReChecked):
-            def check(self, f_locals):
-                raise SystemError("stub tree is unhappy")
-
-        artifacts = model.forward.compiled_results[0]._artifacts
-        artifacts.guard_manager = RaisingGuardManager()
-        try:
-            raise Boom("the caller was handling this")
-        except Boom:
-            with self.assertRaises(RuntimeError) as ctx:
-                model(torch.randn(3, 3))
-        message = str(ctx.exception)
-        raised = "[0] <guard check raised SystemError: stub tree is unhappy>"
-        self.assertIn(f"  {raised}", message.splitlines())
-        self.assertNotIn("the caller was handling this", message)
-        self.assertNotIn("pybind boundary", message)
-
-    def test_aot_compile_module_no_match_does_not_suppress_a_handled_exception(self):
-        # An ordinary no-match, with no raise to chain, has to raise bare rather
-        # than `from None`: `from None` sets __suppress_context__, which erases
-        # the exception a call made inside an `except` block was handling from the
-        # traceback the user reads.
-        class Boom(Exception):
-            pass
-
-        self._hide_leaked_dynamo_globals()
-        model = self._model_with_stub_trees(Rejects())
-        try:
-            raise Boom("the caller was handling this")
-        except Boom:
-            with self.assertRaises(RuntimeError) as ctx:
-                model(torch.randn(3, 3))
-        self.assertIn("No AOT compiled graph matched this call", str(ctx.exception))
-        self.assertIs(ctx.exception.__suppress_context__, False)
-        self.assertIsInstance(ctx.exception.__context__, Boom)
-
-    def test_no_match_message_hints_only_the_entry_that_named_a_missing_global(self):
-        # One entry names a missing global and the other is a plain mismatch, and
-        # neither advice covers the other's entry: defining AOT_BRANCH_SCALE
-        # cannot make mode=2 satisfy [1]'s L['mode'] == 1, and a new ModelInput
-        # for mode=2 would not resolve the global [1] failed on. Both entries
-        # keep the name they failed on, and the one hint is addressed to [1].
-        model, x = self._aot_compile_mode_branches()
-        g = globals()
-        self.addCleanup(g.__setitem__, "AOT_BRANCH_SCALE", g["AOT_BRANCH_SCALE"])
-        del g["AOT_BRANCH_SCALE"]
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, 2)
-        message = str(ctx.exception)
-        self.assertIn("[0] L['mode'] == 0", message)
-        self.assertIn("[1] KeyError on G['AOT_BRANCH_SCALE']", message)
-        self.assertIn("For [1]: a guarded global is missing", message)
-        self.assertEqual(message.count("a guarded global is missing"), 1)
-        self.assertIn("the module the compiled function was traced in", message)
-        self.assertIn("Add a ModelInput", message)
-        # The hint is [1]'s: neither the plain mismatch nor the advice carries it.
-        lines = message.splitlines()
-        self.assertEqual(lines[1][:6], "  [0] ")
-        self.assertNotIn("a guarded global is missing", lines[1])
-        self.assertNotIn("a guarded global is missing", lines[-1])
-        self.assertTrue(lines[-1].startswith("Add a ModelInput"), lines[-1])
-
     def test_no_match_message_hints_each_scope_a_mixed_model_failed_in(self):
         # The public constructor takes results of differing scopes: here a
         # CAPTURED one, whose guards still read this module's globals, next to
@@ -3283,12 +2203,7 @@ from user code:
         loaded = AOTCompiledModel.deserialize(
             GlobalConfigModule(), self._two_input_global_guard_artifact(x)
         )
-        captured = torch.compile(
-            GlobalConfigModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        captured = compile_with_guard_filter(GlobalConfigModule(), keep_global_guards)
         captured._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         results = captured.forward.compiled_results + loaded.compiled_results[:1]
         self.assertEqual(
@@ -3308,444 +2223,6 @@ from user code:
         self.assertEqual([line[:9] for line in hints], ["For [0]: ", "For [1]: "])
         self.assertIn("the module the compiled function was traced in", hints[0])
         self.assertIn(f"here vars({__name__})", hints[1])
-
-    def test_no_match_message_keeps_the_advice_beside_a_raise(self):
-        # The independence pinned two tests up by
-        # test_no_match_message_hints_only_the_entry_that_named_a_missing_global,
-        # now with a raise in play: [0] raised and has to be
-        # fixed or dropped, and [1] names a global missing from the module this
-        # captured artifact's guards resolve against. Those two lines stand on
-        # their own entries; the ModelInput line, appended to every report,
-        # stands on none -- it is about the uncovered mode=2 call itself. Read at
-        # fixed indices, which pins that the three are adjacent and last as well,
-        # and reads a dropped advice line as a message diff.
-        model, x = self._aot_compile_mode_branches()
-        tree = RaisingTree("the scanned tree is unhappy")
-        model.forward.compiled_results[0]._artifacts.guard_manager = tree
-        g = globals()
-        self.addCleanup(g.__setitem__, "AOT_BRANCH_SCALE", g["AOT_BRANCH_SCALE"])
-        del g["AOT_BRANCH_SCALE"]
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, 2)
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        raised = "  [0] <guard check raised RuntimeError: the scanned tree is unhappy>"
-        self.assertIn(raised, lines)
-        self.assertIn("[1] KeyError on G['AOT_BRANCH_SCALE']", message)
-        # Header, the two entries, then the hint, the fix-or-drop line and the
-        # ModelInput line.
-        self.assertEqual(len(lines), 6, message)
-        self.assertIn("For [1]: a guarded global is missing", lines[3])
-        self.assertIn("[0]'s guard check raised while checking this call", lines[4])
-        self.assertIn("Add a ModelInput covering this call", lines[5])
-
-    def test_module_dispatch_evaluates_a_matching_tree_once(self):
-        # The scan calls the matching result's _serve rather than the result,
-        # whose __call__ would evaluate the guards that just passed a second time.
-        mod = ScaleModule()
-        model = torch.compile(mod, fullgraph=True, backend="eager")
-        x = torch.randn(4, 8)
-        model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
-        manager = model.forward.compiled_results[0]._artifacts.guard_manager
-        with patch.object(manager, "check", wraps=manager.check) as check:
-            out = model(x)
-        self.assertEqual(out, mod(x))
-        self.assertEqual(check.call_count, 1)
-
-    def test_module_dispatch_binds_a_call_once_for_results_sharing_a_signature(self):
-        # Every result aot_compile_module produces carries an equal signature and
-        # the same closure cells, so one bind serves them all: a call that scans
-        # every result, matched or not, binds once rather than once per result.
-        mod = ScaleModule()
-        model = torch.compile(mod, fullgraph=True, backend="eager")
-        dtypes = (torch.float32, torch.float64, torch.int64, torch.bfloat16)
-        xs = [torch.ones(3, 3, dtype=dtype) for dtype in dtypes]
-        model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[]) for x in xs])
-        results = model.forward.compiled_results
-        self.assertEqual(len(results), 4)
-        self.assertTrue(model.forward._binds_alike(tuple(results)))
-        binds = []
-        bind = AOTCompiledFunction.prepare_f_locals
-
-        def counted(result, *args, **kwargs):
-            binds.append(result)
-            return bind(result, *args, **kwargs)
-
-        counting = patch.object(AOTCompiledFunction, "prepare_f_locals", counted)
-        with counting, patch.object(results[3], "fn", wraps=results[3].fn) as served:
-            self.assertEqual(model(xs[3]), mod(xs[3]))
-            self.assertEqual(binds, [results[0]])
-            binds.clear()
-            with self.assertRaises(RuntimeError) as ctx:
-                model(torch.ones(3, 3, dtype=torch.float16))
-        message = str(ctx.exception)
-        served.assert_called_once()
-        # One bind for the call nothing matched as well, counted apart from the
-        # matched call's, and one entry per result off that bind, whatever else
-        # the report carries.
-        self.assertEqual(binds, [results[0]])
-        lines = message.splitlines()
-        self.assertEqual(sum(line.startswith("  [") for line in lines), len(xs))
-        self.assertIn("Add a ModelInput", message)
-
-    def test_module_dispatch_decides_a_shared_binding_past_the_first_result(self):
-        # Whether results bind alike is asked only once the first result has
-        # refused a call, so a call it serves pays nothing for the shared
-        # binding, and a single-result model never asks, served or not.
-        mod, xs = ScaleModule(), (torch.randn(3, 3), torch.randn(3, 3).double())
-        results = [aot_compile_forward(mod, ScaleModule.forward, x) for x in xs]
-        combined = AOTCompiledModel(mod, results)
-        patched = patch.object(AOTCompiledModel, "_binds_alike", return_value=True)
-        with patched as verdict:
-            self.assertEqual(combined(xs[0]), xs[0] * 2)
-            verdict.assert_not_called()
-            self.assertEqual(combined(xs[1]), xs[1] * 2)
-            verdict.assert_called_once()
-        single = AOTCompiledModel(mod, results[:1])
-        with patched as verdict:
-            self.assertEqual(single(xs[0]), xs[0] * 2)
-            with self.assertRaisesRegex(RuntimeError, "No AOT compiled graph matched"):
-                single(xs[1])
-            verdict.assert_not_called()
-
-    def test_module_dispatch_binds_per_result_when_signatures_differ(self):
-        # Results assembled by hand need not agree on a signature, and the guards
-        # of each read the names ITS signature bound (L['y'] here), so such a
-        # model binds each result on its own -- and still only once: both
-        # dispatch passes and the report ask about the same call, so a rebind
-        # per pass would leave the rest of this file green and pay for itself
-        # on every no-match.
-        x = torch.randn(3, 3)
-
-        def triple(self, y):
-            return y * 3
-
-        combined = compile_two_signatures(x, triple, x.double())
-        results = combined.compiled_results
-        self.assertFalse(combined._binds_alike(tuple(results)))
-        self.assertEqual(combined(x.double()), x.double() * 3)
-        self.assertEqual(combined(x), x * 2)
-        binds = []
-        bind = AOTCompiledFunction.prepare_f_locals
-
-        def counted(result, *args, **kwargs):
-            binds.append(result)
-            return bind(result, *args, **kwargs)
-
-        managers = [result._artifacts.guard_manager for result in results]
-        checks = [patch.object(m, "check", wraps=m.check) for m in managers]
-        no_match = self.assertRaisesRegex(RuntimeError, "No AOT compiled graph matched")
-        with patch.object(AOTCompiledFunction, "prepare_f_locals", counted):
-            with checks[0] as check0, checks[1] as check1, no_match:
-                combined(x.half())
-        # Both passes checked both results off one binding per result, in index
-        # order, the same objects.
-        self.assertEqual((check0.call_count, check1.call_count), (2, 2))
-        self.assertEqual(len(binds), len(results))
-        for i, (bind_of, result) in enumerate(zip(binds, results)):
-            self.assertIs(bind_of, result, f"bind {i} is not of result [{i}]")
-
-    def test_module_dispatch_wrong_arity_raises_type_error(self):
-        # A call the one signature cannot bind is a caller error, not a guard
-        # miss: prepare_f_locals is outside accepts()' try, so the TypeError a
-        # plain module call raises leaves as itself; folded into the no-match
-        # report it would arrive as that report's RuntimeError instead.
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[])]
-        )
-        x = torch.randn(3, 3)
-        with self.assertRaisesRegex(TypeError, "too many positional arguments"):
-            model(x, x)
-        with self.assertRaisesRegex(TypeError, "missing a required argument: 'x'"):
-            model()
-
-    def test_module_dispatch_later_result_that_cannot_bind_raises_type_error(self):
-        # prepare_f_locals is outside accepts()' try for every result, not only
-        # the first: [1]'s signature cannot take the call, so its bind's TypeError
-        # leaves as a plain module call's would, [0]'s raise on record unlogged.
-        # Both premises are pinned first: [1] binds on its own, and [0] raises.
-        # assertNoLogs outermost: nested inside the raise it would check nothing.
-        x = torch.randn(3, 3)
-
-        def needs_z(self, y, z):
-            return y * z
-
-        combined = compile_two_signatures(x, needs_z, x, x)
-        results = combined.compiled_results
-        results[0]._artifacts.guard_manager = RaisingTree("zero is unhappy")
-        self.assertFalse(combined._binds_alike(tuple(results)))
-        with self.assertRaisesRegex(RuntimeError, "zero is unhappy"):
-            results[0].guard_check(combined.model, x)
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            with self.assertRaisesRegex(TypeError, "missing a required argument: 'z'"):
-                combined(x)
-
-    def test_module_dispatch_rebinds_after_a_result_is_appended(self):
-        # compiled_results is a public list, so the one-bind-per-call decision is
-        # made again when its contents change: a result appended with its own
-        # default for `mode` is bound from that default, not from [0]'s.
-        x = torch.randn(3, 3)
-        mod, triples, doubles = compile_mode_defaults(x, x.double())
-        combined = AOTCompiledModel(mod, [triples])
-        self.assertTrue(combined._binds_alike(tuple(combined.compiled_results)))
-        combined.compiled_results.append(doubles)
-        # Without the re-decision this call would be bound from [0], where mode
-        # reads 1, and [1]'s `mode == 0` guard would reject it.
-        self.assertEqual(combined(x.double()), x.double() * 2)
-        self.assertFalse(combined._binds_alike(tuple(combined.compiled_results)))
-
-    def test_module_dispatch_judges_a_replaced_result_on_its_own_binding(self):
-        # [1] is compiled for mode=1 but defaults mode to 0, so a call leaving
-        # mode out has no graph: bound from [0], where mode defaults to 1, its
-        # guards would pass and serve x * 3 for a call eager answers x * 2.
-        x = torch.randn(3, 3)
-        mod, triples, doubles = compile_mode_defaults(x, x.double(), 1)
-        alike = aot_compile_forward(mod, make_mode_default_forward(1), x.double())
-        combined = AOTCompiledModel(mod, [triples, alike])
-        self.assertTrue(combined._binds_alike(tuple(combined.compiled_results)))
-        combined.compiled_results[1] = doubles
-        self.assertEqual(combined(x.double(), 1), x.double() * 3)
-        with self.assertRaisesRegex(RuntimeError, "No AOT compiled graph matched"):
-            combined(x.double())
-        self.assertFalse(combined._binds_alike(tuple(combined.compiled_results)))
-
-    def test_module_dispatch_does_not_keep_a_dropped_result_alive(self):
-        # The verdict remembers the results it was reached over by weak
-        # reference, so a result the caller drops from compiled_results is not
-        # kept alive by the model until a later call decides again.
-        mod, xs = ScaleModule(), (torch.randn(3, 3), torch.randn(3, 3).double())
-        results = [aot_compile_forward(mod, ScaleModule.forward, x) for x in xs]
-        combined = AOTCompiledModel(mod, results)
-        self.assertEqual(combined(xs[1]), xs[1] * 2)
-        self.assertTrue(combined._binds_alike(tuple(combined.compiled_results)))
-        dropped = weakref.ref(combined.compiled_results.pop())
-        del results
-        gc.collect()
-        self.assertIsNone(dropped())
-        self.assertEqual(combined(xs[0]), xs[0] * 2)
-
-    def test_module_dispatch_judges_only_the_results_a_call_began_with(self):
-        # [0]'s check() appends [1], which matches the call. Both passes iterate
-        # the results the call began with, so the re-check pairs each result with
-        # the binding the scan made for it and never reaches a result the scan
-        # did not bind; the appended result is judged by the next call.
-        mod, x = ScaleModule(), torch.randn(3, 3)
-        first = aot_compile_forward(mod, ScaleModule.forward, x)
-        later = aot_compile_forward(mod, ScaleModule.forward, x.double())
-        combined = AOTCompiledModel(mod, [first])
-        manager = first._artifacts.guard_manager
-        check = manager.check
-
-        def appending_check(f_locals):
-            combined.compiled_results[1:] = [later]
-            return check(f_locals)
-
-        with patch.object(manager, "check", appending_check):
-            with self.assertRaisesRegex(RuntimeError, "No AOT compiled graph matched"):
-                combined(x.double())
-        self.assertIs(combined.compiled_results[1], later)
-        self.assertEqual(combined(x.double()), x.double() * 2)
-
-    def test_module_dispatch_never_pairs_new_contents_with_a_stale_verdict(self):
-        # A call entering while another thread is still deciding over the
-        # appended list must not find the new contents already published beside
-        # the old True: the decider is held inside its first _binding_key, before
-        # it publishes anything, and the call made in that window decides for
-        # itself and binds [1] from its own default.
-        x = torch.randn(3, 3)
-        mod, triples, doubles = compile_mode_defaults(x, x.double())
-        combined = AOTCompiledModel(mod, [triples])
-        self.assertTrue(combined._binds_alike(tuple(combined.compiled_results)))
-        combined.compiled_results.append(doubles)
-        entered, release = threading.Event(), threading.Event()
-        binding_key = torch._dynamo.aot_compile._binding_key
-
-        def held(artifacts):
-            if threading.current_thread() is decider:
-                entered.set()
-                release.wait(timeout=10)
-            return binding_key(artifacts)
-
-        decider = RecordedThread(
-            target=combined._binds_alike, args=(tuple(combined.compiled_results),)
-        )
-        with patch("torch._dynamo.aot_compile._binding_key", held):
-            decider.start()
-            # LIFO, so a failure below releases the decider before joining it.
-            self.addCleanup(decider.join)
-            self.addCleanup(release.set)
-            self.assertTrue(entered.wait(timeout=10))
-            # A stale True here would bind from [0], where mode reads 1, and [1]'s
-            # `mode == 0` guard would reject the call.
-            self.assertEqual(combined(x.double()), x.double() * 2)
-            release.set()
-            decider.join()
-        self.assertIsNone(decider.failure)
-        self.assertFalse(combined._binds_alike(tuple(combined.compiled_results)))
-
-    def test_module_dispatch_never_pairs_old_contents_with_a_new_verdict(self):
-        # The mirror: this call snapshots [0] and [1] and, before it decides, [1]
-        # is popped and another thread decides True over the one-result list. Held
-        # right after its first attribute store, whatever that thread has
-        # published so far must not turn this call into a shared bind. With the
-        # verdict and the contents in two fields the verdict landed first, so the
-        # call identity-matched the contents still published beside it, bound [1]
-        # from [0]'s `mode=1` default and served x * 3 for a call eager answers
-        # x * 2; judged on its own binding, [1]'s `mode == 1` guard rejects it.
-        x = torch.randn(3, 3)
-        mod, first, second = compile_mode_defaults(x, x.double(), 1)
-        entered, release = threading.Event(), threading.Event()
-        decider = RecordedThread(target=lambda: combined._binds_alike((first,)))
-
-        class Held(AOTCompiledModel):
-            def __setattr__(self, name, value):
-                super().__setattr__(name, value)
-                if threading.current_thread() is decider and not entered.is_set():
-                    entered.set()
-                    release.wait(timeout=10)
-
-        combined = Held(mod, [first, second])
-        self.assertFalse(combined._binds_alike(tuple(combined.compiled_results)))
-        binds_alike = AOTCompiledModel._binds_alike
-
-        def racing(model, results):
-            if threading.current_thread() is decider:
-                return binds_alike(model, results)
-            self.assertIs(combined.compiled_results.pop(), second)
-            decider.start()
-            # LIFO, so a failure below releases the decider before joining it.
-            self.addCleanup(decider.join)
-            self.addCleanup(release.set)
-            self.assertTrue(entered.wait(timeout=10))
-            return binds_alike(model, results)
-
-        with patch.object(AOTCompiledModel, "_binds_alike", racing):
-            with self.assertRaisesRegex(RuntimeError, "No AOT compiled graph matched"):
-                combined(x.double())
-            # Only racing starts the decider: a dispatch that stopped consulting
-            # _binds_alike would still raise above and leave the race untested.
-            self.assertIsNotNone(decider.ident)
-            release.set()
-            decider.join()
-        self.assertIsNone(decider.failure)
-        self.assertTrue(combined._binds_alike(tuple(combined.compiled_results)))
-
-    def _aot_compile_dict_branches(self, *ds):
-        # One DictBranchModule result per d: {} traces the `"foo" not in d`
-        # branch (x * 2), whose DICT_NOT_CONTAINS guard RaisesOnCompare raises
-        # through; None traces `d is None` (x * 5), whose guards never look inside d.
-        x = torch.ones(3, 3)
-        model = torch.compile(DictBranchModule(), fullgraph=True, backend="eager")
-        inputs = [ModelInput(args=(x, d), kwargs={}, contexts=[]) for d in ds]
-        model._aot_compile(inputs)
-        return model, x
-
-    def _aot_compile_mode_branches(self):
-        self._hide_leaked_dynamo_globals()
-        mod = ModeBranchGlobalModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
-        x = torch.randn(3, 3)
-        model._aot_compile(
-            [
-                ModelInput(args=(x, 0), kwargs={}, contexts=[]),
-                ModelInput(args=(x, 1), kwargs={}, contexts=[]),
-            ]
-        )
-        return model, x
-
-    def _rescued_by_the_recheck(self, model, x):
-        # [1]'s first check() answers False without running the tree, as the
-        # dict-tag fast path does, and every later one runs the real tree, so
-        # the scan rejects [1] and the re-check accepts it: the call is served
-        # [1]'s graph at the cost of one more check() of its tree. Stubbed
-        # rather than forced through this module's globals, where any other
-        # reader of the name could absorb the forced miss before the scan.
-        manager = model.forward.compiled_results[1]._artifacts.guard_manager
-        real_check, answers = manager.check, []
-
-        def rejects_the_scan(*args, **kwargs):
-            answers.append(None)
-            return len(answers) > 1 and real_check(*args, **kwargs)
-
-        with patch.object(manager, "check", side_effect=rejects_the_scan) as check:
-            out = model(x, 1)
-        self.assertEqual(out, x * AOT_BRANCH_SCALE)
-        self.assertEqual(check.call_count, 2)
-
-    def test_module_dispatch_serves_a_call_the_guard_tree_accepts(self):
-        # A first check() can reject a call the same tree accepts on its next
-        # evaluation, which is what it does for real when the dict-tag fast path
-        # answers false without running the tree. That rejection is not an
-        # answer about the call, so a second pass has to rescue it. The
-        # rescuable result is [1]; without the re-check the call would reach the
-        # no-match report, where [0]'s L['mode'] == 0 is one line and [1]'s real
-        # match is refused beside it.
-        model, x = self._aot_compile_mode_branches()
-        self._rescued_by_the_recheck(model, x)
-
-    def test_module_dispatch_rechecks_an_opted_out_result_whose_tree_accepts(self):
-        # The same false rejection of [1], with both results opted out. A
-        # re-check that skipped opted-out results would leave the call to the
-        # opt-out stage, which serves the FIRST opted-out result: [0], whose
-        # L['mode'] == 0 guard genuinely fails this call.
-        model, x = self._aot_compile_mode_branches()
-        for result in model.forward.compiled_results:
-            result.disable_guard_check()
-        self._rescued_by_the_recheck(model, x)
-
-    def test_module_dispatch_serves_an_opted_out_result_from_any_position(self):
-        # With [0] still checked and [1] opted out, a call neither guards is
-        # served by [1] rather than raising the no-match report, the stage after
-        # this one. x * 3 is deliberately not eager's answer for mode=2 (x * 2):
-        # serving a graph compiled for a different call is what the opt-out
-        # exists to do.
-        mod = ModeBranchGlobalModule()
-        model = torch.compile(mod, fullgraph=True, backend="eager")
-        x = torch.randn(3, 3)
-        model._aot_compile(
-            [
-                ModelInput(args=(x, 0), kwargs={}, contexts=[]),
-                ModelInput(args=(x, 1), kwargs={}, contexts=[]),
-            ]
-        )
-        model.forward.compiled_results[1].disable_guard_check()
-        self.assertEqual(model(x, 2), x * AOT_BRANCH_SCALE)
-        # [0]'s real match still outranks [1]'s opt-out, so this stage cannot
-        # be hoisted into the scan.
-        self.assertEqual(model(x, 0), x * 2)
-        # With both opted out and nothing matching, index order decides.
-        model.forward.compiled_results[0].disable_guard_check()
-        self.assertEqual(model(x, 2), x * 2)
-
-    def test_module_dispatch_rechecks_before_honouring_an_opt_out(self):
-        # [0] opted out, [1] checked and falsely rejected once: the re-check
-        # finds [1]'s real match before the opt-out stage can hand the call to [0].
-        model, x = self._aot_compile_mode_branches()
-        model.forward.compiled_results[0].disable_guard_check()
-        self._rescued_by_the_recheck(model, x)
-
-    @parametrize("leading_opt_outs", [0, 1, 2])
-    def test_module_dispatch_no_match_raises_unless_a_result_opted_out(
-        self, leading_opt_outs
-    ):
-        # Nothing mocked: a call neither result guards raises the no-match
-        # report, and is handed to no result; with [0] opted out its graph runs
-        # instead, and opting [1] out as well changes nothing. The graphs differ
-        # (x * 2 and x * 3), so the number says which result answered.
-        model, x = self._aot_compile_mode_branches()
-        for result in model.forward.compiled_results[:leading_opt_outs]:
-            result.disable_guard_check()
-        if leading_opt_outs:
-            self.assertEqual(model(x, 2), x * 2)
-        else:
-            with self.assertRaisesRegex(RuntimeError, "No AOT compiled graph matched"):
-                model(x, 2)
 
     def test_aot_compile_module_disable_guard_check(self):
         # disable_guard_check() is the escape hatch for an artifact whose guards
@@ -3826,12 +2303,7 @@ from user code:
         # test_module_dispatch_rechecks_an_opted_out_result_whose_tree_accepts
         # covers the false-rejection variant.
         mod = GlobalConfigModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(mod, keep_global_guards)
         x = torch.randn(4, 8)
         expected = {}
         for mode in ("sum", "mean"):
@@ -3862,177 +2334,6 @@ from user code:
                 msg="with both opted out, the last resort must serve the first",
             )
 
-    def test_module_dispatch_shares_a_binding_past_a_tensor_default(self):
-        # Every result's signature carries the same default object, so the
-        # results share a binding; deciding that through Signature equality
-        # raised `Boolean value of Tensor with more than one value is ambiguous`
-        # on the first call, for _aot_compile and deserialize alike.
-        mod = torch.nn.Module()
-        mod.forward = types.MethodType(make_masked_forward(), mod)
-        model = torch.compile(mod, fullgraph=True, backend="eager")
-        xs = [torch.randn(3, 3), torch.randn(3, 3, dtype=torch.float64)]
-        model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[]) for x in xs])
-        compiled = model.forward
-        self.assertTrue(compiled._binds_alike(tuple(compiled.compiled_results)))
-        for x in xs:
-            self.assertEqual(model(x), x * 2)
-        # Each result unpickles on its own, so the loaded results hold distinct
-        # default objects and bind per result: a false negative, not a false
-        # share, pinned as the accepted limitation; a load that shared one memo
-        # across the blobs would flip it to True and is free to.
-        loaded = AOTCompiledModel.deserialize(mod, model.forward.serialize())
-        self.assertFalse(loaded._binds_alike(tuple(loaded.compiled_results)))
-        for x in xs:
-            self.assertEqual(loaded(x), x * 2)
-
-    def test_module_dispatch_shares_a_binding_across_closure_cells(self):
-        # A forward closing over a cell shares a binding only while every
-        # result holds the SAME cell, which results of one _aot_compile do and
-        # results assembled from two modules -- same signature, same freevar
-        # name, different cell -- do not.
-        mod = torch.nn.Module()
-        mod.forward = types.MethodType(make_scaling_forward(3.0), mod)
-        model = torch.compile(mod, fullgraph=True, backend="eager")
-        xs = [torch.randn(3, 3), torch.randn(3, 3, dtype=torch.float64)]
-        model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[]) for x in xs])
-        compiled = model.forward
-        self.assertTrue(compiled._binds_alike(tuple(compiled.compiled_results)))
-        for x in xs:
-            self.assertEqual(model(x), x * 3)
-        other = torch.nn.Module()
-        other.forward = types.MethodType(make_scaling_forward(5.0), other)
-        model2 = torch.compile(other, fullgraph=True, backend="eager")
-        model2._aot_compile([ModelInput(args=(xs[1],), kwargs={}, contexts=[])])
-        results = model.forward.compiled_results[:1] + model2.forward.compiled_results
-        combined = AOTCompiledModel(mod, results)
-        self.assertFalse(combined._binds_alike(tuple(combined.compiled_results)))
-        self.assertEqual(combined(xs[0]), xs[0] * 3)
-        self.assertEqual(combined(xs[1]), xs[1] * 5)
-        # Loading gives each result a cell of its own, so a round trip binds per
-        # result too: the same accepted limitation, equally free to flip.
-        loaded = AOTCompiledModel.deserialize(mod, model.forward.serialize())
-        self.assertFalse(loaded._binds_alike(tuple(loaded.compiled_results)))
-        for x in xs:
-            self.assertEqual(loaded(x), x * 3)
-
-    def test_no_match_message_when_a_guard_answers_inconsistently(self):
-        # Both dispatch passes rejected [1], so an accept while the report asks
-        # why contradicts them rather than correcting them. The guards the tree
-        # just passed cannot be quoted as the reason the call was refused, so
-        # GuardDebugInfo.result decides what the entry says. Both rejections are
-        # stubbed (see _rescued_by_the_recheck); the report's check_verbose runs
-        # the real tree, which accepts.
-        model, x = self._aot_compile_mode_branches()
-        manager = model.forward.compiled_results[1]._artifacts.guard_manager
-        with patch.object(manager, "check", return_value=False) as check:
-            with self.assertRaises(RuntimeError) as ctx:
-                model(x, 1)
-        message = str(ctx.exception)
-        self.assertEqual(check.call_count, 2)
-        self.assertIn(f"  [1] {_ACCEPTED_IN_THE_REPORT}", message)
-        # One entry line per result: the explanation is all [1] contributes, so
-        # no blank "  [1] " line follows it from an accept's empty verbose parts.
-        entries = [line for line in message.splitlines() if line.startswith("  [")]
-        self.assertEqual(len(entries), 2)
-        # The footer is the report's, not [0]'s: a ModelInput captured for this
-        # call gets a tree that matches it on the first evaluation, so it is a
-        # mitigation for [1]'s entry as well as for [0]'s real mismatch.
-        self.assertIn("[0] L['mode'] == 0", message)
-        self.assertIn("Add a ModelInput", message)
-
-    def test_no_match_message_qualifies_the_advice_when_the_re_check_raises(self):
-        # The re-check raised where dispatch saw a rejection: the only entry line
-        # is the re-check's raise, and the ModelInput advice is still qualified.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[])]
-        )
-
-        class RaisesThenRejectsThenRaises(RaisesOnceThenRejects):
-            def check_verbose(self, f_locals):
-                raise RuntimeError("the re-check is unhappy")
-
-        stub = RaisesThenRejectsThenRaises("the first pass is unhappy")
-        model.forward.compiled_results[0]._artifacts.guard_manager = stub
-        with self.assertRaises(RuntimeError) as ctx:
-            served = model(torch.randn(3, 3))
-            self.fail(f"dispatch served {served[0, 0].item()}, not a raise")
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual(stub.checks, 2)
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 1, message)
-        raised = "  [0] <guard check raised RuntimeError: the re-check is unhappy>"
-        self.assertIn(raised, lines)
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        advice = next(ln for ln in lines if ln.startswith("Add a ModelInput"))
-        # Two raises out of one tree, in two bracketed forms: the entry line is
-        # the re-check's, and the caveat quotes the raise dispatch recorded, the
-        # one the rejection this advice rests on followed.
-        quoted = "[0] <RuntimeError: the first pass is unhappy>"
-        caveat = CAVEAT_AFTER_A_RAISE.format("", quoted)
-        self.assertTrue(advice.endswith(caveat), advice)
-        self.assertEqual(message.count("the first pass is unhappy"), 1, message)
-        self.assertNotIn("Every guard tree raised", message)
-        self.assertEqual(str(ctx.exception.__cause__), "the first pass is unhappy")
-
-    def test_no_match_message_when_guarded_state_changes_before_the_report(self):
-        # The entry's other cause, with every guard answering consistently:
-        # guards read live state on each evaluation and __call__ holds no lock
-        # across the dispatch, so a global that is wrong for both passes and
-        # right again by the time the report evaluates the tree gets the same
-        # accept. The rebind is placed in that window from the report's own
-        # check_verbose, where a concurrent writer could land it.
-        model, x = self._aot_compile_mode_branches()
-        g = globals()
-        saved = g["AOT_BRANCH_SCALE"]
-        self.addCleanup(g.__setitem__, "AOT_BRANCH_SCALE", saved)
-        g["AOT_BRANCH_SCALE"] = saved + 1
-        manager = model.forward.compiled_results[1]._artifacts.guard_manager
-        check_verbose = manager.check_verbose
-
-        def rebind_then_check(f_locals):
-            g["AOT_BRANCH_SCALE"] = saved
-            return check_verbose(f_locals)
-
-        with (
-            patch.object(manager, "check", wraps=manager.check) as check,
-            patch.object(manager, "check_verbose", side_effect=rebind_then_check),
-        ):
-            with self.assertRaises(RuntimeError) as ctx:
-                model(x, 1)
-        message = str(ctx.exception)
-        # Both passes ran the tree against the wrong value and refused; the
-        # accept is the report's alone, and the call is refused all the same.
-        self.assertEqual(check.call_count, 2)
-        self.assertIn(f"  [1] {_ACCEPTED_IN_THE_REPORT}", message)
-        entries = [line for line in message.splitlines() if line.startswith("  [")]
-        self.assertEqual(len(entries), 2)
-        self.assertIn("[0] L['mode'] == 0", message)
-
-    def test_no_match_report_reads_the_opt_out_flags_the_veto_read(self):
-        # disable_guard_check() is a store any thread can make, and the report
-        # runs user code -- [0]'s check_verbose here -- between the veto's read
-        # and its own entry lines, so a fresh read would report an opt-out
-        # dispatch never acted on, [1] withheld by a raise that is its own.
-        model, x = self._aot_compile_dict_branches(None, {})
-        results = model.forward.compiled_results
-        manager = results[0]._live_guard_manager()
-        check_verbose = manager.check_verbose
-
-        def opt_out_then_check(f_locals):
-            results[1].disable_guard_check()
-            return check_verbose(f_locals)
-
-        with patch.object(manager, "check_verbose", side_effect=opt_out_then_check):
-            with self.assertRaises(RuntimeError) as ctx:
-                model(x, {RaisesOnCompare(): 1})
-        message = str(ctx.exception)
-        raised = "  [1] <guard check raised ValueError: boom from __eq__ (through the guard tree's pybind boundary)>"
-        self.assertIn(raised, message.splitlines())
-        self.assertNotIn("opted out of guard checks", message)
-        self.assertNotIn("[None]", message)
-
     def test_no_match_message_hint_covers_a_rebound_forward(self):
         # The load resolves the guard scope from model.forward, the INSTANCE
         # attribute, so the dict the guards read is the globals of the function
@@ -4043,12 +2344,7 @@ from user code:
         # dispatch -- which is what the two assertions at the end measure.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -4100,12 +2396,7 @@ from user code:
         # defining the name in the wrapper's namespace restores nothing.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -4158,12 +2449,7 @@ from user code:
         # hint sends the reader, is what serves the call.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -4281,12 +2567,7 @@ from user code:
     def test_no_match_report_resolves_forward_only_for_a_supplied_scope(self):
         # A count, not the wording: the CAPTURED hint never names forward.
         self._hide_leaked_dynamo_globals()
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         x = torch.randn(3, 3)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         self.assertIs(
@@ -4368,12 +2649,7 @@ from user code:
         loaded = AOTCompiledModel.deserialize(
             GlobalConfigModule(), self._two_input_global_guard_artifact(x)
         )
-        captured = torch.compile(
-            GlobalConfigModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        captured = compile_with_guard_filter(GlobalConfigModule(), keep_global_guards)
         captured._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         results = captured.forward.compiled_results + loaded.compiled_results[:1]
         self.assertEqual(
@@ -4399,12 +2675,7 @@ from user code:
         # A count, not the wording: both entries read alike whether [1] re-ran.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            RaisingReprModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(RaisingReprModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -4448,12 +2719,7 @@ from user code:
         # arrive anyway, worded for a scope no forward resolves to.
         self._hide_leaked_dynamo_globals()
         x = torch.randn(3, 3)
-        model = torch.compile(
-            RaisingReprModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(RaisingReprModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -4485,292 +2751,6 @@ from user code:
         )
         self.assertNotIn("instance's forward", message)
         self.assertIn("Add a ModelInput", message)
-
-    def test_no_match_message_when_a_failure_names_no_guard(self):
-        # A set index past the end of a shorter set answers
-        # GuardDebugInfo(false, 0): the call did NOT match, yet there is no
-        # verbose code part to quote, so an empty list cannot stand for "this tree
-        # passed" -- reason.result is what says that. Read as a pass, this call
-        # gets served a graph compiled for a set of another size.
-        model = torch.compile(
-            SetIterModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": drop_sequence_length_guards},
-        )
-        x = torch.randn(3, 3)
-        one, two = object(), object()
-        model._aot_compile([ModelInput(args=(x, {one, two}), kwargs={}, contexts=[])])
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, {one})
-        message = str(ctx.exception)
-        self.assertIn("[0] <guard check failed without naming a guard>", message)
-        self.assertIn("Add a ModelInput", message)
-
-    def test_no_match_message_when_a_failure_quotes_a_blank_message(self):
-        # A guard that raises answers false with str(exc) as its ONE verbose code
-        # part (GuardDebugInfo(false, get_exception_message(), 0) in guards.cpp),
-        # so [""] is a non-empty part list whose entry still says nothing; a
-        # whitespace message collapses to a blank tail the same way. The subclass
-        # metadata guard is user code on that path and the default guard filter
-        # keeps it.
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        x = torch.randn(3, 3)
-        t = FlakyTwoTensor(x, x.clone())
-        model._aot_compile([ModelInput(args=(t,), kwargs={}, contexts=[])])
-        self.addCleanup(setattr, FlakyTwoTensor, "metadata_error", None)
-        want = ["  [0] <guard check failed without naming a guard>"]
-        for text in ("", " "):
-            with self.subTest(text=text):
-                FlakyTwoTensor.metadata_error = ValueError(text)
-                with self.assertRaises(RuntimeError) as ctx:
-                    model(t)
-                message = str(ctx.exception)
-                entries = [ln for ln in message.splitlines() if ln.startswith("  [")]
-                self.assertEqual(entries, want, message)
-                self.assertIn("Add a ModelInput", message)
-
-    def test_no_match_report_names_the_results_the_dispatch_judged(self):
-        # compiled_results is public, and the report indexes the binding the
-        # dispatch built, one per result the call began with. [0]'s check()
-        # splices a result in AHEAD of it mid-call: a report that re-read the
-        # list by index would ask for a binding the dispatch never made, and an
-        # IndexError would take its place; one that re-read it and zipped would
-        # describe the spliced result against [0]'s binding under the same
-        # header, so the spliced result's describer is watched as well. It is
-        # the next call's to judge.
-        mod, x = ScaleModule(), torch.randn(3, 3)
-        first = aot_compile_forward(mod, make_scaling_forward(2), x)
-        later = aot_compile_forward(mod, make_scaling_forward(3), x)
-        combined = AOTCompiledModel(mod, [first])
-        manager = first._live_guard_manager()
-        check = manager.check
-
-        def splicing_check(f_locals):
-            # Idempotent: the re-check pass runs this check a second time.
-            combined.compiled_results[:] = [later, first]
-            return check(f_locals)
-
-        later_manager = later._live_guard_manager()
-        describers = Mock()
-        describe, later_describe = manager.check_verbose, later_manager.check_verbose
-        watch_first = patch.object(manager, "check_verbose", wraps=describe)
-        watch_later = patch.object(later_manager, "check_verbose", wraps=later_describe)
-        with watch_first as first_described, watch_later as later_described:
-            describers.attach_mock(first_described, "first")
-            describers.attach_mock(later_described, "later")
-            with patch.object(manager, "check", splicing_check):
-                with self.assertRaises(RuntimeError) as ctx:
-                    combined(x.double())
-                lines = str(ctx.exception).splitlines()
-                self.assertIn("Tried 1 compiled input(s)", lines[0])
-                self.assertEqual(sum(line.startswith("  [") for line in lines), 1)
-                self.assertEqual([c[0] for c in describers.mock_calls], ["first"])
-                # The next call judges the spliced list: two entries, in the
-                # list's order, each described by its own tree.
-                with self.assertRaises(RuntimeError) as ctx:
-                    combined(x.double())
-                lines = str(ctx.exception).splitlines()
-                self.assertIn("Tried 2 compiled input(s)", lines[0])
-                heads = [line[:6] for line in lines[1:3]]
-                self.assertEqual(heads, ["  [0] ", "  [1] "])
-                self.assertEqual(sum(line.startswith("  [") for line in lines), 2)
-                order = [c[0] for c in describers.mock_calls]
-                self.assertEqual(order, ["first", "later", "first"])
-
-    def test_no_match_report_describes_the_other_entries_when_one_raises(self):
-        # check_verbose runs paths check() does not -- the repr of a user object
-        # inside a DIMENSION_DYNAMIC_MARKING_GUARD, for one -- so an entry's
-        # describer can raise where dispatch's rejection was clean, and it must
-        # not take the other entries' usable lines with it.
-        mod, x = ScaleModule(), torch.randn(3, 3)
-        first = aot_compile_forward(mod, make_scaling_forward(2), x)
-        second = aot_compile_forward(mod, make_scaling_forward(3), x)
-        combined = AOTCompiledModel(mod, [first, second])
-
-        def raising_check_verbose(f_locals):
-            # User code under the report: an opt-out flipped here must not turn
-            # [1] into a withheld entry; the report judges the read it began with.
-            second.disable_guard_check()
-            raise ValueError("boom")
-
-        manager = first._live_guard_manager()
-        with patch.object(manager, "check_verbose", raising_check_verbose):
-            with self.assertRaises(RuntimeError) as ctx:
-                combined(x.double())
-        lines = str(ctx.exception).splitlines()
-        self.assertIn("Tried 2 compiled input(s)", lines[0])
-        self.assertEqual(lines[1], "  [0] <guard check raised ValueError: boom>")
-        self.assertTrue(lines[2].startswith("  [1] "), lines[2])
-        self.assertNotIn("guard check raised", lines[2])
-        self.assertIn("Add a ModelInput", lines[3])
-        # Only a dispatch raise is chained, and only a dispatch raise names an
-        # artifact to fix, so a raise this far in leaves both unread: the two
-        # readings that tell a report raise from one in dispatch, which prints
-        # the same line. The fix-or-drop line is emitted immediately above the
-        # ModelInput one, so the assertion above reads its absence already.
-        self.assertIsNone(ctx.exception.__cause__)
-
-    def test_no_match_message_reads_a_systemerror_cause_not_the_handled_exception(self):
-        # _PyErr_FormatFromCause sets __cause__ and __context__ alike, so only a
-        # SystemError whose two differ tells the reads apart: raised inside an
-        # `except ValueError:` block, its __context__ is what the CALLER was handling.
-        self._hide_leaked_dynamo_globals()
-
-        class Raises:
-            def check(self, f_locals):
-                raise SystemError("stub tree is unhappy")
-
-        model = self._model_with_stub_trees(Raises())
-        try:
-            raise ValueError("the caller was handling this")
-        except ValueError:
-            with self.assertRaises(RuntimeError) as ctx:
-                model(torch.randn(3, 3))
-        message = str(ctx.exception)
-        raised = "  [0] <guard check raised SystemError: stub tree is unhappy>"
-        self.assertIn(raised, message.splitlines())
-        self.assertNotIn("the caller was handling this", message)
-
-    def test_no_match_message_survives_a_raise_whose_str_raises(self):
-        # The exception is the tree's down to its __str__, so quoting it is the
-        # last place a raise can still take the whole report with it.
-        self._hide_leaked_dynamo_globals()
-        model = self._model_with_stub_trees(RaisesUnprintable())
-        with self.assertRaises(RuntimeError) as ctx:
-            model(torch.randn(3, 3))
-        lines = str(ctx.exception).splitlines()
-        raised = "  [0] <guard check raised UnprintableError: <str() raised TypeError>>"
-        self.assertIn(raised, lines)
-        self.assertIsInstance(ctx.exception.__cause__, UnprintableError)
-
-    def test_aot_compile_module_with_no_results_raises_the_no_match_report(self):
-        # aot_compile_module refuses an empty list, but the constructor and
-        # deserialize() take one, and the parent indexed results[0]: IndexError.
-        # Both passes and the last resort are no-ops over nothing, so the call
-        # ends in the report, with the one advice that fits it.
-        compiled = AOTCompiledModel(ScaleModule(), [])
-        with self.assertRaises(RuntimeError) as ctx:
-            compiled(torch.randn(3, 3))
-        lines = str(ctx.exception).splitlines()
-        header = "No AOT compiled graph matched this call. Tried 0 compiled input(s):"
-        self.assertEqual(lines[0], header)
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 0, lines)
-        self.assertIn("Add a ModelInput", lines[-1])
-        self.assertIsNone(ctx.exception.__cause__)
-
-    def test_no_match_report_reads_the_dispatch_record_after_a_raise(self):
-        # [0] raised in the scan and rejected on the second pass, so its line is
-        # the accept line its check_verbose produces, not its raise line; [1]
-        # raised in both passes with two texts and is quoted for the last, the
-        # one that left it unanswered. The chain carries [0]'s raise: the FIRST
-        # index that raised.
-        self._hide_leaked_dynamo_globals()
-
-        class RaisesThenRejects:
-            def __init__(self):
-                self.checks = 0
-
-            def check(self, f_locals):
-                self.checks += 1
-                if self.checks == 1:
-                    raise RuntimeError("the first pass is unhappy")
-                return False
-
-            def check_verbose(self, f_locals):
-                return types.SimpleNamespace(result=True, verbose_code_parts=[])
-
-        class RaisesTwice(RaisesThenRejects):
-            def check(self, f_locals):
-                self.checks += 1
-                # Chained on purpose: only a SystemError is unwrapped to its cause.
-                raise RuntimeError(f"pass {self.checks} unhappy") from ValueError("x")
-
-        stubs = [RaisesThenRejects(), RaisesTwice()]
-        model = self._model_with_stub_trees(*stubs)
-        with self.assertRaises(RuntimeError) as ctx:
-            model(torch.randn(3, 3))
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual([stub.checks for stub in stubs], [2, 2])
-        accepted = f"  [0] {_ACCEPTED_IN_THE_REPORT}"
-        self.assertIn(accepted, lines)
-        self.assertNotIn("ValueError", message)
-        self.assertIn("  [1] <guard check raised RuntimeError: pass 2 unhappy>", lines)
-        self.assertNotIn("pass 1 unhappy", message)
-        self.assertEqual(str(ctx.exception.__cause__), "the first pass is unhappy")
-        # The entry line quotes none of [0]'s raise; the caveat names and quotes it.
-        quoted = "[0] <RuntimeError: the first pass is unhappy>"
-        self.assertIn(f"Fix the raise out of {quoted} first", message)
-        self.assertEqual(message.count("the first pass is unhappy"), 1, message)
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 2, lines)
-
-    def test_no_match_message_quotes_the_last_raise_at_one_index(self):
-        # Both dispatch passes evaluate an enabled tree, so one index can raise
-        # twice with two different exceptions. The report quotes the later one:
-        # `raised[i]` is overwritten in place, which the test above pins on its
-        # entry line at [1]. What this one-input twin adds is the chain: it
-        # carries the first index that raised, so with a single input that is
-        # the overwritten exception and `__cause__` reads pass 2 too -- a reading
-        # the two-input test cannot make, its chain being [0]'s only raise. The
-        # pass the line names is the count: every check() here is inside a
-        # handler that overwrites the record or re-raises, so a pass too few or
-        # too many moves the text below.
-        self._hide_leaked_dynamo_globals()
-        model = self._model_with_stub_trees(RaisesPerPass())
-        with self.assertRaises(RuntimeError) as ctx:
-            model(torch.randn(3, 3))
-        lines = str(ctx.exception).splitlines()
-        raised = "  [0] <guard check raised RuntimeError: pass 2 unhappy>"
-        self.assertEqual(lines[1], raised)
-        self.assertEqual(str(ctx.exception.__cause__), "pass 2 unhappy")
-
-    def test_aot_compile_module_two_raisers_in_the_report_and_then_the_warning(self):
-        # [0] opted out and [1] enabled both raise, so the two records of a raise
-        # part: the chain carries the FIRST index that raised, whose opt-out line
-        # quotes no exception text, while the advice names the first ENABLED one.
-        # [1]'s text holds two separators splitlines() breaks on, so its line
-        # asserted whole pins the raise line's collapse.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        model = self._model_with_stub_trees(
-            RaisingTree("the opted-out tree is unhappy"),
-            RaisingTree("checked\x0ctree\x1eis unhappy"),
-        )
-        results = model.forward.compiled_results
-        results[0].disable_guard_check()
-        # The report chains the raise, so that path logs nothing about it.
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            with self.assertRaises(RuntimeError) as ctx:
-                model(x)
-        lines = str(ctx.exception).splitlines()
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 2, lines)
-        withheld = "  [0] <opted out of guard checks; withheld because [1]'s guard check raised>"
-        self.assertIn(withheld, lines)
-        checked = "  [1] <guard check raised RuntimeError: checked tree is unhappy>"
-        self.assertIn(checked, lines)
-        self.assertIn("[1]'s raise, not a guard failure, is what withheld", lines[3])
-        # Two raisers and no answer, the shape the every-tree-raised footer is
-        # for, but the withheld line has already said what [1]'s raise cost:
-        # with `not withheld` dropped from the footer's gate it lands here too.
-        self.assertEqual(len(lines), 4, lines)
-        self.assertNotIn("the opted-out tree is unhappy", str(ctx.exception))
-        self.assertEqual(str(ctx.exception.__cause__), "the opted-out tree is unhappy")
-        # Opted out as well, [1] withholds the last resort no longer, which serves
-        # the first opted-out result: one warning per raise, each naming that
-        # index as served and not the raiser it is about.
-        results[1].disable_guard_check()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        warned = "\n".join(logs.output)
-        self.assertEqual(len(logs.output), 2, warned)
-        first = "[0]'s guard check raised RuntimeError: the opted-out tree is unhappy"
-        self.assertIn(first, warned)
-        # Raw, unlike the report line: only _raised_line collapses separators.
-        raw = "[1]'s guard check raised RuntimeError: checked\x0ctree\x1eis unhappy"
-        self.assertIn(raw, warned)
-        self.assertEqual(warned.count("dispatch served [0]"), 2)
 
     def test_aot_compile_module_interrupt_out_of_a_guard_tree_propagates(self):
         # Neither dispatch handler, [0]'s inline check or accepts(), reads a
@@ -4978,44 +2958,6 @@ from user code:
         quoted = "  [0] <guard check raised SystemError: outer cycle (through the guard tree's pybind boundary)>"
         self.assertIn(quoted, str(ctx.exception).splitlines())
 
-    def test_no_match_report_quotes_a_tree_that_raised_and_then_rejected(self):
-        # A tree that raised in the scan and rejected cleanly on the second pass
-        # has a guard to quote, so the discard takes it out of the raise branch and
-        # the report evaluates it like any other rejection; without the discard the
-        # line reads back the stale raise instead. The raise stays the report's
-        # cause either way: only `unanswered` drops the index.
-        model, x = self._aot_compile_dict_branches(None)
-        manager = model.forward.compiled_results[0]._live_guard_manager()
-        answers = [ValueError("boom in the scan"), False]
-        with patch.object(manager, "check", side_effect=answers) as check:
-            with self.assertRaises(RuntimeError) as ctx:
-                model(x, {})
-        # The scan raised, the second pass rejected; the report ran check_verbose.
-        self.assertEqual(check.call_count, 2)
-        message = str(ctx.exception)
-        entry = next(ln for ln in message.splitlines() if ln.startswith("  ["))
-        # The real guard traced on d=None, quoted as any other rejection is.
-        self.assertIn("L['d'] is None", entry)
-        self.assertNotIn("guard check raised", entry)
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        self.assertEqual(str(ctx.exception.__cause__), "boom in the scan")
-
-    def test_no_match_report_reads_an_opted_out_tree_that_raised_as_opted_out(self):
-        # check() ignores the flag, so an opted-out result whose tree raises is
-        # recorded like any other: [1] is in `unanswered` here as well as opted
-        # out. The opt-out is decided first, so [1] is reported once, as the
-        # opt-out it is, and the raise line belongs to the enabled raiser its
-        # withholding names -- swap the two branches and [1] reads as a raise.
-        model, x = self._aot_compile_dict_branches({}, {})
-        model.forward.compiled_results[1].disable_guard_check()
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, {RaisesOnCompare(): 1})
-        lines = str(ctx.exception).splitlines()
-        raised = "  [0] <guard check raised ValueError: boom from __eq__ (through the guard tree's pybind boundary)>"
-        withheld = "  [1] <opted out of guard checks; withheld because [0]'s guard check raised>"
-        entries = [ln for ln in lines if ln.startswith("  [")]
-        self.assertEqual(entries, [raised, withheld])
-
     def test_aot_compile_module_serving_over_a_raise_frees_this_call_s_inputs(self):
         # A recorded raise keeps its traceback, and the traceback keeps this call's
         # frame and args, so all three serving exits clear the record: with the
@@ -5054,69 +2996,6 @@ from user code:
                         del key
                         self.assertIsNone(ref())
 
-    def test_no_match_message_quotes_a_tree_that_raised_then_answered(self):
-        # A raise still withholds the opted-out last resort: dispatch cannot tell
-        # this flavour, which returns with an exception merely set and leaves
-        # nothing stale, from a C++ throw that skips the
-        # _reset_relational_guard_state() call on check_nopybind_template's normal
-        # exits -- RelationalGuard::reset_state has no Python binding, so nothing
-        # here can clear that residue -- and lets a later rejection from the same
-        # tree stand on the residue rather than on this call, so it holds the
-        # opt-out back on any raise. But the raise is no longer all the report can
-        # say about that entry -- the tree did reject this call on the second
-        # pass, and that rejection is a real answer, so the report quotes the
-        # guard it rejected on and the advice that rejection earns, and names the
-        # raise as what withheld the opt-out and what to fix.
-        x = torch.ones(3, 3)
-        model = torch.compile(DictBranchModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [
-                ModelInput(args=(x, {}), kwargs={}, contexts=[]),
-                ModelInput(args=(x, None), kwargs={}, contexts=[]),
-            ]
-        )
-        # As above: opting [1] out arms x * 5 for a call no artifact guards.
-        model.forward.compiled_results[1].disable_guard_check()
-        key = RaisesThenHits(raises=1)
-        with self.assertRaises(RuntimeError) as ctx:
-            served = model(x, {key: 1})
-            self.fail(f"dispatch served {served[0, 0].item()}, not a raise")
-        message = str(ctx.exception)
-        # The scan raised, the second pass rejected the call, and the report
-        # asked a third time; treating the raise as this entry's last word stops
-        # at two. A lower bound, as above -- and raises=1 rests the same way on
-        # one probe per evaluation: codegen that probed twice per check() would
-        # leave the raise inside dispatch pass 1 and fail the assertions below on
-        # a probe count rather than on report logic.
-        self.assertGreaterEqual(key.compares, 3)
-        self.assertIn("[0] not ___dict_contains('foo', L['d'])", message)
-        self.assertNotIn("[0] <guard check raised", message)
-        withheld = (
-            "[1] <opted out of guard checks; withheld because [0]'s guard check raised>"
-        )
-        self.assertIn(withheld, message)
-        self.assertIn("[0]'s raise, not a guard failure, is what withheld", message)
-        self.assertIn("Add a ModelInput", message)
-        # The withheld line says why [1] was withheld, not that [0]'s rejection
-        # followed its raise; the advice standing on that rejection says so.
-        self.assertIn("every rejection this advice rests on", message)
-        # One line per input: the withheld opt-out is described once, and
-        # reaching the re-check for it would add a second line about the guards
-        # nobody asked about.
-        self.assertEqual(
-            sum(ln.startswith("  [") for ln in message.splitlines()), 2, message
-        )
-        chained = []
-        # Start at the cause: a walk from ctx.exception would pass on a report
-        # that quoted the raise itself and chained nothing.
-        cause: BaseException | None = ctx.exception.__cause__
-        while cause is not None:
-            chained.append(str(cause))
-            cause = cause.__cause__ or cause.__context__
-        # [0]'s entry line is its rejection now, so only the advice's caveat and
-        # the chain still name the raise.
-        self.assertTrue(any("boom on compare 1" in c for c in chained), chained)
-
     def test_aot_compile_module_serves_a_later_match_after_an_earlier_raise(self):
         # The one path where tolerating a raise changes an ANSWER and not a
         # message: [0] raised, [1]'s guards passed on this call, and the parent
@@ -5126,12 +3005,7 @@ from user code:
         # leaves either, so the raise is served over and warned about.
         self._hide_leaked_dynamo_globals()
         mod = GlobalConfigModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(mod, keep_global_guards)
         x = torch.randn(4, 8)
         with _set_pooling("mean"):
             expected = mod(x)
@@ -5161,69 +3035,6 @@ from user code:
                 "WARNING:torch._dynamo.aot_compile:AOT compiled input [0]'s guard check raised RuntimeError: guard tree is unhappy; dispatch served [1] rather than propagating it. Fix or drop input [0]: its next check can reject a call it fits or accept one it does not."
             ],
         )
-
-    @parametrize(
-        "site", ("scan", "second_pass", "last_resort"), name_fn=lambda site: site
-    )
-    def test_aot_compile_module_warns_before_the_served_graph_runs(self, site):
-        # The warning describes the dispatch decision, so it is logged before
-        # _serve runs the graph: a served graph that raises leaves with the
-        # warning logged, not swallowed along with the decision it was about.
-        # One case per serving site, each the only detector of the ordering at
-        # its own site: a match in the scan; the raiser's own second-pass accept
-        # serving it with its scan raise on record; and an enabled [0] that
-        # rejects in both passes beside an opted-out [1] that raises in both, so
-        # the last resort serves [1].
-        self._hide_leaked_dynamo_globals()
-        stubs, raiser, served_index, text, opted_out = {
-            "scan": ((RaisingTree("unhappy"), Accepts()), 0, 1, "unhappy", False),
-            "second_pass": ((RaisesThenAccepts(),), 0, 0, "the scan is unhappy", False),
-            "last_resort": ((Rejects(), RaisingTree("unhappy")), 1, 1, "unhappy", True),
-        }[site]
-        x = torch.randn(3, 3)
-        model = self._model_with_stub_trees(*stubs)
-        served = model.forward.compiled_results[served_index]
-        if opted_out:
-            served.disable_guard_check()
-        graph_raise = RuntimeError("the graph raised")
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            with patch.object(served, "_serve", side_effect=graph_raise):
-                with self.assertRaisesRegex(RuntimeError, "the graph raised"):
-                    model(x)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        raised = f"[{raiser}]'s guard check raised RuntimeError: {text}"
-        self.assertIn(raised, logs.output[0])
-        self.assertIn(f"dispatch served [{served_index}]", logs.output[0])
-        if opted_out:
-            self.assertIn("opted out of guard checks, but", logs.output[0])
-            # The raiser is the last of the two results here, so the stale accept
-            # has no later match to displace and the advice states the remedy alone.
-            remedy = "accept a call it does not fit; fix or drop it."
-            self.assertIn(remedy, logs.output[0])
-            self.assertNotIn("ahead of a later match", logs.output[0])
-
-    def test_aot_compile_module_warning_unwraps_a_pybind_boundary_raise(self):
-        # This warning is the only record of a swallowed raise on the serving
-        # paths, and a tree that returns to pybind with an exception merely set
-        # arrives as a SystemError whose own str() is the bound method's repr:
-        # naming that says nothing about what raised, and keying the per-index
-        # dedup on it collapses every such raise at one index into one line.
-        # This is raise_from_an_opted_out_result_withholds_nothing's model and
-        # setup -- [0] raises through its DICT_NOT_CONTAINS leaf, [1] rejects the
-        # dict without probing it, so opting [0] out arms the last resort and its
-        # own raise vetoes nothing -- extended with the warning that call logs.
-        model, x = self._aot_compile_dict_branches({}, None)
-        model.forward.compiled_results[0].disable_guard_check()
-        # Two defects at one index, told apart only once the SystemError is
-        # unwrapped.
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x, {RaisesOnCompare(): 1}), x * 2)
-            self.assertEqual(model(x, {RaisesOnCompare(exc=TypeError): 1}), x * 2)
-        warned = "\n".join(logs.output)
-        self.assertIn("[0]'s guard check raised ValueError: boom from __eq__", warned)
-        self.assertIn("[0]'s guard check raised TypeError: boom from __eq__", warned)
-        self.assertNotIn("SystemError", warned)
-        self.assertEqual(len(logs.output), 2, warned)
 
     @skipIfCppFakeTensor("no nested tensor support")
     def test_aot_compile_module_restores_torch_function_after_a_throw(self):
@@ -5314,10 +3125,7 @@ from user code:
         compiled_fn = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
             ((torch.randn(3, 3),), {})
         )
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(compiled_fn)
         # The same tree the module test throws out of: TENSOR_MATCH reading a
         # strided nested tensor's strides fires a TORCH_CHECK.
         nested = torch.nested.nested_tensor(
@@ -5327,754 +3135,6 @@ from user code:
         with self.assertRaisesRegex(RuntimeError, "doesn't support strides"):
             loaded(nested)
         self.assertEqual(torch._C._get_torch_function_state(), state)
-
-    def test_no_match_message_advises_an_input_after_an_answer_then_a_raise(self):
-        # The tree rejected on the scan and raised on the second pass: its line is
-        # the raise, but a ModelInput could still cover the call, unqualified.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[])]
-        )
-
-        stub = RejectsOnceThenRaises("the second pass is unhappy")
-        model.forward.compiled_results[0]._artifacts.guard_manager = stub
-        with self.assertRaises(RuntimeError) as ctx:
-            model(torch.randn(3, 3))
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual(stub.checks, 2)
-        raised = "[0] <guard check raised RuntimeError: the second pass is unhappy>"
-        self.assertIn(f"  {raised}", lines)
-        # One entry line: this tree's last evaluation raised, so the report must
-        # not re-check it, and NeverReChecked's line is what a re-check adds.
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 1, message)
-        self.assertIn("Add a ModelInput", message)
-        # The rejection came BEFORE the raise, so the advice carries no caveat.
-        self.assertNotIn("every rejection this advice rests on", message)
-        self.assertNotIn("Every guard tree raised", message)
-
-    def test_no_match_message_qualifies_a_rejection_that_followed_a_raise(self):
-        # The mirror image: raised on the scan, rejected on the second pass. The
-        # ModelInput line stays and says the rejection it rests on followed a raise.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[])]
-        )
-
-        stub = RaisesOnceThenRejects("the scan is unhappy")
-        model.forward.compiled_results[0]._artifacts.guard_manager = stub
-        with self.assertRaises(RuntimeError) as ctx:
-            model(torch.randn(3, 3))
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual(stub.checks, 2)
-        self.assertIn("  [0] stub guard rejected", lines)
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        advice = next(ln for ln in lines if ln.startswith("Add a ModelInput"))
-        # One paragraph: the caveat qualifies the advice, not a line of its own,
-        # and it names and quotes the raise it means: the entry line is the
-        # rejection, so nothing else on the report carries that raise.
-        quoted = "[0] <RuntimeError: the scan is unhappy>"
-        caveat = CAVEAT_AFTER_A_RAISE.format("", quoted)
-        self.assertTrue(advice.endswith(caveat), advice)
-        self.assertNotIn("Every guard tree raised", message)
-
-    @skipIfCppFakeTensor("no nested tensor support")
-    def test_no_match_message_qualifies_a_rejection_that_followed_a_cpp_throw(self):
-        # The stub above raises from Python; this is the raise the caveat's clause
-        # is about, out of a real tree. TENSOR_MATCH on a strided nested tensor
-        # fires a TORCH_CHECK, and that throw skips the reset on
-        # check_nopybind_template's exits, so NO_TENSOR_ALIASING still holds
-        # L['x'] from the scan when the second pass visits x's manager -- before
-        # y's, whose leaf threw -- and rejects the call there. That stale
-        # rejection is the one the advice rests on; the report's re-check runs on
-        # the state that rejection reset and quotes y's mismatch instead. Two
-        # orderings besides the reset carry this: root accessors stay in
-        # Guard.sort_key order (L['x'] before L['y']; the throw leaves before the
-        # fail-count bump and sort in check_accessors_nopybind), and
-        # TensorCheck::check_verbose compares dispatch key sets before it reads
-        # strides, so the re-check names L['y'] rather than throwing again.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(PairModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [
-                ModelInput(
-                    args=(torch.randn(3, 3), torch.randn(3, 3)), kwargs={}, contexts=[]
-                )
-            ]
-        )
-        x = torch.randn(3, 3)
-        nested = torch.nested.nested_tensor(
-            [torch.randn(2, 3), torch.randn(3, 3)], layout=torch.strided
-        )
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, nested)
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        cause = ctx.exception.__cause__
-        self.assertIn("doesn't support strides", str(cause))
-        # pybind translated a throw; no tree returned with an error set.
-        self.assertIsNone(cause.__cause__)
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 1, message)
-        entry = next(ln for ln in lines if ln.startswith("  ["))
-        self.assertNotIn("<guard check raised", entry)
-        self.assertIn("L['y']", entry)
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        advice = next(ln for ln in lines if ln.startswith("Add a ModelInput"))
-        # Collapsed as _raise_text collapses it: under TORCH_SHOW_CPP_STACKTRACES=1,
-        # which run_test.py sets on a retry, str(cause) carries the multi-line C++
-        # backtrace, and the report is one line per paragraph.
-        collapsed = " ".join(str(cause).splitlines())
-        caveat = CAVEAT_AFTER_A_RAISE.format("", f"[0] <RuntimeError: {collapsed}>")
-        self.assertTrue(advice.endswith(caveat), advice)
-        self.assertNotIn("Every guard tree raised", message)
-        # The residue itself, probed after the dispatch under test so that
-        # dispatch ran on a tree nothing here had touched: the evaluation right
-        # after the throw fails on x as a duplicate.
-        result = model.forward.compiled_results[0]
-        tree = result._live_guard_manager()
-        f_locals = result.prepare_f_locals(model.forward.model, x, nested)
-        with self.assertRaisesRegex(RuntimeError, "doesn't support strides"):
-            tree.check(f_locals)
-        stale = tree.check_verbose(f_locals).verbose_code_parts
-        self.assertEqual(stale, ["Duplicate tensor found where not expected!"])
-
-    def test_no_match_message_trusts_one_rejection_taken_before_a_raise(self):
-        # One trusted rejection is enough to leave the advice unqualified: [0]
-        # rejected and then raised, [1] raised and then rejected. Requiring every
-        # rejection on record to be trusted would qualify this report on [1]'s.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [
-                ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[]),
-                ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[]),
-            ]
-        )
-
-        results = model.forward.compiled_results
-        first = RejectsOnceThenRaises("the second pass is unhappy")
-        second = RaisesOnceThenRejects("the scan is unhappy")
-        results[0]._artifacts.guard_manager = first
-        results[1]._artifacts.guard_manager = second
-        with self.assertRaises(RuntimeError) as ctx:
-            served = model(torch.randn(3, 3))
-            self.fail(f"dispatch served {served[0, 0].item()}, not a raise")
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual((first.checks, second.checks), (2, 2))
-        raised = "[0] <guard check raised RuntimeError: the second pass is unhappy>"
-        self.assertIn(f"  {raised}", lines)
-        self.assertIn("  [1] stub guard rejected", lines)
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 2, message)
-        # `raised` is in recording order, and [1]'s scan raise came first.
-        self.assertIn("[1]'s guard check raised while checking this call", message)
-        self.assertEqual(str(ctx.exception.__cause__), "the scan is unhappy")
-        self.assertIn("Add a ModelInput", message)
-        self.assertNotIn("every rejection this advice rests on", message)
-        self.assertNotIn("Every guard tree raised", message)
-
-    def test_no_match_message_names_the_tree_whose_raise_qualifies_the_advice(self):
-        # The raiser line names the first enabled tree that raised, which need
-        # not be a tree the advice rests on: [0] raised on both passes and gave
-        # no rejection, [1] raised and then rejected. The caveat has to name and
-        # quote [1]'s raise itself: [1]'s line is its rejection, and the raiser
-        # line and the chain are both [0]'s, so nothing else carries it.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [
-                ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[]),
-                ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[]),
-            ]
-        )
-
-        class AlwaysRaises(NeverReChecked):
-            def check(self, f_locals):
-                raise RuntimeError("every pass is unhappy")
-
-        results = model.forward.compiled_results
-        second = RaisesOnceThenRejects("the scan is unhappy")
-        results[0]._artifacts.guard_manager = AlwaysRaises()
-        results[1]._artifacts.guard_manager = second
-        with self.assertRaises(RuntimeError) as ctx:
-            served = model(torch.randn(3, 3))
-            self.fail(f"dispatch served {served[0, 0].item()}, not a raise")
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual(second.checks, 2)
-        raised = "  [0] <guard check raised RuntimeError: every pass is unhappy>"
-        self.assertIn(raised, lines)
-        self.assertIn("  [1] stub guard rejected", lines)
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 2, message)
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        self.assertEqual(str(ctx.exception.__cause__), "every pass is unhappy")
-        advice = next(ln for ln in lines if ln.startswith("Add a ModelInput"))
-        quoted = "[1] <RuntimeError: the scan is unhappy>"
-        caveat = CAVEAT_AFTER_A_RAISE.format("", quoted)
-        self.assertTrue(advice.endswith(caveat), advice)
-        self.assertNotIn("[0]", advice)
-        # The caveat is the one place on the report that raise appears.
-        self.assertEqual(message.count("the scan is unhappy"), 1, message)
-        self.assertNotIn("Every guard tree raised", message)
-
-    def test_no_match_message_names_every_tree_whose_raise_qualifies_the_advice(self):
-        # Both trees raised on the scan and rejected on the second pass, so the
-        # advice rests on two untrusted rejections and the caveat names and
-        # quotes both raises, one entry per tree; the raiser line and the chain
-        # carry only [0]'s, the first recorded, so [1]'s appears nowhere else.
-        # [0]'s message holds a comma: the entries are bracketed and joined with
-        # a semicolon so that comma does not read as a boundary between them.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [
-                ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[]),
-                ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[]),
-            ]
-        )
-
-        results = model.forward.compiled_results
-        one = "the first scan is unhappy, and says so"
-        two = "the second scan is unhappy"
-        first = RaisesOnceThenRejects(one)
-        second = RaisesOnceThenRejects(two)
-        results[0]._artifacts.guard_manager = first
-        results[1]._artifacts.guard_manager = second
-        with self.assertRaises(RuntimeError) as ctx:
-            served = model(torch.randn(3, 3))
-            self.fail(f"dispatch served {served[0, 0].item()}, not a raise")
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual((first.checks, second.checks), (2, 2))
-        self.assertIn("  [0] stub guard rejected", lines)
-        self.assertIn("  [1] stub guard rejected", lines)
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 2, message)
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        self.assertEqual(str(ctx.exception.__cause__), one)
-        advice = next(ln for ln in lines if ln.startswith("Add a ModelInput"))
-        named = f"[0] <RuntimeError: {one}>; [1] <RuntimeError: {two}>"
-        caveat = CAVEAT_AFTER_A_RAISE.format("s", named)
-        self.assertTrue(advice.endswith(caveat), advice)
-        # The caveat is the one place on the report either raise appears.
-        self.assertEqual(message.count(one), 1, message)
-        self.assertEqual(message.count(two), 1, message)
-        self.assertNotIn("Every guard tree raised", message)
-
-    def test_no_match_message_caveat_quotes_a_raise_through_the_pybind_boundary(self):
-        # The caveat quotes a raise through _raise_text, so a tree that returned
-        # to pybind with an error set -- the SystemError whose chained ValueError
-        # an entry line would quote -- carries the same boundary clause here,
-        # its parentheses inside the entry's angle brackets rather than inside a
-        # second pair. RaisesThenHits(raises=1) is the colliding key that raises
-        # on the scan and answers after it, so the tree rejects on the second
-        # pass and the report's re-check quotes that rejection.
-        model, x = self._aot_compile_dict_branches({})
-        key = RaisesThenHits(raises=1)
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, {key: 1})
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        # A lower bound, as in the sibling tests: one probe per evaluation.
-        self.assertGreaterEqual(key.compares, 3)
-        self.assertIsInstance(ctx.exception.__cause__, SystemError)
-        self.assertEqual(str(ctx.exception.__cause__.__cause__), "boom on compare 1")
-        self.assertIn("[0] not ___dict_contains('foo', L['d'])", message)
-        self.assertNotIn("<guard check raised", message)
-        self.assertIn("[0]'s guard check raised while checking this call", message)
-        advice = next(ln for ln in lines if ln.startswith("Add a ModelInput"))
-        quoted = "[0] <ValueError: boom on compare 1 (through the guard tree's pybind boundary)>"
-        caveat = CAVEAT_AFTER_A_RAISE.format("", quoted)
-        self.assertTrue(advice.endswith(caveat), advice)
-        self.assertEqual(message.count("boom on compare 1"), 1, message)
-        self.assertNotIn("Every guard tree raised", message)
-
-    def test_no_match_message_caveat_reads_the_opt_out_snapshot(self):
-        # The caveat names the entries enabled in the `enabled` snapshot, and this
-        # is the read in the report a fresh one can be told apart from: the gates
-        # above run before any user code, while [1]'s check_verbose -- user code
-        # under the entry loop -- opts [1] out before returning the rejection the
-        # advice rests on. [1] is the only untrusted answered entry, so a fresh
-        # read drops it and leaves the sentence naming no tree at all.
-        self._hide_leaked_dynamo_globals()
-        one = "the scan is unhappy"
-
-        class OptsOutUnderTheReport(RaisesOnceThenRejects):
-            def check_verbose(self, f_locals):
-                results[1].disable_guard_check()
-                return super().check_verbose(f_locals)
-
-        raiser = RaisingTree("every pass is unhappy")
-        model = self._model_with_stub_trees(raiser, OptsOutUnderTheReport(one))
-        results = model.forward.compiled_results
-        with self.assertRaises(RuntimeError) as ctx:
-            model(torch.randn(3, 3))
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertFalse(results[1]._guard_check_enabled)
-        self.assertIn("  [1] stub guard rejected", lines)
-        # The entry line and the footer read the same snapshot as the caveat.
-        self.assertNotIn("opted out of guard checks", message)
-        advice = next(ln for ln in lines if ln.startswith("Add a ModelInput"))
-        caveat = CAVEAT_AFTER_A_RAISE.format("", f"[1] <RuntimeError: {one}>")
-        self.assertTrue(advice.endswith(caveat), advice)
-
-    def test_no_match_message_caveat_skips_an_opted_out_raise_then_rejection(self):
-        # [0] enabled and [1] opted out both raised on the scan and rejected on
-        # the second pass, so both are in `answered` and neither in `trusted`
-        # (recording never reads the flag); the caveat names and quotes only
-        # [0]'s raise, through the enabled filter on its entries. Quoting [1]'s
-        # would blame a tree whose guards nobody asked about and contradict
-        # [1]'s own withheld line, which says [0]'s raise is what withheld it.
-        # Under the caveat's gate every trusted entry is opted out, so that
-        # filter also subsumes the `- trusted` term.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [
-                ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[]),
-                ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[]),
-            ]
-        )
-
-        results = model.forward.compiled_results
-        one = "the checked scan is unhappy"
-        two = "the opted-out scan is unhappy"
-        first = RaisesOnceThenRejects(one)
-        second = RaisesOnceThenRejects(two)
-        results[0]._artifacts.guard_manager = first
-        results[1]._artifacts.guard_manager = second
-        results[1].disable_guard_check()
-        with self.assertRaises(RuntimeError) as ctx:
-            served = model(torch.randn(3, 3))
-            self.fail(f"dispatch served {served[0, 0].item()}, not a raise")
-        message = str(ctx.exception)
-        lines = message.splitlines()
-        self.assertEqual((first.checks, second.checks), (2, 2))
-        self.assertIn("  [0] stub guard rejected", lines)
-        withheld = "withheld because [0]'s guard check raised>"
-        self.assertIn(f"  [1] <opted out of guard checks; {withheld}", lines)
-        self.assertEqual(sum(ln.startswith("  [") for ln in lines), 2, message)
-        self.assertIn("[0]'s raise, not a guard failure, is what withheld", message)
-        self.assertEqual(str(ctx.exception.__cause__), one)
-        advice = next(ln for ln in lines if ln.startswith("Add a ModelInput"))
-        caveat = CAVEAT_AFTER_A_RAISE.format("", f"[0] <RuntimeError: {one}>")
-        self.assertTrue(advice.endswith(caveat), advice)
-        self.assertEqual(message.count(one), 1, message)
-        self.assertNotIn(two, message)
-        self.assertNotIn("Every guard tree raised", message)
-
-    def test_aot_compile_module_second_pass_warns_that_it_served_over_a_raise(self):
-        # The second serving path that has to record a swallowed raise: nothing
-        # matched in the scan, and the second pass found a match. Only the second
-        # pass reaches [1]'s accept, so this warning is that call site's.
-        # second_pass_warning_names_the_index_served below serves [1] over [0]'s
-        # raise too, but with [1] raising in the scan as well; here it rejected
-        # there, so the second pass logs one line, about [0] alone.
-        self._hide_leaked_dynamo_globals()
-
-        class RefusesThenAccepts:
-            # RaisesThenAccepts with a rejection where its scan raise is.
-            def __init__(self):
-                self.checks = 0
-
-            def check(self, f_locals):
-                self.checks += 1
-                return self.checks > 1
-
-        x = torch.randn(3, 3)
-        stub = RefusesThenAccepts()
-        unhappy = RaisingTree("both passes are unhappy")
-        model = self._model_with_stub_trees(unhappy, stub)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        # Rejected in the scan and accepted on the second pass, so the serve --
-        # and the warning with it -- is the second pass's.
-        self.assertEqual(stub.checks, 2)
-        warned = "\n".join(logs.output)
-        self.assertEqual(len(logs.output), 1, warned)
-        self.assertIn(
-            "[0]'s guard check raised RuntimeError: both passes are unhappy", warned
-        )
-        self.assertIn("dispatch served [1]", warned)
-
-    def test_aot_compile_module_last_resort_warns_about_another_index(self):
-        # The last resort serves the FIRST opted-out result, which need not be
-        # the one that raised, so the warning reads the raiser off `raised` and
-        # the served index off the loop rather than assuming they coincide.
-        # opt_out=True opts out BOTH results, so [1]'s raise vetoes nothing and
-        # the first opted-out result, [0], is what the last resort serves; with
-        # [1] enabled that raise would veto the last resort and this call would
-        # raise the no-match report instead of reaching a serve.
-        # The two-raisers test above pins that reading too, with both results
-        # raising; here [0] never raised, so the closing assertNotIn catches a
-        # warning made up for the served index, which that test cannot check.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        unhappy = RaisingTree("the second tree is unhappy")
-        model = self._model_with_stub_trees(Rejects(), unhappy, opt_out=True)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        # [1] raised in the scan and again on the second pass: one line about it.
-        self.assertEqual(unhappy.checks, 2)
-        warned = "\n".join(logs.output)
-        self.assertEqual(len(logs.output), 1, warned)
-        self.assertIn(
-            "[1]'s guard check raised RuntimeError: the second tree is unhappy",
-            warned,
-        )
-        self.assertIn("dispatch served [0]", warned)
-        self.assertNotIn("[0]'s guard check raised", warned)
-
-    def test_aot_compile_module_serves_a_tree_that_raised_and_then_accepted(self):
-        # The one direction the veto is NOT applied to: [0] raised in the scan
-        # and its own accept on the second pass is what serves. The veto holds
-        # the last resort back because a raise rejected nothing and an unguarded
-        # graph needs real rejections; an accept is that tree's own answer, and
-        # vetoing it would not contain the stale relational state either (below),
-        # so the warning names both directions a stale tree can bend an answer.
-        self._hide_leaked_dynamo_globals()
-        stub = RaisesThenAccepts()
-        model = self._model_with_stub_trees(stub)
-        x = torch.randn(3, 3)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            served = model(x)
-        self.assertEqual(served, x * 2)
-        # Two checks: the serve is the second pass's, the raiser the index served.
-        self.assertEqual(stub.checks, 2)
-        warned = "\n".join(logs.output)
-        raised = "[0]'s guard check raised RuntimeError: the scan is unhappy"
-        self.assertIn(raised, warned)
-        self.assertIn("dispatch served [0]", warned)
-        self.assertIn("reject a call it fits or accept one it does not", warned)
-        # The same tree's next answer is acted on with no raise on record at all,
-        # which is why a per-call veto is not what keeps a stale tree honest.
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            self.assertEqual(model(x), x * 2)
-
-    def test_aot_compile_module_opted_out_advice_allows_the_raisers_own_accept(self):
-        # Opted out, the same tree is served by its own second-pass accept, not
-        # by the last resort, and the raise on record is its first pass's: the
-        # advice reads the raiser's opt-out and names only the stale accept a
-        # C++ throw can leave, since check() ignores the opt-out and would act
-        # on it in index order, not the stale rejection the last resort absorbs.
-        # The one result is the last one, so the advice names no later match to
-        # displace: the whole line pins that too.
-        self._hide_leaked_dynamo_globals()
-        stub = RaisesThenAccepts()
-        model = self._model_with_stub_trees(stub, opt_out=True)
-        x = torch.randn(3, 3)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(stub.checks, 2)
-        self.assertEqual(
-            logs.output,
-            [
-                "WARNING:torch._dynamo.aot_compile:AOT compiled input [0]'s guard check raised RuntimeError: the scan is unhappy; dispatch served [0] rather than propagating it. Input [0] opted out of guard checks, but its next check can accept a call it does not fit; fix or drop it."
-            ],
-        )
-
-    def test_aot_compile_module_warning_advice_follows_the_raiser_not_the_served(self):
-        # The advice is about the tree that raised, so it reads the RAISER's
-        # opt-out: an enabled raiser served over by an opted-out match is told to
-        # fix its tree, not given the opted-out tree's last-resort advice.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        unhappy = RaisingTree("guard tree is unhappy")
-        model = self._model_with_stub_trees(unhappy, Accepts())
-        # check() ignores the opt-out, so [1] matches in the scan and is served.
-        model.forward.compiled_results[1].disable_guard_check()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("dispatch served [1]", logs.output[0])
-        self.assertIn("Fix or drop input [0]", logs.output[0])
-        self.assertNotIn("opted out of guard checks, but", logs.output[0])
-
-    def test_aot_compile_module_second_pass_warning_names_the_index_served(self):
-        # [0] raises in both passes and [1] raises in the scan, then accepts on
-        # the second pass: both warnings name [1] as served, the index the second
-        # pass's site logs, and not [0], the first raiser or the first result.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        stub = RaisesThenAccepts()
-        model = self._model_with_stub_trees(RaisingTree("first tree unhappy"), stub)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(stub.checks, 2)
-        warned = "\n".join(logs.output)
-        self.assertEqual(len(logs.output), 2, warned)
-        first = "[0]'s guard check raised RuntimeError: first tree unhappy"
-        second = "[1]'s guard check raised RuntimeError: the scan is unhappy"
-        self.assertIn(first, warned)
-        self.assertIn(second, warned)
-        self.assertEqual(warned.count("dispatch served [1]"), 2, warned)
-
-    def test_aot_compile_module_scan_warning_names_the_index_served(self):
-        # [0] raises inline, [1] rejects and [2] matches in the scan: the scan's
-        # site logs the index it served, [2], not the first result it scanned.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        unhappy = RaisingTree("unhappy")
-        model = self._model_with_stub_trees(unhappy, Rejects(), Accepts())
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("dispatch served [2]", logs.output[0])
-        self.assertIn("Fix or drop input [0]", logs.output[0])
-
-    def test_aot_compile_module_warns_once_per_model_not_per_process(self):
-        # The dedup set is a field on the model, which is the whole reason it is
-        # not torch._logging.warning_once: that cache is process-global, so the
-        # first model to log would silence every later one with the same defect.
-        # Nor is it the caller's to hand in, for the same reason: a set shared
-        # across models would silence the second model the same way.
-        self.assertNotIn("_warned", inspect.signature(AOTCompiledModel).parameters)
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        unhappy = RaisingTree("guard tree is unhappy")
-        first = self._model_with_stub_trees(unhappy, opt_out=True)
-        second = self._model_with_stub_trees(unhappy, opt_out=True)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(first(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            first(x)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(second(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("[0]'s guard check raised RuntimeError", logs.output[0])
-        # Its raise vetoes nothing -- nobody asked about its guards -- so the
-        # opted-out result itself is what the last resort serves.
-        self.assertIn("dispatch served [0]", logs.output[0])
-        # The helper's result opted out, so the advice is the opted-out tree's.
-        self.assertIn("opted out of guard checks, but", logs.output[0])
-        self.assertIn("does not fit; fix or drop it.", logs.output[0])
-        self.assertNotIn("Fix or drop input", logs.output[0])
-
-    def test_aot_compile_module_warns_once_per_exception_type_at_one_index(self):
-        # The dedup key is (index, exception type name, opt-out state), not the
-        # index: two defects at one index told apart by type alone warn twice; a
-        # repeat of one is silent.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-
-        class Raises:
-            error = ValueError
-
-            def check(self, f_locals):
-                raise self.error("guard tree is unhappy")
-
-        model = self._model_with_stub_trees(Raises(), opt_out=True)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-            Raises.error = TypeError
-            self.assertEqual(model(x), x * 2)
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 2, "\n".join(logs.output))
-        self.assertIn("[0]'s guard check raised ValueError: guard tree", logs.output[0])
-        self.assertIn("[0]'s guard check raised TypeError: guard tree", logs.output[1])
-
-    def test_aot_compile_module_warning_survives_a_raise_whose_str_raises(self):
-        # logging formats a record lazily, so an exception object handed to
-        # log.warning whose __str__ raises never reaches the log; the warning
-        # quotes the text the report line quotes, produced up front.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        model = self._model_with_stub_trees(RaisesUnprintable(), opt_out=True)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        raised = "[0]'s guard check raised UnprintableError: <str() raised TypeError>"
-        self.assertIn(raised, logs.output[0])
-
-    def test_aot_compile_module_warns_again_about_a_replaced_index(self):
-        # Two broken artifacts are two things to fix, so the warning walks every
-        # raise on record rather than the first, and a raising tree raises on
-        # every call, so the second call is silent: once per defect, not once
-        # per call. The dedup key is (index, exception type name,
-        # _guard_check_enabled) and compiled_results is public, so after a pop
-        # the artifact at a warned-about index is a different one: the
-        # (0, "RuntimeError", True) on record described zero's raise -- nothing
-        # here opted out -- not the raise of the artifact now at [0]. The
-        # warning compares the results to the ones it last logged about and
-        # starts over when they differ. Two results are left after the pop,
-        # so a reset hung off the binding verdict would fire here too: the
-        # one-result twin below is what tells the two apart.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        zero = RaisingTree("zero is unhappy")
-        one = RaisingTree("one is unhappy")
-        model = self._model_with_stub_trees(zero, one, Accepts())
-        results = model.forward.compiled_results
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        warned = "\n".join(logs.output)
-        self.assertEqual(len(logs.output), 2, warned)
-        self.assertIn("[0]'s guard check raised RuntimeError: zero is unhappy", warned)
-        self.assertIn("[1]'s guard check raised RuntimeError: one is unhappy", warned)
-        self.assertEqual(warned.count("dispatch served [2]"), 2, warned)
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            model(x)
-        results.pop(0)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        replaced = logs.output[0]
-        self.assertIn("[0]'s guard check raised RuntimeError: one is unhappy", replaced)
-        self.assertIn("dispatch served [1]", replaced)
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            model(x)
-
-    def test_aot_compile_module_warns_again_about_a_replaced_single_result(self):
-        # A one-result model binds nothing a second time, so a dedup reset tied
-        # to the binding verdict never runs for it and the (0, "RuntimeError",
-        # False) its first call logged would silence every artifact later put at
-        # [0].
-        # The displaced result is held across the swap, so only the identity
-        # test in _same_results, not a dead weak reference, explains the reset.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        first = RaisingTree("the first artifact is unhappy")
-        model = self._model_with_stub_trees(first, opt_out=True)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("RuntimeError: the first artifact is unhappy", logs.output[0])
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            model(x)
-        second = RaisingTree("the second artifact is unhappy")
-        replacement = self._model_with_stub_trees(second, opt_out=True)
-        displaced = model.forward.compiled_results[0]
-        model.forward.compiled_results[0] = replacement.forward.compiled_results[0]
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("RuntimeError: the second artifact is unhappy", logs.output[0])
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            model(x)
-        self.assertIsNot(model.forward.compiled_results[0], displaced)
-
-    def test_aot_compile_module_warns_again_after_the_raiser_opts_out(self):
-        # disable_guard_check() flips a field on the same result, so the results
-        # are still the ones last warned about and no reset runs; the opt-out
-        # state is in the dedup key instead, since the advice it selects differs
-        # and the opted-out one names a cost the enabled one does not.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        model = self._model_with_stub_trees(RaisingTree("unhappy"), Accepts())
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("Fix or drop input [0]", logs.output[0])
-        # check() ignores the flag, so [0] raises again and [1] is served again.
-        model.forward.compiled_results[0].disable_guard_check()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("dispatch served [1]", logs.output[0])
-        self.assertIn("Input [0] opted out of guard checks, but", logs.output[0])
-        # A later result exists here, so the stale accept's cost names it.
-        self.assertIn("does not fit ahead of a later match", logs.output[0])
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            self.assertEqual(model(x), x * 2)
-
-    def test_aot_compile_module_does_not_warn_again_when_the_serve_moves(self):
-        # The served index is in every warning but not in the key: the remedy is
-        # the raiser whichever result answered, so a defect whose serve moves is
-        # reported once. [0] raises in both passes, [1] matches in the scan; with
-        # [1] refusing afterwards the same defect is served by [2] and is silent.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        stubs = (RaisingTree("unhappy"), Accepts(), Accepts())
-        model = self._model_with_stub_trees(*stubs)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("dispatch served [1]", logs.output[0])
-        second = model.forward.compiled_results[1]._live_guard_manager()
-        with patch.object(second, "check", return_value=False):
-            with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-                self.assertEqual(model(x), x * 2)
-
-    def test_aot_compile_module_warning_not_spent_by_an_interrupt_from_str(self):
-        # _quoted catches Exception as the handlers do, so an interrupt out of the
-        # recorded exception's __str__ leaves the warning call and discards the
-        # graph whose guards passed. A key added before that call would spend the
-        # one-shot on a warning the log never saw, so the defect is reported on
-        # the next call instead: __str__ raises the interrupt once, and the call
-        # after it warns. Boom, not RuntimeError, so an interrupt read as an
-        # answer would fail assertRaises rather than the pin below.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        interrupt = KeyboardInterrupt("interrupt from __str__")
-
-        class Boom(RuntimeError):
-            printed = 0
-
-            def __str__(self):
-                Boom.printed += 1
-                if Boom.printed == 1:
-                    raise interrupt
-                return "boom from __str__"
-
-        class RaisesBoom:
-            def check(self, f_locals):
-                raise Boom
-
-        model = self._model_with_stub_trees(RaisesBoom(), Accepts())
-        with self.assertRaises(KeyboardInterrupt) as ctx:
-            model(x)
-        self.assertIs(ctx.exception, interrupt)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        raised = "[0]'s guard check raised Boom: boom from __str__"
-        self.assertIn(raised, logs.output[0])
-        self.assertIn("dispatch served [1]", logs.output[0])
-
-    def test_aot_compile_module_warning_survives_a_serve_that_does_not_warn(self):
-        # The three call sites gate _warn_swallowed on `if raised:`, and that
-        # gate is what makes a list changed and changed back keep the old keys
-        # in force: a serve with nothing on record never reaches the reset, so
-        # it cannot install a fresh set over another results list. The
-        # intermediate list rejects at [0] so its serve goes through the scan
-        # site, the one the first call warned from; a lone Accepts() would be
-        # served by the inline first-result path, which calls nothing here.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        model = self._model_with_stub_trees(RaisingTree("unhappy"), Accepts())
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("dispatch served [1]", logs.output[0])
-        warned_about = tuple(model.forward.compiled_results)
-        healthy = self._model_with_stub_trees(Rejects(), Accepts())
-        model.forward.compiled_results[:] = healthy.forward.compiled_results
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            self.assertEqual(model(x), x * 2)
-        model.forward.compiled_results[:] = warned_about
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            self.assertEqual(model(x), x * 2)
-
-    def test_aot_compile_module_warning_is_not_spent_while_the_logger_drops_it(self):
-        # The one-shot is spent only by a warning the logger would emit: a serve
-        # while the logger's level is above WARNING records nothing, so the
-        # defect surfaces once the level comes down. assertNoLogs sets the
-        # logger's level to the one given for its block.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3, 3)
-        model = self._model_with_stub_trees(RaisingTree("unhappy"), Accepts())
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="ERROR"):
-            self.assertEqual(model(x), x * 2)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            self.assertEqual(model(x), x * 2)
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("[0]'s guard check raised RuntimeError: unhappy", logs.output[0])
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            self.assertEqual(model(x), x * 2)
 
     def test_aot_compile_module_system_exit_out_of_a_later_tree_propagates(self):
         # accepts() catches Exception, so a SystemExit out of a later tree leaves
@@ -6115,37 +3175,6 @@ from user code:
         self.assertIn("[0]'s guard check raised RuntimeError: zero is unhappy", warned)
         self.assertIn("dispatch served [1]", warned)
 
-    def test_aot_compile_module_ordinary_dispatch_warns_about_nothing(self):
-        # The swallowed-raise warning is about a raise, so an ordinary dispatch
-        # that walks past a non-matching input to a matching one is silent.
-        # Both graphs compute x * 2, so the check counts are what say the walk
-        # happened: [0]'s real tree rejected a float32 call its float64 capture
-        # does not fit, and [1]'s accepted it.
-        self._hide_leaked_dynamo_globals()
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile(
-            [
-                ModelInput(
-                    args=(torch.randn(3, 3, dtype=torch.float64),),
-                    kwargs={},
-                    contexts=[],
-                ),
-                ModelInput(args=(torch.randn(3, 3),), kwargs={}, contexts=[]),
-            ]
-        )
-        results = model.forward.compiled_results
-        first, later = (result._artifacts.guard_manager for result in results)
-        x = torch.randn(3, 3)
-        with (
-            patch.object(first, "check", wraps=first.check) as first_check,
-            patch.object(later, "check", wraps=later.check) as later_check,
-            self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"),
-        ):
-            served = model(x)
-        self.assertEqual(served, x * 2)
-        self.assertEqual(first_check.call_count, 1)
-        self.assertEqual(later_check.call_count, 1)
-
     def test_aot_compile_module_scope_resolves_through_forward_hook(self):
         # A registered forward hook makes get_traced_fn(model) return
         # Module._wrapped_call_impl, whose globals are torch/nn/modules/module.py.
@@ -6182,12 +3211,7 @@ from user code:
 
         self._hide_leaked_dynamo_globals()
         mod = HermeticModule()
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(mod, keep_global_guards)
         x = torch.randn(3, 3)
         captured = mod(x)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
@@ -6204,12 +3228,7 @@ from user code:
             AOT_HERMETIC_WEIGHT = saved * 2
             live = HermeticModule()(x)
             self.assertNotEqual(captured.tolist(), live.tolist())
-            reloaded = torch.compile(
-                HermeticModule(),
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
-            )
+            reloaded = compile_with_guard_filter(HermeticModule(), keep_global_guards)
             reloaded._load_aot_compiled_module(data)
             self.assertEqual(reloaded(x), live)
             # The scope is re-read before every call, not once at load, so a
@@ -6242,12 +3261,7 @@ from user code:
         from torch._dynamo.source import get_global_source_name
 
         self._hide_leaked_dynamo_globals()
-        model = torch.compile(
-            GlobalRebindModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(GlobalRebindModule(), keep_global_guards)
         model._aot_compile(
             [ModelInput(args=(torch.randn(4, 8),), kwargs={}, contexts=[])]
         )
@@ -6267,539 +3281,10 @@ from user code:
         torch._dynamo.reset()
         self._check_module_global_guard_dispatch(GlobalRebindModule, _set_pool_mode)
 
-    @parametrize(
-        "hooks",
-        sorted(_HOOK_REGISTRARS),
-        name_fn=lambda hooks: hooks.replace(" ", "_").replace("-", "_"),
-    )
-    def test_aot_compile_module_warns_on_dropped_hooks(self, hooks):
-        # Every per-instance dict _call_impl dispatches on, warned on both
-        # paths: the capture traces model.forward and the load calls the
-        # artifact, so neither runs a hook the loading process registered.
-        def make_mod():
-            mod = ScaleModule()
-            _HOOK_REGISTRARS[hooks](mod)
-            return mod
-
-        def naming_the_hooks(logs):
-            return [
-                line
-                for line in logs.output
-                if f"{hooks} registered" in line and "do NOT run" in line
-            ]
-
-        model = torch.compile(make_mod(), fullgraph=True, backend="eager")
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            model._aot_compile(
-                [ModelInput(args=(torch.randn(3),), kwargs={}, contexts=[])]
-            )
-        self.assertEqual(len(naming_the_hooks(logs)), 1, "\n".join(logs.output))
-        # Both kinds have a capture to redirect to, but the backward one is
-        # conditional: it needs compiled autograd enabled around that trace, and
-        # its artifact cannot be reloaded, so its warning has to say both.
-        redirect = "AOT compile torch.compile(model).forward"
-        self.assertIn(redirect, naming_the_hooks(logs)[0])
-        conditional = "compiled autograd enabled around the capture"
-        if hooks.startswith("backward"):
-            self.assertIn(conditional, naming_the_hooks(logs)[0])
-        else:
-            self.assertNotIn(conditional, naming_the_hooks(logs)[0])
-        # Following the redirect means calling a function, not a module, so both
-        # wordings have to say what its first argument is: a module carrying only
-        # a backward hook gets this warning and no other, and without the clause
-        # a caller who did as it says fails the recorded len(L['args']) == 1
-        # guard on the first call.
-        self.assertIn(
-            "with the module as its first argument", naming_the_hooks(logs)[0]
-        )
-
-        data = model._save_aot_compiled_module()
-        torch._dynamo.reset()
-        reloaded = torch.compile(make_mod(), fullgraph=True, backend="eager")
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            reloaded._load_aot_compiled_module(data)
-        self.assertEqual(len(naming_the_hooks(logs)), 1, "\n".join(logs.output))
-
-    def test_aot_compile_module_warns_one_record_per_group(self):
-        # One record per group rather than per dict, and all three wordings at
-        # once: a module carrying both forward kinds, both backward kinds and a
-        # real __call__ override gets three records, each naming every kind in
-        # its group. Nothing else pins either join, and the parametrization above
-        # registers one kind at a time by construction.
-        mod = CustomCallModule()
-        for register in _HOOK_REGISTRARS.values():
-            register(mod)
-        x = torch.ones(3)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            torch.compile(mod, fullgraph=True, backend="eager")._aot_compile(
-                [ModelInput(args=(x,), kwargs={}, contexts=[])]
-            )
-        self.assertEqual(len(logs.output), 3, "\n".join(logs.output))
-        joined = "\n".join(logs.output)
-        self.assertIn("has forward pre-hooks, forward hooks registered", joined)
-        self.assertIn("has backward pre-hooks, backward hooks registered", joined)
-        self.assertIn("overrides __call__", joined)
-
-    def test_aot_compile_module_after_load_hook_is_silently_dropped(self):
-        # The residue of the warning above: a hook registered after the load is
-        # dropped with no warning at all, and this pins what that silence costs
-        # -- a wrong answer rather than an error.
-        self._hide_leaked_dynamo_globals()
-        x = torch.randn(3)
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
-        data = model._save_aot_compiled_module()
-
-        torch._dynamo.reset()
-        mod = ScaleModule()
-        reloaded = torch.compile(mod, fullgraph=True, backend="eager")
-        reloaded._load_aot_compiled_module(data)
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            mod.register_forward_hook(lambda m, i, o: o * 100)
-            served = reloaded(x)
-        self.assertEqual(served, ScaleModule()(x))
-        # The very module the artifact holds now answers differently in eager.
-        self.assertNotEqual(served.tolist(), mod(x).tolist())
-
-    def test_aot_compile_module_hook_warning_fires_once(self):
-        # Dropped hooks are a property of the model, not of a ModelInput, so the
-        # paragraph must not repeat once per compiled result:
-        # _warn_dropped_module_dispatch runs ahead of the per-ModelInput loop on
-        # the capture path and once per deserialize on the load path. The
-        # parametrized test_aot_compile_module_warns_on_dropped_hooks above
-        # asserts one record per path with a single ModelInput, which cannot tell
-        # once per model from once per ModelInput, so this one captures two and
-        # asserts the compiled-result count beside the count of warnings.
-        self._hide_leaked_dynamo_globals()
-
-        def make_mod():
-            mod = ScaleModule()
-            mod.register_forward_hook(lambda m, i, o: o * 100)
-            return mod
-
-        def hook_warnings(logs):
-            hooked = "forward hooks registered"
-            return [r for r in logs.records if hooked in r.getMessage()]
-
-        inputs = [
-            ModelInput(args=(torch.randn(n),), kwargs={}, contexts=[]) for n in (3, 4)
-        ]
-        model = torch.compile(make_mod(), fullgraph=True, backend="eager")
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            model._aot_compile(inputs)
-        self.assertEqual(len(model.forward.compiled_results), 2)
-        self.assertEqual(len(hook_warnings(logs)), 1, logs.output)
-
-        data = model._save_aot_compiled_module()
-        torch._dynamo.reset()
-        reloaded = torch.compile(make_mod(), fullgraph=True, backend="eager")
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            reloaded._load_aot_compiled_module(data)
-        self.assertEqual(len(reloaded.forward.compiled_results), 2)
-        self.assertEqual(len(hook_warnings(logs)), 1, logs.output)
-
-    def test_aot_compile_module_warns_on_custom_call(self):
-        # The other thing tracing model.forward skips. No hook dict records it,
-        # so it needs a warning of its own: eager dispatches through
-        # type(model).__call__, the compiled forward does not. Warned on both
-        # paths, like a dropped hook, since the load has its own module to check.
-        def overriding(logs):
-            return [line for line in logs.output if "overrides __call__" in line]
-
-        mod = CustomCallModule()
-        x = torch.ones(3)
-        eager = mod(x)
-        model = torch.compile(mod, fullgraph=True, backend="eager")
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
-        self.assertEqual(len(overriding(logs)), 1, "\n".join(logs.output))
-        # The redirect's clause, pinned for this third wording too; the two hook
-        # wordings have it asserted in the dropped-hook warning test above.
-        self.assertIn("with the module as its first argument", overriding(logs)[0])
-        self.assertNotEqual(eager.tolist(), model(x).tolist())
-
-        data = model._save_aot_compiled_module()
-        torch._dynamo.reset()
-        reloaded = torch.compile(CustomCallModule(), fullgraph=True, backend="eager")
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            reloaded._load_aot_compiled_module(data)
-        self.assertEqual(len(overriding(logs)), 1, "\n".join(logs.output))
-
-    def test_aot_compile_module_instance_call_is_not_warned_about(self):
-        # An instance attribute named __call__ is not an override: CPython
-        # resolves a special method on the type, so eager ignores it and the
-        # artifact matches. An instance-first probe would warn that the result
-        # may differ from eager -- on every load as well as the capture -- and
-        # send the caller to a redirect that runs the attribute:
-        # OptimizedModule._initialize reads self._orig_mod.__call__ off the
-        # INSTANCE, so torch.compile(model).forward wraps what the instance dict
-        # holds rather than _wrapped_call_impl.
-        mod = ScaleModule()
-        mod.__call__ = lambda *args, **kwargs: torch.zeros(3)
-        x = torch.ones(3)
-        self.assertEqual(mod(x), x * 2)
-        model = torch.compile(mod, fullgraph=True, backend="eager")
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
-        self.assertEqual(model(x), x * 2)
-
-        data = model._save_aot_compiled_module()
-        torch._dynamo.reset()
-        loading = ScaleModule()
-        loading.__call__ = lambda *args, **kwargs: torch.zeros(3)
-        reloaded = torch.compile(loading, fullgraph=True, backend="eager")
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            reloaded._load_aot_compiled_module(data)
-        self.assertEqual(reloaded(x), x * 2)
-
-    def test_aot_compile_module_fx_call_wrapper_is_not_warned_about(self):
-        # fx.GraphModule reinstalls a wrapper as its per-instance class's
-        # __call__ on every recompile, and recompile always runs from __init__,
-        # so a bare type lookup calls every GraphModule an override -- including
-        # ExportedProgram.module(), a plausible input here. That wrapper only
-        # prettifies tracebacks and delegates to nn.Module.__call__, so eager
-        # runs the hooks and the artifact matches; warning would send the caller
-        # after a non-problem. A subclass that really does define __call__ is
-        # still an override, and the delegation is what finds it there.
-        x = torch.ones(3)
-        gm = torch.fx.symbolic_trace(ScaleModule())
-        self.assertIsNot(type(gm).__call__, torch.nn.Module.__call__)
-        model = torch.compile(gm, fullgraph=True, backend="eager")
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
-        self.assertEqual(model(x), x * 2)
-        data = model._save_aot_compiled_module()
-        torch._dynamo.reset()
-        reloaded = torch.compile(
-            torch.fx.symbolic_trace(ScaleModule()), fullgraph=True, backend="eager"
-        )
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            reloaded._load_aot_compiled_module(data)
-        self.assertEqual(reloaded(x), x * 2)
-
-        class OverridingGraphModule(torch.fx.GraphModule):
-            def __call__(self, arg):
-                return arg * 3
-
-        overriding = OverridingGraphModule(ScaleModule(), gm.graph)
-        self.assertEqual(overriding(x), x * 3)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            torch.compile(overriding, fullgraph=True, backend="eager")._aot_compile(
-                [ModelInput(args=(x,), kwargs={}, contexts=[])]
-            )
-        overriding_records = [ln for ln in logs.output if "overrides __call__" in ln]
-        self.assertEqual(len(overriding_records), 1, "\n".join(logs.output))
-
-        # A traced module whose __class__ was swapped afterwards, the pattern
-        # parametrize, fully_shard and replicate all use: type(model) is then a
-        # fresh subclass of the class FX wrapped, whose vars still hold that
-        # wrapper, so a probe keyed on type(model) alone calls it an override --
-        # for a module whose eager call is nn.Module's and whose artifact
-        # matches, asserted below.
-        swapped = torch.fx.symbolic_trace(torch.nn.Linear(3, 3))
-        torch.nn.utils.parametrize.register_parametrization(
-            swapped, "weight", torch.nn.Identity()
-        )
-        self.assertIsNot(type(swapped), type(swapped)._wrapped_call.cls)
-        self.assertTrue(issubclass(type(swapped), type(swapped)._wrapped_call.cls))
-        self.assertNotIn("_wrapped_call", vars(type(swapped)))
-        wide = torch.ones(2, 3)
-        eager = swapped(wide)
-        compiled = torch.compile(swapped, fullgraph=True, backend="eager")
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            compiled._aot_compile([ModelInput(args=(wide,), kwargs={}, contexts=[])])
-        self.assertEqual(compiled(wide), eager)
-        # That capture itself installed a second wrapper, on the fresh subclass
-        # this time: serializing the guards pickles the GraphModule, whose
-        # __reduce__ recompiles it onto type(self), and recompile reads
-        # vars(cls), which does not see the inherited _wrapped_call, so the
-        # subclass gets a _WrappedCall of its own, keyed on itself with no
-        # cls_call. Two classes on the MRO now carry one, so skipping a single
-        # class identity leaves the other to be called an override. Neither is
-        # one, and the artifact still answers Linear's forward, so every later
-        # probe in this process -- a load, or this second capture -- has to stay
-        # silent too. (FX's own lookup has the same shape and recurses in eager
-        # on this module, so its eager answer is not something to compare the
-        # artifact against.)
-        for c in type(swapped).__mro__[:2]:
-            self.assertIn("__call__", vars(c))
-            self.assertIs(vars(c)["_wrapped_call"].cls, c)
-            self.assertIsNone(vars(c)["_wrapped_call"].cls_call)
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            compiled._aot_compile([ModelInput(args=(wide,), kwargs={}, contexts=[])])
-        self.assertEqual(compiled(wide), eager)
-
-        # The mirror case: a __call__ assigned onto the per-instance class
-        # afterwards sits exactly where the wrapper did, so a probe that skipped
-        # that class would drop a real override. Eager runs it, the artifact does
-        # not, and it warns.
-        assigned = torch.fx.symbolic_trace(ScaleModule())
-        type(assigned).__call__ = lambda self, arg: arg * 3
-        self.assertEqual(assigned(x), x * 3)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            torch.compile(assigned, fullgraph=True, backend="eager")._aot_compile(
-                [ModelInput(args=(x,), kwargs={}, contexts=[])]
-            )
-        overriding_records = [ln for ln in logs.output if "overrides __call__" in ln]
-        self.assertEqual(len(overriding_records), 1, "\n".join(logs.output))
-
-        # And a wrapper whose cls_call was set no longer delegates to
-        # nn.Module.__call__, so it is an override however it is identified:
-        # dynamo_graph_capture_for_export hooks a hooked root's wrapper that way.
-        # Probed directly, since its forward graph-breaks on the bytecode
-        # flattener before a capture could reach the warning.
-        from torch._dynamo.functional_export import dynamo_graph_capture_for_export
-
-        hooked = ScaleModule()
-        hooked.register_forward_hook(lambda m, i, o: o + 1)
-        exported = dynamo_graph_capture_for_export(hooked)(x)
-        self.assertIsNotNone(type(exported)._wrapped_call.cls_call)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            _warn_dropped_module_dispatch(exported)
-        overriding_records = [ln for ln in logs.output if "overrides __call__" in ln]
-        self.assertEqual(len(overriding_records), 1, "\n".join(logs.output))
-        # And still one when that wrapper sits behind a class owning neither
-        # attribute, the __class__ swap again: the walk passes the fresh
-        # subclass and reaches the wrapper, and cls_call keeps it an override.
-        exported.__class__ = type("Swapped", (type(exported),), {})
-        self.assertNotIn("__call__", vars(type(exported)))
-        self.assertNotIn("_wrapped_call", vars(type(exported)))
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            _warn_dropped_module_dispatch(exported)
-        overriding_records = [ln for ln in logs.output if "overrides __call__" in ln]
-        self.assertEqual(len(overriding_records), 1, "\n".join(logs.output))
-
-        # _LazyGraphModule defers the recompile that installs the wrapper to the
-        # first call or code access, so until then no class on its MRO owns a
-        # __call__ and the probe is silent for want of a wrapper; forced, it is
-        # the ordinary skipped shape.
-        from torch.fx._lazy_graph_module import _LazyGraphModule
-
-        lazy = _LazyGraphModule(ScaleModule(), gm.graph)
-        self.assertTrue(lazy._needs_recompile())
-        owning = [c for c in type(lazy).__mro__ if "__call__" in vars(c)]
-        self.assertEqual(owning, [torch.nn.Module])
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            _warn_dropped_module_dispatch(lazy)
-        self.assertEqual(lazy(x), x * 2)
-        self.assertFalse(lazy._needs_recompile())
-        self.assertIn("__call__", vars(type(lazy)))
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            _warn_dropped_module_dispatch(lazy)
-
-    @parametrize(
-        "hooks",
-        sorted(_HOOK_REGISTRARS),
-        name_fn=lambda hooks: hooks.replace(" ", "_").replace("-", "_"),
-    )
-    def test_aot_compile_module_dropped_hook_advice(self, hooks):
-        # The escape hatch the warning prints, exercised rather than only spelled:
-        # AOT compiling torch.compile(model).forward traces _wrapped_call_impl,
-        # so a forward hook survives there and the artifact reproduces eager. The
-        # same capture keeps a module-level backward hook only with compiled
-        # autograd enabled around it, and that artifact cannot be reloaded, which
-        # is the pair of conditions its warning states.
-        mod = ScaleModule()
-        _HOOK_REGISTRARS[hooks](mod)
-        x = torch.ones(3, requires_grad=True)
-        redirected = torch.compile(mod, fullgraph=True, backend="eager").forward
-        if hooks.startswith("backward"):
-
-            def grad_of(fn):
-                t = torch.ones(3, requires_grad=True)
-                fn(t).sum().backward()
-                return t.grad
-
-            with self.assertRaisesRegex(Unsupported, "Module-level backwards hooks"):
-                redirected.aot_compile(((x,), {}))
-            # The config flag the graph break's own hint names does not reach
-            # here: aot_compile never enters the context that reads it, so only
-            # the context manager lifts the refusal.
-            with torch._dynamo.config.patch(compiled_autograd=True):
-                with self.assertRaisesRegex(
-                    Unsupported, "Module-level backwards hooks"
-                ):
-                    redirected.aot_compile(((x,), {}))
-            enable = torch._dynamo.compiled_autograd._enable
-            with enable(torch.compile(backend="eager")):
-                artifact = redirected.aot_compile(((x,), {}))
-            self.assertNotEqual(grad_of(mod).tolist(), grad_of(ScaleModule()).tolist())
-            self.assertEqual(grad_of(lambda t: artifact(mod, t)), grad_of(mod))
-            # What the warning's second half is about: the artifact saves, and
-            # the reload raises rather than dropping the hook silently.
-            artifact.save_compiled_function(self.path())
-            with open(self.path(), "rb") as f:
-                with self.assertRaisesRegex(AttributeError, "_in_graph_bw_hooks"):
-                    torch.compiler.load_compiled_function(f)
-            return
-        eager = mod(x)
-        self.assertNotEqual(eager.tolist(), ScaleModule()(x).tolist())
-        self.assertEqual(redirected.aot_compile(((x,), {}))(mod, x), eager)
-
-    def test_aot_compile_module_lazy_hook_advice_says_to_wrap_again(self):
-        # LazyModuleMixin registers its initializer as a forward pre-hook, so
-        # every uninitialized lazy module trips the dropped-hook warning -- which
-        # is right, a load onto one really would not materialize its parameters.
-        # The redirect it prints is what does not apply: _initialize pins the
-        # wrapper's forward to _call_lazy_check, which carries no aot_compile,
-        # and the pin outlives the initializer, so materializing in place does
-        # not open it and the wording has to send the caller back to torch.compile.
-        from torch._dynamo.eval_frame import OptimizedModule
-
-        lazy = torch.nn.LazyLinear(8)
-        self.assertTrue(lazy._forward_pre_hooks)
-        wrapper = torch.compile(lazy, fullgraph=True, backend="eager")
-        self.assertIs(wrapper.forward.__func__, OptimizedModule._call_lazy_check)
-        self.assertFalse(hasattr(wrapper.forward, "aot_compile"))
-        lazy(torch.ones(4, 4))
-        self.assertFalse(lazy._forward_pre_hooks)
-        self.assertIs(wrapper.forward.__func__, OptimizedModule._call_lazy_check)
-        self.assertFalse(hasattr(wrapper.forward, "aot_compile"))
-        # Wrapping the materialized module again is what opens the redirect.
-        again = torch.compile(lazy, fullgraph=True, backend="eager")
-        self.assertTrue(hasattr(again.forward, "aot_compile"))
-
-        # Reachable with no lazy capture anywhere: the load inspects the LOADING
-        # process's module, so a donor artifact from any module gets the advice.
-        x = torch.ones(3)
-        donor = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        donor._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
-        data = donor._save_aot_compiled_module()
-        torch._dynamo.reset()
-        loading = torch.compile(torch.nn.LazyLinear(8), fullgraph=True, backend="eager")
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            loading._load_aot_compiled_module(data)
-        hooked = [ln for ln in logs.output if "forward pre-hooks registered" in ln]
-        self.assertEqual(len(hooked), 1, "\n".join(logs.output))
-        self.assertIn("carries a lazy initializer", hooked[0])
-        self.assertIn("then wrap it again", hooked[0])
-
-    def test_aot_compile_module_redirect_arg_clause_is_conditional(self):
-        # The redirect's artifact takes the module as its first argument only on
-        # the branch _initialize takes for a user module, which wraps __call__ so
-        # get_traced_fn unwraps to _wrapped_call_impl(self, *args, **kwargs).
-        # Under config.wrap_top_frame -- and for a model.forward dynamo skips --
-        # it wraps the module instead, and wrap_inline's inner closes over it, so
-        # that artifact takes only the forward arguments and the flat clause
-        # would be one argument too many.
-        from torch._dynamo.eval_frame import OptimizedModule
-
-        x = torch.ones(3)
-        mod = ScaleModule()
-        with torch._dynamo.config.patch(wrap_top_frame=True):
-            artifact = torch.compile(
-                mod, fullgraph=True, backend="eager"
-            ).forward.aot_compile(((x,), {}))
-        self.assertEqual(artifact(x), x * 2)
-        with self.assertRaisesRegex(RuntimeError, "GuardManager check failed"):
-            artifact(mod, x)
-        # Which of the two a caller gets is decided by the FILE forward is
-        # DEFINED in, so the clause names that rather than stock torch.nn
-        # classes: a subclass that inherits forward is skipped just as a Linear
-        # is, and one that overrides it is not.
-        self.assertTrue(OptimizedModule._forward_has_skip_rule(torch.nn.Linear(3, 3)))
-
-        class OverridingLinear(torch.nn.Linear):
-            def forward(self, arg):
-                return super().forward(arg) * 3
-
-        self.assertTrue(OptimizedModule._forward_has_skip_rule(InheritingLinear(3, 3)))
-        self.assertFalse(OptimizedModule._forward_has_skip_rule(OverridingLinear(3, 3)))
-        # Nor does the clause name a list, since none spells the rule: check_file
-        # consults LEGACY_MOD_INLINELIST before MOD_SKIPLIST, so QuantStub's
-        # forward is inlined although it lives under the skipped torch/ao/.
-        from torch.ao.quantization import QuantStub
-
-        self.assertFalse(OptimizedModule._forward_has_skip_rule(QuantStub()))
-        # And the artifact follows the predicate: the inheriting subclass's takes
-        # only the forward arguments and refuses the module-first call.
-        inheriting = InheritingLinear(3, 3)
-        artifact = torch.compile(
-            inheriting, fullgraph=True, backend="eager"
-        ).forward.aot_compile(((x,), {}))
-        self.assertEqual(artifact(x), inheriting(x))
-        with self.assertRaisesRegex(RuntimeError, "GuardManager check failed"):
-            artifact(inheriting, x)
-        # So the clause all three warnings print is qualified rather than flat.
-        torch._dynamo.reset()
-        hooked = ScaleModule()
-        hooked.register_forward_hook(lambda m, i, o: o)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            torch.compile(hooked, fullgraph=True, backend="eager")._aot_compile(
-                [ModelInput(args=(x,), kwargs={}, contexts=[])]
-            )
-        naming = [ln for ln in logs.output if "forward hooks registered" in ln]
-        self.assertEqual(len(naming), 1, "\n".join(logs.output))
-        self.assertIn("takes only the forward arguments", naming[0])
-        self.assertIn("OptimizedModule._forward_has_skip_rule(model)", naming[0])
-        self.assertNotIn("MOD_SKIPLIST", naming[0])
-
-    def test_aot_compile_module_global_hooks_are_not_warned_about(self):
-        # The four _global_* dicts are deliberately outside the warning's list:
-        # an artifact served through OptimizedModule runs them on the wrapper's
-        # own _call_impl, so naming them would be a false positive on the only
-        # module load path in tree.
-        fired = []
-        handle = torch.nn.modules.module.register_module_forward_hook(
-            lambda mod, args, out: fired.append(type(mod).__name__)
-        )
-        self.addCleanup(handle.remove)
-        x = torch.ones(3)
-        model = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
-        data = model._save_aot_compiled_module()
-        torch._dynamo.reset()
-        reloaded = torch.compile(ScaleModule(), fullgraph=True, backend="eager")
-        with self.assertNoLogs("torch._dynamo.aot_compile", level="WARNING"):
-            reloaded._load_aot_compiled_module(data)
-        fired.clear()
-        self.assertEqual(reloaded(x), x * 2)
-        self.assertEqual(fired, ["OptimizedModule"])
-
-    def test_aot_compile_module_capture_warns_about_the_traced_module(self):
-        # aot_compile_module's caller in eval_frame passes _orig_mod, but a direct
-        # caller may pass the wrapper, so the unwrap happens here rather than only
-        # for the warning: tracing an OptimizedModule.forward reaches eval_frame's
-        # compile_wrapper and dies on set_eval_frame, and the wrapper would also be
-        # stored as the self the recorded type-id guard is checked against, so a
-        # call would match nothing. Asserting the artifact answers covers both.
-        # Warning about the wrapper rather than the module it wraps would report a
-        # __call__ override nobody wrote and stay silent about the dropped hooks.
-        from torch._dynamo.eval_frame import innermost_backend
-        from torch._dynamo.hooks import Hooks
-
-        self._hide_leaked_dynamo_globals()
-        mod = ScaleModule()
-        mod.register_forward_hook(lambda m, i, o: o * 100)
-        wrapper = torch.compile(mod, fullgraph=True, backend="eager")
-        x = torch.randn(3)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            compiled = torch._dynamo.aot_compile.aot_compile_module(
-                wrapper,
-                [ModelInput(args=(x,), kwargs={}, contexts=[])],
-                Hooks(),
-                innermost_backend(wrapper.dynamo_ctx.callback),
-            )
-        # Every record, not just a filtered one: warning about the wrapper emits
-        # exactly one too, and this is the only assertion that the capture is
-        # otherwise quiet. assertEqual drops a non-str msg, so join them.
-        self.assertEqual(len(logs.output), 1, "\n".join(logs.output))
-        self.assertIn("ScaleModule has forward hooks registered", logs.output[0])
-        self.assertIs(compiled.model, mod)
-        # What got traced is ScaleModule.forward, so the artifact answers -- and it
-        # answers without the hook, which eager still runs.
-        self.assertEqual(compiled(x), x * 2)
-        self.assertEqual(mod(x), x * 200)
-
     def _two_input_global_guard_artifact(self, x):
         # A module artifact with a kept global guard and one compiled graph per
         # pooling mode, saved and reset so a load has to resolve a scope.
-        model = torch.compile(
-            GlobalConfigModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(GlobalConfigModule(), keep_global_guards)
         model._aot_compile(
             [
                 ModelInput(args=(x,), kwargs={}, contexts=[_set_pooling(mode)])
@@ -6962,12 +3447,7 @@ from user code:
         # an alias and at nothing else, so warning here would predict a no-match
         # report for an artifact that loads and answers.
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -7024,16 +3504,10 @@ from user code:
         # lifted", was false for this shape, which lifts none at all.
         self.assertNotIn("holds only the globals", message)
 
-        fn = torch.compile(
-            global_config_fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        fn = compile_with_guard_filter(
+            global_config_fn, keep_global_guards
         ).aot_compile(((x,), {}))
-        fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.save_and_load(fn)
         self.assertIs(loaded._guard_scope, _GuardScope.RECONSTRUCTED)
         with self.assertRaises(RuntimeError) as ctx:
             loaded(x)
@@ -7069,12 +3543,7 @@ from user code:
         # alias, so the load really does write a name into whichever scope it
         # resolved.
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -7178,12 +3647,7 @@ from user code:
 
         x = torch.randn(3)
         keep_tensors = torch.compiler.keep_tensor_guards_unsafe
-        model = torch.compile(
-            TwoGlobalsModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_tensors},
-        )
+        model = compile_with_guard_filter(TwoGlobalsModule(), keep_tensors)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -7193,12 +3657,7 @@ from user code:
         # substituting the whole live namespace would silently change the output.
         EPS = torch.tensor(2.0)
         AOT_UNGUARDED_PARAM = torch.nn.Parameter(torch.ones(3, dtype=torch.float64))
-        reloaded = torch.compile(
-            TwoGlobalsModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_tensors},
-        )
+        reloaded = compile_with_guard_filter(TwoGlobalsModule(), keep_tensors)
         reloaded._load_aot_compiled_module(data)
         actual = reloaded(x)
         self.assertEqual(actual.dtype, torch.float32)
@@ -7216,12 +3675,7 @@ from user code:
 
         self.addCleanup(globals().__setitem__, "EPS", EPS)
         x = torch.randn(4, 8)
-        model = torch.compile(
-            UnnamedScopeModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(UnnamedScopeModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         (captured,) = model.forward.compiled_results
         output_graph = load_guards_state(captured._artifacts.guards_state).output_graph
@@ -7277,12 +3731,7 @@ from user code:
         # artifact fails with KeyError on G['___unnamed_scope_...'] at its first
         # call after that collection.
         x = torch.randn(4, 8)
-        model = torch.compile(
-            UnnamedScopeModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(UnnamedScopeModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         (captured,) = model.forward.compiled_results
         output_graph = load_guards_state(captured._artifacts.guards_state).output_graph
@@ -7322,12 +3771,7 @@ from user code:
 
         x = torch.randn(3)
         keep_tensors = torch.compiler.keep_tensor_guards_unsafe
-        model = torch.compile(
-            NestedGlobalModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_tensors},
-        )
+        model = compile_with_guard_filter(NestedGlobalModule(), keep_tensors)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         (captured,) = model.forward.compiled_results
         output_graph = load_guards_state(captured._artifacts.guards_state).output_graph
@@ -7350,12 +3794,7 @@ from user code:
             "a": torch.randn(3),
             "b": torch.nn.Parameter(torch.ones(3, dtype=torch.float64)),
         }
-        reloaded = torch.compile(
-            NestedGlobalModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_tensors},
-        )
+        reloaded = compile_with_guard_filter(NestedGlobalModule(), keep_tensors)
         reloaded._load_aot_compiled_module(data)
         (result,) = reloaded.forward.compiled_results
         self.assertIs(result._guard_scope, _GuardScope.SUPPLIED)
@@ -8037,12 +4476,7 @@ from user code:
         self.assertIn(f"rebuilt because {reason}, or pass", message)
 
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -8149,11 +4583,8 @@ from user code:
                 return torch.relu(x) + 1
 
         x = torch.randn(4)
-        model = torch.compile(
-            torch.fx.symbolic_trace(Tiny()),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        model = compile_with_guard_filter(
+            torch.fx.symbolic_trace(Tiny()), keep_global_guards
         )
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
@@ -8222,12 +4653,7 @@ from user code:
         # module itself, which the hop reaches as an nn.Module. ParentWithChildModule
         # roots a kept guard at an __import_* alias, which a resolution would seed.
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -8482,12 +4908,7 @@ from user code:
         # guard at an __import_* alias, which makes the seeding observable: the
         # alias has to land in the supplied dict and nowhere else.
         x = torch.randn(4, 4)
-        model = torch.compile(
-            ParentWithChildModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(ParentWithChildModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -8530,12 +4951,7 @@ from user code:
 
         x = torch.ones(3)
         skip_guards = torch.compiler.skip_all_guards_unsafe
-        model = torch.compile(
-            ParentWithOrigMod(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": skip_guards},
-        )
+        model = compile_with_guard_filter(ParentWithOrigMod(), skip_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
@@ -8564,18 +4980,14 @@ from user code:
         # builtins-dict key.
         self._hide_leaked_dynamo_globals()
         with _set_pool_mode("sum"):
-            compiled_fn = torch.compile(
-                global_rebind_fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
+            compiled_fn = compile_with_guard_filter(
+                global_rebind_fn, keep_global_guards
             ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
         torch._dynamo.reset()
         with _set_pool_mode("sum"):
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f, f_globals=globals())
+            loaded = self.load_saved(f_globals=globals())
             self.assertEqual(loaded(x), expected["sum"])
         with _set_pool_mode("mean"):
             with self.assertRaisesRegex(RuntimeError, "AOT_POOL_MODE"):
@@ -8595,18 +5007,14 @@ from user code:
 
         x = torch.randn(3, 4)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
         scope = {"EPS": EPS.clone()}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded(x), x * EPS)
 
         param = torch.nn.Parameter(EPS.clone(), requires_grad=False)
@@ -8639,14 +5047,12 @@ from user code:
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
-        with open(self.path(), "rb") as f:
-            omitted = torch.compiler.load_compiled_function(f, f_globals={})
+        omitted = self.load_saved(f_globals={})
         self.assertEqual(omitted(x), x * EPS)
 
         live = torch.tensor(2.0)
         scope = {"EPS": live}
-        with open(self.path(), "rb") as f:
-            bound = torch.compiler.load_compiled_function(f, f_globals=scope)
+        bound = self.load_saved(f_globals=scope)
         self.assertEqual(bound._live_global_names, ())
         self.assertEqual(bound(x), x * live)
         scope["EPS"] = torch.tensor(3.0)
@@ -8666,22 +5072,17 @@ from user code:
 
         x = torch.randn(3, 4)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
-        with open(self.path(), "rb") as f:
-            omitted = torch.compiler.load_compiled_function(f)
+        omitted = self.load_saved()
         self.assertEqual(omitted(x), x * EPS)
 
         scope: dict[str, object] = {}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         with self.assertRaisesRegex(RuntimeError, r"KeyError on G\['EPS'\]"):
             loaded(x)
         scope["EPS"] = EPS
@@ -8728,8 +5129,7 @@ from user code:
         torch._dynamo.reset()
 
         scope: dict[str, object] = {}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         with self.assertRaisesRegex(
             RuntimeError, r"KeyError on G\['AOT_CPP_SHAPE_GLOBAL'\]"
         ):
@@ -8750,12 +5150,9 @@ from user code:
             return x
 
         x = torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((x,), {})
+        )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
         self.assertTrue(builtins_key)
@@ -8764,8 +5161,7 @@ from user code:
         torch._dynamo.reset()
         scope: dict[str, object] = {"__name__": "caller_module"}
         before = set(scope)
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(set(scope) - before, {builtins_key, "__builtins__"})
         self.assertEqual(loaded(x), fn(x))
 
@@ -8815,8 +5211,7 @@ from user code:
         # so the first call could not tell the scope's value from the serialized.
         load_time = torch.tensor(3.0)
         scope = {"EPS": load_time, "AOT_UNGUARDED_PARAM": load_time_param}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded(x), x * load_time + load_time_param)
 
         rebound = torch.tensor(5.0)
@@ -8852,20 +5247,16 @@ from user code:
 
         x = torch.randn(3, 4)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
         # Not EPS.clone(): doubling 1e-7 stays inside assertEqual's tolerance.
         load_time = torch.tensor(3.0)
         scope = {"EPS": load_time}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded._live_global_names, ("EPS",))
         self.assertEqual(loaded(x), x * load_time)
         # The store landed in the bytecode's globals and left the scope alone.
@@ -8924,8 +5315,7 @@ from user code:
         load_time_eps = torch.tensor(3.0)
         load_time = {"a": torch.randn(3), "b": torch.nn.Parameter(torch.ones(3))}
         scope = {"EPS": load_time_eps, "AOT_NESTED_GLOBAL": load_time}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded._live_global_names, ("EPS",))
         expected = x * load_time_eps + load_time["a"] + load_time["b"]
         self.assertEqual(loaded(x), expected)
@@ -8962,20 +5352,16 @@ from user code:
 
         x = torch.randn(3, 4)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
         # Not EPS.clone(): see test_..._f_globals_accepted_rebind_is_served.
         load_time = torch.tensor(3.0)
         scope = {"EPS": load_time}
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f, f_globals=scope)
+        loaded = self.load_saved(f_globals=scope)
         self.assertEqual(loaded(x), x * load_time)
 
         rebound = torch.nn.Parameter(torch.tensor(5.0), requires_grad=False)
@@ -9006,17 +5392,13 @@ from user code:
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
         with _set_pool_mode("sum"):
-            compiled_fn = torch.compile(
-                global_rebind_fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
+            compiled_fn = compile_with_guard_filter(
+                global_rebind_fn, keep_global_guards
             ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
         torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.load_saved()
         self.assertIs(loaded._guard_scope, _GuardScope.RECONSTRUCTED)
         with self.assertRaises(RuntimeError) as ctx:
             loaded(x)
@@ -9043,11 +5425,8 @@ from user code:
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
         with _set_pool_mode("sum"):
-            compiled_fn = torch.compile(
-                global_rebind_fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
+            compiled_fn = compile_with_guard_filter(
+                global_rebind_fn, keep_global_guards
             ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
         with open(self.path(), "rb") as f:
@@ -9089,11 +5468,8 @@ from user code:
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
         with _set_pool_mode("sum"):
-            compiled_fn = torch.compile(
-                global_rebind_fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
+            compiled_fn = compile_with_guard_filter(
+                global_rebind_fn, keep_global_guards
             ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
@@ -9101,8 +5477,7 @@ from user code:
         g = globals()
         saved = g.pop("AOT_POOL_MODE")
         try:
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f, f_globals=g)
+            loaded = self.load_saved(f_globals=g)
             with self.assertRaises(RuntimeError) as ctx:
                 loaded(x)
             message = str(ctx.exception)
@@ -9119,8 +5494,7 @@ from user code:
         # in it, so this caller gets the advice for a scope they can add the
         # name to rather than being sent to supply the scope they just passed.
         torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            empty_loaded = torch.compiler.load_compiled_function(f, f_globals={})
+        empty_loaded = self.load_saved(f_globals={})
         self.assertIs(empty_loaded._guard_scope, _GuardScope.SUPPLIED)
         with self.assertRaises(RuntimeError) as ctx:
             empty_loaded(x)
@@ -9140,11 +5514,8 @@ from user code:
         # kept global guard is rooted at GLOBAL_POOLING_CONFIG, not at an alias
         # or the builtins-dict key.
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            global_config_fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        compiled_fn = compile_with_guard_filter(
+            global_config_fn, keep_global_guards
         ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
@@ -9152,8 +5523,7 @@ from user code:
         g = globals()
         saved = GLOBAL_POOLING_CONFIG.pop("pooling")
         try:
-            with open(self.path(), "rb") as f:
-                loaded = torch.compiler.load_compiled_function(f, f_globals=g)
+            loaded = self.load_saved(f_globals=g)
             self.assertIs(loaded._guard_scope, _GuardScope.SUPPLIED)
             with self.assertRaises(RuntimeError) as ctx:
                 loaded(x)
@@ -9174,11 +5544,8 @@ from user code:
         # defined again in that same dict, makes the guard resolve.
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            global_rebind_fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        compiled_fn = compile_with_guard_filter(
+            global_rebind_fn, keep_global_guards
         ).aot_compile(((x,), {}))
         self.assertIs(compiled_fn._guard_scope, _GuardScope.CAPTURED)
         self.assertIsNone(compiled_fn._guard_globals)
@@ -9231,17 +5598,13 @@ from user code:
         # module's vars(), names a scope that cannot hold it.
         x = torch.randn(4, 8)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            calls_into_an_unnamed_scope,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
+        compiled_fn = compile_with_guard_filter(
+            calls_into_an_unnamed_scope, keep_global_guards
         ).aot_compile(((x,), {}))
         compiled_fn.save_compiled_function(self.path())
 
         torch._dynamo.reset()
-        with open(self.path(), "rb") as f:
-            loaded = torch.compiler.load_compiled_function(f)
+        loaded = self.load_saved()
         self.assertIs(loaded._guard_scope, _GuardScope.RECONSTRUCTED)
         with self.assertRaises(RuntimeError) as ctx:
             loaded(x)
@@ -9305,12 +5668,7 @@ from user code:
         # raises.
         x = torch.randn(3, 3)
         self._hide_leaked_dynamo_globals()
-        model = torch.compile(
-            HermeticModule(),
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(HermeticModule(), keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
 
@@ -9515,12 +5873,9 @@ from user code:
             return x
 
         x = torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((x,), {})
+        )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
         self.assertTrue(builtins_key)
@@ -9629,12 +5984,9 @@ from user code:
         x = torch.randn(3, 4)
         expected = fn(x)
         self._hide_leaked_dynamo_globals()
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+            ((x,), {})
+        )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         kept = [str(guard) for guard in guards_state.output_graph.guards]
         self.assertTrue(any("G['EPS']" in guard for guard in kept), kept)
@@ -9718,12 +6070,9 @@ from user code:
 
         x = torch.randn(3)
         with torch._dynamo.config.patch(assume_static_by_default=False):
-            compiled_fn = torch.compile(
-                fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_global_guards},
-            ).aot_compile(((x,), {}))
+            compiled_fn = compile_with_guard_filter(fn, keep_global_guards).aot_compile(
+                ((x,), {})
+            )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         self.assertTrue(guards_state.shape_code_parts.python_fallback)
         exprs = guards_state.shape_code_parts.python_code_parts.exprs
@@ -9871,12 +6220,9 @@ from user code:
             return x
 
         x = torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((x,), {})
+        )
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
         self.assertTrue(builtins_key)
@@ -9925,12 +6271,9 @@ from user code:
             return x, len
 
         x = torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((x,), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((x,), {})
+        )
         runtime_env = compiled_fn._artifacts.runtime_env
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
@@ -10036,12 +6379,9 @@ from user code:
 
         def save(guard_filter_fn):
             torch._dynamo.reset()
-            compiled_fn = torch.compile(
-                fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": guard_filter_fn},
-            ).aot_compile(((x,), {}))
+            compiled_fn = compile_with_guard_filter(fn, guard_filter_fn).aot_compile(
+                ((x,), {})
+            )
             runtime_env = compiled_fn._artifacts.runtime_env
             guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
             key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
@@ -10124,12 +6464,9 @@ from user code:
             return x, len
 
         lin, x = torch.nn.Linear(3, 3), torch.randn(3, 3)
-        compiled_fn = torch.compile(
-            fn,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_builtin_guards},
-        ).aot_compile(((lin, x), {}))
+        compiled_fn = compile_with_guard_filter(fn, keep_builtin_guards).aot_compile(
+            ((lin, x), {})
+        )
         runtime_env = compiled_fn._artifacts.runtime_env
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
@@ -10217,12 +6554,7 @@ from user code:
         self._hide_leaked_dynamo_globals()
         mod = ParentWithChildModule()
         x = torch.randn(4, 4)
-        model = torch.compile(
-            mod,
-            fullgraph=True,
-            backend="eager",
-            options={"guard_filter_fn": keep_global_guards},
-        )
+        model = compile_with_guard_filter(mod, keep_global_guards)
         model._aot_compile([ModelInput(args=(x,), kwargs={}, contexts=[])])
         data = model._save_aot_compiled_module()
         (result,) = model.forward.compiled_results
@@ -10315,11 +6647,8 @@ from user code:
                 enable_cpp_symbolic_shape_guards=True, assume_static_by_default=False
             ),
         ):
-            compiled_fn = torch.compile(
-                fn,
-                fullgraph=True,
-                backend="eager",
-                options={"guard_filter_fn": keep_builtin_guards},
+            compiled_fn = compile_with_guard_filter(
+                fn, keep_builtin_guards
             ).aot_compile(((x,), {}))
 
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
@@ -10368,8 +6697,7 @@ from user code:
         actual = compiled_fn(inputs)
         self.assertEqual(expected, actual)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         actual = compiled_fn(inputs)
         self.assertEqual(expected, actual)
 
@@ -10535,8 +6863,7 @@ from user code:
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
 
@@ -10551,8 +6878,7 @@ from user code:
         actual = compiled_fn(fn, *inputs)
         self.assertEqual(expected, actual)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         actual = compiled_fn(fn, *inputs)
         self.assertEqual(expected, actual)
 
@@ -10580,8 +6906,7 @@ from user code:
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(f)
+        compiled_fn = self.load_saved()
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
 
@@ -10608,8 +6933,7 @@ from user code:
             actual = compiled_fn(*test_inputs)
             self.assertEqual(expected, actual)
             compiled_fn.save_compiled_function(self.path())
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.load_saved()
             actual = compiled_fn(*test_inputs)
             self.assertEqual(expected, actual)
 
@@ -10684,8 +7008,7 @@ from user code:
             actual = compiled_fn(*test_inputs)
             self.assertEqual(expected, actual)
             compiled_fn.save_compiled_function(self.path())
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.load_saved()
             actual = compiled_fn(*test_inputs)
             self.assertEqual(compiled_fn._artifacts.backend_name, "aotinductor")
             self.assertEqual(expected, actual)
@@ -10715,11 +7038,8 @@ from user code:
             expected = mod(*inputs)
             actual = compiled_fn(mod, *inputs)
             self.assertEqual(expected, actual)
-            compiled_fn.save_compiled_function(self.path())
-            torch._dynamo.reset()
             with torch.compiler.set_stance("fail_on_recompile"):
-                with open(self.path(), "rb") as f:
-                    compiled_fn = torch.compiler.load_compiled_function(f)
+                compiled_fn = self.save_and_load(compiled_fn)
                 actual = compiled_fn(mod, *inputs)
                 self.assertEqual(expected, actual)
         finally:
@@ -10820,11 +7140,8 @@ from user code:
         expected = fn(*inputs)
         actual = compiled_fn(*inputs)
         self.assertEqual(expected, actual)
-        compiled_fn.save_compiled_function(self.path())
-        torch._dynamo.reset()
         with torch.compiler.set_stance("fail_on_recompile"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.save_and_load(compiled_fn)
             actual = compiled_fn(*inputs)
             self.assertEqual(expected, actual)
 
@@ -10845,13 +7162,9 @@ from user code:
         compiled_fn.save_compiled_function(self.path())
 
         with self.assertRaisesRegex(RuntimeError, "Missing required external ref"):
-            with open(self.path(), "rb") as f:
-                compiled_fn = torch.compiler.load_compiled_function(f)
+            compiled_fn = self.load_saved()
 
-        with open(self.path(), "rb") as f:
-            compiled_fn = torch.compiler.load_compiled_function(
-                f, f_globals=fn.__globals__
-            )
+        compiled_fn = self.load_saved(f_globals=fn.__globals__)
         actual = compiled_fn(*test_inputs)
         self.assertEqual(expected.x, actual.x)
 
@@ -10866,173 +7179,12 @@ from user code:
 
         # Save and reload without f_globals
         compiled_fn.save_compiled_function(self.path())
-        with open(self.path(), "rb") as f:
-            loaded_fn = torch.compiler.load_compiled_function(
-                f, f_globals=fn.__globals__
-            )
+        loaded_fn = self.load_saved(f_globals=fn.__globals__)
 
         expected = fn(x)
         actual = loaded_fn(x)
         self.assertEqual(expected[0], actual[0])
         self.assertEqual(expected[1], actual[1])
-
-    def test_graph_device_types_scans_the_whole_graph(self):
-        # example_value is the key a Dynamo capture populates; the graphs below
-        # use "val".
-        with FakeTensorMode():
-            cpu = torch.empty(2)
-            cuda = torch.empty(2, device="cuda")
-        graph = torch.fx.Graph()
-        c = graph.placeholder("c")
-        c.meta["example_value"] = cpu
-        g = graph.placeholder("g")
-        g.meta["example_value"] = cuda
-        c_sum = graph.call_function(torch.ops.aten.sum.default, (c,))
-        c_sum.meta["example_value"] = cpu
-        g_sum = graph.call_function(torch.ops.aten.sum.default, (g,))
-        g_sum.meta["example_value"] = cuda
-        graph.output((c_sum, g_sum))
-        devices = _graph_device_types(graph)
-        self.assertEqual(devices, frozenset(("cpu", "cuda")))
-        self.assertEqual(_collapse_device_types(devices), "cuda")
-
-    def test_graph_device_types_reads_a_get_attr_submodule_body(self):
-        # A cond branch is a submodule the parent graph only references, and the
-        # cond node's meta shows what the branch returned (cpu) rather than the
-        # cuda it used -- the shape torch.cond emits.
-        with FakeTensorMode():
-            cpu = torch.empty(2)
-        body = torch.fx.Graph()
-        body_x = body.placeholder("x")
-        on_cuda = body.call_method("cuda", (body_x,))
-        body.output((body.call_method("cpu", (on_cuda,)),))
-        parent = torch.fx.Graph()
-        x = parent.placeholder("x")
-        x.meta["val"] = cpu
-        branch = parent.get_attr("cond_true_0")
-        cond = parent.call_function(
-            torch.ops.higher_order.cond, (x, branch, branch, (x,))
-        )
-        cond.meta["val"] = (cpu,)
-        parent.output((cond,))
-        root = {"cond_true_0": torch.fx.GraphModule({}, body)}
-        devices = _graph_device_types(torch.fx.GraphModule(root, parent).graph)
-        self.assertEqual(devices, frozenset(("cpu", "cuda")))
-        self.assertEqual(_collapse_device_types(devices), "cuda")
-
-    def test_graph_device_types_scans_a_reused_body_once(self):
-        # A reused region installs one body and emits a get_attr per call site
-        # (invoke_subgraph does), so a scan per node is exponential in nesting
-        # depth. The dotted target is the other half: a get_attr target is a
-        # qualified name, not a single attribute.
-        leaf = torch.fx.Graph()
-        leaf.output((leaf.call_method("cuda", (leaf.placeholder("x"),)),))
-        mid = torch.fx.Graph()
-        for _ in range(4):
-            mid.get_attr("leaf_0")
-        mid.output(())
-        mid_gm = torch.fx.GraphModule({"leaf_0": torch.fx.GraphModule({}, leaf)}, mid)
-        parent = torch.fx.Graph()
-        for _ in range(4):
-            parent.get_attr("wrap.mid_0")
-        parent.output(())
-        graph = torch.fx.GraphModule({"wrap.mid_0": mid_gm}, parent).graph
-        calls = []
-        real = _graph_device_types
-
-        def counting(*args, **kwargs):
-            calls.append(args[0])
-            return real(*args, **kwargs)
-
-        with patch("torch._dynamo.graph_utils._graph_device_types", counting):
-            devices = counting(graph)
-        self.assertEqual(devices, frozenset(("cuda",)))
-        # 1 + 4 + 4: each body is entered once, the other calls return at once.
-        self.assertEqual(len(calls), 9)
-
-    def test_graph_device_types_stops_on_a_body_that_reaches_itself(self):
-        # Nothing in FX forbids it, and without a guard the scan never returns.
-        graph = torch.fx.Graph()
-        graph.output((graph.get_attr("loop"),))
-        gm = torch.fx.GraphModule({"loop": torch.nn.Module()}, graph)
-        gm.loop = gm
-        self.assertEqual(_graph_device_types(gm.graph), frozenset())
-
-    def test_graph_device_types_ignores_placeholders_without_a_device(self):
-        # A dynamic-shape capture can lead with a SymInt placeholder -- it does
-        # under the default config; the test harness canonicalizes tensors first --
-        # which has no device of its own, the shape the first graph below imitates.
-        shape_env = ShapeEnv()
-        with FakeTensorMode(shape_env=shape_env):
-            x = torch.empty(2, device="cuda")
-            s0 = shape_env.create_unbacked_symint()
-        graph = torch.fx.Graph()
-        graph.placeholder("s0").meta["val"] = s0
-        x_node = graph.placeholder("x")
-        x_node.meta["val"] = x
-        graph.call_function(torch.ops.aten.add.Tensor, (x_node, 1)).meta["val"] = x
-        self.assertEqual(_graph_device_types(graph), frozenset(("cuda",)))
-
-        graph = torch.fx.Graph()
-        graph.placeholder("n").meta["val"] = 4
-        self.assertEqual(_graph_device_types(graph), frozenset())
-        self.assertEqual(_graph_device_types(None), frozenset())
-
-    def test_graph_device_types_ignores_autocast_device_strings(self):
-        # An autocast device type is a plain positional arg of _enter_autocast;
-        # read as a device, a CPU-only graph would refuse to load where it was
-        # saved.
-        with FakeTensorMode():
-            cpu = torch.empty(2)
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        x.meta["val"] = cpu
-        graph.call_function(torch.amp._enter_autocast, ("cuda", None, True, None))
-        graph.call_function(torch.ops.aten.add.Tensor, (x, 1)).meta["val"] = cpu
-        self.assertEqual(_graph_device_types(graph), frozenset(("cpu",)))
-
-        # The other direction, where the collapse would hide the mistake, so
-        # what this pins is the reported set itself.
-        with FakeTensorMode():
-            cuda = torch.empty(2, device="cuda")
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        x.meta["val"] = cuda
-        graph.call_function(torch.amp._enter_autocast, ("cpu", None, True, None))
-        self.assertEqual(_graph_device_types(graph), frozenset(("cuda",)))
-
-        # Real device positions are still read.
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        graph.call_method("to", (x, "mps"))
-        graph.call_function(torch.ops.aten.ones.default, ([2],), {"device": "cuda"})
-        self.assertEqual(_graph_device_types(graph), frozenset(("mps", "cuda")))
-
-    @parametrize("method", ("cpu", "cuda", "xpu", "ipu", "mtia"))
-    def test_graph_device_types_reads_a_device_naming_method(self, method):
-        # x.cuda() names the device in the method, so a graph without meta has
-        # nothing else to read and would collapse to "cpu".
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        graph.call_method(method, (x,))
-        devices = _graph_device_types(graph)
-        self.assertEqual(devices, frozenset((method,)))
-        self.assertEqual(_collapse_device_types(devices), method)
-
-    def test_graph_device_types_reads_the_privateuse1_method(self):
-        # generate_methods_for_privateuse1_backend() gives a renamed backend a
-        # method named after it (.npu()), so the scan reads the name rather than
-        # baking in the default. The getter is patched rather than the backend
-        # really renamed: a real rename is once-per-process and would leak into
-        # every later test, and asserting on the unrenamed default name would
-        # pass against a scan that hardcoded it.
-        with patch.object(
-            torch._C, "_get_privateuse1_backend_name", return_value="npu"
-        ):
-            graph = torch.fx.Graph()
-            x = graph.placeholder("x")
-            graph.call_method("npu", (x,))
-            self.assertEqual(_graph_device_types(graph), frozenset(("npu",)))
 
     def test_graph_device_types_reads_a_bare_device_index(self):
         # Dynamo emits a bare index in a device position (device=0, x.to(0)),
@@ -11051,147 +7203,6 @@ from user code:
         graph.call_method("to", (x, 0))
         graph.call_function(torch.ops.aten.ones.default, ([2],), {"device": 0})
         self.assertEqual(_graph_device_types(graph), expected)
-
-    @parametrize("spec", ("not_a_device", 2**63, True))
-    def test_graph_device_types_ignores_an_unparsable_device_position(self, spec):
-        # A value torch.device rejects names no device rather than aborting an
-        # otherwise fine compile: an unknown name raises RuntimeError, an
-        # oversized index ValueError. True is deliberately excluded from the
-        # index arm, so it never reaches torch.device at all.
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        graph.call_method("to", (x, spec))
-        self.assertEqual(_graph_device_types(graph), frozenset())
-
-    def test_graph_device_types_drops_the_meta_device(self):
-        # meta is an abstract device: kept in, it wins the collapse over cpu
-        # and records device_type="meta", a string no host check can be run for.
-        with FakeTensorMode():
-            meta = torch.empty(2, device="meta")
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        x.meta["val"] = meta
-        node = graph.call_function(
-            torch.ops.aten.ones.default, ([2],), {"device": "meta"}
-        )
-        node.meta["val"] = meta
-        self.assertEqual(_graph_device_types(graph), frozenset())
-        self.assertEqual(_collapse_device_types(_graph_device_types(graph)), "cpu")
-
-    def test_a_recorded_gpu_device_type_arms_the_load_check(self):
-        # What the flip from "cpu" to an accelerator buys, and what it costs: a
-        # recorded "cuda" is what makes check_compatibility compare the GPU, so
-        # an artifact saved on one arch is now refused on another, and the AOT
-        # load path calls this unguarded. Both archs are fabricated, and
-        # is_available is patched so the refusal under test is the GPU one on a
-        # host without a GPU too.
-        saved = dataclasses.replace(
-            SystemInfo.current(), gpu_name="Saved GPU", gpu_arch=100, gpu_sm_count=132
-        )
-        here = dataclasses.replace(saved, gpu_name="This GPU", gpu_arch=90)
-        with patch.object(torch.cuda, "is_available", return_value=True):
-            saved.check_compatibility(here, "cpu")
-            with self.assertRaisesRegex(RuntimeError, "created for a different GPU"):
-                saved.check_compatibility(here, "cuda")
-
-    def test_gpus_of_one_arch_and_sm_count_share_an_artifact(self):
-        saved = dataclasses.replace(
-            SystemInfo.current(),
-            gpu_name="NVIDIA GB300",
-            gpu_arch=103,
-            gpu_sm_count=148,
-        )
-        here = dataclasses.replace(saved, gpu_name="NVIDIA GB300 Max-Q")
-        with patch.object(torch.cuda, "is_available", return_value=True):
-            saved.check_compatibility(here, "cuda")
-
-    def test_a_gpu_with_another_sm_count_refuses_the_artifact(self):
-        # A cooperative reduction sizes its grid from the SM count it was
-        # compiled for, and every block must be resident at once, so an H100
-        # artifact cannot launch on an H20 although both are sm_90.
-        saved = dataclasses.replace(
-            SystemInfo.current(),
-            gpu_name="NVIDIA H100",
-            gpu_arch=90,
-            gpu_sm_count=132,
-        )
-        here = dataclasses.replace(saved, gpu_name="NVIDIA H20", gpu_sm_count=78)
-        with patch.object(torch.cuda, "is_available", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "132 SMs.*78 SMs"):
-                saved.check_compatibility(here, "cuda")
-
-    def test_an_unrecorded_gpu_arch_falls_back_to_the_gpu_name(self):
-        # A package written before the arch was recorded, or on XPU, which
-        # records none; a GPU name the package did not record is not compared.
-        saved = dataclasses.replace(
-            SystemInfo.current(), gpu_name="Saved GPU", gpu_arch=None
-        )
-        here = dataclasses.replace(saved, gpu_name="This GPU", gpu_arch=90)
-        with patch.object(torch.cuda, "is_available", return_value=True):
-            saved.check_compatibility(
-                dataclasses.replace(here, gpu_name="Saved GPU"), "cuda"
-            )
-            with self.assertRaisesRegex(RuntimeError, "created with different GPU"):
-                saved.check_compatibility(here, "cuda")
-            dataclasses.replace(saved, gpu_name=None).check_compatibility(here, "cuda")
-            # A host whose device info could not be read records no name.
-            unread = dataclasses.replace(here, gpu_name=None, gpu_arch=None)
-            with self.assertRaisesRegex(RuntimeError, "created with different GPU"):
-                saved.check_compatibility(unread, "cuda")
-
-    def test_the_aot_load_check_names_the_saved_gpu_as_cached(self):
-        def fn(x):
-            return x + 1
-
-        compiled_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
-        artifacts = compiled_fn.aot_compile(((torch.randn(3),), {}))._artifacts
-        current = dataclasses.replace(
-            artifacts.system_info, gpu_name="This GPU", gpu_arch=90, gpu_sm_count=132
-        )
-        saved = dataclasses.replace(current, gpu_name="Saved GPU", gpu_arch=100)
-        artifacts = dataclasses.replace(
-            artifacts, device_type="cuda", system_info=saved
-        )
-        with (
-            patch.object(torch.cuda, "is_available", return_value=True),
-            patch.object(SystemInfo, "current", return_value=current),
-        ):
-            with self.assertRaisesRegex(
-                RuntimeError, "cached=Saved GPU .*current=This GPU "
-            ):
-                AOTCompiledFunction(artifacts)
-
-    def test_a_python_patch_release_shares_an_artifact(self):
-        saved = dataclasses.replace(SystemInfo.current(), python_version="3.12.4")
-        saved.check_compatibility(dataclasses.replace(saved, python_version="3.12.9"))
-        alpha = dataclasses.replace(saved, python_version="3.14.0a3")
-        alpha.check_compatibility(alpha)
-        for package, other in [
-            (saved, "3.13.4"),
-            (saved, "3.12.0rc1"),
-            (alpha, "3.14.0b1"),
-        ]:
-            with self.subTest(other=other):
-                with self.assertRaisesRegex(RuntimeError, "different Python version"):
-                    package.check_compatibility(
-                        dataclasses.replace(package, python_version=other)
-                    )
-
-    def test_a_recorded_device_the_host_lacks_refuses_the_compile(self):
-        # __post_init__ runs at the end of a compile as well as on load, so the
-        # flip reaches the compile: a graph read as cuda no longer compiles
-        # where cuda is missing, which recording "cpu" let through. No loadable
-        # artifact is lost -- such a host records toolkit_version=None, which
-        # every load of a cuda artifact refuses.
-        def fn(x):
-            return x + 1
-
-        compiled_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
-        artifacts = compiled_fn.aot_compile(((torch.randn(3),), {}))._artifacts
-        artifacts = dataclasses.replace(artifacts, device_type="cuda")
-        with patch.object(torch.cuda, "is_available", return_value=False):
-            with self.assertRaisesRegex(RuntimeError, "cuda is not available"):
-                AOTCompiledFunction(artifacts)
 
     @unittest.skipIf(not HAS_GPU, "requires gpu")
     def test_cross_aot_compile(self):
@@ -11214,8 +7225,7 @@ from user code:
         compiled_fn.save_compiled_function(self.path())
         torch._dynamo.reset()
 
-        with open(self.path(), "rb") as f:
-            loaded_fn = torch.compiler.load_compiled_function(f)
+        loaded_fn = self.load_saved()
 
         inputs = (
             torch.randn(3, 4, device=GPU_TYPE, requires_grad=True),
@@ -11261,8 +7271,7 @@ from user code:
                 aot_fn.save_compiled_function(self.path())
                 torch._dynamo.reset()
 
-                with open(self.path(), "rb") as f:
-                    loaded_fn = torch.compiler.load_compiled_function(f)
+                loaded_fn = self.load_saved()
 
                 x, w = torch.randn(2, 4), torch.nn.Parameter(torch.randn(4, 4))
                 self.assertEqual(loaded_fn(x, w), fn(x, w))
@@ -11539,645 +7548,6 @@ from user code:
                     )
         finally:
             c10d.destroy_process_group()
-
-
-class TestAOTCompilePickler(torch._inductor.test_case.TestCase):
-    def test_pickler_carries_a_docstring(self):
-        # A native docstring lives in the code object, one assigned after
-        # definition does not; both travel in the pickle state. The old rebuild
-        # (types.FunctionType over the code object) kept the native one and
-        # dropped an assigned one; on this base a doc=None would drop both,
-        # since _apply_function_state assigns __doc__ unconditionally.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def inner(x):
-                """native"""
-                return x
-
-            def assigned(x):
-                return x
-
-            assigned.__doc__ = "assigned by a decorator"
-            return inner, assigned
-
-        fns = outer()
-        buf = io.BytesIO()
-        AOTCompilePickler({}, buf).dump(fns)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(
-            [f.__doc__ for f in out], ["native", "assigned by a decorator"]
-        )
-
-    def test_pickler_prunes_an_unpicklable_docstring(self):
-        # Nothing on the load path forces __doc__, so an unpicklable one is
-        # dropped to None with a warning rather than failing the dump; carried
-        # verbatim the dump fails on the lock.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def inner(x):
-                """native docstring, so the pruned None has to override it"""
-                return inner if x is None else x  # closes over itself: reduced twice
-
-            inner.__doc__ = threading.Lock()
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            AOTCompilePickler({}, buf).dump(fn)
-        (line,) = [l for l in logs.output if "dropping" in l]
-        self.assertIn("inner.__doc__ (lock) from the artifact", line)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertIsNone(out.__doc__)
-        self.assertEqual(out(5), 5)
-
-    def test_pickler_keeps_an_external_modules_method_by_reference(self):
-        # The receiver is external data, so it is the live object at load and
-        # pickle's default getattr(receiver, name) resolves the method on it.
-        # The shared bound-method reducer would instead carry __func__ (an
-        # nn.Module defines __getattr__) and rebuild it by value, which for a
-        # local subclass fails on the __class__ cell of its super() call.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def make():
-            class LocalMod(torch.nn.Linear):
-                def forward(self, x):
-                    return super().forward(x) + 1
-
-            return LocalMod(2, 2)
-
-        mod = make()
-        buf = io.BytesIO()
-        AOTCompilePickler({"mod": mod}, buf).dump(mod.forward)
-        out = AOTCompileUnpickler({"mod": mod}, io.BytesIO(buf.getvalue())).load()
-        self.assertIs(out.__func__, type(mod).forward)
-        self.assertIs(out.__self__, mod)
-
-    def test_pickler_does_not_prune_an_unpicklable_kwdefault(self):
-        # Unlike __doc__/annotations, __kwdefaults__ is never pruned: a function
-        # cannot be called without it, so an unpicklable kwdefault fails loudly.
-        from torch._dynamo.aot_compile import AOTCompilePickler
-
-        def outer():
-            def inner(*, k=threading.Lock()):
-                return k
-
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertRaisesRegex((TypeError, pickle.PicklingError), "cannot pickle"):
-            AOTCompilePickler({}, buf).dump(fn)
-
-    def test_pickler_breaks_a_dict_cycle_between_nested_functions(self):
-        # Nested functions whose __dict__ entries point at themselves and each
-        # other re-enter _dumps_cleanly mid-probe. Without the in-flight
-        # short-circuit the probe recurses until RecursionError, which it reads
-        # as "unpicklable", and the pair loses picklable entries (here `g` and
-        # `f.g` vanish); with it the cycle terminates, only the lock is pruned,
-        # and the rebuilt pair still refers to itself.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def f(x):
-                return x + 1
-
-            def g(x):
-                return x + 2
-
-            def top(x):
-                return x
-
-            f.f, f.g, g.g, g.f, g.lock = f, g, g, f, threading.Lock()
-            top.f, top.g = f, g
-            return top
-
-        top = outer()
-        buf = io.BytesIO()
-        AOTCompilePickler({}, buf).dump(top)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertIs(out.g.f, out.f)
-        self.assertIs(out.f.g, out.g)
-        self.assertIs(out.f.f, out.f)
-        self.assertFalse(hasattr(out.g, "lock"))
-        self.assertEqual((out.f(1), out.g(1)), (2, 3))
-
-    def test_pickler_prunes_an_unmarked_module_from_a_nested_functions_dict(self):
-        # persistent_id records an nn.Module rather than raising, so a Module
-        # reached through a nested function's __dict__ would dump here and then
-        # poison serialize(); _dumps_cleanly prunes it instead -- unless the user
-        # marked it as external data, in which case it is kept by reference.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        mod = torch.nn.Linear(1, 1)
-
-        def outer():
-            def helper(x):
-                return x
-
-            helper.mod = mod
-            return helper
-
-        fn = outer()
-        buf = io.BytesIO()
-        pickler = AOTCompilePickler({}, buf)
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            pickler.dump(fn)
-        self.assertEqual(pickler.errors, {})
-        (line,) = [l for l in logs.output if "dropping" in l]
-        self.assertIn("not marked as external data (Linear)", line)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertFalse(hasattr(out, "mod"))
-        buf = io.BytesIO()
-        AOTCompilePickler({"mod": mod}, buf).dump(fn)
-        out = AOTCompileUnpickler({"mod": mod}, io.BytesIO(buf.getvalue())).load()
-        self.assertIs(out.mod, mod)
-
-    def test_pickler_rebuilds_a_nested_function_faithfully(self):
-        # The old rebuild passed __qualname__ where FunctionType wants __name__,
-        # raised on an EMPTY cell, and dropped __kwdefaults__ (a reloaded
-        # `def f(x, *, k=2)` failed with TypeError when called without k).
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            scale = None
-
-            def inner(*, k=1):
-                return unset, scale
-
-            def scaled(x, *, k=2):
-                return x * k
-
-            inner.__name__ = "renamed"
-            inner.__qualname__ = "reassigned.qualname"  # differs from co_qualname
-            if inner is None:
-                unset = 1  # never runs, so the cell inner closes over stays empty
-            return inner, scaled
-
-        fn, scaled = outer()
-        cells = dict(zip(fn.__code__.co_freevars, fn.__closure__))
-        with self.assertRaisesRegex(ValueError, "empty"):
-            cells["unset"].cell_contents
-        buf = io.BytesIO()
-        AOTCompilePickler({}, buf).dump((fn, scaled))
-        out, out_scaled = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out.__name__, "renamed")
-        self.assertEqual(out.__qualname__, "reassigned.qualname")
-        self.assertEqual(out.__kwdefaults__, {"k": 1})
-        self.assertEqual(out_scaled(3), 6)
-        cells = dict(zip(out.__code__.co_freevars, out.__closure__))
-        with self.assertRaisesRegex(ValueError, "empty"):
-            cells["unset"].cell_contents
-        self.assertIsNone(cells["scale"].cell_contents)
-
-    def test_pickler_carries_a_dict_entry(self):
-        # A helper's __dict__ travels with it; a rebuild from the code object
-        # alone starts with an empty one.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def inner(x):
-                return x
-
-            inner.tag = 2.0
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        dumps = [0]
-        real_dump = AOTCompilePickler.dump
-
-        def counting_dump(self, obj):
-            dumps[0] += 1
-            return real_dump(self, obj)
-
-        with patch.object(AOTCompilePickler, "dump", counting_dump):
-            AOTCompilePickler({}, buf).dump(fn)
-        self.assertEqual(dumps[0], 1)  # a literal entry is not probed
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out.tag, 2.0)
-
-    def test_pickler_warns_once_for_a_function_reduced_twice(self):
-        # A function that closes over itself is reduced twice (the closure is a
-        # reduce ARGUMENT, so the second pass finds it not yet memoized); the
-        # real dump's per-function memo keeps the drop to one probe and one
-        # warning.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def inner(x):
-                return inner if x is None else x
-
-            inner.lock = threading.Lock()
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            AOTCompilePickler({}, buf).dump(fn)
-        (line,) = [l for l in logs.output if "dropping" in l]
-        self.assertIn(
-            "inner.lock (lock) from the artifact: it does not pickle (TypeError); pass it in external_data to keep it (function defined at",
-            line,
-        )
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertFalse(hasattr(out, "lock"))
-        self.assertEqual(out(5), 5)
-
-    def test_pickler_survives_a_reduce_that_writes_back_an_attribute(self):
-        # A probe runs user __reduce__ code; one that writes onto the function's
-        # __dict__ while it is being walked must not raise "dictionary changed
-        # size during iteration" out of the dump. The walk is over a snapshot,
-        # so the written entry is not carried either.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def inner(x):
-                return x
-
-            inner.hostile = WritesBackOnReduce(inner)
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING"):
-            AOTCompilePickler({}, buf).dump(fn)
-        self.assertEqual(fn.added, 1)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out.__dict__, {})
-        self.assertEqual(out(5), 5)
-
-    def test_pickler_never_reuses_a_probes_attribute_set(self):
-        # An attribute set computed inside a probe may be over-pruned, so only
-        # the real dump's sets are memoized. a is unpicklable through a
-        # kwdefault; probing a walks b, whose probe of c fails because c reaches
-        # the in-flight a, so b's PROBE set is empty. The real dump computes b's
-        # set afresh, after a is final: c re-probes clean (it drops only a), so
-        # b keeps c. Reusing the probe's set would lose b.c silently.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def a(*, k=threading.Lock()):
-                return k
-
-            def b():
-                return "b!"
-
-            def c():
-                return "c!"
-
-            a.b, b.c, c.a = b, c, a
-
-            def top(x):
-                return x
-
-            top.a, top.b = a, b  # a first: its probe is what over-prunes b
-            return top
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING"):
-            AOTCompilePickler({}, buf).dump(fn)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertFalse(hasattr(out, "a"))
-        self.assertEqual(out.b.c(), "c!")
-        self.assertFalse(hasattr(out.b.c, "a"))
-
-    @skipIfCPicklerOverflowCrashes
-    def test_pickler_prunes_an_entry_that_overflows_the_probe(self):
-        # A recursion overflow inside the probe counts as unpicklable: the entry
-        # is dropped with a warning and the save succeeds. The guard pickler
-        # turns the same condition into a PackageError, since it has a bypass to
-        # fall back to; this pickler does not, so the divergence is deliberate.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def helper(x):
-                return x
-
-            helper.deep = BottomlessReduce()
-            return helper
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            AOTCompilePickler({}, buf).dump(fn)
-        (line,) = [l for l in logs.output if "dropping" in l]
-        self.assertIn("helper.deep (BottomlessReduce)", line)
-        self.assertIn("it does not pickle (RecursionError)", line)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertFalse(hasattr(out, "deep"))
-        self.assertEqual(out(5), 5)
-
-    def test_pickler_names_the_modules_inside_a_dropped_container(self):
-        # A picklable container holding unmarked Modules is dropped whole; the
-        # warning names the container's type and every Module inside it.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def helper(x):
-                return x
-
-            helper.mods = [torch.nn.Linear(1, 1), torch.nn.ReLU()]
-            return helper
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            AOTCompilePickler({}, buf).dump(fn)
-        (line,) = [l for l in logs.output if "dropping" in l]
-        self.assertIn("helper.mods (list)", line)
-        self.assertIn("not marked as external data (Linear, ReLU)", line)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertFalse(hasattr(out, "mods"))
-
-    def test_pickler_resolves_and_keeps_a_serializable_annotation(self):
-        # A <locals> function's annotations are resolved to real values and
-        # kept verbatim when they serialize, so the reloaded function carries
-        # the same annotations it was captured with.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def inner(x: list[int]) -> int:
-                return len(x)
-
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        AOTCompilePickler({}, buf).dump(fn)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out.__annotations__, {"x": list[int], "return": int})
-        self.assertEqual(out([1, 2, 3]), 3)
-
-    def test_pickler_drops_an_unpicklable_annotation_and_keeps_the_rest(self):
-        # A <locals> class resolves fine on every version but pickle cannot
-        # reference it, so annotating with one used to fail the whole dump. It
-        # is now dropped per value, and a serializable sibling annotation on the
-        # same function survives, so the function still reloads and runs.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            class Cfg:
-                pass
-
-            def inner(x: Cfg, y: int) -> int:
-                return y
-
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            AOTCompilePickler({}, buf).dump(fn)
-        (line,) = [l for l in logs.output if "dropping" in l]
-        self.assertIn("inner.__annotations__['x'] (type)", line)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out.__annotations__, {"y": int, "return": int})
-        self.assertEqual(out(object(), 5), 5)
-
-    def test_pickler_survives_a_reduce_that_writes_back_an_annotation(self):
-        # A probe runs user __reduce__ code; one that writes onto the function's
-        # __annotations__ while they are being walked must not raise
-        # "dictionary changed size during iteration" out of the dump. The hazard
-        # is pre-3.14 only (the 3.14 read returns a copy); there this checks no
-        # more than that the write-back is harmless.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            class WritesBack:
-                def __reduce__(self):
-                    inner.__annotations__["added"] = int
-                    raise TypeError("cannot pickle WritesBack")
-
-            def inner(x: "WritesBack", y: int) -> int:
-                return y
-
-            inner.__annotations__["x"] = WritesBack()
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING"):
-            AOTCompilePickler({}, buf).dump(fn)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out.__annotations__, {"y": int, "return": int})
-
-    def test_pickler_keeps_picklable_type_params(self):
-        # __type_params__ is carried when its elements pickle: a module-level
-        # TypeVar pickles by reference, so a helper handed one reloads with the
-        # same object (a rebuild from the code object alone gives ()). Ungated:
-        # below 3.12 the slot lives in __dict__ and the reducer's write has to
-        # win over the carried dict; on 3.12+ it must not leak into __dict__.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def inner(x):
-                return x
-
-            inner.__type_params__ = (AOT_TEST_TYPEVAR,)
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        AOTCompilePickler({}, buf).dump(fn)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertIs(out.__type_params__[0], AOT_TEST_TYPEVAR)
-        if sys.version_info >= (3, 12):
-            self.assertNotIn("__type_params__", out.__dict__)
-        self.assertEqual(out(5), 5)
-
-    @unittest.skipIf(sys.version_info < (3, 12), "PEP 695 type params are 3.12+")
-    def test_pickler_keeps_pep695_type_params_given_as_external_data(self):
-        # The realistic kept case: a PEP 695 TypeVar never pickles on its own,
-        # but handed over as external data it is written by reference (the
-        # probe pickler shares external_data), so the generic reloads with its
-        # type params and annotations intact.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        fn = _aot_pep695_generic()
-        (tv,) = fn.__type_params__
-        buf = io.BytesIO()
-        AOTCompilePickler({"T": tv}, buf).dump(fn)
-        out = AOTCompileUnpickler({"T": tv}, io.BytesIO(buf.getvalue())).load()
-        self.assertIs(out.__type_params__[0], tv)
-        self.assertEqual(out.__annotations__, {"x": tv, "return": tv})
-        self.assertEqual(out(5), 5)
-
-    @unittest.skipIf(sys.version_info < (3, 12), "PEP 695 type params are 3.12+")
-    def test_pickler_drops_unpicklable_type_params(self):
-        # A PEP 695 function-scoped TypeVar pickles by name as typing.T and
-        # fails pickle's identity check against it, so carrying the tuple
-        # verbatim would abort the dump. The whole __type_params__ tuple is
-        # dropped instead and the function still reloads and runs. Defined via
-        # exec so this file still parses below 3.12.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        fn = _aot_pep695_generic()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            AOTCompilePickler({}, buf).dump(fn)
-        (line,) = [l for l in logs.output if "__type_params__" in l]
-        self.assertIn("inner.__type_params__ (TypeVar)", line)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out.__type_params__, ())
-        self.assertEqual(out(5), 5)
-
-    @unittest.skipIf(sys.version_info < (3, 12), "PEP 695 type params are 3.12+")
-    def test_pickler_warns_once_for_a_generic_reduced_twice(self):
-        # The type_params memo, like the one for the attributes: a generic that
-        # closes over itself is reduced twice, and the drop has to be probed and
-        # warned once. The self-reference is the only closure cell here -- PEP
-        # 695 compiles `T` into the hidden type-params scope, so it is not a
-        # freevar of the body -- which is what a `T` the body itself reads would
-        # change (a cell is never pruned, so that shape still fails the dump).
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        fn = _aot_pep695_generic(body="return inner if x is None else x")
-        (cell,) = fn.__closure__
-        self.assertIs(cell.cell_contents, fn)
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="WARNING") as logs:
-            AOTCompilePickler({}, buf).dump(fn)
-        (line,) = [l for l in logs.output if "__type_params__" in l]
-        self.assertIn("inner.__type_params__ (TypeVar)", line)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out.__type_params__, ())
-        self.assertEqual(out(5), 5)
-
-    @unittest.skipIf(
-        sys.version_info < (3, 14), "PEP 649 FORWARDREF annotations are 3.14+"
-    )
-    def test_pickler_drops_an_unresolvable_nested_annotation(self):
-        # On 3.14 a TYPE_CHECKING-only name reads back as a ForwardRef even when
-        # nested (list[Bar] -> list[ForwardRef('Bar')]), which pickle cannot
-        # follow. Resolving raises, so the whole annotation set is dropped and
-        # the function still reloads and runs.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def inner(x: list[Bar]):  # noqa: F821
-                return x
-
-            return inner
-
-        fn = outer()
-        buf = io.BytesIO()
-        with self.assertLogs("torch._dynamo.aot_compile", level="DEBUG") as logs:
-            AOTCompilePickler({}, buf).dump(fn)
-        self.assertTrue(any("dropping the annotations of" in l for l in logs.output))
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out.__annotations__, {})
-        self.assertEqual(out([1, 2]), [1, 2])
-
-    def test_pickler_does_not_persist_a_wrong_false_across_an_inflight_seed(self):
-        # An in-flight probe must not leave a wrong False in the shared cache.
-        # f is unpicklable via an UNPRUNED slot (a Lock kwdefault); f and g
-        # reference each other, and h carries g. Probing f seeds an optimistic
-        # in-flight state, g re-enters f mid-probe, keeps g.f, dumps f, hits the
-        # lock and raises -- which an earlier version cached as g being
-        # unpicklable, so an UNRELATED h silently lost its .g and died at call
-        # time. The in-flight result is no longer cached, so h keeps g.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            lock = threading.Lock()
-
-            def f(*, k=lock):
-                return k
-
-            def g():
-                return "g!"
-
-            def h():
-                return "h!"
-
-            f.g = g
-            g.f = f
-            h.g = g
-
-            def top(x):
-                return x
-
-            top.f = f  # inserted before h, so f probes (and taints) g first
-            top.h = h
-            return top
-
-        fn = outer()
-        buf = io.BytesIO()
-        AOTCompilePickler({}, buf).dump(fn)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertTrue(hasattr(out.h, "g"))
-        self.assertEqual(out.h.g(), "g!")
-
-    def test_pickler_probes_a_cyclic_cluster_in_bounded_time(self):
-        # Eight nested functions fully connected through __dict__, one of them
-        # unpicklable through a kwdefault. Parking the leaned verdicts and
-        # caching the outermost probe's keeps this to a few dozen probe dumps;
-        # re-deriving a leaned False on every re-entry is exponential (hundreds
-        # of thousands of dumps for this graph).
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        dumps = [0]
-        real_dump = AOTCompilePickler.dump
-
-        def counting_dump(self, obj):
-            dumps[0] += 1
-            return real_dump(self, obj)
-
-        def outer():
-            fns = [(lambda x, i=i: x + i) for i in range(8)]
-            for f in fns:
-                for i, g in enumerate(fns):
-                    setattr(f, f"f{i}", g)
-            fns[0].__kwdefaults__ = {"k": threading.Lock()}
-
-            def top(x):
-                return x
-
-            for i, f in enumerate(fns):
-                setattr(top, f"f{i}", f)
-            return top
-
-        top = outer()
-        buf = io.BytesIO()
-        with patch.object(AOTCompilePickler, "dump", counting_dump):
-            AOTCompilePickler({}, buf).dump(top)
-        self.assertLess(dumps[0], 32)  # 16 today; quadratic on 8 nodes is 64
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertFalse(hasattr(out, "f0"))
-        self.assertFalse(hasattr(out.f1, "f0"))
-        self.assertIs(out.f1.f2, out.f2)
-        self.assertIs(out.f7.f1, out.f1)
-
-    def test_pickler_handles_mutually_referencing_annotations(self):
-        # Two <locals> functions annotated with each other form an annotation
-        # cycle: probing whether one dumps cleanly re-probes the other, which
-        # re-probes the first. A value whose probe is still in flight answers
-        # True (recorded as a lean), so the re-entrant probe short-circuits
-        # instead of recursing forever; pickle's own memo then serializes the
-        # actual cycle.
-        from torch._dynamo.aot_compile import AOTCompilePickler, AOTCompileUnpickler
-
-        def outer():
-            def a(x):
-                return x
-
-            def b(x):
-                return x
-
-            a.__annotations__ = {"x": b}
-            b.__annotations__ = {"x": a}
-            return a
-
-        fn = outer()
-        buf = io.BytesIO()
-        AOTCompilePickler({}, buf).dump(fn)
-        out = AOTCompileUnpickler({}, io.BytesIO(buf.getvalue())).load()
-        self.assertEqual(out(5), 5)
-        self.assertEqual(out.__annotations__["x"].__annotations__["x"], out)
 
 
 class TestTritonKernelSerialization(torch._inductor.test_case.TestCase):
