@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch.fx
+from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.node import map_arg
 from torch.fx.passes.split_module import split_module
 
@@ -25,6 +26,8 @@ class FoldedGraphModule(torch.fx.GraphModule):
     on which attrs.
     """
 
+    _const_graph_module_cls: type[torch.fx.GraphModule] = torch.fx.GraphModule
+
     def __init__(
         self,
         root: torch.nn.Module,
@@ -37,7 +40,7 @@ class FoldedGraphModule(torch.fx.GraphModule):
         self.const_subgraph_module = (
             None
             if const_subgraph is None
-            else torch.fx.GraphModule(root, const_subgraph)
+            else self._const_graph_module_cls(root, const_subgraph)
         )
         self.has_folding_been_run = False
         self.fx_const_folded_attrs_name = fx_const_folded_attrs_name
@@ -80,6 +83,25 @@ class FoldedGraphModule(torch.fx.GraphModule):
             else _create_param(folded_attrs)
         )
         setattr(self, self.fx_const_folded_attrs_name, params)
+
+
+class _LazyConstGraphModule(_LazyGraphModule):
+    def __call__(self, *args: object, **kwargs: object) -> Any:
+        # Materialize before Module dispatch: _lazy_forward re-enters __call__,
+        # which would apply forward hooks twice to the value we bake in.
+        self.real_recompile()
+        return super().__call__(*args, **kwargs)
+
+
+class _LazyFoldedGraphModule(_LazyConstGraphModule, FoldedGraphModule):
+    _const_graph_module_cls = _LazyConstGraphModule
+
+    def run_folding(self) -> None:
+        # Explicit folding can precede the outer recompile that would normally
+        # refresh the child, including code already materialized by inspection.
+        if self._needs_recompile() and self.const_subgraph_module is not None:
+            self.const_subgraph_module.recompile()
+        super().run_folding()
 
 
 def _inline_module(
@@ -200,6 +222,8 @@ def split_const_subgraphs(
     skip_folding_node_fn: Callable[[torch.fx.Node], bool] | None = None,
     device_for_folded_attrs: str = "cpu",
     is_impure_node: Callable[[torch.fx.Node], bool] | None = None,
+    *,
+    defer_recompile: bool = False,
 ) -> FoldedGraphModule:
     """
     Looks through `module` for any nodes that have all constant attribute inputs
@@ -219,6 +243,9 @@ def split_const_subgraphs(
     preserves nodes the caller considers impure beyond the default
     `Node.is_impure()` check (e.g. out-variant ops that write a pre-allocated
     buffer via an `out=` kwarg not declared mutable in their schema).
+
+    With ``defer_recompile``, generate Python code when the folded module or its
+    constant submodule is first called or inspected.
     """
 
     import sympy
@@ -339,8 +366,9 @@ def split_const_subgraphs(
             found_const_folding = True
 
     # If we did not find any const folding then return early without a const fold subgraph.
+    folded_module_cls = _LazyFoldedGraphModule if defer_recompile else FoldedGraphModule
     if not found_const_folding:
-        return FoldedGraphModule(mod_traced, mod_traced.graph)
+        return folded_module_cls(mod_traced, mod_traced.graph)
 
     # Partition the module into two: submod_0 for constant folding subgraph, and
     # submod_1 for the rest.
@@ -404,7 +432,7 @@ def split_const_subgraphs(
     #    %inp_1 : [num_users=1] = get_attr[target=const_inp]
     #    %add : [num_users=1] = call_function[target=operator.add](args = (%inp_1, %inp_1), kwargs = {})
     #    return add
-    root_const_gm = torch.fx.GraphModule(split, const_gm.graph)
+    root_const_gm = folded_module_cls._const_graph_module_cls(split, const_gm.graph)
 
     # The order of placeholders in the const_gm graph should match the order of
     # args in the outer module, so we can simply use an index for the
@@ -461,7 +489,7 @@ def split_const_subgraphs(
 
     split.graph.eliminate_dead_code(is_impure_node=is_impure_node)
 
-    return FoldedGraphModule(
+    return folded_module_cls(
         split,
         split.graph,
         root_const_gm.graph,

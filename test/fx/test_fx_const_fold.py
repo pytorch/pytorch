@@ -87,6 +87,35 @@ class TestConstFold(TestCase):
         fold_result = mod_folded(in_x, in_y)
         self.assertTrue(torch.equal(fold_result, base_result))
 
+    def test_deferred_folding_refreshes_child_and_runs_hooks_once(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.tensor([3.0]))
+
+            def forward(self, x):
+                return x + (self.weight + self.weight)
+
+        folded = const_fold.split_const_subgraphs(Model(), defer_recompile=True)
+        child = folded.const_subgraph_module
+        self.assertIsNotNone(child)
+        self.assertTrue(child._needs_recompile())
+        _ = child.code
+        (add,) = child.graph.find_nodes(op="call_function", target=operator.add)
+        add.target = operator.mul
+        folded.recompile()
+
+        def increment(module, args, output):
+            return output + 1
+
+        with child.register_forward_hook(increment), folded.register_forward_hook(
+            increment
+        ):
+            folded.run_folding()
+            self.assertTrue(folded._needs_recompile())
+            # One hook on the constant (3 * 3 + 1), one on the result (1 + 10 + 1).
+            self.assertEqual(folded(torch.tensor([1.0])), torch.tensor([12.0]))
+
     def test_const_fold_basic_one_attr_name_collision(self):
         r"""
         Perform constant folding conversion, from original mod to split constant folding
