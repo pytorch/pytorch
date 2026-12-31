@@ -16,6 +16,7 @@ try:
         test_dataclasses,
         test_decorators,
         test_dicts,
+        test_dicts_dunder_dict,
         test_exceptions,
         test_functions,
         test_functions_descriptors,
@@ -68,6 +69,7 @@ except ImportError:
     import test_dataclasses
     import test_decorators
     import test_dicts
+    import test_dicts_dunder_dict
     import test_exceptions
     import test_functions
     import test_functions_descriptors
@@ -147,6 +149,7 @@ tests = [
     test_dataclasses.DataclassTests,
     test_decorators.DecoratorTests,
     test_dicts.DictTests,
+    test_dicts_dunder_dict.DunderDictTests,
     test_exceptions.ExceptionTests,
     test_functions.FunctionTests,
     test_functions.DefaultsTests,
