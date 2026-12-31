@@ -1025,6 +1025,23 @@ class TestBenchmarkUtils(TestCase):
         self.assertEqual(columnwise_colored_actual, columnwise_colored_expected)
         self.assertEqual(rowwise_colored_actual, rowwise_colored_expected)
 
+    def test_compare_without_description(self):
+        result = benchmark_utils.Timer("pass", label="test", env="cpu").timeit(1)
+        table = str(benchmark_utils.Compare([result]))
+        header = [cell.strip() for cell in table.splitlines()[1].split("|")]
+        self.assertEqual(header, ["", ""])
+
+    def test_compare_mixed_descriptions(self):
+        results = [
+            benchmark_utils.Timer(
+                "pass", label="test", env="cpu", description=description
+            ).timeit(1)
+            for description in (None, "", "timing")
+        ]
+        table = str(benchmark_utils.Compare(results))
+        header = [cell.strip() for cell in table.splitlines()[1].split("|")]
+        self.assertEqual(header, ["", "", "", "timing"])
+
     @unittest.skipIf(
         IS_WINDOWS and os.getenv("VC_YEAR") == "2019", "Random seed only accepts int32"
     )
