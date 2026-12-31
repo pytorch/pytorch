@@ -3605,6 +3605,180 @@ class OutputGraph(OutputGraphCommon):
                         restart_reason="source-less requires_grad_() intermediate leaked as output"
                     )
 
+    def _finalize_output_graph(
+        self,
+        tx: "InstructionTranslatorBase",
+        rv: list[VariableTracker],
+        root: FakeRootModule,
+        name: str,
+    ) -> None:
+        """
+        Adds the output node for rv to self.graph and prepares the graph for
+        the backend: graph deduplication, deferred runtime asserts, pruning of
+        unused graph inputs and, if enabled, a canonical node order.
+        """
+        output_node = self.create_node(
+            "output",
+            "output",
+            (self.current_tracer.create_arg(tuple(x.as_proxy() for x in rv)),),
+            {},
+        )
+        sub_gms = self.dedup_pass()
+        root.add_nn_modules(sub_gms)  # type: ignore[arg-type]
+
+        self.current_tracer.node_metadata.copy_original_meta(tx, output_node)
+        if not config.do_not_emit_runtime_asserts:
+            # There is a rare scenario where codegen_suffix adds a new entry
+            # to self.nn_modules while `root` knows only about the
+            # nn_modules at the time of its creation. This causes failures
+            # while creating the graph module because self.graph and root
+            # are out of sync. This only happens for `get_attr` nodes, so
+            # here we clean up the get_attr nodes that are unused.
+            with dynamo_timed("insert_deferred_runtime_asserts"):
+                for _, subgraph in sorted(root._modules.items()):
+                    if isinstance(subgraph, fx.GraphModule):
+                        insert_deferred_runtime_asserts(
+                            subgraph,
+                            self.shape_env,
+                            name,
+                            export=self.export,
+                        )
+                self.remove_unused_get_attr_nodes()
+                insert_deferred_runtime_asserts(
+                    _make_graph_module(root, self.graph),
+                    self.shape_env,
+                    name,
+                    export=self.export,
+                )
+        # NB: deferred runtime asserts can keep graphargs live, so make sure
+        # those are inserted before pruning
+        self.remove_unused_graphargs()
+        ncalls = count_calls(self.graph)
+        counters["stats"]["calls_captured"] += ncalls
+
+        self.remove_tensorify_specialized_graphargs()
+
+        # free a bit of memory
+        self.real_value_cache.clear()
+
+        # CA backward graphs have side-effecting ops (call_accumulate_grad,
+        # call_hook) that is_impure() doesn't flag, and a fixed positional
+        # placeholder layout that must not be reordered.
+        #
+        # Export canonicalizes in torch.export._trace._produce_aten_artifact
+        # so both strict and non-strict export produce the same node order.
+        if (
+            config.canonicalize_output_graph_node_order
+            and not self.export
+            and not torch.compiler.is_exporting()
+            and not torch._dynamo.compiled_autograd.in_compiled_autograd_region
+        ):
+            _canonicalize_graph(self.graph)
+
+    def _make_output_graph_module(
+        self, root: FakeRootModule, name: str
+    ) -> fx.GraphModule:
+        """
+        Makes the GraphModule handed to the backend, with the metadata
+        Dynamo attaches to it, and logs it.
+        """
+        gm = _make_graph_module(root, self.graph)
+
+        from .dce_extra_outputs import dce_hop_extra_outputs
+
+        dce_hop_extra_outputs(gm)
+
+        # Saved tensors hooks are not used by the graph.
+        # GraphModule by default only copies used in the graph submodules.
+        # Copying them into the result graph manually.
+        if self.saved_tensors_hooks_subgraph_names:
+            for subgraph_name in self.saved_tensors_hooks_subgraph_names:
+                setattr(gm, subgraph_name, getattr(root, subgraph_name))
+
+        for register_finalizer in self.register_finalizer_fns:
+            register_finalizer(gm)
+
+        if next(gm.parameters(), None) is not None:
+            # If dynamo produces a graph with parameters, skip package stuff
+            # Bypass output graph
+            if self.package is not None:
+                self.package.note_compute()
+            self.bypass_package(
+                "Graph contains named parameters due to static addresses.",
+                gm=gm.print_readable(
+                    print_output=False, include_stride=True, include_device=True
+                ),
+            )
+
+        if self.package is not None:
+            gm._backend_id = name  # pyrefly: ignore[bad-argument-type]
+            self.package.add_backend_graph(name, gm)
+
+        # pyrefly: ignore[bad-argument-type]
+        gm.compile_subgraph_reason = self.compile_subgraph_reason
+        # pyrefly: ignore[bad-argument-type]
+        gm.meta["dynamo_flat_name_to_original_fqn"] = (
+            self.dynamo_flat_name_to_original_fqn.copy()
+        )
+        gm.meta["dynamo_compile_id"] = self.dynamo_compile_id
+        gm.meta["backend_id"] = name
+
+        if self.cudagraph_annotation is not None:
+            gm.meta["cudagraph_annotation"] = self.cudagraph_annotation
+
+        graph_code_log.debug(
+            "%s",
+            lazy_format_graph_code(
+                name, gm, include_stride=True, include_device=True, colored=True
+            ),
+        )
+        torch._logging.trace_structured(
+            "dynamo_output_graph",
+            lambda: {"sizes": self.get_graph_sizes_structured()},
+            payload_fn=lambda: gm.print_readable(
+                print_output=False, include_stride=True, include_device=True
+            ),
+        )
+        return gm
+
+    def _install_backend_fake_mode(
+        self,
+    ) -> torch._subclasses.FakeTensorMode | CppFakeTensorMode:
+        """
+        Gives the backend a fresh FakeTensorMode that shares the ShapeEnv of
+        the tracing one (not for export). Returns the FakeTensorMode used
+        for tracing.
+        """
+        old_fake_mode = self.tracing_context.fake_mode
+        if old_fake_mode is None:
+            raise AssertionError("old_fake_mode must not be None")
+        # Store old_fake_mode so it can be cleared at end of compile
+        self._old_fake_mode = old_fake_mode
+        if not self.export:
+            import torch._functorch.config as _config
+
+            with _config.patch(fake_tensor_allow_unsafe_data_ptr_access=False):
+                # TODO(voz): The way export uses gm, and fake tensors, is not supported with us resetting
+
+                # Why create a new FakeTensorMode?
+                #
+                # The reason this needs to be done is because when we do Dynamo tracing, fake
+                # tensors can have their metadata mutated. Thus, the fake tensor we allocated
+                # for any given tensor may no longer be valid for the beginning trace of the
+                # graph. Nor is it convenient to "clone" the input tensors before mutating them,
+                # since you have to preserve aliasing. So we just reconstruct the FakeTensorMode
+                # from scratch when we go to AOTAutograd. But the ShapeEnv must be preserved as
+                # Dynamo made decisions about what is dynamic or not / guards from the user code
+                # that is not in graph.
+                backend_fake_mode = torch._subclasses.FakeTensorMode(
+                    shape_env=old_fake_mode.shape_env,
+                )
+            # TODO(voz): Ostensibly, this should be scoped and
+            # restore back to old_fake_mode, but doing so currently violates
+            # a lot of fake_tensor ownership assumptions and runs afoul of detect_fake_mode
+            self.tracing_context.fake_mode = backend_fake_mode
+        return old_fake_mode
+
     def compile_and_call_fx_graph(
         self,
         tx: "InstructionTranslatorBase",
@@ -3650,150 +3824,10 @@ class OutputGraph(OutputGraphCommon):
             # This would cause double backward issues in aot_autograd
             self._validate_outputs_safe_for_autograd_nodes(rv, tx)
 
-            output_node = self.create_node(
-                "output",
-                "output",
-                (self.current_tracer.create_arg(tuple(x.as_proxy() for x in rv)),),
-                {},
-            )
-            sub_gms = self.dedup_pass()
-            root.add_nn_modules(sub_gms)  # type: ignore[arg-type]
-
-            self.current_tracer.node_metadata.copy_original_meta(tx, output_node)
-            if not config.do_not_emit_runtime_asserts:
-                # There is a rare scenario where codegen_suffix adds a new entry
-                # to self.nn_modules while `root` knows only about the
-                # nn_modules at the time of its creation. This causes failures
-                # while creating the graph module because self.graph and root
-                # are out of sync. This only happens for `get_attr` nodes, so
-                # here we clean up the get_attr nodes that are unused.
-                with dynamo_timed("insert_deferred_runtime_asserts"):
-                    for _, subgraph in sorted(root._modules.items()):
-                        if isinstance(subgraph, fx.GraphModule):
-                            insert_deferred_runtime_asserts(
-                                subgraph,
-                                self.shape_env,
-                                name,
-                                export=self.export,
-                            )
-                    self.remove_unused_get_attr_nodes()
-                    insert_deferred_runtime_asserts(
-                        _make_graph_module(root, self.graph),
-                        self.shape_env,
-                        name,
-                        export=self.export,
-                    )
-            # NB: deferred runtime asserts can keep graphargs live, so make sure
-            # those are inserted before pruning
-            self.remove_unused_graphargs()
-            ncalls = count_calls(self.graph)
-            counters["stats"]["calls_captured"] += ncalls
-
-            self.remove_tensorify_specialized_graphargs()
-
-            # free a bit of memory
-            self.real_value_cache.clear()
-
-            # CA backward graphs have side-effecting ops (call_accumulate_grad,
-            # call_hook) that is_impure() doesn't flag, and a fixed positional
-            # placeholder layout that must not be reordered.
-            #
-            # Export canonicalizes in torch.export._trace._produce_aten_artifact
-            # so both strict and non-strict export produce the same node order.
-            if (
-                config.canonicalize_output_graph_node_order
-                and not self.export
-                and not torch.compiler.is_exporting()
-                and not torch._dynamo.compiled_autograd.in_compiled_autograd_region
-            ):
-                _canonicalize_graph(self.graph)
-
-            gm = _make_graph_module(root, self.graph)
-
-            from .dce_extra_outputs import dce_hop_extra_outputs
-
-            dce_hop_extra_outputs(gm)
-
-            # Saved tensors hooks are not used by the graph.
-            # GraphModule by default only copies used in the graph submodules.
-            # Copying them into the result graph manually.
-            if self.saved_tensors_hooks_subgraph_names:
-                for subgraph_name in self.saved_tensors_hooks_subgraph_names:
-                    setattr(gm, subgraph_name, getattr(root, subgraph_name))
-
-            for register_finalizer in self.register_finalizer_fns:
-                register_finalizer(gm)
-
-            if next(gm.parameters(), None) is not None:
-                # If dynamo produces a graph with parameters, skip package stuff
-                # Bypass output graph
-                if self.package is not None:
-                    self.package.note_compute()
-                self.bypass_package(
-                    "Graph contains named parameters due to static addresses.",
-                    gm=gm.print_readable(
-                        print_output=False, include_stride=True, include_device=True
-                    ),
-                )
-
-            if self.package is not None:
-                gm._backend_id = name  # pyrefly: ignore[bad-argument-type]
-                self.package.add_backend_graph(name, gm)
-
-            # pyrefly: ignore[bad-argument-type]
-            gm.compile_subgraph_reason = self.compile_subgraph_reason
-            # pyrefly: ignore[bad-argument-type]
-            gm.meta["dynamo_flat_name_to_original_fqn"] = (
-                self.dynamo_flat_name_to_original_fqn.copy()
-            )
-            gm.meta["dynamo_compile_id"] = self.dynamo_compile_id
-            gm.meta["backend_id"] = name
-
-            if self.cudagraph_annotation is not None:
-                gm.meta["cudagraph_annotation"] = self.cudagraph_annotation
-
-            graph_code_log.debug(
-                "%s",
-                lazy_format_graph_code(
-                    name, gm, include_stride=True, include_device=True, colored=True
-                ),
-            )
-            torch._logging.trace_structured(
-                "dynamo_output_graph",
-                lambda: {"sizes": self.get_graph_sizes_structured()},
-                payload_fn=lambda: gm.print_readable(
-                    print_output=False, include_stride=True, include_device=True
-                ),
-            )
+            self._finalize_output_graph(tx, rv, root, name)
+            gm = self._make_output_graph_module(root, name)
             self.call_cleanup_hooks()
-            old_fake_mode = self.tracing_context.fake_mode
-            if old_fake_mode is None:
-                raise AssertionError("old_fake_mode must not be None")
-            # Store old_fake_mode so it can be cleared at end of compile
-            self._old_fake_mode = old_fake_mode
-            if not self.export:
-                import torch._functorch.config as _config
-
-                with _config.patch(fake_tensor_allow_unsafe_data_ptr_access=False):
-                    # TODO(voz): The way export uses gm, and fake tensors, is not supported with us resetting
-
-                    # Why create a new FakeTensorMode?
-                    #
-                    # The reason this needs to be done is because when we do Dynamo tracing, fake
-                    # tensors can have their metadata mutated. Thus, the fake tensor we allocated
-                    # for any given tensor may no longer be valid for the beginning trace of the
-                    # graph. Nor is it convenient to "clone" the input tensors before mutating them,
-                    # since you have to preserve aliasing. So we just reconstruct the FakeTensorMode
-                    # from scratch when we go to AOTAutograd. But the ShapeEnv must be preserved as
-                    # Dynamo made decisions about what is dynamic or not / guards from the user code
-                    # that is not in graph.
-                    backend_fake_mode = torch._subclasses.FakeTensorMode(
-                        shape_env=old_fake_mode.shape_env,
-                    )
-                # TODO(voz): Ostensibly, this should be scoped and
-                # restore back to old_fake_mode, but doing so currently violates
-                # a lot of fake_tensor ownership assumptions and runs afoul of detect_fake_mode
-                self.tracing_context.fake_mode = backend_fake_mode
+            old_fake_mode = self._install_backend_fake_mode()
 
             example_inputs = self.example_inputs()
 
