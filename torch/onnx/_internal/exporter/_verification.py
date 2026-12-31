@@ -144,7 +144,13 @@ def _compare_tensors(
     ):
         # Compare before promotion so integer subtraction cannot overflow.
         # This mask also preserves mismatches that float64 rounds to zero.
-        integer_mismatch = expected != actual
+        # PyTorch does not support direct equality for every mixed signed/
+        # unsigned integer dtype pair (for example, int64 and uint64).
+        # Keep the exact mismatch mask when the dtypes match; mixed-dtype
+        # comparisons use float64 promotion, as subtraction does below.
+        integer_mismatch = (
+            expected != actual if expected.dtype == actual.dtype else None
+        )
         expected = expected.to(torch.float64)
         actual = actual.to(torch.float64)
     if torch.is_complex(expected):
