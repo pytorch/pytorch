@@ -5810,16 +5810,17 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                     return_value=torch.device("cuda"),
                 ),
                 patch.object(torch.accelerator, "is_available", return_value=True),
-                patch.object(
-                    torch.accelerator, "current_device_index", return_value=0
-                ) as get_device_index,
+                patch(
+                    "torch._inductor.codecache._pin_device_index",
+                    return_value=torch.device("cuda", 0),
+                ) as pin_device_index,
             ):
                 with sanitize_gm_for_cache(gm):
                     key0, _ = autograd_cache_key(gm, example_inputs, aot_config, None)
-                get_device_index.return_value = 1
+                pin_device_index.return_value = torch.device("cuda", 1)
                 with sanitize_gm_for_cache(gm):
                     key1, _ = autograd_cache_key(gm, example_inputs, aot_config, None)
-                return key0, key1, get_device_index.call_count
+                return key0, key1, pin_device_index.call_count
 
         with self.subTest("cpu_input_to_cuda"):
             gm = torch.fx.symbolic_trace(lambda x: (x.to("cuda") + 1,))
