@@ -105,6 +105,7 @@
 #include <torch/csrc/utils/init.h>
 #include <torch/csrc/utils/pycfunction_helpers.h>
 #include <torch/csrc/utils/python_arg_parser.h>
+#include <torch/csrc/utils/python_arg_parser_fast.h>
 #include <torch/csrc/utils/python_dispatch.h>
 #include <torch/csrc/utils/python_raii.h>
 #include <torch/csrc/utils/python_strings.h>
@@ -2813,6 +2814,19 @@ PyObject* initModule() {
       py::arg("overwrite") = true);
   py_module.def("_unsetenv", &c10::utils::unset_env);
 
+  if (auto v = c10::utils::check_env("TORCH_FAST_PARSE")) {
+    torch::fast_parse::g_fast_parse_enabled.store(
+        *v, std::memory_order_relaxed);
+  }
+  py_module.def("_set_fast_parse_enabled", [](bool enabled) {
+    torch::fast_parse::g_fast_parse_enabled.store(
+        enabled, std::memory_order_relaxed);
+  });
+  py_module.def("_is_fast_parse_enabled", []() {
+    return torch::fast_parse::g_fast_parse_enabled.load(
+        std::memory_order_relaxed);
+  });
+
   {
     using at::impl::FakeDispatchCategory;
     auto add_for = [](FakeDispatchCategory category) {
@@ -4097,6 +4111,10 @@ Example::
   return module;
   END_HANDLE_TH_ERRORS
 }
+
+namespace torch::fast_parse {
+std::atomic<bool> g_fast_parse_enabled{true};
+} // namespace torch::fast_parse
 
 // Checks that the _C shared library isn't initialized multiple times. This
 // can happen if the same csrc files are compiled into multiple shared
