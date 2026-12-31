@@ -114,8 +114,8 @@ template <typename T, typename acc_t>
 constexpr int64_t kAccVecsPerStep = kParityVecSize<T> / MomentsVec<acc_t>::size();
 
 // Widens a MomentsVec<float> to two MomentsVec<acc_t>, the lower half first.
-template <typename acc_t>
-inline std::array<MomentsVec<acc_t>, 2> WidenMomentsVec(const MomentsVec<float>& x) {
+template <typename acc_t, typename Vec>
+inline std::array<MomentsVec<acc_t>, 2> WidenMomentsVec(const Vec& x) {
   using Vec1 = vec::VectorizedN<float, 1>;
   if constexpr (kParityVecRegs == 1) {
     const auto wide{vec::convert<acc_t, 2, float, 1>(Vec1{x})};
