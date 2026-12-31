@@ -4741,7 +4741,9 @@ class TestFxGraphCacheHashing(TestCase):
             graph.output((add, arange))
             return torch.fx.GraphModule({}, graph)
 
-        def keys_for_devices(gm, example_inputs, *, compile_on_one_rank=False):
+        def keys_for_devices(
+            gm, example_inputs, *, compile_on_one_rank=False, initialized=True
+        ):
             pickler_gm = (
                 gm if gm is not None else torch.fx.GraphModule({}, torch.fx.Graph())
             )
@@ -4754,16 +4756,19 @@ class TestFxGraphCacheHashing(TestCase):
                 ),
                 mock.patch.object(torch.accelerator, "is_available", return_value=True),
                 mock.patch(
-                    "torch._inductor.codecache._pin_device_index",
-                    return_value=torch.device("cuda", 0),
-                ) as pin_device_index,
+                    "torch._inductor.codecache.is_accelerator_initialized",
+                    return_value=initialized,
+                ),
+                mock.patch.object(
+                    torch.accelerator, "current_device_index", return_value=0
+                ) as get_device_index,
             ):
                 details0 = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
                 key0 = FxGraphCachePickler(pickler_gm).get_key(details0)
-                pin_device_index.return_value = torch.device("cuda", 1)
+                get_device_index.return_value = 1
                 details1 = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
                 key1 = FxGraphCachePickler(pickler_gm).get_key(details1)
-                return key0, key1, pin_device_index.call_count
+                return key0, key1, get_device_index.call_count
 
         with self.subTest("cpu_input_cuda_factory"):
             key0, key1, _ = keys_for_devices(
@@ -4805,6 +4810,13 @@ class TestFxGraphCacheHashing(TestCase):
                 make_input_and_arange_gm(fake_cpu),
                 [fake_cpu],
                 compile_on_one_rank=True,
+            )
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
+
+        with self.subTest("uninitialized_accelerator_skips_device_query"):
+            key0, key1, calls = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu), [fake_cpu], initialized=False
             )
             self.assertEqual(key0, key1)
             self.assertEqual(calls, 0)

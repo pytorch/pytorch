@@ -123,6 +123,7 @@ from torch._inductor.utils import (
     determine_aoti_mmap_flags,
     fp32_matmul_precision_key,
     get_cpp_wrapper_header_device,
+    is_accelerator_initialized,
     is_linux,
     is_windows,
     parallel_num_threads,
@@ -137,7 +138,6 @@ from torch._library.simple_registry import singleton as _simple_registry
 from torch._library.utils import BUILTIN_NAMESPACES
 from torch._logging import trace_structured
 from torch._subclasses.fake_tensor import (
-    _pin_device_index,
     extract_tensor_metadata,
     FakeTensor,
     is_fake,
@@ -2030,10 +2030,10 @@ class FxGraphHashDetails:
         # no tensor inputs are present. Pure-CPU graphs are skipped to preserve
         # cross-device CPU cache sharing, and compile_on_one_rank is skipped to
         # preserve cross-rank cache reuse.
-        # The index is the one FakeTensor gives an unqualified device, read
-        # without initializing the accelerator: a forked child of a process that
-        # initialized it cannot, so torch.accelerator.current_device_index()
-        # raises there.
+        # An accelerator that is not initialized keys on index 0, which is what
+        # FakeTensor gives an unqualified device then. Asking for the current
+        # index would initialize it, and that raises in a forked child of a
+        # process that already did.
         acc = torch.accelerator.current_accelerator()
         if (
             not self.compile_on_one_rank
@@ -2047,7 +2047,11 @@ class FxGraphHashDetails:
             )
             and torch.accelerator.is_available()
         ):
-            self.default_cuda_device_index = _pin_device_index(acc).index
+            self.default_cuda_device_index = (
+                torch.accelerator.current_device_index()
+                if is_accelerator_initialized(acc)
+                else 0
+            )
 
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
