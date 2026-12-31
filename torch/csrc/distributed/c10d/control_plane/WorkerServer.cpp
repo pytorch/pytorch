@@ -161,6 +161,7 @@ void WorkerServer::shutdown() {
   serverThread_.join();
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 WorkerServer::~WorkerServer() {
   if (serverThread_.joinable()) {
     C10D_WARNING("WorkerServer destructor called without shutdown");
