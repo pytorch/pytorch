@@ -14,7 +14,7 @@ fi
 
 if [[ "$DESIRED_CUDA" == 'xpu' ]]; then
     export VC_YEAR=2022
-    export XPU_VERSION=2026.2
+    export XPU_VERSION=2026.3
 fi
 
 echo "Free space on filesystem before build:"

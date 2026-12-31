@@ -37,6 +37,12 @@ if not [%XPU_VERSION%]==[] if [%XPU_VERSION%]==[2026.2] (
     set XPU_EXTRA_VERSION=2026.2.1+6
 )
 
+if not [%XPU_VERSION%]==[] if [%XPU_VERSION%]==[2026.3] (
+    set XPU_BUNDLE_URL=https://registrationcenter-download.intel.com/akdlm/IRC_NAS/02d49871-1688-442c-982d-a03607e112ca/intel-omix-2026.3.0.133_offline.exe
+    set XPU_BUNDLE_PRODUCT_NAME=intel.oneapi.win.omix.product
+    set XPU_BUNDLE_VERSION=2026.3.0+131
+)
+
 :: Check if XPU bundle is target version or already installed
 if exist "%XPU_BUNDLE_PARENT_DIR%\Installer\installer.exe" goto xpu_bundle_ver_check
 goto xpu_bundle_install
