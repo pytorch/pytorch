@@ -352,7 +352,9 @@ def batch_norm_backward(
 
 
 _register_jit_decomposition_for_jvp(torch.ops.aten.trace.default, use_python=True)
-_register_jit_decomposition_for_jvp(torch.ops.aten.nll_loss_backward.default)
+_register_jit_decomposition_for_jvp(
+    torch.ops.aten.nll_loss_backward.default, use_python=True
+)
 _register_jit_decomposition_for_jvp(torch.ops.aten.nll_loss2d_backward.default)
 _register_jit_decomposition_for_jvp(torch.ops.aten._log_softmax_backward_data.default)
 _register_jit_decomposition_for_jvp(torch.ops.aten._softmax_backward_data.default)

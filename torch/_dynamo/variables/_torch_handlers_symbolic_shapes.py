@@ -109,6 +109,12 @@ def handle_has_free_unbacked_symbols(
                     example_value
                 )
             )
+    elif isinstance(x, SymNodeVariable):
+        return variables.ConstantVariable.create(
+            torch.fx.experimental.symbolic_shapes.has_free_unbacked_symbols(x.sym_num)
+        )
+    elif x.is_python_constant() and isinstance(x.as_python_constant(), int):
+        return variables.ConstantVariable.create(False)
     return None
 
 
