@@ -1444,6 +1444,78 @@ def _coor_match_current_accelerator(tracer: _ProxyTracer, device: torch.device) 
     return True
 
 
+def _unflatten_constants(
+    f_flat_args_kwargs: list[object], spec: pytree.TreeSpec
+) -> tuple[Any, Any]:
+    """Unflatten the arguments of an op with each proxy replaced by its constant."""
+    const_flat_args_kwargs = [
+        t.constant if isinstance(t, _ProxyTensor) else t for t in f_flat_args_kwargs
+    ]
+    return pytree.tree_unflatten(const_flat_args_kwargs, spec)
+
+
+def _propagate_constant(
+    proxy_mode: ProxyTorchDispatchMode,
+    func: OpOverload,
+    args: tuple[object, ...],
+    out: Any,
+    f_flat_args_kwargs: list[object],
+    spec: pytree.TreeSpec,
+    all_constant: bool,
+) -> object:
+    # In some circumstances, we will be tracing in a situation where a tensor
+    # is *statically* known to be a constant (currently, this only happens if
+    # you run torch.tensor; deterministic factory functions like torch.arange
+    # don't get this treatment).  When the tensor in question is small, it's
+    # helpful to due constant propagation in case we call item() (in which
+    # case we can return the constant value that is known, rather than give
+    # an error.)  The logic here tests if constant propagation is possible
+    # (because all of the inputs are constant).  If so, we disable fake tensor
+    # mode (if it is on) and do true compute on the constant.
+    #
+    # It's worth highlighting that we're making a policy decision here.
+    # There is a potential that the tensor is actually quite large, and we
+    # don't actually want to run the compute.  The tensor being quite large
+    # is one of the reasons why factory functions don't get this treatment
+    # (since they can be quite large; if a parameter is initialized to a
+    # constant value it will be!)  Similarly, there is also a potential
+    # to run an operator that blows up the size of a small tensor; we don't
+    # protect against this case, but we could force, e.g., only single
+    # element constant computation by testing the numel of the result before
+    # propagating const-ness.  Similarly, we don't require the constant to
+    # live on CPU, but we could.
+    any_constant = any(
+        t.constant is not None
+        for t in f_flat_args_kwargs
+        if isinstance(t, _ProxyTensor)
+    )
+
+    def is_tensor_value_cacheable(t: Tensor) -> bool:
+        # CUDA graph capture defers computation until replay, so no value is ready to cache.
+        deferred = proxy_mode.cuda_graph_tracing_mode and t.is_cuda
+        return not deferred and t.numel() <= CONSTANT_NUMEL_LIMIT
+
+    # If this is a lift, the input tensor is guaranteed to be a
+    # constant, so we keep a copy of the original argument along so
+    # we can query it if we're asked to item() it at some later point
+    if func is aten.lift_fresh_copy.default and is_tensor_value_cacheable(out):
+        with unset_fake_temporarily():
+            if not isinstance(args[0], (Proxy, Tensor)):
+                raise AssertionError(f"Expected Proxy or Tensor, got {type(args[0])}")
+            return args[0].clone()
+    if (
+        torch.Tag.nondeterministic_seeded not in func.tags
+        and all_constant
+        and any_constant
+        and pytree.tree_all_only(Tensor, is_tensor_value_cacheable, out)
+    ):
+        # NB: do NOT include factories as constants
+        with unset_fake_temporarily():
+            const_args, const_kwargs = _unflatten_constants(f_flat_args_kwargs, spec)
+            return func(*const_args, **const_kwargs)
+    return None
+
+
 def proxy_call(
     proxy_mode: ProxyTorchDispatchMode,
     func: OpOverload,
@@ -1508,13 +1580,7 @@ def proxy_call(
     if torch.Tag.data_dependent_output in func.tags:
         # Check if all of the Tensor inputs are constants
         if all_constant:
-            const_flat_args_kwargs = [
-                t.constant if isinstance(t, _ProxyTensor) else t
-                for t in f_flat_args_kwargs
-            ]
-            const_args, const_kwargs = pytree.tree_unflatten(
-                const_flat_args_kwargs, spec
-            )
+            const_args, const_kwargs = _unflatten_constants(f_flat_args_kwargs, spec)
             with unset_fake_temporarily():
                 return func(*const_args, **const_kwargs)
         # If any of the Tensor inputs are "real" (not FakeTensor), we may
@@ -1599,66 +1665,13 @@ def proxy_call(
         with _enable_thunkify(proxy_mode.tracer):
             out = func(*args, **kwargs)
 
-    # In some circumstances, we will be tracing in a situation where a tensor
-    # is *statically* known to be a constant (currently, this only happens if
-    # you run torch.tensor; deterministic factory functions like torch.arange
-    # don't get this treatment).  When the tensor in question is small, it's
-    # helpful to due constant propagation in case we call item() (in which
-    # case we can return the constant value that is known, rather than give
-    # an error.)  The logic here tests if constant propagation is possible
-    # (because all of the inputs are constant).  If so, we disable fake tensor
-    # mode (if it is on) and do true compute on the constant.
-    #
-    # It's worth highlighting that we're making a policy decision here.
-    # There is a potential that the tensor is actually quite large, and we
-    # don't actually want to run the compute.  The tensor being quite large
-    # is one of the reasons why factory functions don't get this treatment
-    # (since they can be quite large; if a parameter is initialized to a
-    # constant value it will be!)  Similarly, there is also a potential
-    # to run an operator that blows up the size of a small tensor; we don't
-    # protect against this case, but we could force, e.g., only single
-    # element constant computation by testing the numel of the result before
-    # propagating const-ness.  Similarly, we don't require the constant to
-    # live on CPU, but we could.
-    any_constant = any(
-        t.constant is not None
-        for t in f_flat_args_kwargs
-        if isinstance(t, _ProxyTensor)
-    )
-
+    # Only lift_fresh_copy or an op whose inputs are all constant can give a
+    # constant; skip the step for all other ops, the common case.
     constant = None
-
-    def is_tensor_value_cacheable(t: Tensor) -> bool:
-        # CUDA graph capture defers computation until replay, so no value is ready to cache.
-        deferred = proxy_mode.cuda_graph_tracing_mode and t.is_cuda
-        return not deferred and t.numel() <= CONSTANT_NUMEL_LIMIT
-
-    # If this is a lift, the input tensor is guaranteed to be a
-    # constant, so we keep a copy of the original argument along so
-    # we can query it if we're asked to item() it at some later point
-    if func is aten.lift_fresh_copy.default and is_tensor_value_cacheable(out):
-        with unset_fake_temporarily():
-            if not isinstance(args[0], (Proxy, Tensor)):
-                raise AssertionError(f"Expected Proxy or Tensor, got {type(args[0])}")
-            constant = args[0].clone()
-    elif (
-        torch.Tag.nondeterministic_seeded not in func.tags
-        and all_constant
-        and any_constant
-        and pytree.tree_all_only(Tensor, is_tensor_value_cacheable, out)
-    ):
-        # NB: do NOT include factories as constants
-        with unset_fake_temporarily():
-            const_flat_args_kwargs = [
-                t.constant if isinstance(t, _ProxyTensor) else t
-                for t in f_flat_args_kwargs
-            ]
-            const_args, const_kwargs = pytree.tree_unflatten(
-                const_flat_args_kwargs, spec
-            )
-            constant = func(*const_args, **const_kwargs)
-    else:
-        constant = None
+    if func is aten.lift_fresh_copy.default or all_constant:
+        constant = _propagate_constant(
+            proxy_mode, func, args, out, f_flat_args_kwargs, spec, all_constant
+        )
 
     track_tensor_tree(
         out,
