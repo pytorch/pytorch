@@ -482,6 +482,19 @@ def get_cpp_compiler(device_type: str | None = None) -> str:
     return compiler
 
 
+def get_fbcode_sleef_pic_archive() -> str | None:
+    """Return the path to fbcode's static PIC SLEEF archive, or None if unavailable."""
+    if not config.is_fbcode():
+        return None
+    sleef_pic_a = getattr(build_paths, "sleef_pic_a", None)
+    if not isinstance(sleef_pic_a, str):
+        sleef_lib_so = getattr(build_paths, "sleef_lib_so", None)
+        if not isinstance(sleef_lib_so, str):
+            return None
+        sleef_pic_a = os.path.join(os.path.dirname(sleef_lib_so), "libsleef_pic.a")
+    return sleef_pic_a if os.path.exists(sleef_pic_a) else None
+
+
 def get_ld_and_objcopy(use_relative_path: bool) -> tuple[str, str]:
     if _IS_WINDOWS:
         raise RuntimeError("Windows is not supported yet.")
@@ -497,6 +510,14 @@ def get_ld_and_objcopy(use_relative_path: bool) -> tuple[str, str]:
             ld = "ld"
             objcopy = "objcopy"
     return ld, objcopy
+
+
+def can_embed_cpu_triton() -> bool:
+    # CPU AOTI uses ELF symbol renaming and the fbcode relative-path toolchain.
+    if sys.platform != "linux":
+        return False
+    _, objcopy = get_ld_and_objcopy(use_relative_path=config.is_fbcode())
+    return shutil.which(objcopy) is not None
 
 
 def convert_cubin_to_obj(
