@@ -7,8 +7,13 @@ import io
 import math
 import os
 import pickle
+import sys
+import threading
 import types
 import typing
+import unittest
+import weakref
+from typing import Any
 from unittest import mock
 
 import torch
@@ -20,7 +25,7 @@ from torch._dynamo.guards import (
     is_portable_identity_guard,
     pickle_guards_state,
 )
-from torch._dynamo.package import load_guards_state
+from torch._dynamo.package import _PRUNED_VALUE_PID, load_guards_state
 from torch._dynamo.utils import get_type_dict_no_user_code, get_type_mro_no_user_code
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -32,6 +37,67 @@ from torch.testing._internal.common_utils import (
 class _Perm(enum.Flag):
     R = 1
     W = 2
+
+
+class UnpicklableDefault:
+    def __reduce__(self):
+        raise RuntimeError("unrelated default cannot pickle")
+
+
+class Inputs:
+    def __init__(self, x, unused):
+        self.x = x
+        self.unused = unused
+
+
+if torch.distributed.is_available():
+
+    class _PyBackend(torch._C._distributed_c10d.Backend):
+        # A Python backend, as torch/distributed/_nccl4py/backend.py defines one.
+        # Module-level: a <locals> class would hit the local-scope refusal that
+        # sits behind the unsupported-types branch even without this change.
+        def __init__(self):
+            super().__init__(0, 1)
+            self.calls = []
+
+
+class _ModuleWithGenerators(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.its = [(i for i in range(3))]
+        self.opts = {"k": (i for i in range(3))}
+        self.tagset = {(i for i in range(3))}
+        self.blob = bytearray(b"x")
+        self.empty = ()
+        self.cfg = {"a": 1}
+
+
+def _make_sum_callback():
+    def cb(x):
+        return x.sum((0, 1))
+
+    return cb
+
+
+_Cfg = collections.namedtuple("_Cfg", "opts")
+
+
+class _ModuleSharingAConstantTuple(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.cb = _make_sum_callback()
+        # The compiler folds equal constant tuples in one module into ONE object,
+        # so this unguarded attribute IS cb's `(0, 1)` code constant.
+        self.dims = (0, 1)
+
+
+class _ModuleWithDtypeAttr(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.dt = torch.float32
+        self.dev = torch.device("cpu")
+        self.dots = ...
+        self.empty = ()
 
 
 _RAW_DESCRIPTORS = [
@@ -477,6 +543,516 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
             GuardsStatePickler({id(fake): fake}, {}, {}, {}, io.BytesIO()).dump(
                 {"t": fake}
             )
+
+    def test_loader_turns_the_pruned_persistent_id_into_the_missing_sentinel(self):
+        # Every occurrence loads as ONE shared _Missing: the sentinel carries
+        # nothing but its reason, so distinct pruned values need not stay distinct.
+        class Pruning(pickle.Pickler):
+            def persistent_id(self, obj):
+                return _PRUNED_VALUE_PID if isinstance(obj, bytearray) else None
+
+        buf = io.BytesIO()
+        Pruning(buf).dump([bytearray(b"a"), bytearray(b"b"), 1])
+        out = load_guards_state(buf.getvalue())
+        self.assertIsInstance(out[0], _Missing)
+        self.assertIs(out[0], out[1])
+        self.assertEqual(out[2], 1)
+
+    def test_prunes_an_unguarded_builtin_container_holding_a_generator(self):
+        # The C pickler saves an exact list/dict/tuple by type and never consults
+        # reducer_override, so registering one in missing_values still left
+        # "cannot pickle 'generator' object". persistent_id sees every object.
+        m = _ModuleWithGenerators()
+        buf = io.BytesIO()
+        GuardsStatePickler({id(m): m, id(m.cfg): m.cfg}, {}, {}, {}, buf).dump(
+            {"m": m, "shared": ()}
+        )
+        out = load_guards_state(buf.getvalue())
+        self.assertIsInstance(out["m"].its, _Missing)
+        self.assertIs(out["m"].its, out["m"].opts)
+        self.assertIsInstance(out["m"].tagset, _Missing)
+        self.assertIsInstance(out["m"].blob, _Missing)
+        self.assertEqual(out["m"].cfg, {"a": 1})
+        self.assertEqual(out["m"].empty, ())
+        self.assertEqual(out["shared"], ())
+
+    def test_a_verbatim_default_element_survives_an_unguarded_alias(self):
+        # A value-guarded __defaults__ tuple travels whole, element by element.
+        # When an element is also an UNGUARDED module attribute, the module,
+        # pickled first, registers it mid-dump; persistent_id must still leave
+        # the verbatim tuple's element real, or EQUALS_MATCH misses forever.
+        m = _ModuleWithGenerators()
+
+        def fn(a, cfg=[1, m.cfg]):  # noqa: B006
+            return a
+
+        graph = types.SimpleNamespace(
+            guards=[],
+            local_scope={"m": m, "fn": fn},
+            global_scope={},
+            guard_on_key_order=set(),
+        )
+        builder = types.SimpleNamespace(
+            guard_tree_values={
+                id(m): m,
+                id(fn): fn,
+                id(fn.__defaults__): fn.__defaults__,
+            },
+            value_guarded_containers={id(fn.__defaults__): fn.__defaults__},
+        )
+        out = load_guards_state(
+            pickle_guards_state(types.SimpleNamespace(output_graph=graph), builder)
+        )
+        self.assertEqual(
+            out.output_graph.local_scope["fn"].__defaults__, ([1, {"a": 1}],)
+        )
+        # The protection is by object, so the module's alias stays real too.
+        self.assertEqual(out.output_graph.local_scope["m"].cfg, {"a": 1})
+
+    def test_a_verbatim_default_inside_a_namedtuple_survives_an_unguarded_alias(self):
+        # A tuple SUBCLASS inside a value-guarded __defaults__ must not stop the
+        # verbatim walk: the aliased dict below it would otherwise be substituted
+        # and EQUALS_MATCH, which falls back to == for a namedtuple, would miss.
+        m = _ModuleWithGenerators()
+
+        def fn(a, cfg=_Cfg(m.cfg)):
+            return a
+
+        graph = types.SimpleNamespace(
+            guards=[],
+            local_scope={"m": m, "fn": fn},
+            global_scope={},
+            guard_on_key_order=set(),
+        )
+        builder = types.SimpleNamespace(
+            guard_tree_values={
+                id(m): m,
+                id(fn): fn,
+                id(fn.__defaults__): fn.__defaults__,
+            },
+            value_guarded_containers={id(fn.__defaults__): fn.__defaults__},
+        )
+        out = load_guards_state(
+            pickle_guards_state(types.SimpleNamespace(output_graph=graph), builder)
+        )
+        self.assertEqual(
+            out.output_graph.local_scope["fn"].__defaults__, (_Cfg({"a": 1}),)
+        )
+
+    def test_an_unguarded_tuple_shared_with_a_code_constant_is_not_substituted(self):
+        # A guarded <locals> callback is rebuilt by value, co_consts included; an
+        # unguarded tuple attribute that is the same object must not turn that
+        # constant into the sentinel, so tuples stay on the C fast path.
+        m = _ModuleSharingAConstantTuple()
+        self.assertIs(m.dims, m.cb.__code__.co_consts[1])
+        buf = io.BytesIO()
+        GuardsStatePickler({id(m): m, id(m.cb): m.cb}, {}, {}, {}, buf).dump({"m": m})
+        out = load_guards_state(buf.getvalue())["m"]
+        self.assertEqual(out.cb.__code__.co_consts[1], (0, 1))
+        self.assertEqual(out.cb(torch.ones(2, 3)), torch.tensor(6.0))
+        self.assertEqual(out.dims, (0, 1))
+
+    def test_loader_rejects_a_foreign_persistent_id(self):
+        class Foreign(pickle.Pickler):
+            def persistent_id(self, obj):
+                return "foo" if obj == "X" else None
+
+        buf = io.BytesIO()
+        Foreign(buf).dump(["X"])
+        with self.assertRaisesRegex(
+            pickle.UnpicklingError, "unknown guards state persistent id 'foo'"
+        ):
+            load_guards_state(buf.getvalue())
+
+    def test_an_unguarded_interned_singleton_is_not_pruned(self):
+        # Pruning is keyed by id(): an unguarded module attribute holding
+        # torch.float32 registered the one dtype object as missing, and every
+        # tensor pickled after it then carried the sentinel as its dtype.
+        m = _ModuleWithDtypeAttr()
+        t = torch.randn(2)
+        buf = io.BytesIO()
+        state = {"m": m, "t": t, "dots": ..., "empty": ()}
+        GuardsStatePickler({id(m): m, id(t): t}, {}, {}, {}, buf).dump(state)
+        out = load_guards_state(buf.getvalue())
+        self.assertIs(out["m"].dt, torch.float32)
+        self.assertEqual(out["m"].dev, torch.device("cpu"))
+        self.assertEqual(out["t"].dtype, torch.float32)
+        # Ellipsis (a code constant of every `x[...]`) and () are shared too.
+        self.assertIs(out["dots"], ...)
+        self.assertEqual(out["empty"], ())
+
+    def test_a_non_literal_subclass_instance_is_still_pruned(self):
+        # The skip is by exact type: an IntEnum member is an int but not a
+        # shared literal, so an unguarded one still prunes to the sentinel.
+        class Color(enum.IntEnum):
+            RED = 1
+
+        m = _ModuleWithDtypeAttr()
+        m.color = Color.RED
+        buf = io.BytesIO()
+        GuardsStatePickler({id(m): m}, {}, {}, {}, buf).dump({"m": m})
+        self.assertIsInstance(load_guards_state(buf.getvalue())["m"].color, _Missing)
+
+    def test_an_unguarded_interned_singleton_local_is_not_pruned(self):
+        # The other registration site: pickle_guards_state marks every
+        # unguarded local-scope leaf as missing, so a bare dtype local poisoned
+        # the tensors' dtype the same way.
+        # A class is shared the same way: torch.Tensor is the pytype of every
+        # tensor payload, and the leaf loop has no callable filter. A <locals>
+        # class cannot be pickled by name, so it stays pruned.
+        class Local:
+            pass
+
+        t = torch.randn(2)
+        graph = types.SimpleNamespace(
+            guards=[],
+            local_scope={
+                "dt": torch.float32,
+                "cfg": {"cls": torch.Tensor, "local": Local},
+                "t": t,
+            },
+            global_scope={},
+            guard_on_key_order=set(),
+        )
+        builder = types.SimpleNamespace(
+            guard_tree_values={id(t): t}, value_guarded_containers={}
+        )
+        state = types.SimpleNamespace(output_graph=graph)
+        out = load_guards_state(pickle_guards_state(state, builder)).output_graph
+        self.assertIs(out.local_scope["dt"], torch.float32)
+        self.assertIs(out.local_scope["cfg"]["cls"], torch.Tensor)
+        self.assertIsInstance(out.local_scope["cfg"]["local"], _Missing)
+        self.assertEqual(out.local_scope["t"].dtype, torch.float32)
+
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    def test_unsupported_types_prune_unless_a_guard_reads_them(self):
+        # A c10d Backend is not a ProcessGroup, so an unguarded one failed the
+        # dump instead of pruning to the sentinel; a Python subclass of the C++
+        # Backend (the backend extension point) cannot be pickled either. A
+        # GUARDED unsupported value (a TYPE_MATCH on a stream local, a
+        # FAKE_SCRIPT_TYPE_MATCH on a process-group local) must not prune, or
+        # the rebuilt guard compares against the sentinel forever: it
+        # is refused by name, and pickle_guards_state re-raises that
+        # PackageError unchanged as the bypass reason.
+        from torch._C._distributed_c10d import Backend, ProcessGroup
+        from torch.distributed._backends.fake import FakeProcessGroup
+
+        pg = FakeProcessGroup._create_internal(0, world_size=2)
+        self.assertIsInstance(pg, Backend)
+        self.assertNotIsInstance(pg, ProcessGroup)
+        referent = _ModuleWithDtypeAttr()
+        objs = (
+            pg,
+            Backend(0, 1),
+            _PyBackend(),
+            ProcessGroup(0, 1),
+            torch.Stream(device="cpu"),
+        )
+        for obj in (*objs, weakref.ref(referent)):
+            with self.subTest(type(obj).__name__):
+                buf = io.BytesIO()
+                GuardsStatePickler({}, {}, {}, {}, buf).dump({"o": obj})
+                self.assertIsInstance(load_guards_state(buf.getvalue())["o"], _Missing)
+                graph = types.SimpleNamespace(
+                    guards=[],
+                    local_scope={"o": obj},
+                    global_scope={},
+                    guard_on_key_order=set(),
+                )
+                builder = types.SimpleNamespace(
+                    guard_tree_values={id(obj): obj}, value_guarded_containers={}
+                )
+                with self.assertRaisesRegex(
+                    PackageError,
+                    f"^a guard reads a {type(obj).__name__}, which cannot be",
+                ):
+                    pickle_guards_state(
+                        types.SimpleNamespace(output_graph=graph), builder
+                    )
+
+    def test_reduce_keeps_the_function_dict_key_set(self):
+        # __dict__ must round-trip with its key set intact: an unguarded value
+        # prunes to _Missing IN PLACE, exactly like the sibling containers
+        # (__defaults__/__kwdefaults__/__annotations__). Dropping the key
+        # instead shrinks the dict, so a guard reading its shape rebakes against
+        # the smaller dict at load and never matches again. See the attributes
+        # branch in _reduce_function_by_value.
+        def base(x):
+            return x
+
+        base.tag = 2.0  # guarded
+        base.cache = threading.Lock()  # unpicklable and unguarded
+        buf = io.BytesIO()
+        gtv = {id(base): base, id(base.tag): base.tag}
+        GuardsStatePickler(gtv, {}, {}, {}, buf).dump({"fn": base})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertEqual(set(out.__dict__), {"tag", "cache"})
+        self.assertEqual(out.__dict__["tag"], 2.0)
+        self.assertIsInstance(out.__dict__["cache"], _Missing)
+
+    def test_a_whole_tuple_guard_keeps_defaults_verbatim(self):
+        # An EQUALS_MATCH on the __defaults__ tuple rebakes its constant from the
+        # rebuilt function at load, so the tuple comes back whole even though an
+        # unguarded sibling sits beside a guarded element (a call-site default
+        # binding next to `f.__defaults__ == (...)` is ordinary code).
+        def base(x, a=Inputs(1, 2), b=Inputs(3, 4)):
+            return x
+
+        d = base.__defaults__
+        gtv = {id(base): base, id(d): d, id(d[1]): d[1]}
+        buf = io.BytesIO()
+        pickler = GuardsStatePickler(gtv, {}, {}, {id(d): d}, buf)
+        pickler.dump({"fn": base})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertIsInstance(out.__defaults__[0], Inputs)
+        self.assertIsInstance(out.__defaults__[1], Inputs)
+
+    def test_a_recorded_tuple_is_kept_verbatim_without_a_tree_entry(self):
+        # The recording alone decides a plain tuple. An EQUALS_MATCH registers
+        # the value it reads, so a recorded tuple is in guard_tree_values too;
+        # omitting it here is what tells the rule from the older two-step one,
+        # whose prune of a guarded tuple would be a silent forever-miss.
+        def base(x, a=Inputs(1, 2)):
+            return x
+
+        d = base.__defaults__
+        buf = io.BytesIO()
+        GuardsStatePickler({id(base): base}, {}, {}, {id(d): d}, buf).dump({"fn": base})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertIsInstance(out.__defaults__[0], Inputs)
+
+    def test_a_length_guarded_tuple_is_pruned_per_value(self):
+        # A tuple registered without a value guard (what bind_args installs on
+        # __defaults__ for any called function with a positional default) is
+        # pruned per value: its unguarded elements are dropped, the guarded one
+        # and the length survive.
+        def base(x, a=Inputs(1, 2), b=Inputs(3, 4)):
+            return x
+
+        d = base.__defaults__
+        gtv = {id(base): base, id(d): d, id(d[1]): d[1]}
+        buf = io.BytesIO()
+        GuardsStatePickler(gtv, {}, {}, {}, buf).dump({"fn": base})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertIsInstance(out.__defaults__[0], _Missing)
+        self.assertIsInstance(out.__defaults__[1], Inputs)
+
+    def test_a_container_subclass_stays_verbatim(self):
+        # A dict/tuple subclass is carried whole whenever it is kept: its type
+        # must survive for the guard reading the slot, so its values are not
+        # pruned either.
+        def base(x, *, a=Inputs(1, 2), b=Inputs(3, 4)):
+            return x
+
+        base.__kwdefaults__ = collections.OrderedDict(base.__kwdefaults__)
+        kw = base.__kwdefaults__
+        gtv = {id(base): base, id(kw): kw, id(kw["b"]): kw["b"]}
+        buf = io.BytesIO()
+        GuardsStatePickler(gtv, {}, {}, {}, buf).dump({"fn": base})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertIs(type(out.__kwdefaults__), collections.OrderedDict)
+        self.assertIsInstance(out.__kwdefaults__["a"], Inputs)
+
+    def test_pruned_shared_closure_cell_stays_shared(self):
+        # An unguarded shared cell prunes to a single _Missing cell, and the two
+        # functions closing over it must still share that one pruned cell;
+        # _prune_cell memoizes by the original cell's id. Rebuilding a fresh
+        # pruned cell per function would silently unshare them. See _prune_cell.
+        def outer():
+            shared = UnpicklableDefault()
+
+            def a():
+                return shared
+
+            def b():
+                return shared
+
+            return a, b
+
+        a, b = outer()
+        self.assertIs(a.__closure__[0], b.__closure__[0])
+        buf = io.BytesIO()
+        # Only the functions are rooted; the shared cell and its contents are
+        # omitted from guard_tree_values, so the cell is pruned.
+        gtv = {id(a): a, id(b): b}
+        GuardsStatePickler(gtv, {}, {}, {}, buf).dump({"a": a, "b": b})
+        out = load_guards_state(buf.getvalue())
+        self.assertIsInstance(out["a"].__closure__[0].cell_contents, _Missing)
+        self.assertIs(out["a"].__closure__[0], out["b"].__closure__[0])
+
+    def test_locals_function_prunes_unguarded_values(self):
+        # A <locals> function is rebuilt by value too, and used to carry its
+        # defaults and closure verbatim: one unpicklable unguarded neighbour
+        # bypassed the whole package. Pruning has to keep the signature's
+        # shape -- defaults length, kwdefaults keys -- so a guard reading the
+        # structure rather than the values still rebuilds against it.
+        def outer():
+            captured = UnpicklableDefault()
+
+            def inner(x, unused=UnpicklableDefault(), *, kw=UnpicklableDefault()):
+                return x, captured
+
+            return inner
+
+        fn = outer()
+        buf = io.BytesIO()
+        GuardsStatePickler({}, {}, {}, {}, buf).dump({"fn": fn})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertIsInstance(out.__defaults__[0], _Missing)
+        self.assertIsInstance(out.__kwdefaults__["kw"], _Missing)
+        self.assertIsInstance(out.__closure__[0].cell_contents, _Missing)
+
+    @unittest.skipIf(sys.version_info < (3, 12), "PEP 695 generic functions")
+    def test_reduce_prunes_unguarded_type_params(self):
+        # A generic function's __type_params__ holds TypeVars that do not pickle
+        # (pickle resolves them by name as typing.T and refuses), and
+        # functools.wraps copies __type_params__ onto every wrapper of a
+        # generic, so an unguarded one is pruned rather than failing the dump.
+        ns: dict[str, Any] = {}
+        exec("def gen[T](x: T):\n    return x\n", ns)
+        gen = ns["gen"]
+        buf = io.BytesIO()
+        GuardsStatePickler({id(gen): gen}, {}, {}, {}, buf).dump({"fn": gen})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertEqual(len(out.__type_params__), 1)
+        self.assertIsInstance(out.__type_params__[0], _Missing)
+
+    def test_a_raising_annotation_read_drops_the_set_but_not_a_recursion_error(self):
+        # The reducer's policy for a read that raises, which on 3.14 is the
+        # FORWARDREF read hitting an annotation that does real work outside a
+        # name lookup (the rule is in _reduce_function_by_value). The read
+        # itself is dead code below 3.14 and only one CI job runs a 3.14 shard,
+        # so patch the read: an expression that raises drops the set, since the
+        # prune makes the slot optional, while a RecursionError is the dump's
+        # own limit, which pickle_guards_state reports as a bypass, so it must
+        # not become an empty set. The real read is exercised by the 3.14-only
+        # test below.
+        def fn(x: int) -> int:
+            return x
+
+        exc: Exception = TypeError("Cannot stringify annotation")
+
+        def raising_read(obj, *, evaluate=False):
+            raise exc
+
+        read = staticmethod(raising_read)
+        with mock.patch.object(GuardsStatePickler, "_read_raw_annotations", read):
+            buf = io.BytesIO()
+            with self.assertLogs("torch._dynamo.guards", level="DEBUG") as logs:
+                GuardsStatePickler({id(fn): fn}, {}, {}, {}, buf).dump({"fn": fn})
+            log_lines = logs.output
+            self.assertTrue(
+                any("dropping the annotations" in line for line in log_lines)
+            )
+            exc = RecursionError("maximum recursion depth exceeded")
+            with self.assertRaisesRegex(RecursionError, "maximum recursion depth"):
+                GuardsStatePickler({id(fn): fn}, {}, {}, {}, io.BytesIO()).dump(fn)
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertEqual(out.__annotations__, {})
+        self.assertEqual(out(3), 3)
+
+    @unittest.skipIf(sys.version_info < (3, 14), "PEP 649 lazy annotations are 3.14+")
+    def test_reduce_prunes_an_unresolvable_annotation_and_drops_a_raising_one(self):
+        # On 3.14 reading __annotations__ evaluates them lazily and raises
+        # NameError for a name that is not defined at read time (one written for
+        # TYPE_CHECKING, say); the FORWARDREF read hands back a proxy instead,
+        # which is unguarded and pruned, so the dump neither raises nor fails on
+        # the proxy. An annotation that formats a proxy in an f-string raises
+        # (the proxy refuses __format__); that is caught and drops the set.
+        ns = {"__name__": __name__}
+        exec(
+            "def outer():\n"
+            "    def inner(x: OnlyUnderTypeChecking, y: int) -> int:\n"
+            "        return y\n"
+            "    def odd(x: f'{Missing}'):\n"
+            "        return x\n"
+            "    return inner, odd\n",
+            ns,
+        )
+        inner, odd = ns["outer"]()
+        # Pin the fixture: every unguarded annotation prunes to _Missing, so the
+        # assertion below reads the same whether x came back a proxy or resolved.
+        with self.assertRaisesRegex(NameError, "OnlyUnderTypeChecking"):
+            inner.__annotations__
+        buf = io.BytesIO()
+        GuardsStatePickler({id(inner): inner, id(odd): odd}, {}, {}, {}, buf).dump(
+            {"inner": inner, "odd": odd}
+        )
+        out = load_guards_state(buf.getvalue())
+        self.assertIsInstance(out["inner"].__annotations__["x"], _Missing)
+        self.assertEqual(out["inner"](1, 2), 2)
+        self.assertEqual(out["odd"].__annotations__, {})
+
+    def test_reduce_restores_a_manually_set_type_params(self):
+        # __type_params__ can be assigned on any version. Below 3.12 it lives in
+        # __dict__, so the carried __dict__ and the reducer's type_params both
+        # hold it and the assignment order in _apply_function_state decides which
+        # wins; on 3.12+ it is a slot and must not leak into __dict__.
+        def fn(x):
+            return x
+
+        fn.__type_params__ = (int,)
+        buf = io.BytesIO()
+        GuardsStatePickler({id(fn): fn, id(int): int}, {}, {}, {}, buf).dump({"fn": fn})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertEqual(out.__type_params__, (int,))
+        if sys.version_info >= (3, 12):
+            self.assertNotIn("__type_params__", out.__dict__)
+
+    def test_reduce_prunes_in_place_beside_a_kept_default(self):
+        # A kept element beside pruned siblings stays at its index/key, so a
+        # guard on a default's VALUE reads the right slot after reload.
+        def base(
+            x,
+            a=UnpicklableDefault(),
+            b=Inputs(1, 2),
+            *,
+            c=UnpicklableDefault(),
+            d=Inputs(3, 4),
+        ):
+            return x
+
+        d, kw = base.__defaults__, base.__kwdefaults__
+        gtv = {id(base): base, id(d[1]): d[1], id(kw["d"]): kw["d"]}
+        buf = io.BytesIO()
+        GuardsStatePickler(gtv, {}, {}, {}, buf).dump({"fn": base})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertIsInstance(out.__defaults__[0], _Missing)
+        self.assertIsInstance(out.__defaults__[1], Inputs)
+        self.assertIsInstance(out.__kwdefaults__["c"], _Missing)
+        self.assertIsInstance(out.__kwdefaults__["d"], Inputs)
+
+    def test_reduce_sentinels_an_unpicklable_annotation(self):
+        # An annotation nothing guards can be an unpicklable local class; it must
+        # be pruned to a sentinel rather than fail the whole dump (which silently
+        # bypasses the package). Pruning is selective: an annotation some guard
+        # reads is carried through verbatim, only the unguarded one sentinels.
+        class Local:
+            pass
+
+        def fn(x, y):
+            return x
+
+        fn.__annotations__ = {"x": Local, "y": int}
+        buf = io.BytesIO()
+        GuardsStatePickler({id(int): int}, {}, {}, {}, buf).dump({"fn": fn})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertIsInstance(out.__annotations__["x"], _Missing)
+        self.assertIs(out.__annotations__["y"], int)
+
+    def test_reduce_sentinels_an_unpicklable_doc(self):
+        # __doc__ prunes like an annotation: a doc no guard reads can be an
+        # unpicklable object (here a lock reassigned onto __doc__), so it must
+        # sentinel rather than fail the whole dump. A guarded doc is carried
+        # through verbatim -- see test_guard_rooted_at_wrapper_preserves_copied_doc.
+        def fn(x):
+            return x
+
+        fn.__doc__ = threading.Lock()
+        buf = io.BytesIO()
+        GuardsStatePickler({}, {}, {}, {}, buf).dump({"fn": fn})
+        out = load_guards_state(buf.getvalue())["fn"]
+        self.assertIsInstance(out.__doc__, _Missing)
 
 
 if __name__ == "__main__":
