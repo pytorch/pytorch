@@ -22,7 +22,9 @@ void PyAnomalyMetadata::store_stack() {
       !PyDict_SetItemString(dict(), ANOMALY_TRACE_KEY, list.get()));
 }
 
-void PyAnomalyMetadata::print_stack(const std::string& current_node_name) {
+void PyAnomalyMetadata::print_stack(
+    const std::string& current_node_name,
+    bool is_warning) {
   pybind11::gil_scoped_acquire gil;
   if (!PyDict_Check(dict())) {
     TORCH_CHECK(false, "Anomaly metadata is not a python dictionary.");
@@ -32,7 +34,7 @@ void PyAnomalyMetadata::print_stack(const std::string& current_node_name) {
       PyDict_GetItemStringRef(dict(), ANOMALY_TRACE_KEY, &trace_stack_ptr) >=
       0);
   THPObjectPtr trace_stack(trace_stack_ptr);
-  _print_stack(trace_stack.get(), current_node_name, false);
+  _print_stack(trace_stack.get(), current_node_name, false, is_warning);
   PyObject* pyparent_ptr = nullptr;
   TORCH_CHECK_PYTHON(
       PyDict_GetItemStringRef(dict(), ANOMALY_PARENT_KEY, &pyparent_ptr) >= 0);
@@ -55,7 +57,7 @@ void PyAnomalyMetadata::print_stack(const std::string& current_node_name) {
         PyDict_GetItemStringRef(
             parent_metadata.get(), ANOMALY_TRACE_KEY, &parent_stack_ptr) >= 0);
     THPObjectPtr parent_stack(parent_stack_ptr);
-    _print_stack(parent_stack.get(), parent_name, true);
+    _print_stack(parent_stack.get(), parent_name, true, is_warning);
     // get the parent of this node, if this node is a root, pyparent is simply
     // null
     PyObject* next_parent_ptr = nullptr;
@@ -85,10 +87,11 @@ void PyAnomalyMetadata::assign_parent(
 void _print_stack(
     PyObject* stack,
     const std::string& current_node_name,
-    bool is_parent) {
+    bool is_parent,
+    bool is_warning) {
   if (!stack) {
     TORCH_WARN(
-        "Error detected in ",
+        is_warning ? "Warning detected in " : "Error detected in ",
         current_node_name,
         ". ",
         "No forward pass information available. Enable detect anomaly "
@@ -106,10 +109,11 @@ void _print_stack(
 
   if (!is_parent) {
     TORCH_WARN(
-        "Error detected in ",
+        is_warning ? "Warning detected in " : "Error detected in ",
         current_node_name,
         ". ",
-        "Traceback of forward call that caused the error:\n",
+        is_warning ? "Traceback of forward call that caused the warning:\n"
+                   : "Traceback of forward call that caused the error:\n",
         THPUtils_unpackString(msg.get()));
   } else {
     TORCH_WARN(

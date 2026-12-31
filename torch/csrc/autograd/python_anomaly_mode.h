@@ -25,7 +25,9 @@ struct PyAnomalyMetadata : public AnomalyMetadata {
   ~PyAnomalyMetadata() override = default;
 
   void store_stack() override;
-  void print_stack(const std::string& current_node_name) override;
+  void print_stack(
+      const std::string& current_node_name,
+      bool is_warning = false) override;
   void assign_parent(const c10::intrusive_ptr<Node>& parent_node) override;
 
   PyObject* dict() {
@@ -38,6 +40,7 @@ struct PyAnomalyMetadata : public AnomalyMetadata {
 void _print_stack(
     PyObject* trace_stack,
     const std::string& current_node_name,
-    bool is_parent);
+    bool is_parent,
+    bool is_warning = false);
 
 } // namespace torch::autograd
