@@ -820,23 +820,6 @@ def flex_gemm_quack_configs(
     )
 
 
-def flex_gemm_autotune_view_input(node: ir.ReinterpretView) -> torch.Tensor:
-    """Rebuild a logical view for Python-backed template benchmarks."""
-    from torch._inductor.select_algorithm import (
-        AlgorithmSelectorCache,
-        get_strides_with_layout_constraints,
-    )
-    from torch._inductor.virtualized import V
-
-    value = AlgorithmSelectorCache.benchmark_example_value(node)
-    base = value if value._base is None else value._base
-    sizevars = V.graph.sizevars
-    sizes = sizevars.optimization_hints(node.get_size())
-    strides = sizevars.optimization_hints(get_strides_with_layout_constraints(node))
-    offset = sizevars.optimization_hint(node.get_layout().offset)
-    return torch.as_strided(base, sizes, strides, offset)
-
-
 def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     """Lower FlexGEMM through the generated QUACK CuTeDSL template.
 
@@ -1404,11 +1387,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         )
         if error is not None:
             raise error
-    input_gen_fns = {
-        index: flex_gemm_autotune_view_input
-        for index, input_node in enumerate(input_nodes)
-        if isinstance(input_node, ir.ReinterpretView)
-    }
+    input_gen_fns = {}
     if grouped_mm:
         input_gen_fns[gemm_input_indices[2]] = functools.partial(
             flex_gemm_cu_seqlens_benchmark_input,

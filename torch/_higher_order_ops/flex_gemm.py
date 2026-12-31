@@ -20,7 +20,11 @@ from torch._ops import HigherOrderOperator
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch._prims_common.wrappers import elementwise_type_promotion_wrapper
 from torch._subclasses.fake_tensor import is_fake
-from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode, track_tensor_tree
+from torch.fx.experimental.proxy_tensor import (
+    _DecompositionTable,
+    ProxyTorchDispatchMode,
+    track_tensor_tree,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -162,16 +166,21 @@ FLEX_GEMM_FAST_MATH_DECOMPOSITIONS: dict[torch._ops.OpOverload, Callable[..., An
 
 def flex_gemm_body_decomposition_table(
     kernel_options: dict[str, Any],
-    decomposition_table: Mapping[torch._ops.OpOverload, Callable[..., Any]],
-) -> dict[torch._ops.OpOverload, Callable[..., Any]] | None:
+    decomposition_table: _DecompositionTable,
+) -> dict[torch._ops.OperatorBase, Callable[..., Any]] | None:
     """Override composite body decompositions enabled by QUACK fast math."""
     if (
         kernel_options.get("backend") != "QUACK"
         or kernel_options.get("fast_math") is not True
     ):
         return None
-    merged_decompositions = dict(decomposition_table)
-    merged_decompositions.update(FLEX_GEMM_FAST_MATH_DECOMPOSITIONS)
+    merged_decompositions: dict[torch._ops.OperatorBase, Callable[..., Any]] = dict(
+        cast(
+            "Mapping[torch._ops.OperatorBase, Callable[..., Any]]",
+            decomposition_table,
+        )
+    )
+    merged_decompositions.update(FLEX_GEMM_FAST_MATH_DECOMPOSITIONS.items())
     gelu = torch.ops.aten.gelu.default
     if gelu in merged_decompositions:
         merged_decompositions[gelu] = partial(

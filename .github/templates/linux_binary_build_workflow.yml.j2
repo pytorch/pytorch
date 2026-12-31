@@ -52,6 +52,8 @@ name: !{{ build_environment }}
     with GHA's native `container:` directive. They share the same reusable
     workflows but pass `use_container_directive: false` so the build/test
     container is launched via `docker run` from a step instead. -#}
+{#- Nightly and RC tag pushes, the runs whose wheels are published -#}
+{%- set publish_if = "github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || (startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/ciflow/')))" %}
 {%- set release_runner_if = "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v'))" %}
 {%- if "aarch64" in build_environment %}
   {%- set build_runs_on = "${{ " ~ release_runner_if ~ " && 'rel-l-arm64g3-44-340' || 'l-arm64g3-61-463' }}" %}
@@ -436,6 +438,12 @@ jobs:
     name: !{{ job_name }}
     if: !{{ owner_if }}
     needs: [get-label-type{%- if pin_docker_image %}, get-docker-tag{%- endif %}]
+  {%- if attest_artifacts %}
+    permissions:
+      id-token: write
+      contents: read
+      attestations: write
+  {%- endif %}
     runs-on: "!{{ runner_prefix }}!{{ build_runs_on }}"
     timeout-minutes: !{{ 420 if arch_type == 'xpu' else timeout_minutes }}
     container:
@@ -489,6 +497,16 @@ jobs:
           if-no-files-found: error
           path: ${{ runner.temp }}/artifacts/!{{ config['build_name'] }}/*
   {%- endfor %}
+  {%- if attest_artifacts %}
+      - name: Attest build provenance
+        if: ${{ !{{ publish_if }} }}
+        uses: ./.github/actions/attest-artifacts
+        with:
+          artifacts: |
+    {%- for config in group %}
+            !{{ config['build_name'] }} ${{ runner.temp }}/artifacts/!{{ config['build_name'] }}
+    {%- endfor %}
+  {%- endif %}
   {%- if arch_type == 'cuda-aarch64' %}
       # LLVM BOLT keeps the unoptimized libraries in build/lib/prebolt, with a
       # libtorch_python.so per interpreter under prebolt/<SOABI>/ (see
@@ -533,6 +551,12 @@ jobs:
     if: !{{ lane['if'] }}
     uses: ./.github/workflows/_binary-build-linux.yml
     needs: !{{ lane['needs'] }}
+  {%- if attest_artifacts %}
+    permissions:
+      id-token: write
+      contents: read
+      attestations: write
+  {%- endif %}
     strategy:
       fail-fast: false
       matrix:
@@ -574,6 +598,9 @@ jobs:
       timeout-minutes: ${{ matrix.timeout_minutes }}
       build_name: ${{ matrix.build_name }}
       build_environment: !{{ build_environment }}
+  {%- if attest_artifacts %}
+      attest: true
+  {%- endif %}
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
 {%- endfor %}
@@ -804,6 +831,9 @@ jobs:
     permissions:
       id-token: write
       contents: read
+  {%- if attest_artifacts %}
+      attestations: read
+  {%- endif %}
     needs: !{{ job['needs'] }}
     uses: ./.github/workflows/_binary-upload.yml
     strategy:
@@ -832,6 +862,9 @@ jobs:
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}!{{ job['image_suffix'] }}
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
+  {%- if attest_artifacts %}
+      verify_attestations: true
+  {%- endif %}
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -843,13 +876,21 @@ jobs:
 {%- set libtorch_lanes = [] %}
 {%- set lt_main_configs = libtorch_extraction_configs | rejectattr('gpu_arch_version', 'equalto', 'preview') | list %}
 {%- set lt_preview_configs = (libtorch_extraction_configs | selectattr('gpu_arch_version', 'equalto', 'preview') | list) if preview_enabled else [] %}
+{#- The wheels it extracts from also come from the per-arch build jobs -#}
+{%- set lt_sources = lt_main_configs | map(attribute='source_wheel_build_name') | list %}
+{%- set lt_source_build_jobs = [] %}
+{%- for u in unified_upload_groups %}
+  {%- if u['configs'] | selectattr('build_name', 'in', lt_sources) | list %}
+    {%- set _ = lt_source_build_jobs.append(u['job_name']) %}
+  {%- endif %}
+{%- endfor %}
 {%- if lt_main_configs %}
   {%- set _ = libtorch_lanes.append({
         'suffix': '',
         'build_job': 'manywheel-build',
         'configs': lt_main_configs,
         'if': owner_if,
-        'needs': '[manywheel-build]',
+        'needs': '[' ~ (['manywheel-build'] + lt_source_build_jobs) | join(', ') ~ ']',
         'image_suffix': '',
         'image_registry_host': ''}) %}
 {%- endif %}
@@ -869,7 +910,18 @@ jobs:
     name: ${{ matrix.build_name }}-extract
     if: !{{ lane['if'] }}
     needs: !{{ lane['needs'] }}
+  {%- if attest_artifacts %}
+    # Can attest, so on release refs it must not share runners with test jobs
+    runs-on: ${{ !{{ release_runner_if }} && 'mt-rel-l-x86iavx512-44-340' || 'mt-l-x86iavx512-16-128' }}
+  {%- else %}
     runs-on: "mt-l-x86iavx512-16-128"
+  {%- endif %}
+  {%- if attest_artifacts %}
+    permissions:
+      id-token: write
+      contents: read
+      attestations: write
+  {%- endif %}
     container:
       image: !{{ lane['image_registry_host'] }}pytorch/${{ matrix.container_image }}:${{ matrix.container_image_tag_prefix }}!{{ lane['image_suffix'] }}
     timeout-minutes: 60
@@ -900,13 +952,28 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-          sparse-checkout: .ci/libtorch/
+          sparse-checkout: |
+            .ci/libtorch/
+  {%- if attest_artifacts %}
+            .github/actions/attest-artifacts/
+            .github/actions/verify-attestations/
+  {%- endif %}
           show-progress: false
       - uses: !{{ common.download_artifact_action }}
         name: Download Wheel Artifact
         with:
           name: ${{ matrix.source_wheel_build_name }}
           path: "${{ github.workspace }}/wheel_artifact/"
+  {%- if attest_artifacts %}
+      - name: Verify wheel attestation
+        if: ${{ !{{ publish_if }} }}
+        timeout-minutes: 15
+        uses: ./.github/actions/verify-attestations
+        with:
+          path: wheel_artifact
+          build-name: ${{ matrix.source_wheel_build_name }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+  {%- endif %}
       - name: Extract libtorch from wheel
         run: |
           set -eux
@@ -924,6 +991,13 @@ jobs:
         run: |
           python3 .ci/libtorch/smoke_test_extract_libtorch.py \
             --output-dir "${GITHUB_WORKSPACE}/libtorch_output"
+  {%- if attest_artifacts %}
+      - name: Attest build provenance
+        if: ${{ !{{ publish_if }} }}
+        uses: ./.github/actions/attest-artifacts
+        with:
+          artifacts: ${{ matrix.build_name }} libtorch_output
+  {%- endif %}
       - uses: !{{ common.upload_artifact_action }}
         if: always()
         with:
@@ -940,6 +1014,9 @@ jobs:
     permissions:
       id-token: write
       contents: read
+  {%- if attest_artifacts %}
+      attestations: read
+  {%- endif %}
 {%- if lane['suffix'] == '-rocm-preview' %}
     needs: [get-preview-docker-tag, libtorch-extract!{{ lane['suffix'] }}]
 {%- else %}
@@ -970,6 +1047,9 @@ jobs:
       LIBTORCH_CONFIG: ${{ matrix.libtorch_config }}
       LIBTORCH_VARIANT: ${{ matrix.libtorch_variant }}
       build_name: ${{ matrix.build_name }}
+  {%- if attest_artifacts %}
+      verify_attestations: true
+  {%- endif %}
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -977,3 +1057,12 @@ jobs:
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 {%- endif %}
 {%- endfor %}
+
+{#- Nightly and RC: refresh the indexes and validate once every wheel is uploaded.
+    The rocm preview lane is not waited on: it never runs on tags, and on nightly
+    only when its image is available, so a skipped run would skip the refresh. -#}
+{%- if branches == "nightly" and build_configs and build_configs[0]['package_type'] != 'libtorch' and "s390x" not in build_environment %}
+  {%- set index_upload_jobs = upload_jobs | rejectattr('name', 'equalto', 'manywheel-rocm-preview-upload') | map(attribute='name') | list %}
+
+  !{{ common.update_index_and_validate(index_upload_jobs, "linux-aarch64" if "aarch64" in build_environment else "linux") }}
+{%- endif %}
