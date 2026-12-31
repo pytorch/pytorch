@@ -192,8 +192,8 @@ class Measurement:
     @property
     def env(self) -> str:
         return (
-            "Unspecified env" if self.taskspec.env is None
-            else cast(str, self.taskspec.env)
+            "Unspecified env" if self.task_spec.env is None
+            else cast(str, self.task_spec.env)
         )
 
     @property
