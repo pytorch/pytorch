@@ -1589,37 +1589,72 @@ def compile_inner(
     )  # dead, but see https://github.com/python/mypy/issues/7577
 
 
+def _log_bytecode(kind: str, code: CodeType, bytecode: CodeType) -> None:
+    """Log the ORIGINAL or MODIFIED bytecode of `code`; for a resumption frame,
+    also dump it into the TORCH_TRACE log file, so that tlparse parses it."""
+    if bytecode_log.isEnabledFor(logging.DEBUG):
+        bytecode_log.debug(
+            format_bytecode(
+                f"{kind} BYTECODE",
+                code.co_name,
+                code.co_filename,
+                code.co_firstlineno,
+                bytecode,
+            )
+        )
+    if "torch_dynamo_resume_in" in code.co_name:
+        torch._logging.trace_structured(
+            "artifact",
+            metadata_fn=lambda: {
+                "name": code.co_name + f"_{kind}_BYTECODE",
+                "encoding": "string",
+            },
+            payload_fn=lambda: dis.Bytecode(bytecode).dis(),
+        )
+
+
+def _check_code_signature_unchanged(code: CodeType, out_code: CodeType) -> None:
+    def count_args(code: CodeType) -> int:
+        import inspect
+
+        return (
+            code.co_argcount
+            + code.co_kwonlyargcount
+            + bool(code.co_flags & inspect.CO_VARARGS)
+            + bool(code.co_flags & inspect.CO_VARKEYWORDS)
+        )
+
+    total_argcount_old = count_args(code)
+    total_argcount_new = count_args(out_code)
+    if (
+        code.co_varnames[:total_argcount_old]
+        != out_code.co_varnames[:total_argcount_new]
+    ):
+        msg = "arg mismatch: "
+        msg += f"old code object has args {code.co_varnames[:total_argcount_old]}, "
+        msg += f"new code object has args {out_code.co_varnames[:total_argcount_new]}"
+        raise AssertionError(msg)
+
+    if code.co_freevars != out_code.co_freevars:
+        msg = "free var mismatch: "
+        msg += f"old code object has free var {code.co_freevars}, "
+        msg += f"new code object has free var {out_code.co_freevars}"
+        raise AssertionError(msg)
+
+    if code.co_cellvars != out_code.co_cellvars:
+        msg = "cell var mismatch: "
+        msg += f"old code object has cell var {code.co_cellvars}, "
+        msg += f"new code object has cell var {out_code.co_cellvars}"
+        raise AssertionError(msg)
+
+
 def _compile_inner(
     state: _CompileState,
 ) -> tuple[ConvertFrameReturn, DynamoTracerOutput]:
     code = state.code
     last_attempt_start_time = start_time = time.time()
 
-    def log_bytecode(
-        prefix: str, name: str, filename: str, line_no: int, code: CodeType
-    ) -> None:
-        if bytecode_log.isEnabledFor(logging.DEBUG):
-            bytecode_log.debug(format_bytecode(prefix, name, filename, line_no, code))
-
-    log_bytecode(
-        "ORIGINAL BYTECODE",
-        code.co_name,
-        code.co_filename,
-        code.co_firstlineno,
-        code,
-    )
-    # Dump the ORIGINAL bytecode of resumption frame into TORCH_TRACE
-    # log file, so that it is parsed by tlparse tool.
-    is_resumption_frame = "torch_dynamo_resume_in" in code.co_name
-    if is_resumption_frame:
-        torch._logging.trace_structured(
-            "artifact",
-            metadata_fn=lambda: {
-                "name": code.co_name + "_ORIGINAL_BYTECODE",
-                "encoding": "string",
-            },
-            payload_fn=lambda: dis.Bytecode(code).dis(),
-        )
+    _log_bytecode("ORIGINAL", code, code)
     out_code = None
     from .graph_id_filter import get_dynamo_config_override_for_compile_id
 
@@ -1677,24 +1712,7 @@ def _compile_inner(
 
     if out_code is None:
         raise AssertionError("out_code must not be None after compilation")
-    log_bytecode(
-        "MODIFIED BYTECODE",
-        code.co_name,
-        code.co_filename,
-        code.co_firstlineno,
-        out_code,
-    )
-    # Dump the MODIFIED bytecode of resumption frame into TORCH_TRACE
-    # log file, so that it is parsed by tlparse tool.
-    if is_resumption_frame:
-        torch._logging.trace_structured(
-            "artifact",
-            metadata_fn=lambda: {
-                "name": code.co_name + "_MODIFIED_BYTECODE",
-                "encoding": "string",
-            },
-            payload_fn=lambda: dis.Bytecode(out_code).dis(),
-        )
+    _log_bytecode("MODIFIED", code, out_code)
 
     if tracer_output.output_graph is None:
         raise AssertionError("tracer_output.output_graph must not be None")
@@ -1722,46 +1740,14 @@ def _compile_inner(
 
         register_breakpoint_code(out_code)
 
+    if out_code is None:
+        raise AssertionError("out_code must not be None after bytecode hook processing")
+
     # Tests for new code objects.
     # The rationale for these tests can be found in torch/csrc/dynamo/eval_frame.c
     # Only test once the code object is created.
     # They are not tested during runtime.
-
-    def count_args(code: CodeType) -> int:
-        import inspect
-
-        return (
-            code.co_argcount
-            + code.co_kwonlyargcount
-            + bool(code.co_flags & inspect.CO_VARARGS)
-            + bool(code.co_flags & inspect.CO_VARKEYWORDS)
-        )
-
-    if out_code is None:
-        raise AssertionError("out_code must not be None after bytecode hook processing")
-
-    total_argcount_old = count_args(code)
-    total_argcount_new = count_args(out_code)
-    if (
-        code.co_varnames[:total_argcount_old]
-        != out_code.co_varnames[:total_argcount_new]
-    ):
-        msg = "arg mismatch: "
-        msg += f"old code object has args {code.co_varnames[:total_argcount_old]}, "
-        msg += f"new code object has args {out_code.co_varnames[:total_argcount_new]}"
-        raise AssertionError(msg)
-
-    if code.co_freevars != out_code.co_freevars:
-        msg = "free var mismatch: "
-        msg += f"old code object has free var {code.co_freevars}, "
-        msg += f"new code object has free var {out_code.co_freevars}"
-        raise AssertionError(msg)
-
-    if code.co_cellvars != out_code.co_cellvars:
-        msg = "cell var mismatch: "
-        msg += f"old code object has cell var {code.co_cellvars}, "
-        msg += f"new code object has cell var {out_code.co_cellvars}"
-        raise AssertionError(msg)
+    _check_code_signature_unchanged(code, out_code)
 
     # Skipping Dynamo on a frame without any extracted graph.
     # This does not affect eager functionality. But this is necessary
