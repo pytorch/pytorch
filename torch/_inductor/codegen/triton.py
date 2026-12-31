@@ -1890,19 +1890,21 @@ class TritonOverrides(OpOverrides):
             y_guard = ops.logical_or(y_guard, ops.eq(y, neg_one))
         return ops.where(y_guard, one, y)
 
-    @classmethod
-    def mod(cls, x, y):
+    @staticmethod
+    def mod(x, y):
         out_dtype = (
             get_dtype_handler().mod(x, y)
             if triton_arg_dtype(x) is not None and triton_arg_dtype(y) is not None
             else None
         )
         if out_dtype is not None and is_integer_dtype(out_dtype):
-            y = cls._guard_int_mod_divisor(x, y, out_dtype)
+            y = TritonOverrides._guard_int_mod_divisor(x, y, out_dtype)
             return f"({x} % {y})"
         out = f"({x} % {y})"
-        if out_dtype in (torch.float16, torch.float32) and (
-            low_precision_fp_var(x) or low_precision_fp_var(y)
+        if (
+            out_dtype is not None
+            and out_dtype in (torch.float16, torch.float32)
+            and (low_precision_fp_var(x) or low_precision_fp_var(y))
         ):
             out = f"{out}.to({triton_type(out_dtype)})"
         return out
