@@ -1,4 +1,7 @@
 #include <ATen/Version.h>
+#include <ATen/detail/CUDAHooksInterface.h>
+#include <ATen/detail/MAIAHooksInterface.h>
+#include <ATen/detail/XPUHooksInterface.h>
 #include <ATen/Config.h>
 
 #if AT_MKL_ENABLED()

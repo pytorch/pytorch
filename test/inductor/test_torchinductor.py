@@ -21302,6 +21302,24 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         inp = torch.randn(100, 100, device=self.device)
         self.assertTrue(CommonTemplate._is_triggering_buffer_reuse(fn, m, inp))
 
+    @skip_if_cpu
+    @requires_gpu_and_triton
+    @parametrize("cpp_wrapper", [False, True])
+    @parametrize("trunc", [False, True])
+    def test_div_singleton_by_cpu_scalar(self, cpp_wrapper, trunc):
+        # The nested div lowering sees the scalar after broadcasting to [1].
+        def fn(x, scale):
+            if trunc:
+                return torch.div(x, scale, rounding_mode="trunc")
+            return x / scale
+
+        x = torch.tensor([7.0], device=self.device)
+        with config.patch(cpp_wrapper=cpp_wrapper):
+            compiled = torch.compile(fn, fullgraph=True)
+            for value in (2.0, 3.0):
+                scale = torch.tensor(value, device="cpu")
+                self.assertEqual(compiled(x, scale), fn(x, scale))
+
     @requires_gpu_and_triton
     @parametrize("gpu_first", [False, True])
     def test_cpu_scalar_with_gpu_tensor(self, gpu_first):
@@ -25718,6 +25736,32 @@ if RUN_GPU:
             result, code = run_and_get_code(torch.compile(fn), y, x)
             self.assertEqual(result, fn(y, x), atol=1e-4, rtol=1e-4)
             self.assertIn("reduction_hint=ReductionHint.OUTER", " ".join(code))
+
+        @unittest.skipIf(
+            not TEST_WITH_ROCM, "the split scan Triton version check is ROCm-only"
+        )
+        @parametrize(
+            "version,split", [("3.2.0", False), ("3.3.0", True), ("3.10.0", True)]
+        )
+        @config.patch(fx_graph_cache=False, compile_threads=1)
+        def test_split_scan_triton_version(self, version, split):
+            # On ROCm, split scan needs Triton >= 3.3. As strings, "3.10.0" < "3.3.0".
+            import triton
+
+            from torch._inductor.utils import get_code
+            from torch.utils._triton import get_triton_version
+
+            def fn(x):
+                return x.cumsum(1)
+
+            x = torch.randn(4, 1 << 18, device=GPU_TYPE)
+            get_triton_version.cache_clear()
+            self.addCleanup(get_triton_version.cache_clear)
+            # Only generate the code: no kernel is compiled or launched while
+            # the Triton version is patched.
+            with patch.object(triton, "__version__", version):
+                code = "\n".join(get_code(torch.compile(fn), x))
+            self.assertEqual("exclusive_scan_decoupled_lookback" in code, split)
 
         @unittest.skipIf(
             GPU_TYPE != "cuda" or torch.version.hip is not None,

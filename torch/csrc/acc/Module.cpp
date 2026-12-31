@@ -76,6 +76,7 @@ struct PythonDeviceGuard final : public c10::impl::DeviceGuardImplInterface {
   }
   void setDevice(c10::Device device) const override {}
   void uncheckedSetDevice(c10::Device device) const noexcept override {}
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   c10::Stream getStream(c10::Device /*unused*/) const noexcept override {
     // no-op
     return c10::Stream(c10::Stream::DEFAULT, getDevice());
@@ -88,6 +89,7 @@ struct PythonDeviceGuard final : public c10::impl::DeviceGuardImplInterface {
     return c10::Stream(c10::Stream::DEFAULT, getDevice());
   }
 
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   c10::Stream exchangeStream(c10::Stream /*unused*/) const noexcept override {
     // no-op
     return c10::Stream(c10::Stream::DEFAULT, getDevice());
