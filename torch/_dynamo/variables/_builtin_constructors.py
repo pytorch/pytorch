@@ -5,8 +5,14 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Any, TYPE_CHECKING
 
-from .. import graph_break_hints, polyfills, variables
-from ..exc import raise_observed_exception, raise_type_error, unimplemented, Unsupported
+from .. import config, graph_break_hints, polyfills, variables
+from ..exc import (
+    raise_observed_exception,
+    raise_type_error,
+    raise_value_error,
+    unimplemented,
+    Unsupported,
+)
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import is_constant_source
 from ..utils import (
@@ -28,7 +34,7 @@ from .base import (
 from .builtin import _try_computed_lazy_constant, BuiltinVariable, constant_fold
 from .constant import ConstantVariable
 from .dicts import ConstDictVariable
-from .lists import ListVariable
+from .lists import ByteArrayVariable, ListVariable
 from .object_protocol import (
     _is_skipped_constant_property,
     _NO_DEFAULT,
@@ -36,11 +42,15 @@ from .object_protocol import (
     generic_getiter,
     generic_is_true,
     generic_str,
+    maybe_get_python_type,
     pyanyset_checkexact,
     pydict_checkexact,
+    pyiter_next_or_none,
     pylong_from_base,
     pynumber_float,
+    pynumber_index,
     pynumber_int,
+    vt_is_iterable,
 )
 from .sets import FrozensetVariable, SetVariable
 from .tensor import TensorVariable
@@ -548,34 +558,73 @@ class ByteArrayBuiltinVariable(TypeVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if len(args) == 0 and not kwargs:
+        # bytearray([source[, encoding[, errors]]])
+        # https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        if not args and not kwargs:
             return VariableTracker.build(tx, bytearray())
 
-        if kwargs or len(args) >= 2:
-            if not all(a.is_python_constant() for a in args) or not all(
-                v.is_python_constant() for v in kwargs.values()
-            ):
-                raise_type_error(tx, "bytearray() takes only constant arguments")
+        if not args and len(kwargs) == 1 and "source" in kwargs:
+            arg = kwargs["source"]
+        elif kwargs or len(args) >= 2:
             return constant_fold(self._fn, tx, args, kwargs)
+        else:
+            arg = args[0]
 
-        arg = args[0]
+        if isinstance(arg, ByteArrayVariable):
+            return VariableTracker.build(tx, bytearray(arg.data))
 
-        if arg.is_python_constant():
-            return constant_fold(self._fn, tx, args, kwargs)
+        if arg.tp_iternext is None and arg.is_python_constant():
+            return constant_fold(self._fn, tx, [arg], {})
 
-        try:
-            unpacked = arg.unpack_var_sequence(tx)
-            values = [v.as_python_constant() for v in unpacked]
-            return VariableTracker.build(tx, bytearray(values))
-        except NotImplementedError:
-            pass
+        # CPython checks PyIndex_Check before buffer protocol and iteration.
+        if arg.tp_as_number.nb_index is not None:
+            idx = pynumber_index(tx, arg)
+            if not idx.is_python_constant():
+                unimplemented(
+                    gb_type="bytearray constructor",
+                    context=f"arg type: {type(arg).__name__}",
+                    explanation="Dynamo cannot trace bytearray() with this argument type.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+            return constant_fold(self._fn, tx, [idx], {})
 
-        unimplemented(
-            gb_type="bytearray constructor",
-            context=f"arg type: {type(arg).__name__}",
-            explanation="Dynamo cannot trace bytearray() with this argument type.",
-            hints=[*graph_break_hints.SUPPORTABLE],
-        )
+        # Leave non-constant buffer-protocol objects (e.g. memoryview, array,
+        # PEP 688 __buffer__) to eager rather than falling through to iteration.
+        arg_type = maybe_get_python_type(arg)
+        if arg_type is not None and hasattr(arg_type, "__buffer__"):
+            unimplemented(
+                gb_type="bytearray constructor",
+                context=f"arg type: {type(arg).__name__}",
+                explanation="Dynamo cannot trace bytearray() with this argument type.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+
+        if not vt_is_iterable(arg):
+            raise_type_error(
+                tx, f"cannot convert '{arg.python_type_name()}' object to bytearray"
+            )
+
+        out = bytearray()
+        iterator = generic_getiter(tx, arg)
+        while True:
+            # Host-side loop with no resumable frame.
+            with config.patch(nested_graph_breaks=False):
+                item = pyiter_next_or_none(tx, iterator)
+                if item is None:
+                    break
+                item = pynumber_index(tx, item)
+            if not item.is_python_constant():
+                unimplemented(
+                    gb_type="bytearray constructor",
+                    context=f"arg type: {type(arg).__name__}",
+                    explanation="Dynamo cannot trace bytearray() with this argument type.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
+            value = item.as_python_constant()
+            if not 0 <= value < 256:
+                raise_value_error(tx, "byte must be in range(0, 256)")
+            out.append(value)
+        return VariableTracker.build(tx, out)
 
 
 class IntBuiltinVariable(TypeVariable):

@@ -4,6 +4,7 @@
 Ported from CPython's Lib/test/test_bytes.py (BaseBytesTest class).
 """
 
+import itertools
 import operator
 import sys
 import unittest
@@ -39,6 +40,41 @@ class Indexable:
 class BrokenIterable:
     def __iter__(self):
         raise ValueError("iter failed")
+
+
+class _BadInt:
+    def __index__(self):
+        return 1 // 0
+
+
+class _IndexAndIter:
+    def __index__(self):
+        return 3
+
+    def __iter__(self):
+        return iter([65, 66])
+
+
+class _SeqWithoutIter:
+    def __getitem__(self, idx):
+        return (10, 20, 30)[idx]
+
+
+class _ClearOnIndex:
+    def __init__(self, target):
+        self.target = target
+
+    def __index__(self):
+        self.target.clear()
+        return 42
+
+
+class _CustomBufferAndIter:
+    def __buffer__(self, flags):
+        return memoryview(b"OK")
+
+    def __iter__(self):
+        return iter([99, 99])
 
 
 class ByteArrayTest(torch._dynamo.test_case.TestCase):
@@ -139,6 +175,107 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
 
         with self.assertRaises((TypeError, torch._dynamo.exc.Unsupported)):
             fn(torch.tensor(1))
+
+    @make_dynamo_test
+    def test_from_iterators_and_sequences(self):
+        self.assertEqual(self.type2test({42}), b"*")
+        self.assertEqual(self.type2test(iter(range(5))), b"\x00\x01\x02\x03\x04")
+        self.assertEqual(
+            self.type2test(i for i in range(10) if i % 2), b"\x01\x03\x05\x07\x09"
+        )
+        self.assertEqual(self.type2test(_SeqWithoutIter()), b"\x0a\x14\x1e")
+        self.assertEqual(
+            self.type2test(source=(i for i in range(4))), b"\x00\x01\x02\x03"
+        )
+
+        it = iter([65, 66])
+        self.assertEqual(self.type2test(it), b"AB")
+        self.assertEqual(list(it), [])
+
+        mapped = map(ord, "cd")
+        self.assertEqual(self.type2test(mapped), b"cd")
+        self.assertEqual(list(mapped), [])
+
+    @make_dynamo_test
+    def test_from_index_objects_and_errors(self):
+        self.assertEqual(self.type2test(Indexable(3)), b"\x00\x00\x00")
+        self.assertEqual(self.type2test(_IndexAndIter()), b"\x00\x00\x00")
+        self.assertEqual(
+            self.type2test([Indexable(), Indexable(1), Indexable(255)]),
+            b"\x00\x01\xff",
+        )
+        self.assertRaises(ValueError, self.type2test, Indexable(-1))
+        self.assertRaises(ValueError, self.type2test, [Indexable(-1)])
+        self.assertRaises(ValueError, self.type2test, [Indexable(256)])
+        self.assertRaises(ZeroDivisionError, self.type2test, _BadInt())
+        self.assertRaises(ZeroDivisionError, self.type2test, [_BadInt()])
+        self.assertRaises(ValueError, self.type2test, BrokenIterable())
+        self.assertRaises(TypeError, self.type2test, Indexable("not an int"))
+        self.assertRaises(TypeError, self.type2test, [Indexable("not an int")])
+        self.assertRaises(TypeError, self.type2test, [object()])
+        self.assertRaises(TypeError, self.type2test, object())
+
+    @make_dynamo_test
+    def test_from_iterator_stops_early_and_preserves_remainder(self):
+        for it, expected_rest in (
+            (iter([1, 256, 3]), [3]),
+            (iter((1, 256, 3)), [3]),
+            (reversed([3, 256, 1]), [3]),
+            ((x for x in [1, 256, 3]), [3]),
+        ):
+            with self.assertRaises(ValueError):
+                self.type2test(it)
+            self.assertEqual(list(it), expected_rest)
+
+        with self.assertRaises(ValueError):
+            self.type2test(itertools.count())
+
+    @make_dynamo_test
+    def test_from_mutating_list_and_copy(self):
+        a = []
+        a.extend([_ClearOnIndex(a), _ClearOnIndex(a)])
+        self.assertEqual(self.type2test(a), b"*")
+
+        orig = self.type2test(b"abc")
+        copied = self.type2test(orig)
+        copied[0] = ord("z")
+        self.assertEqual(orig, b"abc")
+        self.assertEqual(copied, b"zbc")
+
+    def test_constructor_dynamic_and_buffer_graph_breaks(self):
+        def from_size(t):
+            return t + 1, bytearray(t.size(0))
+
+        opt_size = torch.compile(
+            from_size, backend="eager", fullgraph=True, dynamic=True
+        )
+        for n in (3, 5):
+            t = torch.ones(n)
+            self.assertEqual(opt_size(t), from_size(t))
+
+        def from_gen_symint(t):
+            return t + 1, bytearray(x for x in [1, Indexable(t.size(0))])
+
+        opt_gen = torch.compile(from_gen_symint, backend="eager", dynamic=True)
+        for n in (3, 5):
+            t = torch.ones(n)
+            self.assertEqual(opt_gen(t), from_gen_symint(t))
+
+        def from_tensor(t):
+            return t + 1, bytearray(t)
+
+        opt_tensor = torch.compile(from_tensor, backend="eager")
+        t = torch.tensor(3)
+        self.assertEqual(opt_tensor(t), from_tensor(t))
+
+        if sys.version_info >= (3, 12):
+
+            def from_custom_buffer(t):
+                return t + 1, bytearray(_CustomBufferAndIter())
+
+            opt_buf = torch.compile(from_custom_buffer, backend="eager")
+            t = torch.ones(1)
+            self.assertEqual(opt_buf(t), from_custom_buffer(t))
 
     # -- Comparison --
 
