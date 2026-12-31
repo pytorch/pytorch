@@ -38,6 +38,7 @@ try:
         test_namedtuples,
         test_numpy,
         test_repros,
+        test_repros_classes,
         test_repros_dynamic_shapes,
         test_repros_models,
         test_repros_mutation,
@@ -76,6 +77,7 @@ except ImportError:
     import test_namedtuples
     import test_numpy
     import test_repros
+    import test_repros_classes
     import test_repros_dynamic_shapes
     import test_repros_models
     import test_repros_mutation
@@ -147,6 +149,7 @@ tests = [
     test_repros_out.ReproOutTests,
     test_repros_mutation.ReproMutationTests,
     test_repros_dynamic_shapes.ReproDynamicShapeTests,
+    test_repros_classes.ReproClassTests,
     test_modules.NNModuleTests,
     test_export.ExportTests,
     test_sets.SetTracingTests,

@@ -42,6 +42,7 @@ try:
         test_numpy,
         test_recompiles,
         test_repros,
+        test_repros_classes,
         test_repros_dynamic_shapes,
         test_repros_models,
         test_repros_mutation,
@@ -85,6 +86,7 @@ except ImportError:
     import test_numpy
     import test_recompiles
     import test_repros
+    import test_repros_classes
     import test_repros_dynamic_shapes
     import test_repros_models
     import test_repros_mutation
@@ -159,6 +161,7 @@ tests = [
     test_repros_out.ReproOutTests,
     test_repros_mutation.ReproMutationTests,
     test_repros_dynamic_shapes.ReproDynamicShapeTests,
+    test_repros_classes.ReproClassTests,
     test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
 ]
