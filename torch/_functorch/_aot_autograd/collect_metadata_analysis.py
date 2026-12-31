@@ -237,73 +237,10 @@ def run_functionalized_fw_and_collect_metadata(
 
         prior_grad_enabled = torch.is_grad_enabled()
 
-        # See Note [Disabling Functionalize TLS Above Python Functionalization]
-        disable_above = torch._C._ExcludeDispatchKeyGuard(
-            torch._C.DispatchKeySet(torch._C.DispatchKey.Functionalize)
+        mode, flat_f_args, flat_f_outs, flat_f_outs_descs = _run_functionalized_forward(
+            f, flat_args, _to_fun, keep_input_mutations
         )
-
-        # It doesn't matter if we run this under predispatch or not because it is
-        # only for figuring out metadata
-        mode = FunctionalTensorMode(
-            _allow_token_discovery=True,
-            _keep_input_mutations=keep_input_mutations,
-        )
-        suppress_pending = contextlib.nullcontext()
-        fake_mode = detect_fake_mode()
-        if fake_mode and (shape_env := fake_mode.shape_env):
-            suppress_pending = shape_env.ignore_fresh_unbacked_symbols()
-        # Autocast tracing-state contract for this metadata pass:
-        # - dtype / enabled: must balance across the traced region; mismatch
-        #   raises. Prefer `with torch.autocast(...)`. make_fx dtype safety
-        #   relies on the dtype check; _create_graph restores nesting only.
-        # - cache / nesting: cleaned up after tracing only (cache forced off by
-        #   disable_autocast_cache; Dynamo may emit unbalanced nesting). Cleanup
-        #   is not runtime support across graph breaks.
-        # Unmanaged _enter/_exit_autocast split by a graph break leaves enabled
-        # unbalanced in the first graph and is rejected here.
-        with (
-            disable_above,
-            _preserve_autocast_nesting(),
-            _preserve_autocast_dtypes() as prior_autocast_dtypes,
-            mode,
-            suppress_pending,
-            disable_autocast_cache(),
-        ):
-            # Snapshot enabled after ExcludeDispatchKeyGuard enters. Enabled is
-            # the Autocast* excluded-key bit; disable_above restores the full
-            # local excluded set on exit, so no separate enabled preserve.
-            prior_autocast_enabled = _get_autocast_enabled()
-            # precondition: The passed in function already handles unflattening inputs + flattening outputs
-            flat_f_args = pytree.tree_map(_to_fun, flat_args)
-            flat_f_args_descs = flat_args_descs
-            flat_f_outs = f(*flat_f_args)
-
-            # Assert that f does NOT have an AOTOutputs in it, easy mistake to
-            # make!  You need to drop the second output before calling this
-            # function
-            if pytree.tree_any(lambda x: isinstance(x, AOTOutput), flat_f_outs):
-                raise AssertionError(
-                    f"{f} returned AOTOutput when it shouldn't. Did you remember to wrap the "
-                    "function with without_output_descs before passing it here?"
-                )
-
-            # NB: this is just to setup the input descriptors, we will
-            # recreate these descriptors (with the same convention!) when we
-            # actually do the trace
-            flat_f_outs_descs = [PlainAOTOutput(i) for i in range(len(flat_f_outs))]
-
-            # We didn't do any tracing, so we don't need to process the
-            # unbacked symbols, they will just disappear into the ether.
-            # Also, prevent memoization from applying.
-            if fake_mode:
-                fake_mode.epoch += 1
-                fake_mode.reset_nt_tensor_id_counter()
-
-            # Check before context managers exit so ExcludeDispatchKeyGuard /
-            # preserve helpers have not yet restored TLS.
-            _check_autocast_dtype_enabled_balanced(
-                prior_autocast_dtypes, prior_autocast_enabled
-            )
+        flat_f_args_descs = flat_args_descs
 
         # Inspect the state of the input tensor functional wrapper to detect input mutation info
         # If inp[i] has a metadata-only mutation, then maybe_inputs_with_mutated_metadata[i] contains the updated version
@@ -430,6 +367,81 @@ def run_functionalized_fw_and_collect_metadata(
         return metadata
 
     return inner
+
+
+def _run_functionalized_forward(
+    f: Callable[..., Any],
+    flat_args: tuple[Any, ...],
+    to_functional: Callable[[object], object],
+    keep_input_mutations: bool,
+) -> tuple[FunctionalTensorMode, Any, Any, list[PlainAOTOutput]]:
+    # See Note [Disabling Functionalize TLS Above Python Functionalization]
+    disable_above = torch._C._ExcludeDispatchKeyGuard(
+        torch._C.DispatchKeySet(torch._C.DispatchKey.Functionalize)
+    )
+
+    # It doesn't matter if we run this under predispatch or not because it is
+    # only for figuring out metadata
+    mode = FunctionalTensorMode(
+        _allow_token_discovery=True,
+        _keep_input_mutations=keep_input_mutations,
+    )
+    suppress_pending = contextlib.nullcontext()
+    fake_mode = detect_fake_mode()
+    if fake_mode and (shape_env := fake_mode.shape_env):
+        suppress_pending = shape_env.ignore_fresh_unbacked_symbols()
+    # Autocast tracing-state contract for this metadata pass:
+    # - dtype / enabled: must balance across the traced region; mismatch
+    #   raises. Prefer `with torch.autocast(...)`. make_fx dtype safety
+    #   relies on the dtype check; _create_graph restores nesting only.
+    # - cache / nesting: cleaned up after tracing only (cache forced off by
+    #   disable_autocast_cache; Dynamo may emit unbalanced nesting). Cleanup
+    #   is not runtime support across graph breaks.
+    # Unmanaged _enter/_exit_autocast split by a graph break leaves enabled
+    # unbalanced in the first graph and is rejected here.
+    with (
+        disable_above,
+        _preserve_autocast_nesting(),
+        _preserve_autocast_dtypes() as prior_autocast_dtypes,
+        mode,
+        suppress_pending,
+        disable_autocast_cache(),
+    ):
+        # Snapshot enabled after ExcludeDispatchKeyGuard enters. Enabled is
+        # the Autocast* excluded-key bit; disable_above restores the full
+        # local excluded set on exit, so no separate enabled preserve.
+        prior_autocast_enabled = _get_autocast_enabled()
+        # precondition: The passed in function already handles unflattening inputs + flattening outputs
+        flat_f_args = pytree.tree_map(to_functional, flat_args)
+        flat_f_outs = f(*flat_f_args)
+
+        # Assert that f does NOT have an AOTOutputs in it, easy mistake to
+        # make!  You need to drop the second output before calling this
+        # function
+        if pytree.tree_any(lambda x: isinstance(x, AOTOutput), flat_f_outs):
+            raise AssertionError(
+                f"{f} returned AOTOutput when it shouldn't. Did you remember to wrap the "
+                "function with without_output_descs before passing it here?"
+            )
+
+        # NB: this is just to setup the input descriptors, we will
+        # recreate these descriptors (with the same convention!) when we
+        # actually do the trace
+        flat_f_outs_descs = [PlainAOTOutput(i) for i in range(len(flat_f_outs))]
+
+        # We didn't do any tracing, so we don't need to process the
+        # unbacked symbols, they will just disappear into the ether.
+        # Also, prevent memoization from applying.
+        if fake_mode:
+            fake_mode.epoch += 1
+            fake_mode.reset_nt_tensor_id_counter()
+
+        # Check before context managers exit so ExcludeDispatchKeyGuard /
+        # preserve helpers have not yet restored TLS.
+        _check_autocast_dtype_enabled_balanced(
+            prior_autocast_dtypes, prior_autocast_enabled
+        )
+    return mode, flat_f_args, flat_f_outs, flat_f_outs_descs
 
 
 @dataclass
