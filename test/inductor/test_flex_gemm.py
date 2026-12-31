@@ -63,7 +63,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.testing._internal.inductor_utils import HAS_GPU_AND_TRITON
 
 
 def mx_e8m0_scale(
@@ -12843,7 +12843,7 @@ class TestFlexGemmPublicAPI(TestCase):
 
 
 class TestFlexGemmPublicAPIDevice(TestCase):
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
     @recover_orig_fp32_precision
     def test_flex_mm_default_quack_and_triton_override(self, device):
         dtype = torch.bfloat16 if PLATFORM_SUPPORTS_BF16 else torch.float16
@@ -12855,7 +12855,8 @@ class TestFlexGemmPublicAPIDevice(TestCase):
             return (acc + bias).relu()
 
         expects_quack = (
-            not lowering.is_windows()
+            torch.device(device).type == "cuda"
+            and not lowering.is_windows()
             and torch.version.hip is None
             and torch.cuda.get_device_capability(device) >= (9, 0)
         )
@@ -12916,8 +12917,67 @@ class TestFlexGemmPublicAPIDevice(TestCase):
                         fullgraph=True,
                     )(a.float(), b.float())
 
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
+    def test_flex_scaled_mm_xpu_fp8_triton_fusion(self, device):
+        if torch.device(device).type != "xpu":
+            self.skipTest("XPU-only FP8 scaled-mm Triton fusion")
+        dtype = torch.float8_e4m3fn
+        m, n, k = 128, 256, 256
+        # mat_b must be column-major for the Triton scaled-mm template.
+        a = (torch.randn(m, k, device=device) / math.sqrt(k)).to(dtype)
+        b = (torch.randn(n, k, device=device) / math.sqrt(k)).to(dtype).t()
+        bias = torch.randn(n, device=device, dtype=torch.bfloat16)
 
-instantiate_device_type_tests(TestFlexGemmPublicAPIDevice, globals(), only_for="cuda")
+        def epilogue_fn(acc):
+            return F.silu(acc + bias)
+
+        for recipe in (F.ScalingType.TensorWise, F.ScalingType.RowWise):
+            if recipe is F.ScalingType.TensorWise:
+                scale_a = torch.rand(1, device=device, dtype=torch.float32) + 0.5
+                scale_b = torch.rand(1, device=device, dtype=torch.float32) + 0.5
+            else:
+                scale_a = torch.rand(m, 1, device=device, dtype=torch.float32) + 0.5
+                scale_b = torch.rand(1, n, device=device, dtype=torch.float32) + 0.5
+            swizzle = F.SwizzleType.NO_SWIZZLE
+
+            def fn(a_data, b_data, a_scale, b_scale):
+                return F.flex_scaled_mm(
+                    a_data,
+                    b_data,
+                    a_scale,
+                    recipe,
+                    b_scale,
+                    recipe,
+                    swizzle,
+                    swizzle,
+                    output_dtype=torch.bfloat16,
+                    epilogue_fn=epilogue_fn,
+                )
+
+            expected = epilogue_fn(
+                F.scaled_mm(
+                    a,
+                    b,
+                    scale_a,
+                    recipe,
+                    scale_b,
+                    recipe,
+                    swizzle,
+                    swizzle,
+                    output_dtype=torch.bfloat16,
+                )
+            )
+            compiled = torch.compile(fn, fullgraph=True, mode="max-autotune")
+            with inductor_config.patch(max_autotune_gemm_backends="TRITON"):
+                actual, (code,) = run_and_get_code(compiled, a, b, scale_a, scale_b)
+            self.assertEqual(actual, expected, rtol=0.02, atol=0.2)
+            self.assertIn("triton_tem_fused_", code)
+            self.assertNotIn("extern_kernels", code)
+
+
+instantiate_device_type_tests(
+    TestFlexGemmPublicAPIDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+)
 
 
 if __name__ == "__main__":

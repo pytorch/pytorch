@@ -5014,13 +5014,26 @@ class XPUScaledMMTemplateConfigHeuristic(ScaledMMConfigMixin, XPUConfigHeuristic
 
     def __init__(self) -> None:
         super().__init__()
-        # Override mm_configs to use scaled_mm_configs
-        self.mm_configs = self.scaled_mm_configs
-        # NOTE: overriding exhaustive configs here to be the same as mm_configs
-        # as we haven't validated exhaustive support here yet
-        # TODO(coconutruben): remove this once we have validated exhaustive support
-        # for scaled_mm
-        self.exhaustive_configs = self.scaled_mm_configs
+        # Compact Xe2 (BMG) FP8 pool; tiles follow xpu_non_persistent_configs.
+        self.mm_configs = [
+            GemmConfig(32, 64, 32, 2, 4),
+            GemmConfig(32, 128, 32, 3, 4),
+            GemmConfig(32, 128, 64, 2, 8),
+            GemmConfig(32, 256, 64, 2, 8),
+            GemmConfig(64, 64, 32, 2, 4),
+            GemmConfig(64, 64, 64, 4, 8),
+            GemmConfig(64, 128, 64, 3, 8),
+            GemmConfig(64, 256, 32, 4, 8),
+            GemmConfig(128, 64, 32, 4, 16),
+            GemmConfig(128, 64, 64, 2, 8),
+            GemmConfig(128, 128, 32, 3, 16),
+            GemmConfig(128, 128, 64, 2, 16),
+            GemmConfig(128, 128, 64, 4, 32),
+            GemmConfig(128, 256, 32, 3, 16),
+            GemmConfig(128, 256, 32, 4, 32),
+            GemmConfig(128, 256, 64, 2, 32),
+        ]
+        self.exhaustive_configs = self.mm_configs
 
 
 @register_template_heuristic(mm_template.uid, "xpu", op_name="int_mm")

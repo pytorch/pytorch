@@ -65,8 +65,6 @@ def resolve_flex_gemm_backend(
     backend = kernel_options.get("backend", "TRITON")
     if backend != "AUTO":
         return backend
-    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default:
-        return "QUACK"
     spec = FLEX_GEMM_OP_SPECS.get(body_gemm_op)
     mat1 = (
         args[spec.mat1_index]
@@ -80,6 +78,11 @@ def resolve_flex_gemm_backend(
         if hasattr(mat1, "get_device_or_error")
         else None
     )
+    # XPU has no QuACK backend; its Triton scaled-mm template fuses the epilogue.
+    if device is not None and device.type == "xpu":
+        return "TRITON"
+    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default:
+        return "QUACK"
     if (
         device is None
         or _is_windows()
@@ -399,6 +402,7 @@ def scaled_mm_enum_values(
 _BLOCKWISE_1X16 = torch.nn.functional.ScalingType.BlockWise1x16.value
 _BLOCKWISE_1X32 = torch.nn.functional.ScalingType.BlockWise1x32.value
 _TENSORWISE = torch.nn.functional.ScalingType.TensorWise.value
+_ROWWISE = torch.nn.functional.ScalingType.RowWise.value
 _SWIZZLE_32_4_4 = torch.nn.functional.SwizzleType.SWIZZLE_32_4_4.value
 _NO_SWIZZLE = torch.nn.functional.SwizzleType.NO_SWIZZLE.value
 # Per-operand scale recipe -> (QuACK format, required swizzles, data dtype,
@@ -437,8 +441,21 @@ def validate_scaled_mm(
     swizzle_a: Sequence[int],
     swizzle_b: Sequence[int],
 ) -> str:
-    """Validate the fused scaled-mm operands and return their shared QuACK format."""
+    """Validate the fused scaled-mm operands and return their shared format."""
     recipe = tuple(recipe_a)
+    is_xpu = isinstance(mat_a, torch.Tensor) and mat_a.device.type == "xpu"
+    if is_xpu and recipe in ((_TENSORWISE,), (_ROWWISE,)) and tuple(recipe_b) == recipe:
+        fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+        if (
+            tuple(swizzle_a) in ((), (_NO_SWIZZLE,))
+            and tuple(swizzle_b) in ((), (_NO_SWIZZLE,))
+            and len(scale_a) == len(scale_b) == 1
+            and mat_a.dtype in fp8_dtypes
+            and mat_b.dtype in fp8_dtypes
+            and scale_a[0].dtype is torch.float32
+            and scale_b[0].dtype is torch.float32
+        ):
+            return "fp8_tensorwise" if recipe == (_TENSORWISE,) else "fp8_rowwise"
     contract = QUACK_BLOCKSCALED_RECIPES.get(recipe)
     if contract is None or tuple(recipe_b) != recipe:
         raise NotImplementedError(
@@ -446,9 +463,13 @@ def validate_scaled_mm(
             "BlockWise1x16 NVFP4 recipes, with optional NVFP4 TensorWise global scales"
         )
     format_name, swizzles, data_dtype, scale_dtype = contract
+    accepted_swizzles = {swizzles}
+    if is_xpu:
+        # XPU kernels read MX/NVFP4 scales unswizzled.
+        accepted_swizzles |= {(), (_NO_SWIZZLE,) * len(swizzles)}
     if (
-        tuple(swizzle_a) != swizzles
-        or tuple(swizzle_b) != swizzles
+        tuple(swizzle_a) not in accepted_swizzles
+        or tuple(swizzle_b) not in accepted_swizzles
         or len(scale_a) != len(recipe)
         or len(scale_b) != len(recipe)
     ):
@@ -485,13 +506,16 @@ def flex_gemm_scaled_mm(
     kernel_options: dict[str, Any],
 ) -> Any:
     """Normalize the public scaled-mm call without allowing an unfused fallback."""
-    if kernel_options.get("backend", "TRITON") not in ("AUTO", "QUACK"):
-        raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
     if len(gemm_args) != 4:
         raise RuntimeError(
             "FlexGEMM F.scaled_mm expects gemm_args=(mat_a, mat_b, scale_a, scale_b)"
         )
     mat_a, mat_b, scale_a_arg, scale_b_arg = gemm_args
+    backend = kernel_options.get("backend", "TRITON")
+    is_xpu = isinstance(mat_a, torch.Tensor) and mat_a.device.type == "xpu"
+    # XPU fuses the epilogue into its Triton scaled-mm template.
+    if backend not in ("AUTO", "QUACK") and not (backend == "TRITON" and is_xpu):
+        raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
     scale_a = scaled_mm_arg_list(scale_a_arg, "scale_a")
     scale_b = scaled_mm_arg_list(scale_b_arg, "scale_b")
     options = dict(gemm_kwargs)
