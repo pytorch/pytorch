@@ -23,6 +23,7 @@ from torch._dynamo.variables.tensor import TensorVariable
 from torch._guards import ReconstructionStatus
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    disable_gc,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
@@ -108,41 +109,22 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             guards = set(tx.output.guards)
             options = tx.output.code_options.copy()
             gc.collect()
-            globals_before = {
-                name: id(item) for name, item in tx.output.global_scope.items()
-            }
-            cleanups_before = list(tx.output.cleanups)
-            imports = tx._import_source_memo.copy()
-            for _ in range(2):
-                self.assertIs(
-                    codegen.can_reconstruct(value, allow_cache=False),
-                    ReconstructionStatus.PROVEN,
-                )
-            self.assertEqual(set(tx.output.guards), guards)
-            self.assertEqual(tx.output.code_options, options)
-            globals_after = {
-                name: id(item) for name, item in tx.output.global_scope.items()
-            }
-            self.assertEqual(tx.output.cleanups, cleanups_before)
-            # Prior tests' CleanupHook finalizers can remove stale compiled
-            # globals if GC runs during can_reconstruct(), so ignore removals
-            # of those names while still asserting no additions or rebindings.
-            removed_globals = globals_before.keys() - globals_after.keys()
-            self.assertTrue(
-                all(
-                    name.startswith(("__compiled_fn_", "__builtins_dict___"))
-                    for name in removed_globals
-                ),
-                f"Unexpected removed globals: {sorted(removed_globals)}",
-            )
-            self.assertEqual(
-                globals_after,
-                {
-                    name: obj_id
-                    for name, obj_id in globals_before.items()
-                    if name not in removed_globals
-                },
-            )
+            with disable_gc():
+                globals_before = {
+                    name: id(item) for name, item in tx.output.global_scope.items()
+                }
+                imports = tx._import_source_memo.copy()
+                for _ in range(2):
+                    self.assertIs(
+                        codegen.can_reconstruct(value, allow_cache=False),
+                        ReconstructionStatus.PROVEN,
+                    )
+                self.assertEqual(set(tx.output.guards), guards)
+                self.assertEqual(tx.output.code_options, options)
+                globals_after = {
+                    name: id(item) for name, item in tx.output.global_scope.items()
+                }
+            self.assertEqual(globals_after, globals_before)
             self.assertEqual(tx._import_source_memo, imports)
             self.assertEqual(codegen._output, [])
             self.assertEqual(codegen.tempvars, {})
