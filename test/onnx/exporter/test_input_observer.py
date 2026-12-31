@@ -852,6 +852,60 @@ class TestInputObserver(common_utils.TestCase):
         proto = epo.model_proto
         self.assertEqual(["x", "y"], [i.name for i in proto.graph.input])
 
+    def test_io_constant_kwargs_without_scalar_default(self):
+        class NoneDefault(torch.nn.Module):
+            def forward(self, x, scale=None):
+                return x + 1 if scale is None else x * scale
+
+        class NoDefault(torch.nn.Module):
+            def forward(self, x, scale):
+                return x * scale
+
+        class VarKeyword(torch.nn.Module):
+            def forward(self, x, **kwargs):
+                return x * kwargs["scale"] if "scale" in kwargs else x + 1
+
+        cst = torch.export.Dim.DYNAMIC
+        for model, scale_shape in [
+            (NoneDefault(), {"scale": None}),
+            (NoDefault(), {"scale": None}),
+            (VarKeyword(), {"kwargs": {"scale": None}}),
+        ]:
+            with self.subTest(model=type(model).__name__):
+                observer = InputObserver()
+                with observer(model):
+                    model(x=torch.randn((5, 6)), scale=3)
+                    model(x=torch.randn((7, 6)), scale=3)
+
+                shapes = observer.infer_dynamic_shapes()
+                self.assertEqual({"x": {0: cst}, **scale_shape}, shapes)
+                kwargs = observer.infer_arguments()
+                self.assertEqual(["x", "scale"], list(kwargs))
+                self.assertEqual(3, kwargs["scale"])
+
+                # The same split applies to arguments given by the user.
+                x = torch.randn((4, 6))
+                given = observer.infer_arguments({"x": x, "scale": 3})
+                self.assertEqual({"x": x, "scale": 3}, given)
+
+                ep = torch.export.export(
+                    model, (), kwargs=kwargs, dynamic_shapes=shapes
+                )
+                torch.testing.assert_close(x * 3, ep.module()(x=x, scale=3))
+
+    def test_io_constant_kwargs_different_values(self):
+        class Model(torch.nn.Module):
+            def forward(self, x, scale=None):
+                return x + 1 if scale is None else x * scale
+
+        model = Model()
+        observer = InputObserver()
+        with observer(model):
+            model(torch.randn((5, 6)), scale=3)
+            model(torch.randn((7, 6)), scale=4)
+        with self.assertRaisesRegex(RuntimeError, "different constant values"):
+            observer.infer_arguments()
+
     def test_io_mixed_args_kwargs_as_dict_2(self):
         class Model(torch.nn.Module):
             def forward(self, x=None, y=None):
