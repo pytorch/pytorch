@@ -9934,6 +9934,63 @@ class TestTorch(TestCase):
         t += b
         self.assertEqual(t, a + b)
 
+    def test_template_fast_path_edge_cases(self):
+        a, b = torch.arange(6, dtype=torch.float32), torch.ones(6, dtype=torch.float32)
+        t2, ones10, shape10 = [torch.ones(2, 2) for _ in range(10)], torch.ones(1), (1,) * 10
+
+        def run_cases():
+            out = torch.empty(6, dtype=torch.float32)
+            r_add, r_out = torch.add(a, b, out=None), torch.add(a, b, out=out)
+            self.assertIs(r_out, out)
+            self.assertEqual((r_add, out), (a + b, a + b))
+            r_alpha = torch.add(a, b, alpha=2, out=out)
+            r_cat0, r_cat1, r_catk = torch.cat(t2), torch.cat(t2, 1), torch.cat(t2, dim=1)
+            self.assertEqual((r_alpha, r_cat0.shape, r_cat1.shape, r_catk.shape), (a + 2 * b, (20, 2), (2, 20), (2, 20)))
+            with self.assertRaisesRegex(TypeError, "got multiple values for argument"):
+                torch.cat(t2, 1, dim=1)
+            sz, r_vdtype = torch.Size([2, 3]), a.view(torch.int32)
+            self.assertEqual((r_vdtype.dtype, a.view(sz).shape, torch.empty(sz).shape), (torch.int32, (2, 3), (2, 3)))
+            self.assertEqual((ones10.view(*shape10).shape, ones10.view(shape10).shape), (shape10, shape10))
+            e = torch.empty(
+                2, 3, 2, 2, dtype=torch.float64, requires_grad=True, pin_memory=False, memory_format=torch.channels_last
+            )
+            self.assertEqual((e.shape, e.dtype, e.requires_grad), ((2, 3, 2, 2), torch.float64, True))
+            self.assertTrue(e.is_contiguous(memory_format=torch.channels_last))
+            self.assertFalse(torch.empty(2, 3, requires_grad=None, pin_memory=None).requires_grad)
+            e_buf = torch.empty(2, 3, dtype=torch.float32)
+            self.assertIs(torch.empty(2, 3, out=e_buf), e_buf)
+            with self.assertRaisesRegex(RuntimeError, "does not match dtype"):
+                torch.empty(2, 3, out=e_buf, dtype=torch.float64)
+            dm, dc, em = torch.device("meta"), torch.device("cpu"), torch.empty(2, 3, device="meta")
+            devs = (em, torch.empty(2, 3, device=dm), torch.empty(2, 3, device="cpu"), torch.empty(2, 3, device=dc),
+                    torch.empty(2, 3, device=None), torch.empty_like(a, device=dm), torch.zeros_like(em, device="cpu"))
+            self.assertEqual([t.device.type for t in devs], ["meta", "meta", "cpu", "cpu", "cpu", "meta", "cpu"])
+            with self.assertRaisesRegex(RuntimeError, "Expected one of"):
+                torch.empty(2, 3, device="bogus")
+            with torch.device("meta"):
+                self.assertEqual(torch.zeros(2, 3).device.type, "meta")
+            with set_default_dtype(torch.float64):
+                r_z64 = torch.zeros(2, 3)
+            self.assertEqual((r_z64.dtype, a.view(torch.tensor(2), torch.tensor(3)).shape), (torch.float64, (2, 3)))
+            self.assertEqual(torch.add(a, b, alpha=torch.tensor(2)), a + 2 * b)
+            return (r_add, r_alpha, r_cat0, r_catk, r_vdtype, r_z64)
+
+        prev = torch._C._is_fast_parse_enabled()
+        try:
+            torch._C._set_fast_parse_enabled(True)
+            res_on = run_cases()
+            torch._C._set_fast_parse_enabled(False)
+            self.assertFalse(torch._C._is_fast_parse_enabled())
+            res_off = run_cases()
+        finally:
+            torch._C._set_fast_parse_enabled(prev)
+        self.assertEqual(res_on, res_off)
+        from torch._dynamo.source import ConstantSource
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+        se = ShapeEnv()
+        s0 = se.create_symintnode(se.create_symbol(2, source=ConstantSource("s0")), hint=2)
+        self.assertEqual(torch.empty(s0, 3, device="meta").view(s0, 3).shape, (2, 3))
+
     def test_from_buffer(self):
         a = bytearray([1, 2, 3, 4])
         self.assertEqual(torch.ByteStorage.from_buffer(a).tolist(), [1, 2, 3, 4])
