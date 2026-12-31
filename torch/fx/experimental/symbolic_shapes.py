@@ -1333,48 +1333,9 @@ def _free_unbacked_symbols_with_path(
         simplify=simplify,
     )
 
-    def expr(s: SymInt | SymFloat | SymBool) -> sympy.Expr:
-        if simplify:
-            return s.node.expr
-        # (When called from compute_unbacked_bindings)
-        # NB: Intentionally access _expr, not expr, do not want
-        # simplification!
-        return s.node._expr
-
     if pending is None:
         pending = set()
     r = {}
-
-    def match_tensor(a: torch.Tensor, real_tensor: torch.Tensor | None = None) -> None:
-        r.update(
-            go(
-                a.size(),
-                path + (CallMethodKey("size"),),
-                real=real_tensor.size() if real_tensor is not None else None,
-            )
-        )
-        if a.layout not in [
-            torch.sparse_csr,
-            torch.sparse_csc,
-            torch.sparse_bsr,
-            torch.sparse_bsc,
-        ]:
-            r.update(
-                go(
-                    a.stride(),
-                    path + (CallMethodKey("stride"),),
-                    real=real_tensor.stride() if real_tensor is not None else None,
-                )
-            )
-        r.update(
-            go(
-                a.storage_offset(),
-                path + (CallMethodKey("storage_offset"),),
-                real=(
-                    real_tensor.storage_offset() if real_tensor is not None else None
-                ),
-            )
-        )
 
     if isinstance(a, (tuple, list)):
         # NB: real is apparently not always a tuple/list here
@@ -1398,7 +1359,11 @@ def _free_unbacked_symbols_with_path(
         if torch.distributed.is_available() and isinstance(
             a, torch.distributed.tensor.DTensor
         ):
-            match_tensor(a)
+            r.update(
+                _tensor_unbacked_symbols_with_path(
+                    a, path, None, shape_env, pending, simplify
+                )
+            )
     elif isinstance(a, torch.Tensor) and (
         is_batchedtensor(a) or is_gradtrackingtensor(a)
     ):
@@ -1413,10 +1378,91 @@ def _free_unbacked_symbols_with_path(
 
         if not is_fake_tensor(a):
             raise AssertionError(f"Expected FakeTensor, got {type(a)}")
-        match_tensor(a, maybe_get_real_tensor(a))
-    elif (
+        r.update(
+            _tensor_unbacked_symbols_with_path(
+                a, path, maybe_get_real_tensor(a), shape_env, pending, simplify
+            )
+        )
+    else:
+        r = _bind_unbacked_symbol_of_sym_value(
+            a, path, real, shape_env, pending, simplify
+        )
+
+    return r
+
+
+def _tensor_unbacked_symbols_with_path(
+    a: torch.Tensor,
+    path: pytree.KeyPath,
+    real_tensor: torch.Tensor | None,
+    shape_env: ShapeEnv | None,
+    pending: set[sympy.Symbol],
+    simplify: bool,
+) -> dict[sympy.Symbol, pytree.KeyPath]:
+    """_free_unbacked_symbols_with_path for the size, stride and storage offset of a tensor"""
+    go = functools.partial(
+        _free_unbacked_symbols_with_path,
+        shape_env=shape_env,
+        pending=pending,
+        simplify=simplify,
+    )
+    r: dict[sympy.Symbol, pytree.KeyPath] = {}
+    r.update(
+        go(
+            a.size(),
+            path + (CallMethodKey("size"),),
+            real=real_tensor.size() if real_tensor is not None else None,
+        )
+    )
+    if a.layout not in [
+        torch.sparse_csr,
+        torch.sparse_csc,
+        torch.sparse_bsr,
+        torch.sparse_bsc,
+    ]:
+        r.update(
+            go(
+                a.stride(),
+                path + (CallMethodKey("stride"),),
+                real=real_tensor.stride() if real_tensor is not None else None,
+            )
+        )
+    r.update(
+        go(
+            a.storage_offset(),
+            path + (CallMethodKey("storage_offset"),),
+            real=(real_tensor.storage_offset() if real_tensor is not None else None),
+        )
+    )
+    return r
+
+
+def _sym_value_expr(s: SymInt | SymFloat | SymBool, simplify: bool) -> sympy.Expr:
+    if simplify:
+        return s.node.expr
+    # (When called from compute_unbacked_bindings)
+    # NB: Intentionally access _expr, not expr, do not want
+    # simplification!
+    return s.node._expr
+
+
+def _bind_unbacked_symbol_of_sym_value(
+    a: object,
+    path: pytree.KeyPath,
+    real: object | None,
+    shape_env: ShapeEnv | None,
+    pending: set[sympy.Symbol],
+    simplify: bool,
+) -> dict[sympy.Symbol, pytree.KeyPath]:
+    """
+    _free_unbacked_symbols_with_path for a value that is not a container or a
+    tensor: binds the pending unbacked symbol that a SymInt, SymFloat or SymBool
+    allocates, if any, and removes it from pending.
+    """
+    r: dict[sympy.Symbol, pytree.KeyPath] = {}
+    if (
         isinstance(a, (torch.SymInt, torch.SymFloat))
-        and isinstance(s := expr(a), sympy.Symbol)
+        and isinstance(s := _sym_value_expr(a, simplify), sympy.Symbol)
         and s in pending
     ):
         r[s] = path
@@ -1434,7 +1480,7 @@ def _free_unbacked_symbols_with_path(
     # Fortunately, we can compute it by division.
     elif (
         isinstance(a, torch.SymInt)
-        and isinstance(s := expr(a), sympy.Mul)
+        and isinstance(s := _sym_value_expr(a, simplify), sympy.Mul)
         and len(s.args) == 2
         and isinstance(lhs := s.args[0], (sympy.Integer, sympy.Symbol))
         and isinstance(rhs := s.args[1], sympy.Symbol)
@@ -1481,7 +1527,7 @@ def _free_unbacked_symbols_with_path(
     # to one.  So you have a complicated binding site logic for this.
     elif (
         isinstance(a, torch.SymBool)
-        and isinstance(s := expr(a), sympy.Eq)
+        and isinstance(s := _sym_value_expr(a, simplify), sympy.Eq)
         # This must match create_unbacked_symbool EXACTLY
         and isinstance(s.lhs, sympy.Symbol)
         and s.rhs == 1
