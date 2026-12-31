@@ -2851,6 +2851,11 @@ def grouped_mm_needs_offsets_on_host(
     if device is not None and torch.device(device).type != "cuda":
         return False
     if out_dtype is not None and out_dtype != dtype:
+        # Forward-looking: ATen currently rejects `out_dtype != mat_a.dtype` in
+        # `_resolve_grouped_mm_out_dtype` (`GroupedMMUtils.h`), so this case
+        # does not reach `select_grouped_mm_kernel` today. If the fp32 output
+        # TODO there lands, the fused kernels' `out_dtype` predicate would send
+        # mismatched pairs to the fallback, so stay conservative.
         return True
     major = torch.cuda.get_device_capability(device)[0]
     # CUTLASS grouped GEMM: bf16 only, sm90/sm100 only (no group-count cap).
@@ -5832,9 +5837,19 @@ def _extern_grouped_mm_needs_offsets_on_host(node: ExternKernel) -> bool:
     offs = kwargs.get("offs")
     if offs is None:
         return False
-    input_node = kwargs["input"]
-    input_val = input_node.meta["val"]
-    offs_val = offs.meta["val"]
+
+    def _value(arg: object) -> torch.Tensor | None:
+        if isinstance(arg, torch.fx.Node):
+            arg = arg.meta.get("val")
+        return arg if isinstance(arg, torch.Tensor) else None
+
+    input_val = _value(kwargs["input"])
+    offs_val = _value(offs)
+    if input_val is None or offs_val is None:
+        # No tensor metadata to dispatch on; assume the host-syncing fallback.
+        return True
+    # `offs` is validated 1-D by `_grouped_mm_validate_inputs`; a non-1-D value
+    # leaves `num_groups=None` (predicate returns True).
     num_groups = offs_val.shape[0] if offs_val.ndim >= 1 else None
     out_dtype = kwargs.get("out_dtype")
     return grouped_mm_needs_offsets_on_host(

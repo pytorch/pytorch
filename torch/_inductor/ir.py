@@ -8305,6 +8305,13 @@ class ExternKernel(InputsKernel):
         self.fx_node = V.graph.current_node
         # Annotations dict for storing metadata (e.g., KernelTemplateChoice)
         self.annotations: dict[str, object] = {}
+        # Whole-graph / AOTI mode has no partitioning, so the first host-syncing
+        # `_grouped_mm` extern (selected ATen kernel or `make_fallback`) must
+        # disable CUDA graphs for the graph it is lowered into. In partition
+        # mode `is_cudagraph_unsafe_op` splits the node out instead. NOTE:
+        # inside a subgraph (`cond` branch / `invoke_subgraph`), this sets the
+        # subgraph's own reason; AOTI's `check_aot_cudagraphs` walks subgraphs,
+        # while non-AOT whole-graph capture only checks the parent graph today.
         if (
             isinstance(self.op_overload, torch._ops.OpOverload)
             and self.op_overload in _grouped_mm_ops()

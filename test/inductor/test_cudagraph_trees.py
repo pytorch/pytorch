@@ -6647,9 +6647,6 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return F.grouped_mm(x, weight_fp32, offs=offs) * 2.0
 
             expected_fp32 = f_fp32(x_fp32, offs)
-            compiled_fp32 = torch.compile(
-                f_fp32, mode="reduce-overhead", fullgraph=True
-            )
             counters.clear()
             log_stream, ctx = logs_to_string(
                 "torch._inductor.cudagraph_utils", "cudagraphs"
@@ -6660,6 +6657,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 ),
                 ctx(),
             ):
+                # torch.compile is lazy; lowering (which reads
+                # fallback_by_default) happens on the first call below.
+                compiled_fp32 = torch.compile(
+                    f_fp32, mode="reduce-overhead", fullgraph=True
+                )
                 for _ in range(3):
                     actual_fp32 = compiled_fp32(x_fp32, offs)
                     self.assertEqual(actual_fp32, expected_fp32, atol=1e-2, rtol=1e-2)
@@ -6774,7 +6776,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                         torch.bfloat16, device=target_dev, num_groups=1025
                     )
                 )
-                # Mismatched out_dtype forces the host-syncing fallback.
+                # out_dtype mismatch: ATen currently rejects this in
+                # `_resolve_grouped_mm_out_dtype`, so the predicate is only
+                # expected to stay conservative (True) for a future fp32 output.
                 self.assertTrue(
                     grouped_mm_needs_offsets_on_host(
                         torch.bfloat16,
@@ -6817,7 +6821,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 )
 
             # sm110 bf16 has no CUTLASS: depends on prefer_cublaslt_grouped_gemm
-            # and [1, 1024] group count.
+            # and [1, 1024] group count. The global flag is process-wide (not
+            # thread-local), so restore it in `finally`.
             orig_prefer = torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
             try:
                 with (
@@ -6887,6 +6892,51 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertFalse(
                     grouped_mm_needs_offsets_on_host(
                         torch.float16, device=device, num_groups=u_bounded
+                    )
+                )
+
+            # `_extern_grouped_mm_needs_offsets_on_host` must not raise when an
+            # argument is a constant tensor or an FX node without meta["val"];
+            # both fall back conservatively to True.
+            from types import SimpleNamespace
+
+            from torch._inductor.utils import _extern_grouped_mm_needs_offsets_on_host
+
+            target = torch.ops.aten._grouped_mm.default
+            gfx = torch.fx.Graph()
+            inp = gfx.placeholder("input")
+            inp.meta["val"] = torch.empty(8, 16, device=device, dtype=torch.float32)
+            mat2 = gfx.placeholder("mat2")
+            offs_node = gfx.placeholder("offs")  # no meta["val"]
+            stub_meta_less = SimpleNamespace(
+                op_overload=target,
+                fx_node=gfx.call_function(target, (inp, mat2, offs_node)),
+            )
+            offs_const = torch.empty(2, device=device, dtype=torch.int32)
+            stub_const = SimpleNamespace(
+                op_overload=target,
+                fx_node=gfx.call_function(target, (inp, mat2, offs_const)),
+            )
+            stub_no_meta = SimpleNamespace(
+                op_overload=target,
+                fx_node=gfx.call_function(
+                    target,
+                    (
+                        gfx.placeholder("a"),
+                        gfx.placeholder("b"),
+                        gfx.placeholder("o"),
+                    ),
+                ),
+            )
+            with mock.patch("torch.cuda.get_device_capability", return_value=(9, 0)):
+                for stub in (stub_meta_less, stub_const, stub_no_meta):
+                    self.assertTrue(_extern_grouped_mm_needs_offsets_on_host(stub))
+                self.assertFalse(
+                    _extern_grouped_mm_needs_offsets_on_host(
+                        SimpleNamespace(
+                            op_overload=torch.ops.aten.mm.default,
+                            fx_node=stub_meta_less.fx_node,
+                        )
                     )
                 )
 
