@@ -12892,7 +12892,7 @@ class TestFlexGemmPublicAPIDevice(TestCase):
             else:
                 self.assertNotIn("flex_gemm_epilogue(", code)
 
-        if expects_quack:
+        if expects_quack or not is_cuda:
             triton_out, (triton_code,) = run_and_get_code(
                 torch.compile(
                     lambda x, y: F.flex_mm(
@@ -12912,6 +12912,7 @@ class TestFlexGemmPublicAPIDevice(TestCase):
             )
             self.assertNotIn("flex_gemm_epilogue(", triton_code)
 
+        if expects_quack:
             # Default CUDA FP32 with IEEE precision and missing CuTeDSL still
             # reports install/TRITON guidance before the TF32 precision check.
             torch.backends.cuda.matmul.fp32_precision = "ieee"
@@ -12937,42 +12938,68 @@ class TestFlexGemmPublicAPIDevice(TestCase):
         if not has_grouped_mm_triton_support():
             self.skipTest("grouped_mm Triton template not supported on this device")
         is_cuda = torch.device(device).type == "cuda"
-        dtype = (
-            torch.bfloat16 if (not is_cuda or PLATFORM_SUPPORTS_BF16) else torch.float16
+        dtypes = (
+            (torch.bfloat16, torch.float16)
+            if (not is_cuda or PLATFORM_SUPPORTS_BF16)
+            else (torch.float16,)
         )
-        g, m, k, n = 4, 256, 128, 128
-        a = torch.randn(m, k, device=device, dtype=dtype)
-        b = torch.randn(g, n, k, device=device, dtype=dtype).transpose(-2, -1)
-        offs = torch.tensor([64, 128, 192, 256], device=device, dtype=torch.int32)
-        bias = torch.randn(1, n, device=device, dtype=dtype)
-
-        def epilogue_fn(acc):
-            return F.silu(acc + bias)
-
-        torch._dynamo.reset()
-        with inductor_config.patch(
-            {
-                "max_autotune": True,
-                "max_autotune_gemm_backends": "TRITON",
-                "fx_graph_cache": False,
-            }
+        for dtype, offs_list in (
+            (dtypes[0], [64, 128, 192, 256]),
+            (dtypes[-1], [0, 64, 64, 192, 256]),
         ):
+            g, m, k, n = len(offs_list), 256, 128, 128
+            a = torch.randn(m, k, device=device, dtype=dtype)
+            b = torch.randn(g, n, k, device=device, dtype=dtype).transpose(-2, -1)
+            offs = torch.tensor(offs_list, device=device, dtype=torch.int32)
+            bias = torch.randn(1, n, device=device, dtype=dtype)
+
+            def epilogue_fn(acc, b_bias=bias):
+                return F.silu(acc + b_bias)
+
+            torch._dynamo.reset()
+            with inductor_config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "TRITON",
+                    "fx_graph_cache": False,
+                }
+            ):
+                compiled = torch.compile(
+                    lambda x, y, o: F.flex_grouped_mm(
+                        x,
+                        y,
+                        offs=o,
+                        epilogue_fn=epilogue_fn,
+                        kernel_options={"backend": "TRITON"},
+                    ),
+                    backend="inductor",
+                    fullgraph=True,
+                )
+                actual, (code,) = run_and_get_code(compiled, a, b, offs)
+            expected = epilogue_fn(F.grouped_mm(a, b, offs=offs))
+            self.assertEqual(actual, expected, rtol=0.03, atol=0.03)
+            self.assertIn("triton_tem", code)
+            self.assertNotIn("extern_kernels", code)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
+    def test_flex_bmm_triton_xpu(self, device):
+        if torch.device(device).type != "xpu":
+            self.skipTest("XPU-only flex_bmm TRITON test")
+        for dtype in (torch.bfloat16, torch.float16):
+            a = torch.randn(4, 64, 64, device=device, dtype=dtype)
+            b = torch.randn(4, 64, 64, device=device, dtype=dtype)
+            bias = torch.randn(1, 1, 64, device=device, dtype=dtype)
+            torch._dynamo.reset()
             compiled = torch.compile(
-                lambda x, y, o: F.flex_grouped_mm(
-                    x,
-                    y,
-                    offs=o,
-                    epilogue_fn=epilogue_fn,
-                    kernel_options={"backend": "TRITON"},
+                lambda x, y: F.flex_bmm(
+                    x, y, epilogue_fn=lambda acc: F.silu(acc + bias)
                 ),
                 backend="inductor",
                 fullgraph=True,
             )
-            actual, (code,) = run_and_get_code(compiled, a, b, offs)
-        expected = epilogue_fn(F.grouped_mm(a, b, offs=offs))
-        self.assertEqual(actual, expected, rtol=0.03, atol=0.03)
-        self.assertIn("triton_tem", code)
-        self.assertNotIn("extern_kernels", code)
+            actual = compiled(a, b)
+            expected = F.silu(torch.bmm(a, b) + bias)
+            self.assertEqual(actual, expected, rtol=0.02, atol=0.02)
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
     def test_flex_scaled_mm_xpu_no_swizzle(self, device):
