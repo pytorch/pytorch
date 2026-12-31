@@ -2,6 +2,7 @@
 
 #include <ATen/PythonTorchFunctionTLS.h>
 #include <ATen/core/Tensor.h>
+#include <c10/core/Device.h>
 #include <c10/core/Layout.h>
 #include <c10/core/MemoryFormat.h>
 #include <c10/core/Scalar.h>
@@ -9,6 +10,7 @@
 #include <c10/core/SymInt.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/SmallVector.h>
+#include <torch/csrc/Device.h>
 #include <torch/csrc/Dtype.h>
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/Export.h>
@@ -22,6 +24,7 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace torch::fast_parse {
@@ -75,6 +78,7 @@ TORCH_FAST_PARSE_KW(out)
 TORCH_FAST_PARSE_KW(alpha)
 TORCH_FAST_PARSE_KW(beta)
 TORCH_FAST_PARSE_KW(dtype)
+TORCH_FAST_PARSE_KW(device)
 TORCH_FAST_PARSE_KW(dim)
 TORCH_FAST_PARSE_KW(keepdim)
 TORCH_FAST_PARSE_KW(memory_format)
@@ -217,6 +221,48 @@ struct LayoutArg {
       return true;
     }
     return false;
+  }
+};
+
+struct OptionalDeviceArg {
+  using Storage = std::optional<at::Device>;
+  static inline bool try_unpack(PyObject* obj, Storage& out) {
+    if (Py_IsNone(obj)) {
+      out = std::nullopt;
+      return true;
+    }
+    if (C10_LIKELY(THPDevice_Check(obj))) {
+      out = reinterpret_cast<THPDevice*>(obj)->device;
+      return true;
+    }
+    // Exact ASCII names forbidden to register_privateuse1_backend
+    // (DeviceType.cpp), plus "meta" when no privateuse1 backend is registered.
+    if (!PyUnicode_CheckExact(obj) || !PyUnicode_IS_ASCII(obj)) {
+      return false;
+    }
+    std::string_view s(
+        reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(obj)),
+        static_cast<size_t>(PyUnicode_GET_LENGTH(obj)));
+    using DT = c10::DeviceType;
+    if (s == "cpu") {
+      out.emplace(DT::CPU);
+    } else if (s == "cuda") {
+      out.emplace(DT::CUDA);
+    } else if (
+        s.size() == 6 && s.substr(0, 5) == "cuda:" && s[5] >= '0' &&
+        s[5] <= '9') {
+      out.emplace(DT::CUDA, static_cast<c10::DeviceIndex>(s[5] - '0'));
+    } else if (s == "mps") {
+      out.emplace(DT::MPS);
+    } else if (s == "xpu") {
+      out.emplace(DT::XPU);
+    } else if (
+        s == "meta" && C10_LIKELY(!c10::is_privateuse1_backend_registered())) {
+      out.emplace(DT::Meta);
+    } else {
+      return false;
+    }
+    return true;
   }
 };
 
