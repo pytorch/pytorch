@@ -1,3 +1,4 @@
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <ATen/native/sparse/cuda/cuSPARSELtOps.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <unordered_map>

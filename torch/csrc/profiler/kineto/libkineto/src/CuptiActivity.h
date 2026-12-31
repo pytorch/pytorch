@@ -492,7 +492,7 @@ inline std::string limitingFactorsToString(unsigned int factors) {
   for (const auto& [mask, name] : kFactors) {
     if (factors & mask) {
       if (!result.empty()) {
-        result += "|";
+        result += '|';
       }
       result += name;
     }
