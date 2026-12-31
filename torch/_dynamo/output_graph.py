@@ -473,6 +473,8 @@ class OutputGraphGuardsState:
     fx_annotation: dict[str, Any] | None = None
     # ___unnamed_scope_* key -> source of the namespace it was minted for
     unnamed_scope_sources: dict[str, Source] = dc_field(default_factory=dict)
+    # Names installed into global_scope via OutputGraph.install_global* APIs
+    installed_globals: set[str] = dc_field(default_factory=set)
 
     @property
     def shape_env(self) -> ShapeEnv:
@@ -500,6 +502,7 @@ class OutputGraphGuardsState:
             global_state_guard=self.global_state_guard,
             fx_annotation=self.fx_annotation,
             unnamed_scope_sources=self.unnamed_scope_sources,
+            installed_globals=self.installed_globals,
             name_of_builtins_dict_key_in_fglobals=self.name_of_builtins_dict_key_in_fglobals,
             export=self.export,
             export_constraints=self.export_constraints,
@@ -682,6 +685,7 @@ class OutputGraphCommon(OutputGraphGuardsState):
             output_graph_guards_state.compile_on_one_rank,
             fx_annotation=output_graph_guards_state.fx_annotation,
             unnamed_scope_sources=output_graph_guards_state.unnamed_scope_sources,
+            installed_globals=output_graph_guards_state.installed_globals,
         )
 
         self.import_sources = import_sources or {}

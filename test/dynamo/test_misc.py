@@ -8067,8 +8067,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             def forward(self, x):
                 return self.linear(x)
 
-        prefixes = ("__compiled_fn", "__builtins_dict__", "___unnamed_scope")
-        before = {k for k in globals() if k.startswith(prefixes)}
+        before = set(globals())
 
         def capture_and_run():
             m = M()
@@ -8080,7 +8079,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 capture_output = fullgraph_capture(m, (x,))
             # __compiled_fn_* is removed immediately; forward_callable binds it explicitly.
             self.assertEqual(
-                {k for k in globals() if k.startswith("__compiled_fn")} - before,
+                {k for k in set(globals()) - before if k.startswith("__compiled_fn")},
                 set(),
             )
             self.assertEqual(capture_output.forward_callable()(m, x), expected)
@@ -8091,7 +8090,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertIsNone(mod_ref())
         self.assertIsNone(weight_ref())
         self.assertEqual(
-            {k for k in globals() if k.startswith(prefixes)} - before,
+            {k for k in set(globals()) - before if not k.startswith("__import_")},
             set(),
         )
 

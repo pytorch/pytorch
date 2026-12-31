@@ -19268,28 +19268,64 @@ def forward(self, q, k, v):
         ep = export(model, (x,))
         self.assertEqual(ep.module()(x), model(x))
 
-    def test_strict_export_releases_module_and_globals(self):
-        import torch._dynamo.functional_export as fe
 
+@instantiate_parametrized_tests
+@unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
+class TestStrictExportCleanup(TestCase):
+    def _assert_no_leaked_globals(
+        self,
+        fe_mod,
+        before_fe: set[str],
+        before_globals: set[str],
+    ) -> None:
+        self.assertEqual(
+            {k for k in set(vars(fe_mod)) - before_fe if not k.startswith("__import_")},
+            set(),
+        )
+        self.assertEqual(
+            {
+                k
+                for k in set(globals()) - before_globals
+                if not k.startswith("__import_")
+            },
+            set(),
+        )
+
+    def _make_linear_module(self, *, graph_break: bool = False) -> torch.nn.Module:
         class M(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 self.linear = torch.nn.Linear(16, 16)
 
             def forward(self, x):
-                return self.linear(x)
+                y = self.linear(x)
+                if graph_break:
+                    torch._dynamo.graph_break()
+                    return y + 1
+                return y
 
-        prefixes = ("__compiled_fn", "__builtins_dict__", "___unnamed_scope")
-        before_fe = {k for k in vars(fe) if k.startswith(prefixes)}
-        before_globals = {k for k in globals() if k.startswith(prefixes)}
+        return M()
+
+    @parametrize("use_legacy_dynamo_graph_capture", [True, False])
+    def test_strict_export_releases_module_and_globals(
+        self, use_legacy_dynamo_graph_capture
+    ):
+        import torch._dynamo.functional_export as fe
+
+        gc.collect()
+        before_fe = set(vars(fe))
+        before_globals = set(globals())
 
         def export_once():
-            m = M()
+            m = self._make_linear_module()
             x = torch.randn(2, 16)
             expected = m(x)
             mod_ref = weakref.ref(m)
             weight_ref = weakref.ref(m.linear.weight)
-            ep = export(m, (x,), strict=True)
+            with torch._export.config.patch(
+                use_legacy_dynamo_graph_capture=use_legacy_dynamo_graph_capture
+            ):
+                ep = export(m, (x,), strict=True)
             self.assertEqual(ep.module()(x), expected)
             return mod_ref, weight_ref
 
@@ -19298,39 +19334,30 @@ def forward(self, q, k, v):
             gc.collect()
             self.assertIsNone(mod_ref())
             self.assertIsNone(weight_ref())
-            self.assertEqual(
-                {k for k in vars(fe) if k.startswith(prefixes)} - before_fe,
-                set(),
-            )
-            self.assertEqual(
-                {k for k in globals() if k.startswith(prefixes)} - before_globals,
-                set(),
-            )
+            self._assert_no_leaked_globals(fe, before_fe, before_globals)
 
-    def test_strict_export_failure_releases_globals(self):
+    @parametrize("use_legacy_dynamo_graph_capture", [True, False])
+    def test_strict_export_failure_releases_globals(
+        self, use_legacy_dynamo_graph_capture
+    ):
         import torch._dynamo.functional_export as fe
 
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(16, 16)
-
-            def forward(self, x):
-                y = self.linear(x)
-                torch._dynamo.graph_break()
-                return y + 1
-
-        prefixes = ("__compiled_fn", "__builtins_dict__", "___unnamed_scope")
-        before_fe = {k for k in vars(fe) if k.startswith(prefixes)}
-        before_globals = {k for k in globals() if k.startswith(prefixes)}
+        gc.collect()
+        before_fe = set(vars(fe))
+        before_globals = set(globals())
 
         def fail_once():
-            m = M()
+            m = self._make_linear_module(graph_break=True)
             mod_ref = weakref.ref(m)
             weight_ref = weakref.ref(m.linear.weight)
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.Unsupported, "graph_break"
-            ) as ctx:
+            with (
+                torch._export.config.patch(
+                    use_legacy_dynamo_graph_capture=use_legacy_dynamo_graph_capture
+                ),
+                self.assertRaisesRegex(
+                    torch._dynamo.exc.Unsupported, "graph_break"
+                ) as ctx,
+            ):
                 export(m, (torch.randn(2, 16),), strict=True)
             saved_exc = ctx.exception.with_traceback(None)
             return mod_ref, weight_ref, saved_exc
@@ -19340,39 +19367,31 @@ def forward(self, q, k, v):
         self.assertIsNone(getattr(saved_exc, "_torch_dynamo_tracer_output", None))
         self.assertIsNone(mod_ref())
         self.assertIsNone(weight_ref())
-        self.assertEqual(
-            {k for k in vars(fe) if k.startswith(prefixes)} - before_fe,
-            set(),
-        )
-        self.assertEqual(
-            {k for k in globals() if k.startswith(prefixes)} - before_globals,
-            set(),
-        )
+        self._assert_no_leaked_globals(fe, before_fe, before_globals)
 
-    def test_strict_export_init_failure_releases_globals(self):
+    @parametrize("use_legacy_dynamo_graph_capture", [True, False])
+    def test_strict_export_init_failure_releases_globals(
+        self, use_legacy_dynamo_graph_capture
+    ):
         import torch._dynamo.functional_export as fe
         from torch._dynamo.utils import _cleanup_owners, CleanupManager
 
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(16, 16)
-
-            def forward(self, x):
-                return self.linear(x)
-
-        prefixes = ("__compiled_fn", "__builtins_dict__", "___unnamed_scope")
         gc.collect()
-        before_fe = {k for k in vars(fe) if k.startswith(prefixes)}
-        before_globals = {k for k in globals() if k.startswith(prefixes)}
+        before_fe = set(vars(fe))
+        before_globals = set(globals())
         before_owners = len(_cleanup_owners)
         before_count = CleanupManager.count
 
         def fail_in_init():
-            m = M()
+            m = self._make_linear_module()
             mod_ref = weakref.ref(m)
             weight_ref = weakref.ref(m.linear.weight)
-            with self.assertRaises(torch._dynamo.exc.UserError):
+            with (
+                torch._export.config.patch(
+                    use_legacy_dynamo_graph_capture=use_legacy_dynamo_graph_capture
+                ),
+                self.assertRaisesRegex(torch._dynamo.exc.UserError, "not in range"),
+            ):
                 export(
                     m,
                     (torch.randn(2, 16),),
@@ -19385,14 +19404,7 @@ def forward(self, q, k, v):
         gc.collect()
         self.assertIsNone(mod_ref())
         self.assertIsNone(weight_ref())
-        self.assertEqual(
-            {k for k in vars(fe) if k.startswith(prefixes)} - before_fe,
-            set(),
-        )
-        self.assertEqual(
-            {k for k in globals() if k.startswith(prefixes)} - before_globals,
-            set(),
-        )
+        self._assert_no_leaked_globals(fe, before_fe, before_globals)
         self.assertEqual(len(_cleanup_owners), before_owners)
         self.assertEqual(CleanupManager.count, before_count)
 

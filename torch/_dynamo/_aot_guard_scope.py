@@ -3,8 +3,9 @@ Which dict an ``aot_compile`` artifact's global guards resolve names against.
 
 ``_GuardScope`` names the three possibilities. ``_resolve_guard_scope`` finds the
 live namespace of a module's ``forward`` (or why there is none to use), and
-``_guard_source_globals`` / ``_recorded_guard_globals`` are the global names the
-kept guards certify and read.
+``_guard_source_globals`` / ``_recorded_guard_globals`` /
+``_check_time_guard_globals`` are the global names the kept guards certify,
+serialize, and read at check time.
 """
 
 import enum
@@ -106,88 +107,11 @@ def _check_time_guard_globals(guards_state: "GuardsState") -> set[str]:
     build-time ``guard_on_key_order`` lookups and the unconditionally
     serialized ``builtins_key`` unless a kept guard actually roots at it.
     """
-    import functools
-
-    from torch._guards import (
-        ChainedSource,
-        DuplicateInputs,
-        Source,
-        StorageOverlap,
-        StorageOverlapPartition,
-    )
-
-    from .guards import GuardBuilder
-    from .source import (
-        GlobalSource,
-        GlobalWeakRefSource,
-        is_from_optimizer_source,
-        is_from_skip_guard_source,
-        ShapeEnvSource,
-    )
-
-    def _root_global_name(source: Source | None) -> str | None:
-        while isinstance(source, ChainedSource):
-            source = source.base
-        if isinstance(source, (GlobalSource, GlobalWeakRefSource)):
-            return source.global_name
-        return None
-
-    output_graph = guards_state.output_graph
-    names: set[str] = set()
-    for guard in output_graph.guards:
-        if isinstance(guard.originating_source, ShapeEnvSource):
-            shape_code_parts = guards_state.shape_code_parts
-            if shape_code_parts is not None:
-                for source in shape_code_parts.shape_env_sources:
-                    if (name := _root_global_name(source)) is not None:
-                        names.add(name)
-                if shape_code_parts.python_fallback:
-                    for expr in shape_code_parts.python_code_parts.exprs:
-                        names.update(_SHAPE_GUARD_GLOBAL_RE.findall(expr))
-            continue
-
-        create_fn = guard.create_fn
-        if (
-            isinstance(create_fn, functools.partial)
-            and create_fn.func is GuardBuilder.DUPLICATE_INPUT
-        ):
-            source_b = create_fn.keywords.get("source_b")
-            if source_b is None and create_fn.args:
-                source_b = create_fn.args[0]
-            if (
-                isinstance(source_b, Source)
-                and not is_from_skip_guard_source(guard.originating_source)
-                and not is_from_skip_guard_source(source_b)
-                and not is_from_optimizer_source(guard.originating_source)
-                and not is_from_optimizer_source(source_b)
-            ):
-                for source in (guard.originating_source, source_b):
-                    if (name := _root_global_name(source)) is not None:
-                        names.add(name)
-            continue
-
-        if (name := _root_global_name(guard.originating_source)) is not None:
-            names.add(name)
-
-    for aot_guard in output_graph.aotautograd_guards:
-        if isinstance(aot_guard, DuplicateInputs):
-            sources: tuple[Source, ...] = (
-                aot_guard.input_source_a,
-                aot_guard.input_source_b,
-            )
-        elif isinstance(aot_guard, StorageOverlap):
-            sources = (
-                *aot_guard.overlapping_sources,
-                *aot_guard.non_overlapping_sources,
-            )
-        elif isinstance(aot_guard, StorageOverlapPartition):
-            sources = tuple(aot_guard.input_sources)
-        else:
-            continue
-        for source in sources:
-            if (name := _root_global_name(source)) is not None:
-                names.add(name)
-
+    names = set(guards_state.check_time_guard_globals)
+    shape_code_parts = guards_state.shape_code_parts
+    if shape_code_parts is not None and shape_code_parts.python_fallback:
+        for expr in shape_code_parts.python_code_parts.exprs:
+            names.update(_SHAPE_GUARD_GLOBAL_RE.findall(expr))
     return names
 
 

@@ -3461,6 +3461,9 @@ class GuardsState:
     output_graph: OutputGraphGuardsState
     shape_code_parts: ShapeCodeParts | None
     local_state: Any | None = None
+    check_time_guard_globals: frozenset[str] = dataclasses.field(
+        default_factory=frozenset
+    )
 
 
 class GuardsStatePickler(GuardsStatePicklerBase):
@@ -3992,6 +3995,20 @@ class CheckFunctionManager:
             else:
                 prune_variable(guard.originating_source)
 
+        # Snapshot check-time guard globals before adding build-time
+        # guard_on_key_order entries.
+        check_time_global_vars = set(used_global_vars) | set(
+            self.additional_used_global_vars
+        )
+        if builtins_dict_name and (
+            self.used_builtin_vars
+            or any(
+                get_global_source_name(guard.originating_source) == builtins_dict_name
+                for guard in sorted_guards
+            )
+        ):
+            check_time_global_vars.add(builtins_dict_name)
+
         for source in output_graph.guard_on_key_order:
             prune_variable(source)
 
@@ -4040,6 +4057,11 @@ class CheckFunctionManager:
                 if k in used_local_vars or k in self.additional_used_local_vars
             },
             global_scope=global_scope_state,
+            installed_globals={
+                k
+                for k in output_graph_guards_state.installed_globals
+                if k in global_scope_state
+            },
             _guards=torch._guards.GuardsSet(
                 OrderedSet(
                     dataclasses.replace(
@@ -4061,6 +4083,7 @@ class CheckFunctionManager:
             output_graph=output_graph_guards_state,
             shape_code_parts=self.shape_code_parts,
             local_state=self.guard_manager.root.get_local_state(),
+            check_time_guard_globals=frozenset(check_time_global_vars),
         )
 
         return pickle_guards_state(guards_state, builder)
