@@ -72,7 +72,7 @@ from .utils import KNOWN_TYPES, simple_wraps, strict_zip
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 zip = strict_zip
 
@@ -352,115 +352,16 @@ def run_functionalized_fw_and_collect_metadata(
         intermediate_bases = output_aliases.intermediate_bases
         intermediate_bases_descs = output_aliases.intermediate_bases_descs
 
-        # See Note [AOT Autograd: Views to avoid tangents aliasing inputs]
-        def view_avoid_dupes_with_primals(t: object) -> object:
-            if isinstance(t, Tensor) and is_traceable_wrapper_subclass(t):
-                return transform_subclass(
-                    t, lambda _, inner_t: view_avoid_dupes_with_primals(inner_t)
-                )
-            if isinstance(t, Tensor):
-                return t.view(t.shape)
-            return t
-
-        # This analysis function returns *only* the outputs that are meant to be tangents to the backwards.
-        # Anything that aliases (inputs returned in the fw due to metadata mutations, or outputs that alias inputs/intermediates)
-        # are *regenerated* later, and not used directly in the autograd graph
-        def _plain_fake_tensor_like_subclass(x: Any) -> torch.Tensor:
-            # pyrefly: ignore [bad-context-manager]
-            with detect_fake_mode():
-                return torch.empty(
-                    x.shape, dtype=x.dtype, device=x.device, layout=x.layout
-                )
-
-        def _is_subclass_mutated_input_tangent_always_subclass(inp: object) -> bool:
-            return (
-                isinstance(inp, torch.nested._internal.nested_tensor.NestedTensor)
-                or torch._functorch.config.disable_guess_zero_tangent_for_mutated_input_subclass
-            )
-
-        f_input_tangents_pairs = [
-            # Note: [AOTAutograd Tangent Subclassness for mutated inputs]
-            # Generally when creating tangents to trace with, we assume that tangents will have
-            # the same subclass-ness as their forward outs
-            # however: for tangents that correspond to input mutations, in practice it is more likely
-            # that these tangents will be plain tensors of zeros at runtime, so we tweak our guess
-            # to assume that these tangents should always be plaint tensors.
-            # Example:
-            #  def f(x):
-            #      x.mul_(2)
-            #      return x + 1
-            #  out = f(x)
-            #  out.sum().backward()
-            # In the above code, we will have a tangent "x_updated_tangent",
-            # which will be a plain tensor of zeros, *unless* x is used in some compute after executing f
-            #
-            # However, there are exceptions to this logic. If a view is created from mutated input and is used in backward,
-            # The tangent for this subclass input will be a subclass tensor.
-            # Example:
-            #  def f(a, b):
-            #      a.mul_(2)
-            #      b.mul_(3)
-            #      return b.view(b.shape), a + b
-            # a_out, b_out = f(..., Subclass)
-            # (a * b).sum().backward()
-            #
-            # We can not deduce it easily now, so introducing a debug config to be able to turn off this for specific cases.
-            # NJT guarantees to have its tangent as NJT, because it has dedicated integration in Autograd
-            # See torch/csrc/autograd/python_function.cpp, use_zeros_like.
-            (
-                (
-                    _plain_fake_tensor_like_subclass(inp)
-                    if is_traceable_wrapper_subclass(inp)
-                    and not _is_subclass_mutated_input_tangent_always_subclass(inp)
-                    else inp
-                ),
-                TangentAOTInput(InputMutationAOTOutput(inp_desc)),
-            )
-            for inp, inp_desc, info in zip(flat_f_args, flat_f_args_descs, input_info)
-            if info.mutation_type == MutationType.MUTATED_OUT_GRAPH
-            and info.mutates_data
-            and info.requires_grad
-        ]
-        f_input_tangents, f_input_tangents_descs = (
-            [x[0] for x in f_input_tangents_pairs],
-            [x[1] for x in f_input_tangents_pairs],
+        traced_tangents, traced_tangents_descs = _build_traced_tangents(
+            flat_f_args,
+            flat_f_args_descs,
+            input_info,
+            flat_f_outs,
+            flat_f_outs_descs,
+            output_info,
+            intermediate_bases,
+            intermediate_bases_descs,
         )
-
-        f_output_tangents_pairs = [
-            (o, TangentAOTInput(desc))
-            for o, info, desc in zip(flat_f_outs, output_info, flat_f_outs_descs)
-            if info.output_type
-            in [
-                OutputType.non_alias,
-                OutputType.unsafe_view_alias,
-                OutputType.custom_function_view,
-            ]
-            and issubclass(info.raw_type, torch.Tensor)
-            and info.requires_grad_for_backward
-        ]
-        f_output_tangents, f_output_tangents_descs = (
-            [x[0] for x in f_output_tangents_pairs],
-            [x[1] for x in f_output_tangents_pairs],
-        )
-
-        # intermediate bases are also included in the backward graph
-        f_tangents = f_input_tangents + f_output_tangents + intermediate_bases
-        f_tangents_descs = (
-            f_input_tangents_descs + f_output_tangents_descs + intermediate_bases_descs
-        )
-
-        # TODO: I'm pretty sure you don't need a tree_map here
-        traced_tangents = pytree.tree_map(from_fun, f_tangents)
-        traced_tangents = pytree.tree_map(
-            view_avoid_dupes_with_primals, traced_tangents
-        )
-        traced_tangents = [
-            coerce_tangent_and_suggest_memory_format(tt)[0]
-            for i, tt in enumerate(traced_tangents)
-        ]
-        # NB: update this if the maps above ever change structure.
-        # Also, it might be helpful to add coercion information to the tangent desc!
-        traced_tangents_descs = f_tangents_descs
 
         nonlocal static_input_indices
         static_input_indices = static_input_indices or []
@@ -1040,3 +941,121 @@ from a multi-output view call"
             output_type = OutputType.non_alias
             base_idx = None
         return output_type, base_idx
+
+
+def _build_traced_tangents(
+    flat_f_args: list[Any],
+    flat_f_args_descs: list[AOTInput],
+    input_info: list[InputAliasInfo],
+    flat_f_outs: Any,
+    flat_f_outs_descs: Sequence[AOTOutput],
+    output_info: list[OutputAliasInfo],
+    intermediate_bases: list[torch.Tensor],
+    intermediate_bases_descs: list[AOTInput],
+) -> tuple[list[Any], list[AOTInput]]:
+    # See Note [AOT Autograd: Views to avoid tangents aliasing inputs]
+    def view_avoid_dupes_with_primals(t: object) -> object:
+        if isinstance(t, Tensor) and is_traceable_wrapper_subclass(t):
+            return transform_subclass(
+                t, lambda _, inner_t: view_avoid_dupes_with_primals(inner_t)
+            )
+        if isinstance(t, Tensor):
+            return t.view(t.shape)
+        return t
+
+    # This analysis function returns *only* the outputs that are meant to be tangents to the backwards.
+    # Anything that aliases (inputs returned in the fw due to metadata mutations, or outputs that alias inputs/intermediates)
+    # are *regenerated* later, and not used directly in the autograd graph
+    def _plain_fake_tensor_like_subclass(x: Any) -> torch.Tensor:
+        # pyrefly: ignore [bad-context-manager]
+        with detect_fake_mode():
+            return torch.empty(x.shape, dtype=x.dtype, device=x.device, layout=x.layout)
+
+    def _is_subclass_mutated_input_tangent_always_subclass(inp: object) -> bool:
+        return (
+            isinstance(inp, torch.nested._internal.nested_tensor.NestedTensor)
+            or torch._functorch.config.disable_guess_zero_tangent_for_mutated_input_subclass
+        )
+
+    f_input_tangents_pairs = [
+        # Note: [AOTAutograd Tangent Subclassness for mutated inputs]
+        # Generally when creating tangents to trace with, we assume that tangents will have
+        # the same subclass-ness as their forward outs
+        # however: for tangents that correspond to input mutations, in practice it is more likely
+        # that these tangents will be plain tensors of zeros at runtime, so we tweak our guess
+        # to assume that these tangents should always be plaint tensors.
+        # Example:
+        #  def f(x):
+        #      x.mul_(2)
+        #      return x + 1
+        #  out = f(x)
+        #  out.sum().backward()
+        # In the above code, we will have a tangent "x_updated_tangent",
+        # which will be a plain tensor of zeros, *unless* x is used in some compute after executing f
+        #
+        # However, there are exceptions to this logic. If a view is created from mutated input and is used in backward,
+        # The tangent for this subclass input will be a subclass tensor.
+        # Example:
+        #  def f(a, b):
+        #      a.mul_(2)
+        #      b.mul_(3)
+        #      return b.view(b.shape), a + b
+        # a_out, b_out = f(..., Subclass)
+        # (a * b).sum().backward()
+        #
+        # We can not deduce it easily now, so introducing a debug config to be able to turn off this for specific cases.
+        # NJT guarantees to have its tangent as NJT, because it has dedicated integration in Autograd
+        # See torch/csrc/autograd/python_function.cpp, use_zeros_like.
+        (
+            (
+                _plain_fake_tensor_like_subclass(inp)
+                if is_traceable_wrapper_subclass(inp)
+                and not _is_subclass_mutated_input_tangent_always_subclass(inp)
+                else inp
+            ),
+            TangentAOTInput(InputMutationAOTOutput(inp_desc)),
+        )
+        for inp, inp_desc, info in zip(flat_f_args, flat_f_args_descs, input_info)
+        if info.mutation_type == MutationType.MUTATED_OUT_GRAPH
+        and info.mutates_data
+        and info.requires_grad
+    ]
+    f_input_tangents, f_input_tangents_descs = (
+        [x[0] for x in f_input_tangents_pairs],
+        [x[1] for x in f_input_tangents_pairs],
+    )
+
+    f_output_tangents_pairs = [
+        (o, TangentAOTInput(desc))
+        for o, info, desc in zip(flat_f_outs, output_info, flat_f_outs_descs)
+        if info.output_type
+        in [
+            OutputType.non_alias,
+            OutputType.unsafe_view_alias,
+            OutputType.custom_function_view,
+        ]
+        and issubclass(info.raw_type, torch.Tensor)
+        and info.requires_grad_for_backward
+    ]
+    f_output_tangents, f_output_tangents_descs = (
+        [x[0] for x in f_output_tangents_pairs],
+        [x[1] for x in f_output_tangents_pairs],
+    )
+
+    # intermediate bases are also included in the backward graph
+    f_tangents = f_input_tangents + f_output_tangents + intermediate_bases
+    f_tangents_descs = (
+        f_input_tangents_descs + f_output_tangents_descs + intermediate_bases_descs
+    )
+
+    # TODO: I'm pretty sure you don't need a tree_map here
+    traced_tangents = pytree.tree_map(from_fun, f_tangents)
+    traced_tangents = pytree.tree_map(view_avoid_dupes_with_primals, traced_tangents)
+    traced_tangents = [
+        coerce_tangent_and_suggest_memory_format(tt)[0]
+        for i, tt in enumerate(traced_tangents)
+    ]
+    # NB: update this if the maps above ever change structure.
+    # Also, it might be helpful to add coercion information to the tangent desc!
+    traced_tangents_descs = f_tangents_descs
+    return traced_tangents, traced_tangents_descs
