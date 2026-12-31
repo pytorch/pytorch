@@ -34,7 +34,6 @@ struct TORCH_API MTIAHooksInterface : AcceleratorHooksInterface {
     // Avoid logging here, since MTIA needs init devices first then it will know
     // how many devices are available. Make it as no-op if mtia extension is not
     // dynamically loaded.
-    return;
   }
 
   virtual bool hasMTIA() const {
@@ -145,7 +144,6 @@ struct TORCH_API MTIAHooksInterface : AcceleratorHooksInterface {
 
   virtual void attachOutOfMemoryObserver(PyObject* observer) const {
     FAIL_MTIAHOOKS_FUNC(__func__);
-    return;
   }
 
   bool isAvailable() const override;
