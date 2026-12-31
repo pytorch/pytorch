@@ -507,7 +507,7 @@ class TestNoCPU(DTensorTestBase):
             saver.async_save({"tensor": tensor}).result()
 
 
-class TestInitStateDict(DTensorTestBase):
+class TestGenericSaveAndLoad(DTensorTestBase):
     hw_classification = HardwareClassification.GENERIC
 
     @with_temp_dir
