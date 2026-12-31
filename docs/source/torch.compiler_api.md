@@ -50,12 +50,6 @@ For a quick overview of `torch.compiler`, see {ref}`torch.compiler_overview`.
 .. currentmodule:: torch.compiler
 ```
 
-```{warning}
-`torch.compiler.precompile` and everything reached through it is a prototype API.
-Signatures, error types and the artifact format may change between releases without a
-deprecation cycle.
-```
-
 `torch.compiler.precompile` captures a whole computation -- `fn(model, x)`, with the
 model(s) passed as arguments -- ahead of time from the caller's own calls, and lowers it to
 a self-contained Python source artifact plus an acceleration cache that a fresh process

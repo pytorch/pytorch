@@ -12,7 +12,7 @@ from torch._higher_order_ops.invoke_subgraph import (
     NestedCompileRegionOptions,
 )
 
-# ``torch.compiler.precompile`` is the prototype ahead-of-time capture API: a submodule
+# ``torch.compiler.precompile`` is the ahead-of-time capture API: a submodule
 # (torch/compiler/precompile.py) that re-exports its public types from the private impl
 # modules and re-homes their ``__module__`` to itself. Distinct from
 # ``torch._dynamo.config.caching_precompile`` (a ``torch.compile`` guard-serialization

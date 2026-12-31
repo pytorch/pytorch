@@ -1503,35 +1503,35 @@ def export(model, example_inputs):
     return opt_export
 
 
+def _aot_precompile_forward(model, *args, **kwargs):
+    return model(*args, **kwargs)
+
+
 def aot_precompile(model, example_inputs):
     example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
 
-    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
-        save_path = f.name
+    save_dir = tempfile.mkdtemp()
+    artifact_path = os.path.join(save_dir, "forward_compiled.py")
+    cache_path = os.path.join(save_dir, "forward_compiled.cache")
 
-    with fresh_cache(), torch._dynamo.config.patch("enable_aot_compile", True):
-        compiled_fn = torch.compile(
-            model,
-            fullgraph=True,
-            options={"guard_filter_fn": lambda guards: [False for _ in guards]},
-        ).forward.aot_compile((example_args, example_kwargs))
-
-        compiled_fn.save_compiled_function(save_path)
+    with fresh_cache():
+        capture = torch.precompile.capture(
+            _aot_precompile_forward, artifact_path=artifact_path, cache_path=cache_path
+        )
+        with capture as cap:
+            cap(model, *example_args, **example_kwargs)
 
         torch._dynamo.reset()
-        with open(save_path, "rb") as f:
-            load_start_time = time.perf_counter()
-            loaded_fn = torch.compiler.load_compiled_function(f)
-            load_end_time = time.perf_counter()
-            print(
-                f"AOT Precompile loading time: {load_end_time - load_start_time} seconds"
-            )
+        load_start_time = time.perf_counter()
+        loaded_fn = torch.precompile.load(artifact_path, cache_path)
+        load_end_time = time.perf_counter()
+        print(f"AOT Precompile loading time: {load_end_time - load_start_time} seconds")
 
-            def opt_aot_precompile(_, example_inputs, collect_outputs=False):
-                example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
-                return loaded_fn(model, *example_args, **example_kwargs)
+        def opt_aot_precompile(_, example_inputs, collect_outputs=False):
+            example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
+            return loaded_fn(model, *example_args, **example_kwargs)
 
-            return opt_aot_precompile
+        return opt_aot_precompile
 
 
 def export_nativert(model, example_inputs):
@@ -3838,7 +3838,7 @@ def parse_args(args=None):
     group.add_argument(
         "--aot-precompile",
         action="store_true",
-        help="Measure pass rate with AOT Precompile",
+        help="Measure pass rate with torch.precompile",
     )
     group.add_argument(
         "--export-nativert",

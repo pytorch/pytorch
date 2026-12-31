@@ -391,8 +391,7 @@ class MakeFxTracer:
     A NON-STRICT single make_fx trace: it records the ATen ops of ONE execution of
     ``fn``, so a ``capture`` with this tracer takes exactly one call and refuses a
     second, and control flow and shapes are specialized to that call (the source of
-    the programming-model contract). Part of the prototype ``torch.compiler.precompile``
-    API, so it may change without a deprecation cycle.
+    the programming-model contract).
 
     The contract in brief (Note [precompile programming model] in
     ``torch/_precompile.py`` has the full list): every tensor ``fn`` reads is an
@@ -424,8 +423,7 @@ class DynamoTracer:
     An execution-driven multi-graph capture that analyzes the Python (bytecode)
     rather than tracing one path: it records graph-break continuations and every
     guarded recompilation the calls exercise, so a capture with this tracer takes
-    as many calls as you make, keyword arguments included. Part of the prototype
-    ``torch.compiler.precompile`` API, so it may change without a deprecation cycle.
+    as many calls as you make, keyword arguments included.
 
     ``guard_filter_fn`` takes the ``GuardFilterEntry`` records (``guard_type``,
     ``name``, ...) and returns one keep flag per entry. It filters the runtime
@@ -458,8 +456,6 @@ class PrecompiledRunnable:
     Removing an installed artifact's entries is not implemented yet either, so
     they stay installed until the process exits: serve an installed artifact
     from a process you can throw away.
-    Part of the prototype ``torch.compiler.precompile`` API, so it may change
-    without a deprecation cycle.
 
     Attributes:
         installed: Whether loading this artifact installed onto the captured
@@ -489,12 +485,11 @@ _R = TypeVar("_R")
 class Capture(Generic[_P, _R]):
     r"""The caller-driven capture ``torch.compiler.precompile.capture`` returns.
 
-    Part of the prototype ``torch.compiler.precompile`` API, so it may change
-    without a deprecation cycle. Enter it as a context manager to arm the
-    capture, call it exactly as you would ``fn`` inside the block -- each call
-    runs for real, is folded into the capture, and returns that run's result
-    -- and the artifact is written to the ``artifact_path`` / ``cache_path``
-    files when the block exits. How many calls a capture takes is the tracer's:
+    Enter it as a context manager to arm the capture, call it exactly as you
+    would ``fn`` inside the block -- each call runs for real, is folded into
+    the capture, and returns that run's result -- and the artifact is written
+    to the ``artifact_path`` / ``cache_path`` files when the block exits.
+    How many calls a capture takes is the tracer's:
     :class:`MakeFxTracer` takes exactly one. Call :meth:`save` inside the block
     to write what has been captured so far to those same files without ending
     the capture. A block that raises writes nothing it has not already saved,
@@ -3991,11 +3986,6 @@ def capture(
 ) -> Capture[_P, _R]:
     """Capture ``fn`` across the calls YOUR loop makes, writing the artifact on exit.
 
-    .. warning::
-
-        This is a prototype API. Its signature, error types and artifact
-        format may change between releases without a deprecation cycle.
-
     Capture is caller-driven: this returns a capture object rather than running
     anything. Enter it as a context manager, call it exactly as you would ``fn``
     inside the block (a :class:`MakeFxTracer` capture takes exactly one call) --
@@ -4299,11 +4289,6 @@ def load(
     allow_serve_time_compiles: bool = False,
 ) -> PrecompiledRunnable:
     """Reconstruct a runnable from the two files a precompile capture wrote.
-
-    .. warning::
-
-        This is a prototype API. Its signature, error types and artifact
-        format may change between releases without a deprecation cycle.
 
     Name the two files :func:`capture` wrote -- the ``python_code`` artifact and
     its ``cache``. A readable, current-format cache loads only
