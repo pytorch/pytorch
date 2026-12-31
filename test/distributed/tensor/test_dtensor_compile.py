@@ -3579,7 +3579,7 @@ class TestDTensorACCompile(DTensorTestBase):
     """Regression test for DTensor + AC + compile interaction.
 
     When a DTensor with independent inner/outer symbolic shapes is lifted
-    as a freevar into a checkpoint HOP subgraph, ``_lift_basic_symbols``
+    as a freevar into a checkpoint HOP subgraph, ``lift_basic_symbols``
     recurses into the inner tensor with ``source=None`` and tries to lift
     an unbound inner symbol to the root tracer, crashing with::
 
