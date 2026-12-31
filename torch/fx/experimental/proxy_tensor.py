@@ -283,6 +283,42 @@ def _proxy_tensor_disable_update_tensor_tracker() -> Generator[None, None, None]
         _disable_update_tensor_tracker_tls.value = orig_value
 
 
+def _set_opaque_proxy_slot(
+    obj: _AnyScriptObjectType | CustomClassBase, tracer: _ProxyTracer, proxy: Proxy
+) -> None:
+    # ScriptObject (actual C++ torchbind) uses _WeakHashRef-keyed tracker
+    # because the same C++ IValue can produce different Python wrappers.
+    # FakeScriptObject/CustomClassBase uses WeakIdRef-keyed tracker because
+    # value-equal objects (e.g. primal vs tangent) must be tracked separately.
+    if isinstance(obj, torch.ScriptObject):
+        tracer.script_object_tracker[obj] = proxy
+    else:
+        # NB: Never clobber a pre-existing proxy for the same
+        # underlying real object.  Multiple FakeScriptObject wrappers
+        # can share the same real_obj (e.g. primal vs tangent
+        # placeholders during joint graph tracing).  We always keep the
+        # first proxy registered, with the same rationale as the
+        # symnode_tracker first-one-wins policy below: primals are
+        # registered first, so this avoids spurious tangent dependencies
+        # in forward outputs (which would break the partitioner).
+        real_obj = None
+        if isinstance(obj, FakeScriptObject):
+            try:
+                real_obj = object.__getattribute__(obj, "real_obj")
+            except AttributeError:
+                pass
+
+        if real_obj is not None:
+            existing = tracer._opaque_real_obj_proxy.get(id(real_obj))
+            if existing is not None:
+                tracer.opaque_tracker[obj] = existing
+            else:
+                tracer.opaque_tracker[obj] = proxy
+                tracer._opaque_real_obj_proxy[id(real_obj)] = proxy
+        else:
+            tracer.opaque_tracker[obj] = proxy
+
+
 @overload
 def set_proxy_slot(obj: Tensor, tracer: _ProxyTracer, proxy: _ProxyTensor) -> None: ...
 
@@ -323,37 +359,7 @@ def set_proxy_slot(
     ):
         if not isinstance(proxy, Proxy):
             raise AssertionError(f"Expected Proxy, got {type(proxy)}")
-        # ScriptObject (actual C++ torchbind) uses _WeakHashRef-keyed tracker
-        # because the same C++ IValue can produce different Python wrappers.
-        # FakeScriptObject/CustomClassBase uses WeakIdRef-keyed tracker because
-        # value-equal objects (e.g. primal vs tangent) must be tracked separately.
-        if isinstance(obj, torch.ScriptObject):
-            tracer.script_object_tracker[obj] = proxy
-        else:
-            # NB: Never clobber a pre-existing proxy for the same
-            # underlying real object.  Multiple FakeScriptObject wrappers
-            # can share the same real_obj (e.g. primal vs tangent
-            # placeholders during joint graph tracing).  We always keep the
-            # first proxy registered, with the same rationale as the
-            # symnode_tracker first-one-wins policy below: primals are
-            # registered first, so this avoids spurious tangent dependencies
-            # in forward outputs (which would break the partitioner).
-            real_obj = None
-            if isinstance(obj, FakeScriptObject):
-                try:
-                    real_obj = object.__getattribute__(obj, "real_obj")
-                except AttributeError:
-                    pass
-
-            if real_obj is not None:
-                existing = tracer._opaque_real_obj_proxy.get(id(real_obj))
-                if existing is not None:
-                    tracer.opaque_tracker[obj] = existing
-                else:
-                    tracer.opaque_tracker[obj] = proxy
-                    tracer._opaque_real_obj_proxy[id(real_obj)] = proxy
-            else:
-                tracer.opaque_tracker[obj] = proxy
+        _set_opaque_proxy_slot(obj, tracer, proxy)
     else:
         # NB: Never clobber pre-existing proxy.  Although the proxies
         # are in principle equivalent, when we do graph partitioning
