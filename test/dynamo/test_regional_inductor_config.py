@@ -320,6 +320,67 @@ class NestedRegionInductorConfigTests(torch._inductor.test_case.TestCase):
         self.assertEqual(result, expected)
         self.assertEqual(pass_calls, [])
 
+    @requires_gpu_and_triton
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    @torch._inductor.config.patch(
+        {
+            "fx_graph_cache": False,
+            "fx_graph_remote_cache": False,
+            "graph_partition": True,
+            "triton.cudagraphs": False,
+        }
+    )
+    @parametrize("parent_value", (False, True))
+    @parametrize("nested_value", (False, True))
+    def test_nested_region_inductor_config_loop_ordering_after_fusion(
+        self, parent_value, nested_value
+    ):
+        """Check loop_ordering_after_fusion applies independently to nested and parent graphs."""
+        from unittest.mock import patch
+
+        import torch._inductor.scheduler as sched
+
+        nested_config = get_invoke_subgraph_compile_options(
+            fw_inductor_config_patches={"loop_ordering_after_fusion": nested_value},
+            bw_inductor_config_patches={"loop_ordering_after_fusion": nested_value},
+        )
+
+        @torch.compiler.nested_compile_region(options=nested_config)
+        def region(x):
+            return (x.transpose(1, 2) * 2.0 + 1.0).relu()
+
+        def fn(x):
+            y = region(x)
+            return (y.transpose(1, 2) * 3.0).sum(dim=-1)
+
+        seen_values: list[bool] = []
+        orig_merge_loops = sched.Scheduler.merge_loops
+
+        def spy_merge_loops(sched_self):
+            seen_values.append(bool(torch._inductor.config.loop_ordering_after_fusion))
+            return orig_merge_loops(sched_self)
+
+        x = torch.randn(4, 32, 64, device=GPU_TYPE, requires_grad=True)
+        with torch.no_grad():
+            expected = fn(x)
+
+        with (
+            torch._inductor.config.patch({"loop_ordering_after_fusion": parent_value}),
+            patch.object(sched.Scheduler, "merge_loops", spy_merge_loops),
+        ):
+            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+            result = compiled(x)
+            result.sum().backward()
+
+        self.assertEqual(result, expected)
+        self.assertIsNotNone(x.grad)
+        self.assertIn(parent_value, seen_values)
+        self.assertIn(nested_value, seen_values)
+        if parent_value == nested_value:
+            self.assertEqual(set(seen_values), {parent_value})
+        else:
+            self.assertEqual(set(seen_values), {False, True})
+
 
 if __name__ == "__main__":
     run_tests()
