@@ -4,7 +4,6 @@ import os
 import shutil
 import sys
 import tempfile
-import unittest
 
 import torch
 import torch.distributed as dist
@@ -172,23 +171,14 @@ class _CheckpointContinuousTest(MultiProcContinuousTest):
 
     @classmethod
     def backend_str(cls, device) -> str:
-        try:
-            return dist.get_default_backend_for_device(device)
-        except ValueError as error:
-            raise unittest.SkipTest(str(error)) from error
+        return dist.get_default_backend_for_device(device)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
-        device_type = cls.device_type
-        if isinstance(device_type, property):
-            device_type = device_type.fget(cls)
-        device_module = torch.get_device_module(device_type)
-        if device_module.device_count() < world_size:
+        if torch.accelerator.device_count() < world_size:
             sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-        device_module.set_device(rank)
         super()._init_pg(rank, world_size, rdvz_file)
-        if dist.get_backend(cls.pg) != dist.Backend.GLOO:
-            cls.pg.bound_device_id = torch.device(device_type, rank)
+        torch.accelerator.set_device_index(rank)
 
 
 class TestDistributedStateDictSaveLoadWithSharedTensor(_CheckpointContinuousTest):
@@ -248,14 +238,9 @@ class TestDistributedStateDictSaveLoadWithSharedTensor(_CheckpointContinuousTest
 class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def get_file_path(self, device_type: str) -> str:
+    def get_file_path(self, device_str: str) -> str:
         paths = [tempfile.mkdtemp()] if dist.get_rank() == 0 else [None]
-        device = (
-            None
-            if dist.get_backend() == dist.Backend.GLOO
-            else torch.device(device_type)
-        )
-        dist.broadcast_object_list(paths, device=device)
+        dist.broadcast_object_list(paths, device=device_str)
         return paths[0]
 
     def load_tensor(self, tensor: ShardedTensor, device_type: str) -> torch.Tensor:
@@ -551,18 +536,6 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
 
 class TestDistributedStateDictSaveLoadWithCaching(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    def setUp(self) -> None:
-        device = self.device_type
-        try:
-            backend = dist.get_default_backend_for_device(device)
-        except ValueError as error:
-            self.skipTest(str(error))
-        if not dist.is_backend_available(backend):
-            self.skipTest(f"No distributed backend available for {device}")
-        if torch.get_device_module(device).device_count() < self.world_size:
-            self.skipTest(f"requires {self.world_size} {device} devices")
-        super().setUp()
 
     @property
     def world_size(self) -> int:
