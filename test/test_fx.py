@@ -6177,6 +6177,18 @@ event={kernel_event} node=addmm_1 stack_trace=x = self.linear2(x)"""
             self.assertExpectedInline(actual_traces, expected)
 
     @torch.fx.experimental._config.patch("enrich_profiler_metadata", True)
+    def test_profiler_skips_non_integer_marker_events(self, device):
+        """A "## ... ##" marker that is neither ".py" nor an integer used to reach
+        append_fx_marker_event with an unbound (or stale) node_index."""
+        traced_data = {
+            "traceEvents": [
+                {"cat": "cpu_op", "name": "## custom_label ##", "ts": 10, "dur": 5},
+                {"cat": "cpu_op", "name": "aten::mul", "ts": 20, "dur": 1},
+            ]
+        }
+        # Must not raise UnboundLocalError nor attach a stale node index.
+        map_recorded_events_to_aten_ops_with_stack_trace(traced_data)
+
     def test_profiler_multiple_modules(self, device):
         """
         Test that multiple compiled modules under the same profiler session
