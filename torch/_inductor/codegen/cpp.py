@@ -2355,8 +2355,11 @@ class CppKernel(Kernel):
         csevar.update_on_args("load", (self, name, index), {})
         return csevar
 
-    def _use_parallel_atomic_add(self):
-        return config.cpp.dynamic_threads or self.num_threads != 1
+    def _use_atomic_add(self, name):
+        # Adds through a dtype view reuse the atomic_add helper rather than
+        # emitting a plain += on a cast pointer
+        is_dtype_view = V.graph.get_accumulate_dtype(name) != V.graph.get_dtype(name)
+        return config.cpp.dynamic_threads or self.num_threads != 1 or is_dtype_view
 
     def store(self, name, index, value, mode=None):
         if "buf" not in name:
@@ -2366,12 +2369,14 @@ class CppKernel(Kernel):
         if mode is None:
             line = f"{var}[{cexpr_index(index)}] = {value};"
         elif mode == "atomic_add":
-            if not self._use_parallel_atomic_add():
+            if not self._use_atomic_add(name):
                 line = f"{var}[{cexpr_index(index)}] += {value};"
             else:
-                dtype = V.graph.get_dtype(name)
+                dtype = V.graph.get_accumulate_dtype(name)
                 # mirroring static_cast<float>(...) in load:
                 value = f"static_cast<{DTYPE_TO_CPP[dtype]}>({value})"
+                if dtype != V.graph.get_dtype(name):
+                    var = f"reinterpret_cast<{DTYPE_TO_CPP[dtype]}*>({var})"
                 line = f"atomic_add(&{var}[{cexpr_index(index)}], {value});"
         else:
             raise NotImplementedError(f"store mode={mode}")
@@ -3245,7 +3250,7 @@ class CppVecKernel(CppKernel):
             code = self._get_store_line(value, var, index, dtype)
             self.stores.splice(code.map(lambda x: DeferredLine(name, x)))
         elif mode == "atomic_add":
-            if not self._use_parallel_atomic_add():
+            if not self._use_atomic_add(name):
                 code = self._get_store_line(
                     f"{value}",
                     var,
@@ -3255,9 +3260,12 @@ class CppVecKernel(CppKernel):
                 )
                 self.stores.splice(code.map(lambda x: DeferredLine(name, x)))
             else:
+                dtype = V.graph.get_accumulate_dtype(name)
                 n_src = self._get_num_vectors(dtype)
                 n_idx = self._get_num_vectors(torch.int64)
                 cdtype = DTYPE_TO_CPP[dtype]
+                if dtype != V.graph.get_dtype(name):
+                    var = f"reinterpret_cast<{cdtype}*>({var})"
                 # ops.index_expr re-applies subclass index transforms, so a caller
                 # that already transformed must pass the untransformed index
                 index = ops.index_expr(index, torch.int64).value
@@ -4073,7 +4081,7 @@ class CppTile2DKernel(CppVecKernel):
             self.stores.writeline(DeferredLine(name, line))
         else:
             # the parallel atomic_add path re-applies transform_indexing via ops.index_expr
-            vec_atomic_add = mode == "atomic_add" and self._use_parallel_atomic_add()
+            vec_atomic_add = mode == "atomic_add" and self._use_atomic_add(name)
             new_index = index if vec_atomic_add else self.transform_indexing(index)
             super().store(name, new_index, value, mode)
 

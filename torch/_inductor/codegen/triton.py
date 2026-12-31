@@ -6451,6 +6451,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             ):
                 value_shape = ", ".join(map(str, value.shape))
                 indexing_str += f".broadcast_to({value_shape})"
+            add_dtype = V.graph.get_accumulate_dtype(name)
+            if add_dtype != dtype:
+                var = f"{var}.to(tl.pointer_type({triton_type(add_dtype)}))"
             # PyTorch bool accumulation has OR semantics.
             atomic_op = "atomic_or" if dtype == torch.bool else "atomic_add"
             line = f"tl.{atomic_op}({var} + ({indexing_str}), {value}, {indexing.mask_str}, sem='relaxed')"

@@ -12354,6 +12354,77 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             self.assertEqual(ref, res)
             self.assertEqual(ref_x, opt_x)
 
+    @parametrize("op", ("index_put", "index_copy", "index_add", "masked_index_put"))
+    @parametrize(
+        "base_dtype,view_dtype",
+        (
+            (torch.int32, torch.float32),
+            (torch.float32, torch.int32),
+            (torch.int16, torch.float16),
+            (torch.float16, torch.int16),
+        ),
+        name_fn=lambda base, view: f"{base}_as_{view}".replace("torch.", ""),
+    )
+    def test_mutation_through_dtype_view(self, op, base_dtype, view_dtype):
+        # https://github.com/pytorch/pytorch/issues/211899
+        if op == "index_add" and view_dtype is torch.int16 and self.device != "cpu":
+            self.skipTest("atomic_add does not support int16, see #202878")
+
+        def write(view, idx, src):
+            if op == "index_put":
+                view.index_put_((idx,), src)
+            elif op == "index_copy":
+                view.index_copy_(0, idx, src)
+            elif op == "index_add":
+                view.index_add_(0, idx, src)
+            else:
+                view.index_put_((view == 0,), src[:1])
+
+        def mutate_input(x, idx, src):
+            write(x.view(view_dtype), idx, src)
+            return x
+
+        def mutate_intermediate(x, idx, src):
+            y = x + x
+            write(y.view(view_dtype)[1:], idx, src)
+            return y
+
+        x = torch.zeros(37, dtype=base_dtype, device=self.device)
+        idx = torch.arange(1, 36, 2, device=self.device)
+        src = (torch.arange(18, device=self.device) * 0.75 + 3).to(view_dtype)
+        for fn in (mutate_input, mutate_intermediate):
+            torch._dynamo.reset()
+            ref_x, opt_x = x.clone(), x.clone()
+            ref = fn(ref_x, idx, src)
+            res = torch.compile(fn)(opt_x, idx, src)
+            # Compare bits: the written values can be NaN in base_dtype.
+            self.assertEqual(ref.view(torch.uint8), res.view(torch.uint8))
+            self.assertEqual(ref_x.view(torch.uint8), opt_x.view(torch.uint8))
+
+    def test_mutation_through_dtype_view_then_read(self):
+        # The read of y can be served from the value the kernel just stored, which
+        # must therefore already be in the dtype of y rather than the view's.
+        def fn(x, mask, src):
+            y = x + x
+            y.view(torch.float32).index_put_((mask,), src)
+            return y, y + 1
+
+        x = torch.arange(37, dtype=torch.int32, device=self.device)
+        mask = x % 3 == 0
+        src = torch.tensor([0.75], device=self.device)
+        self.assertEqual(torch.compile(fn)(x, mask, src), fn(x, mask, src))
+
+    def test_index_add_through_unfolded_dtype_view(self):
+        def fn(x, idx, src):
+            y = x * 2
+            y.view(torch.float32).unfold(0, 2, 2).index_add_(0, idx, src)
+            return y
+
+        x = torch.zeros(8, dtype=torch.int32, device=self.device)
+        idx = torch.tensor([0, 2], device=self.device)
+        src = torch.tensor([[0.75, -0.3], [1.5, 2.0]], device=self.device)
+        self.assertEqual(torch.compile(fn)(x, idx, src), fn(x, idx, src))
+
     def test_input_mutation2(self):
         def fn(a):
             b = a + 1
