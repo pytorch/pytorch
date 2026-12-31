@@ -2694,9 +2694,9 @@ def xfailOn(
     ) -> Callable[Concatenate[Any, _P], _T]:
         @wraps(fn)
         def efail_fn(self: Any, *args: _P.args, **kwargs: _P.kwargs) -> _T:
-            # The device comes from the instantiated test class rather than the
-            # test's params, which hold no device for tests that take none.
-            if self.device_type not in device_types:
+            # The device comes from the test instance rather than the test's
+            # params, which hold no device for tests that take none.
+            if _test_case_device_type(self) not in device_types:
                 return fn(self, *args, **kwargs)
             try:
                 fn(self, *args, **kwargs)
