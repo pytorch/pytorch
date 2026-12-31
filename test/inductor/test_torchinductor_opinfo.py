@@ -455,7 +455,8 @@ inductor_override_kwargs["cpu"] = {
     # High atol due to precision loss
     ("nn.functional.interpolate.bicubic", f32): {"atol": 5e-3, "rtol": 0},
     ("add", f16): {"atol": 2e-3, "rtol": 0.002},
-    ("cdist.euclid_mm", f16): {"atol": 0.008, "rtol": 0.02},
+    # Squared-norm cancellation in fp16; wider on AMX accumulation.
+    ("cdist.euclid_mm", f16): {"atol": 0.05, "rtol": 0.02},
     ("_softmax_backward_data", f16): {
         "reference_in_float": False,
         "atol": 0.008,
