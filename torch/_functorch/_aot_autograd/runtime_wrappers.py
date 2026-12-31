@@ -1887,27 +1887,34 @@ class AOTDedupeWrapper(CompilerWrapper):
 # (This function will in theory work if there are duplicate args.
 # However, the synthetic base code path is a bit sub-optimal, and running with dupe'd inputs
 # would cause us to hit that path more frequently).
-def _synthetic_base_metadata_matches(tensors, size, stride):
+def _synthetic_base_metadata_matches(tensors, size, stride, offset):
     base = next((t._base for t in tensors if t._base is not None), None)
     if base is None:
         tensor = tensors[0]
         metadata = (
             (tensor.untyped_storage().nbytes() // tensor.element_size(),),
             (1,),
+            0,
         )
     else:
-        metadata = (tuple(base.size()), tuple(base.stride()))
-    return metadata == (size, stride)
+        metadata = (
+            tuple(base.size()),
+            tuple(base.stride()),
+            base.storage_offset(),
+        )
+    return metadata == (size, stride, offset)
 
 
-def _install_synthetic_base_metadata_guard(builder, guard, sources, size, stride):
+def _install_synthetic_base_metadata_guard(
+    builder, guard, sources, size, stride, offset
+):
     imported = (
         "__import__('torch._functorch._aot_autograd.runtime_wrappers', "
         "fromlist=['_synthetic_base_metadata_matches'])"
         "._synthetic_base_metadata_matches"
     )
     names = ", ".join(source.name for source in sources)
-    code = f"{imported}([{names}], {size!r}, {stride!r})"
+    code = f"{imported}([{names}], {size!r}, {stride!r}, {offset!r})"
     builder.add_python_lambda_leaf_guard_to_root([code], [code])
 
 
@@ -1931,7 +1938,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     # install Dynamo STORAGE_OFFSET guards.
     concrete_storage_offset_source_indices: list[int] = field(default_factory=list)
     synthetic_base_guard_groups: list[
-        tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
+        tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], int]
     ] = field(default_factory=list)
 
     def _install_synthetic_base_storage_offset_guards(
@@ -1989,7 +1996,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         from torch._dynamo.guards import install_guard
         from torch._dynamo.source import is_constant_source
 
-        for source_indices, size, stride in self.synthetic_base_guard_groups:
+        for source_indices, size, stride, offset in self.synthetic_base_guard_groups:
             group_sources = []
             for source_idx in source_indices:
                 if source_idx >= len(sources):
@@ -2013,6 +2020,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                         sources=tuple(group_sources),
                         size=size,
                         stride=stride,
+                        offset=offset,
                     )
                 )
             )
@@ -2141,12 +2149,14 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 view_tensor = flat_args[group[0]]
                 numel = view_tensor.untyped_storage().nbytes()
                 size, stride = (numel // view_tensor.element_size(),), (1,)
+                offset = 0
             else:
                 size, stride = tuple(base.size()), tuple(base.stride())
-            if not all(isinstance(v, int) for v in (*size, *stride)):
+                offset = base.storage_offset()
+            if not all(isinstance(v, int) for v in (*size, *stride, offset)):
                 continue
             self.synthetic_base_guard_groups.append(
-                (tuple(source_indices), size, stride)
+                (tuple(source_indices), size, stride, offset)
             )
 
         self.aliased_arg_idx_with_metadata_mutations = (

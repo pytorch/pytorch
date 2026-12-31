@@ -1560,6 +1560,42 @@ class FxGraphHashDetails:
         overload_packet = getattr(target, "overloadpacket", None)
         return overload_packet in packets
 
+    @staticmethod
+    def _collect_as_strided_input_storage_offsets(
+        gm: torch.fx.GraphModule | None,
+        example_inputs: Sequence[InputType],
+    ) -> tuple[tuple[int, int], ...]:
+        if gm is None:
+            return ()
+        targets = (
+            torch.ops.aten.as_strided.default,
+            torch.ops.aten.as_strided_scatter.default,
+            torch.ops.aten.as_strided_.default,
+        )
+        placeholders = [
+            node for node in gm.graph.nodes if node.op == "placeholder"
+        ]
+        index = {node: i for i, node in enumerate(placeholders)}
+        offsets: list[tuple[int, int]] = []
+        seen: set[int] = set()
+        for node in gm.graph.nodes:
+            if node.op != "call_function" or node.target not in targets:
+                continue
+            base = node.args[0] if node.args else None
+            if not isinstance(base, torch.fx.Node) or base not in index:
+                continue
+            idx = index[base]
+            if idx in seen or idx >= len(example_inputs):
+                continue
+            example = example_inputs[idx]
+            if not isinstance(example, torch.Tensor):
+                continue
+            offset = example.storage_offset()
+            if isinstance(offset, int):
+                seen.add(idx)
+                offsets.append((idx, offset))
+        return tuple(offsets)
+
     @classmethod
     def _tensor_metadata(cls, node: torch.fx.Node) -> tuple[Any, ...]:
         return tuple(
@@ -1907,6 +1943,17 @@ class FxGraphHashDetails:
         if custom_op_output_metadata:
             # Unset when empty, so graphs without custom ops add nothing to the key.
             self.custom_op_output_metadata = custom_op_output_metadata
+
+        # as_strided offsets are storage-relative, and lowering subtracts the
+        # graph input's storage_offset. The input metadata above drops that
+        # offset, so record it when the graph applies as_strided to an input.
+        as_strided_input_storage_offsets = (
+            self._collect_as_strided_input_storage_offsets(gm, example_inputs)
+        )
+        if as_strided_input_storage_offsets:
+            self.as_strided_input_storage_offsets = (
+                as_strided_input_storage_offsets
+            )
 
         no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
         # This device index is usually already encoded by the device of the inputs
