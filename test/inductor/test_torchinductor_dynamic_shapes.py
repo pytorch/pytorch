@@ -713,6 +713,14 @@ _SYM_SCALARS = {
 }
 
 
+def _fmod_inputs(device, dtype):
+    def make_inputs(n):
+        x = torch.arange(n * 3, device=device).view(n, 3) - 6
+        return x.to(dtype), torch.tensor(5 if n == 7 else 1, device=device)
+
+    return make_inputs
+
+
 _ARITHMETIC_OPS = {
     "add": (torch.add, torch.ops.aten.add.Tensor),
     "sub": (torch.sub, torch.ops.aten.sub.Tensor),
@@ -3407,14 +3415,16 @@ else:
 
         return calls
 
-    def _check_sym_scalar(self, device, target, fn, dtype=torch.float32):
+    def _check_sym_scalar(
+        self, device, target, fn, dtype=torch.float32, make_inputs=None
+    ):
         """target's lowering must receive the symbolic scalar that fn passes to it."""
 
-        def make_inputs(n):
+        def default_inputs(n):
             x = (torch.randn(n, 3, device=device) * 10).to(dtype)
             return x, torch.tensor(10, device=device)
 
-        calls = self._check_symint_lowering(fn, make_inputs)
+        calls = self._check_symint_lowering(fn, make_inputs or default_inputs)
         contains_symtype = torch._inductor.lowering._contains_symtype
         self.assertTrue(
             any(t is target and contains_symtype(args[:2]) for t, args in calls)
@@ -3607,19 +3617,6 @@ else:
 
         self._check_tensor_tensor(device, op, (torch.float32, torch.float32), fn)
 
-    def _check_fmod_sym_scalar(self, fn, make_inputs):
-        calls = self._check_symint_lowering(fn, make_inputs)
-        contains_symtype = torch._inductor.lowering._contains_symtype
-        op_args = [args[0] for t, args in calls if t is torch.ops.aten.fmod.Scalar]
-        self.assertTrue(any(map(contains_symtype, op_args)))
-
-    def _fmod_sym_scalar_inputs(self, device, dtype):
-        def make_inputs(n):
-            x = torch.arange(n * 3, device=device).view(n, 3) - 6
-            return x.to(dtype), torch.tensor(5 if n == 7 else 1, device=device)
-
-        return make_inputs
-
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
     @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32, torch.int64])
@@ -3630,7 +3627,9 @@ else:
         def fn(x, t):
             return torch.fmod(x, sym(x, t)), torch.fmod(x, -sym(x, t))
 
-        self._check_fmod_sym_scalar(fn, self._fmod_sym_scalar_inputs(device, dtype))
+        make_inputs = _fmod_inputs(device, dtype)
+        target = torch.ops.aten.fmod.Scalar
+        self._check_sym_scalar(device, target, fn, make_inputs=make_inputs)
 
     @config.patch(fx_graph_cache=False)
     @parametrize("dtype", [torch.float16, torch.float64, torch.uint8])
@@ -3638,7 +3637,9 @@ else:
         def fn(x, t):
             return torch.fmod(x, x.shape[0] - 3)
 
-        self._check_fmod_sym_scalar(fn, self._fmod_sym_scalar_inputs(device, dtype))
+        make_inputs = _fmod_inputs(device, dtype)
+        target = torch.ops.aten.fmod.Scalar
+        self._check_sym_scalar(device, target, fn, make_inputs=make_inputs)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
@@ -3646,8 +3647,9 @@ else:
         def fn(x, t):
             return torch.fmod(x, t.item() == 5)
 
-        make_inputs = self._fmod_sym_scalar_inputs(device, torch.float32)
-        self._check_fmod_sym_scalar(fn, make_inputs)
+        make_inputs = _fmod_inputs(device, torch.float32)
+        target = torch.ops.aten.fmod.Scalar
+        self._check_sym_scalar(device, target, fn, make_inputs=make_inputs)
 
     @config.patch(fx_graph_cache=False)
     @parametrize(
@@ -3698,7 +3700,8 @@ else:
             # assertEqual treats -0.0 and 0.0 as equal, but not their reciprocals
             return outs, [1 / out for out in outs]
 
-        self._check_fmod_sym_scalar(fn, make_inputs)
+        target = torch.ops.aten.fmod.Scalar
+        self._check_sym_scalar(device, target, fn, make_inputs=make_inputs)
 
     @config.patch(fx_graph_cache=False)
     def test_fmod_empty_tensor(self, device):
@@ -3708,7 +3711,8 @@ else:
         def fn(x):
             return torch.fmod(x, x.shape[0] - 3)
 
-        self._check_fmod_sym_scalar(fn, make_inputs)
+        target = torch.ops.aten.fmod.Scalar
+        self._check_sym_scalar(device, target, fn, make_inputs=make_inputs)
 
     @config.patch(fx_graph_cache=False)
     def test_fmod_zero_dim_tensor(self, device):
@@ -3719,7 +3723,8 @@ else:
         def fn(x, y):
             return torch.fmod(x, y.shape[0] - 3)
 
-        self._check_fmod_sym_scalar(fn, make_inputs)
+        target = torch.ops.aten.fmod.Scalar
+        self._check_sym_scalar(device, target, fn, make_inputs=make_inputs)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
@@ -3727,7 +3732,9 @@ else:
     @parametrize("scalar", [*_SYM_SCALARS, "symbool"])
     def test_full_sym_fill_value(self, device, scalar, dtype):
         def sym(x, t):
-            return t.item() == 5 if scalar == "symbool" else _SYM_SCALARS[scalar](x, t)
+            if scalar == "symbool":
+                return t.item() == 5
+            return 2 * (_SYM_SCALARS[scalar](x, t) - 1)
 
         def make_inputs(n):
             x = torch.zeros(n, 3, device=device, dtype=dtype)
