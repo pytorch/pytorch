@@ -90,6 +90,7 @@ from torch.utils._sympy.functions import (
 )
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
+from torch.utils._triton import get_triton_version
 
 from . import config, dependencies
 from .codegen.common import (
@@ -159,16 +160,6 @@ if TYPE_CHECKING:
 
 else:
     CUTLASSTemplate: TypeAlias = object
-
-
-try:
-    import triton
-
-    triton_version = triton.__version__
-    has_triton = True
-except ImportError:
-    triton_version = None
-    has_triton = False
 
 
 _P = ParamSpec("_P")
@@ -612,7 +603,7 @@ def get_symbolic_inputs(inputs: Sequence[IRNode]) -> list[Expr]:
     sym_vars: OrderedSet[Expr] = OrderedSet()
     for inp in inputs:
         sym_vars |= get_free_symbols(inp.get_size(), unbacked_only=False)
-        sym_vars |= get_free_symbols(inp.get_stride(), unbacked_only=False)
+        sym_vars |= get_free_symbols(inp.get_stride_hint(), unbacked_only=False)
 
     return list(sym_vars)
 
@@ -880,7 +871,7 @@ class IRNode:
         return sympy_product(self.get_size())
 
     def is_zero_elements(self) -> bool:
-        return V.graph.sizevars.statically_known_true(sympy.Eq(self.get_numel(), 0))
+        return V.graph.sizevars.statically_known_equals(self.get_numel(), 0)
 
     def realize(self) -> str | None:
         """
@@ -927,6 +918,17 @@ class IRNode:
     def maybe_get_stride(self) -> Sequence[_IntLike] | None:
         try:
             return self.get_stride()
+        except NotImplementedError:
+            return None
+
+    def get_stride_hint(self) -> Sequence[_IntLike]:
+        """get_stride(), but allowed on an unfrozen FlexibleLayout; for heuristics
+        only. See Note [FlexibleLayout strides]."""
+        return self.get_stride()
+
+    def maybe_get_stride_hint(self) -> Sequence[_IntLike] | None:
+        try:
+            return self.get_stride_hint()
         except NotImplementedError:
             return None
 
@@ -1223,7 +1225,7 @@ class Loops(IRNode):
         opcounter = OpCounterCSE(V.MockHandler())
         with (
             V.set_ops_handler(opcounter),
-            patch.object(FlexibleLayout, "allow_indexing", True),
+            allow_accessing_flexible_strides(),
         ):
             self.inner_fn(*self.inner_fn_args())
             return opcounter.getvalue()
@@ -1241,7 +1243,7 @@ class Loops(IRNode):
         with (
             collect_compute_nodes(sink),
             V.set_ops_handler(V.MockHandler()),
-            patch.object(FlexibleLayout, "allow_indexing", True),
+            allow_accessing_flexible_strides(),
         ):
             self.inner_fn(*self.inner_fn_args())
         return sink
@@ -1291,7 +1293,7 @@ class Loops(IRNode):
         return handler.usages
 
     def get_reads(self) -> OrderedSet[Dep]:
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_accessing_flexible_strides():
             if self.get_reduction_type():
                 return extract_read_writes(
                     self.make_loader(),
@@ -1763,7 +1765,7 @@ class Reduction(Loops):
                 and isinstance(input_node, TensorBox)
                 and all(V.graph.sizevars.statically_known_equals(r, 1) for r in ranges)
             ):
-                with patch.object(FlexibleLayout, "allow_indexing", True):
+                with allow_accessing_flexible_strides():
                     (
                         new_ranges,
                         new_reduction_ranges,
@@ -1806,6 +1808,11 @@ class Reduction(Loops):
             src_dtype=src_dtype,
             reduction_hint=ReductionHint.DEFAULT,
         )
+
+        def stride_of(layout: OutputSpec) -> Sequence[Expr] | None:
+            if isinstance(layout, Layout):
+                return layout.stride_hint()
+            return getattr(layout, "stride", None)
 
         def get_read_indices(r: Reduction) -> tuple[Sequence[Expr], bool]:
             device = r.get_device()
@@ -1858,9 +1865,10 @@ class Reduction(Loops):
                 if is_full_size_read or is_broadcasted_reduction_read:
                     if md.name in V.graph.name_to_buffer:
                         buf = V.graph.name_to_buffer[md.name]
-                        original_stride = getattr(buf.layout, "stride", None)
+                        # hint read: comparing pre- vs post-freeze strides
+                        original_stride = stride_of(buf.layout)
                         buf.decide_layout()
-                        if getattr(buf.layout, "stride", None) != original_stride:
+                        if stride_of(buf.layout) != original_stride:
                             changed = True
             return indices or broadcasted_reduction_indices, changed
 
@@ -2179,7 +2187,7 @@ class Reduction(Loops):
         if split == -1:
             if input_node is None:
                 raise AssertionError("Expected input_node is not None")
-            with patch.object(FlexibleLayout, "allow_indexing", True):
+            with allow_accessing_flexible_strides():
                 new_ranges, new_reduction_ranges = extract_input_node_reduction_ranges(
                     input_node
                 )
@@ -2470,7 +2478,7 @@ class Reduction(Loops):
             for fn in inner_fns:
                 fn(index, reindex(reduction_index))
 
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_accessing_flexible_strides():
             rw = dependencies.extract_read_writes(flat, ranges, [numel])
         var_ranges = rw.var_ranges or {}
         simplify = V.graph.sizevars.simplify_with_ranges
@@ -3572,6 +3580,15 @@ class WelfordReduction(MultiOutputReduction):
         )
 
 
+def _inner_fns_symbols(node: Scan | Sort, unbacked_only: bool) -> OrderedSet[Symbol]:
+    # inner_fn is only inner_fns[output_index]; store_reduction evaluates them all
+    (idx,) = node.inner_fn_args()
+    symbols: OrderedSet[Symbol] = OrderedSet()
+    for fn in node.inner_fns:
+        symbols |= extract_free_symbols(fn, idx, unbacked_only=unbacked_only)
+    return symbols
+
+
 @ir_dataclass
 class Scan(Loops):
     scan_ranges: list[Integer]
@@ -3645,10 +3662,7 @@ class Scan(Loops):
         return (idx,)
 
     def inner_fn_free_symbols(self, unbacked_only: bool = False) -> OrderedSet[Symbol]:
-        index = self._index(self.ranges)
-        rindex = self._index(self.scan_ranges, SymT.R0_INDEX)
-        idx = self.reindex(index, rindex)
-        return extract_free_symbols(self.inner_fn, idx, unbacked_only=unbacked_only)
+        return _inner_fns_symbols(self, unbacked_only)
 
     @classmethod
     def create(  # type: ignore[override]
@@ -3707,8 +3721,7 @@ class Scan(Loops):
         scan_type = Scan
         if num_splits > 1:
             triton_supports_split = (
-                # pyrefly: ignore [unsupported-operation]
-                torch.version.hip is None or (has_triton and triton_version >= "3.3.0")
+                torch.version.hip is None or get_triton_version() >= (3, 3)
             )
             supports_split = (
                 triton_supports_split
@@ -3863,10 +3876,7 @@ class Sort(Loops):
         return (idx,)
 
     def inner_fn_free_symbols(self, unbacked_only: bool = False) -> OrderedSet[Symbol]:
-        index = self._index(self.ranges)
-        rindex = self._index(self.sort_ranges, SymT.R0_INDEX)
-        idx = self.reindex(index, rindex)
-        return extract_free_symbols(self.inner_fn, idx, unbacked_only=unbacked_only)
+        return _inner_fns_symbols(self, unbacked_only)
 
     @classmethod
     def create(  # type: ignore[override]
@@ -3976,7 +3986,7 @@ def is_contiguous_storage_and_layout(x: IRNode) -> bool:
                 layout.device,
                 layout.dtype,
                 layout.size,
-                layout._pad_strides(layout.stride, layout.size, layout.dtype),
+                layout._pad_strides(layout.stride_hint(), layout.size, layout.dtype),
                 layout.offset,
                 layout.is_pinned,
             )
@@ -4056,6 +4066,24 @@ def as_storage_and_layout(
         )
         return buffer, x.layout
     raise NotImplementedError
+
+
+def freeze_storage_layout(x: IRNode) -> None:
+    """
+    Freeze the layout of the storage backing x, looking through boxes and
+    views. Required before reading strides/offsets from x for anything that
+    outlives layout freezing; a flexible layout's strides may still change
+    (stride reordering, comprehensive padding).
+    """
+    if isinstance(x, MutableBox):
+        freeze_storage_layout(x.data)
+    elif isinstance(x, BaseView):
+        freeze_storage_layout(x.unwrap_view())
+    elif isinstance(x.maybe_get_layout(), MutationLayoutSHOULDREMOVE):
+        # strides delegate to the mutation target's layout; freeze that
+        freeze_storage_layout(x.get_layout().target)  # type: ignore[attr-defined]
+    else:
+        as_storage_and_layout(x)
 
 
 def is_stride_order_storage_and_layout(
@@ -4161,7 +4189,7 @@ class BaseView(IRNode):
         return self.data.get_read_names()
 
     def get_reads(self) -> OrderedSet[Dep]:
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_accessing_flexible_strides():
             return extract_read_writes(
                 self.make_loader(),
                 self.get_size(),
@@ -4340,6 +4368,10 @@ class PermuteView(BaseView):
         ):
             raise AssertionError("dims must be a permutation of range(len(dims))")
         stride = self.data.get_stride()
+        return [stride[i] for i in self.dims]
+
+    def get_stride_hint(self) -> Sequence[Expr]:
+        stride = self.data.get_stride_hint()
         return [stride[i] for i in self.dims]
 
     def make_reindexer(
@@ -4661,7 +4693,7 @@ class View(GenericView):
         if is_storage_and_layout(x):
             return "view_copy"
         loader = x.make_loader()
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_accessing_flexible_strides():
             rw = dependencies.extract_read_writes(
                 lambda index: loader(reindex(index)), new_size
             )
@@ -4742,7 +4774,7 @@ class View(GenericView):
         """
         node = V.graph.current_node
         fuses = node is not None and len(node.users) > 1
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_accessing_flexible_strides():
             rw = dependencies.extract_read_writes(x.make_loader(), x.get_size())
         var_ranges = rw.var_ranges or {}
         sizevars = V.graph.sizevars
@@ -4933,7 +4965,7 @@ class View(GenericView):
 
 @ir_dataclass
 class ReinterpretView(BaseView):
-    """Pretend our storage has a different layout"""
+    """Pretend our storage has a different layout (a view over raw storage)"""
 
     layout: Layout
 
@@ -4941,6 +4973,19 @@ class ReinterpretView(BaseView):
         super().__post_init__()
         if isinstance(self.data, BaseView):
             object.__setattr__(self, "data", self.data.unwrap_view())
+        # self.layout indexes raw storage, so it is only valid if the base
+        # buffer's strides can no longer change. A flexible base can still be
+        # reordered or padded at freeze time (e.g. comprehensive padding),
+        # which would silently invalidate this view. See #192575.
+        base_layout = self.data.maybe_get_layout()
+        if config.test_configs.strict_flexible_layout_strides and isinstance(
+            base_layout, FlexibleLayout
+        ):
+            raise AssertionError(
+                f"ReinterpretView created over a flexible layout: {base_layout}. "
+                "Freeze the base first, e.g. via as_storage_and_layout(x). "
+                "(Strict mode: config.test_configs.strict_flexible_layout_strides.)"
+            )
 
     def __str__(self) -> str:
         return self.str_helper(
@@ -5346,6 +5391,13 @@ class Layout(OutputSpec):
     def stride(self, value: Sequence[Expr]) -> None:
         self._stride = value
 
+    def stride_hint(self) -> Sequence[Expr]:
+        """
+        Like .stride, but allowed on an unfrozen FlexibleLayout; for heuristics
+        only. See Note [FlexibleLayout strides].
+        """
+        return self.stride
+
     @property
     def offset(self) -> Expr:
         return self._offset
@@ -5365,7 +5417,7 @@ class Layout(OutputSpec):
             is_pinned_str = f", is_pinned={self.is_pinned}"
         return (
             f"{type(self).__name__}('{self.device.type}{device_index_str}', {self.dtype}, "
-            f"size={self.size}, stride={self.stride}{offset}{is_pinned_str})"
+            f"size={self.size}, stride={self.stride_hint()}{offset}{is_pinned_str})"
         )
 
     __repr__ = __str__
@@ -5377,14 +5429,14 @@ class Layout(OutputSpec):
         with V.fake_mode:
             return torch.empty_strided(
                 convert_shape_to_symint(self.size),
-                convert_shape_to_symint(self.stride),
+                convert_shape_to_symint(self.stride_hint()),
                 dtype=self.dtype,
                 device=self.device,
                 pin_memory=self.is_pinned,
             )
 
     def is_contiguous(self) -> bool:
-        return is_contiguous_strides_for_shape(self.stride, self.size)
+        return is_contiguous_strides_for_shape(self.stride_hint(), self.size)
 
     @staticmethod
     def is_channels_last_contiguous(
@@ -5406,7 +5458,7 @@ class Layout(OutputSpec):
 
     def is_transposed(self) -> bool:
         for left, right, size in zip(
-            self.stride,
+            self.stride_hint(),
             reversed(FlexibleLayout.contiguous_strides(list(reversed(self.size)))),
             self.size,
         ):
@@ -5451,7 +5503,8 @@ class Layout(OutputSpec):
         )
 
     def is_stride_ordered(self, order: Sequence[int]) -> bool:
-        if len(self.stride) != len(order):
+        stride_hint = self.stride_hint()
+        if len(stride_hint) != len(order):
             raise AssertionError("Expected len(self.stride) == len(order)")
 
         # ignore dimensions of size 1, they don't affect layout
@@ -5461,7 +5514,7 @@ class Layout(OutputSpec):
             if not V.graph.sizevars.statically_known_equals(dim, 1)
         ]
 
-        stride = [self.stride[i] for i in non_1_indices]
+        stride = [stride_hint[i] for i in non_1_indices]
         order: Sequence[int] = [order[i] for i in non_1_indices]
 
         def sorted_indices(arr: Sequence[int]) -> Sequence[int]:
@@ -5489,7 +5542,7 @@ class Layout(OutputSpec):
 
     def is_channels_last_stride_ordered(self) -> bool:
         # create channels_last order(NCHW, NCDHW, the C is the first order).
-        order = [0] + list(reversed(range(1, len(self.stride) - 1)))
+        order = [0] + list(reversed(range(1, len(self.stride_hint()) - 1)))
         order = [len(order)] + order
         return self.is_stride_ordered(order)
 
@@ -5575,9 +5628,9 @@ class Layout(OutputSpec):
     def pad_strides(self) -> None:
         if not isinstance(self, FlexibleLayout):
             raise AssertionError(type(self))
-        if self.stride is None:
+        if self._stride is None:
             raise AssertionError("Expected self.stride is not None")
-        self.stride = self._pad_strides(self.stride, self.size, self.dtype)
+        self.stride = self._pad_strides(self._stride, self.size, self.dtype)
 
     def should_pad_strides(self) -> bool:
         return config.comprehensive_padding and isinstance(self, FlexibleLayout)
@@ -5592,7 +5645,7 @@ class Layout(OutputSpec):
             self.device,
             self.dtype,
             self.size,
-            self.stride,
+            self.stride_hint(),
             self.offset,
             self.is_pinned,
         )
@@ -5608,13 +5661,14 @@ class Layout(OutputSpec):
             and self.device == other.device
             and self.dtype == other.dtype
             and self.size == other.size
-            and self.stride == other.stride
+            and self.stride_hint() == other.stride_hint()
             and self.offset == other.offset
             and self.is_pinned == other.is_pinned
         )
 
     def storage_size(self) -> Expr:
-        return compute_required_storage_length(self.size, self.stride, self.offset)  # type: ignore[arg-type]
+        stride = self.stride_hint()
+        return compute_required_storage_length(self.size, stride, self.offset)  # type: ignore[arg-type]
 
     @cache_on_self_and_args("Layout")
     def get_free_symbol_uses(
@@ -5622,7 +5676,7 @@ class Layout(OutputSpec):
     ) -> OrderedSet[sympy.Symbol]:
         return (
             get_free_symbols(self.size, unbacked_only)
-            | get_free_symbols(self.stride, unbacked_only)
+            | get_free_symbols(self.stride_hint(), unbacked_only)
             | get_free_symbols(self.offset, unbacked_only)
         )
 
@@ -5635,6 +5689,15 @@ class FixedLayout(Layout):
         return _fixed_indexer(self.size, self.stride, self.offset)
 
 
+# Note [FlexibleLayout strides]
+# A FlexibleLayout's strides can still change until it is frozen: freezing may
+# reorder them (decide_layout, require_stride_order) or pad them (comprehensive
+# padding). Code whose result outlives freezing (a view, a kernel argument, a
+# decision that is never rechecked) must freeze first, e.g. via
+# as_storage_and_layout(x). Heuristics that tolerate a stale value use
+# stride_hint() / get_stride_hint(); code that only analyzes a loop body runs
+# under allow_accessing_flexible_strides(). Strict mode
+# (config.test_configs.strict_flexible_layout_strides) raises on any other read.
 class FlexibleLayout(Layout):
     """
     A Tensor layout that we are allowed to change
@@ -5642,7 +5705,12 @@ class FlexibleLayout(Layout):
     Assumption: layout change should NOT add or remove free symbols
     """
 
+    # Permit indexing and stride reads without freezing or erroring; only set
+    # inside allow_accessing_flexible_strides().
     allow_indexing = False
+
+    def stride_hint(self) -> Sequence[Expr]:
+        return self._stride
 
     def get_fixed_layout_without_freezing(self) -> FixedLayout:
         """
@@ -5750,6 +5818,21 @@ class FlexibleLayout(Layout):
 
     @property
     def stride(self) -> Sequence[Expr]:
+        # 0-dim layouts have no strides that freezing could change, so reading
+        # them is always safe (e.g. scalar carried inputs of while_loop).
+        if (
+            config.test_configs.strict_flexible_layout_strides
+            and not FlexibleLayout.allow_indexing
+            and len(self._stride) > 0
+        ):
+            raise AssertionError(
+                "Reading strides of an unfrozen FlexibleLayout. They can still "
+                "change when the layout is frozen (reordering, padding); "
+                "persisting them causes silent wrong results. Freeze first via "
+                "as_storage_and_layout(x), or use stride_hint() in heuristics "
+                "that tolerate stale values. (Strict mode: "
+                "config.test_configs.strict_flexible_layout_strides.)"
+            )
         return self._stride
 
     @stride.setter
@@ -5826,11 +5909,12 @@ class FlexibleLayout(Layout):
 
     def get_initial_free_symbol_uses(self) -> dict[tuple[str, bool], sympy.Symbol]:
         initial_free_symbols = {}
-        for name in ["size", "stride", "offset"]:
+        values = {"size": self.size, "stride": self._stride, "offset": self.offset}
+        for name, value in values.items():
             for unbacked_only in [True, False]:
                 key = (name, unbacked_only)
                 initial_free_symbols[key] = OrderedSet(
-                    get_free_symbols(getattr(self, name), unbacked_only)
+                    get_free_symbols(value, unbacked_only)
                 )
 
         return initial_free_symbols
@@ -5861,6 +5945,22 @@ class FlexibleLayout(Layout):
         # record the initial free symbols to check that we do not add new free symbols
         # later when modifying sizes, strides, and offsets.
         self.initial_free_symbols = self.get_initial_free_symbol_uses()
+
+
+@contextlib.contextmanager
+def allow_accessing_flexible_strides() -> Iterator[None]:
+    """
+    Allow indexing and stride reads on unfrozen FlexibleLayouts without fixing
+    the layout. The caller is responsible for ensuring that the accesses do not
+    affect correctness (such as for op counting), or that the surrounding code
+    handles the layout's subsequent changes. See Note [FlexibleLayout strides].
+    """
+    prior = FlexibleLayout.allow_indexing
+    FlexibleLayout.allow_indexing = True
+    try:
+        yield
+    finally:
+        FlexibleLayout.allow_indexing = prior
 
 
 class NonOwningLayout(Layout):
@@ -5996,6 +6096,9 @@ class MutationLayoutSHOULDREMOVE(Layout):
     def stride(self, value: Never) -> None:
         pass  # ignore setting of stride
 
+    def stride_hint(self) -> Sequence[Expr]:
+        return self.real_layout().stride_hint()
+
     def storage_size(self) -> Expr:
         return self.real_layout().storage_size()
 
@@ -6032,7 +6135,7 @@ class MutationLayoutSHOULDREMOVE(Layout):
         name = dst.get_name()
         if name not in node.get_read_names():
             return True
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_accessing_flexible_strides():
             loader, indexer = node.make_loader(), dst.make_indexer()
 
             def body(index: Sequence[Expr]) -> None:
@@ -6159,6 +6262,9 @@ class Buffer(IRNode, CodegenSymbol):
     def get_stride(self) -> list[Expr]:
         return [*self.get_layout().stride]
 
+    def get_stride_hint(self) -> list[Expr]:
+        return [*self.get_layout().stride_hint()]
+
     def get_offset(self) -> Expr:
         return self.get_layout().offset
 
@@ -6209,7 +6315,7 @@ class Buffer(IRNode, CodegenSymbol):
         )
 
     def is_zero_elements(self) -> bool:
-        return V.graph.sizevars.statically_known_true(sympy.Eq(self.get_numel(), 0))
+        return V.graph.sizevars.statically_known_equals(self.get_numel(), 0)
 
     def make_loader(self) -> Callable[[Sequence[Expr]], OpsValue]:
         # Loading from a zero-element buffer is a no-op
@@ -6465,7 +6571,7 @@ class ComputedBuffer(OperationBuffer):
                 index_exprs=OrderedSet(),
             )
 
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_accessing_flexible_strides():
             if self.data.get_reduction_type():
                 return extract_read_writes(
                     self.get_store_function(),
@@ -8658,9 +8764,10 @@ class ExternKernel(InputsKernel):
     @classmethod
     def require_stride1(cls, x: IRNode) -> IRNode:
         if is_storage_and_layout(x):
-            if len(x.get_stride()) == 0:
+            # hint is safe: every freeze keeps some stride equal to 1
+            if len(x.get_stride_hint()) == 0:
                 return x
-            for stride in x.get_stride():
+            for stride in x.get_stride_hint():
                 if stride == 1:
                     return x
         return cls.copy_input(x)
@@ -10486,6 +10593,19 @@ class ExternKernelNode:
     node: export_schema.Node
 
 
+# The _quantized ops with a hand-written C shim (see shim.h). Other _quantized
+# ops, e.g. wrapped_quantized_linear left undecomposed in lite mode, use the
+# proxy executor.
+_QUANTIZED_OPS_WITH_C_SHIM = OrderedSet(
+    [
+        "_quantized._wrapped_linear_prepack.default",
+        "_quantized._wrapped_quantized_linear_prepacked.default",
+        "_quantized.wrapped_fbgemm_linear_fp16_weight.default",
+        "_quantized.wrapped_fbgemm_pack_gemm_matrix_fp16.default",
+    ]
+)
+
+
 class FallbackKernel(ExternKernelAlloc):
     """
     A class that represents a fallback kernel for handling operators that are not
@@ -10750,6 +10870,10 @@ class FallbackKernel(ExternKernelAlloc):
     def has_side_effects(self) -> bool:
         from torch._library.utils import is_impure
 
+        # An empty copy_ drops its source, but cross-device fill still checks overflow.
+        if self.op_overload is aten.fill.Tensor and self.is_zero_elements():
+            return True
+
         # Note: We don't pass args/kwargs here because they're IRNodes, not actual values
         # The check is done on the op_overload itself
         return is_impure(self.op_overload)  # pyrefly: ignore[bad-argument-type]
@@ -10924,33 +11048,22 @@ class FallbackKernel(ExternKernelAlloc):
         kernel = self.op_overload
         if kernel is None:
             raise AssertionError("Expected kernel is not None")
-        if kernel.namespace == "aten":
-            # Aten Fallback Ops
+        if kernel.namespace in ("aten", "_quantized"):
             if not isinstance(kernel, torch._ops.OpOverload):
                 raise AssertionError(type(kernel))
-            if V.graph.cpp_wrapper:
-                device = self.get_device()
-                if self._uses_aot_proxy_executor(kernel, device):
-                    self.use_runtime_dispatch = True
-                    from torchgen.aoti.fallback_ops import inductor_fallback_ops
+        if V.graph.cpp_wrapper:
+            device = self.get_device()
+            self.use_runtime_dispatch = self._uses_aot_proxy_executor(kernel, device)
+            if self.use_runtime_dispatch and kernel.namespace == "aten":
+                from torchgen.aoti.fallback_ops import inductor_fallback_ops
 
-                    if get_aten_c_shim_ops(device) is inductor_fallback_ops:
-                        # C shim v2 is torchgen-ed, which should cover all aten ops.
-                        # If you do hit a missed op, please update fallback_ops.py.
-                        log.warning(
-                            "%s is missing a c-shim implementation, using proxy executor as fallback",
-                            kernel,
-                        )
-        elif kernel.namespace == "_quantized":
-            # Internal Quantized Fallback Ops
-            if not isinstance(kernel, torch._ops.OpOverload):
-                raise AssertionError(type(kernel))
-        elif V.graph.cpp_wrapper:
-            # For non-aten OpOverload, i.e. custom ops
-            # If the op is in custom_ops_to_c_shims, generate direct function call
-            self.use_runtime_dispatch = (
-                kernel not in config.aot_inductor.custom_ops_to_c_shims
-            )
+                if get_aten_c_shim_ops(device) is inductor_fallback_ops:
+                    # C shim v2 is torchgen-ed, which should cover all aten ops.
+                    # If you do hit a missed op, please update fallback_ops.py.
+                    log.warning(
+                        "%s is missing a c-shim implementation, using proxy executor as fallback",
+                        kernel,
+                    )
 
         # Scalars the C-shim's double ABI cannot represent must use the proxy executor
         # instead; see _cshim_scalar_abi_forces_proxy.
@@ -11016,6 +11129,7 @@ class FallbackKernel(ExternKernelAlloc):
         cls, kernel: torch._ops.OpOverload, *args: Any, **kwargs: Any
     ) -> None:
         """Realize symm_mem args as comm buffers based on registry metadata."""
+        # See Note [Custom op registrations in cache keys]
         from torch._library.simple_registry import singleton
 
         qualname = kernel.__qualname__
@@ -11064,20 +11178,26 @@ class FallbackKernel(ExternKernelAlloc):
 
     @staticmethod
     def _uses_aot_proxy_executor(
-        kernel: torch._ops.OpOverload, device: torch.device | None
+        kernel: _OpOverloads, device: torch.device | None
     ) -> bool:
-        # Share codegen's c-shim availability check: an op with no c-shim
-        # is dispatched through the AOT ProxyExecutor, whose only runtime channels are an
-        # int64[] and an AtenTensorHandle[]. That is the path where a Python scalar bound
-        # to a Tensor-typed schema arg cannot be serialized (fill_args has no channel for
-        # it). C-shim ops handle scalar-in-Tensor-slot already (codegen_scalar_to_tensor),
-        # so restricting to the proxy path keeps this change to cases that otherwise fail.
+        # Decide whether cpp_wrapper dispatches `kernel` through the AOT
+        # ProxyExecutor (True) or emits a direct C-shim call (False). Ops in
+        # custom_ops_to_c_shims, shimmed aten ops, and _QUANTIZED_OPS_WITH_C_SHIM
+        # get direct calls; everything else uses the proxy executor.
+        #
+        # Also queried by _materialize_scalar_tensor_args: the proxy executor
+        # only passes int64[] and AtenTensorHandle[] at runtime, so Python
+        # scalars bound to Tensor-typed schema args must be materialized there
+        # (C-shim ops handle them via codegen_scalar_to_tensor).
         if not V.graph.cpp_wrapper:
             return False
         if kernel.namespace == "aten":
             return str(kernel) not in get_aten_c_shim_ops(device)
         if kernel.namespace == "_quantized":
-            return False
+            return (
+                str(kernel) not in _QUANTIZED_OPS_WITH_C_SHIM
+                and kernel not in config.aot_inductor.custom_ops_to_c_shims
+            )
         return kernel not in config.aot_inductor.custom_ops_to_c_shims
 
     @staticmethod
@@ -11301,17 +11421,12 @@ class FallbackKernel(ExternKernelAlloc):
             and isinstance(example_output, torch.Tensor)
         ):
             from torch._library._out_variant import (
-                _is_functional,
                 get_out_arg_names,
-                lookup_manual_out_variant,
-                to_out_variant,
+                resolve_out_variant,
             )
 
-            out_op = None
-            if _is_functional(kernel._schema):
-                out_op = to_out_variant(kernel)
-            if out_op is None:
-                out_op = lookup_manual_out_variant(kernel)
+            # See Note [Custom op registrations in cache keys]
+            out_op = resolve_out_variant(kernel)
 
             if out_op is not None and len(get_out_arg_names(out_op)) == 1:
                 layout = cls.tensor_to_layout(example_output)
@@ -11794,6 +11909,9 @@ class MutableBox(IRNode):
 
     def get_stride(self) -> Sequence[_IntLike]:
         return self.data.get_stride()
+
+    def get_stride_hint(self) -> Sequence[_IntLike]:
+        return self.data.get_stride_hint()
 
     def get_name(self) -> str:
         return self.data.get_name()
@@ -12914,6 +13032,7 @@ class EffectfulKernel(FallbackKernel):
 
         from torch._higher_order_ops.effects import _get_effect
 
+        # See Note [Custom op registrations in cache keys]
         effect_type = _get_effect(kernel)
         if effect_type is None:
             raise AssertionError("Expected effect_type is not None")
