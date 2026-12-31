@@ -361,6 +361,7 @@ XPU_BLOCKLIST = [
 XPU_TEST = [
     "test_xpu",
     "test_xpu_expandable_segments",
+    "inductor/test_xpu_mxfp_mm",
 ]
 
 # The tests inside these files should never be run in parallel with each other
