@@ -7006,6 +7006,24 @@ def forward(self, p_linear_weight, p_linear_bias, b_buffer, x):
         exported = export(model, inputs).module()
         self.assertEqual(model(*inputs), exported(*inputs))
 
+    def test_var_keyword_with_shape_guards(self):
+        class M(torch.nn.Module):
+            def forward(self, x, **kwargs):
+                return x + kwargs["y"]
+
+        batch = {0: torch.export.Dim.DYNAMIC}
+        m = M()
+        kwargs = {"x": torch.randn(2, 5), "y": torch.randn(2, 5)}
+        ep = export(
+            m, (), kwargs, dynamic_shapes={"x": batch, "kwargs": {"y": batch}}
+        )
+        mod = ep.module()
+
+        kwargs = {"x": torch.randn(4, 5), "y": torch.randn(4, 5)}
+        self.assertTrue(torch.allclose(m(**kwargs), mod(**kwargs)))
+        with self.assertRaisesRegex(AssertionError, "Guard failed"):
+            mod(x=torch.randn(4, 5), y=torch.randn(3, 5))
+
     def test_dynamic_shapes_wrapped_with_shape_guards(self):
         class Neuron(torch.nn.Module):
             def __init__(self, n_dims: int = 5, n_targets: int = 3):
