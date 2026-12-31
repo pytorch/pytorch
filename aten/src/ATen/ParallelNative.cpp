@@ -19,6 +19,7 @@
 #endif
 
 #if AT_MKL_ENABLED()
+#include <ATen/mkl/Utils.h>
 #include <mkl.h>
 #endif
 
@@ -87,7 +88,7 @@ TaskThreadPoolBase& _get_intraop_pool() {
 
 // Run lambda function `fn` over `task_id` in [0, `range`) with threadpool.
 // `fn` will be called with params: task_id.
-static void _run_with_pool(const std::function<void(size_t)>& fn, size_t range) {
+void _run_with_pool(const std::function<void(size_t)>& fn, size_t range) {
 #ifndef C10_MOBILE
   for (const auto i : c10::irange(1, range)) {
     _get_intraop_pool().run([fn, i]() { fn(i); });
@@ -199,6 +200,9 @@ void invoke_parallel(
 } // namespace internal
 
 void init_num_threads() {
+#if AT_MKL_ENABLED()
+  at::mkl::init_vml_dispatch();
+#endif
 #ifdef _OPENMP
   omp_set_num_threads(1);
 #endif

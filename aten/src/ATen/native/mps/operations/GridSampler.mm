@@ -332,6 +332,7 @@ std::tuple<Tensor, Tensor> grid_sampler_2d_backward_mps(const Tensor& grad_outpu
         auto grid_pso = lib.getPipelineStateForFunc(grid_name);
         getMPSProfiler().beginProfileKernel(
             grid_pso, "grid_sampler_2d_backward_grid", {grad_output, input, grid}, mpsStream);
+        computeEncoder = mpsStream->commandEncoder();
         [computeEncoder setComputePipelineState:grid_pso];
         set_args(computeEncoder, i32, grad_grid, grad_output, input, grid);
         mtl_dispatch1DJob(computeEncoder, grid_pso, num_threads);
@@ -379,7 +380,7 @@ std::tuple<Tensor, Tensor> grid_sampler_3d_backward_mps(const Tensor& grad_outpu
 
   Tensor grad_input;
   if (input_requires_grad) {
-    grad_input = at::zeros_like(input);
+    grad_input = at::zeros_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
   }
   // Always allocate grad_grid, matching CPU/CUDA and the 2D MPS backward.
   // Autograd requires a defined tensor for every output declared in the

@@ -1,17 +1,14 @@
 # Owner(s): ["module: dynamo"]
 # flake8: noqa: E731, C405, F811, C418, C417
-import cmath
 import collections
 import collections.abc
 import contextlib
-import datetime
 import enum
 import functools
 import inspect
+import io
 import itertools
 import keyword
-import math
-import multiprocessing.reduction
 import operator
 import os
 import random
@@ -30,25 +27,23 @@ import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch import sub
-from torch._dynamo import decorators, trace_rules
+from torch._dynamo import trace_rules
 from torch._dynamo.comptime import comptime
 from torch._dynamo.exc import Unsupported
 from torch._dynamo.testing import (
     CompileCounterWithBackend,
     EagerAndRecordGraphs,
-    expectedFailureDynamic,
     normalize_gm,
 )
-from torch._dynamo.utils import counters, ifdynstaticdefault, range_iterator, same
-from torch._dynamo.variables import ConstantVariable, SkipFunctionVariable
-from torch._dynamo.variables.functions import WrappedMethodDescriptorVariable
-from torch._dynamo.variables.lists import RangeVariable
+from torch._dynamo.utils import counters, ifdynstaticdefault, same
+from torch._dynamo.variables import SkipFunctionVariable
 from torch.nn import functional as F
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
+    subtest,
     xfailIfNoAcceleratorTriton,
 )
 
@@ -56,9 +51,11 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.triton_utils import *  # noqa: F403
 
 
-device_type = (
-    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
-)
+try:
+    from .utils import make_test, WithIndex
+except ImportError:
+    from utils import make_test, WithIndex
+
 
 T = TypeVar("T")
 
@@ -69,9 +66,6 @@ flag = True
 
 class CustomDictSubclass(collections.OrderedDict):
     pass
-
-
-clip01 = functools.partial(torch.clip, min=0.0, max=1.0)
 
 
 def constant3(a, b):
@@ -115,23 +109,6 @@ def update_global_ctx(x):
 def func_with_default(a, b, some_default_arg=True):
     if some_default_arg:
         return a - b
-
-
-def make_test(fn=None, expected_frame_count=1):
-    if fn is None:
-        return lambda fn: make_test(fn, expected_frame_count=expected_frame_count)
-
-    nargs = len(inspect.signature(fn).parameters)
-
-    def test_fn(self):
-        return torch._dynamo.testing.standard_test(
-            self,
-            fn=fn,
-            nargs=nargs,
-            expected_frame_count=expected_frame_count,
-        )
-
-    return test_fn
 
 
 class MyCls:
@@ -190,11 +167,6 @@ class LenRaisesTypeErrorNoHint:
         raise TypeError
 
 
-class WithIndex:
-    def __index__(self):
-        return 5
-
-
 class BadIndex:
     def __index__(self):
         raise RuntimeError("index failed")
@@ -227,25 +199,51 @@ def deque_length_hints():
 class FunctionTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_skipped_builtin_recompile_hint(self):
+        import time
+
+        failures = []
+
+        def fn(x):
+            time.time()
+            return x + 1
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), x + 1)
+        with patch.object(time, "time", time.monotonic):
+            self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id", failures[0])
+        self.assertIn(".time as a C built-in", failures[0])
+        self.assertIn("call's result is ignored", failures[0])
+
+    def test_pytree_tree_is_leaf_type_guard_hint(self):
+        from torch.utils._pytree import tree_is_leaf
+
+        failures = []
+
+        def fn(value):
+            return tree_is_leaf(value)
+
+        compiled = torch._dynamo.optimize(
+            "eager", nopython=True, guard_fail_fn=lambda f: failures.append(f.reason)
+        )(fn)
+        self.assertTrue(compiled(1))
+        self.assertTrue(compiled(2.0))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_type_id", failures[0])
+        self.assertRegex(failures[0], r"resolved the type of '(value|args\[0\])'")
+        self.assertIn("tracing torch.utils._pytree._get_node_type", failures[0])
+
     @make_test
     def test_inline_jit_annotations(x):
         x = inline_script_if_tracing(x)
         x = inline_ignore(x)
         x = inline_unused(x)
         return
-
-    def test_script_function_graph_break(self):
-        @torch.jit.script
-        def scripted():
-            if torch.jit.is_scripting():
-                return 1
-            print("unreachable")
-            return 2
-
-        def fn():
-            return scripted()
-
-        self.assertEqual(torch.compile(fn, backend="eager")(), 1)
 
     @make_test
     def test_inline_script_if_tracing_fn_with_default_args(a, b):
@@ -312,28 +310,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
         opt = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt(torch.ones(3)), fn(torch.ones(3)))
-
-    def test_lru_cache_warning_issued_during_tracing(self):
-        import warnings
-        from functools import lru_cache
-
-        @lru_cache
-        def foo(x):
-            return x + 1
-
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            torch.compile(foo, backend="eager")(torch.randn(4))
-
-        for warning in w:
-            warning_message = str(warning.message)
-            if (
-                "Dynamo detected a call to a `functools.lru_cache`-wrapped"
-                in warning_message
-            ):
-                break
-        else:
-            self.assertTrue(False, "Expected warning about lru_cache not found")
 
     @make_test
     def test_add(a, b):
@@ -434,48 +410,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(cnt.frame_count, 1)
 
     @make_test
-    def test_functools_partial(a, b):
-        return clip01(a + b)
-
-    def test_functools_partial_from_unregistered_module(self):
-        module_name = "test_dynamo_unregistered_module"
-        self.assertNotIn(module_name, sys.modules)
-        module = types.ModuleType(module_name)
-        exec(
-            """
-import functools
-import torch
-
-def helper(x, scale):
-    return torch.nn.functional.normalize(x, dim=-1) * scale
-
-def fn(x, scale):
-    return helper(x, scale)
-
-partial_fn = functools.partial(fn, scale=2)
-""",
-            module.__dict__,
-        )
-
-        x = torch.randn(4, 4)
-        compiled_fn = torch.compile(module.partial_fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled_fn(x), module.partial_fn(x))
-
-    @make_test
-    def test_itertools_product(a, b):
-        v = a
-        for x, i in itertools.product([a, b], [1, 2]):
-            v = v + x * i
-        return v
-
-    def test_itertools_product_args(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(*args, **kwargs):
-            return torch.tensor(list(itertools.product(*args, **kwargs)))
-
-        self.assertRaises(Unsupported, fn, [1, 2, 3], fake_arg=1)
-
-    @make_test
     def test_itertools_product_various_iterators(a, b):
         itertools.product(
             [a, b],
@@ -485,48 +419,6 @@ partial_fn = functools.partial(fn, scale=2)
         )
         return a
 
-    @parametrize("backend", ["eager", "aot_eager"])
-    def test_itertools_product_zero_repeat_preserves_inputs(self, backend):
-        def fn(x):
-            first = iter([7, 8])
-            second = iter([9, 10])
-            product = list(itertools.product(first, second, repeat=0))
-            return x + next(first, -1) + next(second, -1), product
-
-        x = torch.tensor(0)
-        compiled = torch.compile(fn, backend=backend, fullgraph=True)
-        self.assertEqual(fn(x), (x + 16, [()]))
-        self.assertEqual(compiled(x), fn(x))
-
-    def test_itertools_product_zero_repeat_does_not_call_iter(self):
-        class Iterable:
-            def __iter__(self):
-                raise AssertionError("repeat=0 must not call iter")
-
-        def fn(x):
-            return x + len(list(itertools.product(Iterable(), repeat=0)))
-
-        x = torch.tensor(0)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    def test_itertools_permutations_basic(self):
-        def fn():
-            return torch.tensor(list(itertools.permutations([1, 2, 3], 2)))
-
-        actual = torch.compile(fn, backend="eager", fullgraph=True)()
-        expected = fn()
-        self.assertEqual(actual, expected)
-
-    def test_itertools_permutations_args(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(*args, **kwargs):
-            return torch.tensor(list(itertools.permutations(*args, **kwargs)))
-
-        self.assertRaises(Unsupported, fn)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], 1, 2)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], fake_arg=1)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], -1)
-
     @make_test
     def test_itertools_permutations_various_iterators(a, b):
         itertools.permutations([a, b])
@@ -535,168 +427,64 @@ partial_fn = functools.partial(fn, scale=2)
         itertools.permutations(filter(lambda x: True, [1, 2]))
         return a
 
-    @make_test
-    def test_itertools_filterfalse_basic(a, b):
-        for x in itertools.filterfalse(lambda x: x > 0, [-0.5, 0, 0.5]):
-            a += x
-        return a
+    @parametrize(
+        "bounds",
+        (
+            subtest((0, 2**64), name="huge_stop"),
+            subtest((2**64,), name="huge_start"),
+            subtest((-2,), name="negative_start"),
+            subtest((0, -1), name="negative_stop"),
+            subtest((-(2**64),), name="huge_negative_start"),
+            subtest((-1,), name="negative_start_past_item"),
+            subtest((0, -2), name="negative_stop_before_item"),
+            subtest((0.0,), name="float_zero_start"),
+            subtest((0, 1.5), name="float_stop"),
+        ),
+    )
+    def test_list_index_bounds_like_cpython(self, bounds):
+        a, b, c = object(), object(), object()
 
-    @make_test
-    def test_itertools_chain(a, b):
-        v = a
-        for x in itertools.chain([a, b], [1, 2]):
-            v = v + x
-        return v
+        def fn(x):
+            try:
+                return x + [a, b, c].index(b, *bounds), None
+            except (TypeError, ValueError) as exc:
+                return x - 1, str(exc)
 
-    @make_test
-    def test_itertools_chain_from_iterable(a, b):
-        v = a
-        for x in itertools.chain.from_iterable([[a, b], [1, 2]]):
-            v = v + x
-        return v
+        x = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
-    def test_itertools_chain_fullgraph(self):
-        def fn(a, b):
-            result = a
-            for x in itertools.chain([a, b], [1, 2], [3]):
-                result = result + x
-            return result
+    @parametrize("bounds", ((1,), (0, 10), (-1,)))
+    def test_list_index_sees_items_appended_during_search(self, bounds):
+        class AppendOnEq:
+            def __init__(self, lst, item):
+                self.lst = lst
+                self.item = item
 
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        a, b = torch.tensor(1.0), torch.tensor(2.0)
-        self.assertEqual(fn(a, b), opt_fn(a, b))
+            def __eq__(self, other):
+                self.lst.append(self.item)
+                return False
 
-    def test_itertools_chain_from_iterable_fullgraph(self):
-        def fn(a, b):
-            result = a
-            for x in itertools.chain.from_iterable([[a, b], [1, 2]]):
-                result = result + x
-            return result
+        def fn(x):
+            t = object()
+            lst = []
+            lst.append(AppendOnEq(lst, t))
+            lst.append(AppendOnEq(lst, t))
+            try:
+                return x + lst.index(t, *bounds)
+            except ValueError:
+                return x - 1
 
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        a, b = torch.tensor(1.0), torch.tensor(2.0)
-        self.assertEqual(fn(a, b), opt_fn(a, b))
+        x = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
-    def test_itertools_chain_reconstruct(self):
-        def fn(a):
-            it = itertools.chain([a + 1, a + 2], [a + 3])
-            result = next(it)
-            return it, result
+    @parametrize("bounds", ((None,), (0, None), (None, 3), (None, None), (2,)))
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_bytearray_index_none_bounds(self, bounds):
+        def fn(x):
+            return bytearray(b"abcabc").index(x.item(), *bounds)
 
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        a = torch.tensor(0.0)
-        it_ref, r_ref = fn(a)
-        it_opt, r_opt = opt_fn(a)
-        self.assertEqual(r_ref, r_opt)
-        self.assertEqual(list(it_ref), list(it_opt))
-
-    def test_itertools_reconstruct(self):
-        def fn(a):
-            it1 = itertools.repeat(1)
-            it2 = itertools.count(2)
-            for _ in range(3):
-                a += next(it1)
-                a += next(it2)
-            return it1, it2, a
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        i1, i2, a = fn(torch.ones(3, 3))
-        it1, it2, b = opt_fn(torch.ones(3, 3))
-        self.assertEqual(next(i1), next(it1))
-        self.assertEqual(next(i2), next(it2))
-        self.assertEqual(a, b)
-
-    def test_itertools_islice_basic_ops(self):
-        # Test cases taken from the CPython test TestBasicOps.test_islice. That test has a lot of
-        # cases that we can't realistically support, whence we copy the sensible cases here.
-        # fn collects (actual, expected) pairs instead of asserting inline: tracing
-        # TestCase.assertEqual costs seconds and tests nothing about islice.
-        def fn():
-            checks = []
-
-            for args in [  # islice(args) should agree with range(args)
-                (10, 20, 3),
-                (10, 3, 20),
-                (10, 20),
-                (10, 10),
-                (10, 3),
-                (20,),
-            ]:
-                checks.append(
-                    (list(itertools.islice(range(100), *args)), list(range(*args)))
-                )
-
-            for args, tgtargs in [  # Stop when seqn is exhausted
-                ((10, 110, 3), ((10, 100, 3))),
-                ((10, 110), ((10, 100))),
-                ((110,), (100,)),
-            ]:
-                checks.append(
-                    (list(itertools.islice(range(100), *args)), list(range(*tgtargs)))
-                )
-
-            # Test stop=None
-            checks.append((list(itertools.islice(range(10), None)), list(range(10))))
-            checks.append(
-                (list(itertools.islice(range(10), None, None)), list(range(10)))
-            )
-            checks.append(
-                (list(itertools.islice(range(10), None, None, None)), list(range(10)))
-            )
-            checks.append(
-                (list(itertools.islice(range(10), 2, None)), list(range(2, 10)))
-            )
-            checks.append(
-                (list(itertools.islice(range(10), 1, None, 2)), list(range(1, 10, 2)))
-            )
-
-            # Test number of items consumed     SF #1171417
-            it = iter(range(10))
-            checks.append((list(itertools.islice(it, 3)), list(range(3))))
-            checks.append((list(it), list(range(3, 10))))
-
-            it = iter(range(10))
-            checks.append((list(itertools.islice(it, 3, 3)), []))
-            checks.append((list(it), list(range(3, 10))))
-
-            # Issue #10323:  Less islice in a predictable state
-            c = itertools.count()
-            checks.append((list(itertools.islice(c, 1, 3, 50)), [1]))
-            checks.append((next(c), 3))
-
-            return checks
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        for actual, expected in opt_fn():
-            self.assertEqual(actual, expected)
-
-    @unittest.expectedFailure
-    def test_itertools_islice_intlike(self):
-        # CPython issue #30537: islice can accept integer-like objects as arguments.
-        class IntLike:
-            def __init__(self, val):
-                self.val = val
-
-            def __index__(self):
-                return self.val
-
-        def fn():
-            self.assertEqual(
-                list(itertools.islice(range(100), IntLike(10))), list(range(10))
-            )
-            self.assertEqual(
-                list(itertools.islice(range(100), IntLike(10), IntLike(50))),
-                list(range(10, 50)),
-            )
-            self.assertEqual(
-                list(
-                    itertools.islice(range(100), IntLike(10), IntLike(50), IntLike(5))
-                ),
-                list(range(10, 50, 5)),
-            )
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        opt_fn()
+        x = torch.tensor(98)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_bin_oct_hex_index(self):
         # bin/oct/hex dispatch through __index__ (CPython PyNumber_ToBase).
@@ -840,36 +628,12 @@ partial_fn = functools.partial(fn, scale=2)
         return -3
 
     @make_test
-    def test_itertools_combinations(a, b):
-        combs = []
-        for size in itertools.combinations((1, 2, 3, 4), 2):
-            combs.append(torch.ones(size))
-        return combs
-
-    def test_itertools_combinations_args(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(*args, **kwargs):
-            return list(itertools.combinations(*args, **kwargs))
-
-        self.assertRaises(Unsupported, fn)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], 1, 2)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], fake_arg=1)
-        self.assertRaises(Unsupported, fn, [1, 2, 3], -1)
-
-    @make_test
     def test_itertools_combinations_various_iterators(a, b):
         itertools.combinations([a, b], 1)
         itertools.combinations(zip([1, 2], [3, 4]), 1)
         itertools.combinations(map(lambda x: x, [1, 2]), 1)
         itertools.combinations(filter(lambda x: True, [1, 2]), 1)
         return a
-
-    @make_test
-    def test_itertools_combinations_with_replacement(a, b):
-        combs = []
-        for size in itertools.combinations_with_replacement((1, 2, 3, 4), 2):
-            combs.append(torch.ones(size))
-        return combs
 
     if sys.version_info >= (3, 12):
 
@@ -879,29 +643,6 @@ partial_fn = functools.partial(fn, scale=2)
             for size in itertools.batched((1, 2, 3, 4, 5), 2):
                 batches.append(torch.ones(size))
             return batches
-
-    @make_test
-    def test_itertools_pairwise(a):
-        pairs = []
-        for size in itertools.pairwise((1, 2, 3, 4)):
-            pairs.append(torch.ones(size))
-        return pairs
-
-    def test_itertools_compress(self):
-        def fn():
-            return itertools.compress("ABCDEF", [1, 0, 1, 0, 1, 1])
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertListEqual(list(opt_fn()), list(fn()))
-
-    def test_itertools_compress_tensors(self):
-        def fn():
-            return itertools.compress(
-                [torch.tensor([0]), torch.tensor([1]), torch.tensor([2])], [1, 0, 1]
-            )
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertListEqual(list(opt_fn()), list(fn()))
 
     @make_test
     def test_np_iinfo(a):
@@ -1367,17 +1108,6 @@ partial_fn = functools.partial(fn, scale=2)
     @make_test
     def test_slice6(a):
         return torch.unsqueeze(a, 0)[:, 2:]
-
-    @make_test
-    def test_range1(a):
-        return torch.tensor(range(a.size(0)))
-
-    @make_test
-    def test_range2(x, y):
-        r = x + y
-        for _ in range(x.size(0) + 2):
-            r = r / y
-        return r
 
     @make_test
     def test_unpack1(a):
@@ -2069,15 +1799,6 @@ partial_fn = functools.partial(fn, scale=2)
             return torch.ones(2, 2)
         return x.sin()
 
-    @make_test
-    def test_zip_longest(x):
-        list1 = [1, 2, 3]
-        list2 = ["a", "b"]
-        list3 = [True, False, True, False]
-        return torch.sin(x + 1), list(
-            itertools.zip_longest(list1, list2, list3, fillvalue=None)
-        )
-
     def test_torch_size_as_dict_key(self):
         def fn(x, cached):
             if x.shape not in cached:
@@ -2454,181 +2175,6 @@ partial_fn = functools.partial(fn, scale=2)
         self.assertIsNone(fn(x))
         self.assertIsNone(opt_fn(x))
 
-    @parametrize(
-        "target",
-        (torch.fx.Node.__init__, os.getpid, str.join, int.__add__),
-        name_fn=lambda target: type(target).__name__,
-    )
-    def test_wrapped_skip_function_metadata(self, target):
-        def fn(x):
-            wrapped = torch.no_grad()(target)
-            return (
-                x + 1,
-                wrapped.__qualname__.upper(),
-                wrapped.__module__.split("."),
-                wrapped.__name__.startswith("__"),
-                len(wrapped.__doc__),
-            )
-
-        counter = CompileCounterWithBackend("eager")
-        fullgraph = hasattr(target, "__module__")
-        opt_fn = torch.compile(fn, backend=counter, fullgraph=fullgraph)
-        x = torch.ones(1)
-        self.assertEqual(fn(x), opt_fn(x))
-        self.assertEqual(fn(x + 1), opt_fn(x + 1))
-        if fullgraph:
-            self.assertEqual(counter.frame_count, 1)
-
-    @parametrize(
-        "target",
-        (torch.fx.Node.__init__, os.getpid, str.join, int.__add__),
-        name_fn=lambda target: type(target).__name__,
-    )
-    def test_wrapped_skip_function_defaultdict(self, target):
-        def fn(x):
-            wrapped = torch.no_grad()(target)
-            try:
-                dd = collections.defaultdict(wrapped)
-                result = len(dd), dd.default_factory is wrapped
-            except TypeError:
-                result = "TypeError"
-            return x + 1, result
-
-        x = torch.ones(1)
-        self.assertEqual(fn(x), torch.compile(fn, backend="eager", fullgraph=True)(x))
-
-    @parametrize("kind", ("function", "method", "nested"))
-    def test_context_wrapped_function_families(self, kind):
-        def function(x):
-            return x.sin(), torch.is_grad_enabled()
-
-        class Object:
-            def method(self, x):
-                return function(x)
-
-        obj = Object()
-
-        def fn(x):
-            target = function
-            if kind == "method":
-                target = obj.method
-            elif kind == "nested":
-
-                def target(x):
-                    return function(x)
-
-            wrapped = torch.no_grad()(target)
-            return wrapped(x), torch.is_grad_enabled()
-
-        x = torch.ones(1, requires_grad=True)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-        self.assertFalse(opt_fn(x)[0][0].requires_grad)
-        self.assertEqual(fn(x + 1), opt_fn(x + 1))
-
-    def test_wrapped_method_descriptor_call(self):
-        target = str.join
-
-        def fn(x):
-            value = x + 1
-            wrapped = torch.no_grad()(target)
-            other = torch.no_grad()(target)
-            nested = torch.no_grad()(wrapped)
-            result = wrapped("-", ("a", "b"))
-            missing = None
-            try:
-                wrapped.__missing_attribute__
-            except AttributeError as exc:
-                missing = exc.args, exc.name, exc.obj is wrapped
-            try:
-                wrapped(1, ())
-            except TypeError:
-                return (
-                    value,
-                    result,
-                    nested("-", ("a", "b")),
-                    missing,
-                    torch.is_grad_enabled(),
-                    (
-                        wrapped.__wrapped__ is target,
-                        wrapped is target,
-                        wrapped is other,
-                        nested.__wrapped__ is wrapped,
-                    ),
-                )
-
-        x = torch.ones(1, requires_grad=True)
-        with patch.object(
-            WrappedMethodDescriptorVariable,
-            "call_function",
-            autospec=True,
-            side_effect=WrappedMethodDescriptorVariable.call_function,
-        ) as call_function:
-            opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-            self.assertEqual(fn(x), opt_fn(x))
-            self.assertEqual(fn(x + 1), opt_fn(x + 1))
-        call_function.assert_called()
-
-    @parametrize("consumer", ("dict", "vars", "closure", "instancecheck"))
-    def test_wrapped_skip_function_runtime_attributes(self, consumer):
-        target = torch.fx.Node.__init__
-
-        class Meta(type):
-            def __instancecheck__(cls, obj):
-                return obj is target
-
-        class Marker(metaclass=Meta):
-            pass
-
-        def fn(x):
-            result = x + 1
-            wrapped = torch.no_grad()(target)
-            if consumer in ("dict", "vars"):
-                attributes = wrapped.__dict__ if consumer == "dict" else vars(wrapped)
-                return result, len(attributes), "__wrapped__" in attributes
-            if consumer == "closure":
-                return result, wrapped.__closure__ is target.__closure__
-            return result, isinstance(wrapped, Marker)
-
-        counter = CompileCounterWithBackend("eager")
-        opt_fn = torch.compile(
-            fn, backend=counter, fullgraph=consumer == "instancecheck"
-        )
-        x = torch.ones(1)
-        self.assertEqual(fn(x), opt_fn(x))
-        if consumer == "instancecheck":
-            self.assertEqual(counter.frame_count, 1)
-
-    @torch._dynamo.config.patch(nested_graph_breaks=False)
-    def test_wrapped_skip_function_metadata_in_helper(self):
-        def helper(x, target):
-            return x + 1 if target.__name__.startswith("__") else x - 1
-
-        def fn(x):
-            return helper(x, torch.no_grad()(torch.fx.Node.__init__))
-
-        x = torch.ones(1)
-        self.assertEqual(fn(x), torch.compile(fn, backend="eager", fullgraph=True)(x))
-
-    def test_functools_wraps_name(self):
-        # https://github.com/pytorch/pytorch/issues/201123
-        def deco(func):
-            @functools.wraps(func)
-            def new_func(x):
-                return func(x)
-
-            return new_func
-
-        @deco
-        def add_(x):
-            return x + 1
-
-        def fn(x, method=add_):
-            return x + len(method.__name__) + len(method.__qualname__)
-
-        x = torch.zeros(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
     def test_default_dict_constr(self):
         param = torch.nn.Parameter(torch.ones([2, 2]))
 
@@ -2752,15 +2298,6 @@ partial_fn = functools.partial(fn, scale=2)
         return d["a"] * od["a"] + od["c"] + d["b"] + od["b"] * d["c"]
 
     @make_test
-    def test_min_max(a, b):
-        c = a + b
-        a = a.sum()
-        b = b.sum()
-        a = min(max(a, 0), 1)
-        b = max(0, min(1, b))
-        return max(a, b) - min(a, b) + c
-
-    @make_test
     def test_symbool_to_int(x):
         # this is roughly the pattern found in einops.unpack()
         if sum(s == -1 for s in x.size()) == 0:
@@ -2771,50 +2308,6 @@ partial_fn = functools.partial(fn, scale=2)
     @make_test
     def test_map_sum(a, b, c, d):
         return sum(map(lambda x: x + 1, [a, b, c, d]))
-
-    @make_test
-    def test_sum(a, b, c, d):
-        return sum([a, b, c, d])
-
-    @make_test
-    def test_sum_with_start_arg(a, b, c, d):
-        return sum([b, c, d], a)
-
-    @make_test
-    def test_sum_with_start_kwarg(a, b, c, d):
-        return sum([b, c, d], start=a)
-
-    @make_test(expected_frame_count=0)
-    def test_sum_shortcut():
-        return sum([0, 1.0, 2, 3.0])
-
-    @make_test(expected_frame_count=0)
-    def test_sum_shortcut_with_start_arg():
-        return sum([0, 1.0, 2, 3.0], -10)
-
-    @make_test(expected_frame_count=0)
-    def test_sum_shortcut_with_start_kwarg():
-        return sum([0, 1.0, 2, 3.0], start=-10)
-
-    @make_test
-    def test_reduce(a, b, c, d):
-        return functools.reduce(operator.add, [a, b, c, d])
-
-    @make_test
-    def test_reduce_with_initial(a, b, c, d):
-        return functools.reduce(operator.add, [b, c, d], a)
-
-    @make_test
-    def test_reduce_with_single(x):
-        return functools.reduce(lambda a, b: (a, b), [x])
-
-    @make_test(expected_frame_count=0)
-    def test_reduce_with_single_with_initial(x, y):
-        return functools.reduce(lambda a, b: (a, b), [y], x)
-
-    @make_test(expected_frame_count=0)
-    def test_reduce_with_none_initial(x):
-        return functools.reduce(lambda a, b: (a, b), [x], None)
 
     @make_test
     def test_tuple_contains(a, b):
@@ -3056,6 +2549,49 @@ partial_fn = functools.partial(fn, scale=2)
         x = torch.randn(4)
         self.assertEqual(fn(x), opt_fn(x))
 
+    def test_union_type_hasattr(self):
+        def fn(x, t):
+            return x + 1, hasattr(t, "__name__"), hasattr(t, "__args__")
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        self.assertEqual(fn(x, int | None), opt_fn(x, int | None))
+
+    def test_hasattr_caching_getattr(self):
+        # Mirrors tempfile._TemporaryFileWrapper: __getattr__ caches into
+        # __dict__, so guards must not call it while they are built.
+        class Wrapper:
+            def __init__(self):
+                self.__dict__["file"] = io.BytesIO()
+
+            def __getattr__(self, name):
+                a = getattr(self.__dict__["file"], name)
+                setattr(self, name, a)
+                return a
+
+        def fn(w, x):
+            if hasattr(w, "seek"):
+                return x + 1
+            return x - 1
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        w = Wrapper()
+        self.assertEqual(opt_fn(w, x), x + 1)
+        self.assertIn("seek", w.__dict__)
+        self.assertEqual(opt_fn(w, x), x + 1)
+
+        # Found without __getattr__: hasattr must still guard on presence.
+        def fn_tag(w, x):
+            return x + 1 if hasattr(w, "tag") else x - 1
+
+        opt_fn_tag = torch.compile(fn_tag, backend="eager", fullgraph=True)
+        w = Wrapper()
+        w.tag = 1
+        self.assertEqual(opt_fn_tag(w, x), x + 1)
+        del w.tag
+        self.assertEqual(opt_fn_tag(w, x), x - 1)
+
     @make_test
     def test_list_clear(a, b):
         tmp = [a + 1, a + 2]
@@ -3066,14 +2602,6 @@ partial_fn = functools.partial(fn, scale=2)
     @make_test
     def test_not_list(a):
         return not [a + 1]
-
-    @make_test
-    def test_islice_chain(a, b):
-        tmp1 = [a + 1, a + 2]
-        tmp2 = [a + 3, a + 4]
-        a, b = list(itertools.islice(itertools.chain(tmp1, tmp2), 1, 3))
-        c = next(itertools.islice(tmp1, 1, None))
-        return a - b / c
 
     @make_test
     def test_slice_eq(a, b):
@@ -3223,16 +2751,6 @@ partial_fn = functools.partial(fn, scale=2)
         mytuple.z = b
         mytuple.z = a
         return hasattr(mytuple, "x"), mytuple.x + mytuple.y, mytuple.z
-
-    @make_test
-    def test_sourceless_build_method_type(a, b):
-        cls = collections.namedtuple("Foo", ["x", "y"])  # sourceless variable
-
-        # The type of `cls._make` is method type
-        if callable(getattr(cls, "_make", None)):
-            return a + b
-        else:
-            return a - b
 
     @make_test
     def test_torch_size_hasattr(x):
@@ -3462,589 +2980,52 @@ partial_fn = functools.partial(fn, scale=2)
             case {"b": param}:
                 return x / param
 
-    @parametrize("name, expected", (("ceil", 42), ("floor", 7), ("trunc", 3)))
-    def test_math_ceil_floor_trunc_custom_object(self, name, expected):
-        class C:
-            def __ceil__(self):
-                return 42
+    # nn.GRU is traced as a DelayGraphBreakVariable, which has no python_type()
+    def test_match_mapping_and_sequence_graph_break(self):
+        def fn(m, x):
+            match m:
+                case {"a": _}:
+                    return x + 1
+                case [_, *_]:
+                    return x + 2
+                case _:
+                    return x - 1
 
-            def __floor__(self):
-                return 7
+        gru = torch.nn.GRU(4, 4)
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager")(gru, x), fn(gru, x))
 
-            def __trunc__(self):
+    def test_match_sequence_without_len(self):
+        class NoLen:
+            pass
+
+        collections.abc.Sequence.register(NoLen)
+
+        def fn(x):
+            try:
+                match NoLen():
+                    case []:
+                        return x + 1
+            except TypeError as e:
+                return x, str(e)
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_match_sequence_len_override(self):
+        class Len3(list):
+            def __len__(self):
                 return 3
 
-        fn = getattr(math, name)
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def func(x):
-            return x + fn(C())
-
-        x = torch.rand(10)
-        self.assertEqual(func(x), x + expected)
-
-    @parametrize("name", ("ceil", "floor", "trunc"))
-    def test_math_ceil_floor_trunc_special_lookup(self, name):
-        class C:
-            def __ceil__(self):
-                return 42
-
-            __floor__ = __trunc__ = __ceil__
-
-        obj = C()
-        obj.__ceil__ = obj.__floor__ = obj.__trunc__ = lambda: 99
-        fn = getattr(math, name)
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def func(x):
-            return x + fn(obj)
-
-        x = torch.rand(10)
-        self.assertEqual(func(x), x + 42)
-
-    def test_math_ceil_floor_float_fallback(self):
-        class FloatLike:
-            def __init__(self, value):
-                self.value = value
-
-            def __float__(self):
-                return self.value
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def func(x):
-            return x + math.ceil(FloatLike(42.5)) + math.floor(FloatLike(41.9))
-
-        x = torch.rand(10)
-        self.assertEqual(func(x), x + 43 + 41)
-
-    @parametrize("name", ("ceil", "floor"))
-    @parametrize("value", (42, 2**53 + 1))
-    def test_math_ceil_floor_index_fallback(self, name, value):
-        class IndexLike:
-            def __index__(self):
-                return value
-
-        fn = getattr(math, name)
-
-        def func(x):
-            return x + 1, fn(IndexLike())
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x), func(x))
-
-    @parametrize("name", ("ceil", "floor"))
-    @parametrize("base", (int, float))
-    def test_math_ceil_floor_conversion_subclass(self, name, base):
-        class Number(base):
-            def __float__(self):
-                return 99.5
-
-            def __ceil__(self):
-                return 99
-
-            __floor__ = __ceil__
-
-        value = Number(42.5 if base is float else 42)
-
-        class FloatLike:
-            def __float__(self):
-                return value
-
-        class IndexLike:
-            def __index__(self):
-                return value
-
-        obj = FloatLike() if base is float else IndexLike()
-        fn = getattr(math, name)
-
-        def func(x):
-            return x + 1, fn(obj)
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        with self.assertWarns(DeprecationWarning):
-            expected = func(x)
-        self.assertEqual(opt(x), expected)
-
-    @parametrize("name", ("ceil", "floor"))
-    @parametrize("protocol", ("float", "index"))
-    def test_math_ceil_floor_symbolic_fallback(self, name, protocol):
-        class FloatLike:
-            def __init__(self, value):
-                self.value = value
-
-            def __float__(self):
-                return self.value / 2
-
-        class IndexLike:
-            def __init__(self, value):
-                self.value = value
-
-            def __index__(self):
-                return self.value
-
-        cls = FloatLike if protocol == "float" else IndexLike
-        fn = getattr(math, name)
-
-        def func(x):
-            return x + 1, fn(cls(x.shape[0]))
-
-        x = torch.rand(7)
-        opt = torch.compile(func, backend="eager", fullgraph=True, dynamic=True)
-        self.assertEqual(opt(x), func(x))
-
-    @parametrize("name", ("ceil", "floor"))
-    @parametrize(
-        "protocol,value,error",
-        (
-            ("float", 1, TypeError),
-            ("float", float("inf"), OverflowError),
-            ("float", float("nan"), ValueError),
-            ("index", 1.5, TypeError),
-            ("index", 10**400, OverflowError),
-        ),
-    )
-    # Unspecialized, 10**400 hits sym_float: RuntimeError, not OverflowError.
-    @torch._dynamo.config.patch(specialize_int=True)
-    def test_math_ceil_floor_invalid_conversion(self, name, protocol, value, error):
-        class FloatLike:
-            def __float__(self):
-                return value
-
-        class IndexLike:
-            def __index__(self):
-                return value
-
-        obj = FloatLike() if protocol == "float" else IndexLike()
-        fn = getattr(math, name)
-
-        def func(x):
-            try:
-                fn(obj)
-            except error as exc:
-                return x + 1, str(exc)
-            return x - 1, "no exception"
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x), func(x))
-
-    @parametrize("name", ("ceil", "floor"))
-    @parametrize("base", (object, str))
-    def test_math_ceil_floor_non_numeric(self, name, base):
-        class C(base):
-            pass
-
-        obj = C("2.5") if base is str else C()
-        fn = getattr(math, name)
-
-        def func(x):
-            try:
-                fn(obj)
-            except TypeError as exc:
-                return x + 1, str(exc)
-            return x - 1, "no exception"
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x), func(x))
-
-    @parametrize("name", ("ceil", "floor", "trunc"))
-    @parametrize("call", ("extra", "keyword", "both"))
-    def test_math_ceil_floor_trunc_invalid_arguments(self, name, call):
-        class C:
-            def __ceil__(self):
-                raise AssertionError("special method must not be called")
-
-            __floor__ = __trunc__ = __ceil__
-
-        fn = getattr(math, name)
-
-        def func(x):
-            try:
-                if call == "keyword":
-                    fn(x=C())
-                elif call == "both":
-                    fn(C(), 0, x=C())
-                else:
-                    fn(C(), 0)
-            except TypeError as exc:
-                return x + 1, str(exc)
-            return x - 1, "no exception"
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x), func(x))
-
-    def test_math_ceil_floor_trunc_unchanged(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def constant(x):
-            return x + math.ceil(2.3) + math.floor(-2.3) + math.trunc(-2.3)
-
-        x = torch.rand(10)
-        self.assertEqual(constant(x), x + 3 - 3 - 2)
-
-        @torch.compile(backend="eager", fullgraph=True, dynamic=True)
-        def symbolic(t):
-            return t.new_zeros(math.ceil(t.shape[0] / 2))
-
-        self.assertEqual(symbolic(torch.ones(7)).shape[0], 4)
-        self.assertEqual(symbolic(torch.ones(9)).shape[0], 5)
-
-    @parametrize("name", ("atan2", "copysign", "remainder"))
-    def test_math_two_doubles_custom_object(self, name):
-        class FloatLike:
-            def __float__(self):
-                return 2.5
-
-        class IndexLike:
-            def __index__(self):
-                return 3
-
-        class FloatSubclass(float):
-            pass
-
-        fn = getattr(math, name)
-        sub_arg = FloatSubclass(1.5)
-
-        def func(x):
-            sub = fn(sub_arg, 2.0)
-            return x + 1, fn(FloatLike(), 1.0), fn(1.0, IndexLike()), sub
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x), func(x))
-
-    @parametrize("name", ("atan2", "copysign", "remainder"))
-    def test_math_two_doubles_conversion_order(self, name):
-        class FloatLike:
-            def __float__(self):
-                self.converted = True
-                return 2.5
-
-        fn = getattr(math, name)
-
-        def func(x, obj):
-            try:
-                fn("not a number", obj)
-            except TypeError as exc:
-                return x + 1, str(exc)
-            return x - 1, "no exception"
-
-        x = torch.rand(10)
-        eager_obj, opt_obj = FloatLike(), FloatLike()
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x, opt_obj), func(x, eager_obj))
-        self.assertFalse(hasattr(eager_obj, "converted"))
-        self.assertFalse(hasattr(opt_obj, "converted"))
-
-    @parametrize("name", ("atan2", "copysign", "remainder"))
-    @parametrize("call", ("non_numeric", "one_arg", "three_args", "keyword"))
-    def test_math_two_doubles_invalid_arguments(self, name, call):
-        class Bad:
-            pass
-
-        class C:
-            def __float__(self):
-                raise AssertionError("__float__ must not be called")
-
-        fn = getattr(math, name)
-
-        def func(x):
-            try:
-                if call == "non_numeric":
-                    fn(Bad(), C())
-                elif call == "one_arg":
-                    fn(C())
-                elif call == "three_args":
-                    fn(C(), 1.0, 2.0)
-                else:
-                    fn(C(), y=1.0)
-            except TypeError as exc:
-                return x + 1, str(exc)
-            return x - 1, "no exception"
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x), func(x))
-
-    @parametrize("name", ("atan2", "copysign", "remainder"))
-    def test_math_two_doubles_symbolic(self, name):
-        class FloatLike:
-            def __init__(self, value):
-                self.value = value
-
-            def __float__(self):
-                return self.value / 2
-
-        fn = getattr(math, name)
-
-        def func(x):
-            return x + 1, fn(FloatLike(x.shape[0]), 2.0)
-
-        opt = torch.compile(func, backend="eager", fullgraph=True, dynamic=True)
-        for size in (7, 9, 11):
-            x = torch.rand(size)
-            self.assertEqual(opt(x), func(x))
-
-    def test_math_remainder_domain_error(self):
-        class FloatLike:
-            def __float__(self):
-                return 1.0
-
-        def func(x):
-            try:
-                math.remainder(FloatLike(), 0.0)
-            except ValueError as exc:
-                return x + 1, str(exc)
-            return x - 1, "no exception"
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x), func(x))
-
-    def test_math_radians(self):
-        def func(x, a):
-            return x + math.radians(a)
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        cfunc = torch._dynamo.optimize_assert(cnt)(func)
-
-        if cnt.frame_count != 0:
-            raise AssertionError(f"Expected frame_count 0, got {cnt.frame_count}")
-        x = torch.rand(10)
-        expected = func(x, 12)
-        output = cfunc(x, 12)
-        self.assertTrue(same(output, expected))
-        if cnt.frame_count != 1:
-            raise AssertionError(f"Expected frame_count 1, got {cnt.frame_count}")
-
-    @unittest.skipIf(
-        sys.version_info < (3, 12), "math.sumprod introduced in python 3.12"
-    )
-    def test_math_sumprod_non_constant(self):
-        class Seq:
-            def __init__(self, n):
-                self.i = 0
-                self.n = n
-
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                if self.i == self.n:
-                    raise StopIteration
-                self.i += 1
-                return self.i
-
-        class Num:
-            def __init__(self, v):
-                self.v = v
-
-            def __mul__(self, other):
-                return Num(self.v * other.v)
-
-            def __add__(self, other):
-                return Num(self.v + other.v)
-
-            def __radd__(self, other):
-                return Num(other + self.v)
-
-            def __eq__(self, other):
-                return isinstance(other, Num) and self.v == other.v
-
-        def func(x):
-            nums = [Num(1), Num(2)]
-            return (
-                x + 1,
-                math.sumprod(nums, nums),
-                math.sumprod((i for i in range(4)), [1, 2, 3, 4]),
-                math.sumprod(Seq(3), Seq(3)),
-            )
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x), func(x))
-
-    @unittest.skipIf(
-        sys.version_info < (3, 12), "math.sumprod introduced in python 3.12"
-    )
-    def test_math_sumprod_float_iterables(self):
-        # Plain float summation gives 0.0 here; CPython's sumprod gives 1.0.
-        vals = [1e20, 1.0, -1e20]
-
-        def func(x):
-            return (
-                x + 1,
-                math.sumprod((v for v in vals), [1.0, 1.0, 1.0]),
-                math.sumprod(iter(vals), (1, 1, 1)),
-                math.sumprod(map(float, vals), iter([1.0, 1.0, 1.0])),
-                math.sumprod([0.1] * 10, (v for v in [0.1] * 10)),
-            )
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        expected = func(x)
-        actual = opt(x)
-        self.assertEqual(actual[0], expected[0])
-        self.assertEqual(actual[1:], expected[1:], atol=0, rtol=0)
-
-    @unittest.skipIf(
-        sys.version_info < (3, 12), "math.sumprod introduced in python 3.12"
-    )
-    def test_math_sumprod_tensor_elements(self):
-        def func(x):
-            return math.sumprod([x.sum(), x.mean()], (v for v in [2.0, 3.0]))
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt = torch.compile(func, backend=cnt, fullgraph=True)
-        x = torch.rand(10)
-        self.assertEqual(opt(x), func(x))
-        self.assertEqual(cnt.frame_count, 1)
-
-    @unittest.skipIf(
-        sys.version_info < (3, 12), "math.sumprod introduced in python 3.12"
-    )
-    def test_math_sumprod_mixed_constant_and_tensor(self):
-        # Documented divergence, same as the sum polyfill in polyfills/builtins.py:
-        # a list with any non-constant element is accumulated plainly, so the
-        # float constants lose CPython's extended precision (eager gives 1.0 for
-        # them, compiled gives 0.0).
-        def func(x):
-            return math.sumprod([1e20, 1.0, -1e20, x.sum()], [1, 1, 1, 1])
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt = torch.compile(func, backend=cnt, fullgraph=True)
-        x = torch.rand(10)
-        self.assertEqual(func(x), x.sum() + 1.0)
-        self.assertEqual(opt(x), x.sum())
-        self.assertEqual(cnt.frame_count, 1)
-
-    @unittest.skipIf(
-        sys.version_info < (3, 12), "math.sumprod introduced in python 3.12"
-    )
-    @parametrize("call", ("uneven", "raising_mul", "keyword"))
-    def test_math_sumprod_errors(self, call):
-        class BadMul:
-            def __mul__(self, other):
-                raise RuntimeError("bad mul")
-
-        def func(x):
-            try:
-                if call == "uneven":
-                    math.sumprod((i for i in range(3)), [1, 2])
-                elif call == "raising_mul":
-                    math.sumprod([BadMul()], [1])
-                else:
-                    math.sumprod(p=(i for i in range(3)), q=[1, 2, 3])
-            except (ValueError, RuntimeError, TypeError) as exc:
-                return x + 1, type(exc), str(exc)
-            return x - 1, None, "no exception"
-
-        x = torch.rand(10)
-        opt = torch.compile(func, backend="eager", fullgraph=True)
-        self.assertEqual(opt(x), func(x))
-
-    @unittest.skipIf(sys.version_info < (3, 13), "math.fma introduced in python 3.13")
-    def test_math_fma(self):
-        def fma_func(a, b, c):
-            return math.fma(a, b, c)
-
-        # Test with scalar constants (constant folding path)
-        cnt = torch._dynamo.testing.CompileCounter()
-        cfma_scalars = torch._dynamo.optimize_assert(cnt)(fma_func)
-
-        if cnt.frame_count != 0:
-            raise AssertionError(f"Expected frame_count 0, got {cnt.frame_count}")
-        expected = fma_func(2.0, 3.0, 4.0)
-        output = cfma_scalars(2.0, 3.0, 4.0)
-        self.assertEqual(output, expected)
-        if cnt.frame_count != 0:
-            raise AssertionError(f"Expected frame_count 0, got {cnt.frame_count}")
-
-        # Test with tensors (Inductor path)
-        cnt2 = torch._dynamo.testing.CompileCounter()
-        cfma_tensors = torch._dynamo.optimize_assert(cnt2)(fma_func)
-
-        if cnt2.frame_count != 0:
-            raise AssertionError(f"Expected frame_count 0, got {cnt2.frame_count}")
-        x = torch.tensor(2.0)
-        y = torch.tensor(3.0)
-        z = torch.tensor(4.0)
-        expected_tensors = x * y + z
-        output_tensors = cfma_tensors(x, y, z)
-        torch.testing.assert_close(output_tensors, expected_tensors)
-        if cnt2.frame_count != 1:
-            raise AssertionError(f"Expected frame_count 1, got {cnt2.frame_count}")
-
-    @parametrize(
-        "name",
-        (
-            "acos",
-            "acosh",
-            "asin",
-            "asinh",
-            "atan",
-            "atanh",
-            "cos",
-            "cosh",
-            "exp",
-            "isclose",
-            "isfinite",
-            "isinf",
-            "isnan",
-            "log",
-            "log10",
-            "phase",
-            "polar",
-            "rect",
-            "sin",
-            "sinh",
-            "sqrt",
-            "tan",
-            "tanh",
-        ),
-        name_fn=lambda name: name,
-    )
-    def test_cmath_constant_fold(self, name):
-        args = {
-            "acos": (0.3 + 0.4j,),
-            "acosh": (0.3 + 0.4j,),
-            "asin": (0.3 + 0.4j,),
-            "asinh": (0.3 + 0.4j,),
-            "atan": (0.3 + 0.4j,),
-            "atanh": (0.3 + 0.4j,),
-            "cos": (0.3 + 0.4j,),
-            "cosh": (0.3 + 0.4j,),
-            "exp": (0.3 + 0.4j,),
-            "isclose": (0.3 + 0.4j, 0.3 + 0.4j),
-            "isfinite": (0.3 + 0.4j,),
-            "isinf": (0.3 + 0.4j,),
-            "isnan": (0.3 + 0.4j,),
-            "log": (0.3 + 0.4j,),
-            "log10": (0.3 + 0.4j,),
-            "phase": (0.3 + 0.4j,),
-            "polar": (0.3 + 0.4j,),
-            "rect": (1.0, 0.5),
-            "sin": (0.3 + 0.4j,),
-            "sinh": (0.3 + 0.4j,),
-            "sqrt": (0.3 + 0.4j,),
-            "tan": (0.3 + 0.4j,),
-            "tanh": (0.3 + 0.4j,),
-        }[name]
-        fn = getattr(cmath, name)
-
-        def call():
-            return fn(*args)
-
-        torch._dynamo.reset()
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_call = torch._dynamo.optimize_assert(cnt)(call)
-        expected = fn(*args)
-        actual = opt_call()
-        self.assertEqual(actual, expected)
-        self.assertEqual(cnt.frame_count, 0)
+        def fn(x):
+            match Len3([1, 2]):
+                case [_, _, _]:
+                    return x + 3
+                case _:
+                    return x - 1
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     @make_test
     def test_numpy_meshgrid(x, y):
@@ -4144,16 +3125,6 @@ partial_fn = functools.partial(fn, scale=2)
         return x - x
 
     @make_test
-    def test_partials_torch_op_kwarg(x):
-        par_mul = functools.partial(torch.mul, other=torch.ones(10, 10))
-        return par_mul(x)
-
-    @make_test
-    def test_partials_torch_op_arg(x):
-        par_mul = functools.partial(torch.mul, torch.ones(10, 10))
-        return par_mul(x)
-
-    @make_test
     def test_partials_udf_arg(x):
         par_mul = functools.partial(udf_mul, torch.ones(10, 10))
         return par_mul(x)
@@ -4250,7 +3221,7 @@ partial_fn = functools.partial(fn, scale=2)
             "__ge__",
             "__le__",
             "__gt__",
-            "__dict__",
+            # __dict__ graph breaks: test_functools_partial_nested_vars_not_flattened
             "__getattribute__",
             "__setattr__",
             "__doc__",
@@ -4316,123 +3287,6 @@ partial_fn = functools.partial(fn, scale=2)
         counter = torch._dynamo.testing.CompileCounter()
         opt_fn = torch.compile(fullgraph=True, backend=counter)(fn)
         self.assertEqual(opt_fn(t), fn(t))
-
-    def test_filter(self):
-        def fn(inputs):
-            out = inputs[0]
-            for inp in filter(lambda x: (x.requires_grad), inputs):
-                out = out * inp
-            return out
-
-        input1 = torch.arange(2, dtype=torch.bfloat16)
-        input2 = torch.arange(2, dtype=torch.bfloat16).requires_grad_(True)
-        inputs = [input1, input2]
-
-        opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-        self.assertEqual(opt_fn(inputs), fn(inputs))
-
-    def test_filter_fallback(self):
-        def fn(inputs):
-            out = inputs[0]
-            for inp in filter(lambda x: x[0] == 1, inputs):
-                out = out * inp
-            return out
-
-        input1 = torch.ones(2, dtype=torch.bfloat16)
-        input2 = torch.arange(2, dtype=torch.bfloat16)
-        inputs = [input1, input2]
-
-        opt_fn = torch.compile(backend="eager")(fn)
-        self.assertEqual(opt_fn(inputs), fn(inputs))
-
-        torch._dynamo.reset()
-
-        with self.assertRaises(torch._dynamo.exc.Unsupported):
-            opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-            opt_fn(inputs)
-
-    def test_filter_infinite_iterator(self):
-        def fn(x):
-            x = x + 1
-            return (
-                x,
-                list(zip(range(3), filter(lambda y: y < 10, itertools.count()))),
-                list(zip(range(10, 12), filter(lambda y: y > 10, itertools.count()))),
-            )
-
-        inputs = torch.ones(1)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertTupleEqual(opt_fn(inputs), fn(inputs))
-
-    def test_filter_reconstruct(self):
-        def fn(a):
-            return filter(lambda x: x[0] + x[1] < 10, zip([1, 2, 3], [1, 2, 3])), a + 1
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        m = opt_fn(torch.ones(3, 3))[0]
-        n = fn(torch.ones(3, 3))[0]
-        self.assertIsInstance(m, filter)
-        self.assertEqual(list(m), list(n))
-
-    def test_filter_graph_break_reconstruct(self):
-        def fn(x, y):
-            if x.sum() > 0:
-                return x + y
-            return x * y
-
-        backend = EagerAndRecordGraphs()
-        cnts = CompileCounterWithBackend(backend)
-        opt_fn = torch.compile(fn, backend=cnts)
-        a = torch.zeros(3)
-        b = torch.ones(3)
-        self.assertEqual(opt_fn(a, b), fn(a, b))
-
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(
-                normalize_gm(backend.graphs[0].print_readable(print_output=False)),
-                """\
-class GraphModule(torch.nn.Module):
-    def forward(self, L_x_: "f32[3]"):
-        l_x_ = L_x_
-
-        sum_1: "f32[]" = l_x_.sum();  l_x_ = None
-        gt: "b8[]" = sum_1 > 0;  sum_1 = None
-        return (gt,)
-""",
-            )
-        else:
-            self.assertExpectedInline(
-                normalize_gm(backend.graphs[0].print_readable(print_output=False)),
-                """\
-class GraphModule(torch.nn.Module):
-    def forward(self, L_x_: "f32[s77]", s77: "Sym(s77)"):
-        l_x_ = L_x_
-
-        sum_1: "f32[]" = l_x_.sum();  l_x_ = None
-        gt: "b8[]" = sum_1 > 0;  sum_1 = None
-        return (gt,)
-""",
-            )
-
-    def test_filter_with_graph_break(self):
-        def f(a):
-            a += 1
-
-            def g(x):
-                nonlocal a
-                a += 1
-                return x > 0
-
-            m = filter(g, [1, 2, 3, 4, 5])
-            a += next(m)  # won't graph break
-            torch._dynamo.graph_break()
-            a += next(m)  # will graph break
-            return a
-
-        cnts = torch._dynamo.testing.CompileCounter()
-        opt_f = torch.compile(f, backend=cnts)
-        self.assertEqual(f(torch.ones(3, 3)), opt_f(torch.ones(3, 3)))
-        self.assertEqual(cnts.frame_count, 3)
 
     @make_test
     def test_getattr(x):
@@ -4594,14 +3448,6 @@ class GraphModule(torch.nn.Module):
         opt_fn = torch.compile(fullgraph=True, backend="eager", dynamic=True)(fn)
         self.assertEqual(opt_fn(0), fn(0))
         self.assertEqual(opt_fn(1), fn(1))
-
-    def test_pow_int(self):
-        def fn(a, b):
-            return torch.pow(a, b)
-
-        x = torch.ones(2, 2)
-        opt_fn = torch.compile(fullgraph=True, backend="eager", dynamic=True)(fn)
-        self.assertEqual(opt_fn(x, 2), fn(x, 2))
 
     def test_tensor_size_indexed_by_symint(self):
         def fn(x, y):
@@ -4919,25 +3765,6 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(foo(), foo())
         self.assertEqual(foo(), foo())
 
-    def test_partial_across_graph_break_uninvoked(self):
-        from functools import partial
-
-        def bar(x, **kwargs):
-            return x + x
-
-        @torch.compile(backend="eager", dynamic=True)
-        def foo(x, i):
-            def inner():
-                print("this is a graph_break")
-                return op(x)
-
-            op = partial(bar, dim=10)
-            x = inner()
-            op = partial(bar, other=10)
-            return inner() + x
-
-        foo(torch.rand(1), 10)
-
     def test_no_recompile_inner_function(self):
         def forward(inp):
             def g(y):
@@ -4971,6 +3798,36 @@ class GraphModule(torch.nn.Module):
         _ = opt_fn(input)
         # Should not have recompiled
         self.assertEqual(cnts.frame_count, 1)
+
+    @parametrize("use_hasattr", [False, True])
+    @torch._dynamo.config.patch(allow_empty_graphs=True)
+    def test_skipped_function_missing_attribute_recompile_hint(self, use_hasattr):
+        @torch._dynamo.disable
+        def helper():
+            return 1
+
+        def fn():
+            if use_hasattr:
+                return hasattr(helper, "setting")
+            try:
+                return helper.setting
+            except AttributeError:
+                return False
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        self.assertEqual(compiled(), False)
+        helper.setting = True
+        self.assertEqual(compiled(), True)
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not hasattr(", failures[0])
+        self.assertIn(
+            f"attribute 'setting' on function {helper.__qualname__!r}", failures[0]
+        )
+        self.assertIn("assumes this attribute remains absent", failures[0])
 
     def test_complex_closure(self):
         @torch.compile(backend="eager")
@@ -5237,7 +4094,7 @@ class GraphModule(torch.nn.Module):
             try:
                 return ("ok", call()), x + 1
             except Exception as e:
-                return ("raise", type(e).__name__, str(e)), x + 1
+                return ("raise", type(e).__name__), x + 1
 
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(torch.ones(2)), fn(torch.ones(2)), msg=name)
@@ -5283,8 +4140,8 @@ class GraphModule(torch.nn.Module):
 
     @parametrize("offset", (1, -5))
     def test_operator_length_hint_symbolic(self, offset):
-        # A symbolic hint and a symbolic default are both specialized, so the
-        # type and range checks run at trace time instead of at runtime.
+        # A symbolic hint stays symbolic with its sign guarded; a symbolic
+        # default is specialized.
         def fn(x):
             try:
                 hint = operator.length_hint(WithLengthHint(x.shape[0] + offset))
@@ -5296,27 +4153,50 @@ class GraphModule(torch.nn.Module):
         opt_fn = torch.compile(fn, backend="eager", dynamic=True, fullgraph=True)
         self.assertEqual(opt_fn(torch.ones(3)), fn(torch.ones(3)))
 
+    def test_list_extend_symbolic_length_hint_no_recompile(self):
+        class SizedHint:
+            def __init__(self, t):
+                self.t = t
+
+            def __iter__(self):
+                return iter([1, 2])
+
+            def __length_hint__(self):
+                return self.t.shape[0]
+
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt, dynamic=True, fullgraph=True)
+        def fn(t):
+            out = [0]
+            out.extend(SizedHint(t))
+            return t.sum() + len(out)
+
+        for n in (3, 4, 5, 6):
+            self.assertEqual(fn(torch.ones(n)), n + 3)
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_operator_length_hint_non_constant(self):
         # id() of an object created while tracing is a compile-time-only int
-        # that is not a python constant, so neither the hint nor the default
-        # (which PyObject_LengthHint converts to an ssize_t up front) can be
-        # validated here; the default is converted even when it is unused.
+        # that is not a python constant. A non-constant hint is returned
+        # unchecked, but the default (which PyObject_LengthHint converts to an
+        # ssize_t up front, even when unused) cannot be converted here.
         def hint_fn(x):
-            return operator.length_hint(WithLengthHint(id([1, 2]))), x + 1
+            hint = operator.length_hint(WithLengthHint(id([1, 2])))
+            return isinstance(hint, int), x + 1
 
         def default_fn(x):
             return operator.length_hint(NoHint(), id([1, 2])), x + 1
 
-        for fn, gb_type in (
-            (hint_fn, "length_hint with a non-constant result"),
-            (default_fn, "length_hint with a non-constant default"),
+        x = torch.ones(3)
+        opt_fn = torch.compile(hint_fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), hint_fn(x))
+
+        opt_fn = torch.compile(default_fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(
+            Unsupported, "length_hint with a non-constant default"
         ):
-            with self.subTest(gb_type=gb_type):
-                opt_fn = torch.compile(
-                    fn, backend="eager", dynamic=True, fullgraph=True
-                )
-                with self.assertRaisesRegex(Unsupported, gb_type):
-                    opt_fn(torch.ones(3))
+            opt_fn(x)
 
     def test_operator_concat(self):
         for seq_type in (list, tuple):
@@ -5432,55 +4312,6 @@ class GraphModule(torch.nn.Module):
                 y = torch.randn(3, 4)
                 self.assertEqual(opt_fn(x, y), fn(x, y))
 
-    def gen_random_range_args(self):
-        args_count = random.randint(1, 3)
-        args = [random.randint(-10, 10) for _ in range(args_count)]
-        if args_count == 3 and args[2] == 0:
-            args[2] = 1
-        return args
-
-    def test_list_iterator_graph_break(self):
-        @torch.compile(backend="eager")
-        def fn(x):
-            it = [1, 3, 5].__iter__()
-            y = x + next(it)
-            torch._dynamo.graph_break()
-            return y + next(it) + next(it)
-
-        x = torch.tensor([1.0])
-        y = fn(x)
-        self.assertEqual(y, x + 1 + 3 + 5)
-
-    def test_range_iterator_graph_break(self):
-        @torch.compile(backend="eager")
-        def fn(x):
-            it = range(1, 7, 2).__iter__()
-            y = x + next(it)
-            torch._dynamo.graph_break()
-            return y + next(it) + next(it)
-
-        x = torch.tensor([1.0])
-        y = fn(x)
-        self.assertEqual(y, x + 1 + 3 + 5)
-
-    def test_range_iterator_graph_break_2(self):
-        @torch.compiler.disable
-        def g(y, it):
-            return y + next(it) + next(it)
-
-        @torch.compile(backend="eager")
-        def fn(x):
-            it = range(1, 10, 2).__iter__()
-            y = x + next(it)
-            z = g(y, it)
-            k = next(it)
-            assert k == 7  # noqa: S101
-            return z + k
-
-        x = torch.tensor([1.0])
-        z = fn(x)
-        self.assertEqual(z, x + 1 + 3 + 5 + 7)
-
     def test_disallow_instantiation_type_call(self):
         # C types with Py_TPFLAGS_DISALLOW_INSTANTIATION (NULL tp_new) raise a
         # catchable TypeError when called, matching CPython's type_call.
@@ -5502,188 +4333,6 @@ class GraphModule(torch.nn.Module):
                 "cannot create 'list_iterator' instances",
             ],
         )
-
-    @make_test
-    def test_range_iterator(a, b):
-        it = range(5).__iter__()
-        if isinstance(it, range_iterator):
-            return a + b
-        return a - b
-
-    @make_test
-    def test_range_iterator_2(a, b):
-        # should pass once we stop having three different paths on call_iter
-        it = iter(range(5))
-        if isinstance(it, range_iterator):
-            return a + b
-        return a - b
-
-    def test_range_length(self):
-        def test(*args, expected=None):
-            r = range(*args)
-            range_variable = RangeVariable([ConstantVariable.create(v) for v in args])
-
-            self.assertEqual(len(r), range_variable.range_length())
-
-            if expected is not None:
-                self.assertEqual(len(r), expected)
-
-        test(1, 1, 1, expected=0)
-        test(1, 0, expected=0)
-        test(-10, expected=0)
-
-        test(4, expected=4)
-        test(10, expected=10)
-
-        # step >1
-        test(1, 10, 2, expected=5)
-
-        # negative step
-        test(10, 1, -1, expected=9)
-        test(10, 1, -3)
-
-        # Fuzz testing
-        for _ in range(100):
-            args = self.gen_random_range_args()
-            print("testing :", args)
-            test(*args)
-
-    def test_indexed_range(self):
-        def test(range, index, expected=None):
-            range_variable = RangeVariable(
-                [
-                    ConstantVariable.create(v)
-                    for v in [range.start, range.stop, range.step]
-                ]
-            )
-
-            self.assertEqual(
-                range[index],
-                range_variable.apply_index(None, index).as_python_constant(),
-            )
-
-            if expected is not None:
-                self.assertEqual(range[index], expected)
-
-        test(range(10), 1, expected=1)
-        test(range(10, 20, 2), 1, expected=12)
-
-        # Fuzz testing
-        for _ in range(100):
-            range_args = self.gen_random_range_args()
-            r = range(*range_args)
-
-            if len(r) == 0:
-                continue
-
-            index = random.randint(0, len(r) - 1)
-
-            print("testing:", r, index)
-            test(r, index)
-
-    def test_sliced_range(self):
-        def test(range, slice, expected=None):
-            range_variable = RangeVariable(
-                [
-                    ConstantVariable.create(v)
-                    for v in [range.start, range.stop, range.step]
-                ]
-            )
-
-            self.assertEqual(
-                range[slice],
-                range_variable.apply_slice(slice).as_python_constant(),
-            )
-
-            if expected is not None:
-                self.assertEqual(
-                    range[slice],
-                    expected,
-                )
-
-        test(range(10), slice(1, 10, 2), expected=range(1, 10, 2))
-        test(range(10), slice(None, 10, None), expected=range(10))
-        test(range(10), slice(-1, 7, None), expected=range(9, 7))
-        test(range(10), slice(-1, 7, 2), expected=range(9, 7, 2))
-        test(range(1, 10, 2), slice(3, 7, 2), expected=range(7, 11, 4))
-        test(range(1, 10, 2), slice(-3, 7, 2), expected=range(5, 11, 4))
-        test(range(-1, -5, -3), slice(5, None, -3), expected=range(-4, 2, 9))
-
-        def rand_slice():
-            def flip_coin():
-                # 1 out of 10
-                return random.randint(1, 10) == 5
-
-            def r_item(allow_zero=True):
-                i = random.randint(-10, 10)
-                if not allow_zero and i == 0:
-                    i = 1
-                if flip_coin():
-                    i = None
-                return i
-
-            arg_count = random.randint(1, 3)
-
-            if arg_count == 1:
-                return slice(r_item())
-            elif arg_count == 2:
-                return slice(r_item(), r_item())
-            else:
-                return slice(r_item(), r_item(), r_item(False))
-
-        # Fuzz testing
-        for _ in range(100):
-            range_args = self.gen_random_range_args()
-            r = range(*range_args)
-            # generate random slice
-            s = rand_slice()
-
-            print("testing:", r, s)
-            test(r, s)
-
-    def test_range_with_slice_index(self):
-        def fn(x):
-            acc = 1
-            for k in range(2)[1::2]:
-                acc *= acc * k
-            return x * acc
-
-        opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-        x = torch.ones(1)
-        self.assertEqual(opt_fn(x), fn(x))
-
-    @parametrize("check", ["is_none", "is_ellipsis", "not_tuple", "bool_list"])
-    def test_dynamic_slice_check_no_recompile(self, check):
-        def fn(x, y):
-            s = slice(y.shape[0], None)
-            if check == "is_none" and s is None:
-                return x
-            if check == "is_ellipsis" and s is Ellipsis:
-                return x
-            if check == "not_tuple" and not (slice(None), s):
-                return x
-            if check == "bool_list" and not bool([slice(None), s]):
-                return x
-            return x[:, s]
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, dynamic=True, fullgraph=True)
-
-        x = torch.randn(2, 32)
-        for n in (5, 7, 9):
-            y = torch.zeros(n)
-            self.assertEqual(opt_fn(x, y), fn(x, y))
-        self.assertEqual(cnt.frame_count, 1)
-
-    def test_range_with_index(self):
-        def fn(x):
-            acc = 1
-            acc *= acc * range(10, 20, 2)[2]
-            return x * acc
-
-        opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-        x = torch.ones(1)
-        self.assertEqual(opt_fn(x), fn(x))
 
     def test_rand_inlined(self):
         @torch.compile(backend="eager", dynamic=True)
@@ -5757,15 +4406,6 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(
             fn(arr, np.s_[..., 1], np.array([3, 3])), np.array([[1, 3], [2, 3]])
         )
-
-    def test_round(self):
-        def fn(t):
-            return t + round(1.00002000011, 7)
-
-        t = torch.randn(2)
-        e = fn(t)
-        g = torch.compile(fn, backend="eager", fullgraph=True)(t)
-        self.assertEqual(e, g)
 
     @unittest.skipIf(sys.platform == "darwin", "No mkldnn on MacOS")
     def test_quantize_per_tensor(self):
@@ -5925,10 +4565,6 @@ class GraphModule(torch.nn.Module):
         return l1, l2
 
     @make_test
-    def test_enumerate(a, b):
-        return list(enumerate([a, b], start=1)), a + 1
-
-    @make_test
     def test_map_enumerate(a, b):
         return list(enumerate(map(lambda x: x + 1, [a, b]), start=1)), a + 1
 
@@ -5976,38 +4612,6 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(v, v2)
         self.assertEqual(opt_fn(v), opt_self_fn(v2))
 
-    def test_enumerate_custom(self):
-        class MyClass:
-            def __iter__(self):
-                self.a = 1
-                return self
-
-            def __next__(self):
-                if self.a > 3:
-                    raise StopIteration
-                self.a += 1
-                return self.a
-
-        def fn(x):
-            for i, it in enumerate(MyClass()):
-                x += i + it
-            return x
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(torch.ones(3, 3)), opt_fn(torch.ones(3, 3)))
-
-    @unittest.skip("https://github.com/pytorch/pytorch/pull/146527 exposed a bug")
-    def test_enumerate_reconstruct(self):
-        def fn(a, b):
-            return enumerate([a, b], start=1)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        inps = (torch.randn(3, 3), torch.randn(3, 3))
-        it1 = fn(*inps)
-        it2 = opt_fn(*inps)
-        self.assertIsInstance(it2, enumerate)
-        self.assertEqual(list(it1), list(it2))
-
     def test_returning_recursive_func(self):
         @torch.compile(backend="eager", fullgraph=True)
         def run(x):
@@ -6020,334 +4624,11 @@ class GraphModule(torch.nn.Module):
         self.assertTrue(same(res, torch.ones(1)))
         self.assertTrue(f is f())
 
-    def test_functools_partial_binding(self):
-        class Foo:
-            def __init__(self, x):
-                self.x = x
-
-            @functools.lru_cache  # noqa: B019
-            def incr(self, val):
-                self.x += val
-
-        def fn(x):
-            f = Foo(4)
-            f.incr(3)
-            return x + f.x
-
-        x = torch.randn(2)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_wrapper_user_function_hasattr(self):
-        # WrapperUserFunctionVariable (e.g. lru_cache-wrapped fn) passed to a
-        # decorator that calls functools.wraps at tracing time should not graph
-        # break on hasattr(fn, '__dict__').
-        @functools.lru_cache
-        def cached_fn(x):
-            return x * 2
-
-        def retry(func):
-            @functools.wraps(func)
-            def wrapper(*args, **kwargs):
-                return func(*args, **kwargs)
-
-            return wrapper
-
-        def fn(x):
-            return retry(cached_fn)(x)
-
-        x = torch.tensor(2.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_wraps_on_lru_cache_preserves_name(self):
-        # functools.wraps copies __name__ and __qualname__ from the wrapped fn;
-        # when applied to an lru_cache-wrapped function at trace time,
-        # WrapperUserFunctionVariable must expose those attributes.
-        @functools.lru_cache
-        def my_op(x):
-            """my docstring"""
-            return x + 1
-
-        def apply_wraps(func):
-            @functools.wraps(func)
-            def inner(*args, **kwargs):
-                return func(*args, **kwargs)
-
-            return inner
-
-        def fn(x):
-            wrapped = apply_wraps(my_op)
-            if wrapped.__name__ != "my_op":
-                raise AssertionError(f"Expected 'my_op', got {wrapped.__name__!r}")
-            if wrapped.__qualname__ != my_op.__qualname__:
-                raise AssertionError(
-                    f"Expected {my_op.__qualname__!r}, got {wrapped.__qualname__!r}"
-                )
-            if wrapped.__doc__ != "my docstring":
-                raise AssertionError(
-                    f"Expected 'my docstring', got {wrapped.__doc__!r}"
-                )
-            return wrapped(x)
-
-        x = torch.tensor(1.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_wraps_on_lru_cache_copies_annotations(self):
-        # functools.wraps should copy __annotations__ from an lru_cache-wrapped fn.
-        @functools.lru_cache
-        def annotated_fn(x: torch.Tensor) -> torch.Tensor:
-            return x * 3
-
-        def decorator(func):
-            @functools.wraps(func)
-            def inner(*args, **kwargs):
-                return func(*args, **kwargs)
-
-            return inner
-
-        def fn(x):
-            return decorator(annotated_fn)(x)
-
-        x = torch.tensor(2.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_wraps_on_nested_fn(self):
-        # functools.wraps applied to a locally defined (NestedUserFunctionVariable)
-        # function should also work without graph breaks.
-        def fn(x):
-            def inner_op(t):
-                """inner doc"""
-                return t * 2
-
-            @functools.wraps(inner_op)
-            def wrapper(*args, **kwargs):
-                return inner_op(*args, **kwargs)
-
-            if wrapper.__name__ != "inner_op":
-                raise AssertionError(f"Expected 'inner_op', got {wrapper.__name__!r}")
-            if wrapper.__doc__ != "inner doc":
-                raise AssertionError(f"Expected 'inner doc', got {wrapper.__doc__!r}")
-            return wrapper(x)
-
-        x = torch.tensor(3.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_wrapper_user_method_not_a_wrapper_user_function(self):
-        """WrapperUserMethodVariable must not subclass WrapperUserFunctionVariable.
-
-        In CPython, MethodType is not a subclass of FunctionType; the VTs
-        should mirror that.
-        """
-        import types
-
-        from torch._dynamo.variables.functions import (
-            BaseUserFunctionVariable,
-            WrapperUserFunctionVariable,
-            WrapperUserMethodVariable,
-        )
-
-        self.assertFalse(
-            issubclass(WrapperUserMethodVariable, WrapperUserFunctionVariable)
-        )
-        self.assertTrue(
-            issubclass(WrapperUserFunctionVariable, BaseUserFunctionVariable)
-        )
-        self.assertTrue(issubclass(WrapperUserMethodVariable, BaseUserFunctionVariable))
-        self.assertIs(WrapperUserMethodVariable._cpython_type, types.MethodType)
-        self.assertIs(WrapperUserFunctionVariable._cpython_type, types.FunctionType)
-
-    def test_wrapper_user_method_torchdynamo_inline(self):
-        # Dynamo traces the _torchdynamo_inline target instead of meth, so the
-        # targets return different values to prove that path was taken.
-        def mod_inline(self, x):
-            return x + 1
-
-        def plain_inline(self, x):
-            return x + 2
-
-        class Mod(torch.nn.Module):
-            def meth(self, x):
-                return x + 100
-
-        class Plain:
-            def meth(self, x):
-                return x + 200
-
-        Mod.meth._torchdynamo_inline = mod_inline
-        Plain.meth._torchdynamo_inline = plain_inline
-
-        def fn(mod, plain, x):
-            return mod.meth(x) + plain.meth(x)
-
-        x = torch.randn(2, 2)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(Mod(), Plain(), x), (x + 1) + (x + 2))
-
-    def test_wraps_stacked_on_lru_cache(self):
-        # Stacking two functools.wraps layers over an lru_cache-wrapped fn.
-        @functools.lru_cache
-        def base_fn(x):
-            return x - 1
-
-        def outer_decorator(func):
-            @functools.wraps(func)
-            def middle(*args, **kwargs):
-                return func(*args, **kwargs)
-
-            return middle
-
-        def inner_decorator(func):
-            @functools.wraps(func)
-            def innermost(*args, **kwargs):
-                return func(*args, **kwargs)
-
-            return innermost
-
-        def fn(x):
-            return inner_decorator(outer_decorator(base_fn))(x)
-
-        x = torch.tensor(5.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_builtin_dunder_attr_access(self):
-        # Introspection attributes on a builtin (BuiltinVariable) must resolve to
-        # real constants during tracing, and missing ones must raise
-        # AttributeError, mirroring CPython getattr semantics.
-        def fn(x):
-            if max.__name__ != "max":
-                raise AssertionError(max.__name__)
-            if max.__module__ != "builtins":
-                raise AssertionError(max.__module__)
-            if not max.__doc__.startswith("max("):
-                raise AssertionError(max.__doc__)
-            try:
-                max.__annotations__
-                missing = False
-            except AttributeError:
-                missing = True
-            if not missing:
-                raise AssertionError("expected AttributeError for max.__annotations__")
-            return x + 1
-
-        x = torch.tensor(1.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_type_dunder_attr_access(self):
-        # A builtin type exposes constant introspection attributes (including
-        # __type_params__ as an empty tuple) that must resolve during tracing.
-        def fn(x):
-            if type.__name__ != "type":
-                raise AssertionError(type.__name__)
-            if not type.__doc__.startswith("type("):
-                raise AssertionError(type.__doc__)
-            if sys.version_info >= (3, 12):
-                if type.__type_params__ != ():
-                    raise AssertionError(type.__type_params__)
-            return x + 1
-
-        x = torch.tensor(1.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_update_wrapper_from_builtin(self):
-        # functools.update_wrapper copying WRAPPER_ASSIGNMENTS from a builtin
-        # onto a locally defined wrapper: __name__/__doc__ come from the builtin,
-        # __annotations__ stays {} because the builtin lacks that attribute.
-        def fn(x):
-            def wrapper():
-                pass
-
-            functools.update_wrapper(wrapper, max)
-            if wrapper.__name__ != "max":
-                raise AssertionError(wrapper.__name__)
-            if not wrapper.__doc__.startswith("max("):
-                raise AssertionError(wrapper.__doc__)
-            if wrapper.__annotations__ != {}:
-                raise AssertionError(wrapper.__annotations__)
-            return x + 1
-
-        x = torch.tensor(1.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_wraps_decorator_from_builtin(self):
-        # functools.wraps (which calls update_wrapper) applied with a builtin as
-        # the wrapped object.
-        def fn(x):
-            @functools.wraps(max)
-            def wrapper():
-                pass
-
-            if wrapper.__name__ != "max":
-                raise AssertionError(wrapper.__name__)
-            if not wrapper.__doc__.startswith("max("):
-                raise AssertionError(wrapper.__doc__)
-            return x + 1
-
-        x = torch.tensor(1.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_lru_cache_dunder_name_access(self):
-        # Accessing __name__ on an lru_cache-wrapped function during tracing
-        # should return the original function's name as a constant.
-        @functools.lru_cache
-        def compute(x):
-            return x + 10
-
-        def fn(x):
-            name = compute.__name__
-            if name != "compute":
-                raise AssertionError(f"Expected 'compute', got {name!r}")
-            return compute(x)
-
-        x = torch.tensor(1.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_lru_cache_dunder_doc_access(self):
-        # Accessing __doc__ on an lru_cache-wrapped function during tracing.
-        @functools.lru_cache
-        def documented_fn(x):
-            """returns x squared"""
-            return x**2
-
-        def fn(x):
-            doc = documented_fn.__doc__
-            if doc != "returns x squared":
-                raise AssertionError(f"Expected 'returns x squared', got {doc!r}")
-            return documented_fn(x)
-
-        x = torch.tensor(3.0)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
-    def test_functools_cache_guard(self):
-        class Foo:
-            @functools.lru_cache  # noqa: B019
-            def run(self, val, c=1.0):
-                return val * c * 2
-
-        f = Foo()
-
-        def fn(x):
-            return f.run(x)
-
-        x = torch.randn(2)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn(x), opt_fn(x))
-
     def test_torch_get_device_module(self):
         def f1():
             mod1 = torch.get_device_module()
             mod2 = torch.get_device_module("cpu")
-            mod3 = torch.get_device_module(torch.device(device_type))
+            mod3 = torch.get_device_module(torch.device("cpu"))
             return mod1, mod2, mod3
 
         self.assertEqual(f1(), torch.compile(f1, backend="eager", fullgraph=True)())
@@ -6372,40 +4653,6 @@ class GraphModule(torch.nn.Module):
 
         with self.assertRaises(Unsupported):
             f4()
-
-        # test for changing torch.get_device_module() (super rare case due to lru_cache)
-        @torch.compile(backend="eager", fullgraph=True)
-        def f5():
-            return torch.get_device_module()
-
-        f5()
-        new_device = (
-            "cpu"
-            if torch._C._get_accelerator() == torch.device(device_type)
-            else device_type
-        )
-
-        old_get_device_module = torch.get_device_module
-
-        def new_get_device_module(device=None):
-            if device:
-                return old_get_device_module(device)
-            return getattr(torch, new_device)
-
-        # NOTE: torch.get_device_module.__wrapped__ is guarded on, but not
-        # torch.get_device_module
-        with patch("torch.get_device_module", new_get_device_module):
-            print(torch.get_device_module())
-            self.assertEqual(f5(), getattr(torch, new_device))
-
-        # synchronize causes a graph break, so no fullgraph=True
-        @torch.compile(backend="eager")
-        def f6():
-            mod = torch.get_device_module()
-            mod.synchronize()
-            return mod
-
-        f6()
 
     def test_torch_source(self):
         global torch
@@ -6481,1024 +4728,6 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(calls, ["member"])
         self.assertEqual(compile_count, 1)
 
-    def test_property_descriptor_on_instance(self):
-        class Foo:
-            def __init__(self, x):
-                self._x = x
-
-            @property
-            def x(self):
-                return self._x + 1
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(obj):
-            return obj.x
-
-        self.assertEqual(fn(Foo(torch.tensor(5))), torch.tensor(6))
-
-    def test_property_descriptor_on_class(self):
-        class Foo:
-            @property
-            def x(self):
-                return 42
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn():
-            return isinstance(Foo.x, property)
-
-        self.assertTrue(fn())
-
-    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
-    def test_dynamic_class_attribute_raw_descriptor(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(x):
-            class C:
-                def foo(self):
-                    return 1
-
-                foo.__isabstractmethod__ = True
-                foo = types.DynamicClassAttribute(foo)
-
-            descriptor = C.__dict__["foo"]
-            return descriptor.__isabstractmethod__, x + 1
-
-        is_abstract, out = fn(torch.tensor(1))
-        self.assertTrue(is_abstract)
-        self.assertEqual(out, torch.tensor(2))
-
-    def test_tuplegetter_on_instance(self):
-        from collections import namedtuple
-
-        Point = namedtuple("Point", ["x", "y"])
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(p):
-            return p.x + p.y
-
-        p = Point(torch.tensor(3), torch.tensor(4))
-        self.assertEqual(fn(p), torch.tensor(7))
-
-    def test_tuplegetter_doc_on_class(self):
-        from collections import namedtuple
-
-        Point = namedtuple("Point", ["x", "y"])
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn():
-            return Point.x.__doc__
-
-        self.assertIn("Alias", fn())
-
-    def test_getset_descriptor_on_instance(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(obj):
-            return obj.__class__
-
-        self.assertEqual(fn(42), int)
-        self.assertEqual(fn("hello"), str)
-
-    def test_type_getset_descriptor_metaclass_shadow(self):
-        class Meta(type):
-            @property
-            def __dict__(cls):
-                return {"shadow": 1}
-
-            @property
-            def __mro__(cls):
-                return ("shadow",)
-
-        class Foo(metaclass=Meta):
-            marker = 7
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def normal_lookup(x):
-            return x + Foo.__dict__["shadow"] + len(Foo.__mro__)
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def direct_descriptor_call(x):
-            cls_dict = type.__dict__["__dict__"].__get__(Foo)
-            cls_mro = type.__dict__["__mro__"].__get__(Foo)
-            return x + cls_dict["marker"] + len(cls_mro)
-
-        x = torch.tensor(1.0)
-        self.assertEqual(normal_lookup(x), torch.tensor(3.0))
-        self.assertEqual(direct_descriptor_call(x), torch.tensor(10.0))
-
-    def test_member_descriptor_isinstance_on_class(self):
-        class A:
-            __slots__ = ("x",)
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn():
-            return isinstance(A.x, types.MemberDescriptorType)
-
-        self.assertTrue(fn())
-
-    def test_method_vt_not_a_function_vt(self):
-        """Methods must not subclass UserFunctionVariable (CPython parity).
-
-        In CPython, MethodType is not a subclass of FunctionType, and
-        PyMethodObject composes im_func/im_self rather than extending the
-        function type. The VTs mirror that.
-        """
-        from torch._dynamo.variables.functions import (
-            BaseUserFunctionVariable,
-            UserFunctionVariable,
-            UserMethodVariable,
-        )
-
-        self.assertFalse(issubclass(types.MethodType, types.FunctionType))
-        self.assertFalse(issubclass(UserMethodVariable, UserFunctionVariable))
-        self.assertTrue(issubclass(UserMethodVariable, BaseUserFunctionVariable))
-        self.assertTrue(issubclass(UserFunctionVariable, BaseUserFunctionVariable))
-
-    def test_method_vt_composes_im_func_im_self(self):
-        """UserMethodVariable holds im_func/im_self, mirroring PyMethodObject."""
-        from torch._dynamo.variables.functions import (
-            UserFunctionVariable,
-            UserMethodVariable,
-        )
-
-        def f(self, x):
-            return x
-
-        im_self = ConstantVariable.create(1)
-        im_func = UserFunctionVariable(f)
-        method = UserMethodVariable(im_func, im_self)
-
-        self.assertIs(method.im_func, im_func)
-        self.assertIs(method.im_self, im_self)
-        self.assertIs(method.get_function(), f)
-        self.assertIs(method.get_code(), f.__code__)
-        self.assertEqual(method.self_args(), [im_self])
-        # the function VT carries the source, so the method needs no source_fn
-        self.assertFalse(hasattr(method, "source_fn"))
-        self.assertIs(method.get_source(), im_func.get_source())
-
-    def test_bound_builtin_method_qualname_renamed_in_frame(self):
-        class D(dict):
-            pass
-
-        inst_bound = D(t=torch.ones(1)).get
-        cls_bound = D.fromkeys
-
-        def fn(x):
-            D.__qualname__ = "Renamed"
-            return x + 1, inst_bound.__qualname__, cls_bound.__qualname__
-
-        x = torch.ones(1)
-        expected = fn(x)
-        self.assertEqual(expected[1:], ("Renamed.get", "Renamed.fromkeys"))
-        D.__qualname__ = "D"
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), expected)
-
-    def test_bound_builtin_method_getset(self):
-        class D(dict):
-            pass
-
-        d = D(a=torch.ones(1))
-        s = {1}
-        bounds = (d.get, s.add, (1,).count, dict.fromkeys, tuple.__new__)
-
-        def fn(x):
-            out = [x + 1, bounds[0].__self__ is d, bounds[1].__self__ is s]
-            for b in bounds:
-                out += [b.__name__, b.__qualname__, b.__doc__, b.__text_signature__]
-            return out
-
-        x = torch.ones(1)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), fn(x))
-
-    # generate_pycode cannot reconstruct a TensorPropertySource, which is what
-    # a symbolic size input is sourced by; the dynamic_shapes variant therefore
-    # cannot run this, with or without a method involved.
-    @expectedFailureDynamic
-    def test_method_vt_reconstruct_pycode(self):
-        """A bound method live across a graph break must be codegen-able."""
-
-        class Counter:
-            def __init__(self, bias):
-                self.bias = bias
-
-            def m(self, x):
-                return x + self.bias
-
-        obj = Counter(10)
-
-        def fn(x):
-            bound = obj.m
-            torch._dynamo.graph_break()
-            return bound(x)
-
-        x = torch.randn(3)
-        with torch._dynamo.config.patch(generate_pycode=True):
-            res = torch.compile(fn, backend="eager")(x)
-        self.assertEqual(res, fn(x))
-
-    def test_method_vt_identity_and_dunder_dict(self):
-        """A bound method is not its function, but proxies __dict__ to it."""
-
-        class Counter:
-            def m(self, x):
-                return x + 1
-
-        obj = Counter()
-
-        def fn(x):
-            return (obj.m is Counter.m), (obj.m.__dict__ == Counter.m.__dict__), x + 1
-
-        x = torch.randn(3)
-        is_same, dict_eq, _ = torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertFalse(is_same)
-        self.assertTrue(dict_eq)
-
-    def test_method_vt_richcompare(self):
-        """method_richcompare: == on func+receiver, ordering is a TypeError."""
-
-        class Counter:
-            def m(self, x):
-                return x + 1
-
-            def n(self, x):
-                return x + 2
-
-        a, b = Counter(), Counter()
-
-        def fn(x):
-            return (
-                a.m == a.m,  # same func, same receiver
-                a.m is a.m,  # distinct objects every access
-                a.m == b.m,  # same func, different receiver
-                a.m == a.n,  # different func, same receiver
-                a.m != a.m,
-                x + 1,
-            )
-
-        x = torch.randn(3)
-        got = torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertEqual(got[:5], fn(x)[:5])
-        self.assertEqual(got[:5], (True, False, False, False, False))
-
-    def test_method_vt_richcompare_ordering_is_type_error(self):
-        class Counter:
-            def m(self, x):
-                return x + 1
-
-        c = Counter()
-
-        def fn(x):
-            return c.m < c.m
-
-        with self.assertRaises(TypeError):
-            fn(torch.randn(3))
-        # Ordering is NotImplemented on both operands, so Python raises. Dynamo
-        # surfaces it as an observed exception, which becomes a TypeError again
-        # once the graph break lets the comparison run in eager.
-        opt_fn = torch.compile(fn, backend="eager")
-        with self.assertRaises(TypeError):
-            opt_fn(torch.randn(3))
-
-    def test_method_vt_dunder_get_matches_eager(self):
-        """method.__get__ follows the running interpreter and wrap_descr_get.
-
-        3.10 and 3.13+ have method.__get__, which returns the method unchanged;
-        3.11 and 3.12 do not, so the attribute forwards to __func__ and re-binds.
-        Either way the arguments are checked as wrap_descr_get checks them.
-        """
-
-        class A:
-            def m(self):
-                return type(self).__name__
-
-        class B:
-            pass
-
-        a, b = A(), B()
-
-        def outcome(thunk):
-            try:
-                return thunk()
-            except TypeError:
-                return "TypeError"
-
-        def fn(x):
-            return (
-                outcome(lambda: a.m.__get__(b)()),
-                outcome(lambda: a.m.__get__(b, B)()),
-                outcome(lambda: a.m.__get__(b).__self__ is a),
-                outcome(lambda: a.m.__get__(None, B) is A.m),
-                outcome(lambda: A.m.__get__(None, B) is A.m),
-                outcome(lambda: a.m.__get__()),
-                outcome(lambda: a.m.__get__(None)),
-                outcome(lambda: a.m.__get__(None, None)),
-                outcome(lambda: a.m.__get__(b, B, 3)),
-                outcome(lambda: a.m.__get__(obj=b)),
-                x + 1,
-            )
-
-        x = torch.randn(3)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    def test_method_still_inlines_after_vt_split(self):
-        """Method calls, attribute access and reconstruction survive the split."""
-
-        class Counter:
-            def __init__(self, bias):
-                self.bias = bias
-
-            def add(self, x):
-                return x + self.bias
-
-        obj = Counter(3)
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(x):
-            m = obj.add
-            return m(x), m.__name__, isinstance(m, types.MethodType)
-
-        x = torch.ones(3)
-        out, name, is_method = fn(x)
-        self.assertEqual(out, x + 3)
-        self.assertEqual(name, "add")
-        self.assertTrue(is_method)
-
-    def test_disable_on_method_still_graph_breaks(self):
-        """`torch.compiler.disable` on a method must keep skipping inlining.
-
-        This reached its gate in symbolic_convert only because UserMethodVariable
-        used to be a UserFunctionVariable subclass.
-        """
-        cnt = torch._dynamo.testing.CompileCounter()
-
-        class M(torch.nn.Module):
-            @torch.compiler.disable
-            def helper(self, x):
-                return x * 2
-
-            def forward(self, x):
-                return self.helper(x) + 1
-
-        m = M()
-        x = torch.ones(3)
-        self.assertEqual(torch.compile(m, backend=cnt)(x), m(x))
-        with self.assertRaises(Unsupported):
-            torch.compile(m, backend="eager", fullgraph=True)(x)
-
-    def test_classmethod_descriptor_instance_attribute(self):
-        class DictSubclass(dict):
-            @classmethod
-            def fromkeys(cls, *args, **kwargs):
-                raise AssertionError("subclass override must not run")
-
-        class Holder:
-            def __init__(self):
-                self._orig = dict.__dict__["fromkeys"]
-
-        holder = Holder()
-
-        def fn(x):
-            bound = holder._orig.__get__(None, DictSubclass)
-            exact = holder._orig.__get__(None, dict)
-            inferred = holder._orig.__get__({}, None)
-            return (
-                exact(("a",), x)["a"] + inferred(("b",), x)["b"],
-                bound.__name__,
-                bound.__qualname__,
-                bound.__self__ is DictSubclass,
-            )
-
-        x = torch.ones(2)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), fn(x))
-
-        def escape_bound(x):
-            bound = holder._orig.__get__(None, dict)
-            x = x + 1
-            torch._dynamo.graph_break()
-            d = bound(["a"], x)
-            return d["a"], bound.__name__, bound.__qualname__, bound.__self__
-
-        opt_escape_bound = torch.compile(escape_bound, backend="eager")
-        self.assertEqual(opt_escape_bound(x), escape_bound(x))
-
-        calls = []
-
-        class Meta(type):
-            @property
-            def __name__(cls):
-                calls.append(cls)
-                return "SideEffect"
-
-        class BadOwner(metaclass=Meta):
-            pass
-
-        def invalid_owner(x):
-            try:
-                holder._orig.__get__(None, BadOwner)
-            except TypeError as e:
-                return x + 1, type(e).__name__
-            raise AssertionError("expected descriptor binding to fail")
-
-        expected = invalid_owner(x)
-        opt_invalid_owner = torch.compile(
-            invalid_owner, backend="eager", fullgraph=True
-        )
-        self.assertEqual(opt_invalid_owner(x), expected)
-
-        def dynamic_owner(owner):
-            try:
-                holder._orig.__get__(None, owner)
-            except TypeError as e:
-                return type(e).__name__
-            raise AssertionError("expected descriptor binding to fail")
-
-        opt_dynamic_owner = torch.compile(
-            dynamic_owner, backend="eager", fullgraph=True
-        )
-        self.assertEqual(opt_dynamic_owner(x), dynamic_owner(x))
-
-    def test_classmethod_descriptor_bound_to_subclass(self):
-        # Explicit form of super().fromkeys, which graph-breaks on the super()
-        # attribute.
-        raw = dict.__dict__["fromkeys"]
-
-        class Mid(dict):
-            pass
-
-        class D(Mid):
-            pass
-
-        def fn(x):
-            result = raw.__get__(None, D)((1,), x)
-            return result[1] + 1
-
-        x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    def test_bound_builtin_method_guard_distinguishes_equal_aliases(self):
-        class Holder:
-            target = (1).conjugate
-
-        holder = Holder()
-
-        def fn(x):
-            return x + 1, holder.target.__name__, holder.target.__qualname__
-
-        self.assertEqual(holder.target, (1).__trunc__)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        x = torch.ones(1)
-        self.assertEqual(opt_fn(x), fn(x))
-        self.assertEqual(cnt.frame_count, 1)
-
-        holder.target = (1).__trunc__
-        self.assertEqual(opt_fn(x), fn(x))
-        self.assertEqual(cnt.frame_count, 2)
-
-    def test_bound_builtin_method_qualname(self):
-        class D(dict):
-            pass
-
-        d = D(t=torch.ones(1))
-        inst_bound = d.get
-        cls_bound = D.fromkeys
-        exact_bound = [].append
-        module_bound = types.ModuleType.__dir__.__get__(math)
-        new_bound = tuple.__new__
-
-        def fn(x):
-            return (
-                x + 1,
-                inst_bound.__qualname__,
-                cls_bound.__qualname__,
-                exact_bound.__qualname__,
-                module_bound.__qualname__,
-                new_bound.__qualname__,
-            )
-
-        x = torch.ones(1)
-        expected = fn(x)
-        dq = D.__qualname__
-        want = (
-            f"{dq}.get",
-            f"{dq}.fromkeys",
-            "list.append",
-            "__dir__",
-            "tuple.__new__",
-        )
-        self.assertEqual(expected[1:], want)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        self.assertEqual(opt_fn(x), expected)
-
-        # The owner qualname is read through a source and guarded, so a rename
-        # is picked up.
-        D.__qualname__ = "Renamed"
-        self.assertEqual(opt_fn(x), fn(x))
-        self.assertEqual(opt_fn(x)[1:3], ("Renamed.get", "Renamed.fromkeys"))
-
-    def test_unbound_method_descriptor_call(self):
-        # list.count read off the type inside the frame is a method_descriptor;
-        # calling it runs the C method even when the receiver's class overrides
-        # the name, and plain receivers dispatch through their own tp_methods.
-        class L(list):
-            def count(self, value):
-                return 99
-
-        obj = L([1, 1])
-        list_count = list.count
-
-        def fn(x):
-            acc = []
-            list.append(acc, x)
-            return (
-                x + list.count(obj, 1),
-                x + list.count([1, 1, 1], 1),
-                x + list_count([1, 1, 1], 1),
-                list.index([5, 6], 6),
-                tuple.count((1, 1), 1),
-                acc,
-            )
-
-        x = torch.ones(1)
-        expected = fn(x)
-        self.assertEqual(expected[0], x + 2)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), expected)
-
-    def test_method_descriptor_list_count_tensor_equality(self):
-        def fn(x):
-            try:
-                count = list.count([torch.tensor([1, 2])], torch.tensor([1, 2]))
-            except RuntimeError as exc:
-                return x + 10, type(exc).__name__
-            return x + count, type(count).__name__
-
-        x = torch.tensor(1)
-        self.assertEqual(fn(x), (x + 10, "RuntimeError"))
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    def test_builtin_type_dict_mappingproxy_identity(self):
-        def fn(x):
-            first = list.__dict__
-            second = list.__dict__
-            alias = first
-            return (
-                x + 1,
-                first is second,
-                first is alias,
-                first == second,
-                first["count"] is list.count,
-            )
-
-        x = torch.tensor(1)
-        expected = (x + 1, False, True, True, True)
-        self.assertEqual(fn(x), expected)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), expected)
-        self.assertEqual(opt_fn(x), expected)
-
-        def across_graph_break(x):
-            proxy = list.__dict__
-            x = x + 1
-            torch._dynamo.graph_break()
-            return x, proxy["count"] is list.count, proxy is list.__dict__
-
-        expected_break = (x + 1, True, False)
-        self.assertEqual(across_graph_break(x), expected_break)
-        opt_break = torch.compile(across_graph_break, backend="eager")
-        self.assertEqual(opt_break(x), expected_break)
-        self.assertEqual(opt_break(x), expected_break)
-
-    def test_bound_builtin_method_comparison(self):
-        receiver = [1, 1]
-        other_receiver = [1, 1]
-        alias_left = (1).conjugate
-        alias_right = (1).__trunc__
-
-        def fn(x):
-            left = list.count.__get__(receiver, list)
-            same = list.count.__get__(receiver, list)
-            other_self = list.count.__get__(other_receiver, list)
-            other_method = list.index.__get__(receiver, list)
-            fresh_receiver = [1, 1]
-            fresh = list.count.__get__(fresh_receiver, list)
-            fresh_same = list.count.__get__(fresh_receiver, list)
-            fresh_other = list.count.__get__([1, 1], list)
-            return (
-                left == fresh,
-                left == same,
-                left != same,
-                left == other_self,
-                left != other_self,
-                left == other_method,
-                left != other_method,
-                alias_left == alias_right,
-                alias_left != alias_right,
-                fresh == fresh_same,
-                fresh != fresh_other,
-                x + 1,
-            )
-
-        x = torch.tensor(1)
-        expected = (
-            False,
-            True,
-            False,
-            False,
-            True,
-            False,
-            True,
-            True,
-            False,
-            True,
-            True,
-            x + 1,
-        )
-        self.assertEqual(fn(x), expected)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
-        )
-
-    def test_bound_builtin_method_comparison_literal_receivers(self):
-        def fn(x):
-            int_descriptor = int.__dict__["conjugate"]
-            str_descriptor = str.__dict__["upper"]
-            int_left = int_descriptor.__get__(1, int)
-            int_right = int_descriptor.__get__(1, int)
-            str_left = str_descriptor.__get__("identical literal", str)
-            str_right = str_descriptor.__get__("identical literal", str)
-            return (
-                int_left == int_right,
-                int_left != int_right,
-                int_left.__self__ is int_right.__self__,
-                str_left == str_right,
-                str_left != str_right,
-                str_left.__self__ is str_right.__self__,
-                x + 1,
-            )
-
-        x = torch.tensor(1)
-        expected = (True, False, True, True, False, True, x + 1)
-        self.assertEqual(fn(x), expected)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
-        )
-
-    def test_bound_builtin_method_comparison_aliased_receiver(self):
-        def fn(x, a, b):
-            equal = list.count.__get__(a, list) == list.count.__get__(b, list)
-            return equal, x + 1
-
-        x = torch.tensor(1)
-        a = [1]
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x, a, a), (True, x + 1))
-
-    def test_bound_builtin_method_hash(self):
-        receiver = [1, 1]
-        source_backed = receiver.count
-
-        def sourced(x):
-            return x + hash(source_backed)
-
-        x = torch.tensor(1)
-        self.assertEqual(
-            torch.compile(sourced, backend="eager", fullgraph=True)(x), sourced(x)
-        )
-
-        def newly_bound(x):
-            return x + hash(list.count.__get__(receiver, list))
-
-        with self.assertRaises(Unsupported):
-            torch.compile(newly_bound, backend="eager", fullgraph=True)(x)
-        torch._dynamo.reset()
-        self.assertEqual(torch.compile(newly_bound, backend="eager")(x), newly_bound(x))
-
-        def as_key(x):
-            return x + len({list.count.__get__(receiver, list): 1})
-
-        self.assertEqual(
-            torch.compile(as_key, backend="eager", fullgraph=True)(x), as_key(x)
-        )
-
-    def test_prebound_method_descriptor_bypasses_subclass_override(self):
-        class L(list):
-            def count(self, value):
-                return 99
-
-        class D(dict):
-            def get(self, key, default=None):
-                return "override"
-
-        obj = L([1, 1])
-        bound = list.count.__get__(obj, L)
-        dict_get = dict.get.__get__(D(a=1))
-
-        def fn(x):
-            return (
-                x + bound(1),
-                dict_get("a"),
-                bound.__name__,
-                bound.__qualname__,
-                bound.__self__ is obj,
-            )
-
-        x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-        def across_graph_break(x):
-            local = bound
-            x = x + 1
-            torch._dynamo.graph_break()
-            return x + local(1)
-
-        self.assertEqual(
-            torch.compile(across_graph_break, backend="eager")(x),
-            across_graph_break(x),
-        )
-
-        def call_raw(x):
-            raw = list.__dict__["count"]
-            unbound = raw.__get__(None, list)
-            try:
-                raw()
-            except TypeError as exc:
-                error = str(exc)
-            return x + raw(obj, 1), unbound is raw, unbound.__name__, error
-
-        self.assertEqual(
-            torch.compile(call_raw, backend="eager", fullgraph=True)(x), call_raw(x)
-        )
-
-        class Direct(list):
-            count = list.count
-
-        direct_obj = Direct([1, 1])
-
-        def direct(x):
-            return x + direct_obj.count(1)
-
-        self.assertEqual(
-            torch.compile(direct, backend="eager", fullgraph=True)(x), direct(x)
-        )
-
-    def test_bound_builtin_method_reconstructed_after_graph_break(self):
-        class L(list):
-            def count(self, value):
-                return 99
-
-        class D(dict):
-            @classmethod
-            def fromkeys(cls, *args, **kwargs):
-                return "override"
-
-        obj = L([1, 1])
-        raw_fromkeys = dict.__dict__["fromkeys"]
-
-        def fn(x):
-            count = list.count.__get__(obj)
-            fromkeys = raw_fromkeys.__get__(None, D)
-            x = x + 1
-            torch._dynamo.graph_break()
-            return x + count(1), count.__self__ is obj, type(fromkeys(("a",)))
-
-        x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
-
-    def test_forking_pickler_bound_method_reconstruction(self):
-        def fn(x):
-            return multiprocessing.reduction.ForkingPickler.dumps(x * 2)
-
-        x = torch.ones(1, requires_grad=True)
-        msg = "Cowardly refusing to serialize non-leaf tensor which requires_grad"
-        with self.assertRaisesRegex(RuntimeError, msg):
-            torch.compile(fn, backend="eager")(x)
-
-    def test_method_descriptor_preserves_polyfill_trace_rule(self):
-        class C:
-            def __init__(self, value):
-                self.value = value
-
-        descriptor = object.__reduce_ex__
-
-        def fn(obj):
-            reduction = descriptor(obj, 4)
-            return reduction[2]["value"] + 1
-
-        obj = C(torch.ones(1))
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(obj), fn(obj)
-        )
-
-    @parametrize("disallowed", [False, True])
-    def test_polyfilled_user_method_respects_disallow_in_graph(self, disallowed):
-        def isoformat(self, /):
-            return f"{self.year:0>4}-{self.month:0>2}-{self.day:0>2}"
-
-        original = datetime.date.isoformat
-        torch.compiler.substitute_in_graph(original)(isoformat)
-        self.addCleanup(decorators._unregister_substitute_in_graph, original)
-        if disallowed:
-            self.addCleanup(
-                lambda: trace_rules._allowed_callable_ids.remove(id(isoformat))
-            )
-            self.addCleanup(
-                lambda: trace_rules._disallowed_callable_ids.remove(id(isoformat))
-            )
-            torch.compiler.allow_in_graph(isoformat)
-            torch._dynamo.disallow_in_graph(isoformat)
-
-        def fn(x, day):
-            y = x.sin()
-            return y + len(day.isoformat())
-
-        args = (torch.ones(2), datetime.date(2026, 10, 26))
-        strict_counter = torch._dynamo.testing.CompileCounter()
-        strict_fn = torch.compile(fn, backend=strict_counter, fullgraph=True)
-        if disallowed:
-            with self.assertRaisesRegex(Unsupported, "marked as skipped"):
-                strict_fn(*args)
-            self.assertEqual(strict_counter.frame_count, 0)
-        else:
-            self.assertEqual(strict_fn(*args), fn(*args))
-            self.assertEqual(strict_counter.frame_count, 1)
-
-        counter = torch._dynamo.testing.CompileCounter()
-        self.assertEqual(torch.compile(fn, backend=counter)(*args), fn(*args))
-        self.assertEqual(counter.frame_count, 2 if disallowed else 1)
-
-    def test_classmethod_descriptor_mro_sources(self):
-        class Direct(dict):
-            fromkeys = dict.__dict__["fromkeys"]
-
-        class Inherited(dict):
-            pass
-
-        class Meta(type):
-            pass
-
-        class WithMeta(metaclass=Meta):
-            pass
-
-        def fn(x):
-            return (
-                x + 1,
-                Direct.fromkeys.__name__,
-                Inherited.fromkeys.__name__,
-                WithMeta.__prepare__.__self__ is Meta,
-            )
-
-        x = torch.ones(1)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x),
-            (x + 1, "fromkeys", "fromkeys", True),
-        )
-
-    @parametrize("descriptor_kind", ("classmethod", "method"))
-    def test_descriptor_source_from_type_dict(self, descriptor_kind):
-        if descriptor_kind == "classmethod":
-            descriptor = dict.__dict__["fromkeys"]
-            replacement = int.__dict__["from_bytes"]
-        else:
-            descriptor = list.count
-            replacement = list.index
-
-        class D:
-            target = descriptor
-
-        def fn(x):
-            return x + 1, D.__dict__["target"].__name__
-
-        x = torch.ones(1)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        self.assertEqual(opt_fn(x), fn(x))
-        self.assertEqual(cnt.frame_count, 1)
-        D.target = replacement
-        self.assertEqual(opt_fn(x), fn(x))
-        self.assertEqual(cnt.frame_count, 2)
-
-    @parametrize("use_subclass", (False, True))
-    def test_bound_fromkeys_ordered_dict_input(self, use_subclass):
-        class OD(collections.OrderedDict):
-            pass
-
-        dict_type = OD if use_subclass else collections.OrderedDict
-        source = dict_type.fromkeys((1, 2))
-        bound = dict.fromkeys
-
-        def fn(x):
-            return x + len(bound(source))
-
-        x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    @parametrize(
-        "case, error",
-        (
-            ("keywords", r"dict\.fromkeys\(\) takes no keyword arguments"),
-            ("missing", "fromkeys expected at least 1 argument, got 0"),
-            ("extra", "fromkeys expected at most 2 arguments, got 3"),
-        ),
-    )
-    def test_classmethod_descriptor_fromkeys_errors(self, case, error):
-        bound = dict.fromkeys
-
-        def invalid():
-            if case == "keywords":
-                return bound([], value=None)
-            if case == "missing":
-                return bound()
-            return bound([], None, None)
-
-        with self.assertRaisesRegex(TypeError, error):
-            invalid()
-
-        def caught(x):
-            try:
-                invalid()
-            except TypeError as exc:
-                return x + 1, type(exc).__name__
-            raise AssertionError("expected fromkeys to raise TypeError")
-
-        x = torch.ones(1)
-        self.assertEqual(
-            torch.compile(caught, backend="eager", fullgraph=True)(x), caught(x)
-        )
-
-    @parametrize("descriptor_kind", ("classmethod", "method"))
-    @parametrize("metaclass_hook", ("dict_property", "getattribute"))
-    def test_descriptor_source_rejects_metaclass_dict(
-        self, descriptor_kind, metaclass_hook
-    ):
-        descriptor = (
-            dict.__dict__["fromkeys"]
-            if descriptor_kind == "classmethod"
-            else list.count
-        )
-        calls = []
-
-        class DictPropertyMeta(type):
-            @property
-            def __dict__(cls):
-                calls.append(cls)
-                return {"target": descriptor}
-
-        class GetattributeMeta(type):
-            def __getattribute__(cls, name):
-                if name == "__dict__":
-                    calls.append(cls)
-                    return {"target": descriptor}
-                return type.__getattribute__(cls, name)
-
-        meta = (
-            DictPropertyMeta if metaclass_hook == "dict_property" else GetattributeMeta
-        )
-
-        class D(metaclass=meta):
-            pass
-
-        def fn(x):
-            raw = D.__dict__["target"]
-            if descriptor_kind == "classmethod":
-                return x + 1, raw.__name__
-            return x + raw.__get__([1, 1], list)(1)
-
-        x = torch.ones(1)
-        with self.assertRaisesRegex(Unsupported, "custom metaclass __dict__"):
-            torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertEqual(calls, [D])
-
-    def test_prebound_classmethod_descriptor_avoids_metaclass_hooks(self):
-        calls = []
-
-        class Meta(type):
-            def __getattribute__(cls, name):
-                if name in ("__module__", "__mro__", "__dict__"):
-                    calls.append(name)
-                    raise AssertionError(f"unexpected metaclass lookup: {name}")
-                return type.__getattribute__(cls, name)
-
-        class D(dict, metaclass=Meta):
-            pass
-
-        bound = D.fromkeys
-
-        def fn(x):
-            return x + len(bound(("a", "b")))
-
-        x = torch.ones(1)
-        with self.assertRaisesRegex(
-            Unsupported, "Bound builtin classmethod with custom metaclass"
-        ):
-            torch.compile(fn, backend="eager", fullgraph=True)(x)
-        torch._dynamo.reset()
-        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
-        self.assertEqual(calls, [])
-
     def test_torch_function_metadata_attrs_constant(self):
         def fn(x):
             names = [
@@ -7533,8 +4762,70 @@ class FunctionTestsCudaOnly(torch._dynamo.test_case.TestCase):
         )
 
 
+class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
+    """Tests XPU-only device properties unavailable on other accelerators."""
+
+    hw_classification = HardwareClassification.XPU
+
+    def test_get_device_properties_tensor_device(self, device):
+        def fn(a):
+            x = a.to(device)
+            prop = torch.xpu.get_device_properties(x.device)
+            return x + prop.xe_core_count
+
+        torch._dynamo.testing.standard_test(
+            self, fn=fn, nargs=1, expected_frame_count=1
+        )
+
+
 class FunctionTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_full_with_tensor_fill_value_default_device(self, device):
+        fill_value = torch.tensor(3.5, device=device)
+
+        def func():
+            return torch.full((5,), fill_value)
+
+        result = torch.compile(func, backend="eager", fullgraph=True)()
+        self.assertEqual(result, func(), exact_device=True)
+
+    def test_torch_get_device_module(self, device):
+        def f():
+            explicit = torch.get_device_module(torch.device(device))
+            return torch.get_device_module(), explicit
+
+        self.assertEqual(f(), torch.compile(f, backend="eager", fullgraph=True)())
+
+    def test_torch_get_device_module_patched(self, device):
+        # test for changing torch.get_device_module() (super rare case due to lru_cache)
+        @torch.compile(backend="eager", fullgraph=True)
+        def f5():
+            return torch.get_device_module()
+
+        self.assertEqual(f5(), torch.get_device_module(device))
+
+        old_get_device_module = torch.get_device_module
+
+        def new_get_device_module(dev=None):
+            if dev:
+                return old_get_device_module(dev)
+            return torch.cpu
+
+        # NOTE: torch.get_device_module.__wrapped__ is guarded on, but not
+        # torch.get_device_module
+        with patch("torch.get_device_module", new_get_device_module):
+            self.assertEqual(f5(), torch.cpu)
+
+    def test_torch_get_device_module_synchronize(self, device):
+        # synchronize causes a graph break, so no fullgraph=True
+        @torch.compile(backend="eager")
+        def f6():
+            mod = torch.get_device_module()
+            mod.synchronize()
+            return mod
+
+        self.assertEqual(f6(), torch.get_device_module(device))
 
     def test_device_manual_seed(self, device):
         import torch._inductor.config as inductor_config
@@ -7836,6 +5127,38 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         with patch.object(target, "__defaults__", (1,)):
             expected_msg = "missing .* required positional argument: 'b'"
             self.assertRaisesRegex(Exception, expected_msg, caller, x)
+
+    @parametrize(
+        "new_defaults, expected_guard",
+        [
+            ((99, 2), r"len\([^)]*\.__defaults__\) == 1"),
+            (None, r"___check_type_id\([^,]*\.__defaults__,"),
+        ],
+    )
+    def test_pos_default_length_guard_hint(self, new_defaults, expected_guard):
+        reasons = []
+
+        def helper(a, b=2):
+            return a + b
+
+        def caller(x):
+            return x + helper(1)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(caller)
+        x = torch.ones(())
+        self.assertEqual(compiled(x), x + 3)
+        with patch.object(helper, "__defaults__", new_defaults):
+            if new_defaults is None:
+                self.assertRaises(TypeError, compiled, x)
+            else:
+                self.assertEqual(compiled(x), x + 3)
+
+        self.assertEqual(len(reasons), 1)
+        self.assertRegex(reasons[0], expected_guard)
+        self.assertIn("Dynamo used a positional default", reasons[0])
+        self.assertIn("count determines which parameter", reasons[0])
 
     def test_func_default_torch_args(self):
         """
@@ -8350,6 +5673,53 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         with self.assertRaisesRegex(ValueError, "zip()"):
             opt_fn(x, ys, zs[:1])
 
+    @parametrize("builtin", ["zip", "map"])
+    @parametrize(
+        "lengths",
+        [(2, 1), (1, 2), (2, 2, 1), (2, 1, 2), (2, 2, 2, 3), (0, 1)],
+        name_fn=lambda lengths: "_".join(map(str, lengths)),
+    )
+    def test_strict_length_mismatch_message(self, builtin, lengths):
+        if builtin == "map" and sys.version_info < (3, 14):
+            self.skipTest("map(strict=True) requires Python 3.14+")
+
+        def fn(x):
+            iterables = [range(n) for n in lengths]
+            try:
+                if builtin == "zip":
+                    list(zip(*iterables, strict=True))
+                else:
+                    list(map(lambda *args: args, *iterables, strict=True))
+            except ValueError as e:
+                return x + 1, str(e), e.__context__ is None
+            return x
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
+
+    def test_zip_map_propagate_stop_iteration_value(self):
+        # Without strict, zip and map let the exhausted iterator's StopIteration
+        # through unchanged, so a generator's return value survives.
+        def gen():
+            return 5
+            yield
+
+        def fn(x):
+            values = []
+            for make in (
+                lambda: zip(gen()),
+                lambda: zip([1], gen()),
+                lambda: map(lambda a: a, gen()),
+            ):
+                try:
+                    next(make())
+                except StopIteration as e:
+                    values.append(e.value)
+            return x + 1, values
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(torch.zeros(1)), opt_fn(torch.zeros(1)))
+
     def test_map_strict(self):
         def fn(x, ys, zs):
             x = x.clone()
@@ -8438,6 +5808,402 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         opt_fn_1 = torch.compile(fullgraph=True, backend=counter)(fn)
         self.assertEqual(opt_fn_1(t), fn(t))
         self.assertEqual(counter.frame_count, 2)
+
+    def test_del_defaults_sets_none(self):
+        def h(a, b=1, *, k=1):
+            return a + b + k
+
+        def fn(x):
+            del h.__defaults__
+            del h.__kwdefaults__
+            return x + 1, h.__defaults__, h.__kwdefaults__
+
+        x = torch.zeros(1)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(res, (x + 1, None, None))
+        self.assertIsNone(h.__defaults__)
+        self.assertIsNone(h.__kwdefaults__)
+
+    @parametrize("name", ["__name__", "__qualname__"])
+    def test_del_name_raises(self, name):
+        def h():
+            pass
+
+        def fn(x):
+            try:
+                delattr(h, name)
+            except TypeError:
+                return x + 1
+            return x
+
+        x = torch.zeros(1)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(res, x + 1)
+
+    @unittest.skipIf(sys.version_info < (3, 14), "__annotate__ requires Python 3.14+")
+    def test_manual_annotate(self):
+        # CPython test_type_annotations.AnnotateTests.check_annotations, function case.
+        def fn(x):
+            def f():
+                pass
+
+            out = [f.__annotations__, f.__annotate__]
+            try:
+                f.__annotate__ = 42
+            except TypeError as e:
+                out.append(str(e))
+            f.__annotate__ = lambda: 42
+            try:
+                f.__annotations__
+            except TypeError as e:
+                out.append("positional argument" in str(e))
+            f.__annotate__ = lambda x: 42
+            try:
+                f.__annotations__
+            except TypeError:
+                out.append("raised")
+            f.__annotate__ = lambda x: {"x": x}
+            out.append(f.__annotations__)
+            # Setting annotate to None does not invalidate the cached __annotations__
+            f.__annotate__ = None
+            out.append(f.__annotations__)
+            # But setting it to a new callable does
+            f.__annotate__ = lambda x: {"y": x}
+            out.append(f.__annotations__)
+            # Setting f.__annotations__ also clears __annotate__
+            f.__annotations__ = {"z": 43}
+            out.append(f.__annotate__)
+            return x + 1, out
+
+        x = torch.ones(2)
+        ref = fn(x)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(ref, res)
+        self.assertEqual(
+            ref[1],
+            [
+                {},
+                None,
+                "__annotate__ must be callable or None",
+                True,
+                "raised",
+                {"x": 1},
+                {"x": 1},
+                {"y": 1},
+                None,
+            ],
+        )
+
+    @unittest.skipIf(sys.version_info < (3, 14), "__annotate__ requires Python 3.14+")
+    def test_generated_annotate(self):
+        # CPython test_type_annotations.DeferredEvaluationTests.test_generated_annotate,
+        # function case. Format values: VALUE=1, FORWARDREF=3, STRING=4.
+        def fn(x):
+            def func(y: int):
+                pass
+
+            annotate = func.__annotate__
+            out = [isinstance(annotate, types.FunctionType), annotate.__name__]
+            for fmt in (3, 4):
+                try:
+                    annotate(fmt)
+                except NotImplementedError:
+                    out.append("NotImplementedError")
+            try:
+                annotate(None)
+            except TypeError:
+                out.append("TypeError")
+            out.append(annotate(1))
+            out.append(func.__annotations__)
+            return x + 1, out
+
+        x = torch.ones(2)
+        ref = fn(x)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(ref, res)
+        self.assertEqual(
+            ref[1],
+            [
+                True,
+                "__annotate__",
+                "NotImplementedError",
+                "NotImplementedError",
+                "TypeError",
+                {"y": int},
+                {"y": int},
+            ],
+        )
+
+    @parametrize(
+        "attr",
+        [
+            "__defaults__",
+            "__kwdefaults__",
+            "__closure__",
+            "__annotations__",
+            "__type_params__",
+            "__globals__",
+            "__code__",
+            "__dict__",
+            "__doc__",
+        ],
+    )
+    def test_bound_method_getattr_forwards_to_func(self, attr):
+        # method_getattro reads anything the method type lacks off __func__.
+        if attr == "__type_params__" and sys.version_info < (3, 12):
+            self.skipTest("__type_params__ needs 3.12+")
+
+        class A:
+            def m(self, a: int = 3, *, k=1):
+                "doc"
+                return a
+
+        def fn(x, a):
+            return x + 1 if getattr(a.m, attr) == getattr(A.m, attr) else x - 1
+
+        x = torch.ones(2)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x, A())
+        self.assertEqual(res, fn(x, A()))
+
+    def test_more_defaults_than_params(self):
+        # CPython binds parameter i to __defaults__[i - (argcount - ndefaults)].
+        def g(a, b):
+            return a * 10 + b
+
+        g.__defaults__ = (1, 2, 3)
+
+        def fn(x):
+            def h(a):
+                return a
+
+            h.__defaults__ = (4, 5, 6)
+            return x + g(), x + g(7), x + h()
+
+        x = torch.zeros(1)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(res, fn(x))
+
+    def test_nested_defaults_set_to_none(self):
+        def fn(x):
+            def h(a, b=1, *, k=1):
+                return a + b + k
+
+            h.__defaults__ = None
+            h.__kwdefaults__ = None
+            out = [h(x, 2, k=3), h.__defaults__, h.__kwdefaults__]
+            del h.__defaults__
+            del h.__kwdefaults__
+            out += [h(x, 4, k=5), h.__defaults__, h.__kwdefaults__]
+            return out, h
+
+        x = torch.zeros(1)
+        ref_out, ref_h = fn(x)
+        res_out, res_h = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(res_out, ref_out)
+        self.assertEqual(res_h.__defaults__, ref_h.__defaults__)
+        self.assertEqual(res_h.__kwdefaults__, ref_h.__kwdefaults__)
+
+    # nested_graph_breaks routes the call through a polyfill instead.
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    @parametrize("nested", [False, True])
+    def test_ctx_wrapped_fn_sees_defaults_write(self, nested):
+        def outer_g(a, b=1):
+            return a + b
+
+        def fn(x):
+            def inner_g(a, b=1):
+                return a + b
+
+            g = inner_g if nested else outer_g
+            h = torch.no_grad()(g)
+            g.__defaults__ = (5,)
+            return h(x)
+
+        x = torch.zeros(1)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(res, x + 5)
+
+    def test_del_doc_and_module_read_none(self):
+        # __doc__/__module__ are T_OBJECT members: after del they read as None.
+        def fn(x):
+            def h():
+                "hdoc"
+
+            del h.__doc__
+            delattr(h, "__module__")
+            return x + 1, h.__doc__, h.__module__, h
+
+        x = torch.zeros(1)
+        ref = fn(x)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(res[:3], ref[:3])
+        self.assertEqual((res[3].__doc__, res[3].__module__), (None, None))
+
+    @unittest.skipIf(sys.version_info < (3, 12), "__type_params__ needs 3.12+")
+    def test_type_params_invalid_write(self):
+        def fn(x):
+            def h(a):
+                return a
+
+            out = []
+            try:
+                h.__type_params__ = [1]
+            except TypeError as e:
+                out.append(str(e))
+            try:
+                del h.__type_params__
+            except TypeError as e:
+                out.append(str(e))
+            return x + 1, out, h.__type_params__
+
+        x = torch.zeros(1)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(res, fn(x))
+
+    @parametrize("attr", ["__name__", "__qualname__", "__doc__", "__module__"])
+    def test_live_function_slot_read(self, attr):
+        def g():
+            pass
+
+        @functools.wraps(g)
+        def w():
+            pass
+
+        class A:
+            def m(self):
+                pass
+
+        a = A()
+        for f in (g, w, A.m):
+            setattr(f, attr, "new")
+
+        def fn(x):
+            out = []
+            for f in (g, w, a.m):
+                out.append(x + 1 if getattr(f, attr) == "new" else x - 1)
+            return out
+
+        x = torch.ones(2)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+        setattr(g, attr, "newer")
+        self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(cnt.frame_count, 2)
+
+    @parametrize("read_first", [False, True])
+    def test_bound_method_sees_class_function_write(self, read_first):
+        class A:
+            def m(self, x=1):
+                return x
+
+        def fn(t, a):
+            bm = a.m if read_first else None
+            A.m.__defaults__ = (5,)
+            return t + (bm or a.m)()
+
+        a = A()
+        t = torch.zeros(1)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(t, a)
+        A.m.__defaults__ = (1,)
+        self.assertEqual(res, fn(t, a))
+
+    def test_bound_method_read_keeps_allow_in_graph(self):
+        @torch._dynamo.allow_in_graph
+        def g(x):
+            torch._dynamo.graph_break()
+            return x + 1
+
+        class A:
+            pass
+
+        A.g = g
+
+        def fn(t, a):
+            a.g
+            return g(t)
+
+        a = A()
+        t = torch.zeros(1)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(t, a)
+        self.assertEqual(res, fn(t, a))
+
+    @parametrize("wrap", [staticmethod, classmethod])
+    def test_descriptor_on_new_instance_sees_func_write(self, wrap):
+        def m(*args):
+            pass
+
+        class A:
+            pass
+
+        A.m = wrap(m)
+
+        def fn(t):
+            m.k = 5
+            f = A().m
+            return t + (f.k if wrap is staticmethod else f.__func__.k)
+
+        t = torch.zeros(1)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(t)
+        m.k = 0
+        self.assertEqual(res, fn(t))
+
+    @parametrize(
+        "attr", ["__annotations__", "__type_params__", "__code__", "__defaults__"]
+    )
+    def test_lru_cache_wrapper_attr(self, attr):
+        def g(x: int = 1) -> int:
+            return x
+
+        w = functools.lru_cache(g)
+
+        def fn(t):
+            try:
+                return t + 1, getattr(w, attr), hasattr(w, attr)
+            except AttributeError:
+                return t - 1, None, hasattr(w, attr)
+
+        t = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(t), fn(t))
+
+    def test_lru_cache_wrapper_type(self):
+        w = functools.lru_cache(lambda x: x)
+
+        def fn(t):
+            return t + 1, isinstance(w, types.FunctionType), type(w) is type(w)
+
+        t = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(t), fn(t))
+
+    def test_lru_cache_wrapper_name_write(self):
+        # __name__ lives in the wrapper's instance __dict__, so any value is
+        # accepted (a function's __name__ setter would raise TypeError).
+        def fn(t, w):
+            try:
+                w.__name__ = 5
+                return t + 1, w.__name__
+            except TypeError:
+                return t - 1, None
+
+        t = torch.zeros(1)
+        w = functools.lru_cache(lambda: None)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(t, w)
+        self.assertEqual(res, fn(t, functools.lru_cache(lambda: None)))
+
+    def test_function_wrapper_name_write_type_check(self):
+        # A torch.compile wrapper is a function: its __name__ setter rejects
+        # non-str values.
+        def fn(t, w):
+            try:
+                w.__name__ = 5
+                return t + 1
+            except TypeError:
+                return t - 1
+
+        t = torch.zeros(1)
+        w = torch.compile(lambda: None, backend="eager")
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(t, w), fn(t, w))
 
     def test_str_handler_for_user_defined_object(self):
         """
@@ -8854,6 +6620,39 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         with self.assertRaisesRegex(Unsupported, "obj = BadClass()"):
             fn()
 
+    @parametrize(
+        "args,kwargs",
+        [
+            ((1,), {}),  # missing positional
+            ((), {}),  # missing several positional
+            ((1, 2, 3, 4, 5), {}),  # too many positional
+            ((1, 2, 3, 4), {"k": 1}),  # too many, with keyword-only given
+            ((1, 2), {"a": 3, "k": 0}),  # multiple values, also with **kwargs
+            ((1, 2), {"kk": 1}),  # unexpected keyword (with suggestion)
+            ((), {"p": 1, "a": 2, "k": 0}),  # positional-only passed as keyword
+            ((1, 2), {}),  # missing keyword-only
+        ],
+    )
+    def test_bind_args_error_messages(self, args, kwargs):
+        class A:
+            def f(self, p, /, a, b=0, *, k):
+                return p
+
+            def g(self, p, /, a, b=0, *, k, **rest):
+                return p
+
+        def fn(x):
+            out = []
+            for meth in (A().f, A().g):
+                try:
+                    meth(*args, **kwargs)
+                except TypeError as e:
+                    out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_inspect_method_source(self):
         class Mod(torch.nn.Module):
             def __init__(self):
@@ -9140,6 +6939,21 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(result, expected)
                 self.assertEqual(result.dtype, expected.dtype)
 
+    @parametrize("device", (None, "meta"))
+    def test_full_with_meta_tensor_fill_value_raises(self, device):
+        def func(fill_value, x):
+            try:
+                torch.full((2,), fill_value, device=device)
+            except RuntimeError as exc:
+                return x + 1, str(exc)
+            return x - 1, ""
+
+        fill_value = torch.empty((), device="meta")
+        x = torch.ones(2)
+        result = torch.compile(func, backend="eager", fullgraph=True)(fill_value, x)
+        self.assertEqual(result, func(fill_value, x))
+        self.assertIn("cannot be called on meta tensors", result[1])
+
     def test_full_with_parameter_fill_value_raises(self):
         class Mod(torch.nn.Module):
             def __init__(self) -> None:
@@ -9175,6 +6989,77 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         with self.assertRaises(torch._dynamo.exc.Unsupported):
             func_compiled(x)
 
+    @parametrize("non_leaf", (False, True))
+    def test_full_with_requires_grad_fill_value_raises(self, non_leaf):
+        def func(x):
+            return torch.full((2,), x * 2 if non_leaf else x)
+
+        x = torch.tensor(2.5, requires_grad=True)
+
+        with self.assertRaises(TypeError):
+            func(x)
+
+        func_compiled = torch.compile(func, backend="eager", fullgraph=True)
+        with self.assertRaises(torch._dynamo.exc.Unsupported):
+            func_compiled(x)
+
+        torch._dynamo.reset()
+        with self.assertRaises(TypeError):
+            torch.compile(func, backend="eager")(x)
+
+    @parametrize("shape", ((1,), (1, 1)))
+    def test_full_with_non_0d_fill_value_raises(self, shape):
+        def func(x):
+            return torch.full((2,), x)
+
+        x = torch.ones(shape)
+
+        with self.assertRaises(TypeError):
+            func(x)
+
+        func_compiled = torch.compile(func, backend="eager", fullgraph=True)
+        with self.assertRaises(torch._dynamo.exc.Unsupported):
+            func_compiled(x)
+
+        torch._dynamo.reset()
+        with self.assertRaises(TypeError):
+            torch.compile(func, backend="eager")(x)
+
+    def test_full_with_non_leaf_fill_value_under_no_grad(self):
+        def func(x):
+            return torch.full((2,), x * 2)
+
+        x = torch.tensor(2.5, requires_grad=True)
+        with torch.no_grad():
+            expected = func(x)
+            result = torch.compile(func, backend="eager", fullgraph=True)(x)
+
+        self.assertEqual(result, expected)
+
+    def test_full_with_no_grad_parameter_fill_value(self):
+        def func(x):
+            return torch.full((2,), x)
+
+        x = torch.nn.Parameter(torch.tensor(2.5), requires_grad=False)
+        expected = func(x)
+
+        result = torch.compile(func, backend="eager", fullgraph=True)(x)
+
+        self.assertEqual(result, expected)
+        self.assertFalse(result.requires_grad)
+
+    def test_full_with_detached_fill_value(self):
+        def func(x):
+            return torch.full((2,), (x * 2).detach())
+
+        x = torch.tensor(2.5, requires_grad=True)
+        expected = func(x)
+
+        result = torch.compile(func, backend="eager", fullgraph=True)(x)
+
+        self.assertEqual(result, expected)
+        self.assertFalse(result.requires_grad)
+
     def test_full_with_tensor_subclass_fill_value(self):
         class MyTensor(torch.Tensor):
             pass
@@ -9190,10 +7075,523 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(result, expected)
 
+    @parametrize("attr", ["__name__", "__qualname__"])
+    def test_bound_method_name_readonly(self, attr):
+        class A:
+            def m(self):
+                pass
 
-_FUNCTION_DEVICE_TEST_BASES = (FunctionTestsCudaOnly, FunctionTestsDevice)
+        def fn(x, a, bm):
+            out = []
+            # a.m is built during tracing; bm is a bound method graph input.
+            for m in (a.m, bm):
+                try:
+                    setattr(m, attr, "new")
+                except AttributeError:
+                    out.append(getattr(m, attr))
+            return x + 1, out
+
+        x = torch.ones(2)
+        ref = fn(x, A(), A().m)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x, A(), A().m)
+        self.assertEqual(ref, res)
+        self.assertEqual(len(ref[1]), 2)
+
+    def test_bound_method_setattr_delattr(self):
+        class A:
+            def m(self):
+                pass
+
+        def fn(x, a):
+            out = []
+            for name in ("__doc__", "__name__", "__defaults__", "__func__", "foo"):
+                try:
+                    setattr(a.m, name, 1)
+                    out.append(False)
+                except AttributeError:
+                    out.append(True)
+                try:
+                    delattr(a.m, name)
+                    out.append(False)
+                except AttributeError:
+                    out.append(True)
+            return x + 1, out
+
+        x = torch.ones(2)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x, A())
+        self.assertEqual(res, fn(x, A()))
+
+    @parametrize("kind", ["dict_iadd", "dict_setitem", "list_append", "list_extend"])
+    def test_locally_defined_class_closure_mutation(self, kind):
+        # Regression test for gh-197896
+        state = {"n": 0} if kind.startswith("dict") else []
+
+        class Helper:
+            def touch(self):
+                if kind == "dict_iadd":
+                    state["n"] += 1
+                elif kind == "dict_setitem":
+                    state["k"] = 1
+                elif kind == "list_append":
+                    state.append(1)
+                else:
+                    state.extend([1])
+
+        def f(x):
+            Helper().touch()
+            return x + 1
+
+        expected_state = {
+            "dict_iadd": {"n": 2},
+            "dict_setitem": {"n": 0, "k": 1},
+            "list_append": [1, 1],
+            "list_extend": [1, 1],
+        }[kind]
+        g = torch.compile(f, backend="eager", fullgraph=True)
+        self.assertEqual(g(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(g(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(state, expected_state)
+
+    def test_locally_defined_context_manager_closure_mutation(self):
+        # Locally defined context manager instantiated inside compiled function
+        log = []
+
+        class CM:
+            def __enter__(self):
+                log.append("enter")
+                return self
+
+            def __exit__(self, *a):
+                log.append("exit")
+                return False
+
+        def f_cm(x):
+            with CM():
+                y = x + 1
+            return y * 2
+
+        g_cm = torch.compile(f_cm, backend="eager", fullgraph=True)
+        res = g_cm(torch.ones(2))
+        self.assertEqual(res, torch.full((2,), 4.0))
+        self.assertEqual(log, ["enter", "exit"])
+
+    def test_locally_defined_class_property_closure_mutation(self):
+        # Locally defined class with @property mutating a closure variable
+        prop_log = []
+
+        class PropHelper:
+            @property
+            def val(self):
+                prop_log.append("read")
+                return 1
+
+        def f_prop(x):
+            return x + PropHelper().val
+
+        g_prop = torch.compile(f_prop, backend="eager", fullgraph=True)
+        self.assertEqual(g_prop(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(g_prop(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(prop_log, ["read", "read"])
+
+    def test_locally_defined_method_nonlocal_rebind(self):
+        n = 0
+
+        class Helper:
+            def touch(self):
+                nonlocal n
+                n += 1
+
+        def fn(x):
+            Helper().touch()
+            return x + 1
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(n, 2)
+
+    def test_locally_instantiated_method_rebind(self):
+        # Rebinding a method, classmethod or __enter__ on the class of an object
+        # built during tracing recompiles through that function's code guard.
+        # Nothing here mutates captured state, so no other guard forces the
+        # recompile.
+        class Helper:
+            def value(self):
+                return 1
+
+            @classmethod
+            def cm_value(cls):
+                return 10
+
+        def new_value(self):
+            return 2
+
+        @classmethod
+        def new_cm_value(cls):
+            return 20
+
+        class CM:
+            def __enter__(self):
+                return 100
+
+            def __exit__(self, *args):
+                return False
+
+        def new_enter(self):
+            return 200
+
+        def fn(x):
+            with CM() as v:
+                return x + v + Helper().value() + Helper().cm_value()
+
+        backend = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        x = torch.zeros(1)
+        self.assertEqual(compiled(x), x + 111)
+        self.assertEqual(compiled(x), x + 111)
+        self.assertEqual(backend.frame_count, 1)
+        Helper.value = new_value
+        self.assertEqual(compiled(x), x + 112)
+        self.assertEqual(backend.frame_count, 2)
+        Helper.cm_value = new_cm_value
+        self.assertEqual(compiled(x), x + 122)
+        self.assertEqual(backend.frame_count, 3)
+        CM.__enter__ = new_enter
+        self.assertEqual(compiled(x), x + 222)
+        self.assertEqual(backend.frame_count, 4)
+
+    def test_lru_cache_method_closure_mutation(self):
+        log = []
+
+        class Helper:
+            @functools.lru_cache(0)  # noqa: B019
+            def touch(self):
+                log.append("touch")
+
+        def fn(x):
+            Helper().touch()
+            return x + 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(log, ["touch", "touch"])
+        # touch's closure is sourced through Helper, so Dynamo guards on the
+        # length of the captured log, as it does for any list it reads from a
+        # source: the second call sees one more entry and recompiles.
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_getattr_closure_mutation(self):
+        log = []
+
+        class Desc:
+            def __get__(self, obj, objtype=None):
+                log.append("desc")
+                return 2
+
+        class Helper:
+            desc = Desc()
+
+            def __getattr__(self, name):
+                log.append(f"getattr:{name}")
+                return 1
+
+        def fn(x):
+            return x + Helper().missing + Helper().desc
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([4.0]))
+        self.assertEqual(log, ["getattr:missing", "desc"])
+
+    def test_getattr_and_descriptor_get_rebind(self):
+        # Rebinding __getattr__ or a descriptor's __get__ recompiles through
+        # its code guard. Nothing here mutates captured state, so no other
+        # guard forces the recompile.
+        class Desc:
+            def __get__(self, obj, objtype=None):
+                return 2
+
+        class Helper:
+            desc = Desc()
+
+            def __getattr__(self, name):
+                return 1
+
+        def new_get(self, obj, objtype=None):
+            return 20
+
+        def new_getattr(self, name):
+            return 100
+
+        def fn(x):
+            return x + Helper().missing + Helper().desc
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.zeros(1)
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(counter.frame_count, 1)
+        Desc.__get__ = new_get
+        self.assertEqual(compiled(x), x + 21)
+        self.assertEqual(counter.frame_count, 2)
+        Helper.__getattr__ = new_getattr
+        self.assertEqual(compiled(x), x + 120)
+        self.assertEqual(counter.frame_count, 3)
+
+    def test_sourceless_inherited_class_attr_metaclass_shadow_recompiles(self):
+        class Meta(type):
+            @property
+            def scale(cls):
+                return 100
+
+        class Base:
+            scale = 2
+
+        class Child(Base, metaclass=Meta):
+            pass
+
+        def fn(x):
+            return x + Child().scale
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+
+        self.assertEqual(Child.scale, 100)
+        self.assertEqual(compiled(x), x + 2)
+        self.assertEqual(compiled(x), x + 2)
+        self.assertEqual(counter.frame_count, 1)
+
+        Base.scale = 3
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_locally_instantiated_init_staticmethod_compiled_closure_mutation(self):
+        # __init__ runs through UserDefinedObjectVariable.call_method; the
+        # staticmethod and the torch.compile-wrapped method go through
+        # resolve_type_attr.
+        log = []
+
+        class Helper:
+            def __init__(self):
+                log.append("init")
+
+            @staticmethod
+            def touch():
+                log.append("static")
+
+            @torch.compile(backend="eager")
+            def meth(self, x):
+                log.append("compiled")
+                return x + 1
+
+        def fn(x):
+            h = Helper()
+            h.touch()
+            return h.meth(x)
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(log, ["init", "static", "compiled"] * 2)
+
+    def test_locally_instantiated_init_staticmethod_rebind(self):
+        class Helper:
+            def __init__(self):
+                self.v = 1
+
+            @staticmethod
+            def w():
+                return 10
+
+        def new_init(self):
+            self.v = 2
+
+        def new_w():
+            return 20
+
+        def fn(x):
+            return x + Helper().v + Helper().w()
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.zeros(1)
+        self.assertEqual(compiled(x), x + 11)
+        self.assertEqual(compiled(x), x + 11)
+        self.assertEqual(counter.frame_count, 1)
+
+        Helper.__init__ = new_init
+        self.assertEqual(compiled(x), x + 12)
+        self.assertEqual(counter.frame_count, 2)
+
+        Helper.w = staticmethod(new_w)
+        self.assertEqual(compiled(x), x + 22)
+        self.assertEqual(counter.frame_count, 3)
+
+    def test_locally_instantiated_compiled_enter(self):
+        # __enter__ is a torch.compile wrapper: Dynamo traces its
+        # _torchdynamo_inline target, whose closure is not the wrapper's.
+        log = []
+
+        class CM:
+            @torch.compile(backend="eager")
+            def __enter__(self):
+                log.append("enter")
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fn(x):
+            with CM():
+                return x + 1
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([2.0]))
+        self.assertEqual(log, ["enter", "enter"])
+
+    def test_locally_instantiated_compiled_dunder_methods(self):
+        # The same for __exit__, __getattr__ and a descriptor's __get__.
+        log = []
+
+        class D:
+            @torch.compile(backend="eager")
+            def __get__(self, obj, objtype=None):
+                log.append("get")
+                return 2
+
+        class Helper:
+            d = D()
+
+            def __enter__(self):
+                return self
+
+            @torch.compile(backend="eager")
+            def __exit__(self, *args):
+                log.append("exit")
+                return False
+
+            @torch.compile(backend="eager")
+            def __getattr__(self, name):
+                log.append(name)
+                return 1
+
+        def fn(x):
+            with Helper():
+                return x + Helper().missing + Helper().d
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([4.0]))
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([4.0]))
+        self.assertEqual(log, ["missing", "get", "exit"] * 2)
+
+    def test_locally_instantiated_compiled_enter_rebind(self):
+        class CM:
+            @torch.compile(backend="eager")
+            def __enter__(self):
+                return 1
+
+            def __exit__(self, *args):
+                return False
+
+        @torch.compile(backend="eager")
+        def new_enter(self):
+            return 2
+
+        def fn(x):
+            with CM() as v:
+                return x + v
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.zeros(1)
+        self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+
+        CM.__enter__ = new_enter
+        self.assertEqual(compiled(x), x + 2)
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("built_in_graph", [True, False])
+    def test_compiled_method_held_across_graph_break(self, built_in_graph):
+        # A bound torch.compile-wrapped method that is live at a graph break must
+        # not be rebuilt from the unbound wrapper in Holder.__dict__["meth"],
+        # which the resumed call would invoke without self.
+        class Holder:
+            def __init__(self):
+                self.k = 1
+
+            @torch.compile(backend="eager")
+            def meth(self, x):
+                return x + self.k
+
+        def fn(h, x):
+            if h is None:
+                h = Holder()
+            y = x * 2
+            m = h.meth
+            torch._dynamo.graph_break()
+            return m(y)
+
+        h = None if built_in_graph else Holder()
+        x = torch.ones(2)
+        counter = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=counter)(h, x), fn(h, x))
+        if built_in_graph:
+            # The method of an object built in the graph has no source, and
+            # WrapperUserMethodVariable cannot reconstruct it, so Dynamo runs
+            # the frame eagerly rather than rebuild it from the class dict.
+            self.assertEqual(counter.frame_count, 0)
+        else:
+            # Passed in, the method is reconstructed from its attribute source
+            # (h.meth): one graph before the break, one for the resumed call.
+            self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("built_in_graph", [True, False])
+    def test_compiled_classmethod_call_graph_breaks(self, built_in_graph):
+        # A classmethod over a torch.compile wrapper binds the wrapper to the
+        # class. Dynamo cannot inline that bound wrapper: it graph-breaks on the
+        # call instead of failing internally, and the default mode falls back
+        # to eager.
+        class Helper:
+            value = 3
+
+            @classmethod
+            @torch.compile(backend="eager")
+            def method(cls, x):
+                return x + cls.value
+
+        def caller(h, x):
+            if h is None:
+                h = Helper()
+            return h.method(x) * 2
+
+        h = None if built_in_graph else Helper()
+        x = torch.tensor([1.0, 2.0])
+        self.assertEqual(
+            torch.compile(caller, backend="eager")(h, x), torch.tensor([8.0, 10.0])
+        )
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(caller, backend="eager", fullgraph=True)(h, x)
+        self.assertEqual(ctx.exception.gb_type, "Call to a wrapped bound method")
+
+
+_FUNCTION_DEVICE_TEST_BASES = (
+    FunctionTestsCudaOnly,
+    FunctionTestsXpuOnly,
+    FunctionTestsDevice,
+)
 
 instantiate_device_type_tests(FunctionTestsCudaOnly, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    FunctionTestsXpuOnly, globals(), only_for="xpu", allow_xpu=True
+)
 instantiate_device_type_tests(
     FunctionTestsDevice, globals(), except_for="cpu", allow_xpu=True
 )

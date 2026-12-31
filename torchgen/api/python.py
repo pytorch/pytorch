@@ -129,7 +129,7 @@ if TYPE_CHECKING:
 #      }, /*traceable=*/true);
 #
 #      ParsedArgs<2> parsed_args;
-#      auto _r = parser.parse(nullptr, args, kwargs, parsed_args);
+#      auto _r = parser.parse(nullptr, args, nargs, kwnames, parsed_args);
 #
 #      ...
 #
@@ -667,7 +667,7 @@ def argument_type_str(
         elif t.name == BaseTy.float:
             return "double"
         elif t.name == BaseTy.str:
-            return "c10::string_view"
+            return "std::string_view"
         elif t.name in [
             BaseTy.Tensor,
             BaseTy.bool,

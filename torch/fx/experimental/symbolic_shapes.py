@@ -16,6 +16,7 @@ need to make use of these APIs to setup dynamic shapes support appropriately.
 """
 
 import abc
+import ast
 import atexit
 import collections
 import dis
@@ -43,6 +44,7 @@ from typing import (
     Generic,
     NamedTuple,
     NoReturn,
+    overload,
     TYPE_CHECKING,
     TypeAlias,
     TypeGuard,
@@ -58,15 +60,20 @@ import torch.utils._pytree as pytree
 # NB: The sym_* functions are used via getattr() and must be imported here.
 from torch import SymBool, SymFloat, SymInt
 from torch._C._functorch import get_unwrapped, is_batchedtensor, is_gradtrackingtensor
-from torch._custom_class_base import CustomClassBase
 from torch._guards import ShapeGuard, SLoc, Source, TracingContext
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
-from torch._logging import dtrace_structured, LazyString, structured, trace_structured
+from torch._logging import dtrace_structured, structured, trace_structured
 from torch._subclasses.meta_utils import is_sparse_any
 from torch._utils_internal import signpost_event
 from torch.fx.experimental import _config as config
 from torch.fx.experimental._config import AggressiveGuardFreeMode
+from torch.fx.experimental._spec_wiring import (
+    _finalize_spec_wiring,
+    _wire_spec_assumptions,
+    _wire_spec_slot,
+    _wire_tensor_spec_dims,
+)
 from torch.fx.experimental.recording import (
     FakeTensorMeta,
     record_shapeenv_event,
@@ -112,7 +119,7 @@ if TYPE_CHECKING:
     from torch import Tensor
     from torch._dynamo.source import TensorPropertySource
     from torch._subclasses.fake_tensor import FakeTensor
-    from torch.fx.experimental.dynamic_spec import IntVar, ShapesSpec, TensorSpec
+    from torch.fx.experimental.dynamic_spec import TensorSpec
     from torch.types import BoolLikeType, FloatLikeType, IntLikeType
 
 
@@ -121,6 +128,14 @@ DimList = list
 
 log = logging.getLogger(__name__)
 
+# Not used in this file, but imported from it elsewhere. They are not in `__all__`, which lists public API.
+_REEXPORTS = (
+    _finalize_spec_wiring,
+    _wire_spec_assumptions,
+    _wire_spec_slot,
+    _wire_tensor_spec_dims,
+)
+
 
 from torch.fx.experimental._size_hinting import (
     _guarding_hint_or_throw_base,
@@ -128,14 +143,31 @@ from torch.fx.experimental._size_hinting import (
 )
 
 
+@overload
+def guarding_hint_or_throw(a: torch.SymBool | bool) -> bool: ...
+
+
+@overload
+def guarding_hint_or_throw(a: torch.SymInt | int) -> int: ...
+
+
+@overload
+def guarding_hint_or_throw(a: torch.SymFloat | float) -> float: ...
+
+
+@overload
+def guarding_hint_or_throw(a: SymNode) -> int | bool | float: ...
+
+
 def guarding_hint_or_throw(
-    a: torch.SymInt | torch.SymBool | int | bool | SymNode,
-) -> int | bool:
+    a: torch.SymInt | torch.SymFloat | torch.SymBool | int | float | bool | SymNode,
+) -> int | bool | float:
     """
     Return a concrete hint for a symbolic value, for use in guarding decisions.
 
     Returns Python bool (True/False) for boolean inputs (SymBool, bool),
-    and Python int for integer inputs (SymInt, int).
+    Python int for integer inputs (SymInt, int), Python float for floating-point
+    inputs (SymFloat, float), and for a SymNode a value matching its pytype.
     """
     if isinstance(a, SymNode):
         if a._hint is not None:
@@ -143,14 +175,16 @@ def guarding_hint_or_throw(
         if a.shape_env is None:
             raise AssertionError("shape_env is required for guarding_hint_or_throw")
         hint = a.shape_env.guarding_hint_or_throw(a.expr)
-        a._hint = hint
+        # maybe_set_item_memo relies on this never filling in a SymFloat's hint
+        if a.pytype is not float:
+            a._hint = hint
         return hint
-    if isinstance(a, (torch.SymInt, torch.SymBool)):
+    if isinstance(a, (torch.SymInt, torch.SymFloat, torch.SymBool)):
         return guarding_hint_or_throw(a.node)
     if isinstance(a, bool):
         return a
-    if type(a) is not int:
-        raise AssertionError(f"Expected int, got {type(a)}")
+    if type(a) not in (int, float):
+        raise AssertionError(f"Expected int or float, got {type(a)}")
     return a
 
 
@@ -186,6 +220,18 @@ class PendingUnbackedSymbolNotFound(RuntimeError):
 
 class _ShapeEnvGuardError(RuntimeError):
     """Raised when a guard is attempted while the ShapeEnv is in error-on-guard mode."""
+
+
+class _FallbackTaken(Exception):
+    """Raised so that lru_cache does not keep evaluate_expr's fallback results."""
+
+
+class _UseFallback:
+    pass
+
+
+# Returned by _evaluate_expr when the result is unknown and a fallback is allowed.
+_USE_FALLBACK = _UseFallback()
 
 
 aten = torch._ops.ops.aten  # type: ignore[has-type]
@@ -236,6 +282,7 @@ __all__ = [
     "SymIntEqByExpr",
     "Specialization",
 ]
+
 
 # FX node metadata keys for symbolic shape FX graph.
 SHAPEENV_EVENT_KEY = "shapeenv_event"
@@ -371,9 +418,12 @@ def uninteresting_files() -> set[str]:
     import torch._subclasses.fake_tensor
     import torch._subclasses.meta_utils
     import torch.export._trace
+    import torch.fx.experimental._produce_guards
 
     mods = [
         sys.modules[__name__],
+        torch.fx.experimental._produce_guards,
+        torch.fx.experimental._spec_wiring,
         torch.export._trace,
         torch.fx.experimental.recording,
         torch.fx.experimental.sym_node,
@@ -535,19 +585,34 @@ def has_static_value(a: SymBool | SymFloat | SymInt | bool | float | int) -> boo
 )
 def guard_size_oblivious(expr: torch.SymBool | bool) -> bool:
     """
-    Perform a guard on a symbolic boolean expression in a size oblivious way.
-    This is typically used when a non-oblivious test would result in a guard
-    on a data dependent value of which we don't know the value of at compile time.
-    When a guard is tested this way, we may diverge in behavior from how regular
-    PyTorch semantics would treat it.  For more information, see
-    https://github.com/pytorch/pytorch/pull/118579
+    Kept for existing callers; size-oblivious reasoning has been removed.
+
+    Emptiness checks on a value statically known to be >= 0 keep the old
+    answer ("assume non-empty"): ``x == 0`` uses ``guard_or_false`` and
+    ``x != 0`` / ``x > 0`` / ``x >= 1`` use ``guard_or_true``. Every other
+    predicate uses ``guard_bool``.
     """
-    if isinstance(expr, torch.SymBool):
-        return expr.node.guard_size_oblivious("", 0)
-    else:
-        if not isinstance(expr, bool):
-            raise AssertionError(f"Expected bool, got {type(expr)}")
-        return expr
+    node = expr.node if isinstance(expr, torch.SymBool) else None
+    # C++-backed nodes (e.g. XLA) or nodes without a ShapeEnv use guard_bool.
+    if isinstance(node, SymNode) and node.shape_env is not None:
+        e = node.expr
+        lhs, rhs = e.args if len(e.args) == 2 else (None, None)
+        size, assume_nonempty = None, False
+        if isinstance(e, (sympy.Eq, sympy.Ne)) and 0 in (lhs, rhs):
+            size, assume_nonempty = (rhs if lhs == 0 else lhs), isinstance(e, sympy.Ne)
+        elif (isinstance(e, sympy.StrictGreaterThan) and rhs == 0) or (
+            isinstance(e, sympy.GreaterThan) and rhs == 1
+        ):
+            size, assume_nonempty = lhs, True
+        elif (isinstance(e, sympy.StrictLessThan) and lhs == 0) or (
+            isinstance(e, sympy.LessThan) and lhs == 1
+        ):
+            size, assume_nonempty = rhs, True
+        if size is not None and node.shape_env._maybe_evaluate_static(
+            sympy.Ge(size, 0)
+        ):
+            return guard_or_true(expr) if assume_nonempty else guard_or_false(expr)
+    return guard_bool(expr)
 
 
 def check_consistent(new: _T, old: _T) -> None:
@@ -1001,7 +1066,9 @@ def _iterate_exprs(val: IterateExprs) -> Iterator[sympy.Basic]:
         pass
     elif isinstance(val, (tuple, list)):
         for s in val:
-            yield from _iterate_exprs(s)
+            # Most sizes and strides are ints, which have no expressions.
+            if type(s) is not int:
+                yield from _iterate_exprs(s)
     elif isinstance(val, dict):
         for s in itertools.chain(val.keys(), val.values()):
             yield from _iterate_exprs(s)
@@ -1577,9 +1644,7 @@ def _guard_or(a: BoolLikeType, default: bool) -> bool:
     sym_node = a.node
     if sym_node.shape_env is None:
         raise AssertionError("shape_env should not be None")
-    r = sym_node.shape_env.evaluate_sym_node(
-        sym_node, size_oblivious=False, fallback_value=default
-    )
+    r = sym_node.shape_env.evaluate_sym_node(sym_node, fallback_value=default)
     return bool(r)
 
 
@@ -1748,7 +1813,8 @@ def guard_scalar(
 
 def _advise_is_size(a: SymInt) -> None:
     """
-    Don't use this directly; use torch._check_is_size instead.
+    This internal helper advises that a non-negative SymInt represents a size.
+    Use torch._check(a >= 0) to establish non-negativity.
 
     This is a softer version of _constrain_range_for_size (with min=0,
     max=Inf).  Instead of forcibly constraining a variable (and erroring if we
@@ -1769,8 +1835,7 @@ def _advise_is_size(a: SymInt) -> None:
     implementation below more complicated.
     """
 
-    # This must always succeed, because the sole allowed caller _check_is_size
-    # was responsible for expect_true'ing this
+    # Callers must establish non-negativity before advising that this is a size.
     # This assert triggers expensive sym compute, do not do it until its cheap.
     # assert a >= 0
 
@@ -1868,25 +1933,14 @@ def constrain_range(a: SymInt, *, min: int | None, max: int | None = None) -> No
     a.node.shape_env._constrain_range(a.node.expr, min, max)
 
 
+@deprecated(
+    "`torch.fx.experimental.symbolic_shapes.constrain_unify` is deprecated, "
+    "please use `torch._check(a == b)` instead.",
+    category=FutureWarning,
+)
 def constrain_unify(a: torch.SymInt, b: torch.SymInt) -> None:
-    """
-    Given two SymInts, constrain them so that they must be equal.  NB:
-    this will not work with SymInts that represent nontrivial expressions
-    (yet!)
-    """
-    if not isinstance(a, SymInt):
-        if not isinstance(b, SymInt):
-            if a != b:
-                raise AssertionError(f"Expected {a} == {b}")
-            return
-        else:
-            shape_env = b.node.shape_env
-    else:
-        shape_env = a.node.shape_env
-
-    if shape_env is None:
-        raise AssertionError("shape_env should not be None")
-    shape_env._constrain_unify(a, b)
+    """Given two SymInts, constrain them so that they must be equal."""
+    torch._check(a == b)
 
 
 # Assume that a boolean is true for the purposes of subsequent symbolic
@@ -2534,11 +2588,17 @@ def safe_expand(r: _SympyT) -> _SympyT:
         return r
 
 
+# sympy doesn't cache free_symbols and axioms can be deep FloorDiv/Mod trees, so
+# recomputing them on every _maybe_evaluate_static call dominates compile time
+@lru_cache(4096)
+def _axiom_free_symbols(axiom: SympyBoolean) -> frozenset[sympy.Symbol]:
+    return frozenset(axiom.free_symbols)
+
+
 class _SymbolInfo(NamedTuple):
     k: sympy.Symbol
     vr: ValueRanges[sympy.Expr] | None
     val: sympy.Integer | None
-    is_size_like: bool
 
 
 @lru_cache(None)
@@ -2547,7 +2607,6 @@ def _maybe_evaluate_static_worker(
     # NB: this is a tuple to ensure it can be LRU cached
     symbol_info: tuple[_SymbolInfo, ...],
     unbacked_only: bool,
-    size_oblivious: bool,
 ) -> _SympyT | None:
     """
     This variant of ShapeEnv._maybe_evaluate_static has no dependence on
@@ -2560,32 +2619,14 @@ def _maybe_evaluate_static_worker(
     new_shape_env = {}
     new_range_env = {}
     for idx, sinfo in enumerate(symbol_info):
-        k, vr, val, is_size_like = sinfo
+        k, vr, val = sinfo
         if isinstance(val, SingletonInt):
             # Skip var_ranges logic for SingletonInt which is only used
             # for jagged layout NestedTensors today
             continue
         if vr is None:
             raise AssertionError(f"vr must not be None for symbol {k}")
-        if size_oblivious and is_size_like:
-            lower = max(2, vr.lower)
-            # Clamping size-oblivious to some quantity below sys.maxsize
-            # helps us determine that f(u0) != sys.maxsize, which is a
-            # test that is looking for sys.maxsize as a sentinel, but you
-            # don't really want to worry about it for unbacked SymInts.
-            # This is similar to the flavor where size oblivious omits
-            # 0/1, it changes semantics but in a benign way.
-            upper = min(2**48, vr.upper)
-            # Excluding the very upper bound can be helpful
-            if upper > lower:
-                upper = upper - 1
-            # This is a bit dodgy: what this means is that there was a
-            # size-like unbacked symbol whose upper bound < 2.  This
-            # causes... problems.
-            if lower <= upper:
-                vr = ValueRanges(lower, upper)
-        else:
-            lower = vr.lower
+        lower = vr.lower
         # Don't do anything if we don't have a nontrivial lower bound
         # Also don't do anything if we asked only to simplify unbacked
         # SymInt
@@ -2745,25 +2786,64 @@ SYMPY_INTERP = {
 
 
 def _lru_cache(
-    fn: Callable[..., _T], maxsize: int | None = None
+    fn: Callable[..., _T],
+    maxsize: int | None = None,
+    *,
+    replacements_and_ranges: bool = False,
 ) -> functools._lru_cache_wrapper[_T]:
     """
     Wrapper around lru_cache that clears when new info about shapes has been
     updated.
 
-    Use lru_cache if the output is always the same, regardless of the
-    constraints we know now (i.e. evaluate_expr)
+    Use plain lru_cache only if the result for the same arguments can never
+    change as the ShapeEnv gains constraints. For example, if evaluate_expr
+    returns True and installs a guard requiring the condition to hold, all
+    later reasoning must respect that guard, so the answer stays True.
 
-    Use _lru_cache otherwise.
+    Use _lru_cache if the result can change as we learn more. For example,
+    guard_or_false(s > 5) returns False when s has no hint and we cannot
+    decide; that does not establish s <= 5. If we later learn s >= 10, the
+    same call must return True, so the first False cannot be kept forever.
 
-    Also note that this depends on _update_version_counter being called on the
-    shape environment whenever the constraints are updated, otherwise the cache
-    will not be cleared.
+    replacements_and_ranges selects what invalidates the cache:
+
+    - False (default): clear whenever the ShapeEnv learns new information,
+      e.g. from guards or deferred runtime asserts, that changes _get_key()
+      (and hence _version_counter). _get_key() does not detect every
+      ShapeEnv mutation.
+    - True: clear only when replacements or value ranges change
+      (_replacements_version_counter or _var_to_range_version_counter);
+      any other new information leaves the cache intact. Every write to
+      replacements or var_to_range must bump the matching counter, and a
+      function using this mode must not read any other mutable ShapeEnv
+      state, including through helpers it calls, without revisiting this
+      choice.
+
+    WARNING: _update_version_counter() increments _version_counter only if
+    _get_key() changed; it is not an unconditional bump. Calling it after an
+    arbitrary mutation does not guarantee invalidation.
     """
     fn_cache = lru_cache(maxsize)(fn)
     prior_version = 0
+    prior_range_version = 0
 
-    if config.validate_shape_env_version_key:
+    # Separate wrappers keep the hot path a direct attribute read.
+    if replacements_and_ranges:
+
+        @functools.wraps(fn)
+        def wrapper(self: ShapeEnv, *args: Any, **kwargs: Any) -> _T:  # type: ignore[misc]
+            nonlocal prior_version, prior_range_version
+            if (
+                prior_version != self._replacements_version_counter
+                or prior_range_version != self._var_to_range_version_counter
+            ):
+                fn_cache.cache_clear()
+                prior_version = self._replacements_version_counter
+                prior_range_version = self._var_to_range_version_counter
+
+            return fn_cache(self, *args, **kwargs)
+
+    elif config.validate_shape_env_version_key:
         prior_key = None
 
         @functools.wraps(fn)
@@ -4143,9 +4223,6 @@ class ShapeEnv:
         # transitioned static → dynamic. All pairs are combined into a single
         # Or(Ne(...), ...) guard in produce_guards_verbose.
         self.exclusion_constraints: list[tuple[sympy.Symbol, int]] = []
-        # Set that holds "size-like" symbols.  When we perform
-        # "size-oblivious" tests, these can be assumed to be >= 2.
-        self.size_like: set[sympy.Symbol] = set()
         # Duck-shaping says that if two input tensors have the same size,
         # they get assigned the same symbolic variable
         self.val_to_var: dict[IntLikeType | FloatLikeType, sympy.Symbol] = {}
@@ -4227,8 +4304,10 @@ class ShapeEnv:
         self._var_to_range_version_counter = 0
         self._prev_cache_key = self._get_key()
         self._version_counter = 0
-        # Separate counter tracking only replacement changes, used by
-        # SymNode.expr
+        # Separate counter tracking only replacement changes. Together with
+        # _var_to_range_version_counter it invalidates replace(), _find() and
+        # SymNode.expr. The symbolic op memo is also emptied when it changes,
+        # to drop entries keyed on old resolved forms.
         self._replacements_version_counter = 0
 
         # Note [symbolic op memo]
@@ -4236,9 +4315,12 @@ class ShapeEnv:
         # numel and contiguity for every fake tensor recomputes the same
         # products and comparisons over and over: on one model over 99% of a
         # few hundred thousand ops were repeats of about two thousand distinct
-        # computations. Memoize on
-        # (op, lhs expr, rhs expr, replacement version); the version keeps a hit
-        # valid only while replacements have not moved.
+        # computations. Memoize on (op, lhs.expr, rhs.expr), the operands
+        # resolved through replace(), so a hit never depends on outdated
+        # replacements or ranges. _get_symop_cache empties the memo whenever
+        # replacements change; that drops entries keyed on outdated resolved
+        # forms and is not needed for correctness. mod isn't memoized because
+        # it picks Mod or PythonMod from the operands' value ranges.
         #
         # What is cached is the result sympy expression. Every call site still
         # builds its own SymNode around it, and must: see the comment in
@@ -4246,6 +4328,7 @@ class ShapeEnv:
         # proxy tracing binary_magic_impl returns before it reaches this cache,
         # so nothing being traced is served from here.
         self._symop_cache: dict[Any, Any] = {}
+        self._symop_cache_version = 0
 
         # Each time divisible is changed this should be set to True, this is set in _update_version_counter.
         self._resimplify_floor_div_axioms = True
@@ -4404,6 +4487,7 @@ class ShapeEnv:
                 self.replacements[axiom.lhs] = axiom.rhs
                 added_replacements[axiom.lhs] = axiom.rhs
         self.axioms.update(new_axioms)
+        self._bump_replacements_version()
 
         # We need to freeze the ShapeEnv because any additional modification of
         # the ShapeEnv will cause unsoundness for subsequent specialization calls.
@@ -4415,6 +4499,7 @@ class ShapeEnv:
                 self.axioms.pop(k, None)
             for k in added_replacements:
                 self.replacements.pop(k, None)
+            self._bump_replacements_version()
             self.frozen = False
 
     def check_equal(self, other: ShapeEnv) -> None:
@@ -4448,6 +4533,7 @@ class ShapeEnv:
             "replacements_slocs",
             "_replacements_version_counter",
             "_symop_cache",
+            "_symop_cache_version",
             "_resimplify_floor_div_axioms",
             "_expr_sym_node_id",
             "specialization_stacks",
@@ -4635,7 +4721,6 @@ class ShapeEnv:
             compiler_min=min,
             compiler_max=max,
         )
-        self.size_like.add(a)
 
     @record_shapeenv_event()
     def _constrain_range(self, a: sympy.Expr, min: int, max: int) -> None:
@@ -4654,47 +4739,6 @@ class ShapeEnv:
                 compiler_min=min,
                 compiler_max=max,
             )
-
-    @record_shapeenv_event()
-    def _constrain_unify(self, a: SymInt, b: SymInt) -> None:
-        """
-        Given two SymInts, constrain them so that they must be equal.  NB:
-        this will not work with SymInts that represent nontrivial expressions
-        (yet!)
-        """
-        # TODO: this does not install a deferred runtime assert yet
-
-        # TODO: Maybe dedupe this with _maybe_guard_rel?
-        # Update Feb 2024: this is extra important to do, this doesn't handle
-        # unbacked replacements properly nor does it generate deferred runtime
-        # asserts
-        if not isinstance(a, SymInt):
-            if not isinstance(b, SymInt):
-                if a != b:
-                    raise AssertionError(f"Expected {a} == {b}")
-            else:
-                if not isinstance(b.node.expr, sympy.Symbol):
-                    raise AssertionError("constraining non-Symbols NYI")
-                if b.node.shape_env is not self:
-                    raise AssertionError("b.node.shape_env must be self")
-                self.replacements[b.node.expr] = sympy.Integer(a)
-        else:
-            # TODO: Actually, we can support this as long as one of them is a symbol.
-            # NB: We can't actually do "unification" as our operators are not
-            # injective
-            if not isinstance(a.node.expr, sympy.Symbol):
-                raise AssertionError("constraining non-Symbols NYI")
-            if a.node.shape_env is not self:
-                raise AssertionError("a.node.shape_env must be self")
-            if not isinstance(b, SymInt):
-                self.replacements[a.node.expr] = sympy.Integer(b)
-            else:
-                if a.node.shape_env is not b.node.shape_env:
-                    raise AssertionError("a.node.shape_env must be b.node.shape_env")
-                if not isinstance(b.node.expr, sympy.Symbol):
-                    raise AssertionError("constraining non-Symbols NYI")
-                new_var = self._find(a.node.expr)
-                self.replacements[b.node.expr] = new_var
 
     def _ignore_fresh_unbacked_symbols_tls(self) -> bool:
         return _ignore_fresh_unbacked_symbols_tls()
@@ -4861,7 +4905,7 @@ class ShapeEnv:
 
         Temporarily freezes the ShapeEnv and makes _check_frozen raise
         instead of warn, so that guard-installing code paths produce an
-        exception that is not cached by the _inner_evaluate_expr LRU cache.
+        exception that is not cached by the evaluate_expr LRU caches.
         """
         old_frozen = self.frozen
         old_error = self._error_on_new_guards
@@ -4873,7 +4917,7 @@ class ShapeEnv:
             self.frozen = old_frozen
             self._error_on_new_guards = old_error
 
-    def _get_key(self) -> tuple[int, int, int, int, int]:
+    def _get_key(self) -> tuple[int, int, int, int, int, int]:
         """
         Defines the current "state" of the guards we've accumulated in this ShapeEnv.
         Determines when we need to invalidate our cache
@@ -4883,8 +4927,20 @@ class ShapeEnv:
             len(self.divisible),
             self.num_deferred_runtime_asserts,
             len(self.real_tensor_prop_unbacked_vals),
+            len(self.axioms),
             self._var_to_range_version_counter,
         )
+
+    def _bump_replacements_version(self) -> None:
+        self._replacements_version_counter += 1
+        self._update_version_counter()
+
+    def _get_symop_cache(self) -> dict[Any, Any]:
+        """Returns the symbolic op memo; see Note [symbolic op memo]."""
+        if self._replacements_version_counter != self._symop_cache_version:
+            self._symop_cache.clear()
+            self._symop_cache_version = self._replacements_version_counter
+        return self._symop_cache
 
     def _update_version_counter(self) -> None:
         # if the change to shape env effects self.divisible set
@@ -4956,12 +5012,6 @@ class ShapeEnv:
                             specialization,
                         )
                     )
-            if (
-                config.backed_size_oblivious
-                and isinstance(sym, sympy.Symbol)  # could be static
-                and symbol_is_type(sym, SymT.SIZE)
-            ):
-                self.size_like.add(sym)
             size.append(sym)
 
         # Record tensor exclusion constraints for stable graph selection.
@@ -5333,18 +5383,18 @@ class ShapeEnv:
         dynamic_sizes = symbolic_context.dynamic_sizes  # type: ignore[attr-defined]
         dynamic_strides = symbolic_context.dynamic_strides  # type: ignore[attr-defined]
 
-        # TODO: make this configurable from outside symbolic_context; we made a symbolic_context
-        # decision here where if all sizes are static, we are going to
-        # specialize all of the inner strides/offset too. We don't have to
-        # do this, and arguably we should ALWAYS allow for dynamic offset,
-        # this is cheap.
-        # TODO: This should be DYNAMIC, using DUCK for BC
+        # If all sizes are static, the offset is specialized too. Otherwise a
+        # zero offset stays static so Inductor can prove the input aligned (see
+        # Note: [Input Alignment handling in Inductor]), and any other offset
+        # gets its own [0, inf] symbol: offset 1 has no special meaning and
+        # offsets are unrelated to sizes, so specializing on 1 or duck sizing
+        # would only add recompiles.
+        are_sizes_static = all(r == DimDynamic.STATIC for r in dynamic_sizes)
         dynamic_offset = (
             DimDynamic.STATIC
-            if all(r == DimDynamic.STATIC for r in dynamic_sizes)
-            else DimDynamic.DUCK
+            if ex_storage_offset == 0 or are_sizes_static
+            else DimDynamic.DYNAMIC
         )
-        are_sizes_static = all(r == DimDynamic.STATIC for r in dynamic_sizes)
 
         if len(dynamic_sizes) != dim:
             raise AssertionError(f"{len(dynamic_sizes)} != {dim}")
@@ -5404,14 +5454,15 @@ class ShapeEnv:
                     source=TensorPropertySource(source, TensorProperty.STRIDE, i),
                 )
             )
+        offset_expr = self.create_unspecified_symbol(
+            ex_storage_offset,
+            TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
+            dynamic_dim=dynamic_offset,
+            symbolic_context=symbolic_context,
+        )
+        self._constrain_range(offset_expr, 0, int_oo)
         sym_storage_offset = self.create_symintnode(
-            self.create_symbol(
-                ex_storage_offset,
-                TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
-                dynamic_dim=dynamic_offset,
-                constraint_dim=None,
-                symbolic_context=symbolic_context,
-            ),
+            offset_expr,
             hint=ex_storage_offset,
             source=TensorPropertySource(source, TensorProperty.STORAGE_OFFSET),
         )
@@ -5448,10 +5499,20 @@ class ShapeEnv:
                 i != len(ex_stride) - 1
                 and ex_stride[i] == ex_size[i + 1] * ex_stride[i + 1]
             )
-            if val in (0, 1) and not contiguous_stride:
+            dynamic_stride = dynamic_strides[i]
+            size_one_dynamic = dynamic_stride == DimDynamic.DYNAMIC and ex_size[i] == 1
+            if size_one_dynamic:
+                out_stride = self.create_unspecified_symbol(
+                    val,
+                    TensorPropertySource(source, TensorProperty.STRIDE, i),
+                    dynamic_dim=DimDynamic.DYNAMIC,
+                    constraint_dim=constraint_strides[i],
+                    symbolic_context=symbolic_context,
+                )
+                self._constrain_range(out_stride, 0, int_oo)
+            elif val in (0, 1) and not contiguous_stride:
                 out_stride = sympy.Integer(val)
             else:
-                dynamic_stride = dynamic_strides[i]
                 if dynamic_stride == DimDynamic.INFER_STRIDE and val in candidates:
                     # Set stride to a candidate only for DimDynamic.INFER_STRIDE
                     out_stride = candidates[val]
@@ -5862,58 +5923,8 @@ class ShapeEnv:
             ]
 
         if dynamic_dim is DimDynamic.UNBACKED:
-            # Check if this unbacked dimension has a shape_id.
-            # If so, we allocate a fresh symbol but add a runtime equality check
-            # via torch._check against the existing symbols with the same shape_id.
-            shape_id = None
-            unbacked_min = None
-            unbacked_max = None
-            if (
-                isinstance(symbolic_context, StatelessSymbolicContext)
-                and symbolic_context.shape_ids is not None
-            ):
-                from torch._dynamo.source import TensorPropertySource
-
-                if isinstance(source, TensorPropertySource) and source.idx is not None:
-                    shape_id = symbolic_context.shape_ids.get(source.idx)
-
-            # Check for unbacked bounds
-            if (
-                isinstance(symbolic_context, StatelessSymbolicContext)
-                and symbolic_context.unbacked_bounds is not None
-            ):
-                from torch._dynamo.source import TensorPropertySource
-
-                if isinstance(source, TensorPropertySource) and source.idx is not None:
-                    bounds = symbolic_context.unbacked_bounds.get(source.idx)
-                    if bounds is not None:
-                        unbacked_min, unbacked_max = bounds
-
-            # Always allocate a fresh unbacked symbol
-            out = self.create_unbacked_symint(source).node.expr
-            self._constrain_range_for_size(out)
-
-            # Apply min/max bounds via torch._check if specified
-            if unbacked_min is not None or unbacked_max is not None:
-                out_symint = self.create_symintnode(out, hint=None)
-                if unbacked_min is not None:
-                    torch._check(out_symint >= unbacked_min)
-                if unbacked_max is not None:
-                    torch._check(out_symint <= unbacked_max)
-
-            # Add runtime equality check for shape_id if applicable
-            if shape_id is not None:
-                # `out` is freshly created from an unbacked symbol, so
-                # create_symintnode always wraps it as a SymInt (never an int).
-                out_sym = cast(SymInt, self.create_symintnode(out, hint=None))
-                self._add_shape_id_eq_check(out_sym, shape_id)
-
-            self.unbacked_inputs.add(out)
-
-            if isinstance(symbolic_context, StatefulSymbolicContext) and source_name:
-                symbolic_context.shape_env_to_source_to_symbol_cache[id(self)][
-                    source_name
-                ] = out
+            out = self._create_unbacked_input_symbol(source, symbolic_context)
+            self._cache_symbol_for_source(symbolic_context, source_name, out)
             return out
 
         if do_not_specialize_zero_one:
@@ -5933,10 +5944,7 @@ class ShapeEnv:
 
         if dynamic_dim is DimDynamic.STATIC:
             out = sympy.Integer(val)
-            if isinstance(symbolic_context, StatefulSymbolicContext) and source_name:
-                symbolic_context.shape_env_to_source_to_symbol_cache[id(self)][
-                    source_name
-                ] = out
+            self._cache_symbol_for_source(symbolic_context, source_name, out)
             return out
 
         elif dynamic_dim is DimDynamic.DUCK:
@@ -5959,97 +5967,16 @@ class ShapeEnv:
             # If we're not duck shaping, we always create a new symbol
             # Even if we're duck shaping, if we haven't seen this particular
             # value before, we also create a new symbol
-            symbol_id = self._generate_unique_id(source.name)
-            if type(val) is int or is_nested_int(val):
-                sympy_expr = make_symbol(
-                    SymT.SIZE, symbol_id, positive=positive, integer=True
-                )
-            else:
-                sympy_expr = make_symbol(
-                    SymT.FLOAT, symbol_id, positive=positive, real=True
-                )
-            self.name_to_symbol[sympy_expr.name] = sympy_expr
-            self.source_to_var[source_name] = sympy_expr
-            # We always associate vars to vals
-            if isinstance(val, int):
-                self.backed_var_to_val[sympy_expr] = sympy.Integer(val)
-            elif isinstance(val, float):
-                self.backed_var_to_val[sympy_expr] = sympy.Float(val)
-            else:
-                # Only used for jagged layout nested tensors
-                self.backed_var_to_val[sympy_expr] = SingletonInt(
-                    val.node.nested_int(),
-                    # pyrefly: ignore [missing-attribute]
-                    coeff=val.node.nested_int_coeff(),
-                )
-
-            # Do the appending later, because we always want to populate this
-            self.var_to_sources[sympy_expr] = []
-            # Create a Z3 variable for the new symbol.
-            self._add_z3var(sympy_expr, int)
-
-            if duck:
-                # Make sure to reuse this symbol for subsequent duck shaping
-
-                self.val_to_var[val] = sympy_expr
-
-            if isinstance(val, int):
-                if positive:
-                    # Add assertions for the newly created symbols
-                    self._add_assertion(sympy_expr > 1)
-
-                    # Apply default range, which assumes not zero-one
-                    self.var_to_range[sympy_expr] = self._default_value_range(
-                        do_not_specialize_zero_one
-                    )
-                    self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(
-                        self._get_sloc(
-                            "user code shown is first use of this value--the guard itself is not "
-                            "due user code but due to 0/1 specialization in the framework; to "
-                            "avoid specialization try torch._dynamo.decorators.mark_unbacked(tensor, dim)"
-                            if self.specialize_zero_one
-                            else None
-                        ),
-                        sloc,
-                    )
-                else:
-                    self.var_to_range[sympy_expr] = (
-                        self._default_unspecified_value_range()
-                    )
-                    self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(sloc, sloc)
-
-                # Small performance optimization: if we have a min-max constraint,
-                # we can proactively narrow to that range
-                if isinstance(constraint_dim, StrictMinMaxConstraint):
-                    if duck:
-                        raise AssertionError(
-                            "duck must be False for StrictMinMaxConstraint"
-                        )
-                    self._update_var_to_range(
-                        sympy_expr, constraint_dim.vr, is_constraint=True
-                    )
-
-                vr = self.var_to_range[sympy_expr]
-                if not vr.is_int:
-                    raise AssertionError("vr must be int")
-
-                if val not in vr:
-                    raise ConstraintViolationError(
-                        f"{val} not in range [{vr.lower}, {vr.upper}]"
-                    )
-
-                range_str = f"[{vr.lower}, {vr.upper}]"
-            elif isinstance(val, float):
-                self.var_to_range[sympy_expr] = vr = ValueRanges(-sympy.oo, sympy.oo)
-                self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(sloc, sloc)
-                range_str = f"[{vr.lower}, {vr.upper}]"
-                if not vr.is_float:
-                    raise AssertionError("vr must be float")
-            else:
-                # Skip var_range logic for SingletonInt
-                # Only used for jagged layout nested tensors
-                range_str = ""
-
+            sympy_expr, range_str = self._create_backed_symbol(
+                val,
+                source,
+                source_name,
+                positive,
+                duck,
+                constraint_dim,
+                do_not_specialize_zero_one,
+                sloc,
+            )
             r = sympy_expr
 
             is_debug = config.extended_debug_create_symbol is not None and str(
@@ -6114,11 +6041,173 @@ class ShapeEnv:
             # way)
             self.symbol_guard_counter[r] = 0
 
+        self._cache_symbol_for_source(symbolic_context, source_name, r)
+        return r
+
+    def _create_unbacked_input_symbol(
+        self, source: Source, symbolic_context: SymbolicContext | None
+    ) -> sympy.Expr:
+        # Check if this unbacked dimension has a shape_id.
+        # If so, we allocate a fresh symbol but add a runtime equality check
+        # via torch._check against the existing symbols with the same shape_id.
+        shape_id = None
+        unbacked_min = None
+        unbacked_max = None
+        if (
+            isinstance(symbolic_context, StatelessSymbolicContext)
+            and symbolic_context.shape_ids is not None
+        ):
+            from torch._dynamo.source import TensorPropertySource
+
+            if isinstance(source, TensorPropertySource) and source.idx is not None:
+                shape_id = symbolic_context.shape_ids.get(source.idx)
+
+        # Check for unbacked bounds
+        if (
+            isinstance(symbolic_context, StatelessSymbolicContext)
+            and symbolic_context.unbacked_bounds is not None
+        ):
+            from torch._dynamo.source import TensorPropertySource
+
+            if isinstance(source, TensorPropertySource) and source.idx is not None:
+                bounds = symbolic_context.unbacked_bounds.get(source.idx)
+                if bounds is not None:
+                    unbacked_min, unbacked_max = bounds
+
+        # Always allocate a fresh unbacked symbol
+        out = self.create_unbacked_symint(source).node.expr
+        self._constrain_range_for_size(out)
+
+        # Apply min/max bounds via torch._check if specified
+        if unbacked_min is not None or unbacked_max is not None:
+            out_symint = self.create_symintnode(out, hint=None)
+            if unbacked_min is not None:
+                torch._check(out_symint >= unbacked_min)
+            if unbacked_max is not None:
+                torch._check(out_symint <= unbacked_max)
+
+        # Add runtime equality check for shape_id if applicable
+        if shape_id is not None:
+            # `out` is freshly created from an unbacked symbol, so
+            # create_symintnode always wraps it as a SymInt (never an int).
+            out_sym = cast(SymInt, self.create_symintnode(out, hint=None))
+            self._add_shape_id_eq_check(out_sym, shape_id)
+
+        self.unbacked_inputs.add(out)
+        return out
+
+    def _create_backed_symbol(
+        self,
+        val: IntLikeType | FloatLikeType,
+        source: Source,
+        source_name: str,
+        positive: bool | None,
+        duck: bool,
+        constraint_dim: DimConstraint,
+        do_not_specialize_zero_one: bool,
+        sloc: SLoc,
+    ) -> tuple[sympy.Symbol, str]:
+        symbol_id = self._generate_unique_id(source.name)
+        if type(val) is int or is_nested_int(val):
+            sympy_expr = make_symbol(
+                SymT.SIZE, symbol_id, positive=positive, integer=True
+            )
+        else:
+            sympy_expr = make_symbol(
+                SymT.FLOAT, symbol_id, positive=positive, real=True
+            )
+        self.name_to_symbol[sympy_expr.name] = sympy_expr
+        self.source_to_var[source_name] = sympy_expr
+        # We always associate vars to vals
+        if isinstance(val, int):
+            self.backed_var_to_val[sympy_expr] = sympy.Integer(val)
+        elif isinstance(val, float):
+            self.backed_var_to_val[sympy_expr] = sympy.Float(val)
+        else:
+            # Only used for jagged layout nested tensors
+            self.backed_var_to_val[sympy_expr] = SingletonInt(
+                val.node.nested_int(),
+                # pyrefly: ignore [missing-attribute]
+                coeff=val.node.nested_int_coeff(),
+            )
+
+        # Do the appending later, because we always want to populate this
+        self.var_to_sources[sympy_expr] = []
+        # Create a Z3 variable for the new symbol.
+        self._add_z3var(sympy_expr, int)
+
+        if duck:
+            # Make sure to reuse this symbol for subsequent duck shaping
+
+            self.val_to_var[val] = sympy_expr
+
+        if isinstance(val, int):
+            if positive:
+                # Add assertions for the newly created symbols
+                self._add_assertion(sympy_expr > 1)
+
+                # Apply default range, which assumes not zero-one
+                self.var_to_range[sympy_expr] = self._default_value_range(
+                    do_not_specialize_zero_one
+                )
+                self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(
+                    self._get_sloc(
+                        "user code shown is first use of this value--the guard itself is not "
+                        "due user code but due to 0/1 specialization in the framework; to "
+                        "avoid specialization try torch._dynamo.decorators.mark_unbacked(tensor, dim)"
+                        if self.specialize_zero_one
+                        else None
+                    ),
+                    sloc,
+                )
+            else:
+                self.var_to_range[sympy_expr] = self._default_unspecified_value_range()
+                self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(sloc, sloc)
+
+            # Small performance optimization: if we have a min-max constraint,
+            # we can proactively narrow to that range
+            if isinstance(constraint_dim, StrictMinMaxConstraint):
+                if duck:
+                    raise AssertionError(
+                        "duck must be False for StrictMinMaxConstraint"
+                    )
+                self._update_var_to_range(
+                    sympy_expr, constraint_dim.vr, is_constraint=True
+                )
+
+            vr = self.var_to_range[sympy_expr]
+            if not vr.is_int:
+                raise AssertionError("vr must be int")
+
+            if val not in vr:
+                raise ConstraintViolationError(
+                    f"{val} not in range [{vr.lower}, {vr.upper}]"
+                )
+
+            range_str = f"[{vr.lower}, {vr.upper}]"
+        elif isinstance(val, float):
+            self.var_to_range[sympy_expr] = vr = ValueRanges(-sympy.oo, sympy.oo)
+            self.var_to_range_sloc[sympy_expr] = ValueRangesSLoc(sloc, sloc)
+            range_str = f"[{vr.lower}, {vr.upper}]"
+            if not vr.is_float:
+                raise AssertionError("vr must be float")
+        else:
+            # Skip var_range logic for SingletonInt
+            # Only used for jagged layout nested tensors
+            range_str = ""
+        return sympy_expr, range_str
+
+    def _cache_symbol_for_source(
+        self,
+        symbolic_context: SymbolicContext | None,
+        source_name: str,
+        expr: sympy.Expr,
+    ) -> None:
+        # see note [Tensor Fakification and Symbol Caching]
         if isinstance(symbolic_context, StatefulSymbolicContext) and source_name:
             symbolic_context.shape_env_to_source_to_symbol_cache[id(self)][
                 source_name
-            ] = r
-        return r
+            ] = expr
 
     def add_backed_var_to_val(self, expr: sympy.Symbol, val: int) -> None:
         """Adds a new symbol to the symbolic environment."""
@@ -6328,751 +6417,29 @@ class ShapeEnv:
         # TODO: Make this more efficient by binding all the size/stride/offsets
         # to locals before performing tests on them.
 
-        from torch._dynamo.source import TensorProperty, TensorPropertySource
+        from torch.fx.experimental._produce_guards import _GuardProducer
 
-        # Actual codegen must be delayed as we don't necessarily know what
-        # the symbol mapping is
-        input_guards = []
-
-        symbol_to_source: dict[sympy.Symbol, list[Source]] = collections.defaultdict(
-            list
-        )
-        symbol_to_constraints: defaultdict[sympy.Symbol, set[Constraint]] = (
-            collections.defaultdict(set)
-        )
-        constraint_violations: list[tuple[bool, str, Callable[[], str]]] = []
-
-        printers: list[_ShapeGuardPrinter] = []
-        py_printer = ShapeGuardPythonPrinter(
-            symbol_to_source, source_ref, self.var_to_sources
-        )
-        for lang in langs:
-            if lang in ["python", "verbose_python"]:
-                printers.append(py_printer)
-            elif lang == "cpp":
-                printers.append(
-                    _ShapeGuardCppPrinter(
-                        symbol_to_source, source_ref, self.var_to_sources
-                    )
-                )
-            else:
-                raise NotImplementedError(f"Unknown lang: {lang}")
-
-        def record_constraint_violation(
-            warn_only: bool,
-            debug_name: str,
-            msg: str,
-            hint: Callable[[], str] | None = None,
-        ) -> None:
-            constraint_violations.append(
-                (warn_only, debug_name, lambda: f"{msg}{hint()}" if hint else msg)
-            )
-
-        def is_dim(src: object) -> TypeGuard[TensorPropertySource]:
-            return (
-                isinstance(src, TensorPropertySource)
-                and src.prop is TensorProperty.SIZE
-            )
-
+        producer = _GuardProducer(self, source_ref, langs)
         if equalities_inputs:
-            source_index = {}
-            for i, src in enumerate(sources):
-                source_index[src.name] = i
+            producer.check_equalities_inputs(placeholders, sources, equalities_inputs)
+        producer.track_inputs(placeholders, sources, input_contexts)
 
-            def get_expression(tensor_dim_src: Source) -> sympy.Expr:
-                fake = placeholders[source_index[tensor_dim_src.base.name]]  # type: ignore[attr-defined]
-                if tensor_dim_src.idx is None:  # type: ignore[attr-defined]
-                    raise AssertionError("tensor_dim_src.idx must not be None")
-                symint = fake.shape[tensor_dim_src.idx]  # type: ignore[attr-defined]
-                if isinstance(symint, torch.SymInt):
-                    return symint.node.expr
-                else:
-                    if type(symint) is not int:
-                        raise AssertionError(f"Expected int, got {type(symint)}")
-                    return sympy.Integer(symint)
-
-            for src1, src2 in equalities_inputs.source_pairs:
-                expr1, expr2 = get_expression(src1), get_expression(src2)  # type: ignore[]
-                # Check whether given input shape values satisfy a specified equation s = s'.
-                # - Raise when the equation was violated by the given input shape values.
-                # - Otherwise issue a guard to constrain them.
-                concrete_val = self.evaluate_expr(sympy.Eq(expr1, expr2))
-                if not concrete_val:
-                    raise ConstraintViolationError(
-                        f"{src1.name} = {expr1 if isinstance(expr1, int) else expr1.xreplace(self.backed_var_to_val)}"
-                        " is not equal to "
-                        f"{src2.name} = {expr2 if isinstance(expr2, int) else expr2.xreplace(self.backed_var_to_val)}"
-                    )
-
-            for srcEq, root, fn in equalities_inputs.derived_equalities:
-                expr1 = get_expression(srcEq)
-                # recall that root is either a phantom symbol or an input source
-                if isinstance(root, sympy.Symbol):
-                    expr2, debug_name = root, self.var_to_sources[root][0].name
-                elif isinstance(root, sympy.Integer):
-                    expr2, debug_name = root, str(root)
-                else:
-                    expr2, debug_name = get_expression(root), self._debug_name(root)
-                expr2_ = fn(expr2)
-                # Check whether given input shape values satisfy a specified equation s = fn(s').
-                # - Raise when the equation was violated by the given input shape values.
-                # - Otherwise issue a guard to constrain them.
-                concrete_val = self.evaluate_expr(sympy.Eq(expr1, expr2_))
-                if not concrete_val:
-                    raise ConstraintViolationError(
-                        f"Expected input {srcEq.name} to be equal to "
-                        f"{fn(sympy.Symbol(debug_name))}, "
-                        f"where {debug_name} = {expr2.xreplace(self.backed_var_to_val)}, "
-                        f"but got {expr1.xreplace(self.backed_var_to_val)}"
-                    )
-
-            for phantom_symbol in equalities_inputs.phantom_symbols:
-                if isinstance(phantom_symbol, sympy.Symbol):
-                    # we created additional phantom symbols that are not input shape dimensions
-                    symbol_to_source[phantom_symbol].extend(
-                        self.var_to_sources[phantom_symbol]
-                    )
-
-        # How do we know what the value of s0 is?  Fresh variables can only be
-        # bound by inputs, so there MUST be some other input which binds the
-        # variable.  If there is no such input, this is an error in our
-        # system.  We record where all symbols come from, to help you diagnose
-        # why those symbols didn't occur.
-        #
-        # In fact, generally speaking it is only possible for the "outermost"
-        # user of a ShapeEnv to evaluate the guards, because some inputs may
-        # not be available to inner levels.  For example, Dynamo can guard on
-        # tensors that never actually become graph arguments (they are
-        # pruned).  In this case, only Dynamo knows about these arguments.
-        def track_symint(
-            source: Source, val: IntLikeType, constraint: DimConstraint = None
-        ) -> None:
-            log.debug(
-                "track_symint %s %s %s",
-                LazyString(lambda: source.name),
-                val,
-                constraint,
-            )
-            if isinstance(val, SymInt) and not is_symbolic(val):
-                raise AssertionError("val must be symbolic if it is a SymInt")
-
-            if isinstance(val, SymInt) and (i := val.node.maybe_as_int()) is not None:
-                val = i
-
-            if isinstance(val, SymInt):
-                s = val.node.expr
-                if isinstance(s, sympy.Symbol):
-                    symbol_to_source[s].append(source)
-                    if constraint is not None and not isinstance(
-                        constraint, RelaxedUnspecConstraint
-                    ):
-                        symbol_to_constraints[s].add(constraint)
-                else:
-                    constraint_violated = False
-                    if isinstance(constraint, StrictMinMaxConstraint):
-                        # try inferring the ranges of the expr s
-                        sym_vrs = {
-                            x: self.var_to_range.get(x, None) for x in s.free_symbols
-                        }
-                        if any(vr is None for vr in sym_vrs.values()):
-                            # some of the free symbols in s don't have ranges
-                            constraint_violated = True
-                    elif isinstance(constraint, RelaxedUnspecConstraint):
-                        if s.is_number:
-                            i = int(s)
-                            # Don't complain about 0/1 specialization, we
-                            # expect to have to compile in this case anyway
-                            if i not in (0, 1):
-                                constraint_violated = True
-                    if constraint_violated:
-                        if constraint is None:
-                            raise AssertionError("constraint must not be None")
-
-                        def hint(s: sympy.Expr) -> str:
-                            sexpr = py_printer.doprint(s)
-                            return f"{sexpr}."
-
-                        var_with_range = self._render_range_for_constraint_violation(
-                            source, constraint
-                        )
-                        msg = (
-                            f"Not all values of {var_with_range} are valid because "
-                            f"{self._debug_name(source)} was inferred to be equal to "
-                        )
-                        record_constraint_violation(
-                            constraint.warn_only,
-                            self._debug_name(source),
-                            msg,
-                            hint=functools.partial(hint, s),
-                        )
-
-                input_guards.append((source, s))
-            else:
-                s = sympy.Integer(val)
-                input_guards.append((source, s))
-                constraint_violated = False
-                if isinstance(constraint, StrictMinMaxConstraint):
-                    if not (
-                        s == constraint.vr.lower == constraint.vr.upper
-                    ):  # allow static constraints
-                        constraint_violated = True
-                elif isinstance(constraint, RelaxedUnspecConstraint):
-                    # Don't complain about 0/1 specialization, we
-                    # expect to have to compile in this case anyway
-                    if val not in (0, 1):
-                        constraint_violated = True
-                if constraint_violated:
-                    if constraint is None:
-                        raise AssertionError("constraint must not be None")
-                    var_with_range = self._render_range_for_constraint_violation(
-                        source, constraint
-                    )
-                    user_stack = self.specialization_stacks.get(source, None)
-                    msg = (
-                        f"You marked {self._debug_name(source)} as dynamic but your code "
-                        f"specialized it to be a constant ({val}). If you're using mark_dynamic, "
-                        f"either remove it or use maybe_mark_dynamic. If you're using Dim.DYNAMIC, "
-                        f"replace it with either Dim.STATIC or Dim.AUTO."
-                        + (
-                            "\n\nUser stack:\n" + "".join(user_stack.format())
-                            if user_stack
-                            else ""
-                        )
-                    )
-                    record_constraint_violation(
-                        constraint.warn_only, self._debug_name(source), msg
-                    )
-
-        def track_singletonint_source(source: Source, val: IntLikeType) -> None:
-            if isinstance(val, SymInt) and is_symbolic(val):
-                s = val.node.expr
-                if isinstance(s, sympy.Symbol) and isinstance(
-                    self.backed_var_to_val.get(s), SingletonInt
-                ):
-                    symbol_to_source[s].append(source)
-
-        def track_symfloat(source: Source, val: FloatLikeType) -> None:
-            log.debug("track_symfloat %s %s", LazyString(lambda: source.name), val)
-            if isinstance(val, SymFloat) and not is_symbolic(val):
-                raise AssertionError("val must be symbolic if it is a SymFloat")
-
-            if (
-                isinstance(val, SymFloat)
-                and (f := val.node.maybe_as_float()) is not None
-            ):
-                val = f
-
-            if isinstance(val, SymFloat):
-                s = val.node.expr
-                if isinstance(s, sympy.Symbol):
-                    symbol_to_source[s].append(source)
-                input_guards.append((source, s))
-            else:
-                s = sympy.Float(val)
-                input_guards.append((source, s))
-
-        # pyrefly: ignore [bad-argument-type, no-matching-overload]
-        for t, source, context in zip(placeholders, sources, input_contexts):
-            if isinstance(source, str):
-                from torch._dynamo.source import LocalSource
-
-                source = LocalSource(source)
-            if not isinstance(source, Source):
-                raise AssertionError(f"Expected Source, got {type(source)}")
-            if t is None:
-                continue
-            if isinstance(t, (SymInt, int)):
-                constraint = (
-                    None if context is None else getattr(context, "constraint", None)
-                )
-                track_symint(source, t, constraint)
-                continue
-            elif isinstance(t, (SymFloat, float)):
-                track_symfloat(source, t)
-                continue
-            if not isinstance(t, Tensorlike):
-                raise AssertionError(f"Expected Tensorlike, got {type(t)}")
-            if is_traceable_wrapper_subclass(t):
-                from torch._dynamo.source import AttrSource
-
-                if not isinstance(context, SubclassSymbolicContext):
-                    raise AssertionError(
-                        f"Expected SubclassSymbolicContext, got {type(context)}"
-                    )
-
-                # For most subclasses, we need to track symints on BOTH the
-                # outer and inner tensors.  Some wrapper subclasses expose an
-                # outer size/stride that is fully derived from inner tensors
-                # and metadata; for those, the outer guards are redundant and
-                # can be costly to evaluate on small compiled graphs.
-                # TODO: type this better
-                sources_tensors_constraints: list[tuple[Source, Any, Any, Any]] = []
-                if context.track_outer_size_stride:
-                    sources_tensors_constraints.append(
-                        (
-                            source,
-                            t,
-                            context.constraint_sizes,
-                            context.constraint_strides,
-                        )
-                    )
-                else:
-                    for i, ss in enumerate(t.size()):
-                        track_singletonint_source(
-                            TensorPropertySource(source, TensorProperty.SIZE, i), ss
-                        )
-                    for i, ss in enumerate(t.stride()):
-                        track_singletonint_source(
-                            TensorPropertySource(source, TensorProperty.STRIDE, i), ss
-                        )
-                attrs, _ = t.__tensor_flatten__()
-                for attr in attrs:
-                    match getattr(t, attr):
-                        case torch.Tensor() as inner_t:
-                            inner_context = context.inner_contexts[attr]
-                            sources_tensors_constraints.append(
-                                (
-                                    AttrSource(source, attr),
-                                    inner_t,
-                                    inner_context.constraint_sizes,  # type: ignore[attr-defined]
-                                    inner_context.constraint_strides,  # type: ignore[attr-defined]
-                                )
-                            )
-                        case CustomClassBase():
-                            pass
-                        case unexpected:
-                            raise AssertionError(
-                                f"expected Tensor or CustomClassBase, got {type(unexpected)}"
-                            )
-            else:
-                sources_tensors_constraints = [
-                    (source, t, context.constraint_sizes, context.constraint_strides)  # type: ignore[attr-defined]
-                ]
-
-            for (
-                src,
-                curr_t,
-                constraint_size,
-                constraint_stride,
-            ) in sources_tensors_constraints:
-                if is_sparse_any(curr_t):
-                    for i, ss in enumerate(curr_t.size()):
-                        property_source = TensorPropertySource(
-                            src, TensorProperty.SIZE, i
-                        )
-                        track_symint(property_source, ss, constraint_size[i])
-                else:
-                    for i, ss in enumerate(curr_t.size()):
-                        property_source = TensorPropertySource(
-                            src, TensorProperty.SIZE, i
-                        )
-                        track_symint(property_source, ss, constraint_size[i])
-
-                    for i, ss in enumerate(curr_t.stride()):
-                        property_source = TensorPropertySource(
-                            src, TensorProperty.STRIDE, i
-                        )
-                        track_symint(property_source, ss, constraint_stride[i])
-                    track_symint(
-                        TensorPropertySource(src, TensorProperty.STORAGE_OFFSET),
-                        curr_t.storage_offset(),
-                    )
-
-        # 1. Every input must equal the final simplified symbolic expression
-        #    stored on the placeholder.  Given a placeholder (s0*2, s1),
-        #    if we have an input (2, 3), we must show s0*2 == 2 and s1 == 3.
-        #    This does a lot of work: it covers duck sizing and equality guards.
-        all_exprs: list[list[str]] = [[] for _ in langs]
-
-        self.dim_constraints = DimConstraints(
-            symbol_to_source,
+        self.dim_constraints = dim_constraints = DimConstraints(
+            producer.symbol_to_source,
             self.backed_var_to_val,
-            set(symbol_to_constraints.keys()),
+            set(producer.symbol_to_constraints.keys()),
             self.source_name_to_debug_name,
         )
 
         if not _simplified:
-            for source, expr in input_guards:
-                srcname = source.name
-                if self._translation_validation_enabled:
-                    # Ignore sources that were not turned into SymInts.
-                    if srcname in self.source_to_symbol:
-                        self._add_target_expr(
-                            sympy.Eq(self.source_to_symbol[srcname], expr)
-                        )
-
-                # Small optimization
-                if (
-                    isinstance(expr, sympy.Symbol)
-                    and symbol_to_source.get(expr)
-                    and source == symbol_to_source[expr][0]
-                ):
-                    continue
-
-                # This logic excludes static values found on tensors from guarding, because
-                # dynamo's check_tensor_fn does that (see guards.cpp).
-                # However, for non tensor sources, we still need to guard here.
-                if ignore_static and isinstance(source, TensorPropertySource):
-                    if expr.is_number:
-                        self.log.debug(
-                            "Skipping guard %s", f"{source_ref(source)} == {expr}"
-                        )
-                        continue
-
-                if is_dim(source):
-                    self.dim_constraints.add_equality(source, expr)
-
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    res = f"{printer.print_source(source)} == {printer.doprint(expr)}"
-
-                    if lang == "verbose_python":
-                        if (s0 := self.source_to_var.get(srcname)) is not None:
-                            if source != self.var_to_sources[s0][0]:
-                                res = (
-                                    f"{res}  # duck sizing added this equality because these "
-                                    f"variables had the same size {self.backed_var_to_val[s0]} "
-                                    "(to avoid this specialization, set torch.fx.experimental._config.use_duck_shape = False)"
-                                )
-                            elif (sloc := self.replacements_slocs.get(s0)) is not None:
-                                res = f"{res}  # {sloc}"
-                            else:
-                                res = f"{res}  # (unknown var {s0}, please file a bug)"
-                        else:
-                            res = f"{res}  # (unknown source {srcname}, please file a bug)"
-                    exprs.append(res)
-
-                if (
-                    isinstance(source, TensorPropertySource)
-                    and source.prop is TensorProperty.SIZE
-                    and equalities_inputs
-                    and len(expr.free_symbols) == 1
-                ):
-                    symbol = next(iter(expr.free_symbols))
-                    if (
-                        isinstance(expr, sympy.Symbol)
-                        and expr in symbol_to_constraints
-                        and not equalities_inputs.is_equal(
-                            source, symbol_to_source[expr][0]
-                        )
-                    ):
-                        msg = (
-                            f"The values of {self._debug_name(source)} = {source.name} and "
-                            f"{self._debug_name(symbol_to_source[expr][0])} = {symbol_to_source[expr][0].name} "
-                            "must always be equal."
-                        )
-                        record_constraint_violation(
-                            equalities_inputs.warn_only, self._debug_name(source), msg
-                        )
-
-                    if (
-                        not isinstance(expr, sympy.Symbol)
-                        and symbol in symbol_to_constraints
-                        and not equalities_inputs.is_derived(
-                            source,
-                            symbol_to_source[symbol][0],
-                            lambda x: expr.xreplace({symbol: x}),
-                        )
-                    ):
-                        src = symbol_to_source[symbol][0]
-                        msg = (
-                            f"The values of {self._debug_name(source)} = {source.name} must always be related to "
-                            f"the values of {self._debug_name(src)} = {src.name} by "
-                            f"{self._debug_name(source)} = {expr.xreplace({symbol: sympy.sympify(self._debug_name(src))})}."
-                        )
-                        record_constraint_violation(
-                            equalities_inputs.warn_only, self._debug_name(source), msg
-                        )
-
-                # NB: Not necessary to report constraint violations here:
-                # constraints are guaranteed to be on symbols (we've already
-                # caught constants and non-atomic expressions), so we only
-                # have relational constraints, but we don't support those
-                # at the moment
-
-        # 2. Every guard must evaluate to True (but remember many guards
-        #    like s0 == s1*2 because trivial due to simplification)
-        issued = set()
-
-        def issue_guard(guard: ShapeGuard) -> None:
-            expr = self.simplify(guard.expr)
-
-            # Avoid re-issuing the same guard.
-            if expr in issued:
-                return
-
-            issued.add(expr)
-
-            try:
-                is_trivial = False
-                if any(
-                    is_dim(source)
-                    for s in expr.free_symbols
-                    for source in symbol_to_source.get(s, ())
-                ):
-                    if self.dim_constraints is None:
-                        raise AssertionError("dim_constraints must not be None")
-                    is_trivial = self.dim_constraints.add(expr)
-
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    guard_expr = printer.doprint(expr)
-                    if lang == "verbose_python":
-                        guard_expr = f"{guard_expr}  # {guard.sloc}"
-                    exprs.append(guard_expr)
-
-                self._add_target_expr(expr)
-                # A non-relational constraint on a single sizevar can violate
-                # a constraint
-                if not is_trivial and len(expr.free_symbols) == 1:
-                    symbol = next(iter(expr.free_symbols))
-                    # Subclasses opting out of outer size/stride tracking leave their
-                    # outer dims out of symbol_to_source; fall back as _print_Symbol does.
-                    sources = symbol_to_source.get(symbol) or self.var_to_sources.get(
-                        symbol
-                    )
-                    if not sources:
-                        return
-                    source = sources[0]
-                    constraints = symbol_to_constraints[symbol]
-                    for c in constraints:
-                        if isinstance(c, StrictMinMaxConstraint):
-                            var_with_range = (
-                                self._render_range_for_constraint_violation(source, c)
-                            )
-                            msg = (
-                                f"Not all values of {var_with_range} "
-                                f"satisfy the generated guard {py_printer.doprint(expr)}."
-                            )
-                            record_constraint_violation(
-                                c.warn_only, self._debug_name(source), msg
-                            )
-                        elif isinstance(c, RelaxedUnspecConstraint):
-                            # This is fine, we allow guards here as long as it
-                            # didn't constrain it to one value  (we don't
-                            # actually know this; this depends on our
-                            # ValueRanges reasoning capability)
-                            pass
-                        else:
-                            raise AssertionError(f"unrecognized constraint {c}")
-            except Exception:
-                self.log.warning("Failing guard allocated at %s", guard.sloc)
-                raise
-
-        # First, issue all guards.
-        # This removes all the checks that follow from bounds
-        # We could simply emit those and also the bounds 2 <= size when necessary
-        for guard in guards if guards is not None else self.guards:
-            if (
-                self._maybe_evaluate_static(
-                    guard.expr, axioms=(), size_oblivious=guard.size_oblivious
-                )
-                is not None
-            ):
-                continue
-
-            issue_guard(guard)
-
-        # Because there are guards that export's constraint solver can suggest good fixes for, that we may have
-        # deferred as runtime asserts, and that produce_guards() alone won't do anything with (e.g. divisiblity guards),
-        # we want to send runtime asserts to export's constraint solver too. These will still stay in the graph as asserts,
-        # but export's constraint solver can decide whether to do anything with them (i.e. raise an error and provide
-        # suggested fixes, or decide it's out of scope and leave as a runtime assert in the graph).
-        for ra in self.deferred_runtime_asserts.get(None, []):
-            if self._maybe_evaluate_static(ra.expr, axioms=()) is not None:
-                continue
-            expr = self.simplify(ra.expr)
-
-            self.dim_constraints.add(expr)
-
-        # 3. Every symbol must be within its value range (this handles 0/1
-        # specialization too).
-        for symbol, sources in symbol_to_source.items():
-            r = self.var_to_range.get(symbol)
-            if r is None:
-                continue
-            vr_sloc = self.var_to_range_sloc[symbol]
-
-            if not sources:
-                raise AssertionError(f"sources must not be empty for symbol {symbol}")
-            bounds: list[sympy.Basic] = []
-            rf = source_ref(sources[0])
-            verbose_expr = ""
-            if r.lower not in (-sympy.oo, -int_oo):
-                if any(is_dim(source) for source in sources):
-                    self.dim_constraints.add(sympy.Ge(symbol, r.lower))
-                # Only print lower bound in simplified mode if it is not the
-                # default
-                if not _simplified or r.lower != self._default_value_range().lower:
-                    bounds.append(sympy.Le(r.lower, symbol, evaluate=False))
-                verbose_expr = f"{r.lower} <= {rf}  # {vr_sloc.lower}"
-            if r.upper not in (sympy.oo, int_oo):
-                if any(is_dim(source) for source in sources):
-                    self.dim_constraints.add(sympy.Le(symbol, r.upper))
-                # nontrivial upper bound is always interesting
-                bounds.append(sympy.Le(symbol, r.upper, evaluate=False))
-                if verbose_expr:
-                    verbose_expr = f"{r.lower} <= {rf} <= {r.upper}  # {vr_sloc.lower} and {vr_sloc.upper}"
-                else:
-                    verbose_expr = f"{rf} <= {r.upper}  # {vr_sloc.upper}"
-            if bounds:
-                bound = sympy.And(*bounds, evaluate=False)
-
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    if lang == "verbose_python":
-                        exprs.append(verbose_expr)
-                    else:
-                        exprs.append(printer.doprint(bound))
-                # NB: verbose_exprs are done above
-
-                # Check constraints
-                constraints = symbol_to_constraints[symbol]
-                for c in constraints:
-                    if isinstance(c, StrictMinMaxConstraint):
-                        # TODO: With int_oo, I think this condition is a noop
-                        # now
-                        if not (c.vr & self._default_value_range()).issubset(r):
-                            source = sources[0]
-
-                            expr = sympy.And(
-                                sympy.Le(r.lower, symbol), sympy.Le(symbol, r.upper)
-                            )
-                            guard_expr = py_printer.doprint(expr)
-                            var_with_range = (
-                                self._render_range_for_constraint_violation(source, c)
-                            )
-                            msg = f"Not all values of {var_with_range} satisfy the generated guard {guard_expr}"
-                            record_constraint_violation(
-                                c.warn_only,
-                                self._debug_name(source),
-                                msg,
-                            )
-            # We NaN specialize, which means similar to 0/1 specialization we
-            # should assume that the float is NOT nan.  This is load bearing
-            # if you have something like an equality guard, nan will play
-            # merry hell with the reasoning.
-            if symbol_is_type(symbol, SymT.FLOAT):
-                res = f"not math.isnan({py_printer.print_source(sources[0])})"
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    if lang == "verbose_python":
-                        exprs.append(
-                            f"{res}  # implicit guard for float input due to NaN specialization in the framework"
-                        )
-                    elif lang == "python":
-                        exprs.append(res)
-                    elif lang == "cpp":
-                        exprs.append(f"~std::isnan({printer.print_source(sources[0])})")
-                    else:
-                        raise NotImplementedError(f"Unimplemented for lang: {lang}")
-
-        # Exclusion guard for stable graph selection with automatic dynamic.
-        #
-        # When automatic_dynamic promotes a static dim to dynamic, the new
-        # (more general) graph is inserted *before* the old (specialized) graph
-        # in the guard cache.  Without an exclusion guard, inputs that exactly
-        # match the old graph's static sizes would be captured by the new
-        # dynamic graph instead, violating the invariant "once an input is
-        # served by graph X it is always served by graph X". This condition
-        # is true iff there is no branching on dynamic shapes.
-        #
-        # Soundness argument (cache-flip / LIFO order):
-        #   Graph_new sits before Graph_old in the cache.  Graph_old accepts
-        #   only inputs whose sizes match its static constraints exactly.
-        #   Graph_new must therefore reject exactly that set of inputs so they
-        #   fall through to Graph_old.  The excluded values are the static
-        #   sizes from Graph_old, so the guard
-        #       Or(Ne(s0, v0), Ne(s1, v1), ...)
-        #   passes iff at least one dim differs from the old sizes — i.e. the
-        #   input does NOT fully match Graph_old.  Conversely, when every dim
-        #   matches the old sizes the guard fails and the input falls through
-        #   to Graph_old, which is guaranteed to accept it.
-        #
-        # Theorem: For graphs G0, ..., Gn compiled via progressive dynamism
-        # (one dim per step), each input is accepted by at most one graph.
-        #
-        #   Setup: G0 is all-static with shape S. Gk is created by making
-        #   dim d_k dynamic, with exclusion guard d_k != S[d_k].
-        #
-        #   Proof by induction on n:
-        #
-        #   Base case (n=0): Only G0, all-static. Trivially unique.
-        #
-        #   Inductive step: Assume the property holds for G0, ..., G_{n-1}.
-        #   We add Gn with newly-dynamic dim d_n and exclusion d_n != S[d_n].
-        #
-        #   For any input X that passes Gn's shape guards, exactly one of:
-        #
-        #   Case A — exclusion passes (X[d_n] != S[d_n]):
-        #     Dim d_n is static in all G0, ..., G_{n-1} with value S[d_n],
-        #     so X fails all prior graphs on that dim. Only Gn accepts X.
-        #
-        #   Case B — exclusion rejects (X[d_n] == S[d_n]):
-        #     X matches Gn's shape guards on all other dims, and matches
-        #     the static value for d_n. So X satisfies G_{n-1}'s shape
-        #     guards. By the inductive hypothesis, exactly one of
-        #     G0, ..., G_{n-1} accepts X. Gn rejects X.
-        #
-        #   Corollary: Evaluation order does not affect correctness.
-        #
-        # All exclusion pairs across all tensors and scalars are flattened
-        # into a single list — each pair is just (symbol, excluded_int),
-        # and the multi-tensor case is the same logic as multi-dim within
-        # one tensor.  The combined Or rejects only when ALL pairs match
-        # simultaneously, which is the exact condition for Graph_old to
-        # accept.  If the current concrete values already match every
-        # excluded value the guard is skipped (it would fail on creation).
-        import torch._dynamo.config as dynamo_config
-
-        if (
-            dynamo_config.automatic_dynamic_exclusion_guard
-            and not dynamo_config.enable_compiler_collectives
-            and self.exclusion_constraints
-        ):
-            all_pairs = [
-                (sym, val)
-                for sym, val in self.exclusion_constraints
-                if symbol_to_source.get(sym)
-            ]
-            if all_pairs and not all(
-                self.backed_var_to_val.get(sym) == val for sym, val in all_pairs
-            ):
-                if len(all_pairs) == 1:
-                    excl_expr = sympy.Ne(
-                        all_pairs[0][0], all_pairs[0][1], evaluate=False
-                    )
-                else:
-                    excl_expr = sympy.Or(
-                        *[sympy.Ne(sym, val, evaluate=False) for sym, val in all_pairs]
-                    )
-                for exprs, printer, lang in zip(all_exprs, printers, langs):
-                    guard_expr = printer.doprint(excl_expr)
-                    if lang == "verbose_python":
-                        guard_expr = (
-                            f"{guard_expr}  # exclusion guard for automatic dynamic"
-                        )
-                    exprs.append(guard_expr)
-
-        if constraint_violations:
-            warn_msgs: list[str] = []
-            error_msgs: list[str] = []
-            debug_names = set()
-            for warn_only, debug_name, msg_cb in constraint_violations:
-                if warn_only:
-                    str_msg = f"  {len(warn_msgs) + 1}. {msg_cb()}"
-                    warn_msgs.append(str_msg)
-                else:
-                    str_msg = f"  - {msg_cb()}"
-                    error_msgs.append(str_msg)
-                    # pyrefly: ignore [bad-argument-type]
-                    debug_names.add(debug_name)
-            if len(error_msgs) > 0:
-                debug_names_str = ", ".join(sorted(debug_names))
-                err = "\n".join(error_msgs)
-                raise ConstraintViolationError(
-                    f"Constraints violated ({debug_names_str})! "
-                    'For more information, run with TORCH_LOGS="+dynamic".\n'
-                    f"{err}"
-                )
-            elif len(warn_msgs) > 0:
-                log.debug("%s Warning only constraints violated", len(warn_msgs))
+            producer.emit_input_guards(
+                dim_constraints, ignore_static, equalities_inputs
+            )
+        producer.issue_guards(dim_constraints, guards)
+        producer.add_runtime_asserts_to_dim_constraints(dim_constraints)
+        producer.emit_value_range_guards(dim_constraints, _simplified)
+        producer.emit_exclusion_guard()
+        producer.raise_constraint_violations()
 
         signpost_event(
             "dynamic",
@@ -7080,8 +6447,8 @@ class ShapeEnv:
             {
                 **self.co_fields,
                 **self.counter,
-                "num_guards": len(all_exprs[0]),
-                "free_symbols": sum(1 for v in symbol_to_source.values() if v),
+                "num_guards": len(producer.all_exprs[0]),
+                "free_symbols": sum(1 for v in producer.symbol_to_source.values() if v),
                 # The keys are meaningless from an aggregate perspective, so
                 # don't include them.  Biggest first.
                 "symbol_guard_counts": sorted(
@@ -7118,17 +6485,7 @@ class ShapeEnv:
         if guards is None:
             self._check_translation_validate()
 
-        helpers: list[_ShapeGuardsHelper] = []
-        for exprs, printer, lang in zip(all_exprs, printers, langs):
-            if lang == "cpp":
-                if not isinstance(printer, _ShapeGuardCppPrinter):
-                    raise AssertionError(
-                        f"Expected _ShapeGuardCppPrinter, got {type(printer)}"
-                    )
-                helpers.append(_CppShapeGuardsHelper(exprs, printer.source_to_symbol))
-            else:
-                helpers.append(_ShapeGuardsHelper(exprs))
-        return helpers
+        return producer.helpers()
 
     def produce_guards_expression(
         self,
@@ -7152,7 +6509,18 @@ class ShapeEnv:
             ignore_static=ignore_static,
         )
         if produced_guards:
-            return " and ".join(produced_guards)
+            if len(produced_guards) == 1:
+                return produced_guards[0]
+
+            def _maybe_parenthesize(guard: str) -> str:
+                body = ast.parse(guard, mode="eval").body
+                if isinstance(body, (ast.IfExp, ast.Lambda, ast.NamedExpr)) or (
+                    isinstance(body, ast.BoolOp) and isinstance(body.op, ast.Or)
+                ):
+                    return f"({guard})"
+                return guard
+
+            return " and ".join(_maybe_parenthesize(g) for g in produced_guards)
         return None
 
     # Creates FX placeholders in the ShapeEnv, so it must be replayable like any
@@ -7262,10 +6630,7 @@ class ShapeEnv:
         return [
             self.simplify(guard.expr)
             for guard in self.guards
-            if self._maybe_evaluate_static(
-                guard.expr, axioms=(), size_oblivious=guard.size_oblivious
-            )
-            is None
+            if self._maybe_evaluate_static(guard.expr, axioms=()) is None
         ]
 
     def format_guards(self, verbose: bool = False) -> str:
@@ -7276,22 +6641,10 @@ class ShapeEnv:
             for guard in self.guards
         )
 
-    def bound_sympy(
-        self, expr: sympy.Expr, size_oblivious: bool = False
-    ) -> ValueRanges[sympy.Expr]:
+    def bound_sympy(self, expr: sympy.Expr) -> ValueRanges[sympy.Expr]:
         """Given a sympy expression, computes a ValueRanges bound for what values it can be"""
         # TODO: maybe it's guaranteed x in is var_to_range?
         var_to_range = {x: self.var_to_range.get(x, None) for x in expr.free_symbols}
-        if size_oblivious:
-            # Clamp values of size-like variables
-            # NB: discarding the old upper bound in intentional, per
-            # https://github.com/pytorch/pytorch/pull/123675
-            for x in self.size_like & var_to_range.keys():
-                if var_to_range[x] is not None:
-                    # NB: do NOT set upper to 2 ** 48, we're using this solely
-                    # to determine if we can do size-like replacement, the
-                    # upper bound is irrelevant here
-                    var_to_range[x] = ValueRanges(2, int_oo)
         return bound_sympy(expr, var_to_range)  # type: ignore[arg-type]
 
     @_lru_cache
@@ -7449,24 +6802,20 @@ class ShapeEnv:
             return result
         return None
 
-    def _maybe_evaluate_range_only(
-        self,
-        expr: sympy.Basic,
-        fallback: sympy.Basic | None = None,
-    ) -> sympy.Basic | None:
+    def _maybe_evaluate_range_only(self, expr: sympy.Basic) -> sympy.Basic | None:
         """
         Lightweight range-based evaluation using only bound_sympy (value range
         analysis), without expensive simplification, axiom matching, or symbol
         reallocation.
 
         Returns the resolved value if range analysis determines it, otherwise
-        returns fallback.
+        returns None.
         """
         var_ranges = {x: self.var_to_range.get(x) for x in expr.free_symbols}
         out = bound_sympy(expr, var_ranges)  # type: ignore[arg-type]
         if out.is_singleton():
             return out.lower
-        return fallback
+        return None
 
     @_lru_cache
     def _maybe_evaluate_static(
@@ -7475,7 +6824,6 @@ class ShapeEnv:
         *,
         unbacked_only: bool = False,
         compute_hint: bool = False,
-        size_oblivious: bool = False,
         axioms: tuple[SympyBoolean] | None = None,
         var_to_range: tuple[tuple[sympy.Symbol, ValueRanges[sympy.Expr]]] | None = None,
     ) -> sympy.Basic | None:
@@ -7495,12 +6843,7 @@ class ShapeEnv:
         # axioms with compute hint NYE
         if compute_hint and axioms:
             raise AssertionError("compute_hint and axioms cannot both be set")
-        expr = self.simplify(
-            expr,
-            size_oblivious,
-            axioms=axioms,
-            var_to_range=var_to_range,
-        )
+        expr = self.simplify(expr, axioms=axioms, var_to_range=var_to_range)
 
         if compute_hint:
             expr = expr.xreplace(self.backed_var_to_val).xreplace(
@@ -7514,10 +6857,7 @@ class ShapeEnv:
             return singleton_int_expr
 
         def resimplify_floor_div(axioms: dict[sympy.Expr, sympy.Expr]) -> None:
-            if not self._resimplify_floor_div_axioms:
-                return
-            self._resimplify_floor_div_axioms = False
-            new_items = {}
+            new_items: dict[sympy.Expr, sympy.Expr] = {}
             for k, v in list(axioms.items()):
                 # A FloorDiv in implications could have became CleanDiv at this point, due to new facts
                 # to the shapeEnv. This handles such issue but its not ideal. This is the only expression
@@ -7530,16 +6870,20 @@ class ShapeEnv:
 
         # Pattern matching
         if axioms is None:
-            resimplify_floor_div(self.axioms)
+            if self._resimplify_floor_div_axioms:
+                self._resimplify_floor_div_axioms = False
+                resimplify_floor_div(self.axioms)
+                self._update_version_counter()
             subst = self.axioms
         else:
             subst = {}
             expr_free_symbols = expr.free_symbols
             for e in axioms:
-                if e.free_symbols.issubset(expr_free_symbols):
+                if _axiom_free_symbols(e).issubset(expr_free_symbols):
                     subst.update(dict(self.get_implications(self.simplify(e))))
 
-            resimplify_floor_div(subst)
+            if self._resimplify_floor_div_axioms:
+                resimplify_floor_div(subst)
 
         expr = expr.xreplace(subst)
         # TODO: compute hint might have gotten broken here
@@ -7559,25 +6903,22 @@ class ShapeEnv:
                 s,
                 var_ranges.get(s),
                 self.backed_var_to_val.get(s),
-                s in self.size_like,
             )
             for s in sorted(fs, key=str)  # TODO: speed up sort?
         )
 
-        r = _maybe_evaluate_static_worker(
-            expr, symbol_info, unbacked_only, size_oblivious
-        )
+        r = _maybe_evaluate_static_worker(expr, symbol_info, unbacked_only)
         return r
 
-    @_lru_cache
+    @functools.partial(_lru_cache, replacements_and_ranges=True)
     def replace(self, expr: _SympyT) -> _SympyT:
         """
         Apply symbol replacements to any symbols in the given expression.
 
         IMPORTANT: The output of this method MUST depend only on
-        self.replacements and the input expr. Do not add dependencies on other
-        mutable state. SymNode.expr uses _replacements_version_counter (which
-        tracks only replacement changes) to cache calls to this method, so
+        self.replacements, self.var_to_range and the input expr (see _find).
+        This cache and SymNode.expr are invalidated only by
+        _replacements_version_counter and _var_to_range_version_counter, so
         depending on other state would cause stale cache results.
         """
         replacements: dict[sympy.Basic, sympy.Basic] = {}
@@ -7611,7 +6952,6 @@ class ShapeEnv:
     def simplify(
         self,
         expr: _SympyT,
-        size_oblivious: bool = False,
         *,
         axioms: tuple[SympyBoolean] | None = None,
         var_to_range: tuple[tuple[sympy.Symbol, ValueRanges[sympy.Expr]]] | None = None,
@@ -7620,174 +6960,169 @@ class ShapeEnv:
         expr = safe_expand(expr)
         expr = self.replace(expr)
 
-        if not size_oblivious:
-            range_env = (
-                self.var_to_range if var_to_range is None else dict(var_to_range)
-            )
-            le_cache: dict[tuple[sympy.Basic, sympy.Basic, bool], bool] = {}
+        range_env = self.var_to_range if var_to_range is None else dict(var_to_range)
+        le_cache: dict[tuple[sympy.Basic, sympy.Basic, bool], bool] = {}
 
-            # Keep these cheap checks ahead of bound_sympy; Min/Max
-            # simplification is hot and full interval analysis is noticeably
-            # more expensive on unprovable comparisons.
-            def is_nonnegative_value(value: sympy.Expr) -> bool:
-                try:
-                    return bool(value >= 0)
-                except TypeError:
-                    return False
-
-            def is_nonnegative_term(term: sympy.Expr) -> bool:
-                if term.is_number:
-                    return is_nonnegative_value(term)
-                if term.is_nonnegative:
-                    return True
-                if term.is_Symbol:
-                    vr = range_env.get(term)
-                    return vr is not None and is_nonnegative_value(vr.lower)
+        # Keep these cheap checks ahead of bound_sympy; Min/Max
+        # simplification is hot and full interval analysis is noticeably
+        # more expensive on unprovable comparisons.
+        def is_nonnegative_value(value: sympy.Expr) -> bool:
+            try:
+                return bool(value >= 0)
+            except TypeError:
                 return False
 
-            def is_nonnegative_sum(expr: sympy.Expr) -> bool:
-                if not isinstance(expr, sympy.Add):
-                    return is_nonnegative_term(expr)
-                return all(is_nonnegative_term(term) for term in expr.args)
+        def is_nonnegative_term(term: sympy.Expr) -> bool:
+            if term.is_number:
+                return is_nonnegative_value(term)
+            if term.is_nonnegative:
+                return True
+            if term.is_Symbol:
+                vr = range_env.get(term)
+                return vr is not None and is_nonnegative_value(vr.lower)
+            return False
 
-            def lower_bound_term(term: sympy.Expr) -> sympy.Expr | None:
-                if term.is_number:
-                    return term
+        def is_nonnegative_sum(expr: sympy.Expr) -> bool:
+            if not isinstance(expr, sympy.Add):
+                return is_nonnegative_term(expr)
+            return all(is_nonnegative_term(term) for term in expr.args)
 
-                coeff, base = term.as_coeff_Mul()
-                if base == 1:
-                    return coeff
-                if not coeff.is_number:
-                    return None
+        def lower_bound_term(term: sympy.Expr) -> sympy.Expr | None:
+            if term.is_number:
+                return term
 
-                if base.is_Symbol:
-                    vr = range_env.get(base)
-                    if vr is not None:
-                        try:
-                            if bool(coeff >= 0):
-                                return coeff * vr.lower
-                            return coeff * vr.upper
-                        except TypeError:
-                            return None
-                    if base.is_nonnegative and is_nonnegative_value(coeff):
-                        return sympy.Integer(0)
+            coeff, base = term.as_coeff_Mul()
+            if base == 1:
+                return coeff
+            if not coeff.is_number:
                 return None
 
-            def lower_bound(expr: sympy.Expr) -> sympy.Expr | None:
-                if not isinstance(expr, sympy.Add):
-                    return lower_bound_term(expr)
-
-                result = sympy.Integer(0)
-                for term in expr.args:
-                    term_bound = lower_bound_term(term)
-                    if term_bound is None:
-                        return None
-                    result += term_bound
-                return result
-
-            def definitely_le(
-                a: sympy.Basic,
-                b: sympy.Basic,
-                *,
-                use_static_fallback: bool = False,
-            ) -> bool:
-                cache_key = (a, b, use_static_fallback)
-                if cache_key in le_cache:
-                    return le_cache[cache_key]
-
-                if a == b:
-                    le_cache[cache_key] = True
-                    return True
-                diff = b - a  # type: ignore[operator]
-                diff_lower = lower_bound(diff)
-                if diff_lower is not None and is_nonnegative_value(diff_lower):
-                    le_cache[cache_key] = True
-                    return True
-                if is_nonnegative_sum(diff):
-                    le_cache[cache_key] = True
-                    return True
-
-                comparison_ranges = {
-                    s: vr
-                    for s in diff.free_symbols
-                    if (vr := range_env.get(s)) is not None
-                }
-                if comparison_ranges:
+            if base.is_Symbol:
+                vr = range_env.get(base)
+                if vr is not None:
                     try:
-                        diff_range = bound_sympy(safe_expand(diff), comparison_ranges)
-                        if bool(diff_range.lower >= 0):
-                            le_cache[cache_key] = True
-                            return True
-                    except (AttributeError, KeyError, NotImplementedError, TypeError):
-                        pass
+                        if bool(coeff >= 0):
+                            return coeff * vr.lower
+                        return coeff * vr.upper
+                    except TypeError:
+                        return None
+                if base.is_nonnegative and is_nonnegative_value(coeff):
+                    return sympy.Integer(0)
+            return None
 
-                if use_static_fallback:
-                    comparison = sympy.Le(a, b)
-                    if comparison is sympy.true:
+        def lower_bound(expr: sympy.Expr) -> sympy.Expr | None:
+            if not isinstance(expr, sympy.Add):
+                return lower_bound_term(expr)
+
+            result = sympy.Integer(0)
+            for term in expr.args:
+                term_bound = lower_bound_term(term)
+                if term_bound is None:
+                    return None
+                result += term_bound
+            return result
+
+        def definitely_le(
+            a: sympy.Basic,
+            b: sympy.Basic,
+            *,
+            use_static_fallback: bool = False,
+        ) -> bool:
+            cache_key = (a, b, use_static_fallback)
+            if cache_key in le_cache:
+                return le_cache[cache_key]
+
+            if a == b:
+                le_cache[cache_key] = True
+                return True
+            diff = b - a  # type: ignore[operator]
+            diff_lower = lower_bound(diff)
+            if diff_lower is not None and is_nonnegative_value(diff_lower):
+                le_cache[cache_key] = True
+                return True
+            if is_nonnegative_sum(diff):
+                le_cache[cache_key] = True
+                return True
+
+            comparison_ranges = {
+                s: vr for s in diff.free_symbols if (vr := range_env.get(s)) is not None
+            }
+            if comparison_ranges:
+                try:
+                    diff_range = bound_sympy(safe_expand(diff), comparison_ranges)
+                    if bool(diff_range.lower >= 0):
                         le_cache[cache_key] = True
                         return True
-                    if comparison is sympy.false:
-                        le_cache[cache_key] = False
-                        return False
+                except (AttributeError, KeyError, NotImplementedError, TypeError):
+                    pass
 
-                    result = (
-                        self._maybe_evaluate_static(
-                            comparison,
-                            axioms=axioms,
-                            var_to_range=var_to_range,
-                        )
-                        is sympy.true
+            if use_static_fallback:
+                comparison = sympy.Le(a, b)
+                if comparison is sympy.true:
+                    le_cache[cache_key] = True
+                    return True
+                if comparison is sympy.false:
+                    le_cache[cache_key] = False
+                    return False
+
+                result = (
+                    self._maybe_evaluate_static(
+                        comparison,
+                        axioms=axioms,
+                        var_to_range=var_to_range,
                     )
-                    le_cache[cache_key] = result
-                    return result
+                    is sympy.true
+                )
+                le_cache[cache_key] = result
+                return result
 
-                le_cache[cache_key] = False
-                return False
+            le_cache[cache_key] = False
+            return False
 
-            min_max_replacements: dict[sympy.Basic, sympy.Basic] = {}
-            for atom in expr.atoms(Min, Max):  # type: ignore[has-type]
-                args = list(atom.args)
-                if len(args) < 2:
+        min_max_replacements: dict[sympy.Basic, sympy.Basic] = {}
+        for atom in expr.atoms(Min, Max):  # type: ignore[has-type]
+            args = list(atom.args)
+            if len(args) < 2:
+                continue
+
+            is_min = isinstance(atom, Min)
+            use_legacy_static_fallback = not is_min and len(args) == 2
+            keep = [True] * len(args)
+            for i, a in enumerate(args):
+                if not keep[i]:
                     continue
-
-                is_min = isinstance(atom, Min)
-                use_legacy_static_fallback = not is_min and len(args) == 2
-                keep = [True] * len(args)
-                for i, a in enumerate(args):
-                    if not keep[i]:
+                for j in range(i + 1, len(args)):
+                    if not keep[j]:
                         continue
-                    for j in range(i + 1, len(args)):
-                        if not keep[j]:
-                            continue
-                        b = args[j]
-                        if definitely_le(
-                            a,
-                            b,
-                            use_static_fallback=use_legacy_static_fallback
-                            and (a == 0 or a == 1),
-                        ):
-                            if is_min:
-                                keep[j] = False
-                            else:
-                                keep[i] = False
-                                break
-                        elif definitely_le(
-                            b,
-                            a,
-                            use_static_fallback=use_legacy_static_fallback
-                            and (b == 0 or b == 1),
-                        ):
-                            if is_min:
-                                keep[i] = False
-                                break
-                            else:
-                                keep[j] = False
+                    b = args[j]
+                    if definitely_le(
+                        a,
+                        b,
+                        use_static_fallback=use_legacy_static_fallback
+                        and (a == 0 or a == 1),
+                    ):
+                        if is_min:
+                            keep[j] = False
+                        else:
+                            keep[i] = False
+                            break
+                    elif definitely_le(
+                        b,
+                        a,
+                        use_static_fallback=use_legacy_static_fallback
+                        and (b == 0 or b == 1),
+                    ):
+                        if is_min:
+                            keep[i] = False
+                            break
+                        else:
+                            keep[j] = False
 
-                new_args = [arg for arg, keep_arg in zip(args, keep) if keep_arg]
-                if len(new_args) != len(args):
-                    min_max_replacements[atom] = atom.func(*new_args, evaluate=False)
-            if min_max_replacements:
-                expr = expr.xreplace(min_max_replacements)
+            new_args = [arg for arg, keep_arg in zip(args, keep) if keep_arg]
+            if len(new_args) != len(args):
+                min_max_replacements[atom] = atom.func(*new_args, evaluate=False)
+        if min_max_replacements:
+            expr = expr.xreplace(min_max_replacements)
 
         if expr.has(TruncToInt):
             trunc_replacements: dict[sympy.Basic, sympy.Basic] = {}
@@ -7919,12 +7254,12 @@ class ShapeEnv:
         return result_expr
 
     @lru_cache(256)
-    def guarding_hint_or_throw(self, expr: sympy.Expr | int) -> int | bool:
+    def guarding_hint_or_throw(self, expr: sympy.Expr | int) -> int | bool | float:
         """
         Return a concrete hint for an expression.
 
         Returns Python bool (True/False) for boolean expressions (e.g. Eq, Ne),
-        and Python int for integer expressions.
+        Python float for float expressions, and Python int for integer expressions.
         """
         return _guarding_hint_or_throw_base(self, expr, {})
 
@@ -7969,15 +7304,12 @@ class ShapeEnv:
     ) -> GuardOnDataDependentSymNode:
         # TODO: in a Dynamo context, having user code, and having the
         # name of the local, will be much better
-        size_like_symbols = []
         for s in expr.free_symbols:
             stacktrace = "".join(self.var_to_stack[s].format())
             self.log.debug(
                 "Data dependent variable '%s' allocated at:\n%s", s, stacktrace
             )
-            if s in self.size_like:
-                size_like_symbols.append(s)
-        size_oblivious_result_msg = ""
+        data_dependent_result_msg = ""
         sloc, maybe_extra_debug = self._get_stack_summary(True)
         if expr.is_integer:  # type: ignore[attr-defined]
             desc = (
@@ -7985,7 +7317,7 @@ class ShapeEnv:
             )
         else:
             desc = "Could not guard on data-dependent expression"
-            size_oblivious_result_msg = (
+            data_dependent_result_msg = (
                 "consider using data-dependent friendly APIs such as "
                 "guard_or_false, guard_or_true and statically_known_true. "
                 "If this was caused by Python `not` on a symbolic boolean, "
@@ -8017,9 +7349,8 @@ class ShapeEnv:
                 )
 
         msg = (
-            f"{desc} {expr} (unhinted: {unhinted_expr}).  "
-            f"(Size-like symbols: {', '.join(map(str, size_like_symbols)) or 'none'})\n\n"
-            f"{size_oblivious_result_msg}\n"
+            f"{desc} {expr} (unhinted: {unhinted_expr}).\n\n"
+            f"{data_dependent_result_msg}\n"
             f"Caused by: {sloc}\n"
             'For more information, run with TORCH_LOGS="dynamic"\n'
             "For extended logs when we create symbols, also add "
@@ -8054,17 +7385,14 @@ class ShapeEnv:
         *,
         is_constraint: bool = False,
     ) -> None:
-        lower, upper = vr.lower, vr.upper
-
-        # If we have a size-like unbacked SymInt, refuse to refine the range to be
-        # less than two.  This is because when we intersect this range
-        # with [2, inf] for size oblivious tests, the range would be
-        # unsatisfiable.  In other words, once you have a size-like
-        # unbacked SymInt, we can never learn that it is exactly zero or one,
-        # because we would now give inconsistent results for all size
-        # oblivous tests!
-        if upper < 2 and symbol in self.size_like:
-            vr = ValueRanges(lower, 2)
+        # backed_size_oblivious must never learn that a backed symbol is exactly 0 or
+        # 1; a singleton range would replace it with a constant and specialize it.
+        if (
+            vr.upper < 2
+            and config.backed_size_oblivious
+            and symbol_is_type(symbol, SymT.SIZE)
+        ):
+            vr = ValueRanges(vr.lower, 2)
 
         # Updates the range and the guards corresponding to each bound of the symbol.
         if symbol not in self.var_to_range:
@@ -8147,7 +7475,12 @@ class ShapeEnv:
             if not tgt_bound.issubset(src_bound) and len(tgt.free_symbols) == 1:
                 b = next(iter(tgt.free_symbols))
                 # Try to invert the equality
-                r = try_solve(sympy.Eq(a, tgt), b, floordiv_inequality=False)
+                r = try_solve(
+                    sympy.Eq(a, tgt),
+                    b,
+                    floordiv_inequality=False,
+                    bounds=self.bound_sympy,
+                )
                 if r is not None:
                     self.log.debug(
                         "set_replacement: solve for %s in %s == %s gives %s",
@@ -8167,33 +7500,14 @@ class ShapeEnv:
                     )
                     self._update_var_to_range(b, b_bound, self.var_to_range_sloc[a])
                     tgt_bound = self.bound_sympy(tgt)
-                    if not tgt_bound.issubset(src_bound):
+                    # The backed_size_oblivious clamp may keep b wider than
+                    # src_bound; the subset check below then skips the replacement.
+                    if not tgt_bound.issubset(src_bound) and not (
+                        config.backed_size_oblivious and symbol_is_type(b, SymT.SIZE)
+                    ):
                         raise AssertionError(
                             f"{tgt_bound=} not a subset of {src_bound=}"
                         )
-
-            # TODO: Should we propagate size-like-ness?
-            #
-            # Pros: if u0 is size-like, intuitively u0 == u1 should cause u1
-            # to become size-like.
-            #
-            # Cons: if u0 is size-like, what about u0 - 1 == u1?  You CAN'T
-            # propagate in this case, because what if u0 == 0, then u1 is negative
-            # and clearly isn't a size.  So, at minimum, any f(x) whose value
-            # range isn't [0, inf] given x in [0, inf] cannot propagate
-            # size-like-ness.  But there are many situations where you could
-            # imagine u1 is going to be size-like and actually you just didn't
-            # have a refined enough value range on u0.  Since even innocuous
-            # looking arithmetic operations can destroy size-like-ness, it's
-            # best to not propagate it at all and force the user to annotate it
-            # as necessary.
-            #
-            # Compromise: we preserve size-like-ness only for exact equality
-            # and nothing else.
-            if a in self.size_like and isinstance(tgt, sympy.Symbol):
-                self.size_like.add(tgt)
-            elif isinstance(tgt, sympy.Symbol) and tgt in self.size_like:
-                self.size_like.add(a)
 
             # Now, decide if we will do the substitution.
             #
@@ -8204,9 +7518,6 @@ class ShapeEnv:
             #    This ensures we never "forget" about user defined ranges,
             #    even if they end up being defined on composite formulas
             #    like s0 + s1.
-            #
-            #  - If the variable is unbacked, only substitute if the substitution
-            #    would preserve the bounds also under size-like-ness conditions.
 
             if not tgt_bound.issubset(src_bound):
                 self.log.debug(
@@ -8218,20 +7529,21 @@ class ShapeEnv:
                     src_bound,
                 )
                 return
-            elif a in self.size_like:
-                tgt_bound_so = self.bound_sympy(tgt, size_oblivious=True)
-                src_bound_so = self.bound_sympy(a, size_oblivious=True)
-                if not tgt_bound_so.issubset(src_bound_so):
-                    self.log.debug(
-                        "skipped set_replacement %s = %s (%s) "
-                        "[%s not subset of %s (size-oblivious conditions)]",
-                        a,
-                        tgt,
-                        msg,
-                        tgt_bound_so,
-                        src_bound_so,
-                    )
-                    return
+            elif (
+                config.backed_size_oblivious
+                and symbol_is_type(a, SymT.SIZE)
+                and tgt.is_number
+                and tgt < 2
+            ):
+                # backed_size_oblivious never specializes a backed symbol to a
+                # constant below 2; the guard is still installed.
+                self.log.debug(
+                    "skipped set_replacement %s = %s (%s) [backed_size_oblivious]",
+                    a,
+                    tgt,
+                    msg,
+                )
+                return
 
         if isinstance(tgt, (sympy.Integer, sympy.Float)):
             # specializing to a constant, which is likely unexpected (unless
@@ -8270,8 +7582,7 @@ class ShapeEnv:
         # them)
         if a not in self.replacements_slocs:
             self.replacements_slocs[a] = self._get_sloc()
-        self._replacements_version_counter += 1
-        self._update_version_counter()
+        self._bump_replacements_version()
 
         # When specializing 'a == tgt', the equality should be also conveyed to
         # Z3, in case an expression uses 'a'.
@@ -8281,7 +7592,7 @@ class ShapeEnv:
         self.divisible.add(expr)
         self._update_version_counter()
 
-    @_lru_cache
+    @functools.partial(_lru_cache, replacements_and_ranges=True)
     @record_shapeenv_event()
     def _find(self, a: sympy.Symbol) -> sympy.Expr:
         """
@@ -8292,13 +7603,17 @@ class ShapeEnv:
         c: d
 
         IMPORTANT: The output of this method MUST depend only on
-        self.replacements and the input symbol. Do not add dependencies on other
-        mutable state. SymNode.expr uses _replacements_version_counter (which
-        tracks only replacement changes) to cache calls to replace() (and
-        transitively this method), so depending on other state would cause
-        stale cache results. (Note: _set_replacement,  may read other fields
-        like var_to_range, but those are side effects that do not affect the
-        returned value.)
+        self.replacements, self.var_to_range and the input symbol, because
+        this cache (and replace()'s) is cleared only when
+        _replacements_version_counter or _var_to_range_version_counter
+        changes.
+
+        It depends on ranges through the update at the end. Say a -> b + 1
+        and b -> c + d. _find(a) computes c + d + 1 and tries to store it as
+        a's replacement, but _set_replacement rejects it unless c + d + 1 is
+        known to lie within a's range. With a in [0, 100] and c, d unbounded
+        it is rejected, and _find(a) returns b + 1. Once c and d are narrowed
+        so that c + d + 1 fits, the same call returns c + d + 1.
         """
         if a not in self.replacements:
             return a
@@ -8418,7 +7733,12 @@ class ShapeEnv:
                 elif trivial_solve(rhs, lhs):
                     self._set_replacement(rhs, self._find(lhs), "trivial_rhs")
                 else:
-                    r = try_solve(expr, free[0], floordiv_inequality=False)
+                    r = try_solve(
+                        expr,
+                        free[0],
+                        floordiv_inequality=False,
+                        bounds=self.bound_sympy,
+                    )
                     if r is not None and all(
                         t.is_integer for t in sympy.preorder_traversal(r[1])
                     ):
@@ -8688,7 +8008,6 @@ class ShapeEnv:
     def evaluate_sym_node(
         self,
         sym_node: SymNode,
-        size_oblivious: bool = False,
         fallback_value: bool | None = None,
     ) -> sympy.Basic:
         """
@@ -8700,7 +8019,6 @@ class ShapeEnv:
             sym_node.expr,
             sym_node.hint,  # pyrefly: ignore[bad-argument-type]
             sym_node.fx_node,  # pyrefly: ignore[bad-argument-type]
-            size_oblivious,
             fallback_value=fallback_value,
         )
 
@@ -8718,14 +8036,9 @@ class ShapeEnv:
             raise AssertionError("frame must not be None")
 
         insts = list(dis.get_instructions(frame.f_code))
-        if sys.version_info >= (3, 11):
-            # For Python >= 3.11, instructions can be 2-4 bytes long.
-            from bisect import bisect_left
+        from bisect import bisect_left
 
-            cur = bisect_left(insts, frame.f_lasti, key=lambda x: x.offset)
-        else:
-            # For Python <= 3.10, instructions are always 2 bytes.
-            cur = frame.f_lasti // 2
+        cur = bisect_left(insts, frame.f_lasti, key=lambda x: x.offset)
 
         if sys.version_info >= (3, 13):
             if insts[cur].opname in ("TO_BOOL", "COMPARE_OP"):
@@ -8780,7 +8093,6 @@ class ShapeEnv:
         orig_expr: sympy.Basic,
         hint: int | bool | float | None = None,
         fx_node: torch.fx.Node | None = None,
-        size_oblivious: bool = False,
         fallback_value: bool | None = None,
         *,
         forcing_spec: bool = False,
@@ -8792,35 +8104,107 @@ class ShapeEnv:
 
         # Add extra state that evaluate_expr() depends on.
         suppress_guards_tls = ShapeEnv._suppress_guards_tls()
-        return self._inner_evaluate_expr(
+        if fallback_value is None:
+            return self._cached_evaluate_expr(
+                orig_expr,
+                hint,
+                fx_node,
+                forcing_spec,
+                suppress_guards_tls,
+                allow_fallback=False,
+            )
+        return self._cached_evaluate_expr_or_fallback(
             orig_expr,
             hint,
             fx_node,
-            size_oblivious,
             forcing_spec,
             suppress_guards_tls,
             fallback_value,
         )
 
+    # NOTE [evaluate_expr caching with fallback_value]
+    # guard_or_true/guard_or_false pass a fallback_value that evaluate_expr
+    # returns when it cannot decide the expression. That answer is an
+    # assumption: a guard or range refinement added later may decide the
+    # expression, so it must not be cached for good. Every other result is a
+    # decision that stays valid as the ShapeEnv learns more, whether it was
+    # derived from known facts or made true by a guard or runtime assert that
+    # evaluate_expr installed, so it can be cached for good.
+    #
+    # Two caches implement this:
+    #  - _cached_evaluate_expr (plain lru_cache) keeps decided results for the
+    #    life of the ShapeEnv. lru_cache stores every return value but never an
+    #    exception, so when _evaluate_expr reports that it could not decide (by
+    #    returning _USE_FALLBACK), this layer raises _FallbackTaken instead.
+    #  - _cached_evaluate_expr_or_fallback (_lru_cache, cleared whenever the
+    #    ShapeEnv version changes) is only used when fallback_value is set. It
+    #    catches _FallbackTaken and returns fallback_value, so an assumed answer
+    #    is only reused until the ShapeEnv learns something new.
+    @functools.partial(_lru_cache, maxsize=256)
+    def _cached_evaluate_expr_or_fallback(
+        self,
+        orig_expr: sympy.Basic,
+        hint: int | bool | float | None,
+        fx_node: torch.fx.Node | None,
+        forcing_spec: bool,
+        _suppress_guards_tls: bool,
+        fallback_value: bool,
+    ) -> sympy.Basic:
+        try:
+            return self._cached_evaluate_expr(
+                orig_expr,
+                hint,
+                fx_node,
+                forcing_spec,
+                _suppress_guards_tls,
+                allow_fallback=True,
+            )
+        except _FallbackTaken:
+            self._log_suppressed_dde(orig_expr, fallback_value)
+            return fallback_value
+
     @lru_cache(256)
+    def _cached_evaluate_expr(
+        self,
+        orig_expr: sympy.Basic,
+        hint: int | bool | float | None,
+        fx_node: torch.fx.Node | None,
+        forcing_spec: bool,
+        _suppress_guards_tls: bool,
+        *,
+        allow_fallback: bool,
+    ) -> sympy.Basic:
+        """Caches decided results only; see NOTE [evaluate_expr caching with
+        fallback_value].
+        """
+        result = self._inner_evaluate_expr(
+            orig_expr,
+            hint,
+            fx_node,
+            forcing_spec,
+            _suppress_guards_tls,
+            allow_fallback,
+        )
+        if isinstance(result, _UseFallback):
+            raise _FallbackTaken
+        return result
+
     @record_shapeenv_event(save_tracked_fakes=True, name="evaluate_expr")
     def _inner_evaluate_expr(
         self,
         orig_expr: sympy.Basic,
         hint: int | bool | float | None,
         fx_node: torch.fx.Node | None,
-        size_oblivious: bool,
         forcing_spec: bool,
         _suppress_guards_tls: bool,
-        fallback_value: bool | None = None,
-    ) -> sympy.Basic:
+        allow_fallback: bool,
+    ) -> sympy.Basic | _UseFallback:
         try:
             return self._evaluate_expr(
                 orig_expr,
                 hint,
                 fx_node,
-                size_oblivious,
-                fallback_value,
+                allow_fallback,
                 forcing_spec=forcing_spec,
             )
         except Exception as e:
@@ -8828,15 +8212,16 @@ class ShapeEnv:
                 pass
             else:
                 self.log.warning(
-                    "failed during evaluate_expr(%s, hint=%s, size_oblivious=%s, forcing_spec=%s",
+                    "failed during evaluate_expr(%s, hint=%s, forcing_spec=%s)",
                     orig_expr,
                     hint,
-                    size_oblivious,
                     forcing_spec,
                 )
             raise
 
     def _log_suppressed_dde(self, a: SymBool, assumed_value: bool) -> None:
+        if not log.isEnabledFor(logging.INFO):
+            return
         sloc, extra = self._get_stack_summary(True)
         log.info(
             "could not evaluate %s due to data dependency, it was assumed to be %s with no runtime assertions %s %s",
@@ -8851,11 +8236,14 @@ class ShapeEnv:
         orig_expr: sympy.Basic,
         hint: bool | int | float | None = None,
         fx_node: torch.fx.Node | None = None,
-        size_oblivious: bool = False,
-        fallback_value: bool | None = None,
+        allow_fallback: bool = False,
         *,
         forcing_spec: bool = False,
-    ) -> sympy.Basic:
+    ) -> sympy.Basic | _UseFallback:
+        """Returns _USE_FALLBACK when allow_fallback and the result is unknown.
+
+        See NOTE [evaluate_expr caching with fallback_value].
+        """
         # TODO: split conjunctions and evaluate them separately
         if isinstance(
             orig_expr,
@@ -8895,7 +8283,7 @@ class ShapeEnv:
         #   3. the guard should not be suppressed
         #   4. the guard doesn't contain backed symfloat symbols
         #      since z3 can't handle floats
-        #   5. fallback_value is none.
+        #   5. no fallback is allowed.
         # If all of the above check, we create an FX node representing the
         # actual expression to be guarded.
         node = None
@@ -8904,9 +8292,8 @@ class ShapeEnv:
             self._translation_validation_enabled
             and fx_node is not None
             and not self._suppress_guards_tls()
-            and not size_oblivious
             and not any(symbol_is_type(s, SymT.FLOAT) for s in orig_expr.free_symbols)
-            and fallback_value is None
+            and not allow_fallback
         ):
             # TODO: does this even worked with unbacked :think:
             concrete_val = compute_concrete_val()
@@ -8969,36 +8356,23 @@ class ShapeEnv:
             aggressive_level = (
                 torch.fx.experimental._config.aggressive_guard_free_semantics
             )
-            if hint is None and aggressive_level > 0 and fallback_value is not None:
+            if hint is None and aggressive_level > 0 and allow_fallback:
                 if aggressive_level >= AggressiveGuardFreeMode.SKIP_RANGE_ANALYSIS:
                     # Skip range analysis entirely
-                    self._log_suppressed_dde(orig_expr, fallback_value)
-                    return fallback_value
+                    return _USE_FALLBACK
                 else:
                     # Level 1: try range analysis first
-                    range_result = self._maybe_evaluate_range_only(expr, fallback_value)
-                    if range_result is fallback_value:
-                        self._log_suppressed_dde(orig_expr, fallback_value)
-                    return range_result
+                    range_result = self._maybe_evaluate_range_only(expr)
+                    return _USE_FALLBACK if range_result is None else range_result
 
-            static_expr = self._maybe_evaluate_static(
-                expr, size_oblivious=size_oblivious
-            )
+            static_expr = self._maybe_evaluate_static(expr)
             if static_expr is not None:
                 self.log.debug(
                     "eval %s == %s [statically known]",
-                    (
-                        f"size_oblivious({orig_expr})"
-                        if size_oblivious
-                        else size_oblivious
-                    ),
+                    orig_expr,
                     static_expr,
                 )
-                if (
-                    not size_oblivious
-                    and config.backed_size_oblivious
-                    and hint is not None
-                ):
+                if config.backed_size_oblivious and hint is not None:
                     # TODO: maybe reconcile this with use of counterfactual hints
                     # in unbacked case
                     if static_expr != hint:
@@ -9017,10 +8391,9 @@ class ShapeEnv:
                 if not (new_expr.free_symbols <= self.backed_var_to_val.keys()):
                     ok = False
 
-                    # fallback_value is set when guard_or_true or guard_or_false are used.
-                    if not ok and fallback_value is not None:
-                        self._log_suppressed_dde(orig_expr, fallback_value)
-                        return fallback_value
+                    # allow_fallback is set when guard_or_true or guard_or_false are used.
+                    if not ok and allow_fallback:
+                        return _USE_FALLBACK
 
                     # real_tensor_prop_unbacked_vals is not None iff propagate_real_tensors is on.
                     # if propagate_real_tensors is on, we check the example values to generate (unsound_result)
@@ -9106,11 +8479,10 @@ class ShapeEnv:
                     # at this point, we've evaluated the concrete expr value, and have
                     # flipped/negated the guard if necessary. Now we know what to guard
                     # or defer to runtime assert on.
-                    guard = ShapeGuard(
-                        g, self._get_sloc(), size_oblivious=size_oblivious
-                    )
+                    guard = ShapeGuard(g, self._get_sloc())
                     self.guards.append(guard)
                     self.axioms.update(dict(self.get_implications(self.simplify(g))))
+                    self._update_version_counter()
             else:
                 self._log_guard("eval [guard suppressed]", g, forcing_spec=forcing_spec)
 
@@ -9306,7 +8678,7 @@ class ShapeEnv:
                 # for jagged layout NestedTensors today
                 continue
 
-            r = try_solve(expr, symbol)
+            r = try_solve(expr, symbol, bounds=self.bound_sympy)
 
             if r is None or not (symbol.is_integer and r[1].is_integer):
                 # Range refinement only supports integer symbols for now.
@@ -9565,15 +8937,8 @@ def _get_placeholder_expr(sym_node: SymNode) -> sympy.Expr:
     return result
 
 
-# ---------------------------------------------------------------------------
-# ShapesSpec wiring: bind spec leaves into the real (compile-time) ShapeEnv.
-#
-# These helpers operate on ShapeEnv plus the spec types from
-# torch.fx.experimental.dynamic_spec. They live here because they are
-# fundamentally shape-env operations (mutating var_to_hint_override,
-# _spec_symbol_to_compile_symbol, _shape_spec_pending_assumptions, etc.)
-# and are consumed by both make_fx and the dynamo strict export tracer.
-# ---------------------------------------------------------------------------
+# The symbolic context of a tensor input that a ShapesSpec describes. The spec's
+# variables are bound into the ShapeEnv by the helpers in _spec_wiring.py.
 
 
 def _symbolic_context_from_shapes_spec(
@@ -9620,169 +8985,4 @@ def _symbolic_context_from_shapes_spec(
         view_base_context=view_base_context,
         tensor_source=source,
         shape_env_to_source_to_symbol_cache=shape_env_to_source_to_symbol_cache,
-    )
-
-
-def _wire_tensor_spec_dims(tensor_spec: TensorSpec, fake_tensor: torch.Tensor) -> None:
-    """Wire each ``ShapeVar``/``IntVar`` dim of ``tensor_spec`` to the
-    corresponding fake-tensor symbolic size via ``_wire_spec_slot``.
-    """
-    for dim_i in range(fake_tensor.dim()):
-        dim_spec = tensor_spec[dim_i]
-        if dim_spec is None or isinstance(dim_spec, int):
-            continue
-        size_sym = fake_tensor.size(dim_i)
-        if not isinstance(size_sym, torch.SymInt):
-            continue
-        _wire_spec_slot(dim_spec, size_sym)
-
-
-def _wire_spec_slot(
-    spec: IntVar | SymInt,
-    size_sym: torch.SymInt,
-) -> None:
-    """Wire an IntVar or SymInt spec leaf into the real shape env.
-
-    A spec leaf may be:
-      - IntVar:  bare spec variable. Records
-        ``_spec_symbol_to_compile_symbol[A.sympy_sym] = u_new`` so future bare/derived
-        uses can resolve A; emits a runtime eq-check on repeat occurrences
-        (dedup).
-      - SymInt:  derived expression (e.g. ``A * 2 + 1``) backed by the spec
-        ShapeEnv. Emits
-        ``torch._check(u_new == expr.xreplace(_spec_symbol_to_compile_symbol))``, or
-        defers to ``_shape_spec_pending_assumptions`` if any free spec symbol isn't
-        bound yet (drained on the next bare-IntVar binding).
-
-    ``_spec_symbol_to_compile_symbol`` only ever holds IntVar sympy.Symbol entries.
-
-    ``size_sym`` is the freshly allocated unbacked SymInt for this leaf's
-    input (tensor dim or scalar arg).
-    """
-    from torch.fx.experimental.dynamic_spec import IntVar
-    from torch.utils._typing_utils import not_none
-
-    shape_env = not_none(size_sym.node.shape_env)
-
-    if isinstance(spec, IntVar):
-        # Bare IntVar — first occurrence binds the spec sym to this input;
-        # subsequent occurrences dedup via runtime eq-check.
-        spec_sym = spec.sympy_sym
-        compile_expr = size_sym.node.expr
-        # Apply optimization hint on EVERY occurrence: var_to_hint_override
-        # is per-symbol and doesn't propagate via equivalence.
-        if spec.optimization_hint is not None:
-            shape_env.var_to_hint_override[compile_expr] = spec.optimization_hint
-        if spec_sym not in shape_env._spec_symbol_to_compile_symbol:
-            shape_env._spec_symbol_to_compile_symbol[spec_sym] = compile_expr
-            # Bounds apply ONLY on the canonical (first) symbol. Subsequent
-            # occurrences are tied to this one via the Eq runtime assert
-            # below; ShapeEnv._set_replacement / _refine_ranges intersect
-            # var_to_range across both sides of an integer Eq, so the
-            # bounds propagate to every other occurrence's symbol
-            # automatically.
-            if spec.min is not None:
-                torch._check(size_sym >= spec.min)
-            if spec.max is not None:
-                torch._check(size_sym <= spec.max)
-            _drain_shape_spec_pending_assumptions(shape_env)
-        else:
-            existing_expr = shape_env._spec_symbol_to_compile_symbol[spec_sym]
-            shape_env.guard_or_defer_runtime_assert(
-                sympy.Eq(compile_expr, existing_expr),
-                f"IntVar({spec.name}) dedup eq-check",
-            )
-    elif isinstance(spec, torch.SymInt):
-        spec_expr = spec.node.expr
-        free = spec_expr.free_symbols
-        deferred_bool = sympy.Eq(size_sym.node.expr, spec_expr)
-        if free.issubset(shape_env._spec_symbol_to_compile_symbol):
-            _emit_pending_spec_assumption(shape_env, deferred_bool)
-        else:
-            shape_env._shape_spec_pending_assumptions.append((free, deferred_bool))
-    else:
-        raise TypeError(
-            f"_wire_spec_slot: expected IntVar or SymInt, got {type(spec).__name__}"
-        )
-
-
-def _emit_pending_spec_assumption(shape_env: ShapeEnv, bool_expr: sympy.Expr) -> None:
-    """Substitute spec symbols and defer the resulting boolean as a runtime
-    assert. ``bool_expr`` is a sympy boolean (e.g. ``Eq``, ``Gt``) whose free
-    spec symbols must already be present in ``_spec_symbol_to_compile_symbol``."""
-    substituted = bool_expr.xreplace(shape_env._spec_symbol_to_compile_symbol)
-    shape_env.guard_or_defer_runtime_assert(substituted, "shapes_spec deferred check")
-
-
-def _drain_shape_spec_pending_assumptions(shape_env: ShapeEnv) -> None:
-    """Re-scan pending derived/assumption checks; emit any whose deps are now bound.
-
-    TODO: optimize with an inverted index (sym → pending entries) if the
-    pending list grows large. Inductor uses this pattern in
-    ``graph.py:ras_by_symbol``. Spec wiring typically has < 10 entries so
-    the linear scan here is fine; revisit if profiling shows otherwise.
-    """
-    pending = shape_env._shape_spec_pending_assumptions
-    if not pending:
-        return
-    subst_keys = shape_env._spec_symbol_to_compile_symbol.keys()
-    keep = []
-    for free, bool_expr in pending:
-        if free.issubset(subst_keys):
-            _emit_pending_spec_assumption(shape_env, bool_expr)
-        else:
-            keep.append((free, bool_expr))
-    shape_env._shape_spec_pending_assumptions[:] = keep
-
-
-def _wire_spec_assumptions(shape_env: ShapeEnv, shapes_spec: ShapesSpec) -> None:
-    """Append each ShapesSpec.assumptions SymBool to the pending list.
-    Called BEFORE any input is processed.
-    """
-    for a in shapes_spec._assumptions:
-        bool_expr = a.node.expr
-        shape_env._shape_spec_pending_assumptions.append(
-            (bool_expr.free_symbols, bool_expr)
-        )
-
-
-def _finalize_spec_wiring(shape_env: ShapeEnv) -> None:
-    """Verify all pending spec assumptions/derived-dim checks have been
-    emitted (i.e. every spec IntVar referenced by a derived expression or
-    user assumption has been bound by some bare-IntVar input slot).
-    """
-    pending = shape_env._shape_spec_pending_assumptions
-    if not pending:
-        return
-
-    subst_keys = shape_env._spec_symbol_to_compile_symbol.keys()
-
-    # Strip "#N" uid suffixes for user-facing error messages so callers see
-    # the original IntVar name ("a") rather than the disambiguated internal
-    # form ("a#0"). Works on both single sympy.Symbols and stringified
-    # expressions (e.g. "a#0 > b#1" -> "a > b").
-    def _pretty(s: object) -> str:
-        return re.sub(r"#\d+", "", str(s))
-
-    # Build a "expr (unbound: [...])" line per pending check that still
-    # has unbound deps.
-    lines = []
-    all_unbound: set[sympy.Symbol] = set()
-    for free, bool_expr in pending:
-        missing = free - subst_keys
-        if not missing:
-            raise RuntimeError(
-                f"_finalize_spec_wiring: pending entry has all symbols bound "
-                f"({bool_expr}); _drain_shape_spec_pending_assumptions should "
-                f"have removed it before finalize."
-            )
-        all_unbound |= missing
-        missing_names = sorted(_pretty(s) for s in missing)
-        lines.append(f"  - {_pretty(bool_expr)}  (unbound: {missing_names})")
-    raise ValueError(
-        f"shapes_spec: {len(lines)} pending check(s) reference unbound "
-        f"IntVar(s) {sorted(_pretty(s) for s in all_unbound)}. Every IntVar "
-        f"used in a derived expression or assumption must also appear as a "
-        f"bare-IntVar slot somewhere in the spec. Offending checks:\n"
-        + "\n".join(lines)
     )

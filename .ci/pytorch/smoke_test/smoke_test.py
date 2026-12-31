@@ -4,13 +4,14 @@ import argparse
 import ast
 import importlib
 import json
+import math
 import os
 import platform
 import re
 import subprocess
 import sys
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from check_wheel_tags import check_mac_wheel_minos, check_wheel_platform_tag
 
@@ -235,8 +236,11 @@ def find_torch_cuda_toolkit_metadata_version() -> str | None:
         return None
 
     for requirement in requirements:
-        package, _, _ = requirement.partition(";")
+        package, _, marker = requirement.partition(";")
         if not package.strip().lower().startswith("cuda-toolkit"):
+            continue
+        # Windows wheels also list the Linux pin; this check only runs on Windows.
+        if "Windows" not in marker:
             continue
         match = re.search(r"==\s*(\d+\.\d+\.\d+)", package)
         if match:
@@ -500,7 +504,7 @@ def smoke_test_cuda(
         for module in get_modules_for_package(package):
             imported_module = importlib.import_module(module["name"])
             # TBD for vision move extension module to private so it will
-            # be _extention.
+            # be _extension.
             version = "N/A"
             if module["extension"] == "extension":
                 version = imported_module.extension._check_cuda_version()
@@ -564,6 +568,17 @@ def smoke_test_cuda(
         if sys.platform in ["linux", "linux2"]:
             torch_nccl_version = ".".join(str(v) for v in torch.cuda.nccl.version())
             print(f"Torch nccl; version: {torch_nccl_version}")
+            # torch.cuda.nccl.version() is the compile-time version; ask the
+            # loaded libnccl for the runtime one.
+            pg_nccl = torch.distributed.ProcessGroupNCCL
+            build_nccl = pg_nccl.get_build_nccl_version()
+            runtime_nccl = pg_nccl.get_runtime_nccl_version()
+            print(f"NCCL build: {build_nccl}, runtime: {runtime_nccl}")
+            if runtime_nccl[0] != build_nccl[0] or runtime_nccl < build_nccl:
+                raise RuntimeError(
+                    "NCCL runtime version is not compatible with the compile version. "
+                    f"Loaded: {runtime_nccl} Compiled: {build_nccl}"
+                )
 
         if (
             pypi_pkg_check == "enabled"
@@ -665,6 +680,102 @@ def test_linalg(device="cpu") -> None:
             torch.linalg.svd(A)
 
 
+def _inv_eps(r: float, a: float = 600.0, e_in: float = 12.25, n: int = 15):
+    """Fourier (Toeplitz) matrix of 1/epsilon for a circular inclusion of radius r.
+
+    A 961x961 Hermitian matrix with condition number 12.25.
+    """
+    m = torch.arange(-n, n + 1, dtype=torch.float64)
+    mx, my = (v.reshape(-1) for v in torch.meshgrid(m, m, indexing="ij"))
+    dx = mx[:, None] - mx[None, :]
+    dy = my[:, None] - my[None, :]
+    g = 2 * math.pi / a * torch.hypot(dx, dy)
+    f = math.pi * r**2 / a**2
+    # g == 0 gives 0/0 = nan, which torch.where discards in favor of f.
+    s = torch.where(
+        g == 0,
+        torch.full_like(g, f),
+        2 * f * torch.special.bessel_j1(g * r) / (g * r),
+    )
+    return ((-1.0) ** (dx + dy) * (1 / e_in - 1) * s + (g == 0)).to(torch.complex128)
+
+
+def _mkl_version() -> tuple[int, int] | None:
+    """(year, minor) of the MKL PyTorch is linked with, e.g. (2026, 2).
+
+    Parsed from the line torch.__config__.show() prints under AT_MKL_ENABLED
+    (aten/src/ATen/Version.cpp), which comes from mkl_get_version_string: "Intel(R)
+    oneAPI Math Kernel Library Version 2026.2-Product Build ...".
+    """
+    match = re.search(
+        r"Math Kernel Library Version (\d+)\.(\d+)", torch.__config__.show()
+    )
+    return (int(match[1]), int(match[2])) if match else None
+
+
+def check_mkl_version() -> tuple[int, int] | None:
+    """Fail if PyTorch is linked with an MKL older than 2026.2, which has the LAPACK
+    DLASD2 bug (https://github.com/pytorch/pytorch/issues/202596).
+
+    Returns the version, or None for a build without MKL (nothing to check).
+    """
+    if not torch.backends.mkl.is_available():
+        return None
+    mkl_version = _mkl_version()
+    if mkl_version is None:
+        # Every build with MKL prints it, so a missing line means the format changed.
+        raise RuntimeError(
+            "PyTorch is built with MKL but torch.__config__.show() has no MKL "
+            "version line to check"
+        )
+    if mkl_version < (2026, 2):
+        raise RuntimeError(
+            f"PyTorch is linked with MKL {mkl_version[0]}.{mkl_version[1]}, which has "
+            "the LAPACK DLASD2 bug (fixed in MKL 2026.2): torch.linalg.svd can fail "
+            "on well-conditioned matrices"
+        )
+    print(f"MKL {mkl_version[0]}.{mkl_version[1]}: has the LAPACK DLASD2 fix")
+    return mkl_version
+
+
+def test_linalg_svd_dlasd2() -> None:
+    """Regression test for https://github.com/pytorch/pytorch/issues/202596
+
+    MKL before 2026.2 (like Reference-LAPACK before PR #1140) has a DLASD2
+    deflation bug: ?gesdd with jobz='A'/'S' returns info=1 for tightly clustered
+    singular values, so torch.linalg.svd raises LinAlgError on a well-conditioned
+    matrix. Whether a dense matrix hits it depends on last-bit rounding, which
+    changes with the ISA and the thread count; with the affected MKL, one thread
+    and r=158.05 fail on an AVX-512 machine.
+    """
+    if not torch.backends.mkl.is_available():
+        # Other builds (OpenBLAS, Accelerate) bring their own LAPACK, which is
+        # not what this checks.
+        print("Skipping smoke_test_linalg_svd_dlasd2: PyTorch is not built with MKL")
+        return
+    print("Testing smoke_test_linalg_svd_dlasd2")
+    # The numeric reproducer below can pass with an affected MKL, because it
+    # depends on rounding, so check the version directly as well.
+    mkl_version = check_mkl_version()
+    A = _inv_eps(158.05)
+    num_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        try:
+            U, S, Vh = torch.linalg.svd(A)
+        except torch.linalg.LinAlgError as e:
+            raise RuntimeError(
+                "torch.linalg.svd failed on a well-conditioned matrix with MKL "
+                f"{mkl_version[0]}.{mkl_version[1]}, which should have the DLASD2 fix: "
+                f"the bug is still there or has come back. {e}"
+            ) from e
+    finally:
+        torch.set_num_threads(num_threads)
+    recon_err = (A - U @ torch.diag(S).to(U.dtype) @ Vh).abs().max().item()
+    if not math.isfinite(recon_err) or recon_err > 1e-9:
+        raise AssertionError(f"SVD reconstruction error too large: {recon_err}")
+
+
 def test_sdpa(device="cpu", dtype=torch.float16) -> None:
     """Regression test for https://github.com/pytorch/pytorch/issues/167602
     Without nvrtc_builtins on CuDNN-9.13 on CUDA-13 fails with ` No valid execution plans built.`
@@ -763,6 +874,28 @@ def smoke_test_compile_dynamic_indirect_indexing(device: str = "cuda") -> None:
             torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
 
 
+NVSHMEM_ALLOC_SCRIPT = """
+import sys
+
+import torch
+import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
+
+torch.cuda.set_device(0)
+dist.init_process_group(
+    "nccl",
+    init_method=f"file://{sys.argv[1]}",
+    rank=0,
+    world_size=1,
+    device_id=torch.device("cuda", 0),
+)
+symm_mem.set_backend("NVSHMEM")
+symm_mem.empty(1024, device="cuda").fill_(1)
+torch.cuda.synchronize()
+dist.destroy_process_group()
+"""
+
+
 def smoke_test_nvshmem() -> None:
     if not torch.cuda.is_available() or target_os == "windows":
         print("Windows platform or CUDA is not available, skipping NVSHMEM test")
@@ -786,6 +919,28 @@ def smoke_test_nvshmem() -> None:
 
     # Check if NVSHMEM is available on current system.
     print(f"NVSHMEM available at run time: {_is_nvshmem_available()}")
+    if not _is_nvshmem_available():
+        return
+
+    # The first allocation initializes NVSHMEM, which aborts the process when the
+    # installed nvidia-nvshmem wheel differs from the version torch was built with
+    # (https://github.com/pytorch/pytorch/issues/210265), so run it in a child.
+    # `python -c` puts the cwd on sys.path, and CI runs this from the source
+    # checkout, so run it from the temp dir to import the installed torch.
+    with TemporaryDirectory() as tmp:
+        result = subprocess.run(
+            [sys.executable, "-c", NVSHMEM_ALLOC_SCRIPT, os.path.join(tmp, "store")],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=tmp,
+        )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"NVSHMEM allocation failed with exit code {result.returncode}:\n"
+            f"{result.stdout}\n{result.stderr}"
+        )
+    print("NVSHMEM allocation passed")
 
 
 def smoke_test_modules(package: str):
@@ -825,6 +980,11 @@ def smoke_test_modules(package: str):
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument(
+        "--mkl-version-only",
+        help="Only check that the MKL PyTorch is linked with has the LAPACK DLASD2 fix",
+        action="store_true",
+    )
+    parser.add_argument(
         "--package",
         help="Package to include in smoke testing",
         type=str,
@@ -858,6 +1018,12 @@ def parse_args():
 def main() -> None:
     options = parse_args()
     print(f"torch: {torch.__version__}")
+    if options.mkl_version_only:
+        # For wheel types whose tests skip the rest of this file (Linux XPU and
+        # ROCm) and for every Windows wheel, run before the no-GPU early exit in
+        # smoke_test.bat.
+        check_mkl_version()
+        return
     print(torch.__config__.parallel_info())
     # All PyTorch binary builds should be built with OpenMP
     if not torch.backends.openmp.is_available():
@@ -866,6 +1032,7 @@ def main() -> None:
     check_version(options.package)
     smoke_test_conv2d()
     test_linalg()
+    test_linalg_svd_dlasd2()
     test_numpy()
     test_sdpa()
 

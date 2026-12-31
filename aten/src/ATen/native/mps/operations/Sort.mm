@@ -13,8 +13,9 @@
 #include <ATen/native/TypeProperties.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <c10/metal/common.h>
-#include <c10/util/TypeCast.h>
+#include <c10/util/safe_conv.h>
 #include <fmt/format.h>
+#include <utility>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -186,7 +187,6 @@ static void sort_radix(const Tensor& input,
   MPSStream* mpsStream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
     @autoreleasepool {
-      auto enc = mpsStream->commandEncoder();
       auto count_pso = use_fused_count_scan ? nil : lib.getPipelineStateForFunc(count_kernel);
       auto count_scan_pso = use_fused_count_scan ? lib.getPipelineStateForFunc(count_scan_kernel) : nil;
       MTLComputePipelineState_t scan_pso = nil;
@@ -211,6 +211,7 @@ static void sort_radix(const Tensor& input,
         const auto dims = c10::metal::vec3<int32_t>{sort_size, n_blocks, shift};
         const auto flags = std::array<uint8_t, 2>{static_cast<uint8_t>(descending), static_cast<uint8_t>(first_pass)};
 
+        auto enc = mpsStream->commandEncoder();
         if (use_fused_count_scan) {
           getMPSProfiler().beginProfileKernel(count_scan_pso, count_scan_kernel, {k_in}, mpsStream);
           [enc setComputePipelineState:count_scan_pso];
@@ -227,6 +228,7 @@ static void sort_radix(const Tensor& input,
 
           if (!use_fused_scan) {
             getMPSProfiler().beginProfileKernel(scan_pso, "radix_scan", {histograms}, mpsStream);
+            enc = mpsStream->commandEncoder();
             [enc setComputePipelineState:scan_pso];
             mtl_setArgs(enc, histograms, n_entries);
             [enc dispatchThreadgroups:MTLSizeMake(1, n_rows, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
@@ -237,6 +239,7 @@ static void sort_radix(const Tensor& input,
         auto pso = use_direct ? scatter_final_pso : scatter_pso;
         const auto& kernel_name = use_direct ? scatter_final_kernel : scatter_kernel;
         getMPSProfiler().beginProfileKernel(pso, kernel_name, {k_in}, mpsStream);
+        enc = mpsStream->commandEncoder();
         [enc setComputePipelineState:pso];
         if (use_direct && sel_mode) {
           mtl_setArgs(
@@ -408,6 +411,7 @@ static void sort_multi_block(const Tensor& input,
           // keyed merges sort keys ascending (direction already baked into the key).
           const bool stage_desc = (keyed && !is_last) ? false : descending;
           getMPSProfiler().beginProfileKernel(pso, is_last ? final_fn : merge_fn, {v_in}, mpsStream);
+          enc = mpsStream->commandEncoder();
           [enc setComputePipelineState:pso];
           const auto dims = c10::metal::vec3<int32_t>{sort_size, merge_tiles, n_blocks};
           if (is_last && sel_mode) {
@@ -595,7 +599,6 @@ static std::tuple<Tensor&, Tensor&> median_with_indices_impl_mps(Tensor& values,
   TORCH_CHECK_NOT_IMPLEMENTED(supportedFloatingType(self) || isIntegralType(self.scalar_type(), /*includeBool=*/false),
                               "median_mps not implemented for ",
                               self.scalar_type());
-  checkDeviceType("median", {values, indices}, self.device().type());
   checkScalarType("median", {indices, "indices", 1}, kLong);
   checkSameType("median", {values, "values", 0}, {self, "self", 2});
 
@@ -645,7 +648,12 @@ static std::tuple<Tensor&, Tensor&> median_with_indices_impl_mps(Tensor& values,
 // Global median via radix selection (see Sort.metal); no sort materialized.
 static void median_radix_select(const Tensor& flat, const Tensor& out_val, bool ignore_nan) {
   const int n_passes = static_cast<int>(flat.element_size());
-  const auto numel = c10::checked_convert<uint32_t>(flat.numel(), "uint32_t");
+  // The histogram kernel strides through the input in uint32 by up to 256 * 256 threads.
+  TORCH_CHECK(std::in_range<uint32_t>(flat.numel() + 256 * 256),
+              "median: MPS does not support tensors with ",
+              flat.numel(),
+              " elements");
+  const auto numel = c10::safe_conv<uint32_t>(flat.numel(), "input.numel()");
   auto state = at::zeros({3}, flat.options().dtype(kLong));
   auto hist = at::zeros({257}, flat.options().dtype(kInt));
   const auto n_tgs = std::min<uint32_t>(at::ceil_div(numel, 256u), 256u);

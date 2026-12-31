@@ -10,7 +10,6 @@ import sympy
 import torch
 from torch._higher_order_ops.flex_gemm import FlexGemmOpSpec
 from torch._inductor.codegen.common import IndentedBuffer
-from torch._inductor.codegen.cutedsl.compile_lock import CUTEDSL_COMPILE_LOCK
 from torch._inductor.codegen.cutedsl.cutedsl_kernel import CuteDSLTemplateKernel
 from torch._inductor.codegen.cutedsl.cutedsl_template import (
     CuteDSLTemplate,
@@ -26,6 +25,7 @@ from torch._inductor.kernel.flex_gemm.constraints import (
 )
 from torch._inductor.kernel.flex_gemm.output_layout import FlexGemmOutputStorageLayout
 from torch._inductor.select_algorithm import PartialRender
+from torch._native.cutedsl.compile_lock import CUTEDSL_COMPILE_LOCK
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -361,14 +361,6 @@ class FlexGemmEpilogueCaller(CuteDSLTemplateCaller):
     def __init__(self, *args: Any, template_kwargs: dict[str, Any], **kwargs: Any):
         super().__init__(*args, template_kwargs=template_kwargs, **kwargs)
         self.config: FlexGemmEpilogueConfig = template_kwargs["config"]
-
-    @override
-    def benchmark(self, *args, out) -> float:
-        # In-process autotuning deduplicates inputs by buffer name, while the
-        # FlexGEMM kernel signature preserves every operand position.
-        input_names = [node.get_name() for node in self.input_nodes]
-        inputs = dict(zip(dict.fromkeys(input_names), args, strict=True))
-        return self.bmreq.benchmark(*(inputs[name] for name in input_names), out=out)
 
     @override
     def output_node(self) -> "TensorBox":

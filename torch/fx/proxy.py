@@ -5,20 +5,20 @@ import enum
 import inspect
 import logging
 import operator
-import sys
 import traceback
 import types
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import fields, is_dataclass
-from typing import Any, cast, TypeVar
-from typing_extensions import Never
+from math import ceil as _ceil, floor as _floor
+from typing import Any, cast, Never, TypeVar
 
 import torch
 import torch.fx.traceback as fx_traceback
 from torch._C import _fx_map_arg as map_arg
 from torch._library.opaque_object import is_opaque_constant_type
 from torch._logging import getArtifactLogger
+from torch._utils import normalize_path_separator
 from torch.utils._pytree import tree_map_
 from torch.utils._traceback import CapturedTraceback
 
@@ -284,7 +284,7 @@ class TracerBase:
             node.meta["nn_module_stack"] = copy.copy(self.module_stack)
 
         if self.record_stack_traces and not node.stack_trace:
-            user_stack_summary = CapturedTraceback.extract().summary()
+            user_stack_summary = CapturedTraceback.extract().summary(lookup_lines=False)
             if user_stack_summary:
                 user_stack_summary = self._filter_traceback_frames(user_stack_summary)
                 if user_stack_summary:
@@ -296,8 +296,8 @@ class TracerBase:
     def _filter_traceback_frames(
         self, user_stack_summary: traceback.StackSummary
     ) -> traceback.StackSummary:
-        # This method can be overridden to customize the frame filtering logic
-        # for the recorded stack trace
+        # Overrides receive the full stack. Reading frame.line here loads the
+        # source even for frames that the filter later discards.
         user_frames: list[traceback.FrameSummary] = []
         if self._record_forward_stack_traces_only:
             user_frames = [
@@ -305,7 +305,9 @@ class TracerBase:
                 for frame in user_stack_summary
                 if (
                     frame.name == "forward"
-                    or frame.filename.endswith("torch/__init__.py")
+                    or normalize_path_separator(frame.filename).endswith(
+                        "torch/__init__.py"
+                    )
                     or (frame.filename, frame.name) in _STACK_TRACE_ANCHORS
                 )
             ]
@@ -398,7 +400,8 @@ class TracerBase:
         while frame:
             frame = frame.f_back
             if frame and all(
-                not frame.f_code.co_filename.endswith(file) for file in pt_files
+                not normalize_path_separator(frame.f_code.co_filename).endswith(file)
+                for file in pt_files
             ):
                 break
 
@@ -690,14 +693,9 @@ class Proxy:
         if calling_frame is None:
             raise AssertionError("frame.f_back is None")
         inst_list = list(dis.get_instructions(calling_frame.f_code))
-        if sys.version_info >= (3, 11):
-            from bisect import bisect_left
+        from bisect import bisect_left
 
-            inst_idx = bisect_left(
-                inst_list, calling_frame.f_lasti, key=lambda x: x.offset
-            )
-        else:
-            inst_idx = calling_frame.f_lasti // 2
+        inst_idx = bisect_left(inst_list, calling_frame.f_lasti, key=lambda x: x.offset)
         inst = inst_list[inst_idx]
         if inst.opname == "UNPACK_SEQUENCE":
             return (self[i] for i in range(inst.argval))  # type: ignore[index]
@@ -706,6 +704,17 @@ class Proxy:
 
     def __abs__(self) -> "Proxy":
         return self.tracer.create_proxy("call_function", operator.abs, (self,), {})
+
+    def __round__(self, ndigits: Any = None) -> "Proxy":
+        args = (self,) if ndigits is None else (self, ndigits)
+        return self.tracer.create_proxy("call_function", round, args, {})
+
+    # Use the original math functions: temporary autowrap targets break pickling.
+    def __floor__(self) -> "Proxy":
+        return self.tracer.create_proxy("call_function", _floor, (self,), {})
+
+    def __ceil__(self) -> "Proxy":
+        return self.tracer.create_proxy("call_function", _ceil, (self,), {})
 
     def __bool__(self) -> bool:
         if self.tracer.trace_asserts:
@@ -718,12 +727,9 @@ class Proxy:
             if calling_frame is None:
                 raise AssertionError("frame.f_back is None")
             insts = list(dis.get_instructions(calling_frame.f_code))
-            if sys.version_info >= (3, 11):
-                from bisect import bisect_left
+            from bisect import bisect_left
 
-                cur = bisect_left(insts, calling_frame.f_lasti, key=lambda x: x.offset)
-            else:
-                cur = calling_frame.f_lasti // 2
+            cur = bisect_left(insts, calling_frame.f_lasti, key=lambda x: x.offset)
             inst = insts[cur]
 
             if inst.opname == "POP_JUMP_IF_TRUE":
@@ -985,3 +991,11 @@ _create_arg_bypass[list] = lambda self, a: [self.create_arg(elem) for elem in a]
 _create_arg_bypass[dict] = _create_arg_dict
 _create_arg_bypass[immutable_list] = _create_arg_bypass[list]
 _create_arg_bypass[immutable_dict] = _create_arg_bypass[dict]
+
+# The types that no TracerBase.create_arg override in torch treats specially, so
+# the overrides can look these up before running their own, slower checks.
+_create_arg_common = {
+    t: handler
+    for t, handler in _create_arg_bypass.items()
+    if t not in (torch.Tensor, torch.SymInt, torch.SymFloat, torch.SymBool)
+}

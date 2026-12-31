@@ -100,7 +100,14 @@ if(NOT CMAKE_HIP_COMPILER)
     set(_hip_clang_dir "${ROCM_PATH}/lib/llvm/bin")
   endif()
   if(WIN32)
-    set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang++.exe")
+    get_property(_hip_enabled_languages GLOBAL PROPERTY ENABLED_LANGUAGES)
+    if(CMAKE_VERSION VERSION_LESS 4.3 AND NOT "HIP" IN_LIST _hip_enabled_languages)
+      message(FATAL_ERROR
+        "PyTorch's default Windows HIP compiler (clang-cl) requires CMake 4.3 or newer. "
+        "Found CMake ${CMAKE_VERSION}. "
+        "Upgrade with: pip install \"cmake>=4.3\".")
+    endif()
+    set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang-cl.exe")
   else()
     set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang++")
   endif()
@@ -111,18 +118,6 @@ endif()
 
 set(CMAKE_HIP_PLATFORM "amd" CACHE STRING "HIP platform" FORCE)
 set(CMAKE_HIP_ARCHITECTURES ${PYTORCH_ROCM_ARCH})
-
-if(WIN32)
-  # On Windows, C/CXX use clang-cl (MSVC frontend) but HIP must use clang++
-  # (GNU frontend). CMake's Windows-Clang platform module enforces that all
-  # compilers use the same frontend variant, and the ABI detection test
-  # fails because MSVC-style linker flags (/machine:x64) are passed to clang++.
-  # Skip compiler detection to avoid these issues.
-  set(CMAKE_HIP_COMPILER_FORCED TRUE)
-  set(CMAKE_HIP_COMPILER_WORKS TRUE)
-  set(CMAKE_HIP_COMPILER_ID "Clang")
-  set(CMAKE_HIP_COMPILER_FRONTEND_VARIANT "GNU")
-endif()
 
 # CMake populates CMAKE_<LANG>_USING_LINKER_<TYPE> for C/CXX (Clang) but not for
 # HIP, so a global CMAKE_LINKER_TYPE (e.g. LLD) leaks into enable_language(HIP)'s
@@ -146,70 +141,14 @@ enable_language(HIP)
 message(STATUS "HIP language enabled with compiler: ${CMAKE_HIP_COMPILER}")
 message(STATUS "HIP architectures: ${CMAKE_HIP_ARCHITECTURES}")
 
-if(WIN32)
-  # CMake 4.3.0+ regression: the Windows-MSVC platform module seeds
-  # CMAKE_HIP_FLAGS{,_<CONFIG>} with MSVC-style defaults (/DWIN32 /D_WINDOWS,
-  # /O2 /Ob2 /DNDEBUG) when C/CXX use clang-cl. clang++ (GNU frontend) for HIP
-  # rejects them. Strip them out. Not needed on CMake 4.2.x, but safe there.
-  foreach(_cfg "" _DEBUG _RELEASE _MINSIZEREL _RELWITHDEBINFO)
-    if(DEFINED CMAKE_HIP_FLAGS${_cfg})
-      string(REGEX REPLACE "(^| )/[a-zA-Z][a-zA-Z0-9_:=.]*" "" CMAKE_HIP_FLAGS${_cfg} "${CMAKE_HIP_FLAGS${_cfg}}")
-      string(STRIP "${CMAKE_HIP_FLAGS${_cfg}}" CMAKE_HIP_FLAGS${_cfg})
-    endif()
-  endforeach()
-
-  # With C/CXX on clang-cl, CMake gives HIP no GNU per-config defaults: none
-  # before 4.3, and only the MSVC ones stripped above from 4.3 on. Without
-  # an -O flag clang++ compiles HIP kernels at -O0 (#183853). Supply the
-  # defaults CMake uses for GNU-frontend compilers, unless the configuration
-  # already sets an optimization level.
-  set(_hip_cfg_flags_DEBUG "-O0 -g")
-  set(_hip_cfg_flags_RELEASE "-O3 -DNDEBUG")
-  set(_hip_cfg_flags_MINSIZEREL "-Os -DNDEBUG")
-  set(_hip_cfg_flags_RELWITHDEBINFO "-O2 -g -DNDEBUG")
-  foreach(_cfg DEBUG RELEASE MINSIZEREL RELWITHDEBINFO)
-    if(NOT CMAKE_HIP_FLAGS_${_cfg} MATCHES "(^| )-O")
-      string(STRIP "${_hip_cfg_flags_${_cfg}} ${CMAKE_HIP_FLAGS_${_cfg}}" CMAKE_HIP_FLAGS_${_cfg})
-    endif()
-    unset(_hip_cfg_flags_${_cfg})
-  endforeach()
-endif()
-
-if(WIN32)
-  # After enable_language(HIP), the platform module Windows-Clang-HIP.cmake
-  # sets MSVC-style compile/link rules (because C/CXX use MSVC frontend).
-  # Override them all with GNU-style rules for clang++.
-
-  # Compile: use GNU-style flags (-o, -isystem) instead of MSVC-style.
-  set(CMAKE_HIP_COMPILE_OBJECT
-    "<CMAKE_HIP_COMPILER> <DEFINES> <INCLUDES> <FLAGS> -o <OBJECT> -x hip -c <SOURCE>")
-  set(CMAKE_INCLUDE_SYSTEM_FLAG_HIP "-isystem ")
-  set(CMAKE_HIP_DEPFILE_FORMAT gcc)
-  set(CMAKE_DEPFILE_FLAGS_HIP "-MD -MT <DEP_TARGET> -MF <DEP_FILE>")
-
-  # Link: use GNU-style clang++ syntax with -Xlinker for MSVC flags.
-  # Set the wrapper flag so CMake passes MSVC linker flags via -Xlinker.
-  set(CMAKE_HIP_LINKER_WRAPPER_FLAG "-Xlinker" " ")
-  set(CMAKE_HIP_LINKER_WRAPPER_FLAG_SEP)
-  set(CMAKE_HIP_USING_LINKER_DEFAULT "-fuse-ld=lld-link")
-
-  set(CMAKE_HIP_LINK_EXECUTABLE
-    "<CMAKE_HIP_COMPILER> -nostartfiles -nostdlib -fuse-ld=lld-link <FLAGS> <CMAKE_HIP_LINK_FLAGS> <LINK_FLAGS> <OBJECTS> -o <TARGET> -Xlinker /MANIFEST:EMBED -Xlinker /implib:<TARGET_IMPLIB> -Xlinker /pdb:<TARGET_PDB> -Xlinker /version:<TARGET_VERSION_MAJOR>.<TARGET_VERSION_MINOR> <LINK_LIBRARIES>")
-  set(CMAKE_HIP_CREATE_SHARED_LIBRARY
-    "<CMAKE_HIP_COMPILER> -nostartfiles -nostdlib -fuse-ld=lld-link -shared <LANGUAGE_COMPILE_FLAGS> <LINK_FLAGS> -o <TARGET> -Xlinker /MANIFEST:EMBED -Xlinker /implib:<TARGET_IMPLIB> -Xlinker /pdb:<TARGET_PDB> -Xlinker /version:<TARGET_VERSION_MAJOR>.<TARGET_VERSION_MINOR> <OBJECTS> <LINK_LIBRARIES>")
-  set(CMAKE_HIP_CREATE_SHARED_MODULE ${CMAKE_HIP_CREATE_SHARED_LIBRARY})
-
-  # Standard libraries for Windows linking
-  set(CMAKE_HIP_STANDARD_LIBRARIES_INIT "-lkernel32 -luser32 -lgdi32 -lwinspool -lshell32 -lole32 -loleaut32 -luuid -lcomdlg32 -ladvapi32 -loldnames")
-
-  # Tell CMake how to handle MSVC_RUNTIME_LIBRARY for the HIP compiler.
-  set(CMAKE_HIP_COMPILE_OPTIONS_MSVC_RUNTIME_LIBRARY_MultiThreaded -fms-runtime-lib=static)
-  set(CMAKE_HIP_COMPILE_OPTIONS_MSVC_RUNTIME_LIBRARY_MultiThreadedDLL -fms-runtime-lib=dll)
-  set(CMAKE_HIP_COMPILE_OPTIONS_MSVC_RUNTIME_LIBRARY_MultiThreadedDebug -fms-runtime-lib=static_dbg)
-  set(CMAKE_HIP_COMPILE_OPTIONS_MSVC_RUNTIME_LIBRARY_MultiThreadedDebugDLL -fms-runtime-lib=dll_dbg)
-
-  # Disable MSVC-specific debug info flags for HIP
-  set(CMAKE_HIP_COMPILE_OPTIONS_MSVC_DEBUG_INFORMATION_FORMAT_Embedded "")
+if(WIN32 AND CMAKE_HIP_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  # clang-cl names every intermediate offload job after the object path given
+  # with CMake's default output flag. With more than one --offload-arch, all
+  # device compiles then write to the same file and the last architecture's
+  # bitcode is packaged for every target. /o names only the final object and
+  # leaves the intermediates as unique temporary files.
+  # See https://github.com/llvm/llvm-project/pull/215663.
+  string(REPLACE "/Fo<OBJECT>" "/o <OBJECT>" CMAKE_HIP_COMPILE_OBJECT "${CMAKE_HIP_COMPILE_OBJECT}")  # codespell:ignore fo
 endif()
 
 # Remove any FindHIP.cmake module paths to prevent downstream contamination.
@@ -235,6 +174,12 @@ find_package_and_print_version(hip REQUIRED CONFIG)
 if(NOT WIN32 AND NOT APPLE AND TARGET hip::amdhip64)
   set_property(TARGET hip::amdhip64 APPEND PROPERTY
     INTERFACE_LINK_OPTIONS "$<BUILD_INTERFACE:LINKER:-rpath-link,${ROCM_PATH}/lib>")
+  # TheRock's vendored sysdeps (e.g. liblzma, needed by a from-source AOTriton)
+  # live outside lib/, so their DT_NEEDED entries need their own entry.
+  if(EXISTS "${ROCM_PATH}/lib/rocm_sysdeps/lib")
+    set_property(TARGET hip::amdhip64 APPEND PROPERTY
+      INTERFACE_LINK_OPTIONS "$<BUILD_INTERFACE:LINKER:-rpath-link,${ROCM_PATH}/lib/rocm_sysdeps/lib>")
+  endif()
 endif()
 
 # Map lowercase hip_VERSION vars (from CONFIG mode) to uppercase HIP_VERSION
@@ -382,54 +327,54 @@ if(PYTORCH_FOUND_HIP)
   if(UNIX)
     # roctx is part of roctracer
     find_library(ROCM_ROCTX_LIB roctx64 HINTS ${ROCM_PATH}/lib)
+  endif()
 
-    set(PROJECT_RANDOM_BINARY_DIR "${PROJECT_BINARY_DIR}")
+  set(PROJECT_RANDOM_BINARY_DIR "${PROJECT_BINARY_DIR}")
 
-    if(ROCM_VERSION_DEV VERSION_GREATER_EQUAL "5.7.0")
-      # check whether hipblaslt provides HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F
-      set(file "${PROJECT_BINARY_DIR}/hipblaslt_test_outer_vec.cc")
-      file(WRITE ${file} ""
-        "#define LEGACY_HIPBLAS_DIRECT\n"
-        "#include <hipblaslt/hipblaslt.h>\n"
-        "int main() {\n"
-        "    hipblasLtMatmulMatrixScale_t attr = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;\n"
-        "    return 0;\n"
-        "}\n"
-        )
-      try_compile(hipblaslt_compile_result_outer_vec ${PROJECT_RANDOM_BINARY_DIR} ${file}
-        CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${ROCM_INCLUDE_DIRS}"
-        COMPILE_DEFINITIONS -D__HIP_PLATFORM_AMD__ -D__HIP_PLATFORM_HCC__
-        OUTPUT_VARIABLE hipblaslt_compile_output_outer_vec)
+  if(ROCM_VERSION_DEV VERSION_GREATER_EQUAL "5.7.0")
+    # check whether hipblaslt provides HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F
+    set(file "${PROJECT_BINARY_DIR}/hipblaslt_test_outer_vec.cc")
+    file(WRITE ${file} ""
+      "#define LEGACY_HIPBLAS_DIRECT\n"
+      "#include <hipblaslt/hipblaslt.h>\n"
+      "int main() {\n"
+      "    hipblasLtMatmulMatrixScale_t attr = HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;\n"
+      "    return 0;\n"
+      "}\n"
+      )
+    try_compile(hipblaslt_compile_result_outer_vec ${PROJECT_RANDOM_BINARY_DIR} ${file}
+      CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${ROCM_INCLUDE_DIRS}"
+      COMPILE_DEFINITIONS -D__HIP_PLATFORM_AMD__ -D__HIP_PLATFORM_HCC__
+      OUTPUT_VARIABLE hipblaslt_compile_output_outer_vec)
 
-      # check whether hipblaslt provides HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER_VEC_EXT
-      set(file "${PROJECT_BINARY_DIR}/hipblaslt_test_vec_ext.cc")
-      file(WRITE ${file} ""
-        "#define LEGACY_HIPBLAS_DIRECT\n"
-        "#include <hipblaslt/hipblaslt.h>\n"
-        "int main() {\n"
-        "    hipblasLtMatmulDescAttributes_t attr = HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER_VEC_EXT;\n"
-        "    return 0;\n"
-        "}\n"
-        )
-      try_compile(hipblaslt_compile_result_vec_ext ${PROJECT_RANDOM_BINARY_DIR} ${file}
-        CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${ROCM_INCLUDE_DIRS}"
-        COMPILE_DEFINITIONS -D__HIP_PLATFORM_AMD__ -D__HIP_PLATFORM_HCC__
-        OUTPUT_VARIABLE hipblaslt_compile_output_vec_ext)
+    # check whether hipblaslt provides HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER_VEC_EXT
+    set(file "${PROJECT_BINARY_DIR}/hipblaslt_test_vec_ext.cc")
+    file(WRITE ${file} ""
+      "#define LEGACY_HIPBLAS_DIRECT\n"
+      "#include <hipblaslt/hipblaslt.h>\n"
+      "int main() {\n"
+      "    hipblasLtMatmulDescAttributes_t attr = HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER_VEC_EXT;\n"
+      "    return 0;\n"
+      "}\n"
+      )
+    try_compile(hipblaslt_compile_result_vec_ext ${PROJECT_RANDOM_BINARY_DIR} ${file}
+      CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${ROCM_INCLUDE_DIRS}"
+      COMPILE_DEFINITIONS -D__HIP_PLATFORM_AMD__ -D__HIP_PLATFORM_HCC__
+      OUTPUT_VARIABLE hipblaslt_compile_output_vec_ext)
 
-      if(hipblaslt_compile_result_outer_vec)
-        set(HIPBLASLT_OUTER_VEC ON)
-        set(HIPBLASLT_VEC_EXT OFF)
-        message("hipblaslt is using scale pointer outer vec")
-      elseif(hipblaslt_compile_result_vec_ext)
-        set(HIPBLASLT_OUTER_VEC OFF)
-        set(HIPBLASLT_VEC_EXT ON)
-        message("hipblaslt is using scale pointer vec ext")
-      else()
-        set(HIPBLASLT_OUTER_VEC OFF)
-        set(HIPBLASLT_VEC_EXT OFF)
-        message("hipblaslt is NOT using scale pointer outer vec: ${hipblaslt_compile_output_outer_vec}")
-        message("hipblaslt is NOT using scale pointer vec ext: ${hipblaslt_compile_output_vec_ext}")
-      endif()
+    if(hipblaslt_compile_result_outer_vec)
+      set(HIPBLASLT_OUTER_VEC ON)
+      set(HIPBLASLT_VEC_EXT OFF)
+      message("hipblaslt is using scale pointer outer vec")
+    elseif(hipblaslt_compile_result_vec_ext)
+      set(HIPBLASLT_OUTER_VEC OFF)
+      set(HIPBLASLT_VEC_EXT ON)
+      message("hipblaslt is using scale pointer vec ext")
+    else()
+      set(HIPBLASLT_OUTER_VEC OFF)
+      set(HIPBLASLT_VEC_EXT OFF)
+      message("hipblaslt is NOT using scale pointer outer vec: ${hipblaslt_compile_output_outer_vec}")
+      message("hipblaslt is NOT using scale pointer vec ext: ${hipblaslt_compile_output_vec_ext}")
     endif()
   endif()
 endif()

@@ -108,6 +108,16 @@ overlap more robust (e.g. when CPU-side overhead reduces the lead), use
 inside the current module's pre-forward hook rather than waiting for the next
 module's hook to fire.
 
+The all-gather buffers are allocated on the AG streams. The CUDA caching
+allocator does not reuse memory freed on one stream for allocations on
+another, so this can fragment memory across streams.
+``set_unshard_in_current_stream`` issues the all-gathers on the current stream
+instead, normally the one the forward and backward run on, keeping their
+buffers in that stream's memory. The copy-in and dtype cast before each
+all-gather then run on the current stream, and forward needs
+``set_modules_to_forward_prefetch`` (or ``unshard(async_op=True)``) for the
+all-gathers to overlap with compute.
+
 In **backward**, FSDP2 additionally prefetches the next module's all-gather
 explicitly and runs reduce-scatters on a separate CUDA stream, all without
 any additional configuration:
@@ -125,6 +135,14 @@ While ``bwd(m4,m3)`` runs on the compute stream, the all-gather for ``b``
 both ``AG(a,d)`` and ``RS(c)`` overlap with compute. This pipelining is why
 the recommended pattern is to apply ``fully_shard`` bottom-up to each layer
 before applying it to the root.
+
+By default, the reduce-scatter outputs and the sharded gradients are allocated
+on FSDP's communication streams, except that the gradients of a single-rank
+group can view current-stream buffers. The experimental
+``set_reduce_buffers_in_current_stream`` allocates most of them on the current
+stream instead, so they can reuse memory freed there, e.g. by activations. Its
+docstring lists the buffers that stay on FSDP's streams. The collectives still
+run on their own streams.
 
 To control the size of each communication group, choose which modules to wrap:
 wrapping more fine-grained modules produces smaller, more overlappable groups

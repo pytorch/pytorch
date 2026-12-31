@@ -11,6 +11,7 @@
 #include <c10/util/StringUtil.h>
 #include <c10/util/hash.h>
 #include <c10/util/irange.h>
+#include <c10/util/overflows.h>
 #include <cmath>
 #include <iostream>
 #include <utility>
@@ -374,6 +375,8 @@ size_t IValue::hash(const IValue& v) {
       return c10::get_hash(v.payload.u.as_bool);
     case Tag::Double:
       return c10::get_hash(v.payload.u.as_double);
+    case Tag::ComplexDouble:
+      return c10::get_hash(v.toComplexDouble());
     case Tag::Tensor:
       // Tensor __hash__ is equivalent to `id()`, so take the pointer value of
       // the tensor to emulate it
@@ -409,7 +412,6 @@ size_t IValue::hash(const IValue& v) {
     case Tag::Capsule:
     case Tag::Generator:
     case Tag::Quantizer:
-    case Tag::ComplexDouble:
     case Tag::Enum:
     case Tag::Stream:
     case Tag::Uninitialized:
@@ -798,7 +800,7 @@ std::ostream& operator<<(std::ostream & out, const IValue & v) {
     case IValue::Tag::Double: {
       double d = v.toDouble();
       int c = std::fpclassify(d);
-      if (c == FP_NORMAL || c == FP_ZERO) {
+      if ((c == FP_NORMAL || c == FP_ZERO) && !c10::overflows<int64_t>(d)) {
         int64_t i = static_cast<int64_t>(d);
         if (static_cast<double>(i) == d) {
           return out << i << '.';

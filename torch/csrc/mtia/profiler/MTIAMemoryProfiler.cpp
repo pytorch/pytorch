@@ -13,7 +13,6 @@ void MTIAMemoryProfiler::start() {
 
 void MTIAMemoryProfiler::export_memory_history(const std::string& path) {
   at::detail::getMTIAHooks().memorySnapshot(path);
-  return;
 }
 
 void MTIAMemoryProfiler::stop() {
@@ -27,9 +26,16 @@ getMemoryTracer() {
 
 void initMemoryProfiler() {
   if (at::detail::isMTIAHooksBuilt()) {
-    fprintf(stderr, "Initializing MTIA Memory Tracer\n");
-    torch::profiler::impl::python_tracer::registerMemoryTracer(
-        &getMemoryTracer);
+    // MTIA hooks are linked into builds that also run on hosts without MTIA
+    // devices, where this tracer would replace the CUDA one. Check only after
+    // registration: getMTIAHooks() keeps the first hooks it creates.
+    if (at::globalContext()
+            .getAcceleratorHooksInterface(at::kMTIA)
+            .isAvailable()) {
+      fprintf(stderr, "Initializing MTIA Memory Tracer\n");
+      torch::profiler::impl::python_tracer::registerMemoryTracer(
+          &getMemoryTracer);
+    }
   }
 }
 } // namespace torch::mtia

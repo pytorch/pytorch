@@ -1,3 +1,4 @@
+#include <ATen/detail/CUDAHooksInterface.h>
 #include <ATen/native/sparse/cuda/cuSPARSELtOps.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <unordered_map>
@@ -56,7 +57,8 @@ static bool g_hipSparseLtSupported = false;
 
 static const std::vector<std::string>& hipSparseLtSupportedArchs() {
 #if ROCM_VERSION >= 71400
-  static const std::vector<std::string> archs = {"gfx950", "gfx942", "gfx1250"};
+  static const std::vector<std::string> archs = {
+      "gfx950", "gfx942", "gfx1250", "gfx1250-strict"};
 #elif ROCM_VERSION >= 71200
   static const std::vector<std::string> archs = {"gfx950", "gfx942"};
 #else
