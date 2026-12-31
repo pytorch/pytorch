@@ -162,7 +162,7 @@ class CuBlasSMCarveoutGuard {
 #endif
 
 #ifdef USE_ROCM
-static c10::cuda::CUDAStream _getCarveoutStream(int32_t value) {
+c10::cuda::CUDAStream _getCarveoutStream(int32_t value) {
   // 0 is default value, meaning full CUs i.e. no mask
   if (value == 0) {
     return at::cuda::getCurrentCUDAStream();
@@ -196,13 +196,13 @@ static c10::cuda::CUDAStream _getCarveoutStream(int32_t value) {
   mask[full_shifts] = uint32_t{0xffffffff} << (32 - remainder);
 
   // finally, create masked stream
-  AT_CUDA_CHECK(hipExtStreamCreateWithCUMask(&stream, mask_size, &mask[0]));
+  AT_CUDA_CHECK(hipExtStreamCreateWithCUMask(&stream, mask_size, mask.data()));
 
   last_value = value;
   return c10::cuda::getStreamFromExternal(stream, c10::cuda::current_device());
 }
 
-static void _syncCurrentWithCarveoutStream(hipStream_t stream, bool presync) {
+void _syncCurrentWithCarveoutStream(hipStream_t stream, bool presync) {
   hipEvent_t event;
   AT_CUDA_CHECK(hipEventCreateWithFlags(&event, hipEventDisableTiming));
 
@@ -2463,7 +2463,6 @@ void scaled_gemm(
       computeType,
       " scaleType ",
       scaleType);
-  return;
 }
 
 void int8_gemm(
@@ -2794,7 +2793,6 @@ void grouped_gemm(
       at::cuda::blas::_cublasGetErrorEnum(cublasStatus),
       " when calling ",
       scaled ? "scaled grouped cublasLtMatmul" : "grouped cublasLtMatmul");
-  return;
 #else
   TORCH_CHECK(
       false,
