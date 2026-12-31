@@ -276,10 +276,6 @@ def convert_boxes_to_pooler_format(box_lists):
     return cat([indices[:, None], boxes], dim=1)
 
 
-ReformerBackwardOutput = namedtuple(
-    "ReformerBackwardOutput",
-    ["attn_output", "hidden_states", "grad_attn_output", "grad_hidden_states"],
-)
 ReformerEncoderOutput = namedtuple(
     "ReformerEncoderOutput",
     ["hidden_states", "all_hidden_states", "all_attentions", "past_buckets_states"],
