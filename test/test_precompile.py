@@ -5525,6 +5525,8 @@ class TestPrecompileDynamoCapture(TestCase):
         with open(os.path.join(self.dir, name + ".py"), "w") as f:
             f.write(_CROSS_MODULE_ENTRY.format(self.module_name))
         self.addCleanup(sys.modules.pop, name, None)
+        # setUp imported from this directory, and its listing is cached.
+        importlib.invalidate_caches()
         fn = getattr(importlib.import_module(name), fn_name)
         with self._capture(fn, backend="eager") as cap:
             y = cap(self.model, self.x2)
