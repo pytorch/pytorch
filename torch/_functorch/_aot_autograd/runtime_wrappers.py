@@ -664,6 +664,8 @@ class _RuntimeForwardEpilogue:
         return raw_returns_layout(self.runtime_metadata)
 
     def _validate_compiled_output_arity(self, all_outs: list[Any]) -> None:
+        # Reference path checks via SegmentLayout.check_len; _codegen_epilogue
+        # emits an inline len() check against returns_layout.total.
         self._returns_layout.check_len(all_outs)
 
     def _split_mutated_inputs(
@@ -1183,12 +1185,12 @@ def _create_runtime_wrapper(
 @dataclass
 class FunctionalizedRngRuntimeWrapper(InductorWrapper):
     # TODO: I would love to get rid of this argument, but it's
-    # Wrapped pretty tightly around our aot_dispatch_autograd logic.
-    # Specifically, tensors_saved_for_backwards_slice's value is both used for calculating indices
-    # for setting placeholder strides(which is done before runtime, before this wrapper runs)
-    # and for saving tensors for backward (which is done during runtime, after this wrapper runs)
-    # So in aot_dispatch_autograd, this wrapper can't edit the set of outs without making one
-    # of those two indices incorrect.
+    # wrapped pretty tightly around our aot_dispatch_autograd logic.
+    # Specifically, the RNG_OFFSET segment in compiled_fw_out_layout /
+    # runtime_fw_out_layout stays in place for training graphs so placeholder
+    # stride setup (before runtime) and saving tensors for backward (at runtime)
+    # agree on saved-tensor positions; in aot_dispatch_autograd this wrapper
+    # cannot drop the RNG offset output without shifting those indices.
     return_new_outs: bool = True
 
     def pre_compile(
@@ -2283,7 +2285,8 @@ class _AutogradSavedState:
         return runtime_fw_out_layout(self.metadata, include_saved=True)
 
     # Readable reference for _codegen_save_from_forward, which replaces it on the
-    # hot path. Keep the two in sync.
+    # hot path. Keep the two in sync (codegen gates the fw_outs length check on
+    # config.debug_assert while extract() always checks it here).
     def save_from_forward(self, ctx: Any, fw_outs: Sequence[Any]) -> None:
         fw_layout = self._fw_layout
         tensors_saved_with_vc_check = fw_layout.extract(FwOut.SAVED_TENSORS_VC, fw_outs)
