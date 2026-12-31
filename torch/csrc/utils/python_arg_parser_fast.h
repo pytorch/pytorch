@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/PythonTorchFunctionTLS.h>
+#include <ATen/ScalarOps.h>
 #include <ATen/core/Tensor.h>
 #include <c10/core/Device.h>
 #include <c10/core/Layout.h>
@@ -30,6 +31,16 @@
 namespace torch::fast_parse {
 
 TORCH_PYTHON_API extern std::atomic<bool> g_fast_parse_enabled;
+// Negative disables hit counting (default); >= 0 counts fast-path hits for
+// tests without atomic RMW overhead when disabled.
+TORCH_PYTHON_API extern std::atomic<int64_t> g_fast_parse_hits;
+TORCH_PYTHON_API void record_fast_parse_hit_slow();
+
+inline void record_fast_parse_hit() {
+  if (C10_UNLIKELY(g_fast_parse_hits.load(std::memory_order_relaxed) >= 0)) {
+    record_fast_parse_hit_slow();
+  }
+}
 
 // Pass the bound Tensor for Tensor methods and nullptr for module functions
 // (never a module object, or THPVariable_CheckExact will always reject it).
@@ -105,6 +116,32 @@ struct TensorArg {
   static inline bool try_unpack(PyObject* obj, Storage& out) {
     if (C10_LIKELY(THPVariable_CheckExact(obj))) {
       out = THPVariable_Unpack(obj);
+      return true;
+    }
+    return false;
+  }
+};
+
+// Owns an at::Tensor copy (or defers wrapped_scalar_tensor until dispatch for
+// exact primitives so failed later args do not allocate); used for ops in
+// should_allow_numbers_as_tensors.
+struct TensorOrNumberArg {
+  struct Storage {
+    at::Tensor tensor;
+    at::Scalar scalar;
+    bool is_scalar = false;
+    inline at::Tensor to_tensor() && {
+      return C10_UNLIKELY(is_scalar) ? at::native::wrapped_scalar_tensor(scalar)
+                                     : std::move(tensor);
+    }
+  };
+  static inline bool try_unpack(PyObject* obj, Storage& out) {
+    if (TensorArg::try_unpack(obj, out.tensor)) {
+      out.is_scalar = false;
+      return true;
+    }
+    if (torch::detail::try_unpack_exact_scalar(obj, out.scalar)) {
+      out.is_scalar = true;
       return true;
     }
     return false;
