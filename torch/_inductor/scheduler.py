@@ -330,6 +330,10 @@ def _is_loop_carried_compile_error(e: Exception) -> bool:
 # row pid as [partial][split][group][F], and the host sums the splits. A step of XBLOCK
 # rows stays in bounds only if XBLOCK divides B, so the x mask is dropped only if every
 # XBLOCK that autotuning may pick does. Rows G apart cannot use block pointers or TMA.
+#
+# A load whose address repeats every G rows, such as the group's weight row, is the
+# same in every step, so it is loaded once before the row loop. Each lane then reads
+# a valid row's address, so the load drops the x mask (_mix_order_hoisted_indexing).
 
 
 @dataclasses.dataclass(frozen=True)
