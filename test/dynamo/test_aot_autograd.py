@@ -14,7 +14,7 @@ import torch._inductor.test_case
 import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C._dynamo.guards import compute_overlapping_tensors
-from torch._dynamo.exc import Unsupported
+from torch._dynamo.exc import BackendCompilerFailed, Unsupported
 from torch._dynamo.source import ConstantSource
 from torch._dynamo.testing import (
     CompileCounter,
@@ -2411,6 +2411,22 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             storage_ref, a_ref, b_ref = shared(8)
             self.assertEqual(opt_f(a, b), f(a_ref, b_ref))
             self.assertEqual(storage, storage_ref)
+
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend=backend, fullgraph=True)
+            x = torch.arange(4.0)
+            x_ref = x.clone()
+            self.assertEqual(opt_f(x, x[1:]), f(x_ref, x_ref[1:]))
+            buf = torch.arange(8.0)
+            buf_ref = buf.clone()
+            try:
+                got = opt_f(buf[:4], buf[:4].detach()[1:])
+            except BackendCompilerFailed:
+                self.assertEqual(buf, torch.arange(8.0))
+            else:
+                ref = f(buf_ref[:4], buf_ref[:4].detach()[1:])
+                self.assertEqual(got, ref)
+                self.assertEqual(buf, buf_ref)
 
     def test_inputs_overlapping_with_mutation_stress(self):
         # Stress test for the StorageOverlapPartition guard.

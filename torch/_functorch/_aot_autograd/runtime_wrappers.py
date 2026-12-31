@@ -1887,6 +1887,30 @@ class AOTDedupeWrapper(CompilerWrapper):
 # (This function will in theory work if there are duplicate args.
 # However, the synthetic base code path is a bit sub-optimal, and running with dupe'd inputs
 # would cause us to hit that path more frequently).
+def _synthetic_base_metadata_matches(tensors, size, stride):
+    base = next((t._base for t in tensors if t._base is not None), None)
+    if base is None:
+        tensor = tensors[0]
+        metadata = (
+            (tensor.untyped_storage().nbytes() // tensor.element_size(),),
+            (1,),
+        )
+    else:
+        metadata = (tuple(base.size()), tuple(base.stride()))
+    return metadata == (size, stride)
+
+
+def _install_synthetic_base_metadata_guard(builder, guard, sources, size, stride):
+    imported = (
+        "__import__('torch._functorch._aot_autograd.runtime_wrappers', "
+        "fromlist=['_synthetic_base_metadata_matches'])"
+        "._synthetic_base_metadata_matches"
+    )
+    names = ", ".join(source.name for source in sources)
+    code = f"{imported}([{names}], {size!r}, {stride!r})"
+    builder.add_python_lambda_leaf_guard_to_root([code], [code])
+
+
 @dataclass
 class AOTSyntheticBaseWrapper(CompilerWrapper):
     # Currently, the only reason we need to plumb this bool is because
@@ -1906,7 +1930,9 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     # Reused in post_compile so both cache misses and AOTAutogradCache hits
     # install Dynamo STORAGE_OFFSET guards.
     concrete_storage_offset_source_indices: list[int] = field(default_factory=list)
-    synthetic_base_source_indices: list[int] = field(default_factory=list)
+    synthetic_base_guard_groups: list[
+        tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
+    ] = field(default_factory=list)
 
     def _install_synthetic_base_storage_offset_guards(
         self,
@@ -1954,7 +1980,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     ) -> None:
         sources = aot_config.aot_autograd_arg_pos_to_source
         if (
-            not self.synthetic_base_source_indices
+            not self.synthetic_base_guard_groups
             or TracingContext.try_get() is None
             or not sources
         ):
@@ -1963,44 +1989,33 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         from torch._dynamo.guards import install_guard
         from torch._dynamo.source import is_constant_source
 
-        def _base_metadata(tensor):
-            base = tensor._base
-            if base is None:
-                numel = tensor.untyped_storage().nbytes() // tensor.element_size()
-                return (numel,), (1,)
-            return tuple(base.size()), tuple(base.stride())
-
-        def _base_metadata_matches(tensor, size, stride):
-            return _base_metadata(tensor) == (size, stride)
-
-        for source_idx in self.synthetic_base_source_indices:
-            if source_idx >= len(sources):
+        for source_indices, size, stride in self.synthetic_base_guard_groups:
+            group_sources = []
+            for source_idx in source_indices:
+                if source_idx >= len(sources):
+                    group_sources = []
+                    break
+                source = sources[source_idx]
+                if (
+                    source is None
+                    or not source.subguards_allowed()
+                    or is_constant_source(source)
+                ):
+                    group_sources = []
+                    break
+                group_sources.append(source)
+            if not group_sources:
                 continue
-            source = sources[source_idx]
-            if (
-                source is None
-                or not source.subguards_allowed()
-                or is_constant_source(source)
-            ):
-                continue
-
-            def create_fn(builder, guard):
-                size, stride = _base_metadata(builder.get(guard))
-                code = (
-                    f"{guard.name}._base is None and "
-                    f"({guard.name}.untyped_storage().nbytes() // "
-                    f"{guard.name}.element_size(), (1,)) == ({size!r}, {stride!r}) or "
-                    f"{guard.name}._base is not None and "
-                    f"(tuple({guard.name}._base.size()), "
-                    f"tuple({guard.name}._base.stride())) == ({size!r}, {stride!r})"
+            install_guard(
+                group_sources[0].make_guard(
+                    functools.partial(
+                        _install_synthetic_base_metadata_guard,
+                        sources=tuple(group_sources),
+                        size=size,
+                        stride=stride,
+                    )
                 )
-                builder.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
-                    functools.partial(_base_metadata_matches, size=size, stride=stride),
-                    [code],
-                    guard.user_stack,
-                )
-
-            install_guard(source.make_guard(create_fn))
+            )
 
     def pre_compile(
         self,
@@ -2104,35 +2119,34 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 )
                 self.concrete_storage_offset_source_indices.append(source_idx)
 
-        self.synthetic_base_source_indices = []
+        self.synthetic_base_guard_groups = []
         for group in self.base_groups.values():
-            chosen = None
+            source_indices = []
             base = None
             for orig_idx in group:
                 view_tensor = flat_args[orig_idx]
                 if not isinstance(view_tensor, Tensor):
                     continue
-                if chosen is None:
-                    chosen = orig_idx
-                if view_tensor._base is not None:
+                desc = flat_args_descs[orig_idx]
+                source_indices.append(
+                    desc.idx + aot_config.num_params_buffers
+                    if isinstance(desc, PlainAOTInput)
+                    else orig_idx
+                )
+                if base is None and view_tensor._base is not None:
                     base = view_tensor._base
-                    chosen = orig_idx
-                    break
-            if chosen is None:
+            if not source_indices:
                 continue
             if base is None:
-                view_tensor = flat_args[chosen]
+                view_tensor = flat_args[group[0]]
                 numel = view_tensor.untyped_storage().nbytes()
                 size, stride = (numel // view_tensor.element_size(),), (1,)
             else:
                 size, stride = tuple(base.size()), tuple(base.stride())
             if not all(isinstance(v, int) for v in (*size, *stride)):
                 continue
-            desc = flat_args_descs[chosen]
-            self.synthetic_base_source_indices.append(
-                desc.idx + aot_config.num_params_buffers
-                if isinstance(desc, PlainAOTInput)
-                else chosen
+            self.synthetic_base_guard_groups.append(
+                (tuple(source_indices), size, stride)
             )
 
         self.aliased_arg_idx_with_metadata_mutations = (
