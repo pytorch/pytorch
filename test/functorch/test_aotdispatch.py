@@ -6255,7 +6255,9 @@ def forward(self, tangents_1):
         self.assertGreater(max_users, 1)
 
     def test_saved_tensors_hooks_pack_placement_aliases_and_outputs(self):
-        from torch._functorch._aot_autograd.graph_compile import _pack_insert_points
+        from torch._functorch._aot_autograd._saved_tensors_hooks import (
+            _pack_insert_points,
+        )
 
         aten = torch.ops.aten
         g = torch.fx.Graph()
@@ -6319,7 +6321,7 @@ def forward(self, tangents_1):
             self.assertIsNone(points[n])
 
     def test_saved_tensors_hooks_unpack_placement(self):
-        from torch._functorch._aot_autograd.graph_compile import _first_use
+        from torch._functorch._aot_autograd._saved_tensors_hooks import _first_use
 
         aten = torch.ops.aten
         g = torch.fx.Graph()
@@ -6338,7 +6340,7 @@ def forward(self, tangents_1):
         self.assertIsNone(_first_use(list(p2.users), order))
 
     def test_saved_tensors_hooks_placement_detects_streams(self):
-        from torch._functorch._aot_autograd.graph_compile import _uses_streams
+        from torch._functorch._aot_autograd._saved_tensors_hooks import _uses_streams
 
         aten = torch.ops.aten
 
@@ -10116,7 +10118,7 @@ def forward(self, primals_1, tangents_1):
             fw_mod = fx.GraphModule({}, fw_g)
             meta = make_meta()
             num_saved, num_syms = _categorize_saved_tensors_for_backward(
-                fw_mod, bw_mod, meta, meta, num_inner_fwd_outputs=0
+                fw_mod, bw_mod, None, meta, num_inner_fwd_outputs=0
             )
             self.assertEqual(num_saved, 3)
             self.assertEqual(num_syms, 0)
@@ -10126,7 +10128,12 @@ def forward(self, primals_1, tangents_1):
 
         # Subtest 2: non-tensor saved outputs before a dynamic tensor must not
         # shift dynamic_saved_tensors_idxs (saved-tensor index 0, raw index 2).
-        with self.subTest("dynamic_idx_excludes_preceding_non_tensors"):
+        # Guard against globally enabled debug_assert, since this synthetic
+        # fixture uses an intentionally non-canonical output order.
+        with (
+            self.subTest("dynamic_idx_excludes_preceding_non_tensors"),
+            functorch_config.patch(debug_assert=False),
+        ):
             fw_g = fx.Graph()
             s_node = fw_g.placeholder("s0")
             s_node.meta["val"] = s0
@@ -10138,7 +10145,7 @@ def forward(self, primals_1, tangents_1):
             fw_mod = fx.GraphModule({}, fw_g)
             meta = make_meta()
             num_saved, num_syms = _categorize_saved_tensors_for_backward(
-                fw_mod, bw_mod, meta, meta, num_inner_fwd_outputs=0
+                fw_mod, bw_mod, None, meta, num_inner_fwd_outputs=0
             )
             self.assertEqual(num_saved, 3)
             self.assertEqual(num_syms, 1)
@@ -10155,7 +10162,7 @@ def forward(self, primals_1, tangents_1):
             fw_mod = fx.GraphModule({}, fw_g)
             meta = make_meta()
             num_saved, num_syms = _categorize_saved_tensors_for_backward(
-                fw_mod, bw_mod, meta, meta, num_inner_fwd_outputs=0
+                fw_mod, bw_mod, None, meta, num_inner_fwd_outputs=0
             )
             self.assertEqual(num_saved, 1)
             self.assertEqual(num_syms, 0)
