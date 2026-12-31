@@ -998,6 +998,24 @@ inline at::vec::Vectorized<T> truncdiv_integral(
   alignas(alignof(Vec)) T b_buf[kLen];
   a.store(out_buf);
   b.store(b_buf);
+#if defined(CPU_CAPABILITY_SVE256)
+  constexpr bool kNativeDiv =
+      std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>;
+#elif defined(CPU_CAPABILITY_VSX)
+  constexpr bool kNativeDiv = std::is_same_v<T, int64_t>;
+#else
+  constexpr bool kNativeDiv = false;
+#endif
+  if constexpr (kNativeDiv) {
+    bool needs_scalar = false;
+    for (int i = 0; i < kLen; ++i) {
+      needs_scalar |= (b_buf[i] == 0) |
+          ((out_buf[i] == std::numeric_limits<T>::min()) & (b_buf[i] == -1));
+    }
+    if (C10_LIKELY(!needs_scalar)) {
+      return a / b;
+    }
+  }
   for (int i = 0; i < kLen; ++i) {
     out_buf[i] = truncdiv_integral(out_buf[i], b_buf[i]);
   }
