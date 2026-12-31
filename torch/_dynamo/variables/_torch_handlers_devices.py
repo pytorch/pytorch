@@ -170,6 +170,20 @@ def handle_current_stream(
             # no-arg call or int device index: the device type of the
             # module whose current_stream was called
             requested_type = get_device_type_for_current_stream(self.value)
+            if requested_type is None:
+                # A PrivateUse1 backend may expose current_stream as a
+                # module-level function on torch.<name> (e.g.
+                # torch.openreg.current_stream) that wraps
+                # torch.accelerator.current_stream rather than as a
+                # DeviceInterface method, so the reverse lookup above
+                # misses it. Fall back to the privateuse1 backend name
+                # when this function is the backend's registered
+                # current_stream.
+                from ..trace_rules import _get_privateuse1_backend_fns
+
+                backend_fns = _get_privateuse1_backend_fns()
+                if backend_fns.get("current_stream") is self.value:
+                    requested_type = torch._C._get_privateuse1_backend_name()
         tracked_type = tx.symbolic_stream_state.tracked_device_type()
         if requested_type and tracked_type and requested_type != tracked_type:
             unimplemented(
@@ -454,6 +468,19 @@ def register_device_interface_handlers(combined: TorchHandlerRegistry) -> None:
 
     privateuse1_backend_fns = _get_privateuse1_backend_fns()
     privateuse1_backend_name = torch._C._get_privateuse1_backend_name()
+
+    # current_stream: a backend may expose current_stream as a module-level
+    # function on torch.<name> (e.g. torch.openreg.current_stream) that wraps
+    # torch.accelerator.current_stream rather than as a DeviceInterface method.
+    # The DeviceInterface probe above only catches the method form; register
+    # the module-level function here so Dynamo traces it through
+    # handle_current_stream instead of graph-breaking on its non-Tensor return.
+    backend_current_stream = privateuse1_backend_fns.get("current_stream")
+    if (
+        backend_current_stream is not None
+        and backend_current_stream not in combined.handlers
+    ):
+        combined.register(backend_current_stream)(handle_current_stream)
 
     # synchronize: add the backend's synchronize to the dispatch table used
     # by handle_synchronize, and register the handler if not already present.
