@@ -28,7 +28,6 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
-    skipIfXpu,
 )
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
@@ -777,9 +776,6 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipIfXpu(
-        msg="Invalid SPIR-V module,https://github.com/intel/torch-xpu-ops/issues/2329"
-    )
     @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @inductor_config.patch({"max_autotune": True})
     @dynamo_config.patch({"capture_scalar_outputs": True})
@@ -962,7 +958,6 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipIfXpu(msg="standalone_compile coverage is CUDA-only")
     @skipCPUIf(True, "requires gpu and triton")
     @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     def test_standalone_compile_reuses_fallback_unbacked_binding(self, device):
