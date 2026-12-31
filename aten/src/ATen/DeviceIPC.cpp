@@ -286,7 +286,7 @@ at::DataPtr GetNewRefCountedSentData(void* data, at::Device device) {
       auto rc = std::make_shared<IPCRefCountersFile>(
           ref_counter_handle, IPC_REF_COUNTER_FILE_SIZE, std::move(sptr));
       ipc_global_entities.ref_counters_files_[ref_counter_handle] = rc;
-      ipc_global_entities.next_available_ref_counters_file_ = rc;
+      ipc_global_entities.next_available_ref_counters_file_ = std::move(rc);
     }
     auto& ref_counter_file =
         ipc_global_entities.next_available_ref_counters_file_;
