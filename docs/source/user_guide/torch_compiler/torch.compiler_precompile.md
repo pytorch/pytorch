@@ -75,13 +75,15 @@ Three things to know about this example:
 
 - **The function must be importable.** `step` is defined at module level in
   `steps.py`, and the loaded artifact imports `steps` by name. A function defined
-  in the capturing script itself (`__main__`) can be captured, but no other
-  process can load the result.
+  in the capturing script itself (`__main__`) can be captured, but `load` refuses
+  the result in every process, the capturing one included.
 - **The artifact holds no weights.** The model is an argument, so you pass it
   again when you call the loaded function. It can hold different weights, such
   as a newer checkpoint, but it must have the same parameters and buffers.
 - **Both files are executable input.** `step_compiled.py` is Python source that
-  `load` executes. Load only artifacts that you produced or that you trust.
+  `load` executes, and `step_compiled.cache` holds pickled data and compiled
+  kernels that `load` restores. Load only artifacts that you produced or that
+  you trust.
 
 ## A capture records what your calls run
 
@@ -114,8 +116,13 @@ print(cap.summary())
 size only. Once the capture sees it at a second size, it compiles the dimension
 as dynamic, so the calls above also cover batches of 2, 7 and 100. A dynamic
 dimension does not cover sizes 0 and 1: the artifact above serves a batch of 1
-only because the capture made a call with one. To make every dimension dynamic
-from the first call, pass `tracer=torch.precompile.DynamoTracer(dynamic=True)`.
+only because the capture made a call with one.
+
+`tracer=torch.precompile.DynamoTracer(dynamic=True)` makes input dimensions
+dynamic from the first call, with two limits. A dimension of size 0 or 1 in that
+call stays fixed. Dimensions of equal size in that call are tied together: a
+first batch of 4 here would be tied to the 4 input features of the model, which
+are fixed, so the artifact would serve only batches of 4.
 
 **Branches.** `normalize=True` takes a different path through `step`, so it is a
 variant of its own. A value of `normalize` that no call used is not covered.
@@ -157,9 +164,10 @@ calls in the block raised. The
 them off, and `load(..., allow_serve_time_compiles=True)`, which lets some
 artifacts compile a missed call instead of raising.
 
-To prove that a process compiles nothing at all, run it under
-{func}`torch.compiler.precompile.no_compilation`. Any attempt to trace a graph,
-compile a kernel or autotune then raises `PrecompileError`:
+To check that a process compiles no graphs, run it under
+{func}`torch.compiler.precompile.no_compilation`. An attempt to trace or compile
+a graph, or to compile, benchmark or autotune one of Inductor's Triton kernels,
+then raises `PrecompileError`:
 
 ```python
 # serve_no_compilation.py
@@ -171,6 +179,11 @@ f = torch.precompile.load("step_compiled.py", "step_compiled.cache")
 with torch.precompile.no_compilation():
     y = f(model, torch.randn(3, 4))
 ```
+
+`no_compilation` does not cover two things. Inductor's C++ kernels, which the
+default backend generates on CPU, are rebuilt with the C++ compiler when the
+host cannot reuse the ones in the cache file. Triton kernels that your own code
+launches with `@triton.jit` are compiled as usual.
 
 ## Training
 
@@ -275,8 +288,9 @@ Python job.
 
 ## Migrating from `aot_compile`
 
-`torch.precompile` replaces the
-{ref}`torch.compile(...).aot_compile() <torch.compiler_aot_compile>` API.
+This table maps each call of the
+{ref}`torch.compile(...).aot_compile() <torch.compiler_aot_compile>` API to its
+`torch.precompile` counterpart.
 
 | With `aot_compile` | With `torch.precompile` |
 |---|---|
@@ -289,11 +303,11 @@ Python job.
 | `backend=`, `mode=`, `options=` on `torch.compile` | The same arguments on `capture`. |
 | A custom backend that returns a `SerializableCallable` | Pass the same backend to `capture`. Its class has to be importable where the artifact is loaded. |
 | `dynamic=` on `torch.compile` | `tracer=torch.precompile.DynamoTracer(dynamic=...)`, or calls with two sizes. |
-| `options={"guard_filter_fn": ...}` | `tracer=torch.precompile.DynamoTracer(guard_filter_fn=...)` |
+| `options={"guard_filter_fn": ...}` | `tracer=torch.precompile.DynamoTracer(guard_filter_fn=...)`. Add `require_no_risky_drops=False` when the filter drops a guard that the default filter keeps, as `torch.compiler.skip_all_guards_unsafe` does. Without it the capture raises when the block exits. |
 | `external_data=` when saving and loading, `f_globals=` when loading | Not needed. Globals are read from the function's own module, which the artifact imports. A value that a closure held becomes an argument of the function. |
-| `compiled_fn.disable_guard_check()` | There is no switch at call time. Drop the guards at capture with `DynamoTracer(guard_filter_fn=..., require_no_risky_drops=False)`; nothing checks them when the artifact runs. |
-| `compile_on_one_rank` set around `aot_compile` | Set `torch.compiler.config.compile_on_one_rank` around the capture block. |
-| Load the file if it exists, otherwise `aot_compile` and save in the same process | `load` if both files exist. Otherwise make the first calls in a `capture` block, which returns their results, then `load` the files it wrote. |
+| `compiled_fn.disable_guard_check()` | There is no switch at call time. Drop the guards at capture with `DynamoTracer(guard_filter_fn=..., require_no_risky_drops=False)`. Two things differ. The filter also applies while the capture runs, so every call in the block runs the first variant: capture one variant per artifact. And a function that mutates an input still checks that its inputs do not share memory, and raises `PrecompileError` when they do. |
+| `compile_on_one_rank` set around `aot_compile` | Set `torch.compiler.config.compile_on_one_rank` around the capture block. If the capture uses CUDA graphs, as with `mode="reduce-overhead"`, set it around `load` as well; `load` raises `StopIteration` without it. |
+| Load the file if it exists, otherwise `aot_compile` and save in the same process | `load` if both files exist. Otherwise make the first calls in a `capture` block, which returns their results. The same process can then `load` the files it wrote only if the capture had no graph break; `cap.summary()` counts the frames that came from graph breaks. A capture with a graph break, or one that installs compiled code onto live functions, loads only in a fresh process. |
 
 Two differences need a change in how the code is organized. The function has to
 live in an importable module, so a closure or a function defined in a notebook
@@ -305,10 +319,13 @@ file and a cache file, instead of one.
 - The captured function must be a module-level function of a module that the
   loading process can import.
 - An artifact loads only under the Python version and the PyTorch build that
-  produced it.
+  produced it. Capture a GPU artifact on the GPU model, and with the CUDA toolkit
+  and Triton versions, of the hosts that load it: its kernels are compiled for
+  them, and some artifacts check all three when they load.
 - An artifact serves only what its capture ran. See
   {ref}`Calls that the artifact does not cover <torch.compiler_precompile_misses>`.
 - Some captures, such as one with a graph break inside a submodule's `forward`,
   serve by installing compiled code onto the live functions, which cannot be
-  undone in the same process. See
+  undone in the same process. Such an artifact is refused once the source of
+  those functions has changed. See
   {class}`~torch.compiler.precompile.PrecompiledRunnable`.
