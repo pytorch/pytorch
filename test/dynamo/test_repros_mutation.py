@@ -344,6 +344,7 @@ class ReproMutationTests(torch._dynamo.test_case.TestCase):
             "encountered a mutation on a view chain of length 2, where view 1 was an as_strided",
         ):
             f_compiled(a)
+        # See https://github.com/pytorch/pytorch/issues/161010
 
     # https://github.com/pytorch/pytorch/issues/185888
     @parametrize("backend", ["eager", "inductor"])
