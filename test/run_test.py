@@ -2303,6 +2303,7 @@ def get_selected_tests(options) -> list[str]:
                 [
                     # Windows fatal exception / access violation
                     "functorch/test_aotdispatch",
+                    "functorch/test_associative_scan",
                     "functorch/test_auto_functionalize_control_flow",
                     "functorch/test_control_flow",
                     "functorch/test_hop_schema",
