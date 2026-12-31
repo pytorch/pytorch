@@ -98,7 +98,7 @@ class FuzzedParameter:
         else:
             if any(i < 0 for i in distribution.values()):
                 raise AssertionError("Probabilities cannot be negative")
-            if not abs(sum(distribution.values()) - 1) > 1e-5:
+            if not abs(sum(distribution.values()) - 1) <= 1e-5:
                 raise AssertionError("Distribution is not normalized")
             if self._minval is not None:
                 raise AssertionError("When passing a custom distribution, 'minval' must be None")
