@@ -27,13 +27,20 @@ try:
         test_itertools,
         test_list,
         test_misc,
+        test_misc_build_class,
+        test_misc_builtins,
+        test_misc_constant_folding,
         test_misc_copy,
         test_misc_descriptors,
         test_misc_dynamic_sources,
+        test_misc_global_state,
+        test_misc_grad,
         test_misc_isinstance,
         test_misc_mark_dynamic,
         test_misc_setattr,
+        test_misc_shape_env,
         test_misc_torch_check,
+        test_misc_unbacked,
         test_modules,
         test_namedtuples,
         test_numpy,
@@ -60,13 +67,20 @@ except ImportError:
     import test_itertools
     import test_list
     import test_misc
+    import test_misc_build_class
+    import test_misc_builtins
+    import test_misc_constant_folding
     import test_misc_copy
     import test_misc_descriptors
     import test_misc_dynamic_sources
+    import test_misc_global_state
+    import test_misc_grad
     import test_misc_isinstance
     import test_misc_mark_dynamic
     import test_misc_setattr
+    import test_misc_shape_env
     import test_misc_torch_check
+    import test_misc_unbacked
 
     import test_modules
     import test_namedtuples
@@ -132,6 +146,13 @@ tests = [
     test_misc_mark_dynamic.MarkDynamicTests,
     test_misc_setattr.SetattrTests,
     test_misc_torch_check.TorchCheckTests,
+    test_misc_shape_env.ShapeEnvRecordingTests,
+    test_misc_build_class.BuildClassTests,
+    test_misc_builtins.BuiltinTests,
+    test_misc_constant_folding.ConstantFoldingTests,
+    test_misc_global_state.GlobalStateTests,
+    test_misc_grad.GradTests,
+    test_misc_unbacked.UnbackedTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
