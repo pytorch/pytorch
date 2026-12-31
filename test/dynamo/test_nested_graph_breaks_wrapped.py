@@ -42,6 +42,8 @@ try:
         test_numpy,
         test_recompiles,
         test_repros,
+        test_repros_models,
+        test_repros_out,
         test_sets,
         test_subgraphs,
         test_unspec,
@@ -81,6 +83,8 @@ except ImportError:
     import test_numpy
     import test_recompiles
     import test_repros
+    import test_repros_models
+    import test_repros_out
     import test_sets
     import test_subgraphs
     import test_unspec
@@ -147,6 +151,8 @@ tests = [
     test_numpy.NumpyTests,
     test_recompiles.RecompileTests,
     test_repros.ReproTests,
+    test_repros_models.ReproModelTests,
+    test_repros_out.ReproOutTests,
     test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
 ]
