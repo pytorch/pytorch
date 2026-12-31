@@ -2922,6 +2922,16 @@
       "Hints": []
     }
   ],
+  "GB9762": [
+    {
+      "Gb_type": "non-constant argument to torch.backends.cudnn.flags",
+      "Context": "str(bound)",
+      "Explanation": "Dynamo sets the cuDNN flags while tracing, so their values must be constants.",
+      "Hints": [
+        "Pass constant values to torch.backends.cudnn.flags."
+      ]
+    }
+  ],
   "GB0158": [
     {
       "Gb_type": "Unsupported ndarray method call",
