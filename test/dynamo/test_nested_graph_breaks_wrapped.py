@@ -16,6 +16,11 @@ try:
         test_dataclasses,
         test_decorators,
         test_dicts,
+        test_dicts_canonical_graph,
+        test_dicts_dunder_dict,
+        test_dicts_ordereddict_defaultdict,
+        test_dicts_subclasses,
+        test_dicts_views,
         test_exceptions,
         test_functions,
         test_functions_descriptors,
@@ -68,6 +73,11 @@ except ImportError:
     import test_dataclasses
     import test_decorators
     import test_dicts
+    import test_dicts_canonical_graph
+    import test_dicts_dunder_dict
+    import test_dicts_ordereddict_defaultdict
+    import test_dicts_subclasses
+    import test_dicts_views
     import test_exceptions
     import test_functions
     import test_functions_descriptors
@@ -147,6 +157,11 @@ tests = [
     test_dataclasses.DataclassTests,
     test_decorators.DecoratorTests,
     test_dicts.DictTests,
+    test_dicts_canonical_graph.CanonicalGraphTests,
+    test_dicts_dunder_dict.DunderDictTests,
+    test_dicts_ordereddict_defaultdict.OrderedDictDefaultDictTests,
+    test_dicts_subclasses.DictSubclassTests,
+    test_dicts_views.DictViewTests,
     test_exceptions.ExceptionTests,
     test_functions.FunctionTests,
     test_functions.DefaultsTests,
