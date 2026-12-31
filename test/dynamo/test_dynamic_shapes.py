@@ -24,6 +24,7 @@ try:
         test_functions_wrappers,
         test_guards,
         test_higher_order_ops,
+        test_higher_order_ops_grad,
         test_higher_order_ops_vmap,
         test_itertools,
         test_list,
@@ -58,6 +59,7 @@ except ImportError:
     import test_functions_wrappers
     import test_guards
     import test_higher_order_ops
+    import test_higher_order_ops_grad
     import test_higher_order_ops_vmap
     import test_itertools
     import test_list
@@ -144,6 +146,7 @@ tests = [
     test_higher_order_ops.HigherOrderOpTests,
     test_higher_order_ops.FuncTorchHigherOrderOpTests,
     test_higher_order_ops_vmap.FuncTorchVmapTests,
+    test_higher_order_ops_grad.FuncTorchGradTests,
     test_aot_autograd.AotAutogradFallbackTests,
     test_sdpa.TestSDPA,
 ]
