@@ -1,4 +1,5 @@
 #include <ATen/ATen.h>
+#include <ATen/detail/MTIAHooksInterface.h>
 #include <c10/core/DeviceType.h>
 #include <c10/core/Stream.h>
 #include <torch/csrc/Generator.h>
