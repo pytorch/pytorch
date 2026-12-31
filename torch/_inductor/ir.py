@@ -90,6 +90,7 @@ from torch.utils._sympy.functions import (
 )
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
+from torch.utils._triton import get_triton_version
 
 from . import config, dependencies
 from .codegen.common import (
@@ -159,16 +160,6 @@ if TYPE_CHECKING:
 
 else:
     CUTLASSTemplate: TypeAlias = object
-
-
-try:
-    import triton
-
-    triton_version = triton.__version__
-    has_triton = True
-except ImportError:
-    triton_version = None
-    has_triton = False
 
 
 _P = ParamSpec("_P")
@@ -880,7 +871,7 @@ class IRNode:
         return sympy_product(self.get_size())
 
     def is_zero_elements(self) -> bool:
-        return V.graph.sizevars.statically_known_true(sympy.Eq(self.get_numel(), 0))
+        return V.graph.sizevars.statically_known_equals(self.get_numel(), 0)
 
     def realize(self) -> str | None:
         """
@@ -3730,8 +3721,7 @@ class Scan(Loops):
         scan_type = Scan
         if num_splits > 1:
             triton_supports_split = (
-                # pyrefly: ignore [unsupported-operation]
-                torch.version.hip is None or (has_triton and triton_version >= "3.3.0")
+                torch.version.hip is None or get_triton_version() >= (3, 3)
             )
             supports_split = (
                 triton_supports_split
@@ -6325,7 +6315,7 @@ class Buffer(IRNode, CodegenSymbol):
         )
 
     def is_zero_elements(self) -> bool:
-        return V.graph.sizevars.statically_known_true(sympy.Eq(self.get_numel(), 0))
+        return V.graph.sizevars.statically_known_equals(self.get_numel(), 0)
 
     def make_loader(self) -> Callable[[Sequence[Expr]], OpsValue]:
         # Loading from a zero-element buffer is a no-op
@@ -10880,6 +10870,10 @@ class FallbackKernel(ExternKernelAlloc):
     def has_side_effects(self) -> bool:
         from torch._library.utils import is_impure
 
+        # An empty copy_ drops its source, but cross-device fill still checks overflow.
+        if self.op_overload is aten.fill.Tensor and self.is_zero_elements():
+            return True
+
         # Note: We don't pass args/kwargs here because they're IRNodes, not actual values
         # The check is done on the op_overload itself
         return is_impure(self.op_overload)  # pyrefly: ignore[bad-argument-type]
@@ -11135,6 +11129,7 @@ class FallbackKernel(ExternKernelAlloc):
         cls, kernel: torch._ops.OpOverload, *args: Any, **kwargs: Any
     ) -> None:
         """Realize symm_mem args as comm buffers based on registry metadata."""
+        # See Note [Custom op registrations in cache keys]
         from torch._library.simple_registry import singleton
 
         qualname = kernel.__qualname__
@@ -11426,17 +11421,12 @@ class FallbackKernel(ExternKernelAlloc):
             and isinstance(example_output, torch.Tensor)
         ):
             from torch._library._out_variant import (
-                _is_functional,
                 get_out_arg_names,
-                lookup_manual_out_variant,
-                to_out_variant,
+                resolve_out_variant,
             )
 
-            out_op = None
-            if _is_functional(kernel._schema):
-                out_op = to_out_variant(kernel)
-            if out_op is None:
-                out_op = lookup_manual_out_variant(kernel)
+            # See Note [Custom op registrations in cache keys]
+            out_op = resolve_out_variant(kernel)
 
             if out_op is not None and len(get_out_arg_names(out_op)) == 1:
                 layout = cls.tensor_to_layout(example_output)
@@ -13042,6 +13032,7 @@ class EffectfulKernel(FallbackKernel):
 
         from torch._higher_order_ops.effects import _get_effect
 
+        # See Note [Custom op registrations in cache keys]
         effect_type = _get_effect(kernel)
         if effect_type is None:
             raise AssertionError("Expected effect_type is not None")

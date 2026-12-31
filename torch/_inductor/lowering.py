@@ -53,6 +53,7 @@ from torch.fx.experimental.symbolic_shapes import (
     free_unbacked_symbols,
     has_free_unbacked_symbols,
     resolve_unbacked_bindings,
+    statically_known_true,
     SymTypes,
 )
 from torch.utils._ordered_set import OrderedSet
@@ -299,20 +300,24 @@ def decode_dtype(dtype: int | torch.dtype) -> torch.dtype:
     return dtype
 
 
-def is_integer_type(x: object) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int]:
+def is_integer_type(
+    x: object,
+) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int | torch.SymInt | torch.SymBool]:
     if isinstance(x, (TensorBox, IRNode)):
         return is_integer_dtype(x.get_dtype()) or is_boolean_dtype(x.get_dtype())
     elif isinstance(x, sympy.Expr):
         return x.is_integer is True  # type: ignore[attr-defined]
     else:
-        return isinstance(x, int)
+        return isinstance(x, (int, torch.SymInt, torch.SymBool))
 
 
-def is_boolean_type(x: object) -> TypeGuard[TensorBox | IRNode | bool]:
+def is_boolean_type(
+    x: object,
+) -> TypeGuard[TensorBox | IRNode | bool | torch.SymBool]:
     if isinstance(x, (TensorBox, IRNode)):
         return is_boolean_dtype(x.get_dtype())
     else:
-        return isinstance(x, bool)
+        return isinstance(x, (bool, torch.SymBool))
 
 
 def get_promoted_dtype(
@@ -382,6 +387,9 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     to Triton. Realized zero-dimensional CPU buffers can instead be registered
     by the scheduler and unwrapped by `should_unwrap_unspec_arg`. Immutable
     tensor constants are already safe: codegen loads a copy on the kernel's device.
+
+    A nested lowering can see a CPU scalar already broadcast to [1]. Keep
+    that view so codegen can still recognize the underlying scalar.
     """
     cur_device = x.get_device()
     if not isinstance(x.data, ir.ReinterpretView):
@@ -416,6 +424,10 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
         and cur_device != device
         and (len(size) == 0 or (len(size) == 1 and size[0] == 1))
     ):
+        # A 0-dim view can have a different storage offset from its backing
+        # buffer, so it still needs the copy.
+        if len(size) == 1 and V.graph.is_zero_dim_cpu_buffer(x.data.get_name()):
+            return x
         return TensorBox(ir.StorageBox(ir.DeviceCopy.create(x, cur_device, False)))
     return x
 
@@ -568,7 +580,10 @@ def fetch_symint_args_kwargs(
             return val
         val = env[a]
         if isinstance(val, sympy.Basic) and not val.is_number:
-            msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
+            msg = (
+                f"{n.target} needs a SymType meta['val'] on input {a}, got {val}. "
+                f"Graph passes that insert {a} must set its meta['val']."
+            )
             raise AssertionError(msg)
         return val
 
@@ -593,9 +608,10 @@ def _register_lowering(
         broadcast: True to apply broadcasting to tensor inputs
         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
         convert_input_to_bool: some logical ops require inputs are converted to bool
-        symint_args: decomp_fn receives the SymInts from the FX graph, and its
-            symbolic results are returned as sympy. Only takes effect when
-            lowering_dict is the global lowerings dict.
+        symint_args: decomp_fn receives the SymInts, SymFloats and SymBools from
+            the FX graph, and its symbolic results are returned as sympy. Only
+            takes effect when lowering_dict is the global lowerings dict; direct
+            callers of the lowering may still pass sympy.
     """
 
     @functools.wraps(decomp_fn)
@@ -699,7 +715,7 @@ def promote_constants(
     round_scalars_to_tensor_dtype: bool = False,
     preserve_scalar_precision: bool = False,
 ) -> Sequence[_T | BaseView | BaseConstant]:
-    """Convert raw Python scalars and sympy expressions in inputs to IR constants.
+    """Convert raw Python scalars, SymTypes and sympy expressions in inputs to IR constants.
 
     When a tensor input is present, scalars become Constants of the tensor's
     dtype, broadcast to its size. For bf16/fp16 tensors, the scalar value is
@@ -718,9 +734,9 @@ def promote_constants(
     if override_return_dtype is None and type_promotion_kind is None:
         type_promotion_kind = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
 
-    if not any(isinstance(x, (sympy.Basic, int, float)) for x in inputs):
+    if not any(isinstance(x, (sympy.Basic, int, float, *SymTypes)) for x in inputs):
         return inputs
-    if all(isinstance(x, (int, float, sympy.Basic)) for x in inputs):
+    if all(isinstance(x, (int, float, sympy.Basic, *SymTypes)) for x in inputs):
         dtype = override_return_dtype or get_promoted_dtype(
             *inputs,
             # pyrefly: ignore [bad-argument-type]
@@ -728,9 +744,9 @@ def promote_constants(
         )
 
         def const_func(x):
-            if isinstance(x, sympy.Basic):
+            if isinstance(x, (sympy.Basic, *SymTypes)):
                 return ir.IndexingConstant(
-                    index=x, dtype=dtype, device=decode_device(None)
+                    index=_sym_to_expr(x), dtype=dtype, device=decode_device(None)
                 )
             else:
                 return ir.Constant(value=x, dtype=dtype, device=decode_device(None))
@@ -771,11 +787,13 @@ def promote_constants(
                     list(ex.get_size()),
                 )
             )
-        elif isinstance(x, sympy.Basic):
+        elif isinstance(x, (sympy.Basic, *SymTypes)):
             out.append(
                 ExpandView.create(
                     IndexingConstant(
-                        index=x, dtype=tensor_dtype, device=ex.get_device_or_error()
+                        index=_sym_to_expr(x),
+                        dtype=tensor_dtype,
+                        device=ex.get_device_or_error(),
                     ),
                     list(ex.get_size()),
                 )
@@ -788,6 +806,7 @@ def promote_constants(
 
 def _add_with_alpha_fma(a, b, alpha):
     """Compute a + alpha * b using FMA for CUDA floating-point precision."""
+    alpha = _sym_to_expr(alpha)
     dtype = get_promoted_dtype(
         a,
         b,
@@ -927,9 +946,9 @@ def make_pointwise(
         original_inputs = inputs
         scalar_inputs = (
             {
-                index: inp
+                index: _sym_to_expr(inp)
                 for index, inp in enumerate(inputs)
-                if isinstance(inp, (int, float, sympy.Basic))
+                if isinstance(inp, (int, float, sympy.Basic, *SymTypes))
             }
             if preserve_scalar_precision
             else {}
@@ -945,7 +964,7 @@ def make_pointwise(
             preserve_scalar_precision=preserve_scalar_precision,
         )
         if allow_alpha:
-            if alpha is not None and alpha != 1:
+            if alpha is not None and not statically_known_true(alpha == 1):
                 # Use FMA for add-with-alpha on Triton GPU floating-point.
                 # Eager CUDA/ROCm computes a + alpha * b as fma(b, alpha, a).
                 if use_fma_for_alpha and isinstance(inputs[0], IRNode):
@@ -1369,6 +1388,7 @@ def register_pointwise(
     triton_fallback=None,
     round_scalars_to_tensor_dtype=False,
     preserve_scalar_precision=False,
+    symint_args=False,
 ):
     """A pointwise function that maps ops.{name} to inputs"""
     name = name or aten_fn.__name__
@@ -1397,6 +1417,7 @@ def register_pointwise(
         broadcast=broadcast,
         type_promotion_kind=type_promotion_kind,
         convert_input_to_bool=convert_input_to_bool,
+        symint_args=symint_args,
     )(fn)
 
     if hasattr(prims, name):
@@ -3083,6 +3104,9 @@ def fallback_handler(kernel, add_to_fallback_set=True):
         fallbacks.add(kernel)
 
     def handler(*args, **kwargs):
+        if _contains_symtype((args, kwargs)):
+            args, kwargs = pytree.tree_map(_sym_to_expr, (args, kwargs))
+
         def wrap_tensors(x):
             return x.wrap_for_lowering() if isinstance(x, ir.IRNode) else x
 
@@ -4437,6 +4461,9 @@ make_fallback(aten._efficient_attention_backward.default, sdpa_constraint)
 # index_reduce requires fallback when use_scatter_fallback(...) returns True
 make_fallback(aten.index_reduce)
 make_fallback(aten.repeat_interleave.Tensor, override_decomp=True)
+
+# Reached when the Inductor fill_tensor decomposition defers to checked scalar fill.
+make_fallback(aten.fill.Tensor, override_decomp=True)
 
 make_fallback(aten._weight_norm_interface_backward.default, require_contiguous)
 
@@ -8456,7 +8483,7 @@ def _floor_div_floating(a, b):
     return make_pointwise(fn)(a, b, nan, neg_one, zero)
 
 
-@register_lowering(aten.div, broadcast=True)
+@register_lowering(aten.div, broadcast=True, symint_args=True)
 def div_mode(a, b, rounding_mode=None):
     both_integer = is_integer_type(a) and is_integer_type(b)
     both_boolean = is_boolean_type(a) and is_boolean_type(b)
@@ -8482,7 +8509,7 @@ def div_mode(a, b, rounding_mode=None):
     return div(a, b)
 
 
-@register_lowering([aten.mul], broadcast=True)
+@register_lowering([aten.mul], broadcast=True, symint_args=True)
 def mul(a, b):
     both_bool = is_boolean_type(a) and is_boolean_type(b)
     if both_bool:
@@ -8561,6 +8588,7 @@ register_pointwise_op("truediv")
     [aten.true_divide, aten.div.Tensor],
     broadcast=True,
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+    symint_args=True,
 )
 def div(a, b):
     a, b = promote_constants(
@@ -8891,6 +8919,7 @@ add = register_pointwise(
     override_fn_when_input_bool="logical_or",
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
+    symint_args=True,
 )
 
 sort_fallback = fallback_handler(aten.sort.stable, add_to_fallback_set=False)
@@ -9174,6 +9203,7 @@ sub = register_pointwise(
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
+    symint_args=True,
 )
 
 
@@ -9183,10 +9213,10 @@ def _with_positional_alpha(lowering, self, other, alpha=1):
 
 # The Scalar schemas declare alpha positionally, so make_pointwise would
 # otherwise receive it as a third operand.
-register_lowering(aten.add.Scalar, type_promotion_kind=None)(
+register_lowering(aten.add.Scalar, type_promotion_kind=None, symint_args=True)(
     functools.partial(_with_positional_alpha, add)
 )
-register_lowering(aten.sub.Scalar, type_promotion_kind=None)(
+register_lowering(aten.sub.Scalar, type_promotion_kind=None, symint_args=True)(
     functools.partial(_with_positional_alpha, sub)
 )
 
@@ -9428,12 +9458,12 @@ def signbit(x):
 
 register_lowering(aten._neg_view)(neg)
 
-register_pointwise(aten.le, override_return_dtype=torch.bool)
-register_pointwise(aten.lt, override_return_dtype=torch.bool)
-register_pointwise(aten.ge, override_return_dtype=torch.bool)
-gt = register_pointwise(aten.gt, override_return_dtype=torch.bool)
-register_pointwise(aten.eq, override_return_dtype=torch.bool)
-register_pointwise(aten.ne, override_return_dtype=torch.bool)
+register_pointwise(aten.le, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.lt, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.ge, override_return_dtype=torch.bool, symint_args=True)
+gt = register_pointwise(aten.gt, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.eq, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.ne, override_return_dtype=torch.bool, symint_args=True)
 
 register_pointwise_numeric(aten.cosh)
 register_pointwise_numeric(aten.sinh)
@@ -10265,7 +10295,7 @@ def with_effects(token, op, *args, **kwargs):
     """
     from torch._higher_order_ops.effects import _get_effect, _get_schema
 
-    # Get effect type
+    # See Note [Custom op registrations in cache keys]
     effect_type = _get_effect(op)
     if effect_type is None and op is torch.ops.higher_order.invoke_subgraph:
         from torch._guards import InvokeSubgraphCache, TracingContext
@@ -10574,6 +10604,8 @@ def force_fallback(op: torch._ops.OpOverload):
     if not (isinstance(op, torch._ops.OpOverload)):
         raise AssertionError("Only OpOverload to make the clean up easier")
     old_handler = lowerings.get(op)
+    was_symint_lowering = op in symint_lowerings
+    was_fallback = op in fallbacks
     try:
         register_lowering(op)(fallback_handler(op))
         yield
@@ -10582,3 +10614,7 @@ def force_fallback(op: torch._ops.OpOverload):
             lowerings[op] = old_handler
         else:
             lowerings.pop(op)
+        if was_symint_lowering:
+            symint_lowerings.add(op)
+        if not was_fallback:
+            fallbacks.discard(op)

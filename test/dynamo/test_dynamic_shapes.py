@@ -11,27 +11,97 @@ from torch.testing._internal.common_utils import IS_S390X, periodic, slowTest, T
 try:
     from . import (
         test_aot_autograd,
+        test_closures,
         test_ctx_manager,
+        test_dataclasses,
         test_export,
         test_functions,
+        test_functions_descriptors,
+        test_functions_iter,
+        test_functions_math,
+        test_functions_methods,
+        test_functions_partial,
+        test_functions_wrappers,
+        test_guards,
         test_higher_order_ops,
+        test_itertools,
+        test_list,
         test_misc,
+        test_misc_build_class,
+        test_misc_builtins,
+        test_misc_cache_entries,
+        test_misc_constant_folding,
+        test_misc_copy,
+        test_misc_descriptors,
+        test_misc_dynamic_sources,
+        test_misc_global_state,
+        test_misc_grad,
+        test_misc_isinstance,
+        test_misc_mark_dynamic,
+        test_misc_setattr,
+        test_misc_shape_env,
+        test_misc_torch_check,
+        test_misc_unbacked,
         test_modules,
+        test_namedtuples,
+        test_numpy,
         test_repros,
+        test_repros_classes,
+        test_repros_dynamic_shapes,
+        test_repros_models,
+        test_repros_mutation,
+        test_repros_out,
+        test_repros_weakref,
         test_sdpa,
+        test_sets,
         test_subgraphs,
     )
 except ImportError:
     import test_aot_autograd
+    import test_closures
     import test_ctx_manager
+    import test_dataclasses
     import test_export
     import test_functions
+    import test_functions_descriptors
+    import test_functions_iter
+    import test_functions_math
+    import test_functions_methods
+    import test_functions_partial
+    import test_functions_wrappers
+    import test_guards
     import test_higher_order_ops
+    import test_itertools
+    import test_list
     import test_misc
+    import test_misc_build_class
+    import test_misc_builtins
+    import test_misc_cache_entries
+    import test_misc_constant_folding
+    import test_misc_copy
+    import test_misc_descriptors
+    import test_misc_dynamic_sources
+    import test_misc_global_state
+    import test_misc_grad
+    import test_misc_isinstance
+    import test_misc_mark_dynamic
+    import test_misc_setattr
+    import test_misc_shape_env
+    import test_misc_torch_check
+    import test_misc_unbacked
 
     import test_modules
+    import test_namedtuples
+    import test_numpy
     import test_repros
+    import test_repros_classes
+    import test_repros_dynamic_shapes
+    import test_repros_models
+    import test_repros_mutation
+    import test_repros_out
+    import test_repros_weakref
     import test_sdpa
+    import test_sets
     import test_subgraphs
 
 
@@ -69,12 +139,47 @@ def make_dynamic_cls(cls):
 
 
 tests = [
+    test_closures.ClosureTests,
     test_ctx_manager.CtxManagerTests,
+    test_dataclasses.DataclassTests,
     test_functions.FunctionTests,
+    test_functions_math.FunctionMathTests,
+    test_functions_partial.FunctionPartialTests,
+    test_functions_wrappers.FunctionWrapperTests,
+    test_functions_iter.FunctionIterTests,
+    test_functions_descriptors.FunctionDescriptorTests,
+    test_functions_methods.FunctionMethodTests,
+    test_guards.GuardTests,
+    test_itertools.ItertoolsTests,
+    test_list.SequenceTracingTests,
     test_misc.MiscTests,
+    test_misc_copy.CopyTests,
+    test_misc_descriptors.DescriptorTests,
+    test_misc_dynamic_sources.DynamicSourcesTests,
+    test_misc_isinstance.IsinstanceTests,
+    test_misc_mark_dynamic.MarkDynamicTests,
+    test_misc_setattr.SetattrTests,
+    test_misc_torch_check.TorchCheckTests,
+    test_misc_shape_env.ShapeEnvRecordingTests,
+    test_misc_build_class.BuildClassTests,
+    test_misc_builtins.BuiltinTests,
+    test_misc_constant_folding.ConstantFoldingTests,
+    test_misc_global_state.GlobalStateTests,
+    test_misc_grad.GradTests,
+    test_misc_unbacked.UnbackedTests,
+    test_misc_cache_entries.CacheEntryTests,
+    test_namedtuples.NamedTupleTests,
+    test_numpy.NumpyTests,
     test_repros.ReproTests,
+    test_repros_models.ReproModelTests,
+    test_repros_out.ReproOutTests,
+    test_repros_mutation.ReproMutationTests,
+    test_repros_dynamic_shapes.ReproDynamicShapeTests,
+    test_repros_classes.ReproClassTests,
+    test_repros_weakref.ReproWeakrefTests,
     test_modules.NNModuleTests,
     test_export.ExportTests,
+    test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
     test_higher_order_ops.HigherOrderOpTests,
     test_higher_order_ops.FuncTorchHigherOrderOpTests,

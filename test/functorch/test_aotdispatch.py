@@ -6255,7 +6255,9 @@ def forward(self, tangents_1):
         self.assertGreater(max_users, 1)
 
     def test_saved_tensors_hooks_pack_placement_aliases_and_outputs(self):
-        from torch._functorch._aot_autograd.graph_compile import _pack_insert_points
+        from torch._functorch._aot_autograd._saved_tensors_hooks import (
+            _pack_insert_points,
+        )
 
         aten = torch.ops.aten
         g = torch.fx.Graph()
@@ -6319,7 +6321,7 @@ def forward(self, tangents_1):
             self.assertIsNone(points[n])
 
     def test_saved_tensors_hooks_unpack_placement(self):
-        from torch._functorch._aot_autograd.graph_compile import _first_use
+        from torch._functorch._aot_autograd._saved_tensors_hooks import _first_use
 
         aten = torch.ops.aten
         g = torch.fx.Graph()
@@ -6338,7 +6340,7 @@ def forward(self, tangents_1):
         self.assertIsNone(_first_use(list(p2.users), order))
 
     def test_saved_tensors_hooks_placement_detects_streams(self):
-        from torch._functorch._aot_autograd.graph_compile import _uses_streams
+        from torch._functorch._aot_autograd._saved_tensors_hooks import _uses_streams
 
         aten = torch.ops.aten
 
@@ -12783,6 +12785,28 @@ def forward(self, primals_1, tangents_1):
             if n.op == "call_function" and n.target is operator.getitem
         ]
         return new_graph, cd_nodes, gi_nodes
+
+    def test_extract_graph_keeps_inputs_that_must_be_in_backward(self):
+        from torch._functorch._aot_autograd.descriptors import DummyAOTOutput
+
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        given = g.call_function(torch.ops.aten.sin.default, (x,))
+        given.meta["partitioner_tag"] = "must_be_in_backward"
+        out = g.call_function(torch.ops.aten.cos.default, (given,))
+        g.output((out,))
+
+        def extract(inputs):
+            return _extract_graph_with_inputs_outputs(
+                g, inputs, [out], [DummyAOTOutput(0)], "forward"
+            )
+
+        self.assertEqual(
+            [n.name for n in extract([x, given]).find_nodes(op="placeholder")],
+            [x.name, given.name],
+        )
+        with self.assertRaisesRegex(AssertionError, "invalid"):
+            extract([x])
 
     def test_extract_graph_control_deps_mixed_validity(self):
         g, ins, outs, descs, _ = self._build_control_deps_graph(deps=["fwd", "bw"])
