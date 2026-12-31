@@ -6530,7 +6530,8 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
                 self.assertBypasses("dynamic output shape", 2)
                 self.assertBypasses("unrepresented symbol in output", 0)
 
-    def test_cache_output_synthesis_ignores_proxy_tracing(self):
+    @parametrize("pre_dispatch", [False, True])
+    def test_cache_output_synthesis_ignores_proxy_tracing(self, pre_dispatch):
         shape_env = ShapeEnv()
         fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=shape_env)
 
@@ -6553,7 +6554,7 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
             fake_mode._output_from_cache_entry(state, entry, key, args)
             return dummy + 1
 
-        gm = make_fx(f)(torch.randn(1))
+        gm = make_fx(f, pre_dispatch=pre_dispatch)(torch.randn(1))
         self.assertExpectedInline(
             gm.code.strip(),
             """\
