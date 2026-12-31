@@ -343,6 +343,49 @@ def _install_while_loop_subgraphs(
     return make_attr(tx, cond_name), make_attr(tx, body_name)
 
 
+def _unspecialized_carries(
+    tx: "InstructionTranslatorBase", operands_seq: list[VariableTracker]
+) -> list[VariableTracker]:
+    """Return a fresh copy of the carried inputs for one subgraph."""
+    from torch._higher_order_ops.while_loop import _create_unbacked_symint
+    from torch._subclasses.fake_tensor import maybe_clear_fake_constant
+
+    # Note: this must be run under discard graph changes.
+    def unspecialize_carried_inputs(
+        tx: "InstructionTranslatorBase", carry: VariableTracker
+    ) -> VariableTracker:
+        # See NOTE [unspecialize int carry with unbacked symints]
+        if (
+            carry.is_python_constant() and isinstance(carry.as_python_constant(), int)
+        ) or isinstance(carry, SymNodeVariable):
+            example_value = _create_unbacked_symint(
+                tx.output.fake_mode, ignore_fresh_unbacked_symbols=True
+            )
+            proxy = tx.output.current_tracer.create_graph_input(
+                "unbacked_symint", type(example_value), example_value
+            )
+            return SymNodeVariable.create(tx, proxy, example_value)
+        else:
+            # See NOTE [unspecialize constant tensor carry]
+            if not carry.is_tensor():
+                raise AssertionError("Expected carry to be a tensor")
+            cloned_carry = cast(TensorVariable, carry.clone())
+            maybe_clear_fake_constant(cloned_carry.proxy.node.meta["example_value"])
+            return cloned_carry
+
+    return [
+        unspecialize_carried_inputs(
+            tx,
+            (
+                carry.call_method(tx, "clone", args=[], kwargs={})
+                if carry.is_tensor()
+                else carry
+            ),
+        )
+        for carry in operands_seq
+    ]
+
+
 def _call_while_loop(
     self: Union[
         "WhileLoopHigherOrderVariable", "WhileLoopStackOutputHigherOrderVariable"
@@ -353,62 +396,15 @@ def _call_while_loop(
     stack_output: bool,
     hop_name: str,
 ) -> VariableTracker:
-    from torch._higher_order_ops.while_loop import _create_unbacked_symint
-    from torch._subclasses.fake_tensor import maybe_clear_fake_constant
-
     args, kwargs = LazyVariableTracker.realize_all((args, kwargs))
     cond_fn, body_fn, operands, operands_seq, additional_inputs_seq = (
         _unpack_while_loop_args(tx, args, kwargs)
     )
 
     with discard_graph_changes(tx):
-        # Note: this must be run under discard graph changes.
-        def unspecialize_carried_inputs(
-            tx: "InstructionTranslatorBase", carry: VariableTracker
-        ) -> VariableTracker:
-            # See NOTE [unspecialize int carry with unbacked symints]
-            if (
-                carry.is_python_constant()
-                and isinstance(carry.as_python_constant(), int)
-            ) or isinstance(carry, SymNodeVariable):
-                example_value = _create_unbacked_symint(
-                    tx.output.fake_mode, ignore_fresh_unbacked_symbols=True
-                )
-                proxy = tx.output.current_tracer.create_graph_input(
-                    "unbacked_symint", type(example_value), example_value
-                )
-                return SymNodeVariable.create(tx, proxy, example_value)
-            else:
-                # See NOTE [unspecialize constant tensor carry]
-                if not carry.is_tensor():
-                    raise AssertionError("Expected carry to be a tensor")
-                cloned_carry = cast(TensorVariable, carry.clone())
-                maybe_clear_fake_constant(cloned_carry.proxy.node.meta["example_value"])
-                return cloned_carry
-
         # clone inputs across subgraphs, to avoid unbacked memoization in fake prop
-        cond_operands_seq = [
-            unspecialize_carried_inputs(
-                tx,
-                (
-                    carry.call_method(tx, "clone", args=[], kwargs={})
-                    if carry.is_tensor()
-                    else carry
-                ),
-            )
-            for carry in operands_seq
-        ]
-        body_operands_seq = [
-            unspecialize_carried_inputs(
-                tx,
-                (
-                    carry.call_method(tx, "clone", args=[], kwargs={})
-                    if carry.is_tensor()
-                    else carry
-                ),
-            )
-            for carry in operands_seq
-        ]
+        cond_operands_seq = _unspecialized_carries(tx, operands_seq)
+        body_operands_seq = _unspecialized_carries(tx, operands_seq)
 
     # create cond subgrpahs
     (cond_r, _cond_treespec), cond_graph, cond_lifted_freevars = (
