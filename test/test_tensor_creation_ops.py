@@ -2764,6 +2764,19 @@ class TestTensorCreation(TestCase):
         for _ in range(50):
             self._test_signal_windows_functions('kaiser', dtype, device, beta=random.random() * 30)
 
+    # I0(beta) overflows for large beta; both Kaiser APIs must still return finite windows.
+    @dtypes(torch.float, torch.double)
+    def test_kaiser_large_beta(self, device, dtype):
+        beta = 90.0 if dtype == torch.float else 720.0
+        k = torch.arange(9, dtype=torch.double)
+        z = beta * torch.sqrt(1 - ((k - 4) / 4) ** 2)
+        expected = (torch.exp(z - beta) * torch.special.i0e(z) / torch.special.i0e(torch.tensor(beta, dtype=torch.double))).to(dtype)
+        for actual in (torch.signal.windows.kaiser(9, beta=beta, sym=True, dtype=dtype, device=device),
+                       torch.kaiser_window(9, periodic=False, beta=beta, dtype=dtype, device=device)):
+            self.assertTrue(torch.isfinite(actual).all())
+            self.assertEqual(actual[4].item(), 1.0)
+            self.assertEqual(actual.cpu(), expected)
+
     def test_tensor_factories_empty(self, device):
         # ensure we can create empty tensors from each factory function
         shapes = [(5, 0, 1), (0,), (0, 0, 1, 0, 2, 0, 0)]

@@ -419,10 +419,11 @@ def kaiser(
         requires_grad=requires_grad,
     )
 
-    return torch.i0(torch.sqrt(beta * beta - torch.pow(k, 2))) / torch.i0(
-        # pyrefly: ignore [bad-argument-type]
-        beta
-    )
+    # I0(z) / I0(beta) is computed as exp(z - beta) * i0e(z) / i0e(beta): I0 overflows
+    # for large beta, while z <= beta keeps every factor here finite.
+    z = torch.sqrt(beta * beta - torch.pow(k, 2))
+    # pyrefly: ignore [bad-argument-type]
+    return torch.exp(z - beta) * torch.special.i0e(z) / torch.special.i0e(beta)
 
 
 @_add_docstr(

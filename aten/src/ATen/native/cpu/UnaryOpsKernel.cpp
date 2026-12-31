@@ -564,8 +564,12 @@ static void kaiser_window_kernel(TensorIteratorBase& iter, int64_t window_length
     using opmath_t = at::opmath_type<scalar_t>;
     const opmath_t alpha = static_cast<opmath_t>((window_length - 1) / 2.0);
     const opmath_t beta_ = static_cast<opmath_t>(beta);
+    // I0(z) / I0(beta) is computed as exp(z - beta) * i0e(z) / i0e(beta): I0 overflows
+    // for large beta, while z <= beta keeps every factor here finite.
+    const opmath_t inv_i0e_beta = static_cast<opmath_t>(1) / calc_i0e(beta_);
     cpu_kernel(iter, [=](scalar_t a) -> scalar_t {
-        return calc_i0(beta_ * std::sqrt(std::abs(1 - std::pow((static_cast<opmath_t>(a) - alpha) / alpha, static_cast<opmath_t>(2.0))))) / calc_i0(beta_);
+        const opmath_t z = beta_ * std::sqrt(std::abs(1 - std::pow((static_cast<opmath_t>(a) - alpha) / alpha, static_cast<opmath_t>(2.0))));
+        return std::exp(z - beta_) * calc_i0e(z) * inv_i0e_beta;
     });
   });
 }

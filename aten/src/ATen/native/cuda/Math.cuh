@@ -4,6 +4,7 @@
 #include <ATen/jit_macros.h>
 #include <c10/macros/Macros.h>
 #include <ATen/native/cuda/jit_utils.h>
+#include <torch/headeronly/native/Math.h>
 
 namespace at::native {
 // See note [Jiterator]
@@ -479,8 +480,6 @@ const auto entr_string = jiterator_stringify(
   }
 ); // entr_string
 
-// NOTE: `kaiser_window_string` depends on `i0_string`
-//       for its implementation.
 const auto i0_string = jiterator_stringify(
   template<typename T>
   T chbevl(T x, const T array[], const int len) {
@@ -744,12 +743,14 @@ const auto i1e_string = jiterator_stringify(
   }
 ); // i1e_string
 
-const auto kaiser_window_string = i0_string + jiterator_stringify(
+const auto kaiser_window_string = torch::headeronly::detail::i0e_string + jiterator_stringify(
   template <typename T>
-  T kaiser_window(T a, T inv_alpha, T beta, T inv_i0_beta) {
+  T kaiser_window(T a, T inv_alpha, T beta, T inv_i0e_beta) {
     T x = a * inv_alpha - T{1};
     T y = max(T{0}, T{1} - x * x);
-    return i0(beta * sqrt(y)) * inv_i0_beta;
+    // I0(z) / I0(beta) == exp(z - beta) * i0e(z) / i0e(beta), which stays finite for large beta.
+    T z = beta * sqrt(y);
+    return exp(z - beta) * calc_i0e(z) * inv_i0e_beta;
   }
 ); // kaiser_window_string
 
