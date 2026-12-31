@@ -2,6 +2,7 @@
 #include <ATen/native/mkldnn/xpu/detail/Attr.h>
 #include <ATen/native/mkldnn/xpu/detail/Utils.h>
 #include <ATen/native/mkldnn/xpu/detail/oneDNN.h>
+#include <ATen/ops/full.h>
 #include <ATen/ops/ones.h>
 #include <ATen/ops/scalar_tensor.h>
 #include <ATen/ops/where.h>
@@ -163,6 +164,14 @@ struct SDPALogicalParams {
       logical_tensor::layout_type::strided,   \
       logical_tensor::property_type::host_scalar}
 
+#define LOGIC_DEVICE_SCALAR_TENSOR_DESC(name, dtype) \
+  name = {                                           \
+      static_cast<size_t>(TensorID::name),           \
+      dtype,                                         \
+      dims{1},                                       \
+      logical_tensor::layout_type::strided,          \
+      logical_tensor::property_type::variable}
+
     LOGIC_TENSOR_DESC(query, dtype);
     LOGIC_TENSOR_DESC(key, dtype);
     LOGIC_SCALAR_TENSOR_DESC(scale, logical_tensor::data_type::f32);
@@ -188,13 +197,16 @@ struct SDPALogicalParams {
       LOGIC_TENSOR_DESC(logsumexp, sdpa_intermediate_dtype);
     }
     if (enable_dropout) {
-      LOGIC_SCALAR_TENSOR_DESC(
+      LOGIC_DEVICE_SCALAR_TENSOR_DESC(
           dropout_probability, logical_tensor::data_type::f32);
-      LOGIC_SCALAR_TENSOR_DESC(dropout_seed, logical_tensor::data_type::s64);
-      LOGIC_SCALAR_TENSOR_DESC(dropout_offset, logical_tensor::data_type::s64);
+      LOGIC_DEVICE_SCALAR_TENSOR_DESC(
+          dropout_seed, logical_tensor::data_type::s64);
+      LOGIC_DEVICE_SCALAR_TENSOR_DESC(
+          dropout_offset, logical_tensor::data_type::s64);
     }
 #undef LOGIC_TENSOR_DESC
 #undef LOGIC_SCALAR_TENSOR_DESC
+#undef LOGIC_DEVICE_SCALAR_TENSOR_DESC
   }
   std::vector<logical_tensor> get_input() const {
     std::vector<logical_tensor> input = {query, key, scale};
@@ -604,6 +616,14 @@ struct SDPABackwardLogicalParams {
       logical_tensor::layout_type::strided,   \
       logical_tensor::property_type::host_scalar}
 
+#define LOGIC_DEVICE_SCALAR_TENSOR_DESC(name, dtype) \
+  name = {                                           \
+      static_cast<size_t>(TensorID::name),           \
+      dtype,                                         \
+      dims{1},                                       \
+      logical_tensor::layout_type::strided,          \
+      logical_tensor::property_type::variable}
+
     LOGIC_TENSOR_DESC(grad_out, dtype);
     LOGIC_TENSOR_DESC(query, dtype);
     LOGIC_TENSOR_DESC(key, dtype);
@@ -626,12 +646,16 @@ struct SDPABackwardLogicalParams {
     LOGIC_TENSOR_DESC(grad_key, dtype);
     LOGIC_TENSOR_DESC(grad_value, dtype);
     if (enable_dropout) {
-      LOGIC_SCALAR_TENSOR_DESC(
+      LOGIC_DEVICE_SCALAR_TENSOR_DESC(
           dropout_probability, logical_tensor::data_type::f32);
-      LOGIC_SCALAR_TENSOR_DESC(dropout_seed, logical_tensor::data_type::s64);
-      LOGIC_SCALAR_TENSOR_DESC(dropout_offset, logical_tensor::data_type::s64);
+      LOGIC_DEVICE_SCALAR_TENSOR_DESC(
+          dropout_seed, logical_tensor::data_type::s64);
+      LOGIC_DEVICE_SCALAR_TENSOR_DESC(
+          dropout_offset, logical_tensor::data_type::s64);
     }
 #undef LOGIC_TENSOR_DESC
+#undef LOGIC_SCALAR_TENSOR_DESC
+#undef LOGIC_DEVICE_SCALAR_TENSOR_DESC
   }
   std::vector<logical_tensor> get_input() const {
     std::vector<logical_tensor> input = {
@@ -1109,32 +1133,33 @@ void sdpa(
   std::vector<dnnl::graph::tensor> inputs;
   inputs.reserve(l_inputs.size());
 
-#define ADD_INPUT(variable) \
-  inputs.emplace_back(      \
-      l_inputs[i++], eng, const_cast<void*>(variable.const_data_ptr()))
+  auto add_input = [&](const Tensor& variable) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    void* data_ptr = const_cast<void*>(variable.const_data_ptr());
+    inputs.emplace_back(l_inputs[i++], eng, data_ptr);
+  };
 
-  ADD_INPUT(query_aligned);
-  ADD_INPUT(key_aligned);
+  add_input(query_aligned);
+  add_input(key_aligned);
   inputs.emplace_back(
       dnnl::graph::tensor::make_scalar_tensor(l_inputs[i++], &softmax_scale));
   if (is_causal) {
-    constexpr float neg_inf_val = -std::numeric_limits<float>::infinity();
-    inputs.emplace_back(dnnl::graph::tensor::make_scalar_tensor(
-        l_inputs[i++], const_cast<float*>(&neg_inf_val)));
+    float neg_inf_val = -std::numeric_limits<float>::infinity();
+    inputs.emplace_back(
+        dnnl::graph::tensor::make_scalar_tensor(l_inputs[i++], &neg_inf_val));
   }
   if (attn_mask.has_value()) {
-    ADD_INPUT((*attn_mask));
+    add_input(*attn_mask);
   }
+  Tensor dropout_tensor;
   if (enable_dropout) {
-    inputs.emplace_back(dnnl::graph::tensor::make_scalar_tensor(
-        l_inputs[i++], &dropout_probability));
-    inputs.emplace_back(dnnl::graph::tensor::make_scalar_tensor(
-        l_inputs[i++], static_cast<uint64_t*>(philox_seed.data_ptr())));
-    inputs.emplace_back(dnnl::graph::tensor::make_scalar_tensor(
-        l_inputs[i++], static_cast<uint64_t*>(philox_offset.data_ptr())));
+    dropout_tensor =
+        at::full({}, dropout_probability, query.options().dtype(at::kFloat));
+    add_input(dropout_tensor);
+    add_input(philox_seed);
+    add_input(philox_offset);
   }
-  ADD_INPUT(value_aligned);
-#undef ADD_INPUT
+  add_input(value_aligned);
 
   compiled_partition->execute(strm, inputs, outputs);
 }
@@ -1247,35 +1272,36 @@ void sdpa_backward(
   std::vector<dnnl::graph::tensor> inputs;
   inputs.reserve(l_inputs.size());
 
-#define ADD_INPUT(variable) \
-  inputs.emplace_back(      \
-      l_inputs[i++], eng, const_cast<void*>(variable.const_data_ptr()))
+  auto add_input = [&](const Tensor& variable) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    void* data_ptr = const_cast<void*>(variable.const_data_ptr());
+    inputs.emplace_back(l_inputs[i++], eng, data_ptr);
+  };
 
-  ADD_INPUT(grad_out_aligned);
-  ADD_INPUT(query_aligned);
-  ADD_INPUT(key_aligned);
-  ADD_INPUT(value_aligned);
-  ADD_INPUT(out);
-  ADD_INPUT(logsumexp);
+  add_input(grad_out_aligned);
+  add_input(query_aligned);
+  add_input(key_aligned);
+  add_input(value_aligned);
+  add_input(out);
+  add_input(logsumexp);
   inputs.emplace_back(
       dnnl::graph::tensor::make_scalar_tensor(l_inputs[i++], &softmax_scale));
   if (is_causal) {
-    constexpr float neg_inf_val = -std::numeric_limits<float>::infinity();
-    inputs.emplace_back(dnnl::graph::tensor::make_scalar_tensor(
-        l_inputs[i++], const_cast<float*>(&neg_inf_val)));
+    float neg_inf_val = -std::numeric_limits<float>::infinity();
+    inputs.emplace_back(
+        dnnl::graph::tensor::make_scalar_tensor(l_inputs[i++], &neg_inf_val));
   }
   if (attn_mask.has_value()) {
-    ADD_INPUT((*attn_mask));
+    add_input(*attn_mask);
   }
+  Tensor dropout_tensor;
   if (enable_dropout) {
-    inputs.emplace_back(dnnl::graph::tensor::make_scalar_tensor(
-        l_inputs[i++], &dropout_probability));
-    inputs.emplace_back(dnnl::graph::tensor::make_scalar_tensor(
-        l_inputs[i++], static_cast<uint64_t*>(philox_seed.data_ptr())));
-    inputs.emplace_back(dnnl::graph::tensor::make_scalar_tensor(
-        l_inputs[i++], static_cast<uint64_t*>(philox_offset.data_ptr())));
+    dropout_tensor =
+        at::full({}, dropout_probability, query.options().dtype(at::kFloat));
+    add_input(dropout_tensor);
+    add_input(philox_seed);
+    add_input(philox_offset);
   }
-#undef ADD_INPUT
 
   compiled_partition->execute(strm, inputs, outputs);
 }
