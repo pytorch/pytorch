@@ -13,7 +13,7 @@ from collections import namedtuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum
 from functools import partial, wraps
-from typing import Any, ClassVar, TypeVar
+from typing import Any, ClassVar, Concatenate, TypeVar
 from typing_extensions import override, ParamSpec
 
 import torch
@@ -35,6 +35,7 @@ from torch.testing._internal.common_utils import (
     add_skip_condition,
     clear_tracked_input,
     compose_parametrize_fns,
+    decorateIf,
     dtype_name,
     get_tracked_input,
     IS_FBCODE,
@@ -2650,6 +2651,70 @@ def expectedFailureIfRocm(fn):
 
 def expectedFailureXPU(fn):
     return expectedFailure("xpu")(fn)
+
+
+def xfailOn(
+    device_type: str | Sequence[str],
+    *,
+    msg: str,
+    condition: Callable[[dict[str, Any]], bool] | None = None,
+):
+    """Mark a device-generic test as an expected failure on the given device types.
+
+    Like ``expectedFailure(device_type)``, a passing test fails with
+    "Unexpected success". The differences: a failing test is reported as xfail
+    with ``msg`` as the reason (as a skip under plain unittest, where an xfail
+    cannot carry a reason) instead of as a pass; ``SkipTest`` raised by the test
+    propagates; and the device is read from ``self.device_type`` only, with no
+    fallback to ``self.device``. Prefer ``xfailOn`` when the failure should stay
+    visible with its tracking issue.
+
+    ``condition``, if given, receives the test's parameters (e.g. ``dtype``,
+    ``op``, parametrized args) and narrows the xfail to the instances where it
+    returns True. It makes this a parametrizer, so it must then be used as a
+    direct decorator on a generic test, not inside ``DecorateInfo`` or
+    ``subtest(decorators=[...])``, where parametrizers are a no-op.
+
+    Example::
+
+        @xfailOn(("xpu", "mps"), msg="<issue_url>")
+        def test_foo(self, device): ...
+
+
+        @xfailOn("xpu", msg="...", condition=lambda p: p["dtype"] == torch.bool)
+        @dtypes(torch.float, torch.bool)
+        def test_bar(self, device, dtype): ...
+    """
+    device_types = (device_type,) if isinstance(device_type, str) else (*device_type,)
+    if not device_types or not all(isinstance(d, str) and d for d in device_types):
+        raise ValueError("xfailOn requires one or more device type strings")
+
+    def expected_failure(
+        fn: Callable[Concatenate[Any, _P], _T],
+    ) -> Callable[Concatenate[Any, _P], _T]:
+        @wraps(fn)
+        def efail_fn(self: Any, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+            # The device comes from the test instance rather than the test's
+            # params, which hold no device for tests that take none.
+            if _test_case_device_type(self) not in device_types:
+                return fn(self, *args, **kwargs)
+            try:
+                fn(self, *args, **kwargs)
+            except unittest.SkipTest:
+                raise
+            except Exception as e:
+                if "PYTEST_CURRENT_TEST" in os.environ:
+                    import pytest
+
+                    pytest.xfail(msg)
+                raise unittest.SkipTest(f"expected failure: {msg}") from e
+            raise AssertionError(f"Unexpected success: {msg}")
+
+        return efail_fn
+
+    if condition is None:
+        return expected_failure
+    return decorateIf(expected_failure, condition)
 
 
 def expectedFailureMeta(fn):
