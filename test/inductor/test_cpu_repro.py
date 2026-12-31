@@ -8131,6 +8131,25 @@ class CPUReproTests(TestCase):
 
         self.assertTrue(torch.allclose(out1, out2, equal_nan=True))
 
+    @requires_vectorization
+    @config.patch("cpp.enable_tiling_heuristics", False)
+    def test_tile2d_store_bool(self):
+        # https://github.com/pytorch/pytorch/issues/211967
+        def fn(a, b):
+            return ((a <= b).permute(1, 0).contiguous(),)
+
+        for dtype in (torch.uint8, torch.int8):
+            a = torch.randint(0, 10, (19, 21), dtype=dtype)
+            b = torch.randint(0, 10, (19, 21), dtype=dtype)
+            # Check the code before running it: the overflow can abort the process.
+            compiled, code = run_and_get_cpp_code(
+                compile_fx_inner, make_fx(fn)(a, b), [a, b]
+            )
+            FileCheck().check("transpose_mxn<bool").run(code)
+            # A store without a count writes a full register into the tile.
+            self.assertNotRegex(code, r"\.store\([^,;]*\);")
+            self.assertEqual(compiled([a, b]), fn(a, b))
+
     def test_indirect_index_transposed_tensor(self):
         # https://github.com/pytorch/pytorch/issues/178521
         # transpose_mxn was referencing a tmp variable defined inside the inner
