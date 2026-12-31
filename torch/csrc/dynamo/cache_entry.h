@@ -55,6 +55,7 @@ typedef struct VISIBILITY_HIDDEN CacheEntry {
   py::object backend;
   // Reference to owning ExtraState; null for copies handed to Python
   ExtraState* _owner{nullptr};
+  std::list<CacheEntry>* _owner_list{nullptr};
   // Reference to this CacheEntry's location in owner's linked list
   std::list<CacheEntry>::iterator _owner_loc;
   // The isolate_recompiles_id for this entry's bucket in cache_entry_map

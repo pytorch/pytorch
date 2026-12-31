@@ -49,6 +49,7 @@ CacheEntry CacheEntry::copy_for_python() const {
   copy.root_mgr = nullptr;
   copy.diff_guard_root_mgr = nullptr;
   copy._owner = nullptr;
+  copy._owner_list = nullptr;
   copy._owner_loc = {};
   return copy;
 }
