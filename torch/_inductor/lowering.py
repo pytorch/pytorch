@@ -788,16 +788,14 @@ def promote_constants(
                 )
             )
         elif isinstance(x, (sympy.Basic, *SymTypes)):
-            out.append(
-                ExpandView.create(
-                    IndexingConstant(
-                        index=_sym_to_expr(x),
-                        dtype=tensor_dtype,
-                        device=ex.get_device_or_error(),
-                    ),
-                    list(ex.get_size()),
-                )
+            const = IndexingConstant(
+                index=_sym_to_expr(x),
+                dtype=tensor_dtype,
+                device=ex.get_device_or_error(),
             )
+            if should_round_scalar:
+                const = make_pointwise(lambda c: c, force_output_cast=True)(const)
+            out.append(ExpandView.create(const, list(ex.get_size())))
         else:
             out.append(x)
 
