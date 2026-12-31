@@ -358,7 +358,7 @@ class MetaTensorDescriber:
             or (is_nested and not is_traceable_wrapper_subclass_v)
         ):
             # stride/storage_offset are called from is_functorch_wrapped,
-            # view_from_base, _checked_empty_create_subclass,
+            # _view_from_base, _checked_empty_create_subclass,
             # sym_sizes_strides_storage_offset
             stride = t.stride()
 
@@ -1322,7 +1322,6 @@ class MetaConverter(Generic[_TensorT]):
     ) -> _TensorT:
         from torch._subclasses.fake_tensor import (
             is_python_fake_tensor,
-            maybe_set_fake_device,
             maybe_set_real_tensor,
         )
 
@@ -1374,227 +1373,6 @@ class MetaConverter(Generic[_TensorT]):
         maybe_suppress: Callable[[], Any] = contextlib.nullcontext
         if shape_env is not None:
             maybe_suppress = shape_env.suppress_guards
-
-        # Returns a fake-ified version of an input view tensor t, given an already fake-ified
-        # base. At a high level, we want two things:
-        #   1. fake_t should have the same view relationship to the given fake base as the
-        #      input t has to its _base.
-        #   2. fake_t should have symbolic sizes / strides / storage offset according to the
-        #      appropriate symbolic context (i.e. from the automatic dynamic algorithm).
-        #
-        # We currently take different strategies across view types:
-        #   * For dense -> dense views, accomplish both (1) and (2) simultaneously via an
-        #     as_strided() call on the fake-ified base, passing symbolic metadata.
-        #   * For views involving subclasses, perform view replay using view funcs to
-        #     achieve (1). It's necessary for (2) to swap out any closed-over state in
-        #     the view funcs with symbolicized SymInts and fake-ified tensors. Doing this
-        #     avoids specialization (and thus over-eager simplification of symbols) that
-        #     could occur during view replay on the fake-ified base.
-        #
-        # Examples:
-        #   * t.unsqueeze(-1) with dense t is a dense -> dense view. It can be modeled
-        #     with an as_strided() call on the fake base passing symbolic metadata.
-        #   * sub.select(dim=0, index=3) is a subclass -> subclass view. The index arg
-        #     is made symbolic to avoid invalid specialization and view replay is then
-        #     done to reconstruct the view.
-        #   * _nested_from_jagged(values, offsets) is a dense -> subclass view
-        #     that returns a subclass instance from a dense values tensor. The offsets
-        #     tensor is closed over in the view func, as it can be considered view metadata.
-        #     First, the offsets tensor is fake-ified according to the inner symbolic
-        #     context and with the correct relationship to the outer size / stride metadata.
-        #     Then view replay is done, swapping in the fake offsets so the view replay output
-        #     is fully fake with no invalid specialization.
-        def view_from_base(
-            base: _TensorT,
-            t: MetaTensorDesc[Any],
-            shape_env: torch.fx.experimental.symbolic_shapes.ShapeEnv
-            | None = shape_env,
-        ) -> _TensorT:
-            with enable_python_dispatcher():
-                # fake-ify t's metadata according to the outer symbolic context
-                (sizes, strides, storage_offset) = sym_sizes_strides_storage_offset(
-                    t, source, shape_env, symbolic_context
-                )
-                if (
-                    not t.is_traceable_wrapper_subclass
-                    and not is_traceable_wrapper_subclass(base)
-                ):
-                    # as_strided() can't change dtype, so convert the base first.
-                    # The view replay path below must not do this: the view func
-                    # (e.g. view_as_real) already replays the dtype change.
-                    def is_c_of_r(
-                        complex_dtype: torch.dtype, real_dtype: torch.dtype
-                    ) -> bool:
-                        return (
-                            utils.is_complex_dtype(complex_dtype)
-                            and utils.corresponding_real_dtype(complex_dtype)
-                            == real_dtype
-                        )
-
-                    # Native fallback conversion excludes Fake, but dtype conversion
-                    # and view replay (below) need fake dispatch to wrap their Meta outputs.
-                    with (
-                        torch._C._SetExcludeDispatchKeyGuard(
-                            torch._C.DispatchKey.Fake, False
-                        )
-                        if self.cpp_fakes
-                        else contextlib.nullcontext()
-                    ):
-                        if base.dtype == t.dtype:
-                            pass
-                        elif is_c_of_r(base.dtype, t.dtype):
-                            base = self._checked_cast_tensor_t(torch.view_as_real(base))
-                        elif is_c_of_r(t.dtype, base.dtype):
-                            base = self._checked_cast_tensor_t(
-                                torch.view_as_complex(base)
-                            )
-                        else:
-                            # This is not guaranteed to succeed.  If it fails, it
-                            # means there is another dtype-converting view function
-                            # that hasn't been handled here
-                            base = self._checked_cast_tensor_t(base.view(t.dtype))
-
-                    # Dense -> Dense view case uses as_strided() to construct view relationship.
-                    # TODO: Change this logic to use view replay for consistency?
-                    with maybe_suppress():
-                        return self._checked_cast_tensor_t(
-                            base.as_strided(sizes, strides, storage_offset)
-                        )
-
-                from torch._dynamo.source import EphemeralSource
-                from torch.fx.experimental.symbolic_shapes import (
-                    StatelessSymbolicContext,
-                    sym_eq,
-                )
-
-                def symint_visitor_fn(s: int) -> IntLikeType:
-                    nonlocal symbolic_context
-                    from torch.fx.experimental.symbolic_shapes import DimDynamic
-
-                    all_static_sizes = (
-                        symbolic_context is not None
-                        and isinstance(symbolic_context, StatelessSymbolicContext)
-                        and all(
-                            x is DimDynamic.STATIC
-                            for x in symbolic_context.dynamic_sizes
-                        )
-                    )
-                    # Can't just rely on shape env being None - dynamo always initializes it
-                    if all_static_sizes or shape_env is None:
-                        return s
-
-                    # NB: The symbol here is expected to be simplified out because we a priori
-                    # allocate inner and outer symbols according to the appropriate symbolic
-                    # contexts and prefer those over this symbol during symbol simplification
-                    # (via usage of EphemeralSource below). This -shouldn't- happen, but if
-                    # this symbol somehow leaks out beyond the view tensor's shape metadata, our
-                    # assumption of it being simplified out will fail and it may be guarded on,
-                    # which will hard error.
-                    sym_source = EphemeralSource("symint_visitor_fn")
-
-                    symbol = shape_env.create_symbol(s, sym_source, positive=None)
-                    return shape_env.create_symintnode(
-                        symbol, hint=s, source=sym_source
-                    )
-
-                real_to_fake_mapping = {}
-                if t.is_traceable_wrapper_subclass:
-                    if t.attrs is None:
-                        raise AssertionError("t.attrs must not be None for subclass")
-                    # NB: t.ctx could be None if the subclass in question has no
-                    # meaningful context
-                    if t.type is None:
-                        raise AssertionError("t.type must not be None for subclass")
-
-                    # Fake-ify t naively here; this is only done so we can get fake-ified inner
-                    # tensors with the correct relationships to the outer sizes / strides for use
-                    # in view replay. It's done beforehand here because it's not easy to do when
-                    # visiting tensors one-by-one during view replay.
-                    #
-                    # Example:
-                    #   Consider a Dense -> NJT view. NJT has (values, offsets) components and we
-                    #   want a view of values with the offsets closed over. As the offsets component
-                    #   is needed to describe the output view, it's important that it's fakeified
-                    #   correctly.
-                    fake_t: _TensorT = self._checked_empty_create_subclass(
-                        t, sizes, strides, shape_env, symbolic_context, callback, source
-                    )
-                    attrs, _ = fake_t.__tensor_flatten__()  # type: ignore[attr-defined]
-                    for attr in attrs:
-                        if attr in t.attrs:
-                            real_to_fake_mapping[t.attrs[attr].id] = getattr(
-                                fake_t, attr
-                            )
-
-                def tensor_visitor_fn(
-                    visited_t: torch.Tensor,
-                    # These arguments are never passed, we just use them to close
-                    # over these relevant values
-                    shape_env: torch.fx.experimental.symbolic_shapes.ShapeEnv
-                    | None = shape_env,
-                    callback: _MetaTensorCallbackOptDevice[_TensorT] = callback,
-                ) -> torch.Tensor:
-                    # It's possible to close over an undefined tensor (e.g. NJT's lengths).
-                    if visited_t is None:
-                        # pyrefly: ignore [bad-return]
-                        return None
-
-                    # NB: visited_t being a Tensor here is very naughty!  Should
-                    # have already been described
-
-                    # Fake inner tensors of view subclasses will come from the mapping built above.
-                    visited_id = self.describer.get_tensor_id(visited_t)
-                    fake_visited_t = real_to_fake_mapping.get(visited_id)
-                    if fake_visited_t is not None:
-                        return fake_visited_t
-
-                    visited_desc = self.describer.describe_tensor(visited_t)
-
-                    # For other closed-over tensor state, fake-ify it as all dynamic with an
-                    # ephemeral source. This avoids invalid specialization during view replay.
-                    # If we find that in practice the usage of ephemeral sources isn't enough
-                    # to guarantee that we don't have guards on these symbols, we may need to
-                    # explicitly suppress guards (as is done for _base in the dense -> dense
-                    # view case).
-                    temp_source = EphemeralSource("tensor_visitor_fn")
-                    return self.meta_tensor(
-                        visited_desc,
-                        shape_env,
-                        callback,
-                        temp_source,
-                        all_dynamic_symbolic_context(
-                            visited_desc, temp_source, shape_env, callback
-                        ),
-                    )
-
-                # Replay the view, swapping out any non-symbolic SymInts or real tensors
-                # for symbolic SymInts or fake tensors.
-                if t.view_func is None:
-                    raise AssertionError("t.view_func must not be None for view replay")
-                # NB: we do NOT suppress guards here, we need to remove ephemeral
-                # sources
-                with (
-                    torch._C._SetExcludeDispatchKeyGuard(
-                        torch._C.DispatchKey.Fake, False
-                    )
-                    if self.cpp_fakes
-                    else contextlib.nullcontext()
-                ):
-                    fake_t = t.view_func.apply(
-                        t,
-                        base,
-                        # pyrefly: ignore[bad-argument-type]
-                        symint_visitor_fn,
-                        tensor_visitor_fn,
-                    )
-
-                # Ensure the output has symbolic shapes according to the outer symbolic context.
-                # These checks should simplify out any symbols created for closed-over view func
-                # SymInts.
-                torch._check(sym_eq(fake_t.size(), sizes))
-                torch._check(sym_eq(fake_t.stride(), strides))
-                torch._check(sym_eq(fake_t.storage_offset(), storage_offset))
-                return fake_t
 
         if self.get_tensor_memo(t) is None:
             GRAD_TENSOR_SENTINEL_VALUE = -2
@@ -1758,121 +1536,9 @@ class MetaConverter(Generic[_TensorT]):
                     )
 
                 elif t.is_view:
-                    # Construct views in two steps: recursively meta-fy their
-                    # base, and then create view(s) off that.  NB: doing it
-                    # directly from storage is WRONG because this won't cause
-                    # version counters to get shared.
-
-                    if t.base is None:
-                        raise AssertionError("t.base must not be None for view tensor")
-
-                    base_symbolic_context = None
-                    if shape_env and symbolic_context is not None:
-                        from torch.fx.experimental.symbolic_shapes import (
-                            StatelessSymbolicContext,
-                        )
-
-                        if not isinstance(symbolic_context, StatelessSymbolicContext):
-                            raise AssertionError(
-                                f"Expected StatelessSymbolicContext, got {type(symbolic_context)}"
-                            )
-                        # NB: This should generally be set when the input is a view,
-                        # but the exception right now is for fake-ifying grads, which is
-                        # a work in progress.
-                        if symbolic_context.view_base_context is not None:
-                            base_symbolic_context = symbolic_context.view_base_context
-
-                    # We don't track the example values of base tensors.
-                    # Allocation of unbacked symbols can happen when mark_unbacked
-                    # is called on a base tensor that have unbacked_indices.
-                    with (
-                        shape_env.ignore_fresh_unbacked_symbols()
-                        if shape_env
-                        else contextlib.nullcontext()
-                    ):
-                        base = self.meta_tensor(
-                            t.base,
-                            shape_env,
-                            callback,
-                            torch._dynamo.source.AttrSource(source, "_base"),
-                            base_symbolic_context,
-                        )
-
-                    # In some situations, MetaConverter may be called in a
-                    # context where autograd is disabled.  For the _is_view
-                    # assert to pass, we have to setup the autograd view
-                    # metadata anyway.  Do this by reenabling the
-                    # ADInplaceOrView key.  This is kind of a hack.
-                    old_exclude = torch._C._dispatch_tls_is_dispatch_key_excluded(
-                        torch._C.DispatchKey.ADInplaceOrView
+                    r = self._meta_view_tensor(
+                        t, shape_env, callback, source, symbolic_context, maybe_suppress
                     )
-                    torch._C._dispatch_tls_set_dispatch_key_excluded(
-                        torch._C.DispatchKey.ADInplaceOrView, False
-                    )
-                    try:
-                        # This is very tricky.  Naively, you might expect this
-                        # to hold:
-                        #
-                        #   if t.requires_grad and not safe_is_leaf(t)
-                        #       assert t._base.requires_grad
-                        #
-                        # But it's not true!  As you can see in the following
-                        # program:
-                        #
-                        #   x = torch.zeros(4)
-                        #   y = x.view(1, 4)
-                        #   y.requires_grad = True
-                        #   z = y.view(1, 1, 4)
-                        #   assert z._base is x
-                        #
-                        # So we may have to do *two* views out of the base to
-                        # recreate this situation.
-                        if t.is_leaf:
-                            # Leaf views that track view metadata are created by
-                            # creating a view inside a no_grad block
-                            with torch.no_grad():
-                                r = view_from_base(base, t)
-                            # As it's a leaf, we can directly assign requires_grad
-                            r.requires_grad = t.requires_grad
-                        else:
-                            if t.base.requires_grad == t.requires_grad:
-                                # Easy case, just run the view op
-                                with torch.enable_grad():
-                                    r = view_from_base(base, t)
-
-                                # NB: We don't actually faithfully replicate
-                                # autograd connectivity, but that doesn't matter
-                                # today. See following for more info:
-                                # https://gist.github.com/soulitzer/e03f015b314c3f5fcf80888c69390913
-                            else:
-                                # Obscure case.  Create a leaf view and give it the
-                                # correct requires_grad, then do the final view.
-                                # NB: Can't have a non-leaf without requiring grad!
-                                if not t.requires_grad:
-                                    raise AssertionError(
-                                        "t.requires_grad must be True for non-leaf view"
-                                    )
-                                with torch.no_grad(), enable_python_dispatcher():
-                                    mid = self._checked_cast_tensor_t(
-                                        base.view(base.shape)
-                                    )
-                                mid.requires_grad = t.requires_grad
-                                with torch.enable_grad():
-                                    r = view_from_base(mid, t)
-                        # The CreationMeta influences whether or not inplace
-                        # mutation is an error or not.  So we need to make
-                        # sure we properly propagate this as well.
-                        if t.creation_meta is None:
-                            raise AssertionError(
-                                "t.creation_meta must not be None for view tensor"
-                            )
-                        torch._C._autograd._set_creation_meta(r, t.creation_meta)
-                    finally:
-                        torch._C._dispatch_tls_set_dispatch_key_excluded(
-                            torch._C.DispatchKey.ADInplaceOrView, old_exclude
-                        )
-
-                    maybe_set_fake_device(r, t.device)
 
                 else:
                     # Graph-Break for wrapped tensors
@@ -2162,6 +1828,367 @@ class MetaConverter(Generic[_TensorT]):
         r = self._checked_cast_tensor_t(torch._to_functional_tensor(unwrapped))
         torch._mirror_autograd_meta_to(t.autograd_meta_from, r)  # type: ignore[attr-defined]
         return r
+
+    def _meta_view_tensor(
+        self,
+        t: MetaTensorDesc[Any],
+        shape_env: ShapeEnv | None,
+        callback: _MetaTensorCallbackOptDevice[_TensorT],
+        source: Source,
+        symbolic_context: SymbolicContext | None,
+        maybe_suppress: Callable[[], Any],
+    ) -> _TensorT:
+        from torch._subclasses.fake_tensor import maybe_set_fake_device
+
+        # Construct views in two steps: recursively meta-fy their
+        # base, and then create view(s) off that.  NB: doing it
+        # directly from storage is WRONG because this won't cause
+        # version counters to get shared.
+
+        if t.base is None:
+            raise AssertionError("t.base must not be None for view tensor")
+
+        base_symbolic_context = None
+        if shape_env and symbolic_context is not None:
+            from torch.fx.experimental.symbolic_shapes import StatelessSymbolicContext
+
+            if not isinstance(symbolic_context, StatelessSymbolicContext):
+                raise AssertionError(
+                    f"Expected StatelessSymbolicContext, got {type(symbolic_context)}"
+                )
+            # NB: This should generally be set when the input is a view,
+            # but the exception right now is for fake-ifying grads, which is
+            # a work in progress.
+            if symbolic_context.view_base_context is not None:
+                base_symbolic_context = symbolic_context.view_base_context
+
+        # We don't track the example values of base tensors.
+        # Allocation of unbacked symbols can happen when mark_unbacked
+        # is called on a base tensor that have unbacked_indices.
+        with (
+            shape_env.ignore_fresh_unbacked_symbols()
+            if shape_env
+            else contextlib.nullcontext()
+        ):
+            base = self.meta_tensor(
+                t.base,
+                shape_env,
+                callback,
+                torch._dynamo.source.AttrSource(source, "_base"),
+                base_symbolic_context,
+            )
+
+        # In some situations, MetaConverter may be called in a
+        # context where autograd is disabled.  For the _is_view
+        # assert to pass, we have to setup the autograd view
+        # metadata anyway.  Do this by reenabling the
+        # ADInplaceOrView key.  This is kind of a hack.
+        old_exclude = torch._C._dispatch_tls_is_dispatch_key_excluded(
+            torch._C.DispatchKey.ADInplaceOrView
+        )
+        torch._C._dispatch_tls_set_dispatch_key_excluded(
+            torch._C.DispatchKey.ADInplaceOrView, False
+        )
+        try:
+            # This is very tricky.  Naively, you might expect this
+            # to hold:
+            #
+            #   if t.requires_grad and not safe_is_leaf(t)
+            #       assert t._base.requires_grad
+            #
+            # But it's not true!  As you can see in the following
+            # program:
+            #
+            #   x = torch.zeros(4)
+            #   y = x.view(1, 4)
+            #   y.requires_grad = True
+            #   z = y.view(1, 1, 4)
+            #   assert z._base is x
+            #
+            # So we may have to do *two* views out of the base to
+            # recreate this situation.
+            if t.is_leaf:
+                # Leaf views that track view metadata are created by
+                # creating a view inside a no_grad block
+                with torch.no_grad():
+                    r = self._view_from_base(
+                        base,
+                        t,
+                        shape_env,
+                        callback,
+                        source,
+                        symbolic_context,
+                        maybe_suppress,
+                    )
+                # As it's a leaf, we can directly assign requires_grad
+                r.requires_grad = t.requires_grad
+            else:
+                if t.base.requires_grad == t.requires_grad:
+                    # Easy case, just run the view op
+                    with torch.enable_grad():
+                        r = self._view_from_base(
+                            base,
+                            t,
+                            shape_env,
+                            callback,
+                            source,
+                            symbolic_context,
+                            maybe_suppress,
+                        )
+
+                    # NB: We don't actually faithfully replicate
+                    # autograd connectivity, but that doesn't matter
+                    # today. See following for more info:
+                    # https://gist.github.com/soulitzer/e03f015b314c3f5fcf80888c69390913
+                else:
+                    # Obscure case.  Create a leaf view and give it the
+                    # correct requires_grad, then do the final view.
+                    # NB: Can't have a non-leaf without requiring grad!
+                    if not t.requires_grad:
+                        raise AssertionError(
+                            "t.requires_grad must be True for non-leaf view"
+                        )
+                    with torch.no_grad(), enable_python_dispatcher():
+                        mid = self._checked_cast_tensor_t(base.view(base.shape))
+                    mid.requires_grad = t.requires_grad
+                    with torch.enable_grad():
+                        r = self._view_from_base(
+                            mid,
+                            t,
+                            shape_env,
+                            callback,
+                            source,
+                            symbolic_context,
+                            maybe_suppress,
+                        )
+            # The CreationMeta influences whether or not inplace
+            # mutation is an error or not.  So we need to make
+            # sure we properly propagate this as well.
+            if t.creation_meta is None:
+                raise AssertionError("t.creation_meta must not be None for view tensor")
+            torch._C._autograd._set_creation_meta(r, t.creation_meta)
+        finally:
+            torch._C._dispatch_tls_set_dispatch_key_excluded(
+                torch._C.DispatchKey.ADInplaceOrView, old_exclude
+            )
+
+        maybe_set_fake_device(r, t.device)
+        return r
+
+    # Returns a fake-ified version of an input view tensor t, given an already fake-ified
+    # base. At a high level, we want two things:
+    #   1. fake_t should have the same view relationship to the given fake base as the
+    #      input t has to its _base.
+    #   2. fake_t should have symbolic sizes / strides / storage offset according to the
+    #      appropriate symbolic context (i.e. from the automatic dynamic algorithm).
+    #
+    # We currently take different strategies across view types:
+    #   * For dense -> dense views, accomplish both (1) and (2) simultaneously via an
+    #     as_strided() call on the fake-ified base, passing symbolic metadata.
+    #   * For views involving subclasses, perform view replay using view funcs to
+    #     achieve (1). It's necessary for (2) to swap out any closed-over state in
+    #     the view funcs with symbolicized SymInts and fake-ified tensors. Doing this
+    #     avoids specialization (and thus over-eager simplification of symbols) that
+    #     could occur during view replay on the fake-ified base.
+    #
+    # Examples:
+    #   * t.unsqueeze(-1) with dense t is a dense -> dense view. It can be modeled
+    #     with an as_strided() call on the fake base passing symbolic metadata.
+    #   * sub.select(dim=0, index=3) is a subclass -> subclass view. The index arg
+    #     is made symbolic to avoid invalid specialization and view replay is then
+    #     done to reconstruct the view.
+    #   * _nested_from_jagged(values, offsets) is a dense -> subclass view
+    #     that returns a subclass instance from a dense values tensor. The offsets
+    #     tensor is closed over in the view func, as it can be considered view metadata.
+    #     First, the offsets tensor is fake-ified according to the inner symbolic
+    #     context and with the correct relationship to the outer size / stride metadata.
+    #     Then view replay is done, swapping in the fake offsets so the view replay output
+    #     is fully fake with no invalid specialization.
+    def _view_from_base(
+        self,
+        base: _TensorT,
+        t: MetaTensorDesc[Any],
+        shape_env: ShapeEnv | None,
+        callback: _MetaTensorCallbackOptDevice[_TensorT],
+        source: Source,
+        symbolic_context: SymbolicContext | None,
+        maybe_suppress: Callable[[], Any],
+    ) -> _TensorT:
+        with enable_python_dispatcher():
+            # fake-ify t's metadata according to the outer symbolic context
+            (sizes, strides, storage_offset) = sym_sizes_strides_storage_offset(
+                t, source, shape_env, symbolic_context
+            )
+            if (
+                not t.is_traceable_wrapper_subclass
+                and not is_traceable_wrapper_subclass(base)
+            ):
+                # as_strided() can't change dtype, so convert the base first.
+                # The view replay path below must not do this: the view func
+                # (e.g. view_as_real) already replays the dtype change.
+                def is_c_of_r(
+                    complex_dtype: torch.dtype, real_dtype: torch.dtype
+                ) -> bool:
+                    return (
+                        utils.is_complex_dtype(complex_dtype)
+                        and utils.corresponding_real_dtype(complex_dtype) == real_dtype
+                    )
+
+                # Native fallback conversion excludes Fake, but dtype conversion
+                # and view replay (below) need fake dispatch to wrap their Meta outputs.
+                with (
+                    torch._C._SetExcludeDispatchKeyGuard(
+                        torch._C.DispatchKey.Fake, False
+                    )
+                    if self.cpp_fakes
+                    else contextlib.nullcontext()
+                ):
+                    if base.dtype == t.dtype:
+                        pass
+                    elif is_c_of_r(base.dtype, t.dtype):
+                        base = self._checked_cast_tensor_t(torch.view_as_real(base))
+                    elif is_c_of_r(t.dtype, base.dtype):
+                        base = self._checked_cast_tensor_t(torch.view_as_complex(base))
+                    else:
+                        # This is not guaranteed to succeed.  If it fails, it
+                        # means there is another dtype-converting view function
+                        # that hasn't been handled here
+                        base = self._checked_cast_tensor_t(base.view(t.dtype))
+
+                # Dense -> Dense view case uses as_strided() to construct view relationship.
+                # TODO: Change this logic to use view replay for consistency?
+                with maybe_suppress():
+                    return self._checked_cast_tensor_t(
+                        base.as_strided(sizes, strides, storage_offset)
+                    )
+
+            from torch._dynamo.source import EphemeralSource
+            from torch.fx.experimental.symbolic_shapes import (
+                StatelessSymbolicContext,
+                sym_eq,
+            )
+
+            def symint_visitor_fn(s: int) -> IntLikeType:
+                nonlocal symbolic_context
+                from torch.fx.experimental.symbolic_shapes import DimDynamic
+
+                all_static_sizes = (
+                    symbolic_context is not None
+                    and isinstance(symbolic_context, StatelessSymbolicContext)
+                    and all(
+                        x is DimDynamic.STATIC for x in symbolic_context.dynamic_sizes
+                    )
+                )
+                # Can't just rely on shape env being None - dynamo always initializes it
+                if all_static_sizes or shape_env is None:
+                    return s
+
+                # NB: The symbol here is expected to be simplified out because we a priori
+                # allocate inner and outer symbols according to the appropriate symbolic
+                # contexts and prefer those over this symbol during symbol simplification
+                # (via usage of EphemeralSource below). This -shouldn't- happen, but if
+                # this symbol somehow leaks out beyond the view tensor's shape metadata, our
+                # assumption of it being simplified out will fail and it may be guarded on,
+                # which will hard error.
+                sym_source = EphemeralSource("symint_visitor_fn")
+
+                symbol = shape_env.create_symbol(s, sym_source, positive=None)
+                return shape_env.create_symintnode(symbol, hint=s, source=sym_source)
+
+            real_to_fake_mapping = {}
+            if t.is_traceable_wrapper_subclass:
+                if t.attrs is None:
+                    raise AssertionError("t.attrs must not be None for subclass")
+                # NB: t.ctx could be None if the subclass in question has no
+                # meaningful context
+                if t.type is None:
+                    raise AssertionError("t.type must not be None for subclass")
+
+                # Fake-ify t naively here; this is only done so we can get fake-ified inner
+                # tensors with the correct relationships to the outer sizes / strides for use
+                # in view replay. It's done beforehand here because it's not easy to do when
+                # visiting tensors one-by-one during view replay.
+                #
+                # Example:
+                #   Consider a Dense -> NJT view. NJT has (values, offsets) components and we
+                #   want a view of values with the offsets closed over. As the offsets component
+                #   is needed to describe the output view, it's important that it's fakeified
+                #   correctly.
+                fake_t: _TensorT = self._checked_empty_create_subclass(
+                    t, sizes, strides, shape_env, symbolic_context, callback, source
+                )
+                attrs, _ = fake_t.__tensor_flatten__()  # type: ignore[attr-defined]
+                for attr in attrs:
+                    if attr in t.attrs:
+                        real_to_fake_mapping[t.attrs[attr].id] = getattr(fake_t, attr)
+
+            def tensor_visitor_fn(
+                visited_t: torch.Tensor,
+                # These arguments are never passed, we just use them to close
+                # over these relevant values
+                shape_env: torch.fx.experimental.symbolic_shapes.ShapeEnv
+                | None = shape_env,
+                callback: _MetaTensorCallbackOptDevice[_TensorT] = callback,
+            ) -> torch.Tensor:
+                # It's possible to close over an undefined tensor (e.g. NJT's lengths).
+                if visited_t is None:
+                    # pyrefly: ignore [bad-return]
+                    return None
+
+                # NB: visited_t being a Tensor here is very naughty!  Should
+                # have already been described
+
+                # Fake inner tensors of view subclasses will come from the mapping built above.
+                visited_id = self.describer.get_tensor_id(visited_t)
+                fake_visited_t = real_to_fake_mapping.get(visited_id)
+                if fake_visited_t is not None:
+                    return fake_visited_t
+
+                visited_desc = self.describer.describe_tensor(visited_t)
+
+                # For other closed-over tensor state, fake-ify it as all dynamic with an
+                # ephemeral source. This avoids invalid specialization during view replay.
+                # If we find that in practice the usage of ephemeral sources isn't enough
+                # to guarantee that we don't have guards on these symbols, we may need to
+                # explicitly suppress guards (as is done for _base in the dense -> dense
+                # view case).
+                temp_source = EphemeralSource("tensor_visitor_fn")
+                return self.meta_tensor(
+                    visited_desc,
+                    shape_env,
+                    callback,
+                    temp_source,
+                    all_dynamic_symbolic_context(
+                        visited_desc, temp_source, shape_env, callback
+                    ),
+                )
+
+            # Replay the view, swapping out any non-symbolic SymInts or real tensors
+            # for symbolic SymInts or fake tensors.
+            if t.view_func is None:
+                raise AssertionError("t.view_func must not be None for view replay")
+            # NB: we do NOT suppress guards here, we need to remove ephemeral
+            # sources
+            with (
+                torch._C._SetExcludeDispatchKeyGuard(torch._C.DispatchKey.Fake, False)
+                if self.cpp_fakes
+                else contextlib.nullcontext()
+            ):
+                fake_t = t.view_func.apply(
+                    t,
+                    base,
+                    # pyrefly: ignore[bad-argument-type]
+                    symint_visitor_fn,
+                    tensor_visitor_fn,
+                )
+
+            # Ensure the output has symbolic shapes according to the outer symbolic context.
+            # These checks should simplify out any symbols created for closed-over view func
+            # SymInts.
+            torch._check(sym_eq(fake_t.size(), sizes))
+            torch._check(sym_eq(fake_t.stride(), strides))
+            torch._check(sym_eq(fake_t.storage_offset(), storage_offset))
+            return fake_t
 
     def _meta_strided_tensor(
         self,
