@@ -1735,8 +1735,10 @@ class TestReinplacingPassCorrectness(InductorTestCase):
     @parametrize("enable_v2", [False, True])
     def test_copy_back_after_earlier_reinplace(self, enable_v2):
         def f(x, indices, values):
+            # One copy back into x, at the end, as functionalization emits:
+            # index_put is reinplaced through the auto_functionalized
+            # copy-back, not through a copy of its own.
             updated = aten.index_put.default(x, [indices], values)
-            x.copy_(updated)
             op = torch.ops.test_view.boo.default
             if enable_v2:
                 af = auto_functionalized_v2(op, _x_base_index=0, _all_bases=[updated])
@@ -1748,8 +1750,6 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         x = torch.tensor([0.0, 0.5, 1.0])
         indices, values = torch.tensor([1]), torch.tensor([2.0])
         gm = make_fx(f, tracing_mode="fake")(x, indices, values)
-        first_copy = next(n for n in gm.graph.nodes if n.target is aten.copy_.default)
-        first_copy.replace_all_uses_with(first_copy.args[0])
         reinplace_inplaceable_ops_core(
             gm.graph, rewire_auto_functionalized_outputs=True
         )
