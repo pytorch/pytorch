@@ -49,6 +49,25 @@ class TestLowpCompare(TestCase):
         self.assertEqual(opt_fn(x, t), fn(x, t))
 
     @dtypes(torch.bfloat16, torch.float16)
+    @parametrize("op", LOWP_COMPARE_OPS, name_fn=lambda op: op.__name__)
+    @parametrize("scalar", ["argument", "size"])
+    @config.patch(
+        emulate_precision_casts=False,
+        emulate_precision_casts_on_saved_tensors=True,
+    )
+    def test_compare_symbolic_float_matches_eager(self, device, dtype, scalar, op):
+        # A float known only at run time is not rounded by promote_constants,
+        # while eager rounds it to the tensor's dtype.
+        def fn(x, s):
+            return op(x, x.shape[0] / 3 if scalar == "size" else s)
+
+        opt_fn = torch.compile(fn, backend="inductor", dynamic=True)
+        # 5 / 3 and 11 / 3 round in opposite directions, so each op can fail.
+        for n in (5, 11):
+            x = torch.full((n,), n / 3, device=device, dtype=dtype)
+            self.assertEqual(opt_fn(x, n / 3), fn(x, n / 3))
+
+    @dtypes(torch.bfloat16, torch.float16)
     @parametrize("enabled", [True, False])
     def test_compare_operand_rounding_follows_flag(self, device, dtype, enabled):
         def fn(x, t):

@@ -1062,8 +1062,9 @@ def make_pointwise(
         emulate_output_cast = (
             emulate_precision_casts or truncate_saved_output or force_output_cast
         ) and dtype in low_pr_fp
-        # A fused bf16/fp16 operand is still fp32 here.  Python numbers were
-        # already rounded by promote_constants, so rounding them again is a no-op.
+        # A fused bf16/fp16 operand is still fp32 here, and so is a symbolic float.
+        # Constants were already rounded by promote_constants, so for them this is
+        # a no-op.
         # TODO: pointwise subgraphs are left unrounded.  This is a workaround for
         # flex attention, which declares its fp32 score with the query dtype;
         # foreach_map and scan bodies stay unrounded along with it.  Operands that
