@@ -2,6 +2,7 @@
 
 import torch
 import torch._dynamo.test_case
+from torch._dynamo.testing import EagerAndRecordGraphs, normalize_gm
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     make_dynamo_test,
@@ -331,6 +332,38 @@ class TestNbPower(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         x_clone = x.clone()
         self.assertEqual(opt_fn(x, y), fn(x_clone, y))
+
+    def test_builtin_pow_tensor(self):
+        # Unlike **, the builtin pow() reaches the nb_power slot of the tensor,
+        # as the left or the right operand.
+        def fn(x, y):
+            s = x.shape[0]
+            return pow(x, y), pow(y, x), pow(x, 2), pow(2.0, x), pow(x, s), pow(s, x)
+
+        backend = EagerAndRecordGraphs()
+        x = torch.rand(4) + 1
+        y = torch.rand(4)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(y, 0)
+        opt_fn = torch.compile(fn, backend=backend, fullgraph=True)
+        self.assertEqual(opt_fn(x, y), fn(x, y))
+        self.assertExpectedInline(
+            normalize_gm(backend.graphs[0].print_readable(False)),
+            """\
+class GraphModule(torch.nn.Module):
+    def forward(self, L_x_: "f32[s17]", s77: "Sym(s17)", L_y_: "f32[s17]", s17: "Sym(s17)"):
+        l_x_ = L_x_
+        l_y_ = L_y_
+
+        pow_1: "f32[s17]" = l_x_ ** 2
+        pow_2: "f32[s17]" = 2.0 ** l_x_
+        pow_3: "f32[s17]" = l_x_ ** l_y_
+        pow_4: "f32[s17]" = l_x_ ** s17
+        pow_5: "f32[s17]" = l_y_ ** l_x_;  l_y_ = None
+        pow_6: "f32[s17]" = s17 ** l_x_;  s17 = l_x_ = None
+        return (pow_3, pow_5, pow_1, pow_2, pow_4, pow_6)
+""",
+        )
 
 
 if __name__ == "__main__":
