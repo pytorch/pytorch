@@ -145,6 +145,15 @@ def _check_all_tensorvariable(args: list[VariableTracker]) -> None:
         )
 
 
+def _flatten_combine_graph_outputs(combine_graph: torch.fx.Graph) -> None:
+    # Ensure that the output of scan is a flattened list of elements,
+    # because downstream operations assume that the output of HOPs
+    # is flattened
+    output_node = combine_graph.find_nodes(op="output")[0]
+    output_node.args = (pytree.tree_leaves(output_node.args),)
+    combine_graph.lint()
+
+
 def _call_while_loop(
     self: Union[
         "WhileLoopHigherOrderVariable", "WhileLoopStackOutputHigherOrderVariable"
@@ -813,12 +822,7 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             getattr(combine_graph, "_dynamo_mutated_input_indices", ())
         )
 
-        # Ensure that the output of scan is a flattened list of elements,
-        # because downstream operations assume that the output of HOPs
-        # is flattened
-        output_node = combine_graph.find_nodes(op="output")[0]
-        output_node.args = (pytree.tree_leaves(output_node.args),)
-        combine_graph.lint()
+        _flatten_combine_graph_outputs(combine_graph)
         combine_freevars_proxy = list(combine_lifted_freevars.keys())
         combine_result_vars = unpack_iterable(tx, combine_result)
 
@@ -979,7 +983,97 @@ class AssociativeScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             return combine_fn, xs, additional_inputs
 
         combine_fn, xs, additional_inputs = arg_extractor(*args, **kwargs)
+        xs_treespec, xs_vars, additional_inputs_vars = self._check_args(
+            tx, args, combine_fn, xs, additional_inputs
+        )
 
+        # Trace the subgraph
+        # The sub_args is a slice of original input, e.g. if input.size is (3, 4), and scan dim=0
+        # the sub_args shape will be (4, ).
+        with discard_graph_changes(tx):
+            sub_args = [
+                _make_inlined(tx, first_slice_copy)(leaf)
+                for leaf in itertools.chain(xs_vars, xs_vars)
+            ]
+            sub_args_additional_inputs = [
+                t.call_method(tx, "clone", args=[], kwargs={})
+                for t in additional_inputs_vars
+            ]
+
+        sub_args = sub_args + sub_args_additional_inputs
+        if self._HOP_NAME is None:
+            raise AssertionError("_HOP_NAME must be set")
+        (
+            (combine_result, _combine_spec),
+            combine_graph,
+            combine_lifted_freevars,
+        ) = speculate_subgraph(
+            tx,
+            combine_fn,
+            sub_args,
+            sub_kwargs={},
+            description=self._HOP_NAME,
+            source_target=self.value,
+            set_subgraph_inputs="flatten_manual",
+            supports_input_mutation=self.supports_input_mutation,
+            supports_aliasing=self.supports_aliasing,
+        )
+
+        _flatten_combine_graph_outputs(combine_graph)
+        results = self._check_combine_fn_output(tx, combine_result, xs_treespec)
+
+        # We set include contiguity=False because we have vmap x HOP tests, where if
+        # include_contiguity=True will call t.is_contiguous inside of vmap and get an error
+        # "querying is_contiguous inside of vmap for memory_format other than
+        # torch.contiguous_format is not yet implemented". This is okay because stride
+        # is still checked.
+        check_meta_consistency_vt(
+            [_make_inlined(tx, first_slice_copy)(t) for t in xs_vars],
+            results.items,  # type: ignore[attr-defined]
+            "initial_xs",
+            "combine_fn_output",
+            include_contiguity=False,
+        )
+
+        combine_gm = torch.fx.GraphModule(dict(tx.output.nn_modules), combine_graph)
+        self._check_combine_fn_is_pointwise(
+            tx, combine_gm, sub_args, combine_lifted_freevars
+        )
+
+        combine_fn_name = tx.output.install_subgraph(
+            "associative_scan_combine_fn", combine_gm
+        )
+
+        # Compute the proxies
+        xs_proxy = xs.as_proxy()
+        combine_freevars_proxy = tuple(combine_lifted_freevars.keys())
+        additional_inputs_proxy = additional_inputs.as_proxy() + combine_freevars_proxy
+
+        p_args = (
+            make_attr(tx, combine_fn_name),
+            xs_proxy,
+            additional_inputs_proxy,
+        )
+
+        return _call_function_and_unflatten_output(
+            tx,
+            torch.ops.higher_order.associative_scan,
+            p_args,
+            {},
+            None,
+            OutputSpec(xs_treespec),  # type: ignore[arg-type]
+            None,
+        )
+
+    @staticmethod
+    def _check_args(
+        tx: "InstructionTranslatorBase",
+        args: list[Any],
+        combine_fn: VariableTracker,
+        xs: VariableTracker,
+        additional_inputs: VariableTracker,
+    ) -> tuple[VariableTracker, list[VariableTracker], list[VariableTracker]]:
+        """Return the treespec of xs and the leaves of xs and additional_inputs."""
         if args[0].python_type() is functools.partial:
             # This is the standard case when the user calls the frontend
             # and the frontend invokes dynamo
@@ -1035,46 +1129,15 @@ class AssociativeScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             )
         additional_inputs_vars = unpack_iterable(tx, additional_inputs)
         _check_all_tensorvariable(additional_inputs_vars)
+        return xs_treespec, xs_vars, additional_inputs_vars
 
-        # Trace the subgraph
-        # The sub_args is a slice of original input, e.g. if input.size is (3, 4), and scan dim=0
-        # the sub_args shape will be (4, ).
-        with discard_graph_changes(tx):
-            sub_args = [
-                _make_inlined(tx, first_slice_copy)(leaf)
-                for leaf in itertools.chain(xs_vars, xs_vars)
-            ]
-            sub_args_additional_inputs = [
-                t.call_method(tx, "clone", args=[], kwargs={})
-                for t in additional_inputs_vars
-            ]
-
-        sub_args = sub_args + sub_args_additional_inputs
-        if self._HOP_NAME is None:
-            raise AssertionError("_HOP_NAME must be set")
-        (
-            (combine_result, _combine_spec),
-            combine_graph,
-            combine_lifted_freevars,
-        ) = speculate_subgraph(
-            tx,
-            combine_fn,
-            sub_args,
-            sub_kwargs={},
-            description=self._HOP_NAME,
-            source_target=self.value,
-            set_subgraph_inputs="flatten_manual",
-            supports_input_mutation=self.supports_input_mutation,
-            supports_aliasing=self.supports_aliasing,
-        )
-
-        # Ensure that the output of scan is a flattened list of elements,
-        # because downstream operations assume that the output of HOPs
-        # is flattened
-        output_node = combine_graph.find_nodes(op="output")[0]
-        output_node.args = (pytree.tree_leaves(output_node.args),)
-        combine_graph.lint()
-
+    @staticmethod
+    def _check_combine_fn_output(
+        tx: "InstructionTranslatorBase",
+        combine_result: VariableTracker,
+        xs_treespec: VariableTracker,
+    ) -> VariableTracker:
+        """Check that combine_fn returns the tree structure of xs; return its leaves."""
         # Collect the results from the combine_fn
         results, _combine_treespec = unpack_iterable(
             tx, _make_inlined(tx, pytree.tree_flatten)(combine_result)
@@ -1110,21 +1173,16 @@ class AssociativeScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
                     *graph_break_hints.USER_ERROR,
                 ],
             )
+        return results
 
-        # We set include contiguity=False because we have vmap x HOP tests, where if
-        # include_contiguity=True will call t.is_contiguous inside of vmap and get an error
-        # "querying is_contiguous inside of vmap for memory_format other than
-        # torch.contiguous_format is not yet implemented". This is okay because stride
-        # is still checked.
-        check_meta_consistency_vt(
-            [_make_inlined(tx, first_slice_copy)(t) for t in xs_vars],
-            results.items,  # type: ignore[attr-defined]
-            "initial_xs",
-            "combine_fn_output",
-            include_contiguity=False,
-        )
-
-        combine_gm = torch.fx.GraphModule(dict(tx.output.nn_modules), combine_graph)
+    @staticmethod
+    def _check_combine_fn_is_pointwise(
+        tx: "InstructionTranslatorBase",
+        combine_gm: torch.fx.GraphModule,
+        sub_args: list[VariableTracker],
+        combine_lifted_freevars: dict[Proxy, Proxy],
+    ) -> None:
+        """Trace combine_gm on fake inputs and raise if a node has a use that is not pointwise."""
         combine_freevars_proxy = tuple(combine_lifted_freevars.keys())
 
         # Compute the proxies for the input check
@@ -1160,28 +1218,3 @@ class AssociativeScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
                     raise RuntimeError(
                         "For combine_mode='pointwise', the combine_fn needs to be pointwise"
                     )
-
-        combine_fn_name = tx.output.install_subgraph(
-            "associative_scan_combine_fn", combine_gm
-        )
-
-        # Compute the proxies
-        xs_proxy = xs.as_proxy()
-        combine_freevars_proxy = tuple(combine_lifted_freevars.keys())
-        additional_inputs_proxy = additional_inputs.as_proxy() + combine_freevars_proxy
-
-        p_args = (
-            make_attr(tx, combine_fn_name),
-            xs_proxy,
-            additional_inputs_proxy,
-        )
-
-        return _call_function_and_unflatten_output(
-            tx,
-            torch.ops.higher_order.associative_scan,
-            p_args,
-            {},
-            None,
-            OutputSpec(xs_treespec),  # type: ignore[arg-type]
-            None,
-        )
