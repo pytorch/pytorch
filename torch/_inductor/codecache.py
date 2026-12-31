@@ -137,6 +137,7 @@ from torch._library.simple_registry import singleton as _simple_registry
 from torch._library.utils import BUILTIN_NAMESPACES
 from torch._logging import trace_structured
 from torch._subclasses.fake_tensor import (
+    _pin_device_index,
     extract_tensor_metadata,
     FakeTensor,
     is_fake,
@@ -2027,8 +2028,12 @@ class FxGraphHashDetails:
         # (including graphs with only explicit indexed accelerator tensors).
         # The `gm is None` branch preserves #147405 behavior when no graph and
         # no tensor inputs are present. Pure-CPU graphs are skipped to preserve
-        # cross-device CPU cache sharing and avoid lazy accelerator init, and
-        # compile_on_one_rank is skipped to preserve cross-rank cache reuse.
+        # cross-device CPU cache sharing, and compile_on_one_rank is skipped to
+        # preserve cross-rank cache reuse.
+        # The index is the one FakeTensor gives an unqualified device, read
+        # without initializing the accelerator: a forked child of a process that
+        # initialized it cannot, so torch.accelerator.current_device_index()
+        # raises there.
         acc = torch.accelerator.current_accelerator()
         if (
             not self.compile_on_one_rank
@@ -2042,7 +2047,7 @@ class FxGraphHashDetails:
             )
             and torch.accelerator.is_available()
         ):
-            self.default_cuda_device_index = torch.accelerator.current_device_index()
+            self.default_cuda_device_index = _pin_device_index(acc).index
 
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
