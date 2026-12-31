@@ -935,10 +935,12 @@ def _is_random_sample(node: Any) -> bool:
         if node.target is torch.ops.prims.inductor_random.default:
             return True
         # With functionalized RNG the sample is the first output of philox_rand.
+        if node.target is not operator.getitem or node.args[1] != 0:
+            return False
+        source = node.args[0]
         return (
-            node.target is operator.getitem
-            and node.args[1] == 0
-            and node.args[0].target is torch.ops.rngprims.philox_rand.default
+            isinstance(source, torch.fx.Node)
+            and source.target is torch.ops.rngprims.philox_rand.default
         )
     return False
 
@@ -1068,7 +1070,7 @@ def make_pointwise(
         # are random samples are left alone too: the sample is still fp32 here,
         # and eager's dropout compares it unrounded.
         round_inputs = False
-        random_operands: set[int] = set()
+        random_operands: OrderedSet[int] = OrderedSet()
         if round_lowp_inputs and config.emulate_precision_casts_on_saved_tensors:
             from .subgraph_lowering import PointwiseSubgraphLowering
 
@@ -1077,11 +1079,11 @@ def make_pointwise(
             if current_node is not None and getattr(
                 current_node.target, "overloadpacket", None
             ) in (aten.eq, aten.ne, aten.lt, aten.le, aten.gt, aten.ge):
-                random_operands = {
+                random_operands = OrderedSet(
                     i
                     for i, arg in enumerate(current_node.args)
                     if _is_random_sample(arg)
-                }
+                )
 
         def inner_fn(index):
             if len(index) != len(ranges):
