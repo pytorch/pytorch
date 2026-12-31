@@ -1769,5 +1769,69 @@ class TestEnv(TestCase):
         self.assertIsNot(os.putenv, torch._utils._torch_putenv)
 
 
+class TestTorchVersion(TestCase):
+    def test_ne_equal_versions(self):
+        from torch._vendor.packaging.version import Version
+        from torch.torch_version import TorchVersion
+
+        v = TorchVersion("1.10")
+        for other in [
+            (1, 10),
+            (1, 10, 0),
+            "1.10",
+            "1.10.0",
+            Version("1.10"),
+            Version("1.10.0"),
+            TorchVersion("1.10.0"),
+        ]:
+            self.assertTrue(v == other)
+            self.assertFalse(v != other)
+            self.assertTrue(other == v)
+            self.assertFalse(other != v)
+
+    def test_ne_unequal_versions(self):
+        from torch._vendor.packaging.version import Version
+        from torch.torch_version import TorchVersion
+
+        v = TorchVersion("1.10")
+        for other in [
+            (1, 11),
+            (1, 10, 1),
+            "1.11",
+            "1.10.1",
+            Version("1.11"),
+            Version("1.10.1"),
+            TorchVersion("1.11"),
+        ]:
+            self.assertFalse(v == other)
+            self.assertTrue(v != other)
+            self.assertFalse(other == v)
+            self.assertTrue(other != v)
+
+    def test_ne_invalid_version_fallback(self):
+        from torch._vendor.packaging.version import Version
+        from torch.torch_version import TorchVersion
+
+        invalid = TorchVersion("parrot")
+        for other in ["parrot", TorchVersion("parrot")]:
+            self.assertTrue(invalid == other)
+            self.assertFalse(invalid != other)
+            self.assertTrue(other == invalid)
+            self.assertFalse(other != invalid)
+
+        for other in ["other", TorchVersion("other"), (1, 10), Version("1.10"), None]:
+            self.assertFalse(invalid == other)
+            self.assertTrue(invalid != other)
+            self.assertFalse(other == invalid)
+            self.assertTrue(other != invalid)
+
+        valid = TorchVersion("1.10")
+        for other in ["parrot", ("a", "b"), None, 123]:
+            self.assertFalse(valid == other)
+            self.assertTrue(valid != other)
+            self.assertFalse(other == valid)
+            self.assertTrue(other != valid)
+
+
 if __name__ == "__main__":
     run_tests()

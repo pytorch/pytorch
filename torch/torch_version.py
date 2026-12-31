@@ -57,7 +57,7 @@ class TorchVersion(str):
             return getattr(str, method)(self, cmp)
 
 
-for cmp_method in ["__gt__", "__lt__", "__eq__", "__ge__", "__le__"]:
+for cmp_method in ["__gt__", "__lt__", "__eq__", "__ne__", "__ge__", "__le__"]:
     setattr(
         TorchVersion,
         cmp_method,
