@@ -1514,6 +1514,7 @@ LibUVStoreDaemon::LibUVStoreDaemon(int port) : port_(port) {
   uv_handle_set_data(reinterpret_cast<uv_handle_t*>(&exit_handle_), this);
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 LibUVStoreDaemon::~LibUVStoreDaemon() {
   if (!is_running()) {
     uv_close(reinterpret_cast<uv_handle_t*>(&exit_handle_), nullptr);
