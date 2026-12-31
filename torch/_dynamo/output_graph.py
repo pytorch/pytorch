@@ -610,6 +610,64 @@ def _canonicalize_graph(graph: fx.Graph) -> None:
     canonicalize_graph(graph, _canonical_key, _is_safe_to_reorder)
 
 
+def _is_static_true(b_node: fx.node.Argument) -> bool:
+    if b_node is True:
+        return True
+    if not isinstance(b_node, fx.Node):
+        return False
+    b = b_node.meta.get("example_value")
+    if b is None:
+        return False
+    if b is True:
+        return True
+    if isinstance(b, torch.SymBool) and (r := b.node.maybe_as_bool()) is not None:
+        return r
+    # TODO: We can also technically remove all cases when the input
+    # doesn't have unbacked inputs, since it's all in the ShapeEnv
+    return False
+
+
+def _is_symnode_arg(a: fx.node.Argument) -> bool:
+    from torch.fx.experimental.sym_node import SymTypes
+
+    if isinstance(a, (int, float, bool)):
+        return True
+    if isinstance(a, fx.Node):
+        return isinstance(a.meta.get("example_value"), SymTypes)
+    return False
+
+
+# NB: We assume that you cannot do mutations on int/float/bool,
+# because they are immutable types, and therefore is always safe to
+# DCE.
+def _is_symnode_compute_node(node: fx.Node) -> bool:
+    from torch.fx.experimental.sym_node import SymTypes
+
+    if node.op != "call_function":
+        return False
+    # TODO: I don't think it's possible to have a bare int/float here?
+    if not isinstance(node.meta.get("example_value"), SymTypes):
+        return False
+    # TODO: This will bail here if you ever end up with a more complicated
+    # computation function, like sum(list_of_ints), even though it
+    # should be DCE'able
+    if not all(_is_symnode_arg(a) for a in node.args):
+        return False
+    if not all(_is_symnode_arg(a) for a in node.kwargs.values()):
+        return False
+    return True
+
+
+def _placeholder_binds_symbol(node: fx.Node) -> sympy.Symbol | None:
+    arg = node.meta["grapharg"]
+    example = arg.example
+    if isinstance(example, torch.SymInt) and isinstance(
+        example.node.expr, sympy.Symbol
+    ):
+        return example.node.expr
+    return None
+
+
 def get_builtins_dict(global_scope: Scope) -> dict[str, Any]:
     # f_globals["__builtins__"] can be a dict or a module. This is an
     # implementation detail -
@@ -4010,55 +4068,11 @@ class OutputGraph(OutputGraphCommon):
         if not self.should_exit:
             raise AssertionError("should_exit must be True before finalize")
 
+        self._remove_unused_trivial_nodes()
+        self._remove_unused_placeholders()
+
+    def _remove_unused_trivial_nodes(self) -> None:
         # Miniature DCE pass, but only for obviously trivial operations
-        def is_static_true(b_node: fx.node.Argument) -> bool:
-            if b_node is True:
-                return True
-            if not isinstance(b_node, fx.Node):
-                return False
-            b = b_node.meta.get("example_value")
-            if b is None:
-                return False
-            if b is True:
-                return True
-            if (
-                isinstance(b, torch.SymBool)
-                and (r := b.node.maybe_as_bool()) is not None
-            ):
-                return r
-            # TODO: We can also technically remove all cases when the input
-            # doesn't have unbacked inputs, since it's all in the ShapeEnv
-            return False
-
-        def is_symnode_arg(a: fx.node.Argument) -> bool:
-            from torch.fx.experimental.sym_node import SymTypes
-
-            if isinstance(a, (int, float, bool)):
-                return True
-            if isinstance(a, fx.Node):
-                return isinstance(a.meta.get("example_value"), SymTypes)
-            return False
-
-        # NB: We assume that you cannot do mutations on int/float/bool,
-        # because they are immutable types, and therefore is always safe to
-        # DCE.
-        def is_symnode_compute_node(node: fx.Node) -> bool:
-            from torch.fx.experimental.sym_node import SymTypes
-
-            if node.op != "call_function":
-                return False
-            # TODO: I don't think it's possible to have a bare int/float here?
-            if not isinstance(node.meta.get("example_value"), SymTypes):
-                return False
-            # TODO: This will bail here if you ever end up with a more complicated
-            # computation function, like sum(list_of_ints), even though it
-            # should be DCE'able
-            if not all(is_symnode_arg(a) for a in node.args):
-                return False
-            if not all(is_symnode_arg(a) for a in node.kwargs.values()):
-                return False
-            return True
-
         from torch.fx.experimental.symbolic_shapes import is_accessor_node
 
         for node in reversed(list(self.graph.nodes)):
@@ -4069,22 +4083,14 @@ class OutputGraph(OutputGraphCommon):
                     or (
                         node.op == "call_function"
                         and node.target is torch._check
-                        and is_static_true(node.args[0])
+                        and _is_static_true(node.args[0])
                     )
-                    or is_symnode_compute_node(node)
+                    or _is_symnode_compute_node(node)
                     or is_accessor_node(node)
                 ):
                     self.remove_node(node)
 
-        def placeholder_binds_symbol(node: fx.Node) -> sympy.Symbol | None:
-            arg = node.meta["grapharg"]
-            example = arg.example
-            if isinstance(example, torch.SymInt) and isinstance(
-                example.node.expr, sympy.Symbol
-            ):
-                return example.node.expr
-            return None
-
+    def _remove_unused_placeholders(self) -> None:
         def remove_unused(node: fx.Node) -> None:
             log.debug("REMOVE UNUSED GRAPHARG %s", node.meta["grapharg"].source.name)
             # I'm not really sure why you need to delete these from the
@@ -4102,7 +4108,7 @@ class OutputGraph(OutputGraphCommon):
 
         recheck_placeholders = []
         for node in self.placeholders:
-            binds_symbol = placeholder_binds_symbol(node) is not None
+            binds_symbol = _placeholder_binds_symbol(node) is not None
             # Don't delete symbol bindings yet
             if binds_symbol:
                 if not node.users:
@@ -4143,7 +4149,7 @@ class OutputGraph(OutputGraphCommon):
 
         # After removing unused graphargs, prune unused binds_symbol
         for node in recheck_placeholders:
-            symbol = placeholder_binds_symbol(node)
+            symbol = _placeholder_binds_symbol(node)
             if symbol is not None:
                 if symbol not in used_symbols:
                     remove_unused(node)
