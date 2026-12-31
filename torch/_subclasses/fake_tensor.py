@@ -1334,6 +1334,32 @@ def _is_plain_tensor(t: object) -> bool:
     )
 
 
+def _copy_grad_dtype_and_backend_meta(t: Tensor, out: Tensor) -> None:
+    # Propagate grad_dtype here rather than in meta_converter because
+    # meta tensors don't carry autograd metadata.
+    # Unwrap FunctionalTensor because accessing is_leaf/grad_fn on a
+    # FunctionalTensor view whose base was mutated (e.g. via set_())
+    # triggers lazy view replay through __torch_dispatch__, which
+    # errors without an active FunctionalTensorMode.
+    inner_t = (
+        torch._from_functional_tensor(t.elem)
+        if isinstance(t, torch._subclasses.functional_tensor.FunctionalTensor)
+        else t
+    )
+    if (
+        inner_t.requires_grad
+        and inner_t.is_leaf
+        and inner_t.grad_dtype != inner_t.dtype
+        and out.is_leaf
+    ):
+        out.grad_dtype = inner_t.grad_dtype
+
+    # Propagate backend-specific metadata (e.g. PrivateUse1 BackendMeta) from
+    # the (unwrapped) real tensor onto the fake tensor. for_fake lets the
+    # backend drop data that is invalid on a fake; a no-op when there is none.
+    torch._utils.copy_backend_meta(inner_t, out, for_fake=True)
+
+
 # Similar to `MetaConverter`, this is a class for converting
 # multiple tensors into fake tensors which share the same view/storage
 # structure. Like `MetaConverter`, it uses `WeakIdRef` to
@@ -1576,30 +1602,29 @@ class FakeTensorConverter:
             if t.is_mkldnn:
                 maybe_set_fake_dispatch_keys(out, torch._C._dispatch_keys(t))
 
-            # Propagate grad_dtype here rather than in meta_converter because
-            # meta tensors don't carry autograd metadata.
-            # Unwrap FunctionalTensor because accessing is_leaf/grad_fn on a
-            # FunctionalTensor view whose base was mutated (e.g. via set_())
-            # triggers lazy view replay through __torch_dispatch__, which
-            # errors without an active FunctionalTensorMode.
-            inner_t = (
-                torch._from_functional_tensor(t.elem)
-                if isinstance(t, torch._subclasses.functional_tensor.FunctionalTensor)
-                else t
-            )
-            if (
-                inner_t.requires_grad
-                and inner_t.is_leaf
-                and inner_t.grad_dtype != inner_t.dtype
-                and out.is_leaf
-            ):
-                out.grad_dtype = inner_t.grad_dtype
+            _copy_grad_dtype_and_backend_meta(t, out)
 
-            # Propagate backend-specific metadata (e.g. PrivateUse1 BackendMeta) from
-            # the (unwrapped) real tensor onto the fake tensor. for_fake lets the
-            # backend drop data that is invalid on a fake; a no-op when there is none.
-            torch._utils.copy_backend_meta(inner_t, out, for_fake=True)
+        self._maybe_memoize_item(fake_mode, t, out, shape_env, source, symbolic_context)
+        if make_constant:
+            if cpp_fakes:
+                # The C++ mode records the constant's storage aliases itself.
+                torch._C._set_fake_constant(out, constant)
+            else:
+                self.add_constant_storage_mapping(cast(FakeTensor, out))
+        # NB: meta_converter set the memo
+        return out
 
+    # Memoizes item() of a real 0-d CPU tensor on its fake: the value itself for
+    # plain FakeTensorMode use, or a fresh symbol when the tensor has a source.
+    def _maybe_memoize_item(
+        self,
+        fake_mode: FakeTensorMode | CppFakeTensorMode,
+        t: Tensor,
+        out: Tensor,
+        shape_env: ShapeEnv | None,
+        source: Source | None,
+        symbolic_context: SymbolicContext | None,
+    ) -> None:
         from torch._dynamo.source import RandomValueSource
 
         value = None
@@ -1698,14 +1723,6 @@ class FakeTensorConverter:
                                 source=item_source,
                             ),
                         )
-        if make_constant:
-            if cpp_fakes:
-                # The C++ mode records the constant's storage aliases itself.
-                torch._C._set_fake_constant(out, constant)
-            else:
-                self.add_constant_storage_mapping(cast(FakeTensor, out))
-        # NB: meta_converter set the memo
-        return out
 
     # If you specify the device, it MUST be a meta tensor that is not fake.
     @overload
@@ -2178,6 +2195,75 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         """Python counterpart of C++ normalizeFakeDevice in ATen/FakeTensor.cpp."""
         return _pin_device_index(device)
 
+    # Steps of __new__ for its less common calls: reconstruction from known
+    # FakeTensor attrs, e.g. type(fake_tensor)(new_elem, **fake_tensor.__dict__),
+    # and a device that is not given as a single torch.device.
+    @staticmethod
+    def _check_ignored_state(state: _FakeTensorConstructorIgnoredState) -> None:
+        state_dict = cast(dict[str, object], state)
+        for attr_name in _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS:
+            state_dict.pop(attr_name, None)
+        if state_dict:
+            unexpected = next(iter(state_dict))
+            raise TypeError(
+                "FakeTensor.__new__() got an unexpected keyword argument "
+                f"{unexpected!r}"
+            )
+
+    @staticmethod
+    def _mode_and_elem_from_state(
+        fake_mode_or_elem: Tensor | None,
+        elem: Tensor | None,
+        fake_mode: FakeTensorMode | None,
+    ) -> tuple[FakeTensorMode, Tensor | None]:
+        if fake_mode_or_elem is not None:
+            if not isinstance(fake_mode_or_elem, Tensor):
+                raise TypeError(
+                    "FakeTensor.__new__() expected a FakeTensorMode or Tensor "
+                    f"as the first argument, got {type(fake_mode_or_elem)}"
+                )
+            if elem is not None:
+                raise TypeError(
+                    "FakeTensor.__new__() expected either "
+                    "(fake_mode, elem, ...) or (elem, fake_mode=..., ...)"
+                )
+            elem = fake_mode_or_elem
+        if fake_mode is None:
+            raise TypeError(
+                "FakeTensor.__new__() missing required argument: 'fake_mode'"
+            )
+        return fake_mode, elem
+
+    @staticmethod
+    def _resolve_device(
+        device: torch.device | str | None,
+        fake_device: torch.device | str | None,
+        _fake_device: torch.device | str | None,
+    ) -> torch.device:
+        specified_devices = [
+            (name, FakeTensor._normalize_fake_device(torch.device(value)))
+            for name, value in (
+                ("device", device),
+                ("fake_device", fake_device),
+                ("_fake_device", _fake_device),
+            )
+            if value is not None
+        ]
+        if specified_devices:
+            first_name, resolved_device = specified_devices[0]
+            for name, candidate_device in specified_devices[1:]:
+                if resolved_device != candidate_device:
+                    raise ValueError(
+                        "FakeTensor.__new__() got conflicting device values: "
+                        f"{first_name}={resolved_device}, {name}={candidate_device}"
+                    )
+            return resolved_device
+        else:
+            raise TypeError(
+                "FakeTensor.__new__() missing required argument: "
+                "'device' (or 'fake_device')"
+            )
+
     @staticmethod
     def __new__(
         cls,
@@ -2197,39 +2283,16 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         **state: Unpack[_FakeTensorConstructorIgnoredState],
     ) -> Self:
         if state:
-            state_dict = cast(dict[str, object], state)
-            for attr_name in _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS:
-                state_dict.pop(attr_name, None)
-            if state_dict:
-                unexpected = next(iter(state_dict))
-                raise TypeError(
-                    "FakeTensor.__new__() got an unexpected keyword argument "
-                    f"{unexpected!r}"
-                )
+            FakeTensor._check_ignored_state(state)
 
         if isinstance(fake_mode_or_elem, FakeTensorMode):
             if fake_mode is not None and fake_mode is not fake_mode_or_elem:
                 raise TypeError("FakeTensor.__new__() got conflicting fake_mode values")
             fake_mode = fake_mode_or_elem
         else:
-            # Support bounded state-based reconstruction from known FakeTensor
-            # attrs, e.g. type(fake_tensor)(new_elem, **fake_tensor.__dict__).
-            if fake_mode_or_elem is not None:
-                if not isinstance(fake_mode_or_elem, Tensor):
-                    raise TypeError(
-                        "FakeTensor.__new__() expected a FakeTensorMode or Tensor "
-                        f"as the first argument, got {type(fake_mode_or_elem)}"
-                    )
-                if elem is not None:
-                    raise TypeError(
-                        "FakeTensor.__new__() expected either "
-                        "(fake_mode, elem, ...) or (elem, fake_mode=..., ...)"
-                    )
-                elem = fake_mode_or_elem
-            if fake_mode is None:
-                raise TypeError(
-                    "FakeTensor.__new__() missing required argument: 'fake_mode'"
-                )
+            fake_mode, elem = FakeTensor._mode_and_elem_from_state(
+                fake_mode_or_elem, elem, fake_mode
+            )
 
         if elem is None:
             raise TypeError("FakeTensor.__new__() missing required argument: 'elem'")
@@ -2242,29 +2305,7 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
             # No need to compare the three arguments if only this one is given.
             device = FakeTensor._normalize_fake_device(device)
         else:
-            specified_devices = [
-                (name, FakeTensor._normalize_fake_device(torch.device(value)))
-                for name, value in (
-                    ("device", device),
-                    ("fake_device", fake_device),
-                    ("_fake_device", _fake_device),
-                )
-                if value is not None
-            ]
-            if specified_devices:
-                first_name, resolved_device = specified_devices[0]
-                for name, candidate_device in specified_devices[1:]:
-                    if resolved_device != candidate_device:
-                        raise ValueError(
-                            "FakeTensor.__new__() got conflicting device values: "
-                            f"{first_name}={resolved_device}, {name}={candidate_device}"
-                        )
-                device = resolved_device
-            else:
-                raise TypeError(
-                    "FakeTensor.__new__() missing required argument: "
-                    "'device' (or 'fake_device')"
-                )
+            device = FakeTensor._resolve_device(device, fake_device, _fake_device)
 
         if isinstance(fake_mode, CppFakeTensorMode):
             # Legacy FakeTensor(mode, ...) under a C++ mode: return a C++ fake.
@@ -2726,6 +2767,11 @@ class DispatchCacheInfo:
     misses: int
     bypasses: dict[str, int]
     size: int
+
+
+# Returned by FakeTensorMode._constant_prop_constant_inputs when the outputs of
+# an op cannot all be constants; None is a valid output.
+_NO_CONSTANT_OUTPUT = object()
 
 
 # We keep one instantiation of `fake_tensor_converter` active
@@ -3893,24 +3939,11 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
             and not flat_arg_fake_tensors
             and not device_conversion_skip_const_prop
         ):
-            if not all(t.constant is not None for t in flat_arg_fake_tensors):
-                raise AssertionError(
-                    f"{func} should not have fake inputs without constants"
-                )
-            const_flat_args = [
-                a.constant if self.is_our_fake(a) else a for a in flat_args
-            ]
-            const_args, const_kwargs = pytree.tree_unflatten(const_flat_args, args_spec)
-            out = func(*const_args, **const_kwargs)
-            if type(out) is Tensor and self.may_turn_const(out):
-                # NB: not in_kernel_invocation_manager because we're doing real
-                # compute here
-                # NB: no_dispatch() here is VERY DANGEROUS (like, segfault
-                # dangerous) if this is actually a wrapper subclass tensor,
-                # therefore the exact type test above
-                with no_dispatch():
-                    out = out.clone()
-                return converter.from_real_tensor(self, out, make_constant=True)
+            out = self._constant_prop_without_fake_inputs(
+                func, flat_args, args_spec, flat_arg_fake_tensors
+            )
+            if out is not None:
+                return out
 
         # if we are in the dispatch mode, we will enter this function even if the inputs
         # are not FakeTensors. For now, throw if any non-Fake Tensor inputs
@@ -3961,31 +3994,9 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
             and not avoiding_device_init
             and func is not aten._nested_tensor_from_tensor_list.default
         ):
-            const_flat_args = [
-                a.constant if self.is_our_fake(a) else a for a in flat_args
-            ]
-            const_args, const_kwargs = pytree.tree_unflatten(const_flat_args, args_spec)
-
-            # NB: not in_kernel_invocation_manager(self) as we want to do REAL
-            # compute
-            with no_dispatch():
-                out = func(*const_args, **const_kwargs)
-
-            flat_out = pytree.tree_leaves(out)
-            flat_out_tensors = [t for t in flat_out if isinstance(t, Tensor)]
-            all_constant = all(self.may_turn_const(t) for t in flat_out_tensors)
-
-            if all_constant:
-                return pytree.tree_map_only(
-                    Tensor,
-                    lambda t: converter.from_real_tensor(self, t, make_constant=True),
-                    out,
-                )
-
-            # we weren't able to turn outputs to constants,
-            # so invalidate all constants that might be aliases of the outputs
-            for ten in flat_out_tensors:
-                converter.invalidate_constant_aliases(ten)
+            out = self._constant_prop_constant_inputs(func, flat_args, args_spec)
+            if out is not _NO_CONSTANT_OUTPUT:
+                return out
 
         # we are falling through to running non constant tensors, any input constant that
         # is written to must be invalidated
@@ -4016,6 +4027,67 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
             flat_arg_fake_tensors,
             has_symbolic_sizes,
         )
+
+    # Runs func for real if it has no fake tensor inputs, and returns the output
+    # as a constant FakeTensor, or None if it cannot be one.
+    def _constant_prop_without_fake_inputs(
+        self,
+        func: OpOverload,
+        flat_args: list[object],
+        args_spec: TreeSpec,
+        flat_arg_fake_tensors: list[FakeTensor],
+    ) -> FakeTensor | None:
+        converter = self.fake_tensor_converter
+        if not all(t.constant is not None for t in flat_arg_fake_tensors):
+            raise AssertionError(
+                f"{func} should not have fake inputs without constants"
+            )
+        const_flat_args = [a.constant if self.is_our_fake(a) else a for a in flat_args]
+        const_args, const_kwargs = pytree.tree_unflatten(const_flat_args, args_spec)
+        out = func(*const_args, **const_kwargs)
+        if type(out) is Tensor and self.may_turn_const(out):
+            # NB: not in_kernel_invocation_manager because we're doing real
+            # compute here
+            # NB: no_dispatch() here is VERY DANGEROUS (like, segfault
+            # dangerous) if this is actually a wrapper subclass tensor,
+            # therefore the exact type test above
+            with no_dispatch():
+                out = out.clone()
+            return converter.from_real_tensor(self, out, make_constant=True)
+        return None
+
+    # Runs func for real on the constants of its fake tensor inputs, and returns
+    # its outputs as constant FakeTensors. If they cannot all be constants,
+    # invalidates the constants that may alias them and returns
+    # _NO_CONSTANT_OUTPUT.
+    def _constant_prop_constant_inputs(
+        self, func: OpOverload, flat_args: list[object], args_spec: TreeSpec
+    ) -> PyTree:
+        converter = self.fake_tensor_converter
+        const_flat_args = [a.constant if self.is_our_fake(a) else a for a in flat_args]
+        const_args, const_kwargs = pytree.tree_unflatten(const_flat_args, args_spec)
+
+        # NB: not in_kernel_invocation_manager(self) as we want to do REAL
+        # compute
+        with no_dispatch():
+            out = func(*const_args, **const_kwargs)
+
+        flat_out = pytree.tree_leaves(out)
+        flat_out_tensors = [t for t in flat_out if isinstance(t, Tensor)]
+        all_constant = all(self.may_turn_const(t) for t in flat_out_tensors)
+
+        if all_constant:
+            return pytree.tree_map_only(
+                Tensor,
+                lambda t: converter.from_real_tensor(self, t, make_constant=True),
+                out,
+            )
+
+        # we weren't able to turn outputs to constants,
+        # so invalidate all constants that might be aliases of the outputs
+        for ten in flat_out_tensors:
+            converter.invalidate_constant_aliases(ten)
+        return _NO_CONSTANT_OUTPUT
 
     def _dispatch_impl_after_validation(
         self: Any,

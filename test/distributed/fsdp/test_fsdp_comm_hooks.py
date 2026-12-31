@@ -18,10 +18,7 @@ from torch.testing._internal.common_distributed import (
     skip_but_pass_in_sandcastle_if,
     skip_if_lt_x_gpu,
 )
-from torch.testing._internal.common_fsdp import (
-    DEVICE_TYPE as FSDP_DEVICE_TYPE,
-    FSDPTestContinuous,
-)
+from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
@@ -116,10 +113,6 @@ class TestCommunicationHooks(FSDPTestContinuous):
     def setUp(self):
         if self.device_type == "cpu":
             self.skipTest("requires an accelerator")
-        if self.device_type != FSDP_DEVICE_TYPE:
-            self.skipTest(
-                f"FSDP workers use {FSDP_DEVICE_TYPE}, requested {self.device_type}"
-            )
         super().setUp()
 
     @skip_if_lt_x_gpu(2)
