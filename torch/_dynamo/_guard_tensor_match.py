@@ -161,7 +161,10 @@ def dimension_marking_guard_parts(
             "_dynamo_unbacked_indices",
             ("_dynamo_shape_ids", "_dynamo_unbacked_bounds"),
         ),
-        ("_has_dynamo_dim_marking", ("_dynamo_dynamic_range",)),
+        (
+            "_has_dynamo_dim_marking",
+            ("_dynamo_dynamic_range", "_dynamo_batch_invariant_dims"),
+        ),
     )
     for gate_attr, dep_attr_names in gated_attrs:
         if not hasattr(value, gate_attr):

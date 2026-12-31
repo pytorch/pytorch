@@ -8776,6 +8776,18 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(fn(y, y, 1.0), fn_opt(y, y, 1.0))
         self.assertEqual(fn(y, y, 2.0), fn_opt(y, y, 2.0))
 
+    def test_has_free_unbacked_symbols_on_sizes(self):
+        from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
+
+        @torch.compile(fullgraph=True, backend="eager")
+        def f(x):
+            return tuple(has_free_unbacked_symbols(x.size(i)) for i in range(3))
+
+        x = torch.zeros(4, 3, 2)
+        torch._dynamo.decorators.mark_unbacked(x, 0)
+        torch._dynamo.mark_dynamic(x, 1)
+        self.assertEqual(f(x), (True, False, False))
+
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_unbacked_empty_tensor(self):
         @torch.compile(backend="eager", fullgraph=True)
