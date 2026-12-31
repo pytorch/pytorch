@@ -4459,7 +4459,8 @@ class TestConvolutionNNCPU(NNTestCase):
             x_noncontig = torch.randn(2, 3, 4, 4, dtype=dtype, device=device).transpose(
                 2, 3
             )
-            w_contig = w_cl.contiguous()
+            w_contig = w_cl.clone(memory_format=torch.contiguous_format)
+            self.assertEqual(w_contig.suggest_memory_format(), torch.contiguous_format)
             gi_nc_ref, gw_nc_ref, _ = torch.ops.aten._slow_conv2d_backward(
                 grad_out,
                 x_noncontig.contiguous(),
@@ -4482,17 +4483,19 @@ class TestConvolutionNNCPU(NNTestCase):
             self.assertEqual(gw_nc, gw_nc_ref)
 
         # Public F.conv2d repro with groups > 1 and transposed channels_last input.
-        x_base = torch.randn(1, 6, 8, 1, dtype=dtype, device=device).to(
+        # Use small integers exact in bfloat16 so differing kw accumulation orders
+        # across channels_last and contiguous grad_input paths agree exactly.
+        x_base = torch.randint(-2, 3, (1, 6, 8, 1), dtype=dtype, device=device).to(
             memory_format=torch.channels_last
         )
-        w_base = torch.randn(2, 3, 3, 3, dtype=dtype, device=device).to(
+        w_base = torch.randint(-2, 3, (2, 3, 3, 3), dtype=dtype, device=device).to(
             memory_format=torch.channels_last
         )
         with torch.backends.mkldnn.flags(enabled=False):
             x_cl = x_base.detach().clone().requires_grad_(True)
             w_cl = w_base.detach().clone().requires_grad_(True)
             y_cl = F.conv2d(x_cl.transpose(2, 3), w_cl, padding=1, groups=2)
-            grad_out = torch.randn_like(y_cl)
+            grad_out = torch.randint_like(y_cl, -2, 3)
             y_cl.backward(grad_out)
 
             x_ref = x_base.detach().clone().contiguous().requires_grad_(True)
