@@ -88,6 +88,59 @@ class TestXPUScaledGroupedMmV2(TestCase):
             self.assertIn("triton_tem_fused_", code)
             self.assertNotIn("triton_poi_fused_", code)
 
+    @unittest.skipIf(not HAS_XPU_AND_TRITON, "XPU and Triton required")
+    def test_scaled_grouped_mm_v2_fp8_empty_group_and_e5m2(self):
+        dev = torch.device("xpu")
+        offs_list = [0, 64, 64, 192, 256]
+        g, m, k, n = len(offs_list), 256, 256, 256
+        offs = torch.tensor(offs_list, device=dev, dtype=torch.int32)
+        torch.manual_seed(1)
+        a = (torch.randn(m, k, device=dev) / math.sqrt(k)).to(torch.float8_e5m2)
+        b = (
+            (torch.randn(g, n, k, device=dev) / math.sqrt(k))
+            .to(torch.float8_e5m2)
+            .transpose(-2, -1)
+        )
+        sa = torch.rand(m, device=dev, dtype=torch.float32) + 0.5
+        sb = torch.rand(g, n, device=dev, dtype=torch.float32) + 0.5
+
+        outs = []
+        start = 0
+        for idx in range(g):
+            end = offs_list[idx]
+            if end > start:
+                mm = (
+                    a[start:end].float()
+                    @ b[idx].float()
+                    * sa[start:end, None]
+                    * sb[idx][None, :]
+                )
+                outs.append(mm.to(torch.bfloat16))
+            start = end
+        expected = torch.cat(outs, dim=0)
+
+        torch._dynamo.reset()
+
+        @torch.compile(fullgraph=True, mode="max-autotune")
+        def fn(a_t, b_t, sa_t, sb_t, offs_t):
+            return F.scaled_grouped_mm(
+                a_t,
+                b_t,
+                sa_t,
+                F.ScalingType.RowWise,
+                sb_t,
+                F.ScalingType.RowWise,
+                F.SwizzleType.NO_SWIZZLE,
+                F.SwizzleType.NO_SWIZZLE,
+                offs=offs_t,
+                output_dtype=torch.bfloat16,
+            )
+
+        actual, (code,) = run_and_get_code(fn, a, b, sa, sb, offs)
+        self.assertEqual(actual, expected, rtol=0.03, atol=0.05)
+        self.assertIn("triton_tem_fused_", code)
+        self.assertNotIn("triton_poi_fused_", code)
+
 
 if __name__ == "__main__":
     run_tests()
