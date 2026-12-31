@@ -259,7 +259,7 @@ C10_REGISTER_CREATOR(TensorPipeChannelRegistry, cma, makeCmaChannel)
 
 #endif // TENSORPIPE_HAS_CMA_CHANNEL
 
-constexpr static int kNumUvThreads = 16;
+constexpr int kNumUvThreads = 16;
 
 std::unique_ptr<ChannelRegistration> makeMultiplexedUvChannel() {
   std::vector<std::shared_ptr<tensorpipe::transport::Context>> contexts;

@@ -26,20 +26,20 @@
     },
     "clang-tidy": {
         "Darwin-x86_64": {
-            "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/macos-i386/21.1.0/clang-tidy",
-            "hash": "abf53aaece8d6e4c2e3671c25822f7e73f8fc419c63cda61ea5bca7346beda34"
+            "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/macos-i386/23.1.8/clang-tidy",
+            "hash": "e012f940abc65ddf88f8c42765705fac79017cc0e156ab293261f4fd9c5f43ed"
         },
         "Darwin-arm64": {
-            "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/macos-arm64/21.1.0/clang-tidy",
-            "hash": "2d6de76bbf72d170a7eb0992dfc77ab3150a8e88b3e18e0ce589f1fc91cde50f"
+            "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/macos-arm64/23.1.8/clang-tidy",
+            "hash": "cac57ba2c5c8d255b56a76498286f28cfd61d691d98ddaa16db2b418edf7323e"
         },
         "Linux": {
-            "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/linux-x86_64/21.1.0/clang-tidy",
-            "hash": "94bc335bd45a1bbce067d7eddff10209d991d538fc935cbf6d40300d967f6966"
+            "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/linux-x86_64/23.1.8/clang-tidy",
+            "hash": "8d06d87f660d86e930fc0bdeaf9ae3a495c193a85790044b49c251a9787fd3ee"
         },
         "Linux-aarch64": {
-            "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/linux-aarch64/21.1.0/clang-tidy",
-            "hash": "ad970f6a78d0c590c3ac2168d1d5451306936d41c7e1b9324734b735e545d9b6"
+            "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/linux-aarch64/23.1.8/clang-tidy",
+            "hash": "9713cd7d9ddd497e851851e8f3ac848993ff6874aa1858e927cd5e5183eeee48"
         }
     },
     "actionlint": {

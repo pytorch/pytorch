@@ -333,6 +333,7 @@ void ProcessGroupNCCL::checkWorkQueue() {
 }
 
 // Retire completed work and graph states and check for timeouts.
+// NOLINTNEXTLINE(bugprone-exception-escape)
 void ProcessGroupNCCL::timeoutWatchdog() noexcept {
   TC_LOG(INFO, this) << "Timeout thread starting for rank: " << rank_;
 

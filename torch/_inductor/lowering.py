@@ -9458,12 +9458,12 @@ def signbit(x):
 
 register_lowering(aten._neg_view)(neg)
 
-register_pointwise(aten.le, override_return_dtype=torch.bool)
-register_pointwise(aten.lt, override_return_dtype=torch.bool)
-register_pointwise(aten.ge, override_return_dtype=torch.bool)
-gt = register_pointwise(aten.gt, override_return_dtype=torch.bool)
-register_pointwise(aten.eq, override_return_dtype=torch.bool)
-register_pointwise(aten.ne, override_return_dtype=torch.bool)
+register_pointwise(aten.le, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.lt, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.ge, override_return_dtype=torch.bool, symint_args=True)
+gt = register_pointwise(aten.gt, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.eq, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.ne, override_return_dtype=torch.bool, symint_args=True)
 
 register_pointwise_numeric(aten.cosh)
 register_pointwise_numeric(aten.sinh)

@@ -794,6 +794,24 @@ TEST(OutputPerfettoTest, DevicePropertiesDeriveNvidiaAndAmdIdentity) {
            "computeMajor": 8, "computeMinor": 0})",
        "NVIDIA",
        "Ampere"},
+      {R"({"id": 0, "name": "NVIDIA GB300",
+           "computeMajor": 10, "computeMinor": 3})",
+       "NVIDIA",
+       "Blackwell"},
+      // Rubin shares its major version with Blackwell.
+      {R"({"id": 0, "name": "NVIDIA Rubin",
+           "computeMajor": 10, "computeMinor": 7})",
+       "NVIDIA",
+       "Rubin"},
+      // Blackwell also spans majors 11 (Tegra) and 12.
+      {R"({"id": 0, "name": "NVIDIA Thor",
+           "computeMajor": 11, "computeMinor": 0})",
+       "NVIDIA",
+       "Blackwell"},
+      {R"({"id": 0, "name": "NVIDIA GeForce RTX 5090",
+           "computeMajor": 12, "computeMinor": 0})",
+       "NVIDIA",
+       "Blackwell"},
       // Kepler predates the table, so the architecture stays unset rather
       // than becoming an empty string.
       {R"({"id": 0, "name": "NVIDIA Tesla K80",
