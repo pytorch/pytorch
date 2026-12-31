@@ -4741,7 +4741,9 @@ class TestFxGraphCacheHashing(TestCase):
             graph.output((add, arange))
             return torch.fx.GraphModule({}, graph)
 
-        def keys_for_devices(gm, example_inputs, *, compile_on_one_rank=False):
+        def keys_for_devices(
+            gm, example_inputs, *, compile_on_one_rank=False, initialized=True
+        ):
             pickler_gm = (
                 gm if gm is not None else torch.fx.GraphModule({}, torch.fx.Graph())
             )
@@ -4753,6 +4755,10 @@ class TestFxGraphCacheHashing(TestCase):
                     return_value=torch.device("cuda"),
                 ),
                 mock.patch.object(torch.accelerator, "is_available", return_value=True),
+                mock.patch(
+                    "torch._inductor.codecache.is_accelerator_initialized",
+                    return_value=initialized,
+                ),
                 mock.patch.object(
                     torch.accelerator, "current_device_index", return_value=0
                 ) as get_device_index,
@@ -4807,6 +4813,50 @@ class TestFxGraphCacheHashing(TestCase):
             )
             self.assertEqual(key0, key1)
             self.assertEqual(calls, 0)
+
+        with self.subTest("uninitialized_accelerator_skips_device_query"):
+            key0, key1, calls = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu), [fake_cpu], initialized=False
+            )
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
+
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Skip in fbcode/sandcastle")
+    @unittest.skipIf(IS_WINDOWS or not torch.cuda.is_available(), "needs fork and CUDA")
+    def test_accelerator_graph_cache_key_in_forked_child(self):
+        # A forked child of a process that initialized CUDA cannot initialize it
+        # again, but it can still compile, so it has to get a cache key.
+        script = textwrap.dedent(
+            """
+            import os
+            import traceback
+
+            import torch
+            from torch._inductor.codecache import FxGraphHashDetails
+
+            torch.cuda.init()
+            with torch._subclasses.FakeTensorMode():
+                fake_cuda = torch.empty(4, device="cuda:0")
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["val"] = fake_cuda
+            graph.output((x,))
+            gm = torch.fx.GraphModule({}, graph)
+
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    details = FxGraphHashDetails(gm, [fake_cuda], {}, [])
+                    print("INDEX", details.default_cuda_device_index, flush=True)
+                except Exception:
+                    traceback.print_exc()
+                finally:
+                    os._exit(0)
+            os.waitpid(pid, 0)
+            """
+        )
+        out = subprocess.check_output([sys.executable, "-c", script]).decode()
+        self.assertIn("INDEX 0", out)
 
     def test_compiled_fx_graph_hash_details_are_not_debug_logged(self):
         graph = torch.fx.Graph()
