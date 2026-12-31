@@ -184,7 +184,6 @@ if torch.backends.mps.is_available():
                 torch.int32,
                 torch.int16,
             ],
-            "nn.functional.pdist": None,
             "nn.functional.rrelu": None,
             "nn.functional.softplus": [
                 torch.int32,
