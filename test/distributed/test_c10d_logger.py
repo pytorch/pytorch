@@ -60,25 +60,26 @@ class C10dErrorLoggerTestDevice(DistributedTestBase):
         return 2
 
     @_exception_logger
-    def _failed_broadcast_raise_exception(self):
-        tensor = torch.arange(2, dtype=torch.int64)
+    def _failed_broadcast_raise_exception(self, device_type):
+        tensor = torch.arange(2, dtype=torch.int64, device=device_type)
         dist.broadcast(tensor, self.world_size + 1)
 
     @_exception_logger
-    def _failed_broadcast_not_raise_exception(self):
+    def _failed_broadcast_not_raise_exception(self, device_type):
         try:
-            tensor = torch.arange(2, dtype=torch.int64)
+            tensor = torch.arange(2, dtype=torch.int64, device=device_type)
             dist.broadcast(tensor, self.world_size + 1)
         except Exception:
             pass
 
     @with_comms
     def test_exception_logger(self, device) -> None:
+        device_type = torch.device(device).type
         with self.assertRaises(Exception):
-            self._failed_broadcast_raise_exception()
+            self._failed_broadcast_raise_exception(device_type)
 
         with self.assertLogs(_c10d_logger, level="DEBUG") as captured:
-            self._failed_broadcast_not_raise_exception()
+            self._failed_broadcast_not_raise_exception(device_type)
             error_msg_dict = json.loads(
                 re.search("({.+})", captured.output[0]).group(0).replace("'", '"')
             )
