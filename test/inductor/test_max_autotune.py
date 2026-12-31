@@ -8608,6 +8608,23 @@ class TestPrologueFusion(TestCase):
                 f = FileCheck().check("k_idx").check("a =").check_not("tl.where")
             f.check("tl.dot").run(code[0])
 
+    def test_preserves_zero_analysis_int_div_mod_zero(self):
+        from torch._inductor.analyze_preserves_zero_mask import PreservesZeros
+        from torch._inductor.index_propagation import TypedExpr
+
+        zero = TypedExpr(sympy.Integer(0), torch.int64)
+        two = TypedExpr(sympy.Integer(2), torch.int64)
+        for op_name in ("mod", "remainder", "floordiv"):
+            analysis = PreservesZeros()
+            out_zero_div = getattr(analysis, op_name)(zero, zero)
+            analysis.store("buf", sympy.Integer(0), out_zero_div)
+            self.assertFalse(analysis.store_preserves_zeros)
+
+            analysis = PreservesZeros()
+            out_safe_div = getattr(analysis, op_name)(zero, two)
+            analysis.store("buf", sympy.Integer(0), out_safe_div)
+            self.assertTrue(analysis.store_preserves_zeros)
+
     def test_preserves_zero_analysis_lowp_rounding_cast(self):
         from torch._inductor.analyze_preserves_zero_mask import PreservesZeros
         from torch._inductor.index_propagation import TypedExpr

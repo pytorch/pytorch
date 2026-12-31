@@ -21,7 +21,7 @@ def construct_symbol(count: int, dtype: torch.dtype) -> sympy.Symbol:
     return sympy.Symbol(f"unknown_{count}")
 
 
-class PreservesZeros(SymPyOps, DefaultHandler):
+class PreservesZeros(DefaultHandler):
     """
     For prologue kernels where the loads are masked, does the final store of this kernel preserve
     the zeros.
@@ -71,10 +71,19 @@ class PreservesZeros(SymPyOps, DefaultHandler):
     def _default(
         self, name: str, args: tuple[object, ...], kwargs: dict[str, object]
     ) -> Any:
+        if hasattr(SymPyOps, name):
+            try:
+                result = getattr(SymPyOps, name)(*args, **kwargs)
+            except (OverflowError, ValueError, ZeroDivisionError):
+                result = NotImplemented
+            if result is not NotImplemented:
+                return result
+
         from torch._inductor.codegen.common import OpDecompositions
 
         if hasattr(OpDecompositions, name):
-            return getattr(OpDecompositions, name)(*args, **kwargs).value
+            with V.set_ops_handler(self):
+                return getattr(OpDecompositions, name)(*args, **kwargs).value
 
         dtype = getattr(self.dtype_prop, name)(*args, **kwargs)
         return TypedExpr(construct_symbol(next(self.count), dtype), dtype)

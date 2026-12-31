@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, overload, TypeAlias
 
 import sympy
+from sympy.logic.boolalg import Boolean as SympyBoolean
 
 import torch
 from torch._prims_common import dtype_to_type, is_integer_dtype
@@ -33,9 +34,9 @@ from torch.utils._sympy.functions import FloorDiv, Max, Min, ModularIndexing, Wh
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
 
 from .ops_handler import DefaultHandler
-from .sizevars import statically_known_true
+from .sizevars import SizeVarAllocator, statically_known_true
 from .utils import generate_assert, is_affine_indexing, sympy_product
-from .virtualized import V
+from .virtualized import NullHandler, V
 
 
 _ExprType = sympy.Expr | float | int | bool
@@ -75,6 +76,46 @@ class TypedExpr:
                 if self.dtype.is_signed:
                     expr = expr - 2 ** (bits - 1)
             self.expr = expr
+
+
+def _shape_env_var_to_range() -> dict[sympy.Symbol, ValueRanges[Any]] | None:
+    if not isinstance(V.graph, NullHandler) and isinstance(
+        V.graph.sizevars, SizeVarAllocator
+    ):
+        return V.graph.sizevars.shape_env.var_to_range
+    return None
+
+
+def _is_bool_expr(val: _ExprType) -> bool:
+    return isinstance(val, bool) or (
+        isinstance(val, SympyBoolean) and not isinstance(val, sympy.Expr)
+    )
+
+
+def _is_lane_safe_int_div_mod(
+    x: TypedExpr,
+    y: TypedExpr,
+    result_type: torch.dtype,
+    y_vr: ValueRanges[Any] | None = None,
+) -> bool:
+    if result_type == torch.bool or _is_bool_expr(x.expr) or _is_bool_expr(y.expr):
+        return False
+    # Bound only with kernel-wide ShapeEnv ranges (not iter_ranges or
+    # indirect_var_ranges), because inactive SIMD/Triton lanes execute with
+    # loop indices past iter_ranges.
+    shape_ranges = _shape_env_var_to_range()
+    if y_vr is None:
+        y_vr = bound_sympy(sympy.sympify(y.expr), shape_ranges)
+    if y_vr.is_bool or 0 in y_vr:
+        return False
+    if result_type.is_signed and -1 in y_vr:
+        x_vr = bound_sympy(sympy.sympify(x.expr), shape_ranges)
+        if x_vr.is_bool or any(
+            torch.iinfo(dt).min in x_vr
+            for dt in (result_type, torch.int32, torch.int64)
+        ):
+            return False
+    return True
 
 
 class SymPyOps:
@@ -143,7 +184,9 @@ class SymPyOps:
     @staticmethod
     def floordiv(x: TypedExpr, y: TypedExpr) -> TypedExpr:
         result_type = torch.promote_types(x.dtype, y.dtype)
-        if not is_integer_dtype(result_type):
+        if not is_integer_dtype(result_type) or not _is_lane_safe_int_div_mod(
+            x, y, result_type
+        ):
             return NotImplemented
 
         return TypedExpr(FloorDiv(x.expr, y.expr), result_type)
@@ -151,7 +194,9 @@ class SymPyOps:
     @staticmethod
     def mod(x: TypedExpr, y: TypedExpr) -> TypedExpr | None:
         result_type = torch.promote_types(x.dtype, y.dtype)
-        if not is_integer_dtype(result_type):
+        if not is_integer_dtype(result_type) or not _is_lane_safe_int_div_mod(
+            x, y, result_type
+        ):
             return NotImplemented
 
         result_expr = ModularIndexing(x.expr, sympy.S.One, y.expr)
@@ -160,17 +205,25 @@ class SymPyOps:
     @staticmethod
     def remainder(x: TypedExpr, y: TypedExpr) -> TypedExpr | None:
         result_type = torch.promote_types(x.dtype, y.dtype)
-        if not is_integer_dtype(result_type):
+        if (
+            not is_integer_dtype(result_type)
+            or result_type == torch.bool
+            or _is_bool_expr(x.expr)
+            or _is_bool_expr(y.expr)
+        ):
             return NotImplemented
 
-        x_expr = sympy.sympify(x.expr)
-        y_expr = sympy.sympify(y.expr)
-        # In these cases, remainder in Python == remainder in C++, so this transformation
-        # is sound
-        if (
-            x_expr.is_nonnegative is not None
-            and x_expr.is_nonnegative == y_expr.is_positive
-        ):
+        shape_ranges = _shape_env_var_to_range()
+        y_vr = bound_sympy(sympy.sympify(y.expr), shape_ranges)
+        if not _is_lane_safe_int_div_mod(x, y, result_type, y_vr=y_vr):
+            return NotImplemented
+
+        x_vr = bound_sympy(sympy.sympify(x.expr), shape_ranges)
+        if x_vr.is_bool:
+            return NotImplemented
+        # When x and y have the same sign (with y != 0 already proven), Python
+        # remainder matches C++ modulo.
+        if (x_vr.lower >= 0 and y_vr.lower > 0) or (x_vr.upper <= 0 and y_vr.upper < 0):
             result_expr = ModularIndexing(x.expr, sympy.S.One, y.expr)
             return TypedExpr(result_expr, result_type)
         return NotImplemented
@@ -307,7 +360,7 @@ class IndexPropagation(DefaultHandler):
         new_kwargs = {k: unwrap(v) for k, v in kwargs.items()}
         try:
             new_expr = getattr(SymPyOps, name)(*new_args, **new_kwargs)
-        except (OverflowError, ValueError):
+        except (OverflowError, ValueError, ZeroDivisionError):
             # e.g. int(inf) raises OverflowError, int(nan) raises ValueError
             return self.fallback(name, args, kwargs)
         is_valid_expr = new_expr is not NotImplemented and (

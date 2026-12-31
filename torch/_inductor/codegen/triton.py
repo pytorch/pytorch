@@ -98,7 +98,7 @@ from ..scheduler import (
     Scheduler,
     SchedulerNode,
 )
-from ..shape_propagation import get_broadcasted_shape
+from ..shape_propagation import broadcast_shapes_for_args, get_broadcasted_shape
 from ..stream_utils import (
     coor_benchmark_device_idx,
     coor_device_str,
@@ -1866,13 +1866,45 @@ class TritonOverrides(OpOverrides):
 
         return out
 
-    @staticmethod
-    def mod(x, y):
+    @classmethod
+    def _guard_int_mod_divisor(cls, x, y, out_dtype: torch.dtype):
+        # Guard against integer `% 0` and signed `INT_MIN % -1` UB before `%`
+        # so LLVM cannot assume they never occur and drop surrounding `tl.where`
+        # checks or `tl.store` masks. For signed integers, `x % -1 == 0 == x % 1`
+        # for all `x`, so replacing both `0` and `-1` with `1` avoids both UB
+        # cases without changing any non-UB result. Preserve 0-D scalar shape
+        # when both operands are 0-D scalars.
+        if broadcast_shapes_for_args((x, y)) == ():
+            zero = cls._shaped_constant(0, out_dtype, shape=[])
+            one = cls._shaped_constant(1, out_dtype, shape=[])
+            y_guard = f"(({y}) == {zero})"
+            if out_dtype.is_signed:
+                neg_one = cls._shaped_constant(-1, out_dtype, shape=[])
+                y_guard = f"({y_guard} | (({y}) == {neg_one}))"
+            return f"tl.where({y_guard}, {one}, {y})"
+        zero = ops.constant(0, out_dtype)
+        one = ops.constant(1, out_dtype)
+        y_guard = ops.eq(y, zero)
+        if out_dtype.is_signed:
+            neg_one = ops.constant(-1, out_dtype)
+            y_guard = ops.logical_or(y_guard, ops.eq(y, neg_one))
+        return ops.where(y_guard, one, y)
+
+    @classmethod
+    def mod(cls, x, y):
+        out_dtype = (
+            get_dtype_handler().mod(x, y)
+            if triton_arg_dtype(x) is not None and triton_arg_dtype(y) is not None
+            else None
+        )
+        if out_dtype is not None and is_integer_dtype(out_dtype):
+            y = cls._guard_int_mod_divisor(x, y, out_dtype)
+            return f"({x} % {y})"
         out = f"({x} % {y})"
-        if low_precision_fp_var(x) or low_precision_fp_var(y):
-            out_dtype = get_dtype_handler().mod(x, y)
-            if out_dtype in (torch.float16, torch.float32):
-                out = f"{out}.to({triton_type(out_dtype)})"
+        if out_dtype in (torch.float16, torch.float32) and (
+            low_precision_fp_var(x) or low_precision_fp_var(y)
+        ):
+            out = f"{out}.to({triton_type(out_dtype)})"
         return out
 
     @staticmethod
@@ -2760,11 +2792,43 @@ class TritonOverrides(OpOverrides):
     def trunc(x):
         return f"libdevice.trunc({x})"
 
-    @staticmethod
+    @classmethod
     # pyrefly: ignore [bad-override]
-    def truncdiv(a, b):
+    def truncdiv(cls, a, b):
         # See the comment in lowering.div_mode. a and b are integer type.
-        # Notice that // in triton behaves as truncdiv instead of floordiv
+        # Notice that // in triton behaves as truncdiv instead of floordiv.
+        # Guard against integer `// 0` and signed `INT_MIN // -1` UB before `//`
+        # so LLVM cannot assume they never occur and drop surrounding `tl.where`
+        # checks or `tl.store` masks.
+        if triton_arg_dtype(a) is not None and triton_arg_dtype(b) is not None:
+            out_dtype = get_dtype_handler().truncdiv(a, b)
+            if is_integer_dtype(out_dtype):
+                if broadcast_shapes_for_args((a, b)) == ():
+                    zero = cls._shaped_constant(0, out_dtype, shape=[])
+                    one = cls._shaped_constant(1, out_dtype, shape=[])
+                    b_zero = f"(({b}) == {zero})"
+                    b_guard = b_zero
+                    if out_dtype.is_signed:
+                        int_min = cls._shaped_constant(
+                            torch.iinfo(out_dtype).min, out_dtype, shape=[]
+                        )
+                        neg_one = cls._shaped_constant(-1, out_dtype, shape=[])
+                        b_guard = f"({b_zero} | ((({a}) == {int_min}) & (({b}) == {neg_one})))"
+                    b_safe = f"tl.where({b_guard}, {one}, {b})"
+                    return f"tl.where({b_zero}, {zero}, {a} // {b_safe})"
+                zero = ops.constant(0, out_dtype)
+                one = ops.constant(1, out_dtype)
+                b_zero = ops.eq(b, zero)
+                b_guard = b_zero
+                if out_dtype.is_signed:
+                    int_min = ops.constant(torch.iinfo(out_dtype).min, out_dtype)
+                    neg_one = ops.constant(-1, out_dtype)
+                    int_min_neg_one = ops.logical_and(
+                        ops.eq(a, int_min), ops.eq(b, neg_one)
+                    )
+                    b_guard = ops.logical_or(b_zero, int_min_neg_one)
+                b_safe = ops.where(b_guard, one, b)
+                return f"tl.where({b_zero}, {zero}, {a} // {b_safe})"
         return f"{a} // {b}"
 
     @staticmethod
