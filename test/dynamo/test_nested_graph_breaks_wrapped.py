@@ -18,6 +18,7 @@ try:
         test_dicts,
         test_dicts_canonical_graph,
         test_dicts_dunder_dict,
+        test_dicts_guards,
         test_dicts_ordereddict_defaultdict,
         test_dicts_subclasses,
         test_dicts_views,
@@ -75,6 +76,7 @@ except ImportError:
     import test_dicts
     import test_dicts_canonical_graph
     import test_dicts_dunder_dict
+    import test_dicts_guards
     import test_dicts_ordereddict_defaultdict
     import test_dicts_subclasses
     import test_dicts_views
@@ -159,6 +161,7 @@ tests = [
     test_dicts.DictTests,
     test_dicts_canonical_graph.CanonicalGraphTests,
     test_dicts_dunder_dict.DunderDictTests,
+    test_dicts_guards.DictRecompileTests,
     test_dicts_ordereddict_defaultdict.OrderedDictDefaultDictTests,
     test_dicts_subclasses.DictSubclassTests,
     test_dicts_views.DictViewTests,
