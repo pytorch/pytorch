@@ -25,7 +25,6 @@ if torch.backends.mps.is_available():
         UNSUPPORTED_COMPLEX_OPS = {
             "cholesky_inverse",
             "float_power",
-            "geqrf",
             "linalg.inv",
             "linalg.inv_ex",
             "linalg.ldl_factor",

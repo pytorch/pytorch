@@ -363,6 +363,7 @@ kernel void geqrf(
     uint tpg [[threads_per_threadgroup]],
     uint tg_pos [[threadgroup_position_in_grid]]) {
   using opmath_t = c10::metal::opmath_t<T>;
+  constexpr bool is_complex = c10::metal::is_complex_v<T>;
 
   const uint32_t tid = thread_pos;
   const uint32_t group_size = tpg;
@@ -396,6 +397,7 @@ kernel void geqrf(
   const uint32_t R_stride_r = params.A_strides[params.num_batch_dims];
   const uint32_t R_stride_c = params.A_strides[params.num_batch_dims + 1];
 
+  threadgroup float norm_scratch[kMaxSIMDGroups];
   threadgroup opmath_t scratch[kMaxSIMDGroups];
   threadgroup opmath_t tau_shared;
   threadgroup opmath_t inv_u1;
@@ -403,64 +405,84 @@ kernel void geqrf(
   for (uint32_t k = 0; k < K; k++) {
     uint32_t R_k_offset = k * R_stride_c;
     uint32_t tau_k_offset = k * tau_stride;
-    opmath_t norm_sq = 0;
-    opmath_t max_abs = 0;
+    float norm_sq = 0;
+    float max_abs = 0;
     for (uint32_t i = k + tid; i < m; i += group_size) {
       auto value = static_cast<opmath_t>(R_batch[i * R_stride_r + R_k_offset]);
       v_batch[i] = static_cast<T>(value);
-      norm_sq = fma(value, value, norm_sq);
-      max_abs = c10::metal::max(max_abs, fabs(value));
+      auto z = c10::metal::cast_to<float2>(value);
+      norm_sq = fma(z.x, z.x, fma(z.y, z.y, norm_sq));
+      // CLARFG skips only a zero tail with a real pivot. Test before
+      // rescaling, which can underflow the imaginary part of the pivot.
+      if (is_complex && i == k) {
+        z.x = 0;
+      }
+      max_abs = c10::metal::max(max_abs, max(fabs(z.x), fabs(z.y)));
     }
-    norm_sq = c10::metal::threadgroup_sum(scratch, norm_sq, tid, group_size);
-    // Recompute with scaling only when squaring overflowed or underflowed.
+    norm_sq =
+        c10::metal::threadgroup_sum(norm_scratch, norm_sq, tid, group_size);
     constexpr auto safe_min =
-        numeric_limits<opmath_t>::min() / numeric_limits<opmath_t>::epsilon();
-    opmath_t scale = 1;
-    if (norm_sq < m * safe_min || !isfinite(norm_sq)) {
+        numeric_limits<float>::min() / numeric_limits<float>::epsilon();
+    bool rescale = norm_sq < m * safe_min || !isfinite(norm_sq);
+    if (is_complex || rescale) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      scale = c10::metal::threadgroup_max(scratch, max_abs, tid, group_size);
+      max_abs =
+          c10::metal::threadgroup_max(norm_scratch, max_abs, tid, group_size);
+    }
+    // Recompute with scaling only when squaring overflowed or underflowed.
+    float scale = 1;
+    if (rescale) {
+      scale = max_abs;
+      if (is_complex) {
+        auto pivot = static_cast<T>(R_batch[k * R_stride_r + R_k_offset]);
+        scale = max(scale, fabs(c10::metal::cast_to<float>(pivot)));
+      }
       scale = scale == 0 ? 1 : scale;
       threadgroup_barrier(mem_flags::mem_threadgroup);
       norm_sq = 0;
       for (uint32_t i = k + tid; i < m; i += group_size) {
         auto value = static_cast<opmath_t>(v_batch[i]) / scale;
         v_batch[i] = static_cast<T>(value);
-        norm_sq = fma(value, value, norm_sq);
+        auto z = c10::metal::cast_to<float2>(value);
+        norm_sq = fma(z.x, z.x, fma(z.y, z.y, norm_sq));
       }
-      norm_sq = c10::metal::threadgroup_sum(scratch, norm_sq, tid, group_size);
+      norm_sq =
+          c10::metal::threadgroup_sum(norm_scratch, norm_sq, tid, group_size);
     }
     const auto norm = precise::sqrt(norm_sq);
 
     if (tid == 0) {
-      // LAPACK leaves the last row's sign unchanged.
-      if (norm == 0 || k == m - 1) {
+      if (is_complex ? max_abs == 0 : (norm == 0 || k == m - 1)) {
         tau_shared = 0;
       } else {
         auto alpha = static_cast<opmath_t>(v_batch[k]);
-        auto beta = copysign(norm, alpha);
-        tau_shared = 1 + fabs(alpha) / norm;
-        inv_u1 = 1 / (alpha + beta);
-        R_batch[k * R_stride_r + R_k_offset] = static_cast<T>(-beta * scale);
+        auto beta = -copysign(norm, c10::metal::cast_to<float>(alpha));
+        auto one = bool_to_float<opmath_t>(true);
+        tau_shared = one - alpha / beta;
+        inv_u1 =
+            c10::metal::div(one, alpha - c10::metal::cast_to<opmath_t>(beta));
+        R_batch[k * R_stride_r + R_k_offset] =
+            c10::metal::cast_to<T>(beta * scale);
       }
       tau_batch[tau_k_offset] = static_cast<T>(tau_shared);
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
     const auto tau_val = tau_shared;
-    if (tau_val == 0) {
+    if (!c10::metal::cast_to<bool>(tau_val)) {
       continue;
     }
     if (tid == 0) {
-      v_batch[k] = static_cast<T>(1.0);
+      v_batch[k] = bool_to_float<T>(true);
     }
     for (uint32_t i = k + 1 + tid; i < m; i += group_size) {
-      auto value = static_cast<T>(static_cast<opmath_t>(v_batch[i]) * inv_u1);
+      auto value = c10::metal::mul(static_cast<opmath_t>(v_batch[i]), inv_u1);
       v_batch[i] = value;
       R_batch[i * R_stride_r + R_k_offset] = value;
     }
     threadgroup_barrier(mem_flags::mem_device);
 
-    // Step 3: apply reflection to trailing columns of R
+    // Apply H^H = I - conj(tau) v v^H to the trailing columns of R.
     uint32_t threads_per_col = c10::metal::simdgroup_size;
     while (uint64_t(threads_per_col) * 2 * max(n - k - 1, 1u) <= group_size) {
       threads_per_col *= 2;
@@ -479,7 +501,7 @@ kernel void geqrf(
           opmath_t v_i = static_cast<opmath_t>(v_batch[i]);
           opmath_t r_ij =
               static_cast<opmath_t>(R_batch[i * R_stride_r + R_j_offset]);
-          dot = fma(v_i, r_ij, dot);
+          dot = c10::metal::fma(c10::metal::conj(v_i), r_ij, dot);
         }
       }
       opmath_t vt_col = simd_sum(dot);
@@ -494,7 +516,7 @@ kernel void geqrf(
         }
       }
       if (j < n) {
-        opmath_t factor = tau_val * vt_col;
+        opmath_t factor = c10::metal::mul(c10::metal::conj(tau_val), vt_col);
 
         // Update column
         for (uint32_t i = k + col_lane; i < m; i += threads_per_col) {
@@ -502,7 +524,7 @@ kernel void geqrf(
           opmath_t r_ij =
               static_cast<opmath_t>(R_batch[i * R_stride_r + R_j_offset]);
           R_batch[i * R_stride_r + R_j_offset] =
-              static_cast<T>(r_ij - v_i * factor);
+              static_cast<T>(c10::metal::fma(-v_i, factor, r_ij));
         }
       }
     }
@@ -523,6 +545,7 @@ kernel void geqrf(
       uint tg_pos);
 
 REGISTER_GEQRF(float);
+REGISTER_GEQRF(float2);
 
 #define REGISTER_ORGQR(T)                           \
   template [[host_name("orgqr_" #T)]]               \
