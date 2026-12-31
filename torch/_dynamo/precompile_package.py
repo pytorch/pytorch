@@ -301,9 +301,12 @@ class _CapturePackage(CompilePackage):
         python_code: types.CodeType,
         python_module: str,
         function_name: str,
+        scope_module: str,
     ) -> None:
         self.note_compute()
-        super().add_resume_function(python_code, python_module, function_name)
+        super().add_resume_function(
+            python_code, python_module, function_name, scope_module
+        )
 
     def op_devices(
         self, backends: dict[str, BackendCacheArtifact[Any]]
