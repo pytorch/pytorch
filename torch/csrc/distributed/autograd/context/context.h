@@ -11,8 +11,6 @@
 
 namespace torch::distributed::autograd {
 
-class RecvRpcBackward;
-
 // DistAutogradContext which stores information for a single distributed
 // autograd pass on a worker.
 class TORCH_API DistAutogradContext {
