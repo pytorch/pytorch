@@ -1,8 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 import sys
-import unittest
 
-import torch
 from torch import distributed as dist
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -36,27 +34,13 @@ class TestTraversal(FSDPTestContinuous):
 
     world_size = 2
 
-    @classmethod
-    def backend_str(cls, device=None):
-        try:
-            return dist.get_default_backend_for_device(device or cls.device_type)
-        except ValueError as error:
-            raise unittest.SkipTest(str(error)) from error
-
-    def setUp(self):
-        if torch.get_device_module(self.device_type).device_count() < self.world_size:
-            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
-        super().setUp()
-
     @skip_if_lt_x_gpu(2)
     def test_fsdp_modules(self, device):
-        device = torch.device(torch.device(device).type, self.rank)
         nested_wrapped_module = NestedWrappedModule.init(
             self.process_group,
             FSDPInitMode.RECURSIVE,
-            DEVICEInitMode.DEVICE_NEVER,
-            fsdp_kwargs={"device_id": device},
-        ).to(device)
+            DEVICEInitMode.DEVICE_BEFORE,
+        )
         modules = FSDP.fsdp_modules(nested_wrapped_module)
         self.assertEqual(
             modules,
