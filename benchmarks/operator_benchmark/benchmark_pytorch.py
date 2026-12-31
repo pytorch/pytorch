@@ -4,15 +4,6 @@ import time
 import torch
 
 
-# Import the C++ extension to register the _consume operator
-try:
-    import benchmark_cpp_extension  # noqa: F401
-except ImportError as err:
-    # If the extension isn't built, the script must raise an error
-    raise ImportError(
-        "Failed to import C++ extension, please build it using \ncd pt_extension \npython -m pip install ."
-    ) from err
-
 """PyTorch performance microbenchmarks.
 
 This module contains PyTorch-specific functionalities for performance
@@ -69,11 +60,6 @@ class TorchBenchmarkBase(torch.nn.Module):
         # This is to supply the inputs to the forward function which
         # will be called in both the eager and compile mode of local runs
         return self.forward(*self.get_inputs())
-
-    def forward_consume_eager(self, iters: int):
-        # _consume prevents dead-code elimination in compiled loops.
-        for _ in range(iters):
-            torch.ops.operator_benchmark._consume(self.forward_impl_eager())
 
     def module_name(self):
         """this is used to label the operator being benchmarked"""
@@ -160,18 +146,16 @@ class PyTorchOperatorTestCase:
         self.time_series = []
         self._compile_forward_graph = None
 
-    def _generate_compile_forward_graph(self):
-        """generate a compiled graph for the forward function via torch.compile"""
-        compiled_forward_consume = torch.compile(
-            self.op_bench.forward_consume_eager, backend="inductor"
-        )
-        return compiled_forward_consume
-
     def run_compile_forward(self, num_runs, print_per_iter=False, gpu_sync=False):
-        """Run the forward path of an op with compile mode"""
+        """Repeat one compiled forward pass without specializing on num_runs."""
         if self._compile_forward_graph is None:
-            self._compile_forward_graph = self._generate_compile_forward_graph()
-        self._compile_forward_graph(num_runs)
+            self._compile_forward_graph = torch.compile(
+                self.op_bench.forward_impl_eager, backend="inductor"
+            )
+            # Trigger lazy compilation during warmup even with --warmup-iterations 0.
+            num_runs = max(1, num_runs)
+        for _ in range(num_runs):
+            self.output = self._compile_forward_graph()
         if gpu_sync:
             torch.accelerator.synchronize()
 

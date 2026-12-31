@@ -16,21 +16,15 @@ Key Features:
 
 ## Getting Started
 
-## Initial Setup
-The instruction below installs a cpp\_extension for PyTorch and it is required to run the benchmark suite.
-```bash
-cd pt_extension
-python -m pip install . -v --no-build-isolation
-```
-
-## How to run the benchmarks:
-
 Run `torch.add` benchmark:
 ```bash
 cd pytorch/benchmarks/operator_benchmark
 python -m pt.add_test --omp-num-threads 1 --mkl-num-threads 1
 ```
 Note: we set the number of OpenMP and MKL threads both to 1. If you want to benchmark operators with multithreading (intra-op parallelism), use the `--omp-num-threads` and `--mkl-num-threads` flags.
+
+Use `--use-compile` to compile one forward pass and repeat it from Python. The first call
+triggers compilation before measurement, even with `--warmup-iterations 0`.
 
 List all the supported tests:
 ```bash
