@@ -129,7 +129,7 @@ if TYPE_CHECKING:
 #      }, /*traceable=*/true);
 #
 #      ParsedArgs<2> parsed_args;
-#      auto _r = parser.parse(nullptr, args, kwargs, parsed_args);
+#      auto _r = parser.parse(nullptr, args, nargs, kwnames, parsed_args);
 #
 #      ...
 #
