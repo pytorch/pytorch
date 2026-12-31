@@ -46,7 +46,6 @@ from .schemas import (
     FakifiedFlatArgs,
     FxValue,
     InputAliasInfo,
-    MutationType,
     OpaqueMeta,
     PlainTensorMeta,
     SubclassCreationMeta,
@@ -722,22 +721,6 @@ def wrap_tensor_subclasses_maybe_joint(
             included_subclass_symints=True,
         )
         return wrapped_args
-
-
-def compute_inner_mutated_inp_indices_from_subclass_meta(
-    fw_metadata: ViewAndMutationMeta,
-    inner_metadata: ViewAndMutationMeta,
-) -> list[int]:
-    if not fw_metadata.subclass_inp_meta:
-        # Sometimes we don't have subclass info, e.g. synthetic_base codepaths
-        return inner_metadata.mutated_inp_runtime_indices
-    return [
-        i
-        for i, inp in enumerate(
-            compute_inner_input_info_from_subclass_meta(fw_metadata, inner_metadata)
-        )
-        if inp.mutation_type == MutationType.MUTATED_OUT_GRAPH
-    ]
 
 
 def compute_inner_input_info_from_subclass_meta(

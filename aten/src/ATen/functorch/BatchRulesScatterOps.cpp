@@ -784,7 +784,7 @@ std::tuple<Tensor, std::optional<int64_t>> scatter_add_batch_rule(
                             self, self_bdim, dim, index, index_bdim, src, src_bdim);
 }
 
-static void check_scatter_inplace_bdim(
+void check_scatter_inplace_bdim(
     std::optional<int64_t> self_bdim,
     std::optional<int64_t> index_bdim,
     std::optional<int64_t> src_bdim,
