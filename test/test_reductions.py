@@ -25,7 +25,7 @@ from torch.testing._internal.common_utils import (
     gradcheck, gradgradcheck,
     skipIfMPS,
     skipIfTorchDynamo, HardwareClassification,
-    IS_WINDOWS, isRocmArchAnyOf, MI450_ARCH)
+    IS_CPU_CAPABILITY_ZVECTOR, IS_WINDOWS, isRocmArchAnyOf, MI450_ARCH)
 from torch.testing._internal.common_device_type import (
     OpDTypes, expectedFailureMeta, expectedFailureMPS, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
     dtypesIfCPU, dtypesIfXPU, onlyAccelerator, largeMPSBufferTest, largeTensorTest, ops,
@@ -4197,7 +4197,7 @@ class TestReductionsCpuOnly(TestCase):
     @dtypes(torch.float, torch.double, torch.bfloat16)
     def test_var_mean_lastdim_nonfinite(self, device, dtype):
         # kParityVecSize in moments_utils.h: 16 bytes on s390x, 32 elsewhere (AVX512 runs the AVX2 kernel).
-        step = (16 if torch.backends.cpu.get_cpu_capability() == "Z VECTOR" else 32) // dtype.itemsize
+        step = (16 if IS_CPU_CAPABILITY_ZVECTOR else 32) // dtype.itemsize
         specials = (math.inf, -math.inf, math.nan)
         gen = torch.Generator(device=device).manual_seed(0)
 
