@@ -11,6 +11,7 @@ import collections.abc
 import dataclasses
 import enum
 
+import torch
 from torch._C._dynamo import (
     get_type_slots,
     has_slot,
@@ -20,7 +21,11 @@ from torch._C._dynamo import (
     PyTypeSlots,
 )
 from torch._dynamo.test_case import run_tests, TestCase
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 class TestTypeSlots(TestCase):
@@ -324,6 +329,60 @@ class TestTypeSlots(TestCase):
                 has_slot(map_slots, PyMappingSlots.MP_SUBSCRIPT),
                 lambda msg: f"{msg}\n{t.__name__} should have mp_subscript",
             )
+
+
+class _Plain:
+    pass
+
+
+_KEYWORD_CALLS = {
+    "unary": lambda: [1, 2].__len__(extra=1),
+    "binary": lambda: (3).__add__(4, extra=1),
+    "indexarg": lambda: [1].__mul__(2, extra=1),
+    "objobjproc": lambda: (1,).__contains__(1, extra=1),
+    "richcmp": lambda: _Plain().__eq__(_Plain(), extra=1),
+    "setattr": lambda: _Plain().__setattr__("a", 2, extra=1),
+}
+
+_ATTRIBUTE_NAME_CALLS = {
+    "setattr": lambda: _Plain().__setattr__(1, 2),
+    "delattr": lambda: _Plain().__delattr__(1),
+}
+
+
+class TestSlotWrapperArguments(TestCase):
+    """Argument checks of the wrappers in Dynamo's slotdefs table."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def _compiled_type_error(self, call):
+        def fn(x):
+            try:
+                call()
+            except TypeError as e:
+                return x + 1, str(e)
+            return x - 1, ""
+
+        return torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+
+    @parametrize("case", list(_KEYWORD_CALLS))
+    def test_rejects_keywords(self, case):
+        out, msg = self._compiled_type_error(_KEYWORD_CALLS[case])
+        self.assertEqual(out, torch.full((1,), 2.0))
+        # Dynamo words it differently from CPython's "wrapper __len__() takes ...".
+        self.assertIn("takes no keyword arguments", msg)
+
+    @parametrize("case", list(_ATTRIBUTE_NAME_CALLS))
+    def test_attribute_name_must_be_string(self, case):
+        call = _ATTRIBUTE_NAME_CALLS[case]
+        with self.assertRaises(TypeError) as eager:
+            call()
+        out, msg = self._compiled_type_error(call)
+        self.assertEqual(out, torch.full((1,), 2.0))
+        self.assertEqual(msg, str(eager.exception))
+
+
+instantiate_parametrized_tests(TestSlotWrapperArguments)
 
 
 if __name__ == "__main__":
