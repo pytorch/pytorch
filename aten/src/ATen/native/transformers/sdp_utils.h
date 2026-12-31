@@ -7,13 +7,15 @@ namespace at::native {
 void alloc_with_matching_layout(
     const Tensor& q,
     Tensor& output,
-    const std::vector<int64_t>& shape) {
+    const std::vector<int64_t>& shape,
+    std::optional<c10::ScalarType> dtype = std::nullopt) {
   TORCH_INTERNAL_ASSERT(
       shape.size() == q.sizes().size(),
       "SDPA alloc_with_matching_layout got requested shape ndim != q ndim");
 
+  auto options = dtype.has_value() ? q.options().dtype(*dtype) : q.options();
   if (std::equal(q.sizes().begin(), q.sizes().end(), shape.begin())) {
-    output = at::empty_like(q);
+    output = at::empty_like(q, options);
     return;
   }
 
@@ -37,7 +39,7 @@ void alloc_with_matching_layout(
     ordered_strides[dim_idx] = current_stride;
     current_stride *= shape[dim_idx];
   }
-  output = at::empty_strided(at::IntArrayRef(shape), at::IntArrayRef(ordered_strides), q.options());
+  output = at::empty_strided(at::IntArrayRef(shape), at::IntArrayRef(ordered_strides), options);
 }
 
 void permute_to_matching_layout(const Tensor& output, Tensor& grad_output) {

@@ -1,16 +1,22 @@
 # Owner(s): ["module: intel"]
 
+import warnings
 from collections import namedtuple
 
 import torch
 import torch.nn.functional as F
 from torch.nn.attention import sdpa_kernel, SDPBackend
+from torch.nn.attention.experimental._scaled_dot_product_attention_quantized import (
+    _scaled_dot_product_attention_quantized,
+    DescaleType,
+)
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import parametrize, run_tests
 
 
 Tolerances = namedtuple("Tolerances", ["atol", "rtol"])
+SdpaShape = namedtuple("SdpaShape", ["batch", "num_heads", "seq_len", "head_dim"])
 
 
 class TestSDPAXpuOnly(NNTestCase):
@@ -319,8 +325,190 @@ class TestSDPAXpuOnly(NNTestCase):
         self.assertEqual(mask_cow, mask_copy)
 
 
+class TestFP8SDPAXpuOnly(NNTestCase):
+    """FP8 scaled dot product attention, i.e.
+    _scaled_dot_product_flash_attention_xpu_quantized.
+
+    oneDNN does not support is_causal on the FP8 path yet, so it is only covered
+    as a negative test below.
+    """
+
+    @staticmethod
+    def _fp8(shape, device):
+        return torch.randn(shape, dtype=torch.bfloat16, device=device).to(
+            torch.float8_e4m3fn
+        )
+
+    @staticmethod
+    def _descale(batch, heads, device, value=1.0):
+        return torch.full((batch, heads), value, dtype=torch.float32, device=device)
+
+    @staticmethod
+    def _fp8_sdpa(query, key, value, q_descale, k_descale, v_descale, is_causal=False):
+        return _scaled_dot_product_attention_quantized(
+            query,
+            key,
+            value,
+            is_causal=is_causal,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            q_descale_type=DescaleType.PER_HEAD,
+            k_descale_type=DescaleType.PER_HEAD,
+            v_descale_type=DescaleType.PER_HEAD,
+        )
+
+    @parametrize("batch", [1, 2])
+    @parametrize("seq_len", [512, 1024])
+    @parametrize("heads", [4, 8])
+    @parametrize("head_dim", [64, 128])
+    def test_fp8_attention_forward_runs(self, device, batch, seq_len, heads, head_dim):
+        torch.manual_seed(0)
+        shape = SdpaShape(batch, heads, seq_len, head_dim)
+        query, key, value = (self._fp8(shape, device) for _ in range(3))
+        descale = self._descale(batch, heads, device)
+
+        with torch.no_grad():
+            actual = self._fp8_sdpa(query, key, value, descale, descale, descale)
+
+        self.assertEqual(actual.shape, torch.Size(shape))
+        self.assertEqual(actual.dtype, torch.bfloat16)  # FP8 inputs produce bfloat16
+        self.assertTrue(torch.isfinite(actual).all())
+
+    def test_fp8_attention_matches_math(self, device):
+        """Compare against MATH on the dequantized inputs.
+
+        The kernel additionally round-trips the softmax probs through FP8, which
+        the reference does not, hence the loose tolerance.
+        """
+        tol = Tolerances(0.25, 0.25)
+        batch, heads, seq_len, head_dim = 2, 8, 512, 64
+        torch.manual_seed(0)
+        shape = SdpaShape(batch, heads, seq_len, head_dim)
+        query, key, value = (self._fp8(shape, device) for _ in range(3))
+        descale = self._descale(batch, heads, device)
+
+        with torch.no_grad():
+            actual = self._fp8_sdpa(query, key, value, descale, descale, descale)
+            with sdpa_kernel(backends=[SDPBackend.MATH]):
+                expected = F.scaled_dot_product_attention(
+                    query.to(torch.bfloat16),
+                    key.to(torch.bfloat16),
+                    value.to(torch.bfloat16),
+                )
+
+        self.assertEqual(actual, expected, atol=tol.atol, rtol=tol.rtol)
+
+    def test_fp8_attention_descale_is_applied(self, device):
+        """A descale of s on V scales the output by s, and q_descale is not ignored."""
+        batch, heads, seq_len, head_dim = 1, 2, 128, 64
+        torch.manual_seed(0)
+        shape = SdpaShape(batch, heads, seq_len, head_dim)
+        query, key, value = (self._fp8(shape, device) for _ in range(3))
+        one = self._descale(batch, heads, device)
+
+        with torch.no_grad():
+            base = self._fp8_sdpa(query, key, value, one, one, one)
+            scaled_v = self._fp8_sdpa(query, key, value, one, one, one * 2)
+            scaled_q = self._fp8_sdpa(query, key, value, one * 0.1, one, one)
+
+        self.assertEqual(scaled_v.float(), base.float() * 2, atol=0.3, rtol=0.05)
+        self.assertNotEqual(scaled_q.float(), base.float())
+
+    def test_fp8_attention_backward_warns(self, device):
+        batch, heads, seq_len, head_dim = 2, 4, 256, 64
+        torch.manual_seed(0)
+        shape = SdpaShape(batch, heads, seq_len, head_dim)
+        query, key, value = (self._fp8(shape, device) for _ in range(3))
+        query.requires_grad_(True)
+        descale = self._descale(batch, heads, device)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self._fp8_sdpa(query, key, value, descale, descale, descale)
+
+        self.assertTrue(
+            any("backward" in str(w.message).lower() for w in caught),
+            msg="Expected a warning that the FP8 backward pass is unsupported",
+        )
+
+    def test_fp8_attention_compiles(self, device):
+        batch, heads, seq_len, head_dim = 2, 8, 512, 64
+        torch.manual_seed(0)
+        shape = SdpaShape(batch, heads, seq_len, head_dim)
+        query, key, value = (self._fp8(shape, device) for _ in range(3))
+        descale = self._descale(batch, heads, device)
+
+        with torch.no_grad():
+            eager = self._fp8_sdpa(query, key, value, descale, descale, descale)
+            compiled_fn = torch.compile(self._fp8_sdpa, fullgraph=True)
+            compiled = compiled_fn(query, key, value, descale, descale, descale)
+
+        self.assertEqual(eager.stride(), compiled.stride())
+        self.assertEqual(eager, compiled, atol=0, rtol=0)
+
+    def test_fp8_attention_causal_unsupported(self, device):
+        torch.manual_seed(0)
+        shape = SdpaShape(1, 2, 128, 64)
+        query, key, value = (self._fp8(shape, device) for _ in range(3))
+        one = self._descale(shape.batch, shape.num_heads, device)
+
+        with torch.no_grad(), self.assertRaisesRegex(RuntimeError, "is_causal"):
+            self._fp8_sdpa(query, key, value, one, one, one, is_causal=True)
+
+    @parametrize("num_heads_q,num_heads_kv", [(8, 4), (8, 2), (8, 1), (16, 4)])
+    @parametrize("compile", [False, True])
+    def test_fp8_attention_gqa(self, device, num_heads_q, num_heads_kv, compile):
+        """GQA/MQA with a different descale per batch and kv head, compared against
+        MATH on the dequantized inputs. q_descale is indexed by kv head and shared
+        by the query heads of the same group.
+        """
+        tol = Tolerances(0.25, 0.25)
+        batch, seq_len, head_dim = 2, 512, 64
+        group_size = num_heads_q // num_heads_kv
+        torch.manual_seed(0)
+        shape = SdpaShape(batch, num_heads_q, seq_len, head_dim)
+        kv_shape = SdpaShape(batch, num_heads_kv, seq_len, head_dim)
+        query = self._fp8(shape, device)
+        key, value = (self._fp8(kv_shape, device) for _ in range(2))
+        q_descale, k_descale, v_descale = (
+            torch.empty(batch, num_heads_kv, device=device).uniform_(0.5, 1.5)
+            for _ in range(3)
+        )
+        fp8_sdpa = self._fp8_sdpa
+        if compile:
+            fp8_sdpa = torch.compile(fp8_sdpa, fullgraph=True)
+
+        def dequantize(x, descale):
+            return x.float() * descale[:, :, None, None]
+
+        with torch.no_grad():
+            actual = fp8_sdpa(query, key, value, q_descale, k_descale, v_descale)
+            with sdpa_kernel(backends=[SDPBackend.MATH]):
+                expected = F.scaled_dot_product_attention(
+                    dequantize(query, q_descale.repeat_interleave(group_size, dim=1)),
+                    dequantize(key, k_descale).repeat_interleave(group_size, dim=1),
+                    dequantize(value, v_descale).repeat_interleave(group_size, dim=1),
+                )
+
+        self.assertEqual(actual.shape, torch.Size(shape))
+        self.assertEqual(actual.dtype, torch.bfloat16)  # FP8 inputs produce bfloat16
+        self.assertEqual(actual.float(), expected, atol=tol.atol, rtol=tol.rtol)
+
+    def test_fp8_attention_gqa_indivisible_heads(self, device):
+        query = self._fp8(SdpaShape(1, 3, 128, 64), device)
+        key = value = self._fp8(SdpaShape(1, 2, 128, 64), device)
+        one = self._descale(1, 2, device)
+
+        with self.assertRaisesRegex(RuntimeError, "must divide"):
+            self._fp8_sdpa(query, key, value, one, one, one)
+
+
 instantiate_device_type_tests(
     TestSDPAXpuOnly, globals(), only_for="xpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFP8SDPAXpuOnly, globals(), only_for="xpu", allow_xpu=True
 )
 
 if __name__ == "__main__":
