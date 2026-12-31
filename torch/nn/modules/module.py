@@ -932,17 +932,14 @@ class Module:
             for module in self.children():
                 module._apply(fn)
 
-        # Python FakeTensor needs its wrapper state preserved across conversion.
-        # Native fakes carry that state in TensorImpl and support the usual
-        # set_data path. Dynamo traces _apply and skips torch._subclasses, so
-        # match a Python FakeTensor with type() (isinstance also matches C++
-        # fakes) rather than is_python_fake_tensor.
+        # Only Python FakeTensors need the wrapper-aware data setter.
+        # isinstance also matches native fakes, which use TensorImpl state.
         from torch._subclasses.fake_tensor import FakeTensor
 
         def compute_should_use_set_data(tensor, tensor_applied) -> bool:
             if (
                 torch._has_compatible_shallow_copy_type(tensor, tensor_applied)
-                and type(tensor_applied) is not FakeTensor
+                and (type(tensor) is FakeTensor) == (type(tensor_applied) is FakeTensor)
             ):
                 # If the new tensor has compatible tensor type as the existing tensor,
                 # the current behavior is to change the tensor in-place using `.data =`,
@@ -974,7 +971,6 @@ class Module:
             p_should_use_swap_tensors = (
                 should_use_swap_tensors
                 or is_traceable_wrapper_subclass(param_applied)
-                or type(param) is FakeTensor
             )
 
             param_grad = param.grad
