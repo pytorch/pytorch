@@ -88,6 +88,7 @@ from torch._inductor.cudagraph_utils import (
     PlaceholderInfo,
     WrappedFunction,
 )
+from torch._inductor.utils import is_accelerator_initialized
 from torch._library.opaque_object import is_custom_class_obj
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.storage import UntypedStorage
@@ -402,10 +403,7 @@ def get_manager(
         accelerator = torch.accelerator.current_accelerator()
         if accelerator is None or not tree_backend.is_graph_tree_backend_available():
             return None
-        device_module = torch.get_device_module(accelerator)
-        is_initialized = getattr(device_module, "is_initialized", None)
-        # Device modules without is_initialized are assumed ready.
-        if is_initialized is not None and not is_initialized():
+        if not is_accelerator_initialized(accelerator):
             return None
         device_index = torch.accelerator.current_device_index()
 

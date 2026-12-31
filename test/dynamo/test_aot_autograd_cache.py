@@ -5810,6 +5810,10 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                     return_value=torch.device("cuda"),
                 ),
                 patch.object(torch.accelerator, "is_available", return_value=True),
+                patch(
+                    "torch._inductor.codecache.is_accelerator_initialized",
+                    return_value=True,
+                ),
                 patch.object(
                     torch.accelerator, "current_device_index", return_value=0
                 ) as get_device_index,
