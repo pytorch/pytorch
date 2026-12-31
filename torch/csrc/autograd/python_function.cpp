@@ -106,7 +106,7 @@ PyObject* materialize_needs_input_grad(THPFunction* self) {
   return Py_NewRef(self->needs_input_grad);
 }
 
-static PyObject* unpack_saved_variables(
+PyObject* unpack_saved_variables(
     THPFunction* self,
     const std::function<PyObject*(const Variable&)>& unpack_fn) {
   HANDLE_TH_ERRORS
@@ -1481,7 +1481,7 @@ THPObjectPtr make_ctx_input_output_tuple(
   return result;
 }
 
-static PyObject* get_base_setup_context() {
+PyObject* get_base_setup_context() {
   // NOTE: THPFunction_setup_context is intentionally leaked and never freed.
   static std::atomic<PyObject*> THPFunction_setup_context = nullptr;
 
@@ -1517,7 +1517,7 @@ static PyObject* get_base_setup_context() {
 
 // Stable interned names let CPython cache type lookups without caching values.
 // They are intentionally kept alive for the lifetime of the process.
-static int is_setup_context_defined(PyObject* cls) {
+int is_setup_context_defined(PyObject* cls) {
   static PyObject* setup_context_name =
       PyUnicode_InternFromString("setup_context");
   auto cls_setup_context =
@@ -1532,7 +1532,7 @@ static int is_setup_context_defined(PyObject* cls) {
   return cls_setup_context.get() != orig_setup_context;
 }
 
-static PyObject* get_autograd_function_attr(const char* name) {
+PyObject* get_autograd_function_attr(const char* name) {
   auto module_ = THPObjectPtr(PyImport_ImportModule("torch.autograd.function"));
   if (!module_) {
     return nullptr;
@@ -1540,7 +1540,7 @@ static PyObject* get_autograd_function_attr(const char* name) {
   return PyObject_GetAttrString(module_, name);
 }
 
-static int is_function_subclass(PyObject* cls) {
+int is_function_subclass(PyObject* cls) {
   // This checks for subclasses of torch.autograd.Function, not its internal
   // base torch.autograd.function._SingleLevelFunction.
   THPObjectPtr function(get_autograd_function_attr("Function"));
@@ -1550,10 +1550,7 @@ static int is_function_subclass(PyObject* cls) {
   return PyObject_IsSubclass(cls, function.get());
 }
 
-static PyObject* bind_default_args(
-    PyObject* cls,
-    PyObject* args,
-    PyObject* kwargs) {
+PyObject* bind_default_args(PyObject* cls, PyObject* args, PyObject* kwargs) {
   THPObjectPtr forward_fn(PyObject_GetAttrString(cls, "forward"));
   if (!forward_fn) {
     return nullptr;
@@ -1567,7 +1564,7 @@ static PyObject* bind_default_args(
       helper.get(), forward_fn.get(), args, kwargs_arg, nullptr);
 }
 
-static PyObject* call_custom_function_call(
+PyObject* call_custom_function_call(
     PyObject* cls,
     PyObject* args,
     PyObject* kwargs) {
@@ -1587,7 +1584,7 @@ static PyObject* call_custom_function_call(
 // Uses co_varnames/co_argcount directly instead of inspect.signature to
 // stay in C on this hot path. This means we don't handle *args, **kwargs,
 // defaults, or decorated/wrapped forwards correctly.
-static PyObject* resolve_kwargs_to_positional(
+PyObject* resolve_kwargs_to_positional(
     PyObject* cls,
     PyObject* args,
     PyObject* kwargs) {
@@ -1733,7 +1730,7 @@ static PyObject* resolve_kwargs_to_positional(
   return result.release();
 }
 
-static bool are_functorch_transforms_active() {
+bool are_functorch_transforms_active() {
   auto include_set = c10::impl::tls_local_dispatch_key_set().included_;
   return include_set.has(c10::DispatchKey::FuncTorchDynamicLayerFrontMode) ||
       include_set.has(c10::DispatchKey::FuncTorchDynamicLayerBackMode);
