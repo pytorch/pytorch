@@ -3586,7 +3586,9 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         if metadata is None:
             return None
 
-        if is_sparse_any(metadata):
+        if metadata.layout is torch.sparse_coo or is_sparse_compressed_layout(
+            metadata.layout
+        ):
             raise AssertionError("Sparse tensors are not supported in cache")
 
         def check_value(value: _MetadataIntLike, state: _CacheKeyState) -> IntLikeType:
@@ -3601,8 +3603,12 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
                     raise AssertionError("Unexpected _PySymInputStub value")
                 return value
 
-        shape = tuple(check_value(v, state) for v in metadata.shape)
-        stride = tuple(check_value(v, state) for v in metadata.stride)
+        shape = metadata.shape
+        if not _all_ints(shape):
+            shape = tuple(check_value(v, state) for v in shape)
+        stride = metadata.stride
+        if not _all_ints(stride):
+            stride = tuple(check_value(v, state) for v in stride)
         storage_offset = check_value(metadata.storage_offset, state)
         if metadata.storage_bytes is not None:
             check_value(metadata.storage_bytes, state)
@@ -3691,19 +3697,20 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         # Reconstructing a cached FakeTensor may run symbolic checks inside
         # empty_strided()/set_().  Those checks are cache internals, not user
         # operations, so they must not be recorded by an active proxy tracer.
-        with torch.fx.experimental.proxy_tensor.disable_proxy_modes_tracing():
-            if entry.is_output_tuple:
-                outputs = [
-                    self._get_output_tensor_from_cache_entry(
-                        state, output_info, key, args
-                    )
-                    for output_info in entry.output_infos
-                ]
-                return tuple(outputs)
-            else:
-                return self._get_output_tensor_from_cache_entry(
-                    state, entry.output_infos[0], key, args
-                )
+        # Disabling it costs a few us, so skip that when there's no tracer.
+        if torch.fx.experimental.proxy_tensor.get_proxy_mode() is not None:
+            with torch.fx.experimental.proxy_tensor.disable_proxy_modes_tracing():
+                return self._output_from_cache_entry(state, entry, key, args)
+        if entry.is_output_tuple:
+            outputs = [
+                self._get_output_tensor_from_cache_entry(state, output_info, key, args)
+                for output_info in entry.output_infos
+            ]
+            return tuple(outputs)
+        else:
+            return self._get_output_tensor_from_cache_entry(
+                state, entry.output_infos[0], key, args
+            )
 
     def _crosscheck_cache_output(
         self,
