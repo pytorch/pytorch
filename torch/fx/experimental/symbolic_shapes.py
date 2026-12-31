@@ -1333,48 +1333,9 @@ def _free_unbacked_symbols_with_path(
         simplify=simplify,
     )
 
-    def expr(s: SymInt | SymFloat | SymBool) -> sympy.Expr:
-        if simplify:
-            return s.node.expr
-        # (When called from compute_unbacked_bindings)
-        # NB: Intentionally access _expr, not expr, do not want
-        # simplification!
-        return s.node._expr
-
     if pending is None:
         pending = set()
     r = {}
-
-    def match_tensor(a: torch.Tensor, real_tensor: torch.Tensor | None = None) -> None:
-        r.update(
-            go(
-                a.size(),
-                path + (CallMethodKey("size"),),
-                real=real_tensor.size() if real_tensor is not None else None,
-            )
-        )
-        if a.layout not in [
-            torch.sparse_csr,
-            torch.sparse_csc,
-            torch.sparse_bsr,
-            torch.sparse_bsc,
-        ]:
-            r.update(
-                go(
-                    a.stride(),
-                    path + (CallMethodKey("stride"),),
-                    real=real_tensor.stride() if real_tensor is not None else None,
-                )
-            )
-        r.update(
-            go(
-                a.storage_offset(),
-                path + (CallMethodKey("storage_offset"),),
-                real=(
-                    real_tensor.storage_offset() if real_tensor is not None else None
-                ),
-            )
-        )
 
     if isinstance(a, (tuple, list)):
         # NB: real is apparently not always a tuple/list here
@@ -1398,7 +1359,11 @@ def _free_unbacked_symbols_with_path(
         if torch.distributed.is_available() and isinstance(
             a, torch.distributed.tensor.DTensor
         ):
-            match_tensor(a)
+            r.update(
+                _tensor_unbacked_symbols_with_path(
+                    a, path, None, shape_env, pending, simplify
+                )
+            )
     elif isinstance(a, torch.Tensor) and (
         is_batchedtensor(a) or is_gradtrackingtensor(a)
     ):
@@ -1413,10 +1378,91 @@ def _free_unbacked_symbols_with_path(
 
         if not is_fake_tensor(a):
             raise AssertionError(f"Expected FakeTensor, got {type(a)}")
-        match_tensor(a, maybe_get_real_tensor(a))
-    elif (
+        r.update(
+            _tensor_unbacked_symbols_with_path(
+                a, path, maybe_get_real_tensor(a), shape_env, pending, simplify
+            )
+        )
+    else:
+        r = _bind_unbacked_symbol_of_sym_value(
+            a, path, real, shape_env, pending, simplify
+        )
+
+    return r
+
+
+def _tensor_unbacked_symbols_with_path(
+    a: torch.Tensor,
+    path: pytree.KeyPath,
+    real_tensor: torch.Tensor | None,
+    shape_env: ShapeEnv | None,
+    pending: set[sympy.Symbol],
+    simplify: bool,
+) -> dict[sympy.Symbol, pytree.KeyPath]:
+    """_free_unbacked_symbols_with_path for the size, stride and storage offset of a tensor"""
+    go = functools.partial(
+        _free_unbacked_symbols_with_path,
+        shape_env=shape_env,
+        pending=pending,
+        simplify=simplify,
+    )
+    r: dict[sympy.Symbol, pytree.KeyPath] = {}
+    r.update(
+        go(
+            a.size(),
+            path + (CallMethodKey("size"),),
+            real=real_tensor.size() if real_tensor is not None else None,
+        )
+    )
+    if a.layout not in [
+        torch.sparse_csr,
+        torch.sparse_csc,
+        torch.sparse_bsr,
+        torch.sparse_bsc,
+    ]:
+        r.update(
+            go(
+                a.stride(),
+                path + (CallMethodKey("stride"),),
+                real=real_tensor.stride() if real_tensor is not None else None,
+            )
+        )
+    r.update(
+        go(
+            a.storage_offset(),
+            path + (CallMethodKey("storage_offset"),),
+            real=(real_tensor.storage_offset() if real_tensor is not None else None),
+        )
+    )
+    return r
+
+
+def _sym_value_expr(s: SymInt | SymFloat | SymBool, simplify: bool) -> sympy.Expr:
+    if simplify:
+        return s.node.expr
+    # (When called from compute_unbacked_bindings)
+    # NB: Intentionally access _expr, not expr, do not want
+    # simplification!
+    return s.node._expr
+
+
+def _bind_unbacked_symbol_of_sym_value(
+    a: object,
+    path: pytree.KeyPath,
+    real: object | None,
+    shape_env: ShapeEnv | None,
+    pending: set[sympy.Symbol],
+    simplify: bool,
+) -> dict[sympy.Symbol, pytree.KeyPath]:
+    """
+    _free_unbacked_symbols_with_path for a value that is not a container or a
+    tensor: binds the pending unbacked symbol that a SymInt, SymFloat or SymBool
+    allocates, if any, and removes it from pending.
+    """
+    r: dict[sympy.Symbol, pytree.KeyPath] = {}
+    if (
         isinstance(a, (torch.SymInt, torch.SymFloat))
-        and isinstance(s := expr(a), sympy.Symbol)
+        and isinstance(s := _sym_value_expr(a, simplify), sympy.Symbol)
         and s in pending
     ):
         r[s] = path
@@ -1434,7 +1480,7 @@ def _free_unbacked_symbols_with_path(
     # Fortunately, we can compute it by division.
     elif (
         isinstance(a, torch.SymInt)
-        and isinstance(s := expr(a), sympy.Mul)
+        and isinstance(s := _sym_value_expr(a, simplify), sympy.Mul)
         and len(s.args) == 2
         and isinstance(lhs := s.args[0], (sympy.Integer, sympy.Symbol))
         and isinstance(rhs := s.args[1], sympy.Symbol)
@@ -1481,7 +1527,7 @@ def _free_unbacked_symbols_with_path(
     # to one.  So you have a complicated binding site logic for this.
     elif (
         isinstance(a, torch.SymBool)
-        and isinstance(s := expr(a), sympy.Eq)
+        and isinstance(s := _sym_value_expr(a, simplify), sympy.Eq)
         # This must match create_unbacked_symbool EXACTLY
         and isinstance(s.lhs, sympy.Symbol)
         and s.rhs == 1
@@ -3683,20 +3729,55 @@ class DimConstraints:
                raise an issue due to range constraints (a unique solution means not all values in a
                range satisfy a guard) and also force specializations.
         """
+        introduced_roots = self._introduce_new_roots(results, name_to_dim)
+
+        modified_roots = self._find_modified_roots(results, name_to_dim)
+        # exclude newly introduced roots, we've already processed these
+        modified_roots = modified_roots.difference(introduced_roots)
+
+        modified_root_values = self._evaluate_modified_roots(
+            results, name_to_dim, modified_roots
+        )
+
+        # filter out results where the key is a derived dim (e.g. {"dx - 1" : 4})
+        # we only want to suggest fixes for the root, to avoid derived names.
+        # also, remove anything in modified_roots, since we either add new modified values after this,
+        # or have decided they are unchanged.
+        for k in list(results.keys()):
+            if k not in name_to_dim:
+                continue
+            if self._is_derived_dim(name_to_dim[k]) or k in modified_roots:
+                del results[k]
+
+        # update results with modified root values
+        # now results has the following properties:
+        # - only contains original roots as keys
+        # - each root is now either specialized, refined, or derived from another original root
+        results.update(modified_root_values)
+
+    def _check_same_range(self, c: Mapping[str, int], dim: object) -> bool:
+        # returns True if c & dim are both min/max ranges with same values
+        return (
+            self._is_dim(dim)
+            and ("min" in c or "max" in c)
+            and (
+                (dim.min < 2 and c.get("min", 2) == 2) or dim.min == c.get("min", 2)  # type: ignore[attr-defined]
+            )  # let pass if analysis min = 2 and specified min = 0/1
+            and dim.max == c.get("max", int_oo)  # type: ignore[attr-defined]
+        )
+
+    def _introduce_new_roots(
+        self,
+        results: dict[str, dict[str, Any]],
+        name_to_dim: dict[str, Any],
+    ) -> dict[str, str]:
+        """
+        Step 1) of _process_derived_dim_roots: adds the roots introduced by modulo
+        guards to results and name_to_dim, and rewrites the derivations of the old
+        roots in terms of them. Returns a map from new root to old root.
+        """
         from torch.export.dynamic_shapes import Dim
 
-        def _check_same_range(c: Mapping[str, int], dim: object) -> bool:
-            # returns True if c & dim are both min/max ranges with same values
-            return (
-                self._is_dim(dim)
-                and ("min" in c or "max" in c)
-                and (
-                    (dim.min < 2 and c.get("min", 2) == 2) or dim.min == c.get("min", 2)  # type: ignore[attr-defined]
-                )  # let pass if analysis min = 2 and specified min = 0/1
-                and dim.max == c.get("max", int_oo)  # type: ignore[attr-defined]
-            )
-
-        # 1) newly introduced roots
         # this part we handle adding newly introduced roots
         # these arise from guards like "x.shape[0] % 3 == 0"
         # leading to suggested fixes like "dx = 3*_dx"
@@ -3739,7 +3820,17 @@ class DimConstraints:
                     new_expr = c["eq"].subs({symbol: new_root_expr})  # dy=(3*_dx+1)+1
                     c["eq"] = new_expr
 
-        # 2) root swapping
+        return introduced_roots
+
+    def _find_modified_roots(
+        self,
+        results: dict[str, dict[str, Any]],
+        name_to_dim: dict[str, Any],
+    ) -> set[str]:
+        """
+        Step 2) of _process_derived_dim_roots: returns the original roots that the
+        values of results are computed from.
+        """
         # collect all the original roots that are used for calculating values of suggested fixes
         # this consists of:
         # 1) {"dx": {"min": ..., "max": ...}} -> dx: refined root dim
@@ -3755,10 +3846,18 @@ class DimConstraints:
                 if root is None:
                     raise AssertionError("root must not be None")
                 modified_roots.add(str(root))
+        return modified_roots
 
-        # exclude newly introduced roots, we've already processed these
-        modified_roots = modified_roots.difference(introduced_roots)
-
+    def _evaluate_modified_roots(
+        self,
+        results: dict[str, dict[str, Any]],
+        name_to_dim: dict[str, Any],
+        modified_roots: set[str],
+    ) -> dict[str, dict[str, Any]]:
+        """
+        Returns the new value of each root in modified_roots that changed, solving
+        for it through a derivation if the root was swapped.
+        """
         # evaluate the new value for each root
         # this is now either 1) unchanged, 2) refined with a new range,
         # or 3) specialized to a concrete value
@@ -3772,7 +3871,7 @@ class DimConstraints:
                 ):  # specialized
                     # here, the original root is a root Dim or concrete value in results.
                     # if it is a derived dim, it is swapped, and we handle that below.
-                    if not _check_same_range(
+                    if not self._check_same_range(
                         c, name_to_dim[mroot]
                     ):  # ignore if unchanged
                         modified_root_values[mroot] = c
@@ -3798,28 +3897,13 @@ class DimConstraints:
                                 "min": try_solve(sympy.Eq(expr, c["min"]), s)[1],  # type: ignore[arg-type, index]
                                 "max": try_solve(sympy.Eq(expr, c["max"]), s)[1],  # type: ignore[arg-type, index]
                             }
-                            if not _check_same_range(
+                            if not self._check_same_range(
                                 result,
                                 name_to_dim[mroot],  # type: ignore[index, arg-type]
                             ):  # ignore if unchanged
                                 modified_root_values[mroot] = result  # type: ignore[index]
                                 break
-
-        # filter out results where the key is a derived dim (e.g. {"dx - 1" : 4})
-        # we only want to suggest fixes for the root, to avoid derived names.
-        # also, remove anything in modified_roots, since we either add new modified values after this,
-        # or have decided they are unchanged.
-        for k in list(results.keys()):
-            if k not in name_to_dim:
-                continue
-            if self._is_derived_dim(name_to_dim[k]) or k in modified_roots:
-                del results[k]
-
-        # update results with modified root values
-        # now results has the following properties:
-        # - only contains original roots as keys
-        # - each root is now either specialized, refined, or derived from another original root
-        results.update(modified_root_values)
+        return modified_root_values
 
     def prettify_results(
         self,
@@ -3835,14 +3919,28 @@ class DimConstraints:
             # nothing to do
             return ""
 
-        def transform(s: str, inverse: bool = False) -> str:
-            for k, v in self._dcp.source_name_to_debug_name.items():
-                s = s.replace(k, v) if not inverse else s.replace(v, k)
-            return s
-
-        results: defaultdict[str, dict[str, Any]] = defaultdict(dict)
         if dynamic_shapes is None:
             dynamic_shapes = {}
+
+        # retrieve dynamic shapes
+        name_to_dim = _get_dim_name_mapping(dynamic_shapes)
+
+        results = self._collect_results_by_debug_name()
+        buf = self._format_forced_specializations(forced_specializations, name_to_dim)
+        self._process_derived_dim_roots(results, name_to_dim)
+        return buf + self._format_suggested_fixes(results)
+
+    def _transform_source_names(self, s: str, inverse: bool = False) -> str:
+        for k, v in self._dcp.source_name_to_debug_name.items():
+            s = s.replace(k, v) if not inverse else s.replace(v, k)
+        return s
+
+    def _collect_results_by_debug_name(self) -> defaultdict[str, dict[str, Any]]:
+        """
+        Parses the static and dynamic results that mention a named dim into
+        {debug name: {"eq": ..., "min": ..., "max": ...}}.
+        """
+        results: defaultdict[str, dict[str, Any]] = defaultdict(dict)
 
         def flip(op: str) -> str:
             if op == "<=":
@@ -3871,11 +3969,8 @@ class DimConstraints:
                     raise AssertionError(f"Expected op to be '==', got {op}")
                 results[expr]["eq"] = digit
 
-        # retrieve dynamic shapes
-        name_to_dim = _get_dim_name_mapping(dynamic_shapes)
-
         for s in self._static_results.union(self._dynamic_results):
-            t = transform(s)
+            t = self._transform_source_names(s)
             if t == s:
                 continue
             left, op, right = re.split(r"( == | <= | >= | < | > )", t)
@@ -3893,7 +3988,11 @@ class DimConstraints:
                     results[left]["eq"] = sympy.sympify(right)
                 except TypeError:  # rhs source is not linked to Dim name
                     pass
+        return results
 
+    def _format_forced_specializations(
+        self, forced_specializations: dict[str, str], name_to_dim: dict[str, Any]
+    ) -> str:
         # order forced specializations based on name
         forced_specializations = {
             k: forced_specializations[k]
@@ -3919,9 +4018,9 @@ class DimConstraints:
             )
             for s, val in forced_specializations.items():
                 buf += f"  - solving the guards generated for {s} resulted in a specialized value of {val}.\n"
+        return buf
 
-        self._process_derived_dim_roots(results, name_to_dim)
-
+    def _format_suggested_fixes(self, results: dict[str, dict[str, Any]]) -> str:
         dims: list[str] = []
         others: list[str] = []
 
@@ -3930,7 +4029,7 @@ class DimConstraints:
             k: results[k]
             for k in sorted(
                 results.keys(),
-                key=lambda x: transform(x, inverse=True),
+                key=lambda x: self._transform_source_names(x, inverse=True),
             )
         }
         for k, c in results2.items():
@@ -3958,10 +4057,114 @@ class DimConstraints:
         # this can happen if guards are too complex.
         # in that case don't suggest fix
         if dims or others:
-            buf += "\nSuggested fixes:\n  "
-            buf += "\n  ".join(dims + others)
+            return "\nSuggested fixes:\n  " + "\n  ".join(dims + others)
+        return ""
 
-        return buf
+
+# Keep these cheap checks ahead of bound_sympy; Min/Max
+# simplification is hot and full interval analysis is noticeably
+# more expensive on unprovable comparisons.
+def _is_nonnegative_value(value: sympy.Expr) -> bool:
+    try:
+        return bool(value >= 0)
+    except TypeError:
+        return False
+
+
+def _is_nonnegative_term(
+    term: sympy.Expr, range_env: Mapping[sympy.Symbol, ValueRanges[sympy.Expr]]
+) -> bool:
+    if term.is_number:
+        return _is_nonnegative_value(term)
+    if term.is_nonnegative:
+        return True
+    if term.is_Symbol:
+        vr = range_env.get(term)
+        return vr is not None and _is_nonnegative_value(vr.lower)
+    return False
+
+
+def _is_nonnegative_sum(
+    expr: sympy.Expr, range_env: Mapping[sympy.Symbol, ValueRanges[sympy.Expr]]
+) -> bool:
+    if not isinstance(expr, sympy.Add):
+        return _is_nonnegative_term(expr, range_env)
+    return all(_is_nonnegative_term(term, range_env) for term in expr.args)
+
+
+def _lower_bound_term(
+    term: sympy.Expr, range_env: Mapping[sympy.Symbol, ValueRanges[sympy.Expr]]
+) -> sympy.Expr | None:
+    if term.is_number:
+        return term
+
+    coeff, base = term.as_coeff_Mul()
+    if base == 1:
+        return coeff
+    if not coeff.is_number:
+        return None
+
+    if base.is_Symbol:
+        vr = range_env.get(base)
+        if vr is not None:
+            try:
+                if bool(coeff >= 0):
+                    return coeff * vr.lower
+                return coeff * vr.upper
+            except TypeError:
+                return None
+        if base.is_nonnegative and _is_nonnegative_value(coeff):
+            return sympy.Integer(0)
+    return None
+
+
+def _lower_bound(
+    expr: sympy.Expr, range_env: Mapping[sympy.Symbol, ValueRanges[sympy.Expr]]
+) -> sympy.Expr | None:
+    if not isinstance(expr, sympy.Add):
+        return _lower_bound_term(expr, range_env)
+
+    result = sympy.Integer(0)
+    for term in expr.args:
+        term_bound = _lower_bound_term(term, range_env)
+        if term_bound is None:
+            return None
+        result += term_bound
+    return result
+
+
+def _simplify_trunc_to_int(expr: sympy.Basic) -> sympy.Basic:
+    trunc_replacements: dict[sympy.Basic, sympy.Basic] = {}
+    for atom in expr.atoms(TruncToInt):
+        if isinstance(atom.args[0], IntTrueDiv):
+            base, divisor = atom.args[0].args
+            if Mod(base, divisor) == 0:
+                trunc_replacements[atom] = CleanDiv(base, divisor)
+            else:
+                # TruncToInt(IntTrueDiv(a,b)) == FloorDiv(a, b)
+                trunc_replacements[atom] = FloorDiv(base, divisor)
+    if trunc_replacements:
+        expr = expr.xreplace(trunc_replacements)
+    return expr
+
+
+# Cancel matching factors in the same product, for example
+# C * CleanDiv(x, C) -> x.
+def _cancel_clean_div(mul: sympy.Expr) -> sympy.Expr:
+    args = list(mul.args)
+    # Each cancellation shrinks args, so there are O(len(args)) iterations.
+    while True:
+        for clean_div in args:
+            if not isinstance(clean_div, CleanDiv):
+                continue
+            base, divisor = clean_div.args
+            if divisor in args:
+                args.remove(clean_div)
+                args.remove(divisor)
+                args.append(base)
+                break
+        else:
+            return sympy.Mul(*args)
 
 
 TLS = threading.local()
@@ -6960,67 +7163,70 @@ class ShapeEnv:
         expr = safe_expand(expr)
         expr = self.replace(expr)
 
+        expr = self._simplify_min_max(expr, axioms, var_to_range)
+
+        if expr.has(TruncToInt):
+            expr = _simplify_trunc_to_int(expr)
+
+        # TODO it would seem that this pass is not necessary given the
+        # below replacement of // with /, but for nested FloorDivs
+        # the non-recursive replacement doesn't work, and
+        # recursive makes it hard to look up divisibility,
+        # because existing divisibility info has FloorDiv in it, not /
+        # for now just do a separate pass to catch common nested case
+        if expr.has(FloorDiv):
+            self._update_divisible()
+            div_replacements: dict[sympy.Basic, sympy.Basic] = {}
+            for atom in expr.atoms(FloorDiv):
+                base, divisor = atom.args
+                if isinstance(divisor, FloorDiv):
+                    base1, divisor1 = divisor.args
+                    if (
+                        self.replace(Mod(base, divisor)) in self.divisible
+                        and base == base1
+                        and self.replace(Mod(base1, divisor1)) in self.divisible
+                    ):
+                        div_replacements[atom] = divisor1
+            if div_replacements:
+                expr = expr.xreplace(div_replacements)
+                expr = safe_expand(expr)
+        if expr.has(FloorDiv):
+            div_replacements: dict[sympy.Basic, sympy.Basic] = {}
+            pows = expr.atoms(sympy.Pow)
+            rationals = expr.atoms(sympy.Rational).difference(expr.atoms(sympy.Integer))
+            for fd in expr.atoms(FloorDiv):
+                base, divisor = fd.args
+                if self.replace(Mod(base, divisor)) in self.divisible:
+                    div_replacements[fd] = CleanDiv(base, divisor)
+            if div_replacements:
+                new_expr = safe_expand(expr.xreplace(div_replacements))
+                new_pows = new_expr.atoms(sympy.Pow)
+                new_rationals = new_expr.atoms(sympy.Rational).difference(
+                    new_expr.atoms(sympy.Integer)
+                )
+                if new_pows.issubset(pows) and new_rationals.issubset(rationals):
+                    expr = new_expr
+
+        if expr.has(CleanDiv):
+            expr = expr.replace(
+                lambda node: node.is_Mul
+                and any(isinstance(arg, CleanDiv) for arg in node.args),
+                _cancel_clean_div,
+            )
+        return expr
+
+    def _simplify_min_max(
+        self,
+        expr: sympy.Basic,
+        axioms: tuple[SympyBoolean] | None,
+        var_to_range: tuple[tuple[sympy.Symbol, ValueRanges[sympy.Expr]]] | None,
+    ) -> sympy.Basic:
+        """
+        Step of simplify: drops the arguments of the Min and Max atoms of expr that
+        are provably not the result, for example Max(s0, 1) -> s0 if s0 >= 1.
+        """
         range_env = self.var_to_range if var_to_range is None else dict(var_to_range)
         le_cache: dict[tuple[sympy.Basic, sympy.Basic, bool], bool] = {}
-
-        # Keep these cheap checks ahead of bound_sympy; Min/Max
-        # simplification is hot and full interval analysis is noticeably
-        # more expensive on unprovable comparisons.
-        def is_nonnegative_value(value: sympy.Expr) -> bool:
-            try:
-                return bool(value >= 0)
-            except TypeError:
-                return False
-
-        def is_nonnegative_term(term: sympy.Expr) -> bool:
-            if term.is_number:
-                return is_nonnegative_value(term)
-            if term.is_nonnegative:
-                return True
-            if term.is_Symbol:
-                vr = range_env.get(term)
-                return vr is not None and is_nonnegative_value(vr.lower)
-            return False
-
-        def is_nonnegative_sum(expr: sympy.Expr) -> bool:
-            if not isinstance(expr, sympy.Add):
-                return is_nonnegative_term(expr)
-            return all(is_nonnegative_term(term) for term in expr.args)
-
-        def lower_bound_term(term: sympy.Expr) -> sympy.Expr | None:
-            if term.is_number:
-                return term
-
-            coeff, base = term.as_coeff_Mul()
-            if base == 1:
-                return coeff
-            if not coeff.is_number:
-                return None
-
-            if base.is_Symbol:
-                vr = range_env.get(base)
-                if vr is not None:
-                    try:
-                        if bool(coeff >= 0):
-                            return coeff * vr.lower
-                        return coeff * vr.upper
-                    except TypeError:
-                        return None
-                if base.is_nonnegative and is_nonnegative_value(coeff):
-                    return sympy.Integer(0)
-            return None
-
-        def lower_bound(expr: sympy.Expr) -> sympy.Expr | None:
-            if not isinstance(expr, sympy.Add):
-                return lower_bound_term(expr)
-
-            result = sympy.Integer(0)
-            for term in expr.args:
-                term_bound = lower_bound_term(term)
-                if term_bound is None:
-                    return None
-                result += term_bound
-            return result
 
         def definitely_le(
             a: sympy.Basic,
@@ -7036,11 +7242,11 @@ class ShapeEnv:
                 le_cache[cache_key] = True
                 return True
             diff = b - a  # type: ignore[operator]
-            diff_lower = lower_bound(diff)
-            if diff_lower is not None and is_nonnegative_value(diff_lower):
+            diff_lower = _lower_bound(diff, range_env)
+            if diff_lower is not None and _is_nonnegative_value(diff_lower):
                 le_cache[cache_key] = True
                 return True
-            if is_nonnegative_sum(diff):
+            if _is_nonnegative_sum(diff, range_env):
                 le_cache[cache_key] = True
                 return True
 
@@ -7123,83 +7329,6 @@ class ShapeEnv:
                 min_max_replacements[atom] = atom.func(*new_args, evaluate=False)
         if min_max_replacements:
             expr = expr.xreplace(min_max_replacements)
-
-        if expr.has(TruncToInt):
-            trunc_replacements: dict[sympy.Basic, sympy.Basic] = {}
-            for atom in expr.atoms(TruncToInt):
-                if isinstance(atom.args[0], IntTrueDiv):
-                    base, divisor = atom.args[0].args
-                    if Mod(base, divisor) == 0:
-                        trunc_replacements[atom] = CleanDiv(base, divisor)
-                    else:
-                        # TruncToInt(IntTrueDiv(a,b)) == FloorDiv(a, b)
-                        trunc_replacements[atom] = FloorDiv(base, divisor)
-            if trunc_replacements:
-                expr = expr.xreplace(trunc_replacements)
-
-        # TODO it would seem that this pass is not necessary given the
-        # below replacement of // with /, but for nested FloorDivs
-        # the non-recursive replacement doesn't work, and
-        # recursive makes it hard to look up divisibility,
-        # because existing divisibility info has FloorDiv in it, not /
-        # for now just do a separate pass to catch common nested case
-        if expr.has(FloorDiv):
-            self._update_divisible()
-            div_replacements: dict[sympy.Basic, sympy.Basic] = {}
-            for atom in expr.atoms(FloorDiv):
-                base, divisor = atom.args
-                if isinstance(divisor, FloorDiv):
-                    base1, divisor1 = divisor.args
-                    if (
-                        self.replace(Mod(base, divisor)) in self.divisible
-                        and base == base1
-                        and self.replace(Mod(base1, divisor1)) in self.divisible
-                    ):
-                        div_replacements[atom] = divisor1
-            if div_replacements:
-                expr = expr.xreplace(div_replacements)
-                expr = safe_expand(expr)
-        if expr.has(FloorDiv):
-            div_replacements: dict[sympy.Basic, sympy.Basic] = {}
-            pows = expr.atoms(sympy.Pow)
-            rationals = expr.atoms(sympy.Rational).difference(expr.atoms(sympy.Integer))
-            for fd in expr.atoms(FloorDiv):
-                base, divisor = fd.args
-                if self.replace(Mod(base, divisor)) in self.divisible:
-                    div_replacements[fd] = CleanDiv(base, divisor)
-            if div_replacements:
-                new_expr = safe_expand(expr.xreplace(div_replacements))
-                new_pows = new_expr.atoms(sympy.Pow)
-                new_rationals = new_expr.atoms(sympy.Rational).difference(
-                    new_expr.atoms(sympy.Integer)
-                )
-                if new_pows.issubset(pows) and new_rationals.issubset(rationals):
-                    expr = new_expr
-
-        if expr.has(CleanDiv):
-            # Cancel matching factors in the same product, for example
-            # C * CleanDiv(x, C) -> x.
-            def cancel_clean_div(mul: sympy.Expr) -> sympy.Expr:
-                args = list(mul.args)
-                # Each cancellation shrinks args, so there are O(len(args)) iterations.
-                while True:
-                    for clean_div in args:
-                        if not isinstance(clean_div, CleanDiv):
-                            continue
-                        base, divisor = clean_div.args
-                        if divisor in args:
-                            args.remove(clean_div)
-                            args.remove(divisor)
-                            args.append(base)
-                            break
-                    else:
-                        return sympy.Mul(*args)
-
-            expr = expr.replace(
-                lambda node: node.is_Mul
-                and any(isinstance(arg, CleanDiv) for arg in node.args),
-                cancel_clean_div,
-            )
         return expr
 
     # TODO: overload for allow_none literal
@@ -7458,91 +7587,8 @@ class ShapeEnv:
         # var_to_range bounds
         tgt_bound = None
         if a in self.var_to_range:
-            src_bound = self.var_to_range[a]
-
-            # First, refine the value range of a based on the computed value range
-            # of tgt.  This is always OK to do, even if we decide not to do the
-            # substitution in the end.  This might be a no-op, if a already has
-            # a tighter bound
-            tgt_bound = self.bound_sympy(tgt)
-            self._update_var_to_range(a, tgt_bound)
-
-            # Next, check if we can update the range of free symbols in tgt
-            # based on the range in a. But only do it if:
-            #  - the source bound non-trivially improves over what we get out of
-            #    the existing bounds.
-            #  - the replacement is univariate and we can invert the tgt expression
-            if not tgt_bound.issubset(src_bound) and len(tgt.free_symbols) == 1:
-                b = next(iter(tgt.free_symbols))
-                # Try to invert the equality
-                r = try_solve(
-                    sympy.Eq(a, tgt),
-                    b,
-                    floordiv_inequality=False,
-                    bounds=self.bound_sympy,
-                )
-                if r is not None:
-                    self.log.debug(
-                        "set_replacement: solve for %s in %s == %s gives %s",
-                        b,
-                        a,
-                        tgt,
-                        r,
-                    )
-                    # The solution here can be non-integral, for example, if
-                    # we have s0 = 2*s1, then s1 = s0/2.  What we would like
-                    # to do is calculated the bounds in arbitrary precision,
-                    # and then requantize the bound to integers when we are
-                    # done.
-                    rat_b_bound = self.bound_sympy(r[1])
-                    b_bound = ValueRanges(
-                        CeilToInt(rat_b_bound.lower), FloorToInt(rat_b_bound.upper)
-                    )
-                    self._update_var_to_range(b, b_bound, self.var_to_range_sloc[a])
-                    tgt_bound = self.bound_sympy(tgt)
-                    # The backed_size_oblivious clamp may keep b wider than
-                    # src_bound; the subset check below then skips the replacement.
-                    if not tgt_bound.issubset(src_bound) and not (
-                        config.backed_size_oblivious and symbol_is_type(b, SymT.SIZE)
-                    ):
-                        raise AssertionError(
-                            f"{tgt_bound=} not a subset of {src_bound=}"
-                        )
-
-            # Now, decide if we will do the substitution.
-            #
-            #  - If the source has a non-trivial range, only substitute if
-            #    we preserve this range.  Note that we may have propagated
-            #    the src_range to free variables in tgt when tgt is univariate
-            #    and we could find an inverse, which helps us achieve this.
-            #    This ensures we never "forget" about user defined ranges,
-            #    even if they end up being defined on composite formulas
-            #    like s0 + s1.
-
-            if not tgt_bound.issubset(src_bound):
-                self.log.debug(
-                    "skipped set_replacement %s = %s (%s) [%s not subset of %s]",
-                    a,
-                    tgt,
-                    msg,
-                    tgt_bound,
-                    src_bound,
-                )
-                return
-            elif (
-                config.backed_size_oblivious
-                and symbol_is_type(a, SymT.SIZE)
-                and tgt.is_number
-                and tgt < 2
-            ):
-                # backed_size_oblivious never specializes a backed symbol to a
-                # constant below 2; the guard is still installed.
-                self.log.debug(
-                    "skipped set_replacement %s = %s (%s) [backed_size_oblivious]",
-                    a,
-                    tgt,
-                    msg,
-                )
+            tgt_bound = self._refine_ranges_for_replacement(a, tgt, msg)
+            if tgt_bound is None:
                 return
 
         if isinstance(tgt, (sympy.Integer, sympy.Float)):
@@ -7587,6 +7633,100 @@ class ShapeEnv:
         # When specializing 'a == tgt', the equality should be also conveyed to
         # Z3, in case an expression uses 'a'.
         self._add_target_expr(sympy.Eq(a, tgt, evaluate=False))
+
+    def _refine_ranges_for_replacement(
+        self, a: sympy.Symbol, tgt: sympy.Expr, msg: str
+    ) -> ValueRanges[sympy.Expr] | None:
+        """
+        Refines the range of a, and of the free symbol of tgt when it is the only
+        one, from the replacement a == tgt. Returns the range of tgt, or None if
+        the replacement must be skipped.
+        """
+        src_bound = self.var_to_range[a]
+
+        # First, refine the value range of a based on the computed value range
+        # of tgt.  This is always OK to do, even if we decide not to do the
+        # substitution in the end.  This might be a no-op, if a already has
+        # a tighter bound
+        tgt_bound = self.bound_sympy(tgt)
+        self._update_var_to_range(a, tgt_bound)
+
+        # Next, check if we can update the range of free symbols in tgt
+        # based on the range in a. But only do it if:
+        #  - the source bound non-trivially improves over what we get out of
+        #    the existing bounds.
+        #  - the replacement is univariate and we can invert the tgt expression
+        if not tgt_bound.issubset(src_bound) and len(tgt.free_symbols) == 1:
+            b = next(iter(tgt.free_symbols))
+            # Try to invert the equality
+            r = try_solve(
+                sympy.Eq(a, tgt),
+                b,
+                floordiv_inequality=False,
+                bounds=self.bound_sympy,
+            )
+            if r is not None:
+                self.log.debug(
+                    "set_replacement: solve for %s in %s == %s gives %s",
+                    b,
+                    a,
+                    tgt,
+                    r,
+                )
+                # The solution here can be non-integral, for example, if
+                # we have s0 = 2*s1, then s1 = s0/2.  What we would like
+                # to do is calculated the bounds in arbitrary precision,
+                # and then requantize the bound to integers when we are
+                # done.
+                rat_b_bound = self.bound_sympy(r[1])
+                b_bound = ValueRanges(
+                    CeilToInt(rat_b_bound.lower), FloorToInt(rat_b_bound.upper)
+                )
+                self._update_var_to_range(b, b_bound, self.var_to_range_sloc[a])
+                tgt_bound = self.bound_sympy(tgt)
+                # The backed_size_oblivious clamp may keep b wider than
+                # src_bound; the subset check below then skips the replacement.
+                if not tgt_bound.issubset(src_bound) and not (
+                    config.backed_size_oblivious and symbol_is_type(b, SymT.SIZE)
+                ):
+                    raise AssertionError(f"{tgt_bound=} not a subset of {src_bound=}")
+
+        # Now, decide if we will do the substitution.
+        #
+        #  - If the source has a non-trivial range, only substitute if
+        #    we preserve this range.  Note that we may have propagated
+        #    the src_range to free variables in tgt when tgt is univariate
+        #    and we could find an inverse, which helps us achieve this.
+        #    This ensures we never "forget" about user defined ranges,
+        #    even if they end up being defined on composite formulas
+        #    like s0 + s1.
+
+        if not tgt_bound.issubset(src_bound):
+            self.log.debug(
+                "skipped set_replacement %s = %s (%s) [%s not subset of %s]",
+                a,
+                tgt,
+                msg,
+                tgt_bound,
+                src_bound,
+            )
+            return None
+        elif (
+            config.backed_size_oblivious
+            and symbol_is_type(a, SymT.SIZE)
+            and tgt.is_number
+            and tgt < 2
+        ):
+            # backed_size_oblivious never specializes a backed symbol to a
+            # constant below 2; the guard is still installed.
+            self.log.debug(
+                "skipped set_replacement %s = %s (%s) [backed_size_oblivious]",
+                a,
+                tgt,
+                msg,
+            )
+            return None
+        return tgt_bound
 
     def _add_divisible(self, expr: sympy.Expr) -> None:
         self.divisible.add(expr)
