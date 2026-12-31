@@ -3668,7 +3668,7 @@ else:
 
         self._check_comparison_sym_scalar(device, sym, dtype)
 
-    @config.patch(fx_graph_cache=False, emulate_precision_casts_on_saved_tensors=False)
+    @config.patch(fx_graph_cache=False)
     @parametrize("dtype", [torch.bfloat16, torch.float16])
     @parametrize(
         "sym",
@@ -3685,6 +3685,17 @@ else:
             return [(x, sym(x.shape[0]))]
 
         self._check_comparison_ops("Scalar", operands, make_inputs)
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_remainder_sym_scalar_rounds_to_tensor_dtype(self, device, dtype):
+        def fn(x):
+            return torch.remainder(x, x.shape[0] / 3)
+
+        def make_inputs(n):
+            return (torch.full((n, 3), n / 3, device=device, dtype=dtype),)
+
+        self._check_symint_lowering(fn, make_inputs)
 
     def _check_comparison_tensor_tensor(self, device, dtypes, operands):
         def make_inputs(n):
