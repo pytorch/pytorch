@@ -998,6 +998,18 @@ def guard_collectives_hook(guard_eval_result: bool) -> bool:
 _not_set = object()
 
 
+def _no_compiled_frames_message() -> str:
+    """Message of the error raised when a fullgraph=True call ran no compiled frame."""
+    skip_reasons = get_skip_reasons()
+    msg = "torch.compile with fullgraph=True found no compiled frames."
+    if skip_reasons:
+        reasons_str = "\n".join(f"  - {r}" for r in skip_reasons)
+        msg += f" Skipped frames:\n{reasons_str}"
+    else:
+        msg += " Compilation was not attempted and no cached compiled code was found."
+    return msg
+
+
 def _maybe_wrap_inline(fn: Callable[..., Any]) -> Callable[..., Any]:
     # NOTE [Top-level TorchInGraph and polyfilled functions]
     # Some callables (e.g. torch.exp) are represented as TorchInGraphFunctionVariable
@@ -1412,19 +1424,7 @@ class _TorchDynamoContext:
                         if fullgraph_count_enabled and call_succeeded:
                             count = set_fullgraph_compiled_frame_count(-1)
                             if count == 0 and _stance.stance == "default":
-                                skip_reasons = get_skip_reasons()
-                                msg = "torch.compile with fullgraph=True found no compiled frames."
-                                if skip_reasons:
-                                    reasons_str = "\n".join(
-                                        f"  - {r}" for r in skip_reasons
-                                    )
-                                    msg += f" Skipped frames:\n{reasons_str}"
-                                else:
-                                    msg += (
-                                        " Compilation was not attempted and no cached compiled"
-                                        " code was found."
-                                    )
-                                raise RuntimeError(msg)
+                                raise RuntimeError(_no_compiled_frames_message())
                         if prior_error_on_graph_break is not None:
                             _set_error_on_graph_break(prior_error_on_graph_break)
                         if prior_error_on_nested_compile is not None:
