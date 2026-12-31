@@ -283,7 +283,7 @@ class TracerBase:
             node.meta["nn_module_stack"] = copy.copy(self.module_stack)
 
         if self.record_stack_traces and not node.stack_trace:
-            user_stack_summary = CapturedTraceback.extract().summary()
+            user_stack_summary = CapturedTraceback.extract().summary(lookup_lines=False)
             if user_stack_summary:
                 user_stack_summary = self._filter_traceback_frames(user_stack_summary)
                 if user_stack_summary:
@@ -295,8 +295,8 @@ class TracerBase:
     def _filter_traceback_frames(
         self, user_stack_summary: traceback.StackSummary
     ) -> traceback.StackSummary:
-        # This method can be overridden to customize the frame filtering logic
-        # for the recorded stack trace
+        # Overrides receive the full stack. Reading frame.line here loads the
+        # source even for frames that the filter later discards.
         user_frames: list[traceback.FrameSummary] = []
         if self._record_forward_stack_traces_only:
             user_frames = [

@@ -43,7 +43,6 @@ import warnings
 import weakref
 from collections import Counter, OrderedDict
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import is_dataclass
 from types import CodeType, MethodWrapperType
 from typing import (
     Any,
@@ -53,7 +52,6 @@ from typing import (
     Literal,
     NoReturn,
     overload,
-    TypeAlias,
     TypeGuard,
     TypeVar,
 )
@@ -71,7 +69,6 @@ from torch._C import (
     _push_on_torch_function_stack,
 )
 from torch._C._dynamo.utils import get_current_stream  # noqa: F401
-from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.metrics_context import MetricsContext, RuntimeMetricsContext
 from torch._guards import CompileId, Source, TracingContext
 from torch._higher_order_ops.reinplace_trigger import ReInplaceTrigger
@@ -99,7 +96,33 @@ from ._compilation_record import (
     _scrubbed_inductor_config_for_logging,
     CompilationMetrics,
 )
-from .graph_utils import _get_flat_args
+from ._static_introspection import (
+    _FuncTypes,
+    class_has_getattribute,
+    fast_getattr_static,
+    find_bound_builtin_method_descriptor,
+    get_callable_name_no_user_code,
+    get_custom_getattr,
+    get_display_name_no_user_code,
+    get_enum_name_no_user_code,
+    get_module_name_no_user_code,
+    get_type_dict_no_user_code,
+    get_type_mro_no_user_code,
+    get_type_name_no_user_code,
+    has_custom_metaclass_accessor,
+    is_frozen_dataclass,
+    is_function,
+    is_function_or_wrapper,
+    is_tensor_base_attr_getter,
+    is_torch_class,
+    is_wrapper_or_member_descriptor,
+    iter_mro_static_attrs,
+    iter_mro_static_dicts,
+    object_delattr_ignore_descriptor,
+    object_get_dict,
+    object_has_getattribute,
+    object_setattr_ignore_descriptor,
+)
 
 
 if typing.TYPE_CHECKING:
@@ -187,8 +210,6 @@ counters: collections.defaultdict[str, Counter[str]] = collections.defaultdict(
 )
 optimus_scuba_log: dict[str, Any] = {}
 troubleshooting_url = "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.recompilation.html"
-nnmodule_doc_url = "https://docs.pytorch.org/docs/main/user_guide/torch_compiler/torch.compiler_nn_module.html"
-nnmodule_doc_url_msg = f"See {nnmodule_doc_url} for more information and limitations."
 log = logging.getLogger(__name__)
 
 # profiling compilation time by function
@@ -198,8 +219,6 @@ compilation_time_metrics: dict[str, list[float]] = {}
 # across the process for any "phase" populated by dynamo_timed. Reset if
 # reset_frame_count() is called.
 cumulative_time_spent_ns: dict[str, float] = collections.defaultdict(float)
-
-timer_counter = itertools.count()
 
 
 class ReinplaceCounters:
@@ -1043,18 +1062,6 @@ def add_file_handler() -> contextlib.ExitStack:
     return exitstack
 
 
-def setup_log_file() -> contextlib.ExitStack:
-    exitstack = contextlib.ExitStack()
-    if config.log_file_name is not None:
-        log_file_handler = logging.FileHandler(config.log_file_name)
-        for logger in torch._logging._internal.get_loggers():
-            logger.addHandler(log_file_handler)
-            exitstack.callback(lambda: logger.removeHandler(log_file_handler))
-        return exitstack
-
-    return exitstack
-
-
 def gen_record_file_name(exc: Exception, code: CodeType) -> str:
     return f"{get_debug_dir()}/error_recordings/\
 {code.co_name}_{type(exc).__name__}_{code.co_firstlineno}.rec"
@@ -1481,45 +1488,6 @@ def is_lru_cache_wrapper_trace_without_warning_allowed(value: object) -> bool:
     return value in _lru_cache_wrappers_allowed_to_trace_without_warning
 
 
-_FuncTypes: TypeAlias = (
-    types.FunctionType
-    | types.BuiltinFunctionType
-    | types.MethodDescriptorType
-    | types.WrapperDescriptorType
-)
-
-
-def is_function_or_wrapper(
-    value: object,
-) -> TypeIs[_FuncTypes | torch._ops.OpOverloadPacket | torch._ops.OpOverload]:
-    return is_function(value) or isinstance(
-        value, (torch._ops.OpOverloadPacket, torch._ops.OpOverload)
-    )
-
-
-def is_function(
-    value: object,
-) -> TypeIs[_FuncTypes]:
-    # Classify the actual type without invoking an instance's __class__ property.
-    return issubclass(
-        type(value),
-        (
-            types.FunctionType,
-            types.BuiltinFunctionType,
-            types.MethodDescriptorType,
-            types.WrapperDescriptorType,
-        ),
-    )
-
-
-def fast_getattr_static(obj: Any, name: str, default: Any = None) -> Any:
-    """inspect.getattr_static, for the attributes that Dynamo sets on functions."""
-    # Function types can't be subclassed, so getattr runs no user code for them
-    if is_function(obj):
-        return getattr(obj, name, default)
-    return inspect.getattr_static(obj, name, default)
-
-
 cmp_name_to_op_mapping = {
     "__eq__": operator.eq,
     "__ne__": operator.ne,
@@ -1528,42 +1496,6 @@ cmp_name_to_op_mapping = {
     "__gt__": operator.gt,
     "__ge__": operator.ge,
 }
-
-
-cmp_name_to_op_str_mapping = {
-    "__eq__": "==",
-    "__ne__": "!=",
-    "__lt__": "<",
-    "__le__": "<=",
-    "__gt__": ">",
-    "__ge__": ">=",
-}
-
-
-def is_wrapper_or_member_descriptor(
-    value: object,
-) -> TypeIs[
-    types.GetSetDescriptorType
-    | types.MethodDescriptorType
-    | types.WrapperDescriptorType
-    | types.MemberDescriptorType
-    | types.MethodWrapperType
-]:
-    return isinstance(
-        value,
-        (
-            # set up by PyGetSetDef
-            types.GetSetDescriptorType,
-            # set by PyMethodDef, e.g. list.append
-            types.MethodDescriptorType,
-            # slots - list.__add__
-            types.WrapperDescriptorType,
-            # set up by PyMemberDef
-            types.MemberDescriptorType,
-            # wrapper over C functions
-            types.MethodWrapperType,
-        ),
-    )
 
 
 def tracked_repr(tx: InstructionTranslatorBase, vt: VariableTracker) -> str:
@@ -1655,10 +1587,6 @@ def proxy_args_kwargs(args: Any, kwargs: Any) -> tuple[tuple[Any, ...], dict[str
             hints=[],
             from_exc=e,
         )
-
-
-def to_int_ms(v: float | None) -> int | None:
-    return None if v is None else int(v * 1000)
 
 
 # float64 timestamp has a quarter microsecond precision in 2024, so while
@@ -2672,10 +2600,6 @@ def timed(
     return result, t1 - t0  # type: ignore[possibly-undefined]
 
 
-def check_is_cuda(gm: torch.fx.GraphModule, example_inputs: Iterable[Any]) -> bool:
-    return all(x.is_cuda for x in itertools.chain(example_inputs, gm.parameters(True)))
-
-
 common_constant_types: set[type] = {
     int,
     float,
@@ -2901,7 +2825,6 @@ deque_rev_iterator = type(reversed(collections.deque()))
 list_reverseiterator = type(reversed([]))
 list_reverseiterator_len = list_reverseiterator.__length_hint__  # type: ignore[attr-defined]
 object_new = object.__new__
-dict_new = dict.__new__
 dict_methods = {
     method
     for method in itertools.chain(dict.__dict__.values(), OrderedDict.__dict__.values())
@@ -2919,9 +2842,6 @@ frozenset_methods = {
 base_exception_methods = {
     method for method in BaseException.__dict__.values() if callable(method)
 }
-exception_methods = {
-    method for method in Exception.__dict__.values() if callable(method)
-}
 
 
 tuple_new = tuple.__new__
@@ -2937,11 +2857,6 @@ str_methods = {method for method in str.__dict__.values() if callable(method)}
 int_methods = {method for method in int.__dict__.values() if callable(method)}
 float_methods = {method for method in float.__dict__.values() if callable(method)}
 complex_methods = {method for method in complex.__dict__.values() if callable(method)}
-
-# EnumType is the metaclass for Enum classes
-enum_type_methods = {
-    method for method in type(enum.Enum).__dict__.values() if callable(method)
-}
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -3103,16 +3018,6 @@ def set_getitem(s: set[T], n: int) -> T:
         raise IndexError("set index out of range") from None
 
 
-def enum_repr(value: Any, local: bool) -> str:
-    # enum class can override __str__ method. Use __class__ and name attribute
-    # to extract the class name and key name.
-    name = value.__class__.__name__
-    val = value.name
-    scope = "L" if local else "G"
-    local_name = f'{scope}["{name}"].{val}'
-    return local_name
-
-
 def set_example_value(node: torch.fx.Node, example_value: Any) -> None:
     # NB: example_value is a bit of a misnomer, because this is always a fake
     # tensor of some sort.  Furthermore, these example values serve as the
@@ -3132,26 +3037,6 @@ def set_example_value(node: torch.fx.Node, example_value: Any) -> None:
         )
     ):
         node.meta["unbacked_bindings"] = symbol_to_path
-
-
-def _get_fake_tensor(vt: VariableTracker) -> Any:
-    fake_tensor = vt.as_proxy().node.meta.get("example_value")
-    if not is_fake(fake_tensor):
-        from . import graph_break_hints
-        from .exc import unimplemented
-
-        unimplemented(
-            gb_type="Cannot check Tensor object identity without its fake value",
-            context=str(fake_tensor),
-            explanation="TensorVariable is missing a fake example_value.",
-            hints=[*graph_break_hints.DYNAMO_BUG],
-        )
-    return fake_tensor
-
-
-def slice_length(s: slice, seq_len: int) -> int:
-    start, stop, step = s.indices(seq_len)
-    return max(0, (stop - start + (step - (1 if step > 0 else -1))) // step)
 
 
 def raise_args_mismatch(
@@ -3288,45 +3173,6 @@ def key_to_id(value: Any) -> list[Any]:
     return [id(k) if key_is_id(k) else k for k in value]
 
 
-def const_repr(x: Any, *, local: Any) -> str:
-    from .trace_rules import is_builtin_callable
-
-    if isinstance(x, (list, tuple)):
-        elems_repr = ",".join(const_repr(s, local=local) for s in x)
-        if isinstance(x, list):
-            return f"[{elems_repr}]"
-        else:
-            if not isinstance(x, tuple):
-                raise AssertionError(f"Expected x to be a tuple, got {type(x)}")
-            if len(x) == 1:
-                return f"({elems_repr},)"
-            else:
-                return f"({elems_repr})"
-    elif isinstance(x, enum.Enum):
-        # To workaround repr(Enum) returning invalid global reference before python 3.11
-        # by calling enum_repr and removing quotes to render enum in guard code.
-        return enum_repr(x, local=local).replace("'", "")
-    elif is_builtin_callable(x):
-        return x.__name__
-    elif isinstance(x, type):
-
-        def fullname(o: Any) -> str:
-            klass = o.__class__
-            module = klass.__module__
-            if module == "builtins":
-                return klass.__qualname__  # avoid outputs like 'builtins.str'
-            return module + "." + klass.__qualname__
-
-        return fullname(x)
-    else:
-        return f"{x!r}"
-
-
-def dict_keys_repr(const_keys: Any, *, local: Any) -> str:
-    keys_str = ",".join(const_repr(s, local=local) for s in const_keys)
-    return "[" + keys_str + "]"
-
-
 GLOBAL_KEY_PREFIX = "__dict_key"
 
 
@@ -3408,6 +3254,254 @@ def bitwise_same(ref: Any, res: Any, equal_nan: bool = False) -> bool:
     )
 
 
+def _same_bool_tensor(
+    ref: torch.Tensor,
+    res: torch.Tensor,
+    *,
+    tol: float,
+    equal_nan: bool,
+    log_error: Callable[..., None],
+    use_iou_for_bool: bool,
+    iou_threshold: float,
+) -> bool:
+    if use_iou_for_bool:
+        # Use IoU (Intersection over Union) metric for boolean mask comparison.
+        # This is useful for segmentation models where small floating-point
+        # differences get thresholded into boolean masks.
+        intersection = (ref & res).sum().float()
+        union = (ref | res).sum().float()
+        if union == 0:
+            # Both masks are empty
+            return bool(intersection == 0)
+        iou = (intersection / union).item()
+        if iou < iou_threshold:
+            log_error(
+                "IoU accuracy failed: %.4f < %.2f (intersection=%d, union=%d, ref_sum=%d, res_sum=%d, shape=%s)",
+                iou,
+                iou_threshold,
+                int(intersection.item()),
+                int(union.item()),
+                int(ref.sum().item()),
+                int(res.sum().item()),
+                list(ref.shape),
+            )
+            return False
+        return True
+    # triton stores bool as int8, so add this for more accurate checking
+    r = torch.allclose(
+        ref.to(dtype=torch.uint8),
+        res.to(dtype=torch.uint8),
+        atol=tol,
+        rtol=tol,
+        equal_nan=equal_nan,
+    )
+    if not r:
+        log_error("Accuracy failed: uint8 tensor did not match")
+    return r
+
+
+def _rmse_multiplier(
+    ref: torch.Tensor,
+    res: torch.Tensor,
+    fp64_ref: torch.Tensor,
+    tol: float,
+    use_larger_multiplier_for_smaller_tensor: bool,
+    force_max_multiplier: bool,
+) -> float:
+    """How many times larger than the RMSE of ref the RMSE of res may be, both against fp64_ref."""
+    # In some particular cases, we expect high difference in results.
+    # At the moment one of these cases is inductor freezing bfloat16 convolution const folding.
+    # In this case, the res_error is at least one order of magnitude higher.
+    if force_max_multiplier:
+        return 10.0
+    # In the case of using AMP (Automatic Mixed Precision), certain models have
+    # failed the benchmark's correctness check. However, the end-to-end model's
+    # accuracy when comparing AMP with FP32 is within a difference of less than 0.1%.
+    # Thus, it's possible that the correctness check failures for these models are
+    # false alarms. We use multiplier of 3 instead of 2 to avoid these false alarms.
+    multiplier = 3.0 if res.dtype in (torch.float16, torch.bfloat16) else 2.0
+
+    if use_larger_multiplier_for_smaller_tensor and (fp64_ref.numel() <= 10):
+        multiplier = 10.0
+    elif use_larger_multiplier_for_smaller_tensor and (fp64_ref.numel() < 1000):
+        multiplier = 8.0
+    elif (
+        fp64_ref.numel() < 1000
+        or (ref.ndim == 4 and ref.shape[-1] == ref.shape[-2] == 1)
+        # large tol means a benchmark has been specified as REQUIRE_HIGHER_TOLERANCE
+        or tol >= 2 * 1e-2
+    ):
+        # In the presence of noise, noise might dominate our error
+        # metric for smaller tensors.
+        # Similarly, for 1x1 kernels, there seems to be high noise with amp.
+        multiplier = 3.0
+    return multiplier
+
+
+def _same_as_fp64_ref(
+    ref: torch.Tensor,
+    res: torch.Tensor,
+    fp64_ref: torch.Tensor,
+    *,
+    tol: float,
+    equal_nan: bool,
+    log_error: Callable[..., None],
+    use_larger_multiplier_for_smaller_tensor: bool,
+    force_max_multiplier: bool,
+) -> bool:
+    """Whether res is not much further from the float64 result fp64_ref than ref is."""
+    # Fix a corner case that res and fp64_ref does not contains NaN and match (with loose tolerance)
+    # while the ref contains NaN. In this case, RMSE should not match any ways.
+    # But res is 'BETTER' than ref so we count it pass.
+    #
+    # This happens for Super_SloMo when loop ordering after fusion is enabled:
+    # https://gist.github.com/shunting314/11f235c70f7db0d52718d26f4a701cab
+    loose_tol = 1e-2 * 4
+    if (
+        not fp64_ref.isnan().any()
+        and not res.isnan().any()
+        and ref.isnan().any()
+        and torch.allclose(
+            fp64_ref.to(dtype=res.dtype),
+            res,
+            atol=loose_tol,
+            rtol=loose_tol,
+            equal_nan=equal_nan,
+        )
+    ):
+        return True
+    ref_error = rmse(fp64_ref, ref).item()
+    # ref unable to produce this with stable numerics in this precision, ignore
+    if math.isnan(ref_error):
+        log.warning("Found nan in reference. Consider running in higher precision.")
+
+    res_error = rmse(fp64_ref, res).item()
+
+    multiplier = _rmse_multiplier(
+        ref,
+        res,
+        fp64_ref,
+        tol,
+        use_larger_multiplier_for_smaller_tensor,
+        force_max_multiplier,
+    )
+
+    passes_test = res_error <= (multiplier * ref_error + tol / 10.0)
+    if (
+        not passes_test
+        and equal_nan
+        and math.isnan(ref_error)
+        and math.isnan(res_error)
+        # Some unit test for the accuracy minifier relies on
+        # returning false in this case.
+        and not torch._inductor.config.cpp.inject_relu_bug_TESTING_ONLY
+    ):
+        passes_test = True
+    if not passes_test:
+        log_error(
+            "RMSE (res-fp64): %.5f, (ref-fp64): %.5f and shape=%s. res.dtype: %s, multiplier: %f, tol: %f"
+            ", use_larger_multiplier_for_smaller_tensor: %d",
+            res_error,
+            ref_error,
+            res.size(),
+            res.dtype,
+            multiplier,
+            tol,
+            use_larger_multiplier_for_smaller_tensor,
+        )
+    return passes_test
+
+
+def _same_tensor(
+    ref: torch.Tensor | float,
+    res: Any,
+    fp64_ref: Any,
+    *,
+    cos_similarity: bool,
+    tol: float,
+    equal_nan: bool,
+    exact_dtype: bool,
+    ignore_non_fp: bool,
+    log_error: Callable[..., None],
+    use_larger_multiplier_for_smaller_tensor: bool,
+    force_max_multiplier: bool,
+    use_iou_for_bool: bool,
+    iou_threshold: float,
+) -> bool:
+    """The case of same for a tensor or a float ref."""
+    if torch._subclasses.fake_tensor.is_fake_tensor(ref):
+        raise AssertionError("ref should not be a FakeTensor")
+    if torch._subclasses.fake_tensor.is_fake_tensor(res):
+        raise AssertionError("res should not be a FakeTensor")
+
+    def to_tensor(t: Any) -> torch.Tensor:
+        return t if isinstance(t, torch.Tensor) else torch.tensor(t)
+
+    ref, res, fp64_ref = (to_tensor(val) for val in (ref, res, fp64_ref))
+
+    if ref.is_sparse:
+        if not res.is_sparse:
+            raise AssertionError("Expected res to be sparse since ref is sparse")
+        ref = ref.to_dense()
+        res = res.to_dense()
+    if not isinstance(res, torch.Tensor):
+        raise AssertionError(f"type mismatch {type(ref)} {type(res)}")
+    if exact_dtype:
+        if ref.dtype != res.dtype:
+            log_error("dtype mismatch %s, %s", ref.dtype, res.dtype)
+            return False
+        if ref.dtype == torch.bool:
+            if ignore_non_fp:
+                return True
+            return _same_bool_tensor(
+                ref,
+                res,
+                tol=tol,
+                equal_nan=equal_nan,
+                log_error=log_error,
+                use_iou_for_bool=use_iou_for_bool,
+                iou_threshold=iou_threshold,
+            )
+
+    if cos_similarity:
+        ref = ref.flatten().to(torch.float32)
+        res = res.flatten().to(torch.float32)
+        if torch.allclose(ref, res, atol=tol, rtol=tol, equal_nan=True):
+            # early exit that handles zero/nan better
+            # cosine_similarity(zeros(10), zeros(10), dim=0) is 0
+            return True
+        score = torch.nn.functional.cosine_similarity(ref, res, dim=0, eps=1e-6)
+        if score < 0.99:
+            log.warning("Similarity score=%s", score.detach().cpu().item())
+        return bool(score >= 0.99)
+    else:
+        if not exact_dtype:
+            ref = ref.to(res.dtype)
+
+        # First try usual allclose
+        if torch.allclose(ref, res, atol=tol, rtol=tol, equal_nan=equal_nan):
+            return True
+
+        # Check error from fp64 version
+        if fp64_ref.dtype == torch.float64:
+            return _same_as_fp64_ref(
+                ref,
+                res,
+                fp64_ref,
+                tol=tol,
+                equal_nan=equal_nan,
+                log_error=log_error,
+                use_larger_multiplier_for_smaller_tensor=use_larger_multiplier_for_smaller_tensor,
+                force_max_multiplier=force_max_multiplier,
+            )
+
+        if ignore_non_fp:
+            return True
+
+        log_error("Accuracy failed: allclose not within tol=%s", tol)
+        return False
+
+
 def same(
     ref: Any,
     res: Any,
@@ -3427,6 +3521,20 @@ def same(
     """Check correctness to see if ref and res match"""
     if fp64_ref is None:
         fp64_ref = ref
+    same_with_options = functools.partial(
+        same,
+        cos_similarity=cos_similarity,
+        tol=tol,
+        equal_nan=equal_nan,
+        exact_dtype=exact_dtype,
+        relax_numpy_equality=relax_numpy_equality,
+        ignore_non_fp=ignore_non_fp,
+        log_error=log_error,
+        use_larger_multiplier_for_smaller_tensor=use_larger_multiplier_for_smaller_tensor,
+        force_max_multiplier=force_max_multiplier,
+        use_iou_for_bool=use_iou_for_bool,
+        iou_threshold=iou_threshold,
+    )
     if isinstance(
         ref, (list, tuple, collections.deque, torch.nn.ParameterList, torch.Size)
     ):
@@ -3436,44 +3544,14 @@ def same(
             log_error("Length mismatch")
             return False
         return len(ref) == len(res) and all(
-            same(
-                ai,
-                bi,
-                fp64_refi,
-                cos_similarity,
-                tol,
-                equal_nan,
-                exact_dtype,
-                relax_numpy_equality,
-                ignore_non_fp,
-                log_error=log_error,
-                use_larger_multiplier_for_smaller_tensor=use_larger_multiplier_for_smaller_tensor,
-                force_max_multiplier=force_max_multiplier,
-                use_iou_for_bool=use_iou_for_bool,
-                iou_threshold=iou_threshold,
-            )
+            same_with_options(ai, bi, fp64_refi)
             for ai, bi, fp64_refi in zip(ref, res, fp64_ref)
         )
     elif type(ref).__name__ == "QuestionAnsweringModelOutput":
         # This skips checking accuracy for start_logits/end_logits.
         # Tentatively, start_logits/end_logits appear to be very prone to
         # inaccuracies and is somewhat subsumed by checking the loss.
-        return same(
-            ref.loss,
-            res.loss,
-            fp64_ref.loss,
-            cos_similarity,
-            tol,
-            equal_nan,
-            exact_dtype,
-            relax_numpy_equality,
-            ignore_non_fp,
-            log_error=log_error,
-            use_larger_multiplier_for_smaller_tensor=use_larger_multiplier_for_smaller_tensor,
-            force_max_multiplier=force_max_multiplier,
-            use_iou_for_bool=use_iou_for_bool,
-            iou_threshold=iou_threshold,
-        )
+        return same_with_options(ref.loss, res.loss, fp64_ref.loss)
     elif isinstance(ref, dict):
         if not isinstance(res, dict):
             raise AssertionError(f"Expected res to be a dict, got {type(res)}")
@@ -3482,24 +3560,7 @@ def same(
                 f"keys mismatch {set(ref.keys())} == {set(res.keys())}"
             )
         for k in sorted(ref.keys()):
-            if not (
-                same(
-                    ref[k],
-                    res[k],
-                    fp64_ref[k],
-                    cos_similarity=cos_similarity,
-                    tol=tol,
-                    equal_nan=equal_nan,
-                    exact_dtype=exact_dtype,
-                    relax_numpy_equality=relax_numpy_equality,
-                    ignore_non_fp=ignore_non_fp,
-                    log_error=log_error,
-                    use_larger_multiplier_for_smaller_tensor=use_larger_multiplier_for_smaller_tensor,
-                    force_max_multiplier=force_max_multiplier,
-                    use_iou_for_bool=use_iou_for_bool,
-                    iou_threshold=iou_threshold,
-                )
-            ):
+            if not same_with_options(ref[k], res[k], fp64_ref[k]):
                 log_error("Accuracy failed for key name %s", k)
                 return False
         return True
@@ -3510,182 +3571,21 @@ def same(
             raise AssertionError(f"elements mismatch {set(ref)} == {set(res)}")
         return True
     elif isinstance(ref, (torch.Tensor, float)):
-        if torch._subclasses.fake_tensor.is_fake_tensor(ref):
-            raise AssertionError("ref should not be a FakeTensor")
-        if torch._subclasses.fake_tensor.is_fake_tensor(res):
-            raise AssertionError("res should not be a FakeTensor")
-
-        def to_tensor(t: Any) -> torch.Tensor:
-            return t if isinstance(t, torch.Tensor) else torch.tensor(t)
-
-        ref, res, fp64_ref = (to_tensor(val) for val in (ref, res, fp64_ref))
-
-        if ref.is_sparse:
-            if not res.is_sparse:
-                raise AssertionError("Expected res to be sparse since ref is sparse")
-            ref = ref.to_dense()
-            res = res.to_dense()
-        if not isinstance(res, torch.Tensor):
-            raise AssertionError(f"type mismatch {type(ref)} {type(res)}")
-        if exact_dtype:
-            if ref.dtype != res.dtype:
-                log_error("dtype mismatch %s, %s", ref.dtype, res.dtype)
-                return False
-            if ref.dtype == torch.bool:
-                if ignore_non_fp:
-                    return True
-                if use_iou_for_bool:
-                    # Use IoU (Intersection over Union) metric for boolean mask comparison.
-                    # This is useful for segmentation models where small floating-point
-                    # differences get thresholded into boolean masks.
-                    intersection = (ref & res).sum().float()
-                    union = (ref | res).sum().float()
-                    if union == 0:
-                        # Both masks are empty
-                        return bool(intersection == 0)
-                    iou = (intersection / union).item()
-                    if iou < iou_threshold:
-                        log_error(
-                            "IoU accuracy failed: %.4f < %.2f (intersection=%d, union=%d, ref_sum=%d, res_sum=%d, shape=%s)",
-                            iou,
-                            iou_threshold,
-                            int(intersection.item()),
-                            int(union.item()),
-                            int(ref.sum().item()),
-                            int(res.sum().item()),
-                            list(ref.shape),
-                        )
-                        return False
-                    return True
-                # triton stores bool as int8, so add this for more accurate checking
-                r = torch.allclose(
-                    ref.to(dtype=torch.uint8),
-                    res.to(dtype=torch.uint8),
-                    atol=tol,
-                    rtol=tol,
-                    equal_nan=equal_nan,
-                )
-                if not r:
-                    log_error("Accuracy failed: uint8 tensor did not match")
-                return r
-
-        if cos_similarity:
-            ref = ref.flatten().to(torch.float32)
-            res = res.flatten().to(torch.float32)
-            if torch.allclose(ref, res, atol=tol, rtol=tol, equal_nan=True):
-                # early exit that handles zero/nan better
-                # cosine_similarity(zeros(10), zeros(10), dim=0) is 0
-                return True
-            score = torch.nn.functional.cosine_similarity(ref, res, dim=0, eps=1e-6)
-            if score < 0.99:
-                log.warning("Similarity score=%s", score.detach().cpu().item())
-            return bool(score >= 0.99)
-        else:
-            if not exact_dtype:
-                ref = ref.to(res.dtype)
-
-            # First try usual allclose
-            if torch.allclose(ref, res, atol=tol, rtol=tol, equal_nan=equal_nan):
-                return True
-
-            # Check error from fp64 version
-            if fp64_ref.dtype == torch.float64:
-                # Fix a corner case that res and fp64_ref does not contains NaN and match (with loose tolerance)
-                # while the ref contains NaN. In this case, RMSE should not match any ways.
-                # But res is 'BETTER' than ref so we count it pass.
-                #
-                # This happens for Super_SloMo when loop ordering after fusion is enabled:
-                # https://gist.github.com/shunting314/11f235c70f7db0d52718d26f4a701cab
-                loose_tol = 1e-2 * 4
-                if (
-                    not fp64_ref.isnan().any()
-                    and not res.isnan().any()
-                    and ref.isnan().any()
-                    and torch.allclose(
-                        fp64_ref.to(dtype=res.dtype),
-                        res,
-                        atol=loose_tol,
-                        rtol=loose_tol,
-                        equal_nan=equal_nan,
-                    )
-                ):
-                    return True
-                ref_error = rmse(fp64_ref, ref).item()
-                # ref unable to produce this with stable numerics in this precision, ignore
-                if math.isnan(ref_error):
-                    log.warning(
-                        "Found nan in reference. Consider running in higher precision."
-                    )
-
-                res_error = rmse(fp64_ref, res).item()
-
-                def get_multiplier() -> float:
-                    # In some particular cases, we expect high difference in results.
-                    # At the moment one of these cases is inductor freezing bfloat16 convolution const folding.
-                    # In this case, the res_error is at least one order of magnitude higher.
-                    if force_max_multiplier:
-                        return 10.0
-                    # In the case of using AMP (Automatic Mixed Precision), certain models have
-                    # failed the benchmark's correctness check. However, the end-to-end model's
-                    # accuracy when comparing AMP with FP32 is within a difference of less than 0.1%.
-                    # Thus, it's possible that the correctness check failures for these models are
-                    # false alarms. We use multiplier of 3 instead of 2 to avoid these false alarms.
-                    multiplier = (
-                        3.0 if res.dtype in (torch.float16, torch.bfloat16) else 2.0
-                    )
-
-                    if use_larger_multiplier_for_smaller_tensor and (
-                        fp64_ref.numel() <= 10
-                    ):
-                        multiplier = 10.0
-                    elif use_larger_multiplier_for_smaller_tensor and (
-                        fp64_ref.numel() < 1000
-                    ):
-                        multiplier = 8.0
-                    elif (
-                        fp64_ref.numel() < 1000
-                        or (ref.ndim == 4 and ref.shape[-1] == ref.shape[-2] == 1)
-                        # large tol means a benchmark has been specified as REQUIRE_HIGHER_TOLERANCE
-                        or tol >= 2 * 1e-2
-                    ):
-                        # In the presence of noise, noise might dominate our error
-                        # metric for smaller tensors.
-                        # Similarly, for 1x1 kernels, there seems to be high noise with amp.
-                        multiplier = 3.0
-                    return multiplier
-
-                multiplier = get_multiplier()
-
-                passes_test = res_error <= (multiplier * ref_error + tol / 10.0)
-                if (
-                    not passes_test
-                    and equal_nan
-                    and math.isnan(ref_error)
-                    and math.isnan(res_error)
-                    # Some unit test for the accuracy minifier relies on
-                    # returning false in this case.
-                    and not torch._inductor.config.cpp.inject_relu_bug_TESTING_ONLY
-                ):
-                    passes_test = True
-                if not passes_test:
-                    log_error(
-                        "RMSE (res-fp64): %.5f, (ref-fp64): %.5f and shape=%s. res.dtype: %s, multiplier: %f, tol: %f"
-                        ", use_larger_multiplier_for_smaller_tensor: %d",
-                        res_error,
-                        ref_error,
-                        res.size(),
-                        res.dtype,
-                        multiplier,
-                        tol,
-                        use_larger_multiplier_for_smaller_tensor,
-                    )
-                return passes_test
-
-            if ignore_non_fp:
-                return True
-
-            log_error("Accuracy failed: allclose not within tol=%s", tol)
-            return False
+        return _same_tensor(
+            ref,
+            res,
+            fp64_ref,
+            cos_similarity=cos_similarity,
+            tol=tol,
+            equal_nan=equal_nan,
+            exact_dtype=exact_dtype,
+            ignore_non_fp=ignore_non_fp,
+            log_error=log_error,
+            use_larger_multiplier_for_smaller_tensor=use_larger_multiplier_for_smaller_tensor,
+            force_max_multiplier=force_max_multiplier,
+            use_iou_for_bool=use_iou_for_bool,
+            iou_threshold=iou_threshold,
+        )
     elif isinstance(ref, (str, int, type(None), bool, torch.device)):
         if ignore_non_fp:
             return True
@@ -3703,21 +3603,8 @@ def same(
             log_error("Accuracy failed (numpy): %s != %s", ref, res)
         return r
     elif is_numpy_ndarray(ref):
-        return (type(ref) is type(res)) and same(
-            torch.as_tensor(ref),
-            torch.as_tensor(res),
-            fp64_ref,
-            cos_similarity=cos_similarity,
-            tol=tol,
-            equal_nan=equal_nan,
-            exact_dtype=exact_dtype,
-            relax_numpy_equality=relax_numpy_equality,
-            ignore_non_fp=ignore_non_fp,
-            log_error=log_error,
-            use_larger_multiplier_for_smaller_tensor=use_larger_multiplier_for_smaller_tensor,
-            force_max_multiplier=force_max_multiplier,
-            use_iou_for_bool=use_iou_for_bool,
-            iou_threshold=iou_threshold,
+        return (type(ref) is type(res)) and same_with_options(
+            torch.as_tensor(ref), torch.as_tensor(res), fp64_ref
         )
     elif type(ref).__name__ in (
         "MaskedLMOutput",
@@ -3735,21 +3622,8 @@ def same(
         if type(ref) is not type(res):
             raise AssertionError(f"type mismatch {type(ref)} {type(res)}")
         return all(
-            same(
-                getattr(ref, key),
-                getattr(res, key),
-                getattr(fp64_ref, key),
-                cos_similarity=cos_similarity,
-                tol=tol,
-                equal_nan=equal_nan,
-                exact_dtype=exact_dtype,
-                relax_numpy_equality=relax_numpy_equality,
-                ignore_non_fp=ignore_non_fp,
-                log_error=log_error,
-                use_larger_multiplier_for_smaller_tensor=use_larger_multiplier_for_smaller_tensor,
-                force_max_multiplier=force_max_multiplier,
-                use_iou_for_bool=use_iou_for_bool,
-                iou_threshold=iou_threshold,
+            same_with_options(
+                getattr(ref, key), getattr(res, key), getattr(fp64_ref, key)
             )
             for key in ref.__dict__
         )
@@ -3787,10 +3661,6 @@ guard_failures: collections.defaultdict[Any, list[Any]] = collections.defaultdic
 # Keep a record of graph break reasons for logging
 graph_break_reasons: list[torch._dynamo.output_graph.GraphCompileReason] = []
 
-# keep record of compiled code, if we are in "error if recompile"
-# to track code that dynamo has compiled previously
-seen_code_map = ExactWeakKeyDictionary()
-
 
 # return same dir unless user changes config between calls
 @functools.cache
@@ -3808,648 +3678,6 @@ def _get_debug_dir(root_dir: str) -> str:
 def get_debug_dir() -> str:
     debug_root = config.debug_dir_root
     return _get_debug_dir(debug_root)
-
-
-def extract_fake_example_value(node: torch.fx.Node, required: bool = True) -> Any:
-    if "example_value" in node.meta and is_fake(node.meta["example_value"]):
-        return node.meta["example_value"]
-    elif required:
-        from torch._dynamo.exc import unimplemented
-
-        from . import graph_break_hints
-
-        unimplemented(
-            gb_type="Missing FakeTensor example value",
-            context=str(node),
-            explanation=f"`FakeTensor` example value was required for {node} but not available.",
-            hints=[*graph_break_hints.DYNAMO_BUG],
-        )
-    else:
-        return None
-
-
-def ensure_graph_fake(e: Any, tx: InstructionTranslatorBase) -> Any:
-    from torch._subclasses.fake_tensor import maybe_get_fake_mode
-
-    if maybe_get_fake_mode(e) is not tx.fake_mode:
-        raise AssertionError(
-            f"Expected fake mode of e to be tx.fake_mode, got {maybe_get_fake_mode(e)} vs {tx.fake_mode}"
-        )
-    return e
-
-
-def get_fake_values_from_nodes(
-    tx: InstructionTranslatorBase, nodes: Any, allow_non_graph_fake: bool
-) -> Any:
-    def visit(n: torch.fx.Node) -> Any:
-        if n.op == "call_function" and "example_value" not in n.meta:
-            # fake tensor validity is checked inside get_fake_value using
-            # ensure_graph_fake
-            return get_fake_value(n, tx, allow_non_graph_fake)
-
-        elif n.op == "get_attr" and "example_value" not in n.meta:
-            if n.target not in tx.output.nn_modules:
-                raise AssertionError(
-                    f"Expected n.target {n.target!r} to be in tx.output.nn_modules"
-                )
-            gm = tx.output.nn_modules[n.target]  # type: ignore[index]
-            if not isinstance(gm, torch.fx.GraphModule):
-                raise AssertionError(
-                    f"Expected gm to be a torch.fx.GraphModule, got {type(gm)}"
-                )
-            return gm
-
-        out = n.meta["example_value"]
-        if not allow_non_graph_fake and isinstance(out, torch.Tensor):
-            return ensure_graph_fake(out, tx)
-        return out
-
-    return torch.fx.node.map_arg(nodes, visit)
-
-
-def get_concrete_sizes_from_symints(
-    msg: str, fake_mode: FakeTensorMode | CppFakeTensorMode | None
-) -> str:
-    """
-    Replace symbolic size expressions (like 's0', 's94') in error messages
-    with their concrete runtime values for better readability.
-
-    Example: "size (s94)" -> "size (s94: hint= 10)" if s94's value is 10.
-    """
-    import re
-
-    from sympy.core.numbers import Integer
-
-    if fake_mode is None:
-        return msg
-
-    pattern = r"\(s(\d+)\)"
-    if fake_mode.shape_env is None:
-        raise AssertionError("fake_mode.shape_env must not be None")
-    shape_env = fake_mode.shape_env
-    backed_var_to_val = shape_env.backed_var_to_val
-
-    def replace_sym(match: Any) -> str:
-        sym_name = f"s{match.group(1)}"
-        val = next(
-            (v for k, v in backed_var_to_val.items() if k.name == sym_name),
-            None,
-        )
-        if isinstance(val, (int, Integer)):
-            return f"({sym_name}: hint = {str(val)})"
-        return match.group(0)
-
-    msg = re.sub(pattern, replace_sym, msg)
-    return msg
-
-
-def _wrap_graph_break_with_torch_runtime_err(gb_fn: Callable[[], NoReturn]) -> NoReturn:
-    from .exc import TorchRuntimeError, Unsupported
-
-    try:
-        gb_fn()
-    except Unsupported as e:
-        exc = TorchRuntimeError(str(e), getattr(e, "real_stack", None))
-        raise exc.with_traceback(e.__traceback__) from None
-    raise AssertionError("should be unreachable")
-
-
-def _custom_op_fake_impl_pending(tx: InstructionTranslatorBase, target: Any) -> bool:
-    """True if ``target`` is a custom op whose ``register_fake`` ran earlier in
-    this trace -- i.e. its ``_abstract_fn`` has a pending (not-yet-applied)
-    attribute mutation. Distinguishes an op defined+register_fake'd inside the
-    compiled function (recoverable via graph break) from a genuinely
-    unregistered op (should hard-error with actionable guidance).
-
-    Only detects the ``CustomOpDef.register_fake`` method form (a tracked
-    pending ``_abstract_fn`` store on ``tx.output.side_effects``); other forms
-    (e.g. an op with no ``CustomOpDef``, or a definition inside a HOP body whose
-    mutation lives in a subtracer) fall through to the hard error, preserving
-    pre-existing behavior."""
-    if not isinstance(target, torch._ops.OpOverload):
-        return False
-    from torch._library.custom_ops import _maybe_get_opdef
-
-    opdef = _maybe_get_opdef(target)
-    if opdef is None:
-        return False
-    side_effects = tx.output.side_effects
-    vt = side_effects.id_to_variable.get(id(opdef))
-    if vt is None:
-        return False
-    return side_effects.has_pending_mutation_of_attr(vt, "_abstract_fn")
-
-
-def _tensor_device_types(tree: Any) -> frozenset[str]:
-    return frozenset(
-        t.device.type for t in pytree.tree_leaves(tree) if isinstance(t, torch.Tensor)
-    ) - {"meta"}
-
-
-def _records_graph_break_ops(tx: InstructionTranslatorBase) -> bool:
-    package = tx.output.package
-    return package is not None and package.records_graph_break_ops
-
-
-def _record_graph_break_op(
-    tx: InstructionTranslatorBase, record: Callable[[Any], object]
-) -> None:
-    """Calls ``record`` with the capture package, if it records graph-break ops. A
-    failure only drops the record, so the graph break or error being handled stands."""
-    if not _records_graph_break_ops(tx):
-        return
-    try:
-        record(tx.output.package)
-    except Exception:
-        log.debug("precompile: dropped a graph-break op record", exc_info=True)
-
-
-def _is_subclass_data_ptr_error_in_custom_op(
-    node: torch.fx.Node, cause: BaseException, args: Any, kwargs: Any
-) -> bool:
-    from torch._library.utils import parse_namespace
-    from torch._subclasses.fake_impls import _is_builtin_namespaces
-
-    target = node.target
-    if isinstance(target, torch._ops.OpOverloadPacket):
-        namespace = parse_namespace(target._qualified_op_name)[0]
-    elif isinstance(target, torch._ops.OpOverload):
-        namespace = target.namespace
-    else:
-        return False
-    return (
-        node.op == "call_function"
-        and namespace not in _is_builtin_namespaces
-        # Message from throwNullDataPtrError in c10/core/StorageImpl.cpp. The
-        # "(e.g." suffix excludes the "doesn't have storage" variant.
-        and str(cause).startswith("Cannot access data pointer of Tensor (e.g.")
-        and any(
-            is_traceable_wrapper_subclass(t) for t in pytree.tree_leaves((args, kwargs))
-        )
-    )
-
-
-@bytecode_tracing_timed("get_fake_value")
-def get_fake_value(
-    node: torch.fx.Node,
-    tx: InstructionTranslatorBase,
-    allow_non_graph_fake: bool = False,
-) -> Any:
-    """
-    Run the computation represented by `node` using fake tensors and return the result.
-
-    allow_non_graph_fake: whether to allow the return result to be:
-        1. non-fake or 2. fake that is not created by this instance of Dynamo.
-        If `True`, you must be prepared to deal with such return values, ideally
-        by further wrapping them as this graph's fakes.
-    """
-    from torch.utils._sympy.value_ranges import ValueRangeError
-
-    from . import graph_break_hints
-    from .exc import unimplemented, Unsupported, UserError, UserErrorType
-
-    op = node.op
-
-    # FX Node should always return the same fake value
-    if "example_value" in node.meta and is_fake(node.meta["example_value"]):
-        return node.meta["example_value"]
-
-    args, kwargs = get_fake_values_from_nodes(
-        tx, (node.args, node.kwargs), allow_non_graph_fake
-    )
-
-    if tx.output.track_nodes_for_deduplication:
-        flat_args_kwargs = get_fake_values_from_nodes(
-            tx, _get_flat_args(node, {}), allow_non_graph_fake
-        )
-        id_to_initial_version = {
-            id(arg): arg._version for arg in flat_args_kwargs if is_fake(arg)
-        }
-    else:
-        # pyrefly: ignore [implicit-any]
-        flat_args_kwargs = []
-        # pyrefly: ignore [implicit-any]
-        id_to_initial_version = {}
-
-    nnmodule = None
-    fake_mode = tx.fake_mode
-    if fake_mode is None:
-        raise AssertionError("fake_mode must not be None")
-    if op == "call_method" and len(args) > 0 and isinstance(args[0], torch.nn.Module):
-        # If the first argument is nn.Module, should copy to fake mode.
-        args = (deepcopy_to_fake_tensor(args[0], fake_mode),) + tuple(args[1:])
-
-    if op == "call_module":
-        nnmodule = tx.output.nn_modules[node.target]  # type: ignore[index]
-
-        if (
-            is_lazy_module(nnmodule)
-            and inspect.getattr_static(nnmodule, "_initialize_hook", None) is not None
-        ):
-            # In the case of a lazy module, we want to run
-            # the pre-hooks which initialize it.
-            # Afterwards, lazy module deletes its pre-hooks
-            # to avoid treating it as lazy on subsequent recompile.
-            nnmodule._infer_parameters(nnmodule, args)
-
-        # no matter it's lazy module or not, we should copy to fake mode.
-        nnmodule = deepcopy_to_fake_tensor(nnmodule, fake_mode)
-
-    if node.name in ["interpolate", "is_integer", "wrapped_gradient"] or any(
-        isinstance(a, complex) for a in args
-    ):
-        # We need to specialize symfloats for now. Eventually we should do a tensorify pass in dynamo.
-        args = tuple(
-            (
-                float(arg)
-                if isinstance(arg, torch.SymFloat) and arg.node.hint is not None
-                else arg
-            )
-            for arg in args
-        )
-
-    def record_op(failed_op: object = None) -> None:
-        # The op graph-breaks, then runs eagerly on its inputs' devices.
-        _record_graph_break_op(
-            tx,
-            lambda p: p.add_graph_break_op(
-                node.target, failed_op, _tensor_device_types((args, kwargs))
-            ),
-        )
-
-    try:
-        from torch._dynamo.eval_frame import _use_eager_on_nested_compile
-
-        with fake_mode, enable_python_dispatcher(), _use_eager_on_nested_compile():
-            ret_val = wrap_fake_exception(
-                lambda: run_node(tx.output, node, args, kwargs, nnmodule)
-            )
-    except Unsupported as e:
-        # run_node and wrap_fake_exception graph-break on these.
-        fake_failures = (NotImplementedError, UnsupportedFakeTensorException)
-        if isinstance(e.__cause__, fake_failures):
-            record_op()
-        raise
-    except RuntimeError as e:
-        cause: BaseException = e
-        if e.__cause__ is not None:
-            cause = e.__cause__
-
-        graph_break_causes = (
-            torch._subclasses.fake_tensor.DataDependentOutputException,
-            torch._subclasses.fake_tensor.DynamicOutputShapeException,
-            torch._subclasses.fake_tensor.UnsupportedOperatorException,
-        )
-        if isinstance(cause, graph_break_causes):
-            # These graph-break below; so do the TypeError and pending fake impl
-            # branches.
-            record_op(cause.func)
-        if isinstance(
-            cause, torch._subclasses.fake_tensor.DataDependentOutputException
-        ):
-            # capture_scalar_outputs only works for these ops right now
-            # see torch/_subclasses/fake_impls.py
-            if cause.func in (
-                torch.ops.aten.item.default,
-                torch.ops.aten._local_scalar_dense.default,
-            ):
-                # does this actually get triggered?
-                hints = [
-                    "Enable tracing of data-dependent output operators with "
-                    "`torch._dynamo.config.capture_scalar_outputs = True`",
-                ]
-            else:
-                hints = [
-                    "Consider wrapping the operator into a PyTorch-understood custom operator "
-                    "(see https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html)",
-                ]
-            unimplemented(
-                gb_type="Data dependent operator",
-                context=str(cause.func),
-                explanation=f"Operator `{cause.func}` has a non-Tensor output "
-                "whose value is dependent on the data of Tensor inputs.",
-                hints=hints,
-                from_exc=cause,
-            )
-        elif isinstance(
-            cause, torch._subclasses.fake_tensor.DynamicOutputShapeException
-        ):
-            if not torch._dynamo.config.capture_dynamic_output_shape_ops:
-                unimplemented(
-                    gb_type="Dynamic shape operator",
-                    context=str(cause.func),
-                    explanation=f"Operator `{cause.func}`'s output shape depends on input Tensor data.",
-                    hints=[
-                        "Enable tracing of dynamic shape operators with "
-                        "`torch._dynamo.config.capture_dynamic_output_shape_ops = True`",
-                    ],
-                    from_exc=cause,
-                )
-            else:
-                unimplemented(
-                    gb_type="Dynamic shape operator (no meta kernel)",
-                    context=str(cause.func),
-                    explanation=f"Operator `{cause.func}` does not have a meta kernel that supports dynamic output shapes",
-                    hints=[
-                        "Please report an issue to PyTorch",
-                    ],
-                    from_exc=cause,
-                )
-        elif isinstance(
-            cause, torch._subclasses.fake_tensor.UnsupportedOperatorException
-        ):
-            op = cause.func  # type: ignore[assignment]
-            import_suggestion = ""
-            if isinstance(op, torch._ops.OpOverload):
-                maybe_pystub = torch._C._dispatch_pystub(
-                    op._schema.name, op._schema.overload_name
-                )
-                if maybe_pystub is not None:
-                    module, ctx = maybe_pystub
-                    import_suggestion = (
-                        f"It's possible that the support was implemented in "
-                        f"module `{module}` and you may need to `import {module}`"
-                        f"({ctx}), otherwise "
-                    )
-            unimplemented(
-                gb_type="Operator does not support running with fake tensors",
-                context=f"unsupported operator: {cause.func}",
-                explanation="",
-                hints=[
-                    f"{import_suggestion}see "
-                    "https://docs.google.com/document/d/1GgvOe7C8_NVOMLOCwDaYV1mXXyHMXY7ExoewHqooxrs/edit#heading=h.64r4npvq0w0"
-                    " for how to fix",
-                ],
-                from_exc=cause,
-            )
-        elif isinstance(
-            cause, torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode
-        ):
-            raise UserError(
-                UserErrorType.CONSTRAINT_VIOLATION,
-                str(cause),
-                case_name="constrain_as_size_example",
-            ) from cause
-        elif isinstance(
-            cause, torch._subclasses.fake_tensor.FakeTensorDeviceMismatchError
-        ):
-            _wrap_graph_break_with_torch_runtime_err(
-                lambda: unimplemented(
-                    gb_type="Tensor device mismatch",
-                    context=f"{op} {node.target}",
-                    explanation=str(cause),
-                    hints=["Move inputs, parameters, and buffers to the same device."],
-                    from_exc=cause,
-                )
-            )
-            raise AssertionError("should not be reachable") from None
-        elif isinstance(cause, ValueRangeError):
-            raise UserError(UserErrorType.CONSTRAINT_VIOLATION, e.args[0]) from e
-        elif isinstance(cause, TypeError) and "argument" in str(cause):
-            record_op()
-            unimplemented(
-                gb_type="TypeError when making fake tensor call",
-                context=f"TypeError {node.target}: {cause}",
-                explanation="",
-                hints=[*graph_break_hints.USER_ERROR],
-                from_exc=cause,
-            )
-        elif "no fake impl registered" in str(cause) and _custom_op_fake_impl_pending(
-            tx, node.target
-        ):
-            # A custom op was defined and register_fake'd inside the compiled
-            # function, then called. Under nested graph breaks Dynamo traces
-            # into the inlined op definition, so register_fake's mutation of
-            # _abstract_fn is recorded as a pending side effect rather than run
-            # eagerly; it is not yet applied to the real op when the op is called
-            # here, so its fake kernel raises "no fake impl registered". (Without
-            # nested graph breaks the definition graph-breaks and the op is fully
-            # registered before the call, so this path is not hit.) Graph break:
-            # the definition (and register_fake) run eagerly and the op call
-            # itself falls back to eager -- it is not captured into the resumed
-            # graph. Unlike the generic RuntimeError below this is recoverable,
-            # so do NOT wrap it as a hard TorchRuntimeError.
-            # NB: gated on a pending _abstract_fn mutation so a genuinely
-            # unregistered op still hard-errors below with actionable guidance.
-            record_op()
-            unimplemented(
-                gb_type="Custom op missing fake impl during tracing",
-                context=f"{node.target}",
-                explanation="A custom operator was defined and register_fake'd "
-                "inside the compiled function, then called before the "
-                "register_fake side effect was applied.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-                from_exc=cause,
-            )
-        elif _is_subclass_data_ptr_error_in_custom_op(node, cause, args, kwargs):
-            # Stay a hard error: the data pointer may have been read by the
-            # op's own fake impl, which an eager fallback would hide.
-            _wrap_graph_break_with_torch_runtime_err(
-                lambda: unimplemented(
-                    gb_type="Custom op accessed a data pointer with a Tensor subclass input",
-                    context=f"{node.target}",
-                    explanation="A custom op accessed a data pointer while one of its inputs is a Tensor subclass wrapping FakeTensors. "
-                    "Either the subclass's `__torch_dispatch__` passed the op through, so the op's own implementation ran on fake data "
-                    "instead of its registered fake implementation, or the fake implementation itself accessed a data pointer. "
-                    "Tensor subclasses are desugared into plain tensors only in the compiled graph, not while Dynamo traces the op.",
-                    hints=[
-                        "Register a rule for this op and subclass with `torch.library.register_torch_dispatch` that unwraps the subclass, so the fake implementation runs. The rule also runs in eager mode. Rewrap outputs if needed.",
-                        "Alternatively, make the subclass's `__torch_dispatch__` unwrap its inputs for this op.",
-                        "If the fake implementation accesses a data pointer, remove that access: fake implementations must not read data.",
-                    ],
-                    from_exc=cause,
-                )
-            )
-            raise AssertionError("should not be reachable") from None
-        msg = get_concrete_sizes_from_symints(str(e), fake_mode)
-        from .exc import (
-            FakeTensorObservedException,
-            ObservedException,
-            raise_observed_exception,
-        )
-
-        if not node.users:
-            tx.output.graph.erase_node(node)
-        try:
-            raise_observed_exception(RuntimeError, tx, args=[msg])
-        except ObservedException as e:
-            raise FakeTensorObservedException(msg, real_stack=e.real_stack) from None
-
-    if not allow_non_graph_fake:
-        _ = pytree.tree_map_only(
-            torch.Tensor,
-            functools.partial(ensure_graph_fake, tx=tx),
-            ret_val,  # type: ignore[unbound-name]
-        )
-
-    if tx.output.track_nodes_for_deduplication:
-        tx.output.region_tracker.track_node_mutations(
-            node,
-            flat_args_kwargs,
-            id_to_initial_version,
-        )
-
-    return ret_val
-
-
-_current_node = threading.local()
-
-
-def get_current_node() -> torch.fx.Node | None:
-    return getattr(_current_node, "value", None)
-
-
-@contextmanager
-def set_current_node(node: torch.fx.Node) -> Generator[None, None, None]:
-    old = get_current_node()
-    _current_node.value = node
-    try:
-        yield
-    finally:
-        _current_node.value = old
-
-
-def run_node(
-    tracer: Any, node: torch.fx.Node, args: Any, kwargs: Any, nnmodule: Any
-) -> Any:
-    """
-    Runs a given node, with the given args and kwargs.
-
-    Behavior is dictated by a node's op.
-
-    run_node is useful for extracting real values out of nodes.
-    See get_real_value for more info on common usage.
-
-    Note: The tracer arg is only used for 'get_attr' ops
-    Note: The nnmodule arg is only used for 'call_module' ops
-
-    Nodes that are not call_function, call_method, call_module, or get_attr will
-    raise an AssertionError.
-    """
-    op = node.op
-
-    with set_current_node(node):
-
-        def make_error_message(e: object) -> str:
-            return (
-                f"Dynamo failed to run FX node with fake tensors: {op} {node.target}(*{args}, **{kwargs}): got "
-                + repr(e)
-            )
-
-        from .exc import Unsupported
-
-        try:
-            if op == "call_function":
-                return node.target(*args, **kwargs)  # type: ignore[operator]
-            elif op == "call_method":
-                if not hasattr(args[0], node.target):  # type: ignore[arg-type]
-                    from . import graph_break_hints
-                    from .exc import unimplemented
-
-                    unimplemented(
-                        gb_type="Missing attribute when running call_method node",
-                        context="",
-                        explanation=make_error_message("attribute not defined"),
-                        hints=[*graph_break_hints.USER_ERROR],
-                    )
-                return getattr(args[0], node.target)(*args[1:], **kwargs)  # type: ignore[arg-type]
-            elif op == "call_module":
-                if nnmodule is None:
-                    raise AssertionError("nnmodule must not be None for call_module op")
-                return nnmodule(*args, **kwargs)
-            elif op == "get_attr":
-                return tracer.output_graph.get_submodule(node.target)
-            elif op == "placeholder":
-                if "example_value" not in node.meta:
-                    raise AssertionError(
-                        "Expected 'example_value' in node.meta for placeholder op"
-                    )
-                return node.meta["example_value"]
-
-        except (NotImplementedError, UnsupportedFakeTensorException) as e:
-            # NB: mimic how wrap_fake_exception does it
-            from . import graph_break_hints
-            from .exc import unimplemented
-
-            hints = [*graph_break_hints.USER_ERROR]
-            if isinstance(e, NotImplementedError):
-                hints += [
-                    "If the op is a custom op, did you implement a fake tensor implementation? "
-                    "(e.g. with `@my_custom_op.register_fake`)",
-                    "If the op is a PyTorch op, please file an issue to PyTorch.",
-                ]
-
-            unimplemented(
-                gb_type="NotImplementedError/UnsupportedFakeTensorException when running FX node",
-                context="",
-                explanation=make_error_message(e),
-                hints=hints,
-                from_exc=e,
-            )
-        except Unsupported:
-            raise
-        except IndexError:
-            # Re-raise IndexError from tensor dim validation (e.g. canonicalize_dim,
-            # maybe_wrap_dim) so it reaches the user as IndexError, not RuntimeError.
-            # This is intentionally broad: an internal Dynamo indexing bug would also
-            # propagate this way, but such bugs are rare and the traceback is preserved.
-            raise
-        except Exception as e:
-            raise RuntimeError(make_error_message(e)).with_traceback(
-                e.__traceback__
-            ) from e
-
-    raise AssertionError(op)
-
-
-def get_real_value(node: torch.fx.Node, tracer: Any) -> Any:
-    """
-    Run the actual computation represented by `node` and return the result.
-    This will execute any dependent nodes in the graph as well.
-    """
-    from . import graph_break_hints
-    from .exc import unimplemented
-
-    cache = tracer.real_value_cache
-    if node in cache:
-        return cache[node]
-
-    op = node.op
-    args, kwargs = torch.fx.node.map_arg(  # type: ignore[misc]
-        (node.args, node.kwargs),
-        lambda n: get_real_value(n, tracer),
-    )
-
-    if op == "placeholder" and "grapharg" in node.meta:
-        return node.meta["grapharg"].example
-
-    if op == "call_module":
-        nn_module = tracer.output_graph.nn_modules[node.target]
-        if not is_lazy_module(nn_module):
-            nn_module = copy.deepcopy(nn_module)
-        else:
-            # In the case of a lazy module, we want to run
-            # the pre-hooks which initialize it
-            nn_module(*args, **kwargs)
-    else:
-        nn_module = None
-
-    try:
-        real_value = run_node(tracer, node, args, kwargs, nn_module)
-        cache[node] = real_value
-    except RuntimeError as e:
-        exn = e  # to make typing happy for the lambda
-        _wrap_graph_break_with_torch_runtime_err(
-            lambda: unimplemented(
-                gb_type="RuntimeError when trying to get real value from fx.Node",
-                context="",
-                explanation="",
-                hints=[*graph_break_hints.USER_ERROR],
-                from_exc=exn,
-            )
-        )
-        raise AssertionError("should not be reachable") from None
-    return real_value
 
 
 def assert_no_fake_params_or_buffers(gm: torch.nn.Module) -> None:
@@ -4494,60 +3722,6 @@ def import_submodule(mod: types.ModuleType) -> None:
     for filename in sorted(os.listdir(os.path.dirname(cast(str, mod.__file__)))):
         if filename.endswith(".py") and filename[0] != "_":
             importlib.import_module(f"{mod.__name__}.{filename[:-3]}")
-
-
-def object_has_getattribute(value: object) -> bool:
-    return class_has_getattribute(type(value))
-
-
-def object_get_dict(obj: Any) -> dict[str, Any]:
-    try:
-        return object.__getattribute__(obj, "__dict__")
-    except AttributeError:
-        if not isinstance(obj, threading.local):
-            raise
-        # threading.local stores attributes in a per-thread C-backed dict that
-        # object.__getattribute__ cannot see. CPython passes that dict directly
-        # to _PyObject_GenericSetAttrWithDict:
-        # https://github.com/python/cpython/blob/v3.13.0/Modules/_threadmodule.c#L1707-L1730
-        return threading.local.__getattribute__(obj, "__dict__")
-
-
-def object_setattr_ignore_descriptor(obj: Any, name: str, value: Any) -> None:
-    # Mirror the instance-dict update path in _PyObject_GenericSetAttrWithDict:
-    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
-    object_get_dict(obj)[name] = value
-
-
-def object_delattr_ignore_descriptor(obj: Any, name: str) -> None:
-    # Same path as object_setattr_ignore_descriptor with a NULL value.
-    # https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1679-L1741
-    del object_get_dict(obj)[name]
-
-
-def class_has_getattribute(cls: type) -> bool:
-    try:
-        if isinstance(
-            inspect.getattr_static(cls, "__getattribute__"),
-            types.FunctionType,
-        ):
-            return True
-    except AttributeError:
-        pass
-    return False
-
-
-def get_custom_getattr(
-    value: Any, ignore_nn_module_getattr: bool = False
-) -> Any | None:
-    try:
-        getattr_fn = inspect.getattr_static(type(value), "__getattr__")
-    except AttributeError:
-        getattr_fn = None
-    if ignore_nn_module_getattr and getattr_fn is torch.nn.Module.__getattr__:
-        # ignore this case of getattr
-        getattr_fn = None
-    return getattr_fn
 
 
 class TensorStaticReason(enum.Enum):
@@ -4638,7 +3812,6 @@ state_dict_hook_names = [
     "_load_state_dict_pre_hooks",
     "_load_state_dict_post_hooks",
 ]
-all_hook_names = forward_hook_names + backward_hook_names + state_dict_hook_names
 
 
 def nn_module_has_global_hooks() -> bool:
@@ -4977,197 +4150,6 @@ def get_static_address_type(t: Any) -> StaticInputType | None:
     return None
 
 
-def is_rng_state_getter_or_setter(value: object) -> bool:
-    getters = (
-        # The following two functions are not identical, so don't remove anyone!
-        torch._C.Generator.get_state,
-        torch.default_generator.get_state,
-        torch.get_rng_state,
-        torch.cuda.get_rng_state,
-    )
-    setters = (
-        torch._C.Generator.set_state,
-        torch.default_generator.set_state,
-        torch.set_rng_state,
-        torch.cuda.set_rng_state,
-    )
-    return value in (*setters, *getters)
-
-
-def is_tensor_base_attr_getter(value: object) -> bool:
-    return (
-        isinstance(value, types.MethodWrapperType)
-        and value.__name__ == "__get__"
-        and hasattr(value.__self__, "__objclass__")
-        and value.__self__.__objclass__ is torch._C._TensorBase  # type: ignore[attr-defined]
-    )
-
-
-def is_tensor_getset_descriptor(name: str) -> bool:
-    try:
-        attr = inspect.getattr_static(torch.Tensor, name)
-        return type(attr) is types.GetSetDescriptorType
-    except AttributeError:
-        return False
-
-
-def get_type_name_no_user_code(cls: type) -> str:
-    return type.__dict__["__name__"].__get__(cls, type(cls))
-
-
-def get_type_dict_no_user_code(cls: type) -> Mapping[str, object]:
-    return type.__dict__["__dict__"].__get__(cls, type(cls))
-
-
-def get_type_mro_no_user_code(cls: type) -> tuple[type, ...]:
-    return type.__dict__["__mro__"].__get__(cls, type(cls))
-
-
-def get_display_name_no_user_code(value: object) -> str:
-    """Return a concise display name without invoking user code."""
-    if isinstance(value, types.ModuleType):
-        return get_module_name_no_user_code(value)
-    if isinstance(value, enum.Enum):
-        return get_enum_name_no_user_code(value)
-    if type(value) in (
-        types.FunctionType,
-        types.BuiltinFunctionType,
-        types.MethodType,
-        types.MethodDescriptorType,
-        types.WrapperDescriptorType,
-        types.ClassMethodDescriptorType,
-        types.MethodWrapperType,
-    ):
-        return get_callable_name_no_user_code(value)
-    if isinstance(value, type):
-        return get_type_name_no_user_code(value)
-    return get_type_name_no_user_code(type(value))
-
-
-def get_module_name_no_user_code(module: types.ModuleType) -> str:
-    """Return a module display name without invoking module hooks."""
-    name = module.__dict__.get("__name__")
-    return name if type(name) is str else get_type_name_no_user_code(type(module))
-
-
-def get_enum_name_no_user_code(value: enum.Enum) -> str:
-    """Return an enum display name without invoking enum hooks."""
-    name = inspect.getattr_static(value, "_name_", None)
-    type_name = get_type_name_no_user_code(type(value))
-    return f"{type_name}.{name}" if type(name) is str else type_name
-
-
-def get_callable_name_no_user_code(value: object) -> str:
-    """Return a callable display name without invoking user code."""
-    if isinstance(value, (types.FunctionType, types.BuiltinFunctionType)):
-        name = getattr(value, "__qualname__", None)
-        module = getattr(value, "__module__", None)
-        if type(name) is str and type(module) is str:
-            return f"{module}.{name}" if module != "builtins" else name
-        return get_type_name_no_user_code(type(value))
-    if isinstance(value, types.MethodType):
-        return (
-            f"{get_callable_name_no_user_code(value.__func__)} "
-            f"bound to {get_display_name_no_user_code(value.__self__)}"
-        )
-    if isinstance(
-        value,
-        (
-            types.MethodDescriptorType,
-            types.WrapperDescriptorType,
-            types.ClassMethodDescriptorType,
-        ),
-    ):
-        name = getattr(value, "__name__", None)
-        owner = getattr(value, "__objclass__", None)
-        if type(name) is str and owner is not None:
-            return f"{get_display_name_no_user_code(owner)}.{name}"
-        return get_type_name_no_user_code(type(value))
-    if isinstance(value, types.MethodWrapperType):
-        name = getattr(value, "__name__", None)
-        receiver = getattr(value, "__self__", None)
-        if type(name) is str and receiver is not None:
-            return f"{get_display_name_no_user_code(receiver)}.{name}"
-        return get_type_name_no_user_code(type(value))
-    return get_type_name_no_user_code(type(value))
-
-
-def iter_mro_static_dicts(cls: type) -> Iterator[tuple[type, Mapping[str, object]]]:
-    """Yield MRO classes and dictionaries without invoking metaclass hooks."""
-    for base in get_type_mro_no_user_code(cls):
-        yield base, get_type_dict_no_user_code(base)
-
-
-def iter_mro_static_attrs(cls: type, name: str) -> Iterator[object]:
-    """Yield MRO definitions without invoking custom metaclass hooks."""
-    for _, namespace in iter_mro_static_dicts(cls):
-        if name in namespace:
-            yield namespace[name]
-
-
-def has_custom_metaclass_accessor(klass: type, name: str) -> bool:
-    """Whether class metadata has a non-wrapper getter or a replaced descriptor."""
-    metacls = type(klass)
-    if metacls is type:
-        return False
-    getattribute = next(iter_mro_static_attrs(metacls, "__getattribute__"), None)
-    return (
-        type(getattribute) is not types.WrapperDescriptorType
-        or next(iter_mro_static_attrs(metacls, name), None) is not type.__dict__[name]
-    )
-
-
-def find_bound_builtin_method_descriptor(value: object) -> object | None:
-    if not isinstance(value, types.BuiltinMethodType):
-        return None
-
-    receiver = value.__self__
-    receiver_is_type = issubclass(type(receiver), type)
-    owner = cast(type, receiver if receiver_is_type else type(receiver))
-    for descriptor in iter_mro_static_attrs(owner, value.__name__):
-        if type(descriptor) not in (
-            types.BuiltinFunctionType,
-            types.ClassMethodDescriptorType,
-            types.MethodDescriptorType,
-        ):
-            continue
-        descriptor_get = getattr(descriptor, "__get__", None)
-        if descriptor_get is None:
-            if descriptor is value:
-                return descriptor
-            continue
-        try:
-            rebound = (
-                descriptor_get(None, receiver)
-                if receiver_is_type
-                else descriptor_get(receiver, owner)
-            )
-        except (AttributeError, TypeError):
-            continue
-        if rebound == value:
-            return descriptor
-    return None
-
-
-def is_torch_class(cls: type) -> bool:
-    """Check if cls is defined in torch or a torch submodule.
-
-    Torch-internal C-level descriptors (e.g. torch.Tensor.unsqueeze_) need
-    to go through VariableTracker.build / trace_rules so they get the right
-    VT (TorchInGraphFunctionVariable), which has guards like
-    inplace-view-on-input-tensor detection. This helper identifies classes
-    whose descriptors should take that path instead of descriptor VTs.
-    """
-    module = type.__dict__["__module__"].__get__(cls, type(cls))
-    return type(module) is str and (
-        module == "torch" or str.startswith(module, "torch.")
-    )
-
-
-def is_torch_function_object(value: object) -> bool:
-    return hasattr(value, "__torch_function__")
-
-
 def has_torch_function(vt: VariableTracker) -> bool:
     # This emulates
     # https://github.com/pytorch/pytorch/blob/8d81806211bc3c0ee6c2ef235017bacf1d775a85/torch/csrc/utils/disable_torch_function.cpp#L315-L323
@@ -5210,21 +4192,6 @@ def to_fake_tensor(
 
     return fake_mode.from_tensor(
         t, static_shapes=False, symbolic_context=symbolic_context, source=source
-    )
-
-
-# NB: this works for both classes and instances
-def is_frozen_dataclass(value: object) -> bool:
-    # value may be either a dataclass instance or a dataclass type; both are
-    # accepted by getattr_static, so the class_has_getattribute call is safe
-    # even though it is annotated to take a type.
-    return bool(
-        not object_has_getattribute(value)
-        and not class_has_getattribute(value)  # type: ignore[arg-type]
-        and is_dataclass(value)
-        and hasattr(value, "__dataclass_params__")
-        and hasattr(value.__dataclass_params__, "frozen")
-        and value.__dataclass_params__.frozen
     )
 
 
@@ -5385,12 +4352,6 @@ def warn_once(msg: str, stacklevel: int = 1) -> None:
     warnings.warn(msg, stacklevel=stacklevel + 1)
 
 
-def strip_color_from_string(text: str) -> str:
-    # This regular expression matches ANSI escape codes
-    ansi_escape = re.compile(r"\x1B[@-_][0-?]*[ -/]*[@-~]")
-    return ansi_escape.sub("", text)
-
-
 @contextlib.contextmanager
 def _disable_saved_tensors_hooks_during_tracing() -> Generator[None, None, None]:
     # See NOTE: [Deferring tensor pack/unpack hooks until runtime]
@@ -5467,15 +4428,6 @@ def verify_guard_fn_signature(value: Any) -> None:
         raise InternalTorchDynamoError(
             "Tensor subclass method __metadata_guard__ must be a classmethod"
         )
-
-
-def does_not_override_dict_iter_methods(user_cls: Any) -> bool:
-    return (
-        user_cls.items in (dict.items, OrderedDict.items)
-        and user_cls.values in (dict.values, OrderedDict.values)
-        and user_cls.keys in (dict.keys, OrderedDict.keys)
-        and user_cls.__iter__ in (dict.__iter__, OrderedDict.__iter__)
-    )
 
 
 # Helper functions below are to prevent TorchDynamo to prevent tracing of
@@ -5792,3 +4744,68 @@ def _make_inlined(
             )
 
     return inline_call
+
+
+# The modules below import from this one, so they come last.
+from ._fake_value import (
+    _current_node,
+    _custom_op_fake_impl_pending,
+    _is_subclass_data_ptr_error_in_custom_op,
+    _record_graph_break_op,
+    _records_graph_break_ops,
+    _tensor_device_types,
+    _wrap_graph_break_with_torch_runtime_err,
+    ensure_graph_fake,
+    extract_fake_example_value,
+    get_concrete_sizes_from_symints,
+    get_current_node,
+    get_fake_value,
+    get_fake_values_from_nodes,
+    get_real_value,
+    run_node,
+    set_current_node,
+)
+
+
+# Not used in this file, but imported from it elsewhere.
+_REEXPORTS = (
+    _FuncTypes,
+    is_function_or_wrapper,
+    is_wrapper_or_member_descriptor,
+    object_has_getattribute,
+    object_get_dict,
+    object_setattr_ignore_descriptor,
+    object_delattr_ignore_descriptor,
+    class_has_getattribute,
+    get_custom_getattr,
+    is_tensor_base_attr_getter,
+    get_type_name_no_user_code,
+    get_type_dict_no_user_code,
+    get_type_mro_no_user_code,
+    get_display_name_no_user_code,
+    get_module_name_no_user_code,
+    get_enum_name_no_user_code,
+    get_callable_name_no_user_code,
+    iter_mro_static_dicts,
+    iter_mro_static_attrs,
+    has_custom_metaclass_accessor,
+    find_bound_builtin_method_descriptor,
+    is_torch_class,
+    is_frozen_dataclass,
+    _current_node,
+    _custom_op_fake_impl_pending,
+    _is_subclass_data_ptr_error_in_custom_op,
+    _record_graph_break_op,
+    _records_graph_break_ops,
+    _tensor_device_types,
+    _wrap_graph_break_with_torch_runtime_err,
+    ensure_graph_fake,
+    extract_fake_example_value,
+    get_concrete_sizes_from_symints,
+    get_current_node,
+    get_fake_value,
+    get_fake_values_from_nodes,
+    get_real_value,
+    run_node,
+    set_current_node,
+)

@@ -25,11 +25,10 @@ from ...utils import can_use_tma, use_flex_tdm_descriptor
 from .common import (
     _flex_kernel_options_example,
     _flex_kernel_tuning_options,
+    block_mask_input_gen_fns,
     can_skip_boundary_checks,
     configs_within_example_budget,
     contiguous_last_dim,
-    create_indices_fake,
-    create_num_blocks_fake_generator,
     freeze_irnodes,
     get_fwd_subgraph_outputs,
     get_gqa_shared_heads,
@@ -287,11 +286,10 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
             full_kv_indices,
         ]
     )
-    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
-    kv_indices = contiguous_last_dim(kv_indices)
-    if has_full_blocks:
-        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
-        full_kv_indices = contiguous_last_dim(full_kv_indices)
+    kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices = (
+        contiguous_last_dim(x)
+        for x in (kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices)
+    )
     score_mod_other_buffers = maybe_realize(score_mod_other_buffers)
     mask_mod_other_buffers = maybe_realize(mask_mod_other_buffers)
 
@@ -521,12 +519,7 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
             SPARSE_KV_BLOCK_SIZE,
         )
 
-    input_gen_fns = {
-        5: create_num_blocks_fake_generator(kv_indices),
-        6: create_indices_fake,
-        7: create_num_blocks_fake_generator(full_kv_indices),
-        8: create_indices_fake,
-    }
+    input_gen_fns = block_mask_input_gen_fns(5, [kv_indices, full_kv_indices])
 
     buf_ACC, _ = autotune_select_algorithm(
         "flex_decoding",
