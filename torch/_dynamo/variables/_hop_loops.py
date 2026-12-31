@@ -472,7 +472,61 @@ class MapHigherOrderVariable(TorchHigherOrderOperatorVariable):
         self.supports_input_mutation = not torch.is_grad_enabled()
 
         args, kwargs = LazyVariableTracker.realize_all((args, kwargs))
+        unpacked_xs, unpacked_args = self._unpack_args(tx, args, kwargs)
+        (body_r, body_spec), body_graph, body_lifted_freevars = self._speculate_body(
+            tx, args[0], unpacked_xs, unpacked_args
+        )
 
+        body_mutated_inputs = set(
+            getattr(body_graph, "_dynamo_mutated_input_indices", ())
+        )
+
+        # Check all outputs of map are tensors.
+        # For map, outputting None is OK, thus ignore None values in the check
+        body_r_vars = unpack_iterable(tx, body_r)
+        none_mask = [x.is_constant_none() for x in body_r_vars]
+        _check_all_tensorvariable(
+            [br for bm, br in zip(none_mask, body_r_vars) if not bm]
+        )
+
+        self._check_mutations(body_mutated_inputs, len(unpacked_xs), len(unpacked_args))
+
+        # No storage round-trip needed: aliasing graph-breaks upstream, so the
+        # mutated subgraph placeholder indices are already the parent xs indices.
+        mutated_arg_indices = ",".join(str(i) for i in sorted(body_mutated_inputs))
+
+        body_nn_modules = dict(tx.output.nn_modules)
+
+        body_name = tx.output.install_subgraph(
+            "map_body",
+            torch.fx.GraphModule(body_nn_modules, body_graph),
+        )
+
+        body_node = make_attr(tx, body_name)
+
+        p_args = (
+            body_node,
+            [xs.as_proxy() for xs in unpacked_xs],
+            [arg.as_proxy() for arg in unpacked_args]
+            + list(body_lifted_freevars.keys()),
+        )
+        return _call_function_and_unflatten_output(
+            tx,
+            torch.ops.higher_order.map_impl,
+            p_args,
+            {"mutated_arg_indices": mutated_arg_indices} if mutated_arg_indices else {},
+            None,
+            body_spec,
+            body_r,
+        )
+
+    @staticmethod
+    def _unpack_args(
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> tuple[list[VariableTracker], list[VariableTracker]]:
+        """Check the arguments (f, xs, args) and return the leaves of xs and args."""
         if len(kwargs) > 0:
             unimplemented(
                 gb_type="torch.map: kwargs not supported",
@@ -508,7 +562,15 @@ class MapHigherOrderVariable(TorchHigherOrderOperatorVariable):
                     *graph_break_hints.USER_ERROR,
                 ],
             )
+        return unpacked_xs, unpacked_args
 
+    def _speculate_body(
+        self,
+        tx: "InstructionTranslatorBase",
+        map_fn: VariableTracker,
+        unpacked_xs: list[VariableTracker],
+        unpacked_args: list[VariableTracker],
+    ) -> tuple[tuple[VariableTracker, OutputSpec], torch.fx.Graph, dict[Proxy, Proxy]]:
         # To get the example output from map() we will need to provide at least one sample to
         # the loop body. In our case we will always use xs[0], and our map() won't support zero
         # sized tensor during tracing.
@@ -526,13 +588,9 @@ class MapHigherOrderVariable(TorchHigherOrderOperatorVariable):
             raise AssertionError("_HOP_NAME must be set")
 
         # TODO: Support kwargs
-        (
-            (body_r, body_spec),
-            body_graph,
-            body_lifted_freevars,
-        ) = speculate_subgraph(
+        return speculate_subgraph(
             tx,
-            args[0],
+            map_fn,
             [
                 *sliced_xs,
                 *unpacked_args,
@@ -548,25 +606,12 @@ class MapHigherOrderVariable(TorchHigherOrderOperatorVariable):
             supports_aliasing=self.supports_aliasing,
         )
 
-        body_mutated_inputs = set(
-            getattr(body_graph, "_dynamo_mutated_input_indices", ())
-        )
-
-        # Check all outputs of map are tensors.
-        # For map, outputting None is OK, thus ignore None values in the check
-        body_r_vars = unpack_iterable(tx, body_r)
-        none_mask = [x.is_constant_none() for x in body_r_vars]
-        _check_all_tensorvariable(
-            [br for bm, br in zip(none_mask, body_r_vars) if not bm]
-        )
-
+    @staticmethod
+    def _check_mutations(body_mutated_inputs: set[int], n_xs: int, n_pos: int) -> None:
         # Mutation handling: map allows in-place writes only to xs
         # (each iteration sees a storage-disjoint slice). Mutations of
         # pos_args or captured freevars are unsafe (see MapImpl.gen_schema
         # for the contract). Placeholder order is [xs, pos_args, freevars].
-        n_xs = len(unpacked_xs)
-        n_pos = len(unpacked_args)
-
         pos_args_mutated = sorted(
             i - n_xs for i in body_mutated_inputs if n_xs <= i < n_xs + n_pos
         )
@@ -610,35 +655,6 @@ class MapHigherOrderVariable(TorchHigherOrderOperatorVariable):
                     *graph_break_hints.USER_ERROR,
                 ],
             )
-
-        # No storage round-trip needed: aliasing graph-breaks upstream, so the
-        # mutated subgraph placeholder indices are already the parent xs indices.
-        mutated_arg_indices = ",".join(str(i) for i in sorted(body_mutated_inputs))
-
-        body_nn_modules = dict(tx.output.nn_modules)
-
-        body_name = tx.output.install_subgraph(
-            "map_body",
-            torch.fx.GraphModule(body_nn_modules, body_graph),
-        )
-
-        body_node = make_attr(tx, body_name)
-
-        p_args = (
-            body_node,
-            [xs.as_proxy() for xs in unpacked_xs],
-            [arg.as_proxy() for arg in unpacked_args]
-            + list(body_lifted_freevars.keys()),
-        )
-        return _call_function_and_unflatten_output(
-            tx,
-            torch.ops.higher_order.map_impl,
-            p_args,
-            {"mutated_arg_indices": mutated_arg_indices} if mutated_arg_indices else {},
-            None,
-            body_spec,
-            body_r,
-        )
 
 
 class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
