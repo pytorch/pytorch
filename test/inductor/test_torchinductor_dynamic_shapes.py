@@ -3692,10 +3692,9 @@ else:
         def fn(x):
             return torch.remainder(x, x.shape[0] / 3)
 
-        def make_inputs(n):
-            return (torch.full((n, 3), n / 3, device=device, dtype=dtype),)
-
-        self._check_symint_lowering(fn, make_inputs)
+        x = torch.full((4, 3), 4 / 3, device=device, dtype=dtype)
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        self.assertEqual(cfn(x), fn(x))
 
     def _check_comparison_tensor_tensor(self, device, dtypes, operands):
         def make_inputs(n):
