@@ -2460,6 +2460,11 @@ This operation supports 2-D :attr:`weight` with :ref:`sparse layout<sparse-docs>
 
 This operator supports :ref:`TensorFloat32<tf32_on_ampere>`.
 
+Args:
+    input (Tensor): input tensor.
+    weight (Tensor): linear transformation weight.
+    bias (Tensor, optional): additive bias. Default: ``None``.
+
 Shape:
 
     - Input: :math:`(*, in\_features)` where `*` means any number of
@@ -2478,6 +2483,12 @@ bilinear(input1, input2, weight, bias=None) -> Tensor
 
 Applies a bilinear transformation to the incoming data:
 :math:`y = x_1^T A x_2 + b`
+
+Args:
+    input1 (Tensor): first input tensor.
+    input2 (Tensor): second input tensor.
+    weight (Tensor): bilinear transformation weight.
+    bias (Tensor, optional): additive bias. Default: ``None``.
 
 Shape:
 
