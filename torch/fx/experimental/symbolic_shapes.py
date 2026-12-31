@@ -1333,48 +1333,9 @@ def _free_unbacked_symbols_with_path(
         simplify=simplify,
     )
 
-    def expr(s: SymInt | SymFloat | SymBool) -> sympy.Expr:
-        if simplify:
-            return s.node.expr
-        # (When called from compute_unbacked_bindings)
-        # NB: Intentionally access _expr, not expr, do not want
-        # simplification!
-        return s.node._expr
-
     if pending is None:
         pending = set()
     r = {}
-
-    def match_tensor(a: torch.Tensor, real_tensor: torch.Tensor | None = None) -> None:
-        r.update(
-            go(
-                a.size(),
-                path + (CallMethodKey("size"),),
-                real=real_tensor.size() if real_tensor is not None else None,
-            )
-        )
-        if a.layout not in [
-            torch.sparse_csr,
-            torch.sparse_csc,
-            torch.sparse_bsr,
-            torch.sparse_bsc,
-        ]:
-            r.update(
-                go(
-                    a.stride(),
-                    path + (CallMethodKey("stride"),),
-                    real=real_tensor.stride() if real_tensor is not None else None,
-                )
-            )
-        r.update(
-            go(
-                a.storage_offset(),
-                path + (CallMethodKey("storage_offset"),),
-                real=(
-                    real_tensor.storage_offset() if real_tensor is not None else None
-                ),
-            )
-        )
 
     if isinstance(a, (tuple, list)):
         # NB: real is apparently not always a tuple/list here
@@ -1398,7 +1359,11 @@ def _free_unbacked_symbols_with_path(
         if torch.distributed.is_available() and isinstance(
             a, torch.distributed.tensor.DTensor
         ):
-            match_tensor(a)
+            r.update(
+                _tensor_unbacked_symbols_with_path(
+                    a, path, None, shape_env, pending, simplify
+                )
+            )
     elif isinstance(a, torch.Tensor) and (
         is_batchedtensor(a) or is_gradtrackingtensor(a)
     ):
@@ -1413,10 +1378,91 @@ def _free_unbacked_symbols_with_path(
 
         if not is_fake_tensor(a):
             raise AssertionError(f"Expected FakeTensor, got {type(a)}")
-        match_tensor(a, maybe_get_real_tensor(a))
-    elif (
+        r.update(
+            _tensor_unbacked_symbols_with_path(
+                a, path, maybe_get_real_tensor(a), shape_env, pending, simplify
+            )
+        )
+    else:
+        r = _bind_unbacked_symbol_of_sym_value(
+            a, path, real, shape_env, pending, simplify
+        )
+
+    return r
+
+
+def _tensor_unbacked_symbols_with_path(
+    a: torch.Tensor,
+    path: pytree.KeyPath,
+    real_tensor: torch.Tensor | None,
+    shape_env: ShapeEnv | None,
+    pending: set[sympy.Symbol],
+    simplify: bool,
+) -> dict[sympy.Symbol, pytree.KeyPath]:
+    """_free_unbacked_symbols_with_path for the size, stride and storage offset of a tensor"""
+    go = functools.partial(
+        _free_unbacked_symbols_with_path,
+        shape_env=shape_env,
+        pending=pending,
+        simplify=simplify,
+    )
+    r: dict[sympy.Symbol, pytree.KeyPath] = {}
+    r.update(
+        go(
+            a.size(),
+            path + (CallMethodKey("size"),),
+            real=real_tensor.size() if real_tensor is not None else None,
+        )
+    )
+    if a.layout not in [
+        torch.sparse_csr,
+        torch.sparse_csc,
+        torch.sparse_bsr,
+        torch.sparse_bsc,
+    ]:
+        r.update(
+            go(
+                a.stride(),
+                path + (CallMethodKey("stride"),),
+                real=real_tensor.stride() if real_tensor is not None else None,
+            )
+        )
+    r.update(
+        go(
+            a.storage_offset(),
+            path + (CallMethodKey("storage_offset"),),
+            real=(real_tensor.storage_offset() if real_tensor is not None else None),
+        )
+    )
+    return r
+
+
+def _sym_value_expr(s: SymInt | SymFloat | SymBool, simplify: bool) -> sympy.Expr:
+    if simplify:
+        return s.node.expr
+    # (When called from compute_unbacked_bindings)
+    # NB: Intentionally access _expr, not expr, do not want
+    # simplification!
+    return s.node._expr
+
+
+def _bind_unbacked_symbol_of_sym_value(
+    a: object,
+    path: pytree.KeyPath,
+    real: object | None,
+    shape_env: ShapeEnv | None,
+    pending: set[sympy.Symbol],
+    simplify: bool,
+) -> dict[sympy.Symbol, pytree.KeyPath]:
+    """
+    _free_unbacked_symbols_with_path for a value that is not a container or a
+    tensor: binds the pending unbacked symbol that a SymInt, SymFloat or SymBool
+    allocates, if any, and removes it from pending.
+    """
+    r: dict[sympy.Symbol, pytree.KeyPath] = {}
+    if (
         isinstance(a, (torch.SymInt, torch.SymFloat))
-        and isinstance(s := expr(a), sympy.Symbol)
+        and isinstance(s := _sym_value_expr(a, simplify), sympy.Symbol)
         and s in pending
     ):
         r[s] = path
@@ -1434,7 +1480,7 @@ def _free_unbacked_symbols_with_path(
     # Fortunately, we can compute it by division.
     elif (
         isinstance(a, torch.SymInt)
-        and isinstance(s := expr(a), sympy.Mul)
+        and isinstance(s := _sym_value_expr(a, simplify), sympy.Mul)
         and len(s.args) == 2
         and isinstance(lhs := s.args[0], (sympy.Integer, sympy.Symbol))
         and isinstance(rhs := s.args[1], sympy.Symbol)
@@ -1481,7 +1527,7 @@ def _free_unbacked_symbols_with_path(
     # to one.  So you have a complicated binding site logic for this.
     elif (
         isinstance(a, torch.SymBool)
-        and isinstance(s := expr(a), sympy.Eq)
+        and isinstance(s := _sym_value_expr(a, simplify), sympy.Eq)
         # This must match create_unbacked_symbool EXACTLY
         and isinstance(s.lhs, sympy.Symbol)
         and s.rhs == 1
@@ -3683,20 +3729,55 @@ class DimConstraints:
                raise an issue due to range constraints (a unique solution means not all values in a
                range satisfy a guard) and also force specializations.
         """
+        introduced_roots = self._introduce_new_roots(results, name_to_dim)
+
+        modified_roots = self._find_modified_roots(results, name_to_dim)
+        # exclude newly introduced roots, we've already processed these
+        modified_roots = modified_roots.difference(introduced_roots)
+
+        modified_root_values = self._evaluate_modified_roots(
+            results, name_to_dim, modified_roots
+        )
+
+        # filter out results where the key is a derived dim (e.g. {"dx - 1" : 4})
+        # we only want to suggest fixes for the root, to avoid derived names.
+        # also, remove anything in modified_roots, since we either add new modified values after this,
+        # or have decided they are unchanged.
+        for k in list(results.keys()):
+            if k not in name_to_dim:
+                continue
+            if self._is_derived_dim(name_to_dim[k]) or k in modified_roots:
+                del results[k]
+
+        # update results with modified root values
+        # now results has the following properties:
+        # - only contains original roots as keys
+        # - each root is now either specialized, refined, or derived from another original root
+        results.update(modified_root_values)
+
+    def _check_same_range(self, c: Mapping[str, int], dim: object) -> bool:
+        # returns True if c & dim are both min/max ranges with same values
+        return (
+            self._is_dim(dim)
+            and ("min" in c or "max" in c)
+            and (
+                (dim.min < 2 and c.get("min", 2) == 2) or dim.min == c.get("min", 2)  # type: ignore[attr-defined]
+            )  # let pass if analysis min = 2 and specified min = 0/1
+            and dim.max == c.get("max", int_oo)  # type: ignore[attr-defined]
+        )
+
+    def _introduce_new_roots(
+        self,
+        results: dict[str, dict[str, Any]],
+        name_to_dim: dict[str, Any],
+    ) -> dict[str, str]:
+        """
+        Step 1) of _process_derived_dim_roots: adds the roots introduced by modulo
+        guards to results and name_to_dim, and rewrites the derivations of the old
+        roots in terms of them. Returns a map from new root to old root.
+        """
         from torch.export.dynamic_shapes import Dim
 
-        def _check_same_range(c: Mapping[str, int], dim: object) -> bool:
-            # returns True if c & dim are both min/max ranges with same values
-            return (
-                self._is_dim(dim)
-                and ("min" in c or "max" in c)
-                and (
-                    (dim.min < 2 and c.get("min", 2) == 2) or dim.min == c.get("min", 2)  # type: ignore[attr-defined]
-                )  # let pass if analysis min = 2 and specified min = 0/1
-                and dim.max == c.get("max", int_oo)  # type: ignore[attr-defined]
-            )
-
-        # 1) newly introduced roots
         # this part we handle adding newly introduced roots
         # these arise from guards like "x.shape[0] % 3 == 0"
         # leading to suggested fixes like "dx = 3*_dx"
@@ -3739,7 +3820,17 @@ class DimConstraints:
                     new_expr = c["eq"].subs({symbol: new_root_expr})  # dy=(3*_dx+1)+1
                     c["eq"] = new_expr
 
-        # 2) root swapping
+        return introduced_roots
+
+    def _find_modified_roots(
+        self,
+        results: dict[str, dict[str, Any]],
+        name_to_dim: dict[str, Any],
+    ) -> set[str]:
+        """
+        Step 2) of _process_derived_dim_roots: returns the original roots that the
+        values of results are computed from.
+        """
         # collect all the original roots that are used for calculating values of suggested fixes
         # this consists of:
         # 1) {"dx": {"min": ..., "max": ...}} -> dx: refined root dim
@@ -3755,10 +3846,18 @@ class DimConstraints:
                 if root is None:
                     raise AssertionError("root must not be None")
                 modified_roots.add(str(root))
+        return modified_roots
 
-        # exclude newly introduced roots, we've already processed these
-        modified_roots = modified_roots.difference(introduced_roots)
-
+    def _evaluate_modified_roots(
+        self,
+        results: dict[str, dict[str, Any]],
+        name_to_dim: dict[str, Any],
+        modified_roots: set[str],
+    ) -> dict[str, dict[str, Any]]:
+        """
+        Returns the new value of each root in modified_roots that changed, solving
+        for it through a derivation if the root was swapped.
+        """
         # evaluate the new value for each root
         # this is now either 1) unchanged, 2) refined with a new range,
         # or 3) specialized to a concrete value
@@ -3772,7 +3871,7 @@ class DimConstraints:
                 ):  # specialized
                     # here, the original root is a root Dim or concrete value in results.
                     # if it is a derived dim, it is swapped, and we handle that below.
-                    if not _check_same_range(
+                    if not self._check_same_range(
                         c, name_to_dim[mroot]
                     ):  # ignore if unchanged
                         modified_root_values[mroot] = c
@@ -3798,28 +3897,13 @@ class DimConstraints:
                                 "min": try_solve(sympy.Eq(expr, c["min"]), s)[1],  # type: ignore[arg-type, index]
                                 "max": try_solve(sympy.Eq(expr, c["max"]), s)[1],  # type: ignore[arg-type, index]
                             }
-                            if not _check_same_range(
+                            if not self._check_same_range(
                                 result,
                                 name_to_dim[mroot],  # type: ignore[index, arg-type]
                             ):  # ignore if unchanged
                                 modified_root_values[mroot] = result  # type: ignore[index]
                                 break
-
-        # filter out results where the key is a derived dim (e.g. {"dx - 1" : 4})
-        # we only want to suggest fixes for the root, to avoid derived names.
-        # also, remove anything in modified_roots, since we either add new modified values after this,
-        # or have decided they are unchanged.
-        for k in list(results.keys()):
-            if k not in name_to_dim:
-                continue
-            if self._is_derived_dim(name_to_dim[k]) or k in modified_roots:
-                del results[k]
-
-        # update results with modified root values
-        # now results has the following properties:
-        # - only contains original roots as keys
-        # - each root is now either specialized, refined, or derived from another original root
-        results.update(modified_root_values)
+        return modified_root_values
 
     def prettify_results(
         self,
@@ -3835,14 +3919,28 @@ class DimConstraints:
             # nothing to do
             return ""
 
-        def transform(s: str, inverse: bool = False) -> str:
-            for k, v in self._dcp.source_name_to_debug_name.items():
-                s = s.replace(k, v) if not inverse else s.replace(v, k)
-            return s
-
-        results: defaultdict[str, dict[str, Any]] = defaultdict(dict)
         if dynamic_shapes is None:
             dynamic_shapes = {}
+
+        # retrieve dynamic shapes
+        name_to_dim = _get_dim_name_mapping(dynamic_shapes)
+
+        results = self._collect_results_by_debug_name()
+        buf = self._format_forced_specializations(forced_specializations, name_to_dim)
+        self._process_derived_dim_roots(results, name_to_dim)
+        return buf + self._format_suggested_fixes(results)
+
+    def _transform_source_names(self, s: str, inverse: bool = False) -> str:
+        for k, v in self._dcp.source_name_to_debug_name.items():
+            s = s.replace(k, v) if not inverse else s.replace(v, k)
+        return s
+
+    def _collect_results_by_debug_name(self) -> defaultdict[str, dict[str, Any]]:
+        """
+        Parses the static and dynamic results that mention a named dim into
+        {debug name: {"eq": ..., "min": ..., "max": ...}}.
+        """
+        results: defaultdict[str, dict[str, Any]] = defaultdict(dict)
 
         def flip(op: str) -> str:
             if op == "<=":
@@ -3871,11 +3969,8 @@ class DimConstraints:
                     raise AssertionError(f"Expected op to be '==', got {op}")
                 results[expr]["eq"] = digit
 
-        # retrieve dynamic shapes
-        name_to_dim = _get_dim_name_mapping(dynamic_shapes)
-
         for s in self._static_results.union(self._dynamic_results):
-            t = transform(s)
+            t = self._transform_source_names(s)
             if t == s:
                 continue
             left, op, right = re.split(r"( == | <= | >= | < | > )", t)
@@ -3893,7 +3988,11 @@ class DimConstraints:
                     results[left]["eq"] = sympy.sympify(right)
                 except TypeError:  # rhs source is not linked to Dim name
                     pass
+        return results
 
+    def _format_forced_specializations(
+        self, forced_specializations: dict[str, str], name_to_dim: dict[str, Any]
+    ) -> str:
         # order forced specializations based on name
         forced_specializations = {
             k: forced_specializations[k]
@@ -3919,9 +4018,9 @@ class DimConstraints:
             )
             for s, val in forced_specializations.items():
                 buf += f"  - solving the guards generated for {s} resulted in a specialized value of {val}.\n"
+        return buf
 
-        self._process_derived_dim_roots(results, name_to_dim)
-
+    def _format_suggested_fixes(self, results: dict[str, dict[str, Any]]) -> str:
         dims: list[str] = []
         others: list[str] = []
 
@@ -3930,7 +4029,7 @@ class DimConstraints:
             k: results[k]
             for k in sorted(
                 results.keys(),
-                key=lambda x: transform(x, inverse=True),
+                key=lambda x: self._transform_source_names(x, inverse=True),
             )
         }
         for k, c in results2.items():
@@ -3958,10 +4057,8 @@ class DimConstraints:
         # this can happen if guards are too complex.
         # in that case don't suggest fix
         if dims or others:
-            buf += "\nSuggested fixes:\n  "
-            buf += "\n  ".join(dims + others)
-
-        return buf
+            return "\nSuggested fixes:\n  " + "\n  ".join(dims + others)
+        return ""
 
 
 TLS = threading.local()
