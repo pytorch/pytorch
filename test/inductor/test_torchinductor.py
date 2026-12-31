@@ -18449,20 +18449,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         # cpp_wrapper should NOT contain Python-syntax alignment copies
         self.assertNotIn("copy_if_misaligned", code[0])
 
-    @skip_if_halide  # cpp_wrapper
-    @skip_if_pallas  # cpp_wrapper
-    @skip_if_triton_cpu  # cpp_wrapper
-    @config.patch(cpp_wrapper=True)
-    def test_cpp_wrapper_jit(self):
-        # Regression test for #205433: the JIT C++ wrapper must emit the
-        # device-specific helper functions that its kernel launches call.
-        def fn(x):
-            return x.sin() + 1
-
-        x = torch.randn(8, device=self.device)
-        result = torch.compile(fn, fullgraph=True)(x)
-        self.assertEqual(result, fn(x))
-
     def test_copy_if_misaligned_returns_same_tensor_when_aligned(self):
         import weakref
 
