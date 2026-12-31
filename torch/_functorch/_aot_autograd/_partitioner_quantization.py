@@ -22,7 +22,6 @@ from ._partitioner_utils import (
     _find_saved_tensors_vc_fw_insert_idx,
     _splice_saved_vc_output_meta,
 )
-from .layouts import PARTITIONER_SAVED_COUNTS_META_KEY
 
 
 if TYPE_CHECKING:
@@ -300,23 +299,7 @@ def perform_fp8_activation_quantization(
         ),
     )
 
-    prev_num_fwd_outputs = len(fwd_module.graph.find_nodes(op="output")[0].args[0])
     quantize_activation_fw(fwd_module.graph, num_fwd_outputs)
-    num_added_scales = (
-        len(fwd_module.graph.find_nodes(op="output")[0].args[0]) - prev_num_fwd_outputs
-    )
-    if (
-        num_added_scales > 0
-        and (saved_counts := fwd_module.meta.get(PARTITIONER_SAVED_COUNTS_META_KEY))
-        is not None
-    ):
-        num_vc, num_no_vc, num_opaque, num_symints = saved_counts
-        fwd_module.meta[PARTITIONER_SAVED_COUNTS_META_KEY] = (
-            num_vc + num_added_scales,
-            num_no_vc,
-            num_opaque,
-            num_symints,
-        )
 
     trace_structured(
         "artifact",

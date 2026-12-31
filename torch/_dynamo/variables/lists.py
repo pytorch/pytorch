@@ -9,7 +9,7 @@ This module provides specialized variable tracking for various collection types:
 
 It also has the _seq_* helpers and BaseListIteratorVariable, which tuples.py and
 deques.py share. Tuples and torch.Size, deques, and ranges are in tuples.py,
-deques.py and ranges.py. Named tuples are in user_defined.py.
+deques.py and ranges.py. Named tuples are in _user_defined_tuples.py.
 
 The implementations support both mutable and immutable collections, iteration,
 and common sequence operations. Each collection type has a dedicated Variable

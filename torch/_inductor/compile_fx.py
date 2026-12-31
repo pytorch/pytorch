@@ -2987,7 +2987,9 @@ def compile_fx_forward(
     Args:
         gm: The graph module to compile.
         example_inputs: The example inputs to use for compilation.
-        num_orig_model_outputs: The number of model outputs from the original dynamo graph.
+        num_orig_model_outputs: The number of model outputs from the original dynamo graph
+            (used under keep_output_stride / cudagraph cloning on inference graphs or
+            when TracingContext.fw_metadata is None).
         num_example_inputs: The number of example inputs from the original dynamo graph.
         compiler_config_extra: Extra configuration for the compiler.
         inner_compile: The inner compile function to use.
@@ -3048,22 +3050,22 @@ def compile_fx_forward(
     user_visible_output_idxs: list[int] = []
     context = torch._guards.TracingContext.try_get()
     fw_metadata = context.fw_metadata if context is not None else None
-    fw_out_layout = (
-        context.fw_out_layout
-        if context is not None and fw_metadata is not None
-        else None
-    )
-    if fw_metadata is not None and fw_out_layout is None:
-        from torch._functorch._aot_autograd.layouts import compiled_fw_out_layout
-
-        fw_out_layout = compiled_fw_out_layout(fw_metadata, include_saved=False)
-    user_outputs_slice = (
-        fw_out_layout.user_outputs() if fw_out_layout is not None else None
-    )
+    fw_out_layout = None
+    user_outputs_slice = None
+    if context is not None and fw_metadata is not None:
+        fw_out_layout = context.fw_out_layout
+        if fw_out_layout is None:
+            raise AssertionError(
+                "TracingContext.fw_out_layout must be set when TracingContext.fw_metadata is set"
+            )
+        fw_out_layout.check_len(model_outputs)
+        user_outputs_slice = fw_out_layout.user_outputs()
     if config.keep_output_stride or clone_live_user_outputs:
         num_model_outputs = len(model_outputs)
 
-        # See Note [User Outputs in the inductor graph]
+        # See Note [User Outputs in the inductor graph].
+        # Inference keeps [0, num_orig_model_outputs) for BC rather than
+        # switching to user_outputs().
         if user_outputs_slice is not None and not is_inference:
             original_output_start_index = user_outputs_slice.start
             orig_output_end_idx = user_outputs_slice.stop
@@ -3077,18 +3079,15 @@ def compile_fx_forward(
             orig_output_end_idx = num_orig_model_outputs
 
         # Note [User Outputs in the inductor graph]
-        # We makes the following assumption
-        # For inference
-        #   len(orig_model_outputs) == len(model_outputs)
-        # For training
-        #   len(orig_model_outputs) <= len(model_outputs)
-        # During training, most of the time the model_outputs starts with
-        # original module's outputs followed by saved activations.
-        # But this can be not true if the model have inplace updated tensors.
-        # AOTAutograd will make those tensors being returned before the original
-        # module's output.
-        # To make things safe, we'll use original_output_start_index field
-        # set by AOTAutograd to decide where the original module outputs start.
+        # We assume len(orig_model_outputs) <= len(model_outputs).
+        # During training, model_outputs usually starts with the original
+        # module's outputs followed by saved activations, unless the model has
+        # in-place updated tensors (which AOTAutograd returns ahead of user
+        # outputs) or tensor-subclass outputs (which unwrap into multiple inner
+        # outputs). AOTAutograd exposes TracingContext.fw_out_layout so Inductor
+        # reads training user-output and alias indices from user_outputs() and
+        # intermediate bases from intermediate_bases(). Inference keep-stride /
+        # cloning keeps [0, num_orig_model_outputs) for backwards compatibility.
         # Sanity check: we are about to splice out the "user" outputs from the full set
         # of "graph" outputs. Make sure we're within bounds.
         if orig_output_end_idx > num_model_outputs:
@@ -3110,6 +3109,13 @@ def compile_fx_forward(
         and user_outputs_slice is not None
     ):
         user_visible_output_idxs.extend(fw_out_layout.intermediate_bases().indices())
+        visible_set = OrderedSet(user_visible_output_idxs)
+
+        def _mark_visible(idx: int) -> None:
+            if isinstance(model_outputs[idx], torch.fx.Node) and idx not in visible_set:
+                visible_set.add(idx)
+                user_visible_output_idxs.append(idx)
+
         alias_of_output = OutputType.alias_of_intermediate_base_is_user_output
         alias_types = (
             OutputType.alias_of_input,
@@ -3120,32 +3126,18 @@ def compile_fx_forward(
         if len(fw_metadata.output_info) == len(user_outputs_slice):
             for idx, info in enumerate(fw_metadata.output_info):
                 if info.output_type in alias_types:
-                    output_idx = user_outputs_slice.index(idx)
-                    if (
-                        isinstance(model_outputs[output_idx], torch.fx.Node)
-                        and output_idx not in user_visible_output_idxs
-                    ):
-                        user_visible_output_idxs.append(output_idx)
+                    _mark_visible(user_outputs_slice.index(idx))
                 if info.output_type == alias_of_output:
                     if info.base_idx is None:
                         raise AssertionError("Expected a user output base index")
-                    base_idx = user_outputs_slice.index(info.base_idx)
-                    if (
-                        isinstance(model_outputs[base_idx], torch.fx.Node)
-                        and base_idx not in user_visible_output_idxs
-                    ):
-                        user_visible_output_idxs.append(base_idx)
+                    _mark_visible(user_outputs_slice.index(info.base_idx))
         elif any(info.output_type in alias_types for info in fw_metadata.output_info):
             # Under dynamic-shape tensor subclasses, inner_meta.output_info is
             # collected pre-from_fun and can differ in length from the traced
             # inner user_outputs segment. Conservatively preserve strides on
             # all tensor user outputs so alias regeneration remains valid.
             for output_idx in user_outputs_slice.indices():
-                if (
-                    isinstance(model_outputs[output_idx], torch.fx.Node)
-                    and output_idx not in user_visible_output_idxs
-                ):
-                    user_visible_output_idxs.append(output_idx)
+                _mark_visible(output_idx)
 
     model_outputs_node.meta["user_visible_output_idxs"] = user_visible_output_idxs
 
