@@ -39,11 +39,13 @@ from torch._logging import getArtifactLogger
 
 from .codegen import aggregate_runtime_wrapper_sources
 from .runtime_wrappers import (
+    AOTDispatchAutograd,
     AOTDispatchAutogradCompileSpec,
     apply_fw_post_compile_wrappers,
-    apply_outer_post_compile_wrappers,
     CachedAutogradLazyBackwardCompileInfo,
     CompilerWrapper,
+    post_compile,
+    RuntimeWrapper,
     SerializableCompiledFunction,
     SubclassMeta,
 )
@@ -531,7 +533,7 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
             "backend_compile", requires_subclass_dispatch=req_subclass_dispatch
         )
 
-        compiled_fw_func, fw_out_layout = apply_fw_post_compile_wrappers(
+        compiled_fw_func = apply_fw_post_compile_wrappers(
             compiled_fw_func,
             aot_config,
             fw_metadata=self.runtime_metadata,
@@ -543,7 +545,6 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
         compiled_fw_func._boxed_call = True
         disable_amp = torch._C._is_any_autocast_enabled()
 
-        compile_spec: AOTDispatchAutogradCompileSpec | None = None
         if needs_autograd:
             if self.compiled_bw is None:
                 raise AssertionError("compiled_bw must not be None when needs_autograd")
@@ -572,16 +573,23 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
                 fw_metadata=self.runtime_metadata,
                 try_save_cache_entry=None,
             )
+            compiled_function = AOTDispatchAutograd.post_compile(compile_spec)
 
-        compiled_function, _ = apply_outer_post_compile_wrappers(
-            compiled_fw_func,
+        else:
+            compiled_function = RuntimeWrapper(
+                indices_of_inps_to_detach=self.indices_of_inps_to_detach,
+                trace_joint=False,
+                disable_amp=disable_amp,
+            ).post_compile(
+                compiled_fw_func, aot_config, runtime_metadata=self.runtime_metadata
+            )
+
+        # Add serialization function back onto object
+        compiled_function, _ = post_compile(
             self.dispatch_wrappers,
+            compiled_function,
             aot_config,
-            fw_metadata=self.runtime_metadata,
-            autograd_compile_spec=compile_spec,
-            indices_of_inps_to_detach=self.indices_of_inps_to_detach,
-            disable_amp=disable_amp,
-            fw_out_layout=fw_out_layout,
+            runtime_metadata=self.runtime_metadata,
         )
         return compiled_function
 
@@ -606,16 +614,21 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
         that AOTAutograd returned the first time it was run. It does this by running the various
         post compile steps that AOTAutograd runs on its compiled artifact after running the fw/bw compilers.
 
-        In the inference path, this consists of the EffectTokens, Subclass, FunctionalizedRngRuntime, and RuntimeWrappers.
-        In the autograd path, this consists of AOTAutogradDispatch.post_compile.
-
-        The steps here should match exactly the steps that are run in aot_dispatch_base and aot_dispatch_autograd.
+        Both inference and autograd paths share ``apply_fw_post_compile_wrappers``
+        (EffectTokens, Subclass, FunctionalizedRngRuntime) with
+        ``_aot_stage2b_compile_forward_or_inference``, followed by
+        ``RuntimeWrapper`` (inference) or ``AOTDispatchAutograd.post_compile``
+        (autograd) and ``post_compile(dispatch_wrappers, ...)`` matching
+        ``_aot_stage2c_make_inference_function`` and
+        ``_aot_stage2c_make_autograd_function``.
 
         Notably absent from the cached path are:
         - DebugAssertWrapper
         - FakifiedOutWrapper
-
-        Which we'll handle separately later on, if necessary.
+        - SerializableCompiledFunction (live inference wraps the inner forward
+          callable, live autograd wraps the outer function, and cache callers
+          such as AOTAutogradCache.try_load / deserialize_bundled_cache_entry
+          apply it outermost after wrap_post_compile as needed)
         """
         from torch._dynamo.utils import dynamo_timed
 

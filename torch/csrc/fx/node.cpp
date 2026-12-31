@@ -15,7 +15,7 @@ struct NodeBase;
 // Thrown to exit out of a C++ function and return an error to Python.
 class PythonError : public std::exception {};
 
-inline static PyObject* import_from(const char* module_name, const char* name) {
+inline PyObject* import_from(const char* module_name, const char* name) {
   THPObjectPtr module(PyImport_ImportModule(module_name));
   if (!module) {
     throw PythonError();
@@ -27,7 +27,7 @@ inline static PyObject* import_from(const char* module_name, const char* name) {
   return result;
 }
 
-inline static PyObject* immutable_list_cls() {
+inline PyObject* immutable_list_cls() {
   static PyObject* immutable_list_cls = nullptr;
   if (!immutable_list_cls) {
     immutable_list_cls =
@@ -36,7 +36,7 @@ inline static PyObject* immutable_list_cls() {
   return immutable_list_cls;
 }
 
-inline static PyObject* immutable_dict_cls() {
+inline PyObject* immutable_dict_cls() {
   static PyObject* immutable_dict_cls = nullptr;
   if (!immutable_dict_cls) {
     immutable_dict_cls =
@@ -45,7 +45,7 @@ inline static PyObject* immutable_dict_cls() {
   return immutable_dict_cls;
 }
 
-inline static bool is_node(PyObject* obj) {
+inline bool is_node(PyObject* obj) {
   static PyObject* node_cls = nullptr;
   if (!node_cls) {
     node_cls = import_from("torch.fx.node", "Node");
@@ -53,12 +53,12 @@ inline static bool is_node(PyObject* obj) {
   return PyObject_TypeCheck(obj, reinterpret_cast<PyTypeObject*>(node_cls));
 }
 
-inline static bool exact_type(PyObject* obj, PyObject* typ) {
+inline bool exact_type(PyObject* obj, PyObject* typ) {
   return Py_TYPE(obj) == reinterpret_cast<PyTypeObject*>(typ);
 }
 
 template <typename F>
-inline static PyObject* map_aggregate(PyObject* a, F fn) {
+inline PyObject* map_aggregate(PyObject* a, F fn) {
   // Invariant: this function will throw an exception and never return nullptr.
   // Case 1: a is a tuple.
   if (PyTuple_Check(a)) {
@@ -204,7 +204,7 @@ struct NodeBase {
   }
 };
 
-static PyObject* NodeBase_new(
+PyObject* NodeBase_new(
     PyTypeObject* type,
     PyObject* /*args*/,
     PyObject* /*kwds*/) {
@@ -216,10 +216,7 @@ static PyObject* NodeBase_new(
   return self;
 }
 
-static int NodeBase_init_fn(
-    NodeBase* self,
-    PyObject* args,
-    PyObject* /*kwds*/) {
+int NodeBase_init_fn(NodeBase* self, PyObject* args, PyObject* /*kwds*/) {
   PyObject* graph = nullptr;
   PyObject* name = nullptr;
   PyObject* op = nullptr;
@@ -248,7 +245,7 @@ static int NodeBase_init_fn(
 }
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-static struct PyMemberDef NodeBase_members[] = {
+struct PyMemberDef NodeBase_members[] = {
     {"_erased", T_BOOL, offsetof(NodeBase, _erased), 0, nullptr},
     {"_prev", T_OBJECT_EX, offsetof(NodeBase, _prev), 0, nullptr},
     {"_next", T_OBJECT_EX, offsetof(NodeBase, _next), 0, nullptr},
@@ -266,7 +263,7 @@ static struct PyMemberDef NodeBase_members[] = {
     {nullptr} /* Sentinel */
 };
 
-static int NodeBase_traverse(NodeBase* self, visitproc visit, void* arg) {
+int NodeBase_traverse(NodeBase* self, visitproc visit, void* arg) {
   Py_VISIT(self->_prev);
   Py_VISIT(self->_next);
   Py_VISIT(self->graph);
@@ -283,7 +280,7 @@ static int NodeBase_traverse(NodeBase* self, visitproc visit, void* arg) {
   return 0;
 }
 
-static int NodeBase_clear(NodeBase* self) {
+int NodeBase_clear(NodeBase* self) {
   Py_CLEAR(self->_prev);
   Py_CLEAR(self->_next);
   Py_CLEAR(self->graph);
@@ -300,14 +297,14 @@ static int NodeBase_clear(NodeBase* self) {
   return 0;
 }
 
-static void NodeBase_dealloc(PyObject* self) {
+void NodeBase_dealloc(PyObject* self) {
   PyObject_GC_UnTrack(self);
   reinterpret_cast<NodeBase*>(self)->sort_key().~NodeSortKey();
   (void)NodeBase_clear((NodeBase*)self);
   Py_TYPE(self)->tp_free(self);
 }
 
-static PyObject* NodeBase__update_args_kwargs(
+PyObject* NodeBase__update_args_kwargs(
     PyObject* self,
     PyObject* const* args,
     Py_ssize_t nargs) {
@@ -361,14 +358,12 @@ static PyObject* NodeBase__update_args_kwargs(
   }
 }
 
-static PyObject* NodeBase__remove_from_list(
-    PyObject* self,
-    PyObject* /*_ignored*/) {
+PyObject* NodeBase__remove_from_list(PyObject* self, PyObject* /*_ignored*/) {
   reinterpret_cast<NodeBase*>(self)->remove_from_list();
   Py_RETURN_NONE;
 }
 
-static PyObject* NodeBase__replace_input_with(
+PyObject* NodeBase__replace_input_with(
     PyObject* self,
     PyObject* const* args,
     Py_ssize_t nargs) {
@@ -405,7 +400,7 @@ static PyObject* NodeBase__replace_input_with(
   }
 }
 
-static PyObject* NodeBase__prepend(PyObject* self_, PyObject* arg) {
+PyObject* NodeBase__prepend(PyObject* self_, PyObject* arg) {
   if (self_ == arg) {
     Py_RETURN_NONE;
   }
@@ -455,7 +450,7 @@ static PyObject* NodeBase__prepend(PyObject* self_, PyObject* arg) {
 }
 
 // __lt__(self, other): Return self.sort_key < other.sort_key
-static PyObject* NodeBase___lt__(PyObject* self, PyObject* other) {
+PyObject* NodeBase___lt__(PyObject* self, PyObject* other) {
   // METH_O => one argument: 'other'
   if (!is_node(other)) {
     Py_RETURN_NOTIMPLEMENTED;
@@ -470,7 +465,7 @@ static PyObject* NodeBase___lt__(PyObject* self, PyObject* other) {
 }
 
 // __gt__(self, other): Return self.sort_key() > other.sort_key
-static PyObject* NodeBase___gt__(PyObject* self, PyObject* other) {
+PyObject* NodeBase___gt__(PyObject* self, PyObject* other) {
   if (!is_node(other)) {
     Py_RETURN_NOTIMPLEMENTED;
   }
@@ -484,7 +479,7 @@ static PyObject* NodeBase___gt__(PyObject* self, PyObject* other) {
   Py_RETURN_FALSE;
 }
 
-static PyObject* NodeBase___ge__(PyObject* self, PyObject* other) {
+PyObject* NodeBase___ge__(PyObject* self, PyObject* other) {
   if (self == other) {
     Py_RETURN_TRUE;
   }
@@ -492,7 +487,7 @@ static PyObject* NodeBase___ge__(PyObject* self, PyObject* other) {
 }
 
 // __le__(self, other): Return not (self > other)
-static PyObject* NodeBase___le__(PyObject* self, PyObject* other) {
+PyObject* NodeBase___le__(PyObject* self, PyObject* other) {
   if (self == other) {
     Py_RETURN_TRUE;
   }
@@ -501,7 +496,7 @@ static PyObject* NodeBase___le__(PyObject* self, PyObject* other) {
 
 // Convert the NodeBase::sort_key vector<long> into a Python tuple of ints
 // Only used by pickle/__getstate__
-static PyObject* NodeBase_get_sort_key(PyObject* self, void* /*closure*/) {
+PyObject* NodeBase_get_sort_key(PyObject* self, void* /*closure*/) {
   NodeBase* node = reinterpret_cast<NodeBase*>(self);
   const NodeSortKey& vec = node->sort_key();
   Py_ssize_t n = static_cast<Py_ssize_t>(vec.size());
@@ -521,10 +516,7 @@ static PyObject* NodeBase_get_sort_key(PyObject* self, void* /*closure*/) {
 
 // Setter for NodeBase::sort_key: expects a Python tuple of ints, e.g.
 // node._sort_key = (1,2,3) Only used by pickle/__setstate__
-static int NodeBase_set_sort_key(
-    PyObject* self,
-    PyObject* value,
-    void* /*closure*/) {
+int NodeBase_set_sort_key(PyObject* self, PyObject* value, void* /*closure*/) {
   NodeBase* node = reinterpret_cast<NodeBase*>(self);
   if (!PyTuple_Check(value)) {
     PyErr_SetString(PyExc_TypeError, "_sort_key must be a tuple of ints");
@@ -545,7 +537,7 @@ static int NodeBase_set_sort_key(
 }
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-static PyMethodDef NodeBase_methods[] = {
+PyMethodDef NodeBase_methods[] = {
     {"_update_args_kwargs",
      (PyCFunction)(void*)NodeBase__update_args_kwargs,
      METH_FASTCALL,
@@ -582,7 +574,7 @@ static PyMethodDef NodeBase_methods[] = {
 };
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-static PyGetSetDef NodeBase_getset[] = {
+PyGetSetDef NodeBase_getset[] = {
     {"_sort_key", // attribute name in Python
      (getter)NodeBase_get_sort_key, // C getter function
      (setter)NodeBase_set_sort_key, // C setter function

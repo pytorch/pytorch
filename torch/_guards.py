@@ -1215,6 +1215,10 @@ class TracingContext:
         self.loc_in_frame_positions: dis.Positions | None = None
         # this is only set after aot_autograd
         self.fw_metadata: ViewAndMutationMeta | None = None
+        # Scoped to AOTAutograd's forward/inference compiler(...) call via
+        # TracingContext.patch and restored afterward. Describes the inner
+        # compiled-forward output segments (including saved outputs only for
+        # training); Inductor requires it whenever fw_metadata is set.
         self.fw_out_layout: ForwardOutputLayout | None = None
         # this is only set when the DDPOptimizer is used
         self.ddp_optimizer_ctx: DDPOptimizerContext | None = None

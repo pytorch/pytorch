@@ -32,8 +32,7 @@ Variable CrossMapLRN2d::forward(
   auto input_square = output;
   torch::pow_out(input_square, input, 2);
 
-  int64_t pre_pad =
-      static_cast<int64_t>((ctx->saved_data["size"].toInt() - 1) / 2 + 1);
+  int64_t pre_pad = (ctx->saved_data["size"].toInt() - 1) / 2 + 1;
   int64_t pre_pad_crop = pre_pad > channels ? channels : pre_pad;
 
   auto scale_first = ctx->saved_data["scale"].toTensor().select(1, 0);
