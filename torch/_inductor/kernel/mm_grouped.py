@@ -75,8 +75,44 @@ _NV_CONFIGS = [
     for num_warps in [4, 8]
 ]
 
+_XPU_CONFIGS = [
+    Config(
+        {
+            "BLOCK_M": block_size_m,
+            "BLOCK_N": block_size_n,
+            "BLOCK_K": block_size_k,
+        },
+        num_stages=num_stages,
+        num_warps=num_warps,
+    )
+    for (block_size_m, block_size_n, block_size_k, num_stages, num_warps) in [
+        (16, 128, 32, 2, 4),
+        (16, 128, 64, 2, 8),
+        (32, 128, 32, 2, 8),
+        (32, 128, 64, 2, 8),
+        (32, 256, 32, 2, 16),
+        (64, 64, 32, 2, 8),
+        (64, 128, 32, 2, 8),
+        (64, 128, 64, 2, 8),
+        (64, 128, 64, 2, 16),
+        (64, 256, 32, 2, 16),
+        (64, 256, 64, 2, 16),
+        (128, 128, 32, 2, 16),
+        (128, 128, 64, 2, 16),
+        (128, 128, 64, 3, 16),
+        (128, 128, 64, 3, 32),
+        (128, 256, 32, 2, 16),
+        (128, 256, 32, 3, 32),
+        (128, 256, 64, 2, 32),
+        (256, 128, 32, 2, 32),
+        (256, 128, 64, 2, 32),
+    ]
+]
 
-def grouped_mm_configs():
+
+def grouped_mm_configs(device_type: str | None = None):
+    if device_type == "xpu":
+        return _XPU_CONFIGS
     return _NV_CONFIGS
 
 
@@ -600,7 +636,11 @@ def _tuned_grouped_mm_common(
         }
 
         for config in early_config_prune(
-            g, m, mat_a.dtype.itemsize, grouped_mm_configs(), kwargs
+            g,
+            m,
+            mat_a.dtype.itemsize,
+            grouped_mm_configs(layout.device.type),
+            kwargs,
         ):
             kernel_template.maybe_append_choice(
                 choices,
