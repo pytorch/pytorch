@@ -1010,6 +1010,45 @@ class TestBenchmarkUtils(TestCase):
     @unittest.skipIf(
         IS_WINDOWS and os.getenv("VC_YEAR") == "2019", "Random seed only accepts int32"
     )
+    def test_fuzzer_custom_distribution(self):
+        parameter = benchmark_utils.FuzzedParameter(
+            "n", distribution={2: 1.0, 4: 0.0}
+        )
+        fuzzer = benchmark_utils.Fuzzer(
+            parameters=[parameter],
+            tensors=[benchmark_utils.FuzzedTensor("x", size=("n",))],
+            seed=0,
+        )
+        for tensors, _, params in fuzzer.take(3):
+            self.assertEqual(params["n"], 2)
+            self.assertEqual(tensors["x"].shape, (2,))
+
+        parameter = benchmark_utils.FuzzedParameter(
+            "n", distribution={2: 0.25, 4: 0.75}
+        )
+        state = np.random.RandomState(0)
+        self.assertEqual({parameter.sample(state) for _ in range(20)}, {2, 4})
+
+    def test_fuzzer_invalid_custom_distribution(self):
+        for distribution in (
+            {2: 0.25, 4: 0.25},
+            {2: 0.75, 4: 0.75},
+            {2: float("nan"), 4: 0.5},
+            {2: float("inf"), 4: 0.5},
+        ):
+            with self.subTest(distribution=distribution):
+                with self.assertRaisesRegex(
+                    AssertionError, "Distribution is not normalized"
+                ):
+                    benchmark_utils.FuzzedParameter("n", distribution=distribution)
+        with self.assertRaisesRegex(
+            AssertionError, "Probabilities cannot be negative"
+        ):
+            benchmark_utils.FuzzedParameter("n", distribution={2: -0.5, 4: 1.5})
+
+    @unittest.skipIf(
+        IS_WINDOWS and os.getenv("VC_YEAR") == "2019", "Random seed only accepts int32"
+    )
     def test_fuzzer(self):
         fuzzer = benchmark_utils.Fuzzer(
             parameters=[
