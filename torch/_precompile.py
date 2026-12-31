@@ -544,6 +544,15 @@ class Capture(Generic[_P, _R]):
             self._check_active("calling save()")
             self._save()
 
+    def summary(self) -> PrecompileSummary:
+        r"""Coverage, recompilation, failure and guard information for everything
+        captured so far. Only a :class:`DynamoTracer` capture keeps one; any
+        other capture raises ``PrecompileError``.
+        """
+        raise PrecompileError(
+            "this capture has no summary: only a DynamoTracer capture keeps one."
+        )
+
     def _check_active(self, before: str) -> None:
         if self._state == "spent":
             raise PrecompileError(_SPENT_CAPTURE)
@@ -2690,6 +2699,10 @@ def _multigraph_frames(entry: Any) -> list[dict[str, Any]]:
             "python_module": code.python_module,
             "import_sources": dict(code.import_sources),
             "resume_names": list(code.function_names) if code.install_to_global else [],
+            # The module a resume name is bound in when it is not python_module:
+            # the frame that loads the continuation of a frame it inlined from
+            # another module is in its own module.
+            "resume_scopes": dict(code.function_scopes),
             "variants": [
                 {
                     "guards_state": guarded.guards_state,
@@ -3837,10 +3850,10 @@ def no_compilation() -> contextlib.AbstractContextManager[None]:
 
     Only kernels already in the in-process kernel cache may run.
 
-    Unlike ``precompile.serving()``, which is thread-local, the policy is
-    process-wide. Nested and overlapping uses are depth-counted, so it stays
-    active until the last owner exits; callers must drain work they dispatched
-    (e.g. to compile workers) before that exit. While active,
+    The policy is process-wide, not thread-local. Nested and overlapping uses
+    are depth-counted, so it stays active until the last owner exits; callers
+    must drain work they dispatched (e.g. to compile workers) before that exit.
+    While active,
     ``TORCH_PRECOMPILE_NO_COMPILATION=1`` is exported so child processes
     inherit it, and setting exactly ``"1"`` before startup enables the policy
     for the whole process.

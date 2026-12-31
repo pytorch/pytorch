@@ -1176,13 +1176,19 @@ class TestAOTCompile(AOTCompileTestCase):
             self.assertEqual(w.filename, __file__)
             self.assertIn("pytorch/pytorch/issues/212076", str(w.warning))
             compiled_fn.save_compiled_function(self.path())
-            with open(self.path(), "rb") as f, warns("load_compiled_function" + tail):
+            with (
+                open(self.path(), "rb") as f,
+                warns("load_compiled_function" + tail) as w,
+            ):
                 torch.compiler.load_compiled_function(f)
-            with warns(r"\._aot_compile" + tail):
+            self.assertEqual(w.filename, __file__)
+            with warns(r"\._aot_compile" + tail) as w:
                 model._aot_compile(inputs)
+            self.assertEqual(w.filename, __file__)
             data = model._save_aot_compiled_module()
-            with warns("_load_aot_compiled_module" + tail):
+            with warns("_load_aot_compiled_module" + tail) as w:
                 model._load_aot_compiled_module(data)
+            self.assertEqual(w.filename, __file__)
 
     def test_deprecation_warns_once_per_process(self):
         def fn(x):
@@ -1196,10 +1202,29 @@ class TestAOTCompile(AOTCompileTestCase):
             warnings.catch_warnings(record=True) as caught,
         ):
             warnings.simplefilter("always")
+            compiled_fn = fn_c.aot_compile(((x,), {}))
             fn_c.aot_compile(((x,), {}))
-            fn_c.aot_compile(((x,), {}))
-        hits = [w for w in caught if "aot_compile() is deprecated" in str(w.message)]
+            # The entry points share one flag.
+            compiled_fn.save_compiled_function(self.path())
+            with open(self.path(), "rb") as f:
+                torch.compiler.load_compiled_function(f)
+        hits = [w for w in caught if "is deprecated since 2.17" in str(w.message)]
         self.assertEqual(len(hits), 1)
+
+    def test_deprecation_raised_as_an_error_is_raised_by_every_call(self):
+        def fn(x):
+            return x + 1
+
+        fn_c = torch.compile(fn, fullgraph=True, backend="eager")
+        with (
+            patch.object(torch._dynamo.aot_compile, "_warned_deprecated", False),
+            set_warn_always_context(False),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", FutureWarning)
+            for _ in range(2):
+                with self.assertRaisesRegex(FutureWarning, "deprecated since 2.17"):
+                    fn_c.aot_compile(((torch.randn(3),), {}))
 
     def test_aot_compile_reloads_a_returned_iterator(self):
         # The bytecode rebuilds the iterator by calling builtins, which it

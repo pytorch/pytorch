@@ -132,7 +132,7 @@ one off, read the capture's `summary()`: `capture_errors`, `uncovered_frames` an
 .. autoclass:: torch.compiler.precompile.MakeFxTracer
 
 .. autoclass:: torch.compiler.precompile.Capture
-   :members: save
+   :members: save, summary
 
 .. autoclass:: torch.compiler.precompile.PrecompiledRunnable
    :members: unload

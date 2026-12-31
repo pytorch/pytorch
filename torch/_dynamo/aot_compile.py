@@ -62,7 +62,6 @@ def _warn_deprecated(api: str) -> None:
     # Called by the public entry points; stacklevel=3 is their caller.
     global _warned_deprecated
     if not _warned_deprecated or torch.is_warn_always_enabled():
-        _warned_deprecated = True
         warnings.warn(
             f"{api} is deprecated since 2.17 and will be removed in 2.19. Use torch.precompile "
             'instead; see "Migrating from aot_compile" in the torch.precompile user guide. '
@@ -70,6 +69,7 @@ def _warn_deprecated(api: str) -> None:
             FutureWarning,
             stacklevel=3,
         )
+        _warned_deprecated = True
 
 
 _EXTERNAL_DATA_HINT = (

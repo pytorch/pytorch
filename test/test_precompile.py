@@ -4556,6 +4556,12 @@ class TestPrecompileCapture(TestCase):
         kwargs.setdefault("tracer", MakeFxTracer())
         return capture(fn, artifact_path=self.artifact, cache_path=self.cache, **kwargs)
 
+    def test_a_make_fx_capture_has_no_summary(self):
+        with self._capture(backend="eager") as cap:
+            cap(self.model, self.x)
+            with self.assertRaisesRegex(PrecompileError, "only a DynamoTracer"):
+                cap.summary()
+
     @parametrize("backend", ["inductor", "eager"])
     def test_capture_and_load_round_trip(self, backend):
         # The call is served through the artifact, without the exec warning a load
@@ -5141,6 +5147,27 @@ print("backend events", mod.BACKEND_EVENTS)
 """
 
 
+# A second module whose functions inline breaking_helper from the golden module.
+_CROSS_MODULE_ENTRY = """
+from {} import breaking_helper
+
+
+def calls_helper(model, x):
+    return breaking_helper(model(x)) + 1
+
+
+def loops(model, x):
+    out = 0
+    for _ in range(2):
+        out = out + calls_helper(model, x)
+    return out
+
+
+def calls_loops(model, x):
+    return loops(model, x)
+"""
+
+
 class _NoOpPostGradPass(CustomGraphPass):
     def __call__(self, graph):
         pass
@@ -5482,6 +5509,27 @@ class TestPrecompileDynamoCapture(TestCase):
             self.assertIn('SERVING_MODE = "standalone"', f.read())
         calls = [((self.x2,), {}, y2), ((self.x3,), {}, y3)]
         self._serve_in_fresh_process(calls + calls[:1])
+
+    @skipIfCrossRef
+    @parametrize(
+        "fn_name,mode", [("calls_helper", "standalone"), ("calls_loops", "installed")]
+    )
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_break_in_a_helper_inlined_from_another_module_is_served(
+        self, fn_name, mode
+    ):
+        # calls_helper loads the continuation of the inlined helper from its own
+        # module, so a load has to bind the name there and not in the helper's.
+        # The loop keeps calls_helper from being inlined, so it is served installed.
+        name = "entry_" + self.module_name
+        with open(os.path.join(self.dir, name + ".py"), "w") as f:
+            f.write(_CROSS_MODULE_ENTRY.format(self.module_name))
+        self.addCleanup(sys.modules.pop, name, None)
+        fn = getattr(importlib.import_module(name), fn_name)
+        with self._capture(fn, backend="eager") as cap:
+            y = cap(self.model, self.x2)
+        self.assertEqual(y, fn(self.model, self.x2))
+        self._serve_in_fresh_process([((self.x2,), {}, y)], mode=mode)
 
     @skipIfCrossRef
     @parametrize("backend", ["inductor", "eager"])

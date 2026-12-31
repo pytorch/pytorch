@@ -1510,11 +1510,12 @@ def _aot_precompile_forward(model, *args, **kwargs):
 def aot_precompile(model, example_inputs):
     example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
 
-    save_dir = tempfile.mkdtemp()
-    artifact_path = os.path.join(save_dir, "forward_compiled.py")
-    cache_path = os.path.join(save_dir, "forward_compiled.cache")
-
-    with fresh_cache():
+    # An earlier call in this process leaves its entries installed on the code
+    # objects of the model; a capture that hits them compiles nothing.
+    torch._dynamo.reset()
+    with tempfile.TemporaryDirectory() as save_dir, fresh_cache():
+        artifact_path = os.path.join(save_dir, "forward_compiled.py")
+        cache_path = os.path.join(save_dir, "forward_compiled.cache")
         capture = torch.precompile.capture(
             _aot_precompile_forward, artifact_path=artifact_path, cache_path=cache_path
         )
@@ -1527,11 +1528,11 @@ def aot_precompile(model, example_inputs):
         load_end_time = time.perf_counter()
         print(f"AOT Precompile loading time: {load_end_time - load_start_time} seconds")
 
-        def opt_aot_precompile(_, example_inputs, collect_outputs=False):
-            example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
-            return loaded_fn(model, *example_args, **example_kwargs)
+    def opt_aot_precompile(_, example_inputs, collect_outputs=False):
+        example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
+        return loaded_fn(model, *example_args, **example_kwargs)
 
-        return opt_aot_precompile
+    return opt_aot_precompile
 
 
 def export_nativert(model, example_inputs):
