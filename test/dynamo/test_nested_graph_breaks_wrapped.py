@@ -47,6 +47,7 @@ try:
         test_repros_models,
         test_repros_mutation,
         test_repros_out,
+        test_repros_weakref,
         test_sets,
         test_subgraphs,
         test_unspec,
@@ -91,6 +92,7 @@ except ImportError:
     import test_repros_models
     import test_repros_mutation
     import test_repros_out
+    import test_repros_weakref
     import test_sets
     import test_subgraphs
     import test_unspec
@@ -162,6 +164,7 @@ tests = [
     test_repros_mutation.ReproMutationTests,
     test_repros_dynamic_shapes.ReproDynamicShapeTests,
     test_repros_classes.ReproClassTests,
+    test_repros_weakref.ReproWeakrefTests,
     test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
 ]
