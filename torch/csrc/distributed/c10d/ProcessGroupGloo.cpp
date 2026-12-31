@@ -1561,7 +1561,7 @@ class AsyncAllgatherCUDAWork : public AsyncAllgatherWork {
 class LambdaWork : public Work {
  public:
   LambdaWork(
-      std::function<void(void)> fn,
+      std::function<void()> fn,
       const std::vector<c10::intrusive_ptr<Work>>& works)
       : fn_(std::move(fn)), resultFuture_(collectResults(works)) {}
 
@@ -1600,7 +1600,7 @@ class LambdaWork : public Work {
         c10::AnyEnumType::get());
   }
 
-  std::function<void(void)> fn_;
+  std::function<void()> fn_;
   c10::intrusive_ptr<c10::ivalue::Future> resultFuture_;
 };
 
