@@ -3404,6 +3404,68 @@ class _MakefxTracer:
         finally:
             self._restore_modes(*prev_modes)
 
+    def _fakify_leaf(self, x: object, source: Source, leaf_spec: LeafSpec) -> object:
+        """Fakify one flat input leaf for ``_convert_args_to_fake``."""
+        # Imported here, not at module level, for the reason given in
+        # _convert_args_to_fake.
+        from torch.fx.experimental.symbolic_shapes import (
+            _symbolic_context_from_shapes_spec,
+            _wire_spec_slot,
+            _wire_tensor_spec_dims,
+        )
+
+        if self.fake_tensor_mode is None:
+            raise AssertionError("fake_tensor_mode should not be None")
+
+        if isinstance(x, Tensor):
+            if leaf_spec is None:
+                return self.fake_tensor_mode.from_tensor(x, source=source)
+            # leaf_spec is guaranteed to be a TensorSpec by _walk_spec.
+            tensor_spec = cast(TensorSpec, leaf_spec)
+            ctx = _symbolic_context_from_shapes_spec(x, source, tensor_spec, None, {})
+            fake_x = self.fake_tensor_mode.from_tensor(
+                x, static_shapes=False, source=source, symbolic_context=ctx
+            )
+            _wire_tensor_spec_dims(tensor_spec, fake_x)
+            return fake_x
+
+        # NB: don't match on bools.
+        if type(x) is int:
+            if isinstance(leaf_spec, (IntVar, SymInt)):
+                shape_env = self.fake_tensor_mode.shape_env
+                if shape_env is None:
+                    raise AssertionError("shape_env should be set for spec inputs")
+                sym_node = shape_env.create_unbacked_symint(source=source)
+                _wire_spec_slot(leaf_spec, sym_node)
+                return sym_node
+            if self.tracing_mode == "symbolic":
+                shape_env = self.fake_tensor_mode.shape_env
+                if shape_env is None:
+                    raise AssertionError(
+                        "shape_env should be set if tracing with 'symbolic'"
+                    )
+                return shape_env.create_symintnode(
+                    shape_env.create_symbol(x, source, positive=None),
+                    hint=x,
+                    source=source,
+                )
+            # Otherwise: an int not declared in the spec stays static.
+
+        if isinstance(x, torch.ScriptObject) or is_custom_class_obj(x):
+            if is_opaque_constant_type(
+                type(x)  # pyrefly: ignore[bad-argument-type]
+            ):
+                return x
+            return torch._library.fake_class_registry.maybe_to_fake_obj(
+                self.fake_tensor_mode, x
+            )
+
+        if isinstance(x, FakeScriptObject):
+            raise AssertionError(
+                f"ScriptObject {x} has been fakified. Cannot wrap_fake it again."
+            )
+        return x
+
     def _convert_args_to_fake(self, f: Callable[..., Any], args: T) -> T:
         """Fakify ``args``. If ``self.dynamic_shapes`` is set, create
         tensors with dynamic dims accordingly.
@@ -3420,67 +3482,8 @@ class _MakefxTracer:
         # and break test_not_import_sympy.
         from torch.fx.experimental.symbolic_shapes import (
             _finalize_spec_wiring,
-            _symbolic_context_from_shapes_spec,
             _wire_spec_assumptions,
-            _wire_spec_slot,
-            _wire_tensor_spec_dims,
         )
-
-        def fakify_leaf(x: object, source: Source, leaf_spec: LeafSpec) -> object:
-            """Fakify a single flat input leaf (closes over the helpers above)."""
-            if self.fake_tensor_mode is None:
-                raise AssertionError("fake_tensor_mode should not be None")
-
-            if isinstance(x, Tensor):
-                if leaf_spec is None:
-                    return self.fake_tensor_mode.from_tensor(x, source=source)
-                # leaf_spec is guaranteed to be a TensorSpec by _walk_spec.
-                tensor_spec = cast(TensorSpec, leaf_spec)
-                ctx = _symbolic_context_from_shapes_spec(
-                    x, source, tensor_spec, None, {}
-                )
-                fake_x = self.fake_tensor_mode.from_tensor(
-                    x, static_shapes=False, source=source, symbolic_context=ctx
-                )
-                _wire_tensor_spec_dims(tensor_spec, fake_x)
-                return fake_x
-
-            # NB: don't match on bools.
-            if type(x) is int:
-                if isinstance(leaf_spec, (IntVar, SymInt)):
-                    shape_env = self.fake_tensor_mode.shape_env
-                    if shape_env is None:
-                        raise AssertionError("shape_env should be set for spec inputs")
-                    sym_node = shape_env.create_unbacked_symint(source=source)
-                    _wire_spec_slot(leaf_spec, sym_node)
-                    return sym_node
-                if self.tracing_mode == "symbolic":
-                    shape_env = self.fake_tensor_mode.shape_env
-                    if shape_env is None:
-                        raise AssertionError(
-                            "shape_env should be set if tracing with 'symbolic'"
-                        )
-                    return shape_env.create_symintnode(
-                        shape_env.create_symbol(x, source, positive=None),
-                        hint=x,
-                        source=source,
-                    )
-                # Otherwise: an int not declared in the spec stays static.
-
-            if isinstance(x, torch.ScriptObject) or is_custom_class_obj(x):
-                if is_opaque_constant_type(
-                    type(x)  # pyrefly: ignore[bad-argument-type]
-                ):
-                    return x
-                return torch._library.fake_class_registry.maybe_to_fake_obj(
-                    self.fake_tensor_mode, x
-                )
-
-            if isinstance(x, FakeScriptObject):
-                raise AssertionError(
-                    f"ScriptObject {x} has been fakified. Cannot wrap_fake it again."
-                )
-            return x
 
         # Pass an empty ShapesSpec when no user spec was supplied so the
         # binding path is uniform (yields all-None leaf_specs aligned to the
@@ -3508,7 +3511,7 @@ class _MakefxTracer:
         )
         with unbacked_ctx:
             fake_leaves = [
-                fakify_leaf(x, ConstantSource(f"input{i}"), leaf_specs[i])
+                self._fakify_leaf(x, ConstantSource(f"input{i}"), leaf_specs[i])
                 for i, x in enumerate(flat_args)
             ]
 
