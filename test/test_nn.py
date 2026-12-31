@@ -50,10 +50,10 @@ from torch._native.utils.capability import _arch_ok as _cutedsl_arch_ok
 from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, CriterionTest, \
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
-from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
+from torch.testing._internal.common_device_type import dtypesIfMPS, dtypesIfXPU, instantiate_device_type_tests, dtypes, \
     dtypesIfCUDA, precisionOverride, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
-    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailure, expectedFailureMeta, \
+    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailure, expectedFailureMeta, skipXPUIf, xfailOn, \
     expectedFailureMPS, expectedFailureXPU, skipMeta, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
@@ -7396,6 +7396,7 @@ class TestNNDeviceType(NNTestCase):
         out = bn(data).sum().backward()
 
     @dtypesIfCUDA(torch.float, torch.double, torch.half, torch.complex128)
+    @dtypesIfXPU(torch.float, torch.double, torch.half, torch.complex128)
     @dtypesIfMPS(torch.float, torch.half, torch.complex64)
     @dtypes(torch.float, torch.double, torch.bfloat16, torch.complex128)
     def test_conv_empty_input(self, device, dtype):
@@ -7604,10 +7605,11 @@ class TestNNDeviceType(NNTestCase):
     # (100, 256), and tall 32x32 weight and bias grad tiles with a column tail (300, 33). Every dtype accumulates in
     # float32, so float16 against a float32 CPU reference covers the kernels.
     @onlyAccelerator
-    @parametrize_test("shape", [(2, 20001), (2, 4097), (100, 256), (300, 33)])
+    @parametrize_test("shape", [
+        subtest((2, 20001), decorators=[skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6310")]),
+        (2, 4097), (100, 256), (300, 33),
+    ])
     def test_layer_norm_backward_shapes(self, device, shape):
-        if torch.device(device).type == "xpu" and shape[-1] >= 8192:
-            self.skipTest("https://github.com/intel/torch-xpu-ops/issues/6310")
         normalized_shape = shape[-1:]
         args = [torch.randn(s, dtype=torch.half) for s in (shape, normalized_shape, normalized_shape)]
         grad = torch.randn(shape, dtype=torch.half)
@@ -9758,8 +9760,8 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6318")
     @skipIfRocm
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6318
     @parametrize_test("align_corners", [True, False])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("num_channels", [2, 3])
@@ -10643,6 +10645,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(pt_res, native_res, exact_dtype=True)
 
     @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float)
+    @dtypesIfXPU(torch.half, torch.bfloat16, torch.float)
     @dtypes(torch.float)
     def test_softmax_results(self, device, dtype):
         # Non-even sizes and non-zero shifts test fallback paths in vectorized kernel
@@ -10806,6 +10809,7 @@ class TestNNDeviceType(NNTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.float, torch.half)
+    @dtypesIfXPU(torch.float, torch.half)
     def test_log_softmax_big(self, device, dtype):
         def _test_helper(shape):
             # generate a tensor with big numbers that are exactly representable in dtype
@@ -10816,7 +10820,7 @@ class TestNNDeviceType(NNTestCase):
             x_big = x_small + offset
             self.assertEqual(F.log_softmax(x_small, -1), F.log_softmax(x_big, -1))
         _test_helper((16, 4))
-        if self.device_type == 'cuda':
+        if self.device_type in ('cuda', 'xpu'):
             # test non-persistent softmax kernel
             _test_helper((4, 1536))
 
@@ -11309,6 +11313,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(logits_soft.grad, logits_hard.grad, atol=tol, rtol=0)
 
     @dtypesIfCUDA(torch.half, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.float, torch.double)
     @dtypes(torch.float, torch.double)
     def test_gumbel_softmax(self, device, dtype):
         self._test_gumbel_softmax_st_shapes(device, dtype, shape=[5], dim=0, count_expected=1)
@@ -11336,6 +11341,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertEqual(grads, grads2)
 
     @dtypesIfCUDA(torch.half, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.float, torch.double)
     @dtypesIfMPS(torch.half, torch.float)
     @dtypes(torch.double)
     def test_rnn_retain_variables(self, device, dtype):
@@ -11874,6 +11880,7 @@ class TestNNDeviceType(NNTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.float, torch.bfloat16)
+    @dtypesIfXPU(torch.float, torch.bfloat16)
     def test_batchnorm_eval(self, device, dtype):
         self._test_batchnorm_eval(2, device, dtype)
         self._test_batchnorm_eval(3, device, dtype)
@@ -11923,6 +11930,7 @@ class TestNNDeviceType(NNTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.float, torch.bfloat16)
+    @dtypesIfXPU(torch.float, torch.bfloat16)
     def test_batchnorm_affine(self, device, dtype):
         self._test_batchnorm_affine(2, device, dtype)
         self._test_batchnorm_affine(3, device, dtype)
@@ -11992,6 +12000,7 @@ class TestNNDeviceType(NNTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.float, torch.bfloat16)
+    @dtypesIfXPU(torch.float, torch.bfloat16)
     def test_batchnorm_simple_average(self, device, dtype):
         self._test_batchnorm_simple_average(device, dtype)
 
@@ -13105,6 +13114,7 @@ class TestNNDeviceType(NNTestCase):
 
     @expectedFailureMPS  # RuntimeError: LSTM with projections is not currently supported with MPS.
     @dtypesIfCUDA(torch.half, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.float, torch.double)
     @dtypes(torch.float)
     @tf32_on_and_off(0.005)
     @skipIfTorchDynamo("TorchDynamo fails here for unknown reasons")
@@ -14307,6 +14317,7 @@ class TestNNDeviceType(NNTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.double, torch.float, torch.half)
+    @dtypesIfXPU(torch.double, torch.float, torch.half)
     def test_transformerencoderlayer(self, device, dtype):
         # this is a deterministic test for TransformerEncoderLayer
         d_model = 4
@@ -14317,7 +14328,7 @@ class TestNNDeviceType(NNTestCase):
 
         atol = 1e-5
         rtol = 1e-7
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             atol = 1e-3
             rtol = 1e-2
 
@@ -14438,7 +14449,7 @@ class TestNNDeviceType(NNTestCase):
             # NestedTensor is only supported for the fast path
             # currently, which won't be used if training.
             if (batch_first and not training and
-                    ('cuda' in str(device) or 'cpu' in str(device)) and not TEST_WITH_CROSSREF):
+                    (torch.device(device).type in ('cuda', 'cpu', 'xpu')) and not TEST_WITH_CROSSREF):
                 @skipIfCppFakeTensor("no nested tensor support")
                 def _test_nested():
                     encoder_input[0][-1] = torch.zeros_like(encoder_input[0][1])
@@ -14474,7 +14485,7 @@ class TestNNDeviceType(NNTestCase):
                         result[0][-1], device=device, dtype=dtype
                     )
                     self.assertEqual(tuple(result.shape), tuple(ref_output.shape))
-                    if 'cuda' in device:
+                    if torch.device(device).type in ("cuda", "xpu"):
                         if dtype == torch.float:
                             atol = 2e-4
                             rtol = 4e-3
@@ -14502,6 +14513,7 @@ class TestNNDeviceType(NNTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.half, torch.float)
+    @dtypesIfXPU(torch.half, torch.float)
     def test_transformerencoderlayer_gelu(self, device, dtype):
         # this is a deterministic test for TransformerEncoderLayer with gelu activation
         d_model = 4
@@ -14512,7 +14524,7 @@ class TestNNDeviceType(NNTestCase):
 
         atol = 0
         rtol = 1e-5
-        if "cuda" in device:
+        if "cuda" in device or "xpu" in device:
             atol = 1e-3
             rtol = 1e-2
 
@@ -16870,6 +16882,39 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(grad_cpu, grad_device)
 
     @onlyAccelerator
+    @skipMPS  # not validated on MPS
+    @dtypes(torch.float, torch.double)
+    def test_CTCLoss_max_threads_launch_bounds(self, device, dtype):
+        # Exercises maximum thread block sizes (768 for double, 1024 for float)
+        # in native CTC loss kernels when 2 * target_length + 1 > max_threads / 2.
+        target_length = 300
+        input_length = 600
+        vocab_size = 5
+        batch_size = 2
+
+        for target_dtype in [torch.int, torch.long]:
+            log_probs = (
+                torch.randn(input_length, batch_size, vocab_size, dtype=dtype, device=device)
+                .log_softmax(2)
+                .requires_grad_()
+            )
+            targets = torch.randint(
+                low=1, high=vocab_size, size=(batch_size, target_length), dtype=target_dtype, device=device
+            )
+            input_lengths = torch.full((batch_size,), input_length, dtype=target_dtype)
+            target_lengths = torch.full((batch_size,), target_length, dtype=target_dtype)
+
+            with torch.backends.cudnn.flags(enabled=False):
+                loss = torch.nn.functional.ctc_loss(
+                    log_probs, targets, input_lengths, target_lengths,
+                    reduction='sum', zero_infinity=True
+                )
+                grad, = torch.autograd.grad(loss, log_probs, torch.ones_like(loss))
+
+            self.assertFalse(torch.isnan(loss).any())
+            self.assertFalse(torch.isnan(grad).any())
+
+    @onlyAccelerator
     def test_CTCLoss_critical_target_len(self, device):
         # cudnn has an unexpected problem with target length 256, see issue #53505
         N = 1
@@ -16884,6 +16929,54 @@ class TestNNDeviceType(NNTestCase):
             res_gpu = torch.nn.functional.ctc_loss(inp, target, input_lengths, target_lengths, reduction='none')
         res_cpu = torch.nn.functional.ctc_loss(inp.cpu(), target, input_lengths, target_lengths, reduction='none')
         self.assertEqual(res_cpu, res_gpu, atol=1e-3, rtol=0)
+
+    @onlyAccelerator
+    @skipMPS  # not validated on MPS
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6259")
+    @dtypes(torch.float, torch.double)
+    @parametrize_test("case", [
+        subtest(((40, 5, 4), [5, 8, 16, 12, 12], [40] * 5, False, False, False), name="small_path"),
+        subtest(((300, 5, 257), [127] * 5, [300, 300, 300, 300, 297], False, False, True), name="long_targets_large_alphabet"),
+        subtest(((300, 5, 4), [127] * 5, [300, 300, 300, 300, 297], False, False, True), name="long_targets_small_alphabet"),
+        subtest(((240, 5, 1000), [5, 8, 16, 12, 12], [240, 240, 240, 240, 237], True, False, False), name="large_alphabet"),
+        subtest(((240, 3, 4), [0, 0, 0], [240, 120, 0], False, False, False), name="empty_targets"),
+        subtest(((240, 5, 36), [0, 0, 64, 0, 1], [240, 120, 200, 0, 0], True, False, False), name="boundaries"),
+        subtest(((240, 6, 36), [0, 0, 64, 0, 260, 1], [240, 120, 200, 0, 240, 0], True, True, False), name="boundaries_zero_infinity"),
+    ])
+    def test_CTCLoss_deterministic(self, device, dtype, case):
+        shape, target_lengths, input_lengths, concatenated, zero_infinity, repeated_labels = case
+        time, batch, classes = shape
+        log_probs = torch.randn(batch, time, classes, device=device, dtype=dtype)
+        log_probs = log_probs.log_softmax(2).transpose(0, 1).detach().requires_grad_()
+        target_size = 2 * max(target_lengths)
+        targets = torch.randint(0, classes - 1, (batch, target_size), device=device, dtype=torch.long)[:, ::2]
+        targets.add_(targets >= 3)
+        if repeated_labels:
+            split = max(target_lengths) // 2
+            targets[:, :split] = 0
+            targets[:, split:] = 1
+        if concatenated:
+            targets = torch.cat([target[:length] for target, length in zip(targets, target_lengths)]).int()
+        grad_out = torch.randn(batch * 2, device=device, dtype=dtype)[::2]
+        with cudnn.flags(enabled=False), DeterministicGuard(False):
+            reference_loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
+                                        blank=3, reduction='none', zero_infinity=zero_infinity)
+            reference_grad, = torch.autograd.grad(reference_loss, log_probs, grad_out)
+        with cudnn.flags(enabled=False), DeterministicGuard(True):
+            loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
+                              blank=3, reduction='none', zero_infinity=zero_infinity)
+            grad, = torch.autograd.grad(loss, log_probs, grad_out)
+            self.assertEqual(loss, reference_loss, atol=0, rtol=0)
+            # Collect and large-path kernels sum in different orders; observed max diff ~6e-4 (float), ~2e-12 (double).
+            reference_atol = 1e-3 if dtype == torch.float else 1e-11
+            self.assertEqual(grad, reference_grad, atol=reference_atol, rtol=0)
+
+            for _ in range(3):
+                repeated_loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
+                                           blank=3, reduction='none', zero_infinity=zero_infinity)
+                repeated_grad, = torch.autograd.grad(repeated_loss, log_probs, grad_out)
+                self.assertEqual(loss, repeated_loss, atol=0, rtol=0)
+                self.assertEqual(grad, repeated_grad, atol=0, rtol=0)
 
     def test_CTCLoss_zero_lengths(self, device):
         N = 3
@@ -17895,6 +17988,40 @@ class TestNNDeviceType(NNTestCase):
                     rnn(input)
 
 
+    @onlyAccelerator
+    @skipMPS  # not validated on MPS
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize_test("op", ["layer_norm", "rms_norm"])
+    def test_layer_norm_gamma_beta_backward_huge_M_cancellation(self, device, dtype, op):
+        # Two 32-row tiles contribute ~3.6e5 each to weight.grad[0] with opposite signs,
+        # leaving a small exact total. Partial sums rounded to dtype overflow fp16 (inf - inf)
+        # and swallow the remainder in bf16; fp32 accumulation must recover it.
+        M, N = 131072, 128
+        x = torch.zeros(M, N, dtype=dtype)
+        x[:, 0] = 1
+        grad_out = torch.zeros(M, N, dtype=dtype)
+        grad_out[:32, 0] = 1000
+        grad_out[32:64, 0] = -1000
+        grad_out[0, 0] = 1008
+        weight = torch.ones(N, dtype=dtype)
+        bias = torch.zeros(N, dtype=dtype) if op == "layer_norm" else None
+
+        grads = []
+        for dev, dt in ((device, dtype), ("cpu", torch.float64)):
+            w = weight.to(dev, dt).requires_grad_(True)
+            b = bias.to(dev, dt).requires_grad_(True) if bias is not None else None
+            # Keep rms_norm on the ATen kernels when a Python-native override is installed.
+            with torch.backends.python_native.operations_disabled("_fused_rms_norm", "_fused_rms_norm_backward"):
+                if op == "layer_norm":
+                    out = torch.nn.functional.layer_norm(x.to(dev, dt), [N], w, b, 1e-5)
+                else:
+                    out = torch.nn.functional.rms_norm(x.to(dev, dt), [N], w, 1e-5)
+                out.backward(grad_out.to(dev, dt))
+            grads.append((w.grad, b.grad if b is not None else None))
+        (dgamma, dbeta), (dgamma_ref, dbeta_ref) = grads
+        self.assertEqual(dgamma.cpu().double(), dgamma_ref, atol=1, rtol=1e-2)
+        if dbeta_ref is not None:
+            self.assertEqual(dbeta.cpu().double(), dbeta_ref, atol=1, rtol=1e-2)
 
 
 class TestNNCPU(NNTestCase):
@@ -19322,39 +19449,6 @@ if __name__ == '__main__':
             self.assertEqual(grad.cpu(), ref, f"{name}.grad", atol=1e-3, rtol=1e-3)
 
     @dtypes(torch.float16, torch.bfloat16)
-    @parametrize_test("op", ["layer_norm", "rms_norm"])
-    def test_layer_norm_gamma_beta_backward_huge_M_cancellation(self, device, dtype, op):
-        # Two 32-row tiles contribute ~3.6e5 each to weight.grad[0] with opposite signs,
-        # leaving a small exact total. Partial sums rounded to dtype overflow fp16 (inf - inf)
-        # and swallow the remainder in bf16; fp32 accumulation must recover it.
-        M, N = 131072, 128
-        x = torch.zeros(M, N, dtype=dtype)
-        x[:, 0] = 1
-        grad_out = torch.zeros(M, N, dtype=dtype)
-        grad_out[:32, 0] = 1000
-        grad_out[32:64, 0] = -1000
-        grad_out[0, 0] = 1008
-        weight = torch.ones(N, dtype=dtype)
-        bias = torch.zeros(N, dtype=dtype) if op == "layer_norm" else None
-
-        grads = []
-        for dev, dt in ((device, dtype), ("cpu", torch.float64)):
-            w = weight.to(dev, dt).requires_grad_(True)
-            b = bias.to(dev, dt).requires_grad_(True) if bias is not None else None
-            # Keep rms_norm on the ATen kernels when a Python-native override is installed.
-            with torch.backends.python_native.operations_disabled("_fused_rms_norm", "_fused_rms_norm_backward"):
-                if op == "layer_norm":
-                    out = torch.nn.functional.layer_norm(x.to(dev, dt), [N], w, b, 1e-5)
-                else:
-                    out = torch.nn.functional.rms_norm(x.to(dev, dt), [N], w, 1e-5)
-                out.backward(grad_out.to(dev, dt))
-            grads.append((w.grad, b.grad if b is not None else None))
-        (dgamma, dbeta), (dgamma_ref, dbeta_ref) = grads
-        self.assertEqual(dgamma.cpu().double(), dgamma_ref, atol=1, rtol=1e-2)
-        if dbeta_ref is not None:
-            self.assertEqual(dbeta.cpu().double(), dbeta_ref, atol=1, rtol=1e-2)
-
-    @dtypes(torch.float16, torch.bfloat16)
     def test_rmsnorm_mixed_dtype_weight_huge_M(self, device, dtype):
         # M > 64*1024 with small N takes the huge-M gamma backward path, whose fp32
         # partials are cast back to the fp32 weight's dtype rather than the input's.
@@ -19495,82 +19589,6 @@ if __name__ == '__main__':
         )
         actual = jvp(torch.ops.aten.cudnn_grid_sampler)
         self.assertEqual(actual, expected)
-
-    @dtypes(torch.float, torch.double)
-    def test_CTCLoss_max_threads_launch_bounds(self, device, dtype):
-        # Exercises maximum thread block sizes (768 for double, 1024 for float)
-        # in native CTC loss kernels when 2 * target_length + 1 > max_threads / 2.
-        target_length = 300
-        input_length = 600
-        vocab_size = 5
-        batch_size = 2
-
-        for target_dtype in [torch.int, torch.long]:
-            log_probs = (
-                torch.randn(input_length, batch_size, vocab_size, dtype=dtype, device=device)
-                .log_softmax(2)
-                .requires_grad_()
-            )
-            targets = torch.randint(
-                low=1, high=vocab_size, size=(batch_size, target_length), dtype=target_dtype, device=device
-            )
-            input_lengths = torch.full((batch_size,), input_length, dtype=target_dtype)
-            target_lengths = torch.full((batch_size,), target_length, dtype=target_dtype)
-
-            with torch.backends.cudnn.flags(enabled=False):
-                loss = torch.nn.functional.ctc_loss(
-                    log_probs, targets, input_lengths, target_lengths,
-                    reduction='sum', zero_infinity=True
-                )
-                grad, = torch.autograd.grad(loss, log_probs, torch.ones_like(loss))
-
-            self.assertFalse(torch.isnan(loss).any())
-            self.assertFalse(torch.isnan(grad).any())
-
-    @dtypes(torch.float, torch.double)
-    @parametrize_test("case", [
-        subtest(((40, 5, 4), [5, 8, 16, 12, 12], [40] * 5, False, False, False), name="small_path"),
-        subtest(((300, 5, 257), [127] * 5, [300, 300, 300, 300, 297], False, False, True), name="long_targets_large_alphabet"),
-        subtest(((300, 5, 4), [127] * 5, [300, 300, 300, 300, 297], False, False, True), name="long_targets_small_alphabet"),
-        subtest(((240, 5, 1000), [5, 8, 16, 12, 12], [240, 240, 240, 240, 237], True, False, False), name="large_alphabet"),
-        subtest(((240, 3, 4), [0, 0, 0], [240, 120, 0], False, False, False), name="empty_targets"),
-        subtest(((240, 5, 36), [0, 0, 64, 0, 1], [240, 120, 200, 0, 0], True, False, False), name="boundaries"),
-        subtest(((240, 6, 36), [0, 0, 64, 0, 260, 1], [240, 120, 200, 0, 240, 0], True, True, False), name="boundaries_zero_infinity"),
-    ])
-    def test_CTCLoss_deterministic(self, device, dtype, case):
-        shape, target_lengths, input_lengths, concatenated, zero_infinity, repeated_labels = case
-        time, batch, classes = shape
-        log_probs = torch.randn(batch, time, classes, device=device, dtype=dtype)
-        log_probs = log_probs.log_softmax(2).transpose(0, 1).detach().requires_grad_()
-        target_size = 2 * max(target_lengths)
-        targets = torch.randint(0, classes - 1, (batch, target_size), device=device, dtype=torch.long)[:, ::2]
-        targets.add_(targets >= 3)
-        if repeated_labels:
-            split = max(target_lengths) // 2
-            targets[:, :split] = 0
-            targets[:, split:] = 1
-        if concatenated:
-            targets = torch.cat([target[:length] for target, length in zip(targets, target_lengths)]).int()
-        grad_out = torch.randn(batch * 2, device=device, dtype=dtype)[::2]
-        with cudnn.flags(enabled=False), DeterministicGuard(False):
-            reference_loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
-                                        blank=3, reduction='none', zero_infinity=zero_infinity)
-            reference_grad, = torch.autograd.grad(reference_loss, log_probs, grad_out)
-        with cudnn.flags(enabled=False), DeterministicGuard(True):
-            loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
-                              blank=3, reduction='none', zero_infinity=zero_infinity)
-            grad, = torch.autograd.grad(loss, log_probs, grad_out)
-            self.assertEqual(loss, reference_loss, atol=0, rtol=0)
-            # Collect and large-path kernels sum in different orders; observed max diff ~6e-4 (float), ~2e-12 (double).
-            reference_atol = 1e-3 if dtype == torch.float else 1e-11
-            self.assertEqual(grad, reference_grad, atol=reference_atol, rtol=0)
-
-            for _ in range(3):
-                repeated_loss = F.ctc_loss(log_probs, targets, input_lengths, target_lengths,
-                                           blank=3, reduction='none', zero_infinity=zero_infinity)
-                repeated_grad, = torch.autograd.grad(repeated_loss, log_probs, grad_out)
-                self.assertEqual(loss, repeated_loss, atol=0, rtol=0)
-                self.assertEqual(grad, repeated_grad, atol=0, rtol=0)
 
     @dtypes(torch.float16, torch.bfloat16)
     def test_rmsnorm_mixed_dtype_weight(self, device, dtype):
