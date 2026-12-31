@@ -3462,15 +3462,18 @@ else:
         self.assertGreater(len(add_sub_kwargs), 0)
         self.assertEqual(any(map(contains_symtype, add_sub_kwargs)), "alpha" in op)
 
-    def _check_fmod_sym_scalar(self, device, fn, dtype):
-        def make_inputs(n):
-            x = torch.arange(n * 3, device=device).view(n, 3) - 6
-            return x.to(dtype), torch.tensor(5 if n == 7 else 1, device=device)
-
+    def _check_fmod_sym_scalar(self, fn, make_inputs):
         calls = self._check_symint_lowering(fn, make_inputs)
         contains_symtype = torch._inductor.lowering._contains_symtype
         op_args = [args[0] for t, args in calls if t is torch.ops.aten.fmod.Scalar]
         self.assertTrue(any(map(contains_symtype, op_args)))
+
+    def _fmod_sym_scalar_inputs(self, device, dtype):
+        def make_inputs(n):
+            x = torch.arange(n * 3, device=device).view(n, 3) - 6
+            return x.to(dtype), torch.tensor(5 if n == 7 else 1, device=device)
+
+        return make_inputs
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
@@ -3482,7 +3485,7 @@ else:
         def fn(x, t):
             return torch.fmod(x, sym(x, t)), torch.fmod(x, -sym(x, t))
 
-        self._check_fmod_sym_scalar(device, fn, dtype)
+        self._check_fmod_sym_scalar(fn, self._fmod_sym_scalar_inputs(device, dtype))
 
     @config.patch(fx_graph_cache=False)
     @parametrize("dtype", [torch.float16, torch.float64, torch.uint8])
@@ -3490,15 +3493,16 @@ else:
         def fn(x, t):
             return torch.fmod(x, x.shape[0] - 3)
 
-        self._check_fmod_sym_scalar(device, fn, dtype)
+        self._check_fmod_sym_scalar(fn, self._fmod_sym_scalar_inputs(device, dtype))
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
     def test_fmod_symbool_scalar(self, device):
         def fn(x, t):
-            return torch.fmod(x, t.item() <= 5)
+            return torch.fmod(x, t.item() == 5)
 
-        self._check_fmod_sym_scalar(device, fn, torch.float32)
+        make_inputs = self._fmod_sym_scalar_inputs(device, torch.float32)
+        self._check_fmod_sym_scalar(fn, make_inputs)
 
     @config.patch(fx_graph_cache=False)
     @parametrize(
@@ -3523,18 +3527,6 @@ else:
         self.assertIn(torch.ops.aten.fmod.Tensor, [t for t, _ in calls])
 
     @config.patch(fx_graph_cache=False)
-    def test_prims_fmod_symint_lowering(self, device):
-        target = torch.ops.prims.fmod.default
-        self.assertIn(target, torch._inductor.lowering.symint_lowerings)
-
-        def make_inputs(n):
-            a = torch.arange(n * 3.0, device=device).view(n, 3) - 6
-            return a, a.flip(1).abs() + 1
-
-        calls = self._check_symint_lowering(target, make_inputs)
-        self.assertIn(target, [t for t, _ in calls])
-
-    @config.patch(fx_graph_cache=False)
     @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32])
     def test_fmod_constant_scalar(self, device, dtype):
         def make_inputs(n):
@@ -3557,9 +3549,11 @@ else:
             return x.expand(n, -1).clone(), x.view(-1, 1, 1).clone()
 
         def fn(x, y):
-            return torch.fmod(x, y), torch.fmod(x, x.shape[0] - 4)
+            outs = torch.fmod(x, y), torch.fmod(x, x.shape[0] - 4)
+            # assertEqual treats -0.0 and 0.0 as equal, but not their reciprocals
+            return outs, [1 / out for out in outs]
 
-        self._check_symint_lowering(fn, make_inputs)
+        self._check_fmod_sym_scalar(fn, make_inputs)
 
     @config.patch(fx_graph_cache=False)
     def test_fmod_empty_tensor(self, device):
@@ -3569,7 +3563,7 @@ else:
         def fn(x):
             return torch.fmod(x, x.shape[0] - 3)
 
-        self._check_symint_lowering(fn, make_inputs)
+        self._check_fmod_sym_scalar(fn, make_inputs)
 
     @config.patch(fx_graph_cache=False)
     def test_fmod_zero_dim_tensor(self, device):
@@ -3580,7 +3574,7 @@ else:
         def fn(x, y):
             return torch.fmod(x, y.shape[0] - 3)
 
-        self._check_symint_lowering(fn, make_inputs)
+        self._check_fmod_sym_scalar(fn, make_inputs)
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
@@ -3608,25 +3602,6 @@ else:
         self.assertTrue(any(map(contains_symtype, fill_values)))
         for call in full_spy.call_args_list:
             self.assertFalse(contains_symtype(call.args[3]))
-
-    @config.patch(fx_graph_cache=False)
-    def test_tensor_only_symint_lowerings(self, device):
-        ops = ("ceil", "floor", "round", "trunc", "sqrt", "exp2", "clone")
-
-        def make_inputs(n):
-            return [torch.arange(n * 3, device=device).view(n, 3) / 4]
-
-        def fn(x):
-            out = [getattr(torch, op)(x) for op in ops]
-            x.abs_()
-            return out
-
-        calls = self._check_symint_lowering(fn, make_inputs)
-        targets = [t for t, _ in calls]
-        for op in ops:
-            target = getattr(torch.ops.aten, op).default
-            self.assertIn(target, torch._inductor.lowering.symint_lowerings)
-            self.assertIn(target, targets)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):

@@ -1618,7 +1618,7 @@ def isnan(x):
     return make_pointwise(fn, override_return_dtype=torch.bool)(x)
 
 
-@register_lowering(aten.ceil, symint_args=True)
+@register_lowering(aten.ceil)
 def ceil(x):
     if is_integer_type(x):
         return clone(x)
@@ -1626,7 +1626,7 @@ def ceil(x):
     return make_pointwise(fn)(x)
 
 
-@register_lowering(aten.floor, symint_args=True)
+@register_lowering(aten.floor)
 def floor(x):
     if is_integer_type(x):
         return clone(x)
@@ -1634,7 +1634,7 @@ def floor(x):
     return make_pointwise(fn)(x)
 
 
-@register_lowering(aten.round.default, symint_args=True)
+@register_lowering(aten.round.default)
 def round(x):
     if is_integer_type(x):
         return clone(x)
@@ -1643,7 +1643,7 @@ def round(x):
         return make_pointwise(fn)(x)
 
 
-@register_lowering(aten.trunc, symint_args=True)
+@register_lowering(aten.trunc)
 def trunc(x):
     if is_integer_type(x):
         return clone(x)
@@ -4481,7 +4481,7 @@ def copy(self, src, non_blocking=False):
     return result
 
 
-@register_lowering(aten.clone, symint_args=True)
+@register_lowering(aten.clone)
 def clone(x, *, memory_format=None):
     # Don't materialize the layout here based on memory_format,
     # as we want to give the scheduler opportunity to perform layout optimization.
@@ -9157,34 +9157,30 @@ def kthvalue(self, k, dim=-1, keepdim=False):
     return values, indices
 
 
-def register_pointwise_numeric(op, name=None, triton_fallback=None, symint_args=False):
+def register_pointwise_numeric(op, name=None, triton_fallback=None):
     return register_pointwise(
         op,
         name=name,
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         triton_fallback=triton_fallback,
-        symint_args=symint_args,
     )
 
 
-def register_pointwise_numeric_ldf64(
-    op: torch._ops.OpOverloadPacket, symint_args: bool = False
-):
+def register_pointwise_numeric_ldf64(op: torch._ops.OpOverloadPacket):
     register_op_requires_libdevice_fp64(op.__name__)
     return register_pointwise(
         op,
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
-        symint_args=symint_args,
     )
 
 
 rsqrt = register_pointwise_numeric(aten.rsqrt)
 exp = register_pointwise_numeric_ldf64(aten.exp)
-exp2 = register_pointwise_numeric(aten.exp2, symint_args=True)
+exp2 = register_pointwise_numeric(aten.exp2)
 expm1 = register_pointwise_numeric(aten.expm1)
 relu = register_pointwise(aten.relu)
 sigmoid = register_pointwise_numeric_ldf64(aten.sigmoid)
-sqrt = register_pointwise_numeric_ldf64(aten.sqrt, symint_args=True)
+sqrt = register_pointwise_numeric_ldf64(aten.sqrt)
 square = register_pointwise(aten.square)
 sub = register_pointwise(
     aten.sub,
