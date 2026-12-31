@@ -51,6 +51,7 @@ from torch.fx.experimental.symbolic_shapes import (
     StatelessSymbolicContext,
     statically_known_false,
     statically_known_true,
+    sym_or,
     SYMPY_INTERP,
 )
 from torch.testing._internal.common_device_type import (
@@ -4237,6 +4238,57 @@ class TestGuardsExpressions(TestCase):
             self.assertEqual(produce(), ([], 5))
         self.assertIn("Skipping guard L['x'].size()[0] == 4", "\n".join(logs.output))
 
+    def test_equality_guard_of_produce_guards_points_at_its_caller(self):
+        import os
+
+        from torch._dynamo.source import (
+            LocalSource,
+            TensorProperty,
+            TensorPropertySource,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import EqualityConstraint
+
+        shape_env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=shape_env)
+        context = StatelessSymbolicContext(dynamic_sizes=[DimDynamic.DYNAMIC])
+        sources = [LocalSource("x"), LocalSource("y")]
+        x, y = (
+            mode.from_tensor(torch.randn(4), symbolic_context=context, source=s)
+            for s in sources
+        )
+        sizes = [TensorPropertySource(s, TensorProperty.SIZE, 0) for s in sources]
+        equalities = EqualityConstraint(
+            source_pairs=[(sizes[0], sizes[1])],
+            derived_equalities=[],
+            phantom_symbols=[],
+            relaxed_sources=set(),
+            warn_only=False,
+        )
+        shape_env.produce_guards([x, y], sources, equalities_inputs=equalities)
+        # The guard that produce_guards adds for the equality is blamed on the
+        # frame that called it, not on a frame of the ShapeEnv implementation.
+        (guard,) = shape_env.guards
+        self.assertIsInstance(guard.expr, sympy.Eq)
+        filename = guard.sloc.framework_loc.filename
+        self.assertEqual(os.path.basename(filename), os.path.basename(__file__))
+
+    def test_bound_of_a_spec_variable_points_at_the_wiring_caller(self):
+        import os
+
+        from torch.fx.experimental.dynamic_spec import IntVar
+        from torch.fx.experimental.symbolic_shapes import _wire_spec_slot
+
+        shape_env = ShapeEnv()
+        size = shape_env.create_unbacked_symint()
+        _wire_spec_slot(IntVar("a", min=3), size)
+        # The bound comes from a torch._check inside the spec wiring, and is
+        # blamed on the frame that called it.
+        slocs = shape_env.var_to_range_sloc[size.node.expr]
+        self.assertEqual(shape_env.var_to_range[size.node.expr].lower, 3)
+        filename = slocs.lower.framework_loc.filename
+        self.assertEqual(os.path.basename(filename), os.path.basename(__file__))
+
     def test_guards_gt_lt(self):
         shape_env = ShapeEnv()
         s0 = create_symint(shape_env, 6)
@@ -4257,6 +4309,54 @@ class TestGuardsExpressions(TestCase):
         self.assertFalse(
             shape_env.evaluate_guards_expression(guards, [guarding_hint_or_throw(s2)])
         )
+
+    def test_guards_or_precedence(self):
+        shape_env = ShapeEnv()
+        a = create_symint(shape_env, 120, duck=False)
+        b = create_symint(shape_env, 5, duck=False)
+
+        guard_bool(a == 120)
+        guard_bool(sym_or(b == 1, b == 5))
+
+        guards = shape_env.produce_guards_expression([a, b])
+        self.assertTrue(shape_env.evaluate_guards_expression(guards, [120, 5]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [70, 5]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [120, 1]))
+
+    def test_guards_trailing_or_precedence(self):
+        shape_env = ShapeEnv()
+        a = create_symint(shape_env, 10, duck=False)
+        b = create_symint(shape_env, 3, duck=False)
+        c = create_symint(shape_env, 4, duck=False)
+
+        guard_bool(a == 10)
+        guard_bool(sym_or(b != 5, c != 6))
+
+        guards = shape_env.produce_guards_expression([a, b, c])
+        self.assertIn("(L['t1'] != 5 or L['t2'] != 6)", guards)
+        self.assertTrue(shape_env.evaluate_guards_expression(guards, [10, 3, 4]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [99, 3, 4]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [10, 5, 6]))
+        self.assertFalse(shape_env.evaluate_guards_expression(guards, [10, 3, 1]))
+
+    def test_guards_single_or_and_only_no_redundant_parens(self):
+        shape_env = ShapeEnv()
+        a = create_symint(shape_env, 5, duck=False)
+        with mock.patch.object(
+            shape_env,
+            "produce_guards",
+            return_value=["L['t0'] == 1 or L['t0'] == 5"],
+        ):
+            guards_single = shape_env.produce_guards_expression([a])
+        self.assertEqual(guards_single, "L['t0'] == 1 or L['t0'] == 5")
+
+        with mock.patch.object(
+            shape_env,
+            "produce_guards",
+            return_value=["L['t0'] > 5", "L['t0'] < 7"],
+        ):
+            guards_and = shape_env.produce_guards_expression([a])
+        self.assertEqual(guards_and, "L['t0'] > 5 and L['t0'] < 7")
 
     def test_guards_float_print(self):
         shape_env = ShapeEnv()
