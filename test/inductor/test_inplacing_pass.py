@@ -852,6 +852,45 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         self.assertEqual(actual, expected)
         self.assertEqual(actual_x, expected_x)
 
+    def test_foreach_copy_back_after_earlier_reinplace(self):
+        def f(x, y, indices, values):
+            x.index_put_((indices,), values)
+            y.index_put_((indices,), values)
+            torch._foreach_add_([x, y], 1)
+            return x.sin(), y.cos()
+
+        inputs = (
+            torch.randn(8, device=device),
+            torch.randn(8, device=device),
+            torch.tensor([1, 3], device=device),
+            torch.tensor([10.0, 20.0], device=device),
+        )
+        gm = make_fx(torch.func.functionalize(f), tracing_mode="fake")(*inputs)
+        foreach = next(n for n in gm.graph.nodes if n.target in inplaceable_foreach_ops)
+        inplace_target = inplaceable_foreach_ops[foreach.target].inplace_op
+
+        reinplace_inplaceable_ops_core(gm.graph)
+
+        self.assertIs(foreach.target, inplace_target)
+        self.assertFalse(
+            any(node.target is aten.copy_.default for node in gm.graph.nodes)
+        )
+        self.assertFalse(
+            any(
+                node.target is operator.getitem and node.args[0] is foreach
+                for node in gm.graph.nodes
+            )
+        )
+        gm.graph.lint()
+        gm.recompile()
+        expected_x, expected_y = inputs[0].clone(), inputs[1].clone()
+        expected = f(expected_x, expected_y, inputs[2], inputs[3])
+        actual_x, actual_y = inputs[0].clone(), inputs[1].clone()
+        actual = gm(actual_x, actual_y, inputs[2], inputs[3])
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_x, expected_x)
+        self.assertEqual(actual_y, expected_y)
+
     def test_reinplacement_rewired_lowering_survives_full_refresh(self):
         def f(x, y):
             torch._foreach_add_([x], [y])
@@ -1748,20 +1787,13 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         self.assertEqual(self.get_not_inplaced_count(gm.graph), 0)
         self.assertEqual(self._count_copies(gm.graph), 0)
 
-    @parametrize("enable_v2", [False, True])
-    def test_copy_back_of_repeated_input(self, enable_v2):
+    def test_copy_back_of_repeated_input(self):
+        # Only v1 can pass the same input for two mutable arguments:
+        # auto_functionalized_v2 deduplicates its bases, so it never
+        # produces two base entries for one input.
         def f(inp, x):
             op = torch.ops._reinplacing.sin_cos.default
-            if enable_v2:
-                af = auto_functionalized_v2(
-                    op,
-                    x=inp,
-                    _out_sin_base_index=0,
-                    _out_cos_base_index=1,
-                    _all_bases=[x, x],
-                )
-            else:
-                af = auto_functionalized(op, x=inp, out_sin=x, out_cos=x)
+            af = auto_functionalized(op, x=inp, out_sin=x, out_cos=x)
             aten.copy_.default(x, af[2])
             return ()
 
@@ -1778,8 +1810,8 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         gm.recompile()
         gm(inp, x)
         self.assertEqual(x, inp.cos())
-        # Arg 0 (out_sin / base 0) is reinplaced and arg 1 (out_cos / base 1)
-        # is cloned, so copying arg 1's result back into x must stay.
+        # Arg 0 (out_sin) is reinplaced and arg 1 (out_cos) is cloned, so
+        # copying arg 1's result back into x must stay.
         self.assertEqual(not_inplaced, 1)
         self.assertEqual(copies, 1)
 

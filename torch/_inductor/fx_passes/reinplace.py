@@ -991,7 +991,7 @@ def reinplace_inplaceable_ops_core(
                     continue
                 # Successful reinplacement removes this copyback, so it cannot
                 # overwrite a live functional result. Other later writes still matter.
-                if mutation is removable_copyback or mutation in output_copybacks:
+                if mutation is removable_copyback:
                     continue
                 if any_use_of_views_after_node(
                     mutation,
@@ -1225,12 +1225,33 @@ def reinplace_inplaceable_ops_core(
                     break
                 output_replacements.update(planned)
 
+            # A copy of this argument's own updated output back into its
+            # input is not a later write that blocks reinplacement, even
+            # when that output cannot be rewired and the copy stays.
+            own_copybacks = {}
+            if trigger in (
+                ReInplaceTrigger.AUTO_FUNC_V1,
+                ReInplaceTrigger.AUTO_FUNC_V2,
+            ) and isinstance(mutated_arg, torch.fx.Node):
+                mutated_base = _get_view_base(mutated_arg)
+                for result in replacement_users:
+                    for user in result.users:
+                        if (
+                            user.target is aten.copy_.default
+                            and user.args[1] is result
+                            and isinstance(user.args[0], torch.fx.Node)
+                            and user.args[0] in (mutated_arg, mutated_base)
+                            and user.args[0].op in ("placeholder", "get_attr")
+                        ):
+                            own_copybacks[user] = user.args[0]
+
             output_copybacks = {}
             if trigger in (
                 ReInplaceTrigger.AUTO_FUNC_V1,
                 ReInplaceTrigger.AUTO_FUNC_V2,
             ):
-                # Decomposition will write each rewired output into its input.
+                # After decomposition the uncloned input is the rewired
+                # output, so this copy_ is a self-copy.
                 for result, dst in output_replacements.items():
                     for user in result.users:
                         if (
@@ -1255,7 +1276,7 @@ def reinplace_inplaceable_ops_core(
                 and outputs_safe
             )
             if should_attempt_reinplace and can_inplace(
-                node, mutated_arg, output_copybacks
+                node, mutated_arg, {**own_copybacks, **output_copybacks}
             ):
                 # In general, we probably do not need those optimizations.
                 copy_node = copy_node_for_reinplaced_arg(node, mutated_arg)
@@ -1633,12 +1654,41 @@ def reinplace_inplaceable_ops_core(
                     can_rewire_results = False
                     break
 
-            if not all((arg, node) in copy_args_to_copy_nodes for arg in mutated_args):
+            # Match each copy-back at the rewrite site: an earlier
+            # reinplacement may have redirected this node's inputs to the
+            # graph inputs after copy-backs were first recorded, so the
+            # recorded key can still name the pre-redirect input. A copy
+            # only counts when its source is this node's result for the
+            # same list position as its destination, so a copy of another
+            # input's updated value stays.
+            foreach_copybacks: list[torch.fx.Node] = []
+            for index, arg in enumerate(mutated_args):
+                candidates = [
+                    copy_node
+                    for copy_node in copy_nodes.get(arg, ())
+                    if not copy_node._erased
+                    and copy_node.args[0] is arg
+                    and isinstance(copy_node.args[1], torch.fx.Node)
+                    and copy_node.args[1].target is operator.getitem
+                    and copy_node.args[1].args[0] is node
+                    and isinstance(copy_node.args[1].args[1], int)
+                    and copy_node.args[1].args[1] % len(mutated_args) == index
+                ]
+                recorded = copy_args_to_copy_nodes.get((arg, node))
+                if recorded is not None and not recorded._erased:
+                    candidates.append(recorded)
+                if not candidates:
+                    break
+                foreach_copybacks.append(
+                    min(candidates, key=node_order.__getitem__)
+                )
+            if len(foreach_copybacks) != len(mutated_args):
                 continue
 
-            if can_rewire_results and can_inplace(node, mutated_args):
-                for arg in mutated_args:
-                    copy_node = copy_args_to_copy_nodes[(arg, node)]
+            if can_rewire_results and can_inplace(
+                node, mutated_args, foreach_copybacks
+            ):
+                for copy_node in foreach_copybacks:
                     replacements[copy_node] = copy_node.args[0]
                 replacements.update(result_replacements)
 
