@@ -1174,6 +1174,7 @@ class TestAOTCompile(AOTCompileTestCase):
                 compiled_fn = fn_c.aot_compile(((x,), {}))
             # The warning points at the caller, not at torch.
             self.assertEqual(w.filename, __file__)
+            self.assertIn("pytorch/pytorch/issues/212076", str(w.warning))
             compiled_fn.save_compiled_function(self.path())
             with open(self.path(), "rb") as f, warns("load_compiled_function" + tail):
                 torch.compiler.load_compiled_function(f)

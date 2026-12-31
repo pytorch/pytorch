@@ -7,7 +7,8 @@
 are deprecated since PyTorch 2.17 and will be removed in 2.19. Calling either one
 emits a `FutureWarning`. Use {ref}`torch.precompile <torch.compiler_precompile>`
 instead; {ref}`Migrating from aot_compile <torch.compiler_precompile_migrating>`
-maps each call on this page to its replacement.
+maps each call on this page to its replacement. The removal is tracked in
+[#212076](https://github.com/pytorch/pytorch/issues/212076).
 :::
 
 `torch.compile().aot_compile()` performs ahead-of-time (AOT) compilation on a
