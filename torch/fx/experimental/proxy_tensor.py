@@ -2679,10 +2679,142 @@ class _ModuleNotInstalledAsSubmoduleError(NameError):
     pass
 
 
-# Base class for inline _ModuleStackTracer.__init__.AttrProxy
+# Base class of the AttrProxy classes that _make_attr_proxy_type creates
 class _AttrProxy:
     def reset_proxy_mapping(self, base: Module, path: str) -> None:
         pass
+
+
+def _make_attr_proxy_type(
+    tracer: _ModuleStackTracer,
+) -> Callable[[Module | _AttrProxy, str], _AttrProxy]:
+    # Build a wrapper around _AttrProxy to provide the tracer. We can't
+    # store it on _AttrProxy itself because we mimic the underlying class
+    # (including its attributes).
+    class AttrProxy(_AttrProxy):
+        def __init__(self, base: Module | _AttrProxy, path: str) -> None:
+            if isinstance(base, _AttrProxy):
+                base = base.get_base()  # type: ignore[attr-defined]
+
+            if not isinstance(base, Module):
+                raise AssertionError(f"Expected Module, got {type(base)}")
+            # Class is modified to be a subclass of torch.nn.Module
+            # Warning: We blow away our own attributes here to mimic the base class
+            # - so don't expect `self.x` to do anything useful.
+            # pyrefly: ignore [no-matching-overload]
+
+            self.__class__ = type(
+                base.__class__.__name__,
+                (self.__class__, base.__class__),
+                {},
+            )
+            self.__dict__ = base.__dict__
+            self.__class__.__module__ = base.__class__.__module__
+            self.__class__.__qualname__ = base.__class__.__qualname__
+
+            # This overwrites any existing paths if `base` is an AttrProxy
+            tracer.proxy_paths[self] = path
+            tracer.proxy_modules[self] = base
+
+        def __getattr__(self, name: str) -> AttrProxy:
+            if not isinstance(self, Module):
+                raise AssertionError(f"Expected Module, got {type(self)}")
+            # Calling into torch.nn.Module.__getattr__ with super(),
+            # That __getattr__ is patched to be module_getattr_wrapper in _symbolic_trace.py.
+            # which then calls into _ModuleStackTracer.getattr
+            attr_val = super().__getattr__(name)  # type: ignore[misc]
+            if not isinstance(attr_val, Module):
+                return attr_val
+
+            return AttrProxy(attr_val, tracer.proxy_paths[self] + "." + name)
+
+        def get_base(self) -> Module:
+            return tracer.proxy_modules[self]
+
+        def __getitem__(self, idx: int | slice) -> AttrProxy:
+            if isinstance(idx, slice):
+                if isinstance(self, torch.nn.Sequential):
+                    # Copied from nn/modules/container.py
+                    res = torch.nn.Sequential(
+                        OrderedDict(list(self._modules.items())[idx])
+                    )
+
+                    return AttrProxy(res, f"{tracer.proxy_paths[self]}.{idx}")
+                elif isinstance(self, torch.nn.ModuleList):
+                    # Copied from nn/modules/container.py
+                    res = torch.nn.ModuleList(list(self._modules.values())[idx])
+
+                    return AttrProxy(res, f"{tracer.proxy_paths[self]}.{idx}")
+
+            return super().__getitem__(idx)  # type: ignore[misc]
+
+        @property
+        def _modules(self) -> dict[str, AttrProxy]:
+            if "_modules" not in self.__dict__:
+                raise AssertionError("_modules not in __dict__")
+            submodules = self.__dict__["_modules"]
+            if not isinstance(submodules, dict):
+                raise AssertionError(f"Expected dict, got {type(submodules)}")
+            # pyrefly: ignore [bad-return]
+            return {
+                key: (
+                    AttrProxy(value, tracer.proxy_paths[self] + "." + str(key))  # type: ignore[misc]
+                    if value is not None
+                    else value
+                )
+                for key, value in submodules.items()
+            }
+
+    return AttrProxy
+
+
+def _collect_submodule_paths(scope_root: Module) -> tuple[dict[Module, str], bool]:
+    """Map each submodule of ``scope_root`` to the first path that reaches it, and
+    report whether some submodule is reachable by more than one path."""
+    paths: dict[Module, str] = {}
+    has_shared_module = False
+    for name, m in scope_root.named_modules(remove_duplicate=False):
+        if m in paths:
+            log.info(
+                "Shared module found between %s and %s, AttrProxy is enabled.",
+                paths[m],
+                name,
+            )
+            has_shared_module = True
+        else:
+            paths[m] = name
+    return paths, has_shared_module
+
+
+def _delete_proxy_attr(obj: Module, target: str) -> bool:
+    # Copied from fx/graph_module.py
+    # Customized it for proxy type
+    atoms = target.split(".")
+    path, target_submod = atoms[:-1], atoms[-1]
+    if not isinstance(obj, Module):
+        raise AssertionError(f"Expected Module, got {type(obj)}")
+    mod = obj
+
+    # Get the parent module
+    # pyrefly: ignore [bad-assignment]
+    for item in path:
+        if not hasattr(mod, item):
+            return False
+
+        mod = getattr(mod, item)
+
+        if not isinstance(mod, (_AttrProxy, Module)):
+            return False
+
+    if not hasattr(mod, target_submod):
+        return False
+
+    # At least the leaf module should be proxy type.
+    if not isinstance(getattr(mod, target_submod), _AttrProxy):
+        return False
+
+    delattr(mod, target_submod)
+    return True
 
 
 class _ModuleStackTracer(PythonKeyTracer):
@@ -2732,99 +2864,11 @@ class _ModuleStackTracer(PythonKeyTracer):
             self.enable_attr_proxy = parent.enable_attr_proxy
             self.submodule_paths = parent.submodule_paths
         else:
-            self.enable_attr_proxy = False
-            self.submodule_paths = {}
-            for name, m in self.scope_root.named_modules(remove_duplicate=False):
-                if m in self.submodule_paths:
-                    log.info(
-                        "Shared module found between %s and %s, AttrProxy is enabled.",
-                        self.submodule_paths[m],
-                        name,
-                    )
-                    self.enable_attr_proxy = True
-                else:
-                    self.submodule_paths[m] = name
+            paths, has_shared_module = _collect_submodule_paths(self.scope_root)
+            self.enable_attr_proxy = has_shared_module
+            self.submodule_paths = paths
 
-        # Build a wrapper around _AttrProxy to provide the tracer. We can't
-        # store it on _AttrProxy itself because we mimic the underlying class
-        # (including its attributes).
-        tracer = self
-
-        class AttrProxy(_AttrProxy):
-            def __init__(self, base: Module | _AttrProxy, path: str) -> None:
-                if isinstance(base, _AttrProxy):
-                    base = base.get_base()  # type: ignore[attr-defined]
-
-                if not isinstance(base, Module):
-                    raise AssertionError(f"Expected Module, got {type(base)}")
-                # Class is modified to be a subclass of torch.nn.Module
-                # Warning: We blow away our own attributes here to mimic the base class
-                # - so don't expect `self.x` to do anything useful.
-                # pyrefly: ignore [no-matching-overload]
-
-                self.__class__ = type(
-                    base.__class__.__name__,
-                    (self.__class__, base.__class__),
-                    {},
-                )
-                self.__dict__ = base.__dict__
-                self.__class__.__module__ = base.__class__.__module__
-                self.__class__.__qualname__ = base.__class__.__qualname__
-
-                # This overwrites any existing paths if `base` is an AttrProxy
-                tracer.proxy_paths[self] = path
-                tracer.proxy_modules[self] = base
-
-            def __getattr__(self, name: str) -> AttrProxy:
-                if not isinstance(self, Module):
-                    raise AssertionError(f"Expected Module, got {type(self)}")
-                # Calling into torch.nn.Module.__getattr__ with super(),
-                # That __getattr__ is patched to be module_getattr_wrapper in _symbolic_trace.py.
-                # which then calls into _ModuleStackTracer.getattr
-                attr_val = super().__getattr__(name)  # type: ignore[misc]
-                if not isinstance(attr_val, Module):
-                    return attr_val
-
-                return AttrProxy(attr_val, tracer.proxy_paths[self] + "." + name)
-
-            def get_base(self) -> Module:
-                return tracer.proxy_modules[self]
-
-            def __getitem__(self, idx: int | slice) -> AttrProxy:
-                if isinstance(idx, slice):
-                    if isinstance(self, torch.nn.Sequential):
-                        # Copied from nn/modules/container.py
-                        res = torch.nn.Sequential(
-                            OrderedDict(list(self._modules.items())[idx])
-                        )
-
-                        return AttrProxy(res, f"{tracer.proxy_paths[self]}.{idx}")
-                    elif isinstance(self, torch.nn.ModuleList):
-                        # Copied from nn/modules/container.py
-                        res = torch.nn.ModuleList(list(self._modules.values())[idx])
-
-                        return AttrProxy(res, f"{tracer.proxy_paths[self]}.{idx}")
-
-                return super().__getitem__(idx)  # type: ignore[misc]
-
-            @property
-            def _modules(self) -> dict[str, AttrProxy]:
-                if "_modules" not in self.__dict__:
-                    raise AssertionError("_modules not in __dict__")
-                submodules = self.__dict__["_modules"]
-                if not isinstance(submodules, dict):
-                    raise AssertionError(f"Expected dict, got {type(submodules)}")
-                # pyrefly: ignore [bad-return]
-                return {
-                    key: (
-                        AttrProxy(value, tracer.proxy_paths[self] + "." + str(key))  # type: ignore[misc]
-                        if value is not None
-                        else value
-                    )
-                    for key, value in submodules.items()
-                }
-
-        self.proxy_type = AttrProxy
+        self.proxy_type = _make_attr_proxy_type(self)
 
     def path_of_module(self, mod: Module) -> str:
         """
@@ -2898,6 +2942,11 @@ class _ModuleStackTracer(PythonKeyTracer):
             for key, val in self.tensor_tracker.items():
                 _FAKE_TENSOR_ID_TO_PROXY_MAP_FOR_EXPORT[id(key)] = val.proxy.node
 
+        self._replace_proxy_submodules()
+
+        return res
+
+    def _replace_proxy_submodules(self) -> None:
         # Since we are making _AttrProxy mimic the original
         # submodule, when someone registers a module directly
         # to the tracer while tracing, the proxy object gets registered
@@ -2908,42 +2957,10 @@ class _ModuleStackTracer(PythonKeyTracer):
             if module in self.proxy_modules:
                 proxy_module_names_to_be_replaced.append((name, module))
 
-        def _delete_proxy_attr(obj: Module, target: str) -> bool:
-            # Copied from fx/graph_module.py
-            # Customized it for proxy type
-            atoms = target.split(".")
-            path, target_submod = atoms[:-1], atoms[-1]
-            if not isinstance(obj, Module):
-                raise AssertionError(f"Expected Module, got {type(obj)}")
-            mod = obj
-
-            # Get the parent module
-            # pyrefly: ignore [bad-assignment]
-            for item in path:
-                if not hasattr(mod, item):
-                    return False
-
-                mod = getattr(mod, item)
-
-                if not isinstance(mod, (_AttrProxy, Module)):
-                    return False
-
-            if not hasattr(mod, target_submod):
-                return False
-
-            # At least the leaf module should be proxy type.
-            if not isinstance(getattr(mod, target_submod), _AttrProxy):
-                return False
-
-            delattr(mod, target_submod)
-            return True
-
         for proxy_module_name, proxy_module in proxy_module_names_to_be_replaced:
             _delete_proxy_attr(self.root, proxy_module_name)
             actual_module = self.proxy_modules[proxy_module]
             _assign_attr(actual_module, self.root, proxy_module_name)
-
-        return res
 
     def call_module(
         self,
