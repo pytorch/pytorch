@@ -7555,91 +7555,8 @@ class ShapeEnv:
         # var_to_range bounds
         tgt_bound = None
         if a in self.var_to_range:
-            src_bound = self.var_to_range[a]
-
-            # First, refine the value range of a based on the computed value range
-            # of tgt.  This is always OK to do, even if we decide not to do the
-            # substitution in the end.  This might be a no-op, if a already has
-            # a tighter bound
-            tgt_bound = self.bound_sympy(tgt)
-            self._update_var_to_range(a, tgt_bound)
-
-            # Next, check if we can update the range of free symbols in tgt
-            # based on the range in a. But only do it if:
-            #  - the source bound non-trivially improves over what we get out of
-            #    the existing bounds.
-            #  - the replacement is univariate and we can invert the tgt expression
-            if not tgt_bound.issubset(src_bound) and len(tgt.free_symbols) == 1:
-                b = next(iter(tgt.free_symbols))
-                # Try to invert the equality
-                r = try_solve(
-                    sympy.Eq(a, tgt),
-                    b,
-                    floordiv_inequality=False,
-                    bounds=self.bound_sympy,
-                )
-                if r is not None:
-                    self.log.debug(
-                        "set_replacement: solve for %s in %s == %s gives %s",
-                        b,
-                        a,
-                        tgt,
-                        r,
-                    )
-                    # The solution here can be non-integral, for example, if
-                    # we have s0 = 2*s1, then s1 = s0/2.  What we would like
-                    # to do is calculated the bounds in arbitrary precision,
-                    # and then requantize the bound to integers when we are
-                    # done.
-                    rat_b_bound = self.bound_sympy(r[1])
-                    b_bound = ValueRanges(
-                        CeilToInt(rat_b_bound.lower), FloorToInt(rat_b_bound.upper)
-                    )
-                    self._update_var_to_range(b, b_bound, self.var_to_range_sloc[a])
-                    tgt_bound = self.bound_sympy(tgt)
-                    # The backed_size_oblivious clamp may keep b wider than
-                    # src_bound; the subset check below then skips the replacement.
-                    if not tgt_bound.issubset(src_bound) and not (
-                        config.backed_size_oblivious and symbol_is_type(b, SymT.SIZE)
-                    ):
-                        raise AssertionError(
-                            f"{tgt_bound=} not a subset of {src_bound=}"
-                        )
-
-            # Now, decide if we will do the substitution.
-            #
-            #  - If the source has a non-trivial range, only substitute if
-            #    we preserve this range.  Note that we may have propagated
-            #    the src_range to free variables in tgt when tgt is univariate
-            #    and we could find an inverse, which helps us achieve this.
-            #    This ensures we never "forget" about user defined ranges,
-            #    even if they end up being defined on composite formulas
-            #    like s0 + s1.
-
-            if not tgt_bound.issubset(src_bound):
-                self.log.debug(
-                    "skipped set_replacement %s = %s (%s) [%s not subset of %s]",
-                    a,
-                    tgt,
-                    msg,
-                    tgt_bound,
-                    src_bound,
-                )
-                return
-            elif (
-                config.backed_size_oblivious
-                and symbol_is_type(a, SymT.SIZE)
-                and tgt.is_number
-                and tgt < 2
-            ):
-                # backed_size_oblivious never specializes a backed symbol to a
-                # constant below 2; the guard is still installed.
-                self.log.debug(
-                    "skipped set_replacement %s = %s (%s) [backed_size_oblivious]",
-                    a,
-                    tgt,
-                    msg,
-                )
+            tgt_bound = self._refine_ranges_for_replacement(a, tgt, msg)
+            if tgt_bound is None:
                 return
 
         if isinstance(tgt, (sympy.Integer, sympy.Float)):
@@ -7684,6 +7601,100 @@ class ShapeEnv:
         # When specializing 'a == tgt', the equality should be also conveyed to
         # Z3, in case an expression uses 'a'.
         self._add_target_expr(sympy.Eq(a, tgt, evaluate=False))
+
+    def _refine_ranges_for_replacement(
+        self, a: sympy.Symbol, tgt: sympy.Expr, msg: str
+    ) -> ValueRanges[sympy.Expr] | None:
+        """
+        Refines the range of a, and of the free symbol of tgt when it is the only
+        one, from the replacement a == tgt. Returns the range of tgt, or None if
+        the replacement must be skipped.
+        """
+        src_bound = self.var_to_range[a]
+
+        # First, refine the value range of a based on the computed value range
+        # of tgt.  This is always OK to do, even if we decide not to do the
+        # substitution in the end.  This might be a no-op, if a already has
+        # a tighter bound
+        tgt_bound = self.bound_sympy(tgt)
+        self._update_var_to_range(a, tgt_bound)
+
+        # Next, check if we can update the range of free symbols in tgt
+        # based on the range in a. But only do it if:
+        #  - the source bound non-trivially improves over what we get out of
+        #    the existing bounds.
+        #  - the replacement is univariate and we can invert the tgt expression
+        if not tgt_bound.issubset(src_bound) and len(tgt.free_symbols) == 1:
+            b = next(iter(tgt.free_symbols))
+            # Try to invert the equality
+            r = try_solve(
+                sympy.Eq(a, tgt),
+                b,
+                floordiv_inequality=False,
+                bounds=self.bound_sympy,
+            )
+            if r is not None:
+                self.log.debug(
+                    "set_replacement: solve for %s in %s == %s gives %s",
+                    b,
+                    a,
+                    tgt,
+                    r,
+                )
+                # The solution here can be non-integral, for example, if
+                # we have s0 = 2*s1, then s1 = s0/2.  What we would like
+                # to do is calculated the bounds in arbitrary precision,
+                # and then requantize the bound to integers when we are
+                # done.
+                rat_b_bound = self.bound_sympy(r[1])
+                b_bound = ValueRanges(
+                    CeilToInt(rat_b_bound.lower), FloorToInt(rat_b_bound.upper)
+                )
+                self._update_var_to_range(b, b_bound, self.var_to_range_sloc[a])
+                tgt_bound = self.bound_sympy(tgt)
+                # The backed_size_oblivious clamp may keep b wider than
+                # src_bound; the subset check below then skips the replacement.
+                if not tgt_bound.issubset(src_bound) and not (
+                    config.backed_size_oblivious and symbol_is_type(b, SymT.SIZE)
+                ):
+                    raise AssertionError(f"{tgt_bound=} not a subset of {src_bound=}")
+
+        # Now, decide if we will do the substitution.
+        #
+        #  - If the source has a non-trivial range, only substitute if
+        #    we preserve this range.  Note that we may have propagated
+        #    the src_range to free variables in tgt when tgt is univariate
+        #    and we could find an inverse, which helps us achieve this.
+        #    This ensures we never "forget" about user defined ranges,
+        #    even if they end up being defined on composite formulas
+        #    like s0 + s1.
+
+        if not tgt_bound.issubset(src_bound):
+            self.log.debug(
+                "skipped set_replacement %s = %s (%s) [%s not subset of %s]",
+                a,
+                tgt,
+                msg,
+                tgt_bound,
+                src_bound,
+            )
+            return None
+        elif (
+            config.backed_size_oblivious
+            and symbol_is_type(a, SymT.SIZE)
+            and tgt.is_number
+            and tgt < 2
+        ):
+            # backed_size_oblivious never specializes a backed symbol to a
+            # constant below 2; the guard is still installed.
+            self.log.debug(
+                "skipped set_replacement %s = %s (%s) [backed_size_oblivious]",
+                a,
+                tgt,
+                msg,
+            )
+            return None
+        return tgt_bound
 
     def _add_divisible(self, expr: sympy.Expr) -> None:
         self.divisible.add(expr)
