@@ -4899,6 +4899,67 @@ _binary_op_lookup = [
 ]
 
 
+def _check_inline_arguments(
+    func: BaseUserFunctionVariable,
+    code: types.CodeType,
+    args: list[VariableTracker],
+    sub_locals: dict[str, Any],
+) -> None:
+    for v in sub_locals.values():
+        if not isinstance(v, VariableTracker):
+            unimplemented(
+                gb_type="Encountered unconverted argument when attempting to inline",
+                context=f"func: {func}, arg: {v}",
+                explanation="An argument to an inlined function was not successfully converted to a VariableTracker.",
+                hints=[*graph_break_hints.DYNAMO_BUG],
+            )
+
+    if code.co_name in (
+        "__setitem__",
+        "__setattr__",
+        "__delitem__",
+        "__delattr__",
+    ) and not (
+        args
+        and isinstance(
+            args[0],
+            (
+                variables.UserDefinedObjectVariable,
+                variables.UserDefinedClassVariable,
+            ),
+        )
+    ):
+        unimplemented(
+            gb_type="Unsupported __setitem__/__setattr__/__delitem__/__delattr__ inline attempt",
+            context=f"code name: {code.co_name}, args: {args}",
+            explanation=f"Attempted to inline {code.co_name} where first argument (self) is not a user-defined object.",
+            hints=[],
+        )
+
+
+def _record_inlined_graphmodule(
+    parent: InstructionTranslatorBase, arg0: VariableTracker
+) -> None:
+    # Detect inline GraphModule calls in order to propagate node metadata,
+    # by checking if the first argument (self) is a variable tracking a GraphModule.
+    # For unrealized lazy VTs, use peek_type to skip non-Module args
+    # without realizing them (which would install unnecessary guards).
+    if isinstance(arg0, LazyVariableTracker) and not arg0.is_realized():
+        if not issubclass(arg0.peek_type(), torch.nn.Module):
+            return
+        arg0 = arg0.realize()
+
+    if isinstance(arg0, NNModuleVariable):
+        module = parent.output.get_submodule(arg0.module_key)
+    elif isinstance(arg0, UnspecializedNNModuleVariable):
+        module = arg0.value
+    else:
+        return
+    if isinstance(module, torch.fx.GraphModule):
+        context = code_context.get_context(module.forward.__code__)
+        context["orig_graphmodule"] = weakref.ref(module)
+
+
 class InliningInstructionTranslator(InstructionTranslatorBase):
     """Trace and inline a called method"""
 
@@ -5037,37 +5098,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 tracing_ctx.previously_inlined_functions[code] = result
 
         sub_locals = func.bind_args(parent, args, kwargs)
-
-        for v in itertools.chain(sub_locals.values()):
-            if not isinstance(v, VariableTracker):
-                unimplemented(
-                    gb_type="Encountered unconverted argument when attempting to inline",
-                    context=f"func: {func}, arg: {v}",
-                    explanation="An argument to an inlined function was not successfully converted to a VariableTracker.",
-                    hints=[*graph_break_hints.DYNAMO_BUG],
-                )
-
-        if code.co_name in (
-            "__setitem__",
-            "__setattr__",
-            "__delitem__",
-            "__delattr__",
-        ) and not (
-            args
-            and isinstance(
-                args[0],
-                (
-                    variables.UserDefinedObjectVariable,
-                    variables.UserDefinedClassVariable,
-                ),
-            )
-        ):
-            unimplemented(
-                gb_type="Unsupported __setitem__/__setattr__/__delitem__/__delattr__ inline attempt",
-                context=f"code name: {code.co_name}, args: {args}",
-                explanation=f"Attempted to inline {code.co_name} where first argument (self) is not a user-defined object.",
-                hints=[],
-            )
+        _check_inline_arguments(func, code, args, sub_locals)
 
         suffix = ""
         # TODO: mlazos, add support for enabling multiple artifact logs
@@ -5085,61 +5116,28 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         trace_call_log.debug("%s", LazyString(get_trace_call_log_str))
         log.debug("INLINING %s%s, %s", code, suffix, result.reason)
 
-        # Detect inline GraphModule calls in order to propagate node metadata,
-        # by checking if the first argument (self) is a variable tracking a GraphModule.
-        # For unrealized lazy VTs, use peek_type to skip non-Module args
-        # without realizing them (which would install unnecessary guards).
         if args:
-            arg0 = args[0]
-            should_check = True
-            if isinstance(arg0, LazyVariableTracker) and not arg0.is_realized():
-                if issubclass(arg0.peek_type(), torch.nn.Module):
-                    arg0 = arg0.realize()
-                else:
-                    should_check = False
-
-            if should_check:
-                if isinstance(arg0, NNModuleVariable):
-                    module = parent.output.get_submodule(arg0.module_key)
-                    if isinstance(module, torch.fx.GraphModule):
-                        code_context.get_context(module.forward.__code__)[
-                            "orig_graphmodule"
-                        ] = weakref.ref(module)
-                elif isinstance(arg0, UnspecializedNNModuleVariable):
-                    module = arg0.value
-                    if isinstance(module, torch.fx.GraphModule):
-                        code_context.get_context(module.forward.__code__)[
-                            "orig_graphmodule"
-                        ] = weakref.ref(module)
+            _record_inlined_graphmodule(parent, args[0])
 
         if isinstance(func, SkipFunctionVariable):
             raise AssertionError(
                 "expected not isinstance(func, SkipFunctionVariable) to be true"
             )
-        tracer: InliningInstructionTranslator
-        if is_generator(code):
-            tracer = InliningGeneratorInstructionTranslator(
-                parent,
-                code,
-                sub_locals,
-                parent.symbolic_globals,
-                parent.symbolic_torch_function_state,
-                parent.symbolic_stream_state,
-                func,
-                allow_nested_graph_breaks=allow_nested_graph_breaks,
-            )
-        else:
-            tracer = InliningInstructionTranslator(
-                parent,
-                code,
-                sub_locals,
-                parent.symbolic_globals,
-                parent.symbolic_torch_function_state,
-                parent.symbolic_stream_state,
-                func,
-                allow_nested_graph_breaks=allow_nested_graph_breaks,
-            )
-        return tracer
+        tracer_cls = (
+            InliningGeneratorInstructionTranslator
+            if is_generator(code)
+            else InliningInstructionTranslator
+        )
+        return tracer_cls(
+            parent,
+            code,
+            sub_locals,
+            parent.symbolic_globals,
+            parent.symbolic_torch_function_state,
+            parent.symbolic_stream_state,
+            func,
+            allow_nested_graph_breaks=allow_nested_graph_breaks,
+        )
 
     def inline_call_(self) -> VariableTracker:
         parent = self.parent
