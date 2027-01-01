@@ -432,6 +432,17 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     return x
 
 
+def _is_comparison_node(node: torch.fx.Node | None) -> bool:
+    return node is not None and getattr(node.target, "overloadpacket", None) in (
+        aten.eq,
+        aten.ne,
+        aten.lt,
+        aten.le,
+        aten.gt,
+        aten.ge,
+    )
+
+
 def transform_args(
     args: list[Any],
     kwargs: dict[str, Any],
@@ -482,13 +493,27 @@ def transform_args(
                 if (
                     dtype in (torch.float16, torch.bfloat16)
                     and arg.get_dtype() == torch.float64
-                    and device.type == "cuda"
-                    and is_triton(device)
-                    and config.triton.codegen_upcast_to_fp32
+                    and (
+                        (
+                            device.type == "cuda"
+                            and is_triton(device)
+                            and config.triton.codegen_upcast_to_fp32
+                        )
+                        or (
+                            config.emulate_precision_casts_on_saved_tensors
+                            and device.type == "cpu"
+                            and len(arg.get_size()) == 0
+                        )
+                    )
+                    # Eager's comparisons round float64 to dtype once.
+                    and not (
+                        config.emulate_precision_casts_on_saved_tensors
+                        and _is_comparison_node(getattr(V.graph, "current_node", None))
+                    )
                 ):
                     # Promotion keeps its path through float32 (in which eager's
-                    # add, sub and mul read CPU scalars): Triton's to_dtype now
-                    # rounds float64 to dtype once, for explicit conversions.
+                    # add, sub, mul and div read CPU scalars): to_dtype rounds
+                    # float64 to dtype once, for explicit conversions.
                     arg = to_dtype(arg, torch.float32)
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
@@ -1077,9 +1102,7 @@ def make_pointwise(
 
             round_inputs = not isinstance(V.graph, PointwiseSubgraphLowering)
             # Only for a comparison node are its args the operands loaded here.
-            if current_node is not None and getattr(
-                current_node.target, "overloadpacket", None
-            ) in (aten.eq, aten.ne, aten.lt, aten.le, aten.gt, aten.ge):
+            if _is_comparison_node(current_node):
                 random_operands = OrderedSet(
                     i
                     for i, arg in enumerate(current_node.args)
@@ -1251,15 +1274,27 @@ def to_dtype(
     if src_dtype == dtype:
         return clone(x) if copy else x
 
+    low_pr_fp = (torch.bfloat16, torch.float16)
+    # The CPU compute type of float16 and bfloat16 is float32, so keeping the
+    # value there would round float64 again at the next cast, unlike eager.
+    # Triton's to_dtype already rounds float64 once.
+    device = x.get_device()
+    round_once = (
+        config.emulate_precision_casts_on_saved_tensors
+        and src_dtype == torch.float64
+        and dtype in low_pr_fp
+        and device is not None
+        and device.type == "cpu"
+    )
+
     def _to_dtype(x):
         result = ops.to_dtype(
             x,
             dtype,
             src_dtype=src_dtype,
-            use_compute_types=use_compute_types,
+            use_compute_types=use_compute_types and not round_once,
         )
-        low_pr_fp = (torch.bfloat16, torch.float16)
-        if not use_compute_types and dtype in low_pr_fp:
+        if (round_once or not use_compute_types) and dtype in low_pr_fp:
             # Upcast back to compute type so fused consumers see a compute-type
             # value. Without this, a raw low-precision value gets a redundant
             # downcast from the consumer's input emulation.

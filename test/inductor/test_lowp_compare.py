@@ -10,6 +10,7 @@ from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    onlyCPU,
 )
 from torch.testing._internal.common_utils import HardwareClassification, parametrize
 
@@ -66,6 +67,58 @@ class TestLowpCompare(TestCase):
         for n in (5, 11):
             x = torch.full((n,), n / 3, device=device, dtype=dtype)
             self.assertEqual(opt_fn(x, n / 3), fn(x, n / 3))
+
+    @dtypes(torch.bfloat16, torch.float16)
+    @config.patch(
+        emulate_precision_casts=False,
+        emulate_precision_casts_on_saved_tensors=True,
+    )
+    def test_compare_float64_operand_matches_eager(self, device, dtype):
+        # A float64 just past the midpoint of two dtype values rounds to the
+        # midpoint in float32, and rounding that again gives the other value.
+        # A comparison and the select that reads it must round it once.
+        # Compiled one at a time, so that one kernel's casts do not hide another's.
+        fns = [
+            lambda x, s: s == x,
+            lambda x, s: s < x,
+            lambda x, s: x < s,
+            lambda x, s: s.to(x.dtype) == x,
+            lambda x, s: torch.where(s < x, x, s),
+            lambda x, s: torch.where(x < s, s, x),
+            lambda x, s: torch.fmax(s, x),
+            lambda x, s: torch.fmax(x, s),
+            lambda x, s: torch.fmin(s, x),
+            lambda x, s: torch.fmin(x, s),
+        ]
+        opt_fns = [torch.compile(fn, backend="inductor", dynamic=False) for fn in fns]
+        eps = torch.finfo(dtype).eps
+        # 48 elements, so CPU runs both its vectorized and its scalar loop.
+        x = torch.tensor(
+            [0.5, 1.0, 1 + eps, 1 + 2 * eps, float("nan"), 2.0],
+            dtype=dtype,
+            device=device,
+        ).repeat(8)
+        for midpoint, toward in ((1 + eps / 2, 2.0), (1 + 3 * eps / 2, 0.0)):
+            s = torch.tensor(midpoint, dtype=torch.float64, device=device).nextafter(
+                torch.tensor(toward, dtype=torch.float64, device=device)
+            )
+            for other in (s, s.repeat(x.numel())):
+                for fn, opt_fn in zip(fns, opt_fns):
+                    self.assertEqual(
+                        opt_fn(x, other), fn(x, other), rtol=0, atol=0, exact_dtype=True
+                    )
+
+    @onlyCPU
+    @dtypes(torch.bfloat16, torch.float16)
+    def test_float64_scalar_arithmetic_keeps_fp32(self, device, dtype):
+        # Unlike a comparison, eager's mul and div read a float64 scalar through
+        # float32, not rounded to the tensor's dtype.
+        x = torch.linspace(-3, 3, 1001, device=device).to(dtype)
+        s = torch.tensor(1 + torch.finfo(dtype).eps / 2, dtype=torch.float64)
+        s = s.nextafter(torch.tensor(2.0, dtype=torch.float64))
+        for fn in (lambda x, s: x * s, lambda x, s: x / s):
+            opt_fn = torch.compile(fn, backend="inductor", dynamic=False)
+            self.assertEqual(opt_fn(x, s), fn(x, s), rtol=0, atol=0)
 
     @dtypes(torch.bfloat16, torch.float16)
     @parametrize("enabled", [True, False])
