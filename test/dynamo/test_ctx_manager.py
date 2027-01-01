@@ -49,16 +49,6 @@ z_glb = 0
 k_glb = 0
 
 
-@contextlib.contextmanager
-def set_default_dtype(dtype):
-    old_dtype = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(dtype)
-        yield
-    finally:
-        torch.set_default_dtype(old_dtype)
-
-
 class Boom(Exception):
     pass
 
