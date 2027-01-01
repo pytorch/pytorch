@@ -344,7 +344,7 @@ __all__ = [
 
 
 if _has_frozendict:
-    from .builtin import FrozenDictBuiltinVariable
+    from ._builtin_constructors import FrozenDictBuiltinVariable
     from .dicts import FrozenDictVariable
 
     __all__.extend(["FrozenDictBuiltinVariable", "FrozenDictVariable"])
