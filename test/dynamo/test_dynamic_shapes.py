@@ -13,6 +13,9 @@ try:
         test_aot_autograd,
         test_closures,
         test_ctx_manager,
+        test_ctx_manager_autocast,
+        test_ctx_manager_graph_breaks,
+        test_ctx_manager_user_defined,
         test_dataclasses,
         test_export,
         test_functions,
@@ -64,6 +67,9 @@ except ImportError:
     import test_aot_autograd
     import test_closures
     import test_ctx_manager
+    import test_ctx_manager_autocast
+    import test_ctx_manager_graph_breaks
+    import test_ctx_manager_user_defined
     import test_dataclasses
     import test_export
     import test_functions
@@ -149,6 +155,9 @@ def make_dynamic_cls(cls):
 tests = [
     test_closures.ClosureTests,
     test_ctx_manager.CtxManagerTests,
+    test_ctx_manager_autocast.CtxManagerAutocastTests,
+    test_ctx_manager_graph_breaks.CtxManagerGraphBreakTests,
+    test_ctx_manager_user_defined.UserDefinedCtxManagerTests,
     test_dataclasses.DataclassTests,
     test_functions.FunctionTests,
     test_functions_math.FunctionMathTests,
