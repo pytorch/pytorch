@@ -975,8 +975,9 @@ def _handle_backward_input_mutations(
                 before.copy_(after)
 
 
-# The joint's inputs as JointFnHandle.post_forward sees them, between the
-# forward and the backward.
+# Snapshot taken in JointFnHandle.post_forward, between the forward and the
+# backward: the unwrapped primals, their functional wrappers, and the wrappers'
+# mutation counters (-1 for inputs not mutated in the graph).
 @dataclass
 class _InputsAfterForward:
     primals: list[Any]
