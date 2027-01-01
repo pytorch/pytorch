@@ -4,9 +4,12 @@ import torch._dynamo.testing
 from torch._dynamo.testing import CompileCounter
 from torch.backends.cuda import can_use_flash_attention, SDPAParams
 from torch.nn.attention import _cur_sdpa_kernel_backends, sdpa_kernel, SDPBackend
+from torch.testing._internal.common_utils import HardwareClassification
 
 
 class TestSDPA(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def assert_ref_equals_params(self, actual, expected):
         self.assertIs(actual.query, expected.query)
         self.assertIs(actual.key, expected.key)
@@ -83,18 +86,6 @@ class TestSDPA(torch._dynamo.test_case.TestCase):
         self.assert_ref_equals_params(o, expected)
         self.assertEqual(counter.frame_count, 1)
 
-    def test_can_use_flash_attention_no_graph_break(self):
-        counter = CompileCounter()
-
-        @torch.compile(fullgraph=True, backend=counter)
-        def fn(q, k, v):
-            return can_use_flash_attention(SDPAParams(q, k, v, None, 0.0, True, False))
-
-        q = torch.randn(2, 2, 8, 8)
-        expected = can_use_flash_attention(SDPAParams(q, q, q, None, 0.0, True, False))
-        self.assertEqual(fn(q, q, q), expected)
-        self.assertEqual(counter.frame_count, 1)
-
     def test_sdpa_c_functions_no_graph_break(self):
         counter = CompileCounter()
 
@@ -130,6 +121,22 @@ class TestSDPA(torch._dynamo.test_case.TestCase):
         result = f(x)
 
         self.assertEqual(result.shape, x.shape)
+        self.assertEqual(counter.frame_count, 1)
+
+
+class TestSDPACUDA(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_can_use_flash_attention_no_graph_break(self):
+        counter = CompileCounter()
+
+        @torch.compile(fullgraph=True, backend=counter)
+        def fn(q, k, v):
+            return can_use_flash_attention(SDPAParams(q, k, v, None, 0.0, True, False))
+
+        q = torch.randn(2, 2, 8, 8)
+        expected = can_use_flash_attention(SDPAParams(q, q, q, None, 0.0, True, False))
+        self.assertEqual(fn(q, q, q), expected)
         self.assertEqual(counter.frame_count, 1)
 
 

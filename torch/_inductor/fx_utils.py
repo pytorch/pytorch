@@ -4,6 +4,7 @@ import contextvars
 import heapq
 import inspect
 import operator
+import re
 import warnings
 from collections import defaultdict
 from collections.abc import (
@@ -1168,17 +1169,19 @@ class FakeTensorUpdater:
             metadata_same = "val" in node.meta and self._same_fake_tensor_metadata(
                 new_fake_tensor, node.meta["val"], node=node
             )
-            if (
-                node not in roots
-                and metadata_same
-                and self.same_storage_aliasing(
-                    new_fake_tensor,
-                    node.meta["val"],
-                    (args, kwargs),
-                    (old_args, old_kwargs),
-                )
-            ):
-                return False
+            if node not in roots and metadata_same:
+                new_arguments: Any = (args, kwargs)
+                old_arguments: Any = (old_args, old_kwargs)
+                if node.target is operator.getitem and isinstance(
+                    args[0], (list, tuple)
+                ):
+                    # The output is one of the items, so the other items don't matter.
+                    # A foreach op has a getitem for each item, so don't look at them.
+                    new_arguments, old_arguments = new_fake_tensor, node.meta["val"]
+                if self.same_storage_aliasing(
+                    new_fake_tensor, node.meta["val"], new_arguments, old_arguments
+                ):
+                    return False
 
             if "val" in node.meta:
                 old_values.setdefault(node, node.meta["val"])
@@ -1384,11 +1387,12 @@ def get_fake_args_kwargs(
     weren't resolved from gm.
     """
     args, kwargs = tree_map(partial(get_fake, gm=gm), (x.args, x.kwargs))
-    if any(
-        isinstance(a, torch.fx.Node) for a in pytree.arg_tree_leaves(*args, **kwargs)
-    ):
-        return False, args, kwargs
-    return True, args, kwargs
+    # Check the nodes, not the leaves of their values: the value of a foreach op is a
+    # long list, and each of its getitems gets all of it.
+    is_valid = not any(
+        isinstance(get_fake(node, gm), torch.fx.Node) for node in x.all_input_nodes
+    )
+    return is_valid, args, kwargs
 
 
 def is_node_realized(node: torch.fx.Node) -> bool:
@@ -1536,3 +1540,55 @@ def rank_agnostic_device(
         node = graph.call_function(target)
     node.meta["val"] = device
     return node
+
+
+# match: copy_, relu_, _set_grad_enabled, manual_seed, _enter_autocast, etc
+# doesn't match: __rshift__, etc
+_mutation_op_re = re.compile(r"(?<!_)(_$|_[.]|(\b|_)(set|enter|exit|seed)(\b|_))(?!_)")
+
+
+def fixme_incorrect_inductor_schema_op(op: torch._ops.OpOverload) -> bool:
+    if op.namespace != "inductor":
+        return False
+
+    # TODO - fix schema
+    # Don't add any more!
+    return op in (torch.ops.inductor.resize_storage_bytes_.default,)
+
+
+def is_mutation_op(node: torch.fx.Node) -> bool:
+    if isinstance(
+        node.target, torch._ops.OpOverload
+    ) and not fixme_incorrect_inductor_schema_op(node.target):
+        return node.target._schema.is_mutable
+    elif isinstance(
+        node.target, torch._higher_order_ops.auto_functionalize.AutoFunctionalized
+    ):
+        return False
+    if node.op == "call_function":
+        if not callable(node.target):
+            raise AssertionError(f"expected callable node.target, got {node.target}")
+        if _mutation_op_re.search(node.target.__name__):
+            return True
+    elif node.op == "call_method":
+        if not isinstance(node.target, str):
+            raise AssertionError(f"expected str node.target, got {type(node.target)}")
+        if _mutation_op_re.search(node.target):
+            return True
+    return node.kwargs.get("out") is not None
+
+
+def same_mutation_regions(a: torch.fx.Node, b: torch.fx.Node) -> bool:
+    if "mutation_region_id" not in a.meta:
+        raise AssertionError("mutation_region_id missing from a.meta")
+    if "mutation_region_id" not in b.meta:
+        raise AssertionError("mutation_region_id missing from b.meta")
+    return a.meta["mutation_region_id"] == b.meta["mutation_region_id"]
+
+
+def compute_mutation_region_ids(graph: torch.fx.Graph) -> None:
+    mutation_region_id = 0
+    for nd in graph.nodes:
+        if is_mutation_op(nd):
+            mutation_region_id += 1
+        nd.meta["mutation_region_id"] = mutation_region_id

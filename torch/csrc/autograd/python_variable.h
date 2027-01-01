@@ -67,6 +67,19 @@ inline bool THPVariable_CheckExact(PyObject* obj) {
   return THPVariable_CheckTypeExact(Py_TYPE(obj));
 }
 
+namespace torch::detail {
+// These exact builtins cannot inherit from a heap type or override __class__.
+// Other static types, notably weakref proxies, can forward __class__.
+inline bool is_common_builtin(PyObject* obj) {
+  auto* type = Py_TYPE(obj);
+  return !PyType_HasFeature(type, Py_TPFLAGS_HEAPTYPE) &&
+      (type == &PyLong_Type || type == &PyFloat_Type || type == &PyBool_Type ||
+       type == &PyComplex_Type || type == &PySlice_Type ||
+       type == &PyTuple_Type || type == &PyList_Type || Py_IsNone(obj) ||
+       obj == Py_Ellipsis);
+}
+} // namespace torch::detail
+
 inline bool THPVariable_Check(PyObject* obj) {
   if (!THPVariableClass)
     return false;
@@ -74,6 +87,12 @@ inline bool THPVariable_Check(PyObject* obj) {
   // Fast path
   if (THPVariable_CheckExact(obj)) {
     return true;
+  }
+
+  // Tensor's metaclass inherits type.__instancecheck__, so these builtins
+  // cannot be virtual instances of Tensor either.
+  if (torch::detail::is_common_builtin(obj)) {
+    return false;
   }
 
   const auto result = PyObject_IsInstance(obj, THPVariableClass);
