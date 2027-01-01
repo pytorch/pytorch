@@ -1548,6 +1548,92 @@ class <lambda>(torch.nn.Module):
             self.assertEqual(t, fn(x)[0])
             self.assertIsNone(n)
 
+    @parametrize("use_switch", [False, True])
+    def test_constant_bool_branch_outputs(self, use_switch):
+        def branch0(t):
+            return True, (t.sin(), False)
+
+        def branch1(t):
+            return True, (t.cos(), False)
+
+        def f(selector, x):
+            if use_switch:
+                return switch(selector, (branch0, branch1, branch0), (x,))
+            return torch.cond(selector, branch1, branch0, (x,))
+
+        x = torch.randn(4)
+        selectors = (0, 1, 2) if use_switch else (False, True)
+        traced = make_fx(f, tracing_mode="symbolic")(torch.tensor(selectors[0]), x)
+        compiled = torch.compile(f, backend="aot_eager", fullgraph=True)
+        for run in (traced, compiled):
+            for i in selectors:
+                first, (out, second) = run(torch.tensor(i), x)
+                self.assertEqual(out, x.cos() if i == 1 else x.sin())
+                self.assertIs(first, True)
+                self.assertIs(second, False)
+
+    @parametrize("use_switch", [False, True])
+    @parametrize("other", [True, 0])
+    def test_mismatched_bool_branch_outputs(self, use_switch, other):
+        def branch0(t):
+            return t.sin(), False
+
+        def branch1(t):
+            return t.cos(), other
+
+        x = torch.randn(4)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.UncapturedHigherOrderOpError,
+            "Python bool outputs must match",
+        ):
+            if use_switch:
+                switch(torch.tensor(0), (branch0, branch0, branch1), (x,))
+            else:
+                torch.cond(torch.tensor(True), branch0, branch1, (x,))
+
+    @parametrize("use_switch", [False, True])
+    def test_bool_only_branch_outputs(self, use_switch):
+        def branch(t):
+            return True, False
+
+        def f(selector, x):
+            if use_switch:
+                flags = switch(selector, (branch, branch, branch), (x,))
+            else:
+                flags = torch.cond(selector, branch, branch, (x,))
+            return x.sin(), flags
+
+        x = torch.randn(4)
+        selector = torch.tensor(0 if use_switch else False)
+        result, (first, second) = torch.compile(f, backend="aot_eager", fullgraph=True)(
+            selector, x
+        )
+        self.assertEqual(result, x.sin())
+        self.assertIs(first, True)
+        self.assertIs(second, False)
+
+    @parametrize("use_switch", [False, True])
+    def test_mutation_with_only_bool_branch_outputs(self, use_switch):
+        def mutate(t):
+            t.add_(1)
+            return True
+
+        def clean(t):
+            return True
+
+        x = torch.ones(3)
+        with (
+            torch.no_grad(),
+            self.assertRaisesRegex(
+                torch._dynamo.exc.UncapturedHigherOrderOpError,
+                "A branch that mutates an input cannot return only Python booleans",
+            ),
+        ):
+            if use_switch:
+                switch(torch.tensor(0), (clean, clean, mutate), (x,))
+            else:
+                torch.cond(torch.tensor(True), clean, mutate, (x,))
+
     def test_switch_three_branches_divergent_int_leaves(self):
         def branch0(inp_x):
             return inp_x.sin(), 0

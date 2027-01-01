@@ -2527,6 +2527,26 @@
       ]
     }
   ],
+  "GB1200": [
+    {
+      "Gb_type": "Higher-order operator: mismatched bool branch outputs",
+      "Context": "",
+      "Explanation": "Python bool outputs must match across branches.",
+      "Hints": [
+        "Return a scalar bool tensor for a branch-dependent value."
+      ]
+    }
+  ],
+  "GB4254": [
+    {
+      "Gb_type": "Higher-order operator: mutating branches with only bool outputs",
+      "Context": "",
+      "Explanation": "A branch that mutates an input cannot return only Python booleans.",
+      "Hints": [
+        "Return the flag as a scalar bool tensor."
+      ]
+    }
+  ],
   "GB0139": [
     {
       "Gb_type": "Unsupported autograd.Function context method",

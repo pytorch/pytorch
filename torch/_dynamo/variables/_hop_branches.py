@@ -41,6 +41,55 @@ def only_consist_of(
     return len(mismatch_vars) == 0
 
 
+def _hoist_bool_outputs(
+    tx: "InstructionTranslatorBase",
+    graphs: Sequence[torch.fx.Graph],
+    spec: OutputSpec,
+    result: VariableTracker,
+) -> VariableTracker:
+    """Keep common Python bool leaves out of the tensor and SymInt outputs."""
+    from ..external_utils import filter_out_const_values
+
+    # speculate_subgraph flattened the branch results, but kept constants
+    # because integer leaves can differ and become SymInts. Only hoist bools
+    # that agree in every branch, keeping False distinct from integer zero.
+    outputs = [graph.output_node() for graph in graphs]
+    leaves = [tuple(pytree.tree_leaves(node.args)) for node in outputs]
+    if any(len(row) != len(leaves[0]) for row in leaves[1:]):
+        # Let the normal branch arity check report the structural mismatch.
+        return result
+
+    bools = [[v if type(v) is bool else None for v in row] for row in leaves]
+    if any(values != bools[0] for values in bools[1:]):
+        unimplemented(
+            gb_type="Higher-order operator: mismatched bool branch outputs",
+            context="",
+            explanation="Python bool outputs must match across branches.",
+            hints=["Return a scalar bool tensor for a branch-dependent value."],
+        )
+
+    mask = [v is not None for v in bools[0]]
+    if not any(mask):
+        return result
+
+    # Auto-functionalization needs at least one branch output to carry mutations.
+    if all(mask) and any(
+        getattr(graph, "_dynamo_mutated_input_indices", ()) for graph in graphs
+    ):
+        unimplemented(
+            gb_type="Higher-order operator: mutating branches with only bool outputs",
+            context="",
+            explanation="A branch that mutates an input cannot return only Python booleans.",
+            hints=["Return the flag as a scalar bool tensor."],
+        )
+
+    for node, row in zip(outputs, leaves):
+        node.args = (filter_out_const_values(row, mask),)
+    spec.masks_to_filter_const_values = mask
+    spec.const_values = bools[0]
+    return _make_inlined(tx, filter_out_const_values)(result, mask)
+
+
 # N-branch generalization of former _merge_graph_inputs. Used by torch.cond (2 branches)
 # and torch.switch (N branches): both must produce subgraphs with a unified
 # placeholder signature so the higher order op can pass a single operand list.
@@ -353,6 +402,7 @@ class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 ],
             )
 
+        true_r = _hoist_bool_outputs(tx, (true_graph, false_graph), true_spec, true_r)
         shared, (unique_true, unique_false) = _merge_graph_inputs(
             [true_graph, false_graph],
             [true_lifted_freevars, false_lifted_freevars],
@@ -577,6 +627,10 @@ class SwitchHigherOrderVariable(TorchHigherOrderOperatorVariable):
                     hints=[*graph_break_hints.USER_ERROR],
                 )
 
+        first_result = _hoist_bool_outputs(
+            tx, branch_graphs, branch_specs[0], branch_rets[0]
+        )
+
         # Merge lifted freevars across all branches so they all share the same
         # placeholder signature. Branches may capture different free variables
         # (e.g. different nn module attrs), so we union them and add missing
@@ -612,5 +666,5 @@ class SwitchHigherOrderVariable(TorchHigherOrderOperatorVariable):
             {},
             None,
             branch_specs[0],
-            branch_rets[0],
+            first_result,
         )
