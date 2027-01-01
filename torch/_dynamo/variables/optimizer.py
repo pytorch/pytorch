@@ -249,7 +249,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
             unimplemented(
                 gb_type="optimizer: cannot safely initialize parameter groups or state",
                 context=f"optimizer: {type(self.value).__name__}",
-                explanation=f"Dynamo initializes optimizer state before traced operations run. Initialization can read stale parameter groups or tensor options, or invalidate an earlier read of optimizer state. {reason}",
+                explanation=f"Dynamo initializes optimizer state before traced operations run. Initialization can read stale parameter groups, state, or tensor options, or invalidate an earlier read of optimizer state. {reason}",
                 hints=[f"Separate the conflicting operation from step(). {hint}"],
             )
 

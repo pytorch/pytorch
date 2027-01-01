@@ -205,11 +205,14 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
             opt.param_groups[0]["params"].append(q)
             return p.sum()
 
-        @torch.compile(backend="eager")
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
         def fn():
             return opt.step(closure)
 
         fn()
+        self.assertEqual(counter.frame_count, 2)
         self.assertEqual(q, torch.full_like(q, 0.75))
 
     @parametrize("alias_first", (False, True))
@@ -222,7 +225,9 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         # Bypass the step wrapper's graph breaks to exercise _init_group.
         step = opt.step.__wrapped__.__wrapped__
 
-        @torch.compile(backend="eager")
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
         def fn(params):
             params.append(q)
             step(opt)
@@ -234,6 +239,7 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
             fn([p] if alias_first else actual)
         self.assertEqual(p, torch.full_like(p, 0.5))
         self.assertEqual(q, torch.full_like(q, 0.75))
+        self.assertEqual(counter.frame_count, 2)
         self.assertEqual(len(actual), 1 if alias_first else 2)
 
     @parametrize("alias_first", (False, True))
@@ -299,7 +305,9 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
                 torch.compile(fn, backend="eager", fullgraph=True)()
             self.assertEqual(opt.state, {})
             self.assertFalse(opt.param_groups[1]["amsgrad"])
-            torch.compile(fn, backend="eager")()
+            counter = torch._dynamo.testing.CompileCounter()
+            torch.compile(fn, backend=counter)()
+        self.assertEqual(counter.frame_count, 1)
         self.assertNotIn("max_exp_avg_sq", opt.state[p])
         self.assertIn("max_exp_avg_sq", opt.state[q])
         self.assertTrue(opt.param_groups[1]["amsgrad"])
@@ -337,7 +345,9 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         entry = opt.state[p]
         step = opt.step.__wrapped__.__wrapped__
 
-        @torch.compile(backend="eager")
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
         def fn():
             before = len(entry)
             step(opt)
@@ -345,6 +355,7 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
 
         with torch.no_grad():
             self.assertEqual(fn(), (0, 3))
+        self.assertEqual(counter.frame_count, 1)
 
     def test_read_state_alias_on_cache_hit(self):
         p = Parameter(torch.ones(2))
@@ -557,7 +568,9 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         if static:
             torch._dynamo.mark_static_address(alias, guard=True)
 
-        @torch.compile(backend="eager")
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
         def fn():
             torch._foreach_mul_([alias], 2.0)
             step(opt)
@@ -568,6 +581,7 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         ref_opt.step()
         with torch.no_grad():
             fn()
+        self.assertEqual(counter.frame_count, 2)
         self.assertEqual(p, ref)
         self.assertEqual(opt.state_dict(), ref_opt.state_dict())
 
