@@ -3817,49 +3817,14 @@ class CheckFunctionManager:
         # before the guard sanity check so GlobalStateGuard.check() sees
         # the true runtime state.
         with torch._C.DisableTorchFunction():
-            builder: GuardBuilder | None = None
-            if guard_filter_fn:
-                # If we're filtering guards, we need to build it an extra time first
-                # because filtering depends on the builder/guard_manager results
-                builder, guard_manager = self.build_guards(
-                    sorted_guards,
-                    existing_diff_guard_sources,
-                    f_code,
-                    output_graph,
-                    False,
-                )
-
-                filter_results = guard_filter_fn(
-                    [make_guard_filter_entry(guard, builder) for guard in sorted_guards]
-                )
-                if len(filter_results) != len(sorted_guards):
-                    raise AssertionError(
-                        f"filter_results length ({len(filter_results)}) != "
-                        f"sorted_guards length ({len(sorted_guards)})"
-                    )
-                if not all(type(x) is bool for x in filter_results):
-                    raise AssertionError("All filter_results entries must be bool")
-                sorted_guards = [
-                    guard for i, guard in enumerate(sorted_guards) if filter_results[i]
-                ]
-            if save_guards and any(
-                guard.create_fn_name() in _PORTABLE_FUNCTION_GUARD_TYPES
-                for guard in sorted_guards
-            ):
-                if builder is None:
-                    # The rewrite only reads guarded values from the scope,
-                    # so a builder with no guards built is enough.
-                    builder, _ = self.build_guards(
-                        [],
-                        existing_diff_guard_sources,
-                        f_code,
-                        output_graph,
-                        False,
-                    )
-                sorted_guards = [
-                    to_portable_function_guard(guard, builder)
-                    for guard in sorted_guards
-                ]
+            sorted_guards = self._filter_guards(
+                sorted_guards,
+                existing_diff_guard_sources,
+                f_code,
+                output_graph,
+                guard_filter_fn,
+                save_guards,
+            )
 
             # Redo the guards because filtering relies on the results from the last guard builder.
             builder, guard_manager = self.build_guards(
@@ -3974,6 +3939,61 @@ class CheckFunctionManager:
         # e.g., not setting output_graph = None can keep hold of nn_modules.
         self._weakrefs.clear()
         self.output_graph = None
+
+    def _filter_guards(
+        self,
+        sorted_guards: list[Guard],
+        existing_diff_guard_sources: OrderedSet[str],
+        f_code: types.CodeType,
+        output_graph: OutputGraphCommon,
+        guard_filter_fn: Callable[[Sequence[GuardFilterEntry]], Sequence[bool]] | None,
+        save_guards: bool,
+    ) -> list[Guard]:
+        """Drop the guards guard_filter_fn rejects and, when saving, make the
+        function guards portable."""
+        builder: GuardBuilder | None = None
+        if guard_filter_fn:
+            # If we're filtering guards, we need to build it an extra time first
+            # because filtering depends on the builder/guard_manager results
+            builder, _ = self.build_guards(
+                sorted_guards,
+                existing_diff_guard_sources,
+                f_code,
+                output_graph,
+                False,
+            )
+
+            filter_results = guard_filter_fn(
+                [make_guard_filter_entry(guard, builder) for guard in sorted_guards]
+            )
+            if len(filter_results) != len(sorted_guards):
+                raise AssertionError(
+                    f"filter_results length ({len(filter_results)}) != "
+                    f"sorted_guards length ({len(sorted_guards)})"
+                )
+            if not all(type(x) is bool for x in filter_results):
+                raise AssertionError("All filter_results entries must be bool")
+            sorted_guards = [
+                guard for i, guard in enumerate(sorted_guards) if filter_results[i]
+            ]
+        if save_guards and any(
+            guard.create_fn_name() in _PORTABLE_FUNCTION_GUARD_TYPES
+            for guard in sorted_guards
+        ):
+            if builder is None:
+                # The rewrite only reads guarded values from the scope,
+                # so a builder with no guards built is enough.
+                builder, _ = self.build_guards(
+                    [],
+                    existing_diff_guard_sources,
+                    f_code,
+                    output_graph,
+                    False,
+                )
+            sorted_guards = [
+                to_portable_function_guard(guard, builder) for guard in sorted_guards
+            ]
+        return sorted_guards
 
     # serialize_guards still accepts an ID_MATCH, FUNCTION_MATCH, CLASS_MATCH or
     # MODULE_MATCH that is_portable_identity_guard accepts.
