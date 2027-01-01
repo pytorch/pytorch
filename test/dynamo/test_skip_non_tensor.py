@@ -1,9 +1,12 @@
 # Owner(s): ["module: dynamo"]
+import sys
+import weakref
 from unittest.mock import patch
 
 import torch
 import torch._dynamo
 import torch._dynamo.test_case
+from torch._dynamo._has_tensor_in_frame import has_tensor_in_frame
 from torch._dynamo.testing import CompileCounter
 from torch.testing._internal.common_utils import HardwareClassification
 
@@ -65,6 +68,14 @@ class MyModule(torch.nn.Module):
 
 class SkipNonTensorTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_weak_proxy_in_frame(self):
+        def check(proxy):
+            return has_tensor_in_frame(sys._getframe())
+
+        for obj in (torch.ones(1), torch.nn.Module()):
+            self.assertTrue(check(weakref.proxy(obj)))
+        self.assertFalse(check(weakref.proxy(torch.nn.Module())))
 
     def test_add_tensor1(self):
         def fn(a, b):

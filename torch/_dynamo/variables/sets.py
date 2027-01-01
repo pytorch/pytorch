@@ -21,6 +21,7 @@ import types
 from collections.abc import Iterable, Iterator
 from typing import Any, TYPE_CHECKING
 
+import torch
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
@@ -258,6 +259,8 @@ class BaseSetVariable(VariableTracker):
         # matching CPython's hash-at-insert behavior.
         from .dicts import ConstDictVariable
 
+        if torch._has_frozendict:
+            variables.FrozenDictVariable.check_set_operand(other)
         if isinstance(other, ConstDictVariable):
             name = strip_local_scope(other.source.name) if other.source else "dict"
             other.install_dict_order_guard(
@@ -283,6 +286,8 @@ class BaseSetVariable(VariableTracker):
         # protocol.
         from .dicts import ConstDictVariable
 
+        if torch._has_frozendict:
+            variables.FrozenDictVariable.check_set_operand(other)
         if isinstance(other, ConstDictVariable):
             name = strip_local_scope(other.source.name) if other.source else "dict"
             other.install_dict_order_guard(
@@ -324,6 +329,41 @@ class BaseSetVariable(VariableTracker):
         contains = item in self
         return VariableTracker.build(tx, contains)
 
+    @staticmethod
+    def _check_frozen_operands(
+        tx: "InstructionTranslatorBase",
+        keys: Iterable[HashableTracker],
+        args: list[VariableTracker] | None = None,
+    ) -> None:
+        # Materializing a frozen key through a list or iterator loses its source.
+        # Check before consuming the iterable: intersection can stop early.
+        members = tx.output.frozendict_members
+        if not members:
+            return
+
+        def check(item: VariableTracker) -> None:
+            # Only a sourced scalar can lose its identity during constant folding.
+            if item.source in members and issubclass(
+                type(item),
+                (
+                    ConstantVariable,
+                    variables.LazyConstantVariable,
+                    variables.SymNodeVariable,
+                ),
+            ):
+                variables.FrozenDictVariable.unsupported(
+                    "set operation on a frozendict"
+                )
+
+        # Set methods consume only the keys of a dictionary operand.
+        operands = [
+            [key.vt for key in arg.items]
+            if isinstance(arg, variables.ConstDictVariable)
+            else arg
+            for arg in args or ()
+        ]
+        VariableTracker.visit(check, ([key.vt for key in keys], operands))
+
     def _try_fast_set_method(
         self,
         tx: "InstructionTranslatorBase",
@@ -339,6 +379,7 @@ class BaseSetVariable(VariableTracker):
         # are not re-hashed (CPython's do-not-rehash-dict-keys fast path);
         # OrderedSet is excluded because its methods are pure Python, so there
         # is no C fast path to mirror.
+        self._check_frozen_operands(tx, self.items, args)
         if (
             not any(isinstance(a, (BaseSetVariable, ConstDictVariable)) for a in args)
             and check_constant_args(args, kwargs)
@@ -371,11 +412,19 @@ class BaseSetVariable(VariableTracker):
         fast = self._try_fast_set_method(tx, "intersection", args, kwargs)
         if fast is not None:
             return fast
-        out_items = dict(self.items)
+        return self._new_set(self._intersection_items(tx, args))
+
+    def _intersection_items(
+        self, tx: "InstructionTranslatorBase", args: list[VariableTracker]
+    ) -> dict[HashableTracker, VariableTracker]:
+        kept = dict(self.items)
         for other in args:
-            other_keys = set(self._operand_keys(tx, other))
-            out_items = {k: v for k, v in out_items.items() if k in other_keys}
-        return self._new_set(out_items)
+            keys = self._operand_keys(tx, other)
+            # A generator can produce a frozen key only when it is advanced.
+            self._check_frozen_operands(tx, keys)
+            other_keys = set(keys)
+            kept = {k: v for k, v in kept.items() if k in other_keys}
+        return kept
 
     def union(
         self,
@@ -676,10 +725,8 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        kept = dict(self.items)
-        for other in args:
-            other_keys = set(self._operand_keys(tx, other))
-            kept = {k: v for k, v in kept.items() if k in other_keys}
+        self._check_frozen_operands(tx, self.items, args)
+        kept = self._intersection_items(tx, args)
         tx.output.side_effects.mutation(self)
         self.items.clear()
         self.items.update(kept)

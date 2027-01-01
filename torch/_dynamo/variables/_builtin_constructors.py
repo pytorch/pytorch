@@ -513,6 +513,15 @@ def _constant_fold_on_unsupported(
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        # int, float and str return their exact input unchanged.
+        if (
+            len(args) == 1
+            and not kwargs
+            and torch._has_frozendict
+            and variables.FrozenDictVariable.has_member(tx, args)
+            and args[0].python_type() is self._fn
+        ):
+            return args[0]
         try:
             return call_function(self, tx, args, kwargs)
         except Unsupported as exc:
@@ -863,6 +872,8 @@ class FrozenSetBuiltinVariable(TypeVariable):
         if len(args) == 0:
             return variables.FrozensetVariable(set(), mutation_type=ValueMutationNew())
 
+        if torch._has_frozendict:
+            variables.FrozenDictVariable.check_set_operand(args[0])
         if istype(args[0], variables.FrozensetVariable):
             # CPython: frozenset(existing_frozenset) returns the same object.
             return args[0]

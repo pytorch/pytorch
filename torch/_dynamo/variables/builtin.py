@@ -823,7 +823,11 @@ class BuiltinVariable(TypeVariable):
             args: list[VariableTracker],
             kwargs: dict[str, VariableTracker],
         ) -> VariableTracker | None:
-            if not kwargs:
+            if not kwargs and not (
+                (fn is min or fn is max)
+                and torch._has_frozendict
+                and variables.FrozenDictVariable.has_member(tx, args)
+            ):
                 result = _try_computed_lazy_constant(fn, args)
                 if result is not None:
                     return result
@@ -1569,16 +1573,15 @@ class BuiltinVariable(TypeVariable):
                 return default
             raise_value_error(tx, f"{name}() iterable argument is empty")
 
-        # Tensor minimum/maximum are elementwise and do not select an input object.
-        members = tx.output.frozendict_members
         if (
-            members
-            and len(items) > 1
-            and any(
-                (item.source or item) in members and item.is_tensor() for item in items
-            )
+            len(items) > 1
+            and torch._has_frozendict
+            and variables.FrozenDictVariable.has_member(tx, items)
         ):
-            variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
+            # Elementwise min/max and constant folding both lose the winning object.
+            if any(item.is_tensor() for item in items):
+                variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
+            return self._call_min_max_richcompare(tx, items, key)
 
         if key is not None or not all(
             i.is_tensor() or isinstance(i, (SymNodeVariable, ConstantVariable))
