@@ -110,9 +110,7 @@ class TestLowpCompare(TestCase):
             # A 1-D float64 promotes bf16/fp16 to float64, so only the explicit
             # cast rounds it.
             vector = s.repeat(x.numel())
-            self.assertEqual(
-                opt_fns[3](x, vector), fns[3](x, vector), rtol=0, atol=0
-            )
+            self.assertEqual(opt_fns[3](x, vector), fns[3](x, vector), rtol=0, atol=0)
 
     @dtypes(torch.bfloat16, torch.float16)
     def test_float64_scalar_arithmetic_keeps_fp32(self, device, dtype):

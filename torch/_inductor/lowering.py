@@ -1103,7 +1103,7 @@ def make_pointwise(
 
             round_inputs = not isinstance(V.graph, PointwiseSubgraphLowering)
             # Only for a comparison node are its args the operands loaded here.
-            if _is_comparison_node(current_node):
+            if current_node is not None and _is_comparison_node(current_node):
                 random_operands = OrderedSet(
                     i
                     for i, arg in enumerate(current_node.args)
