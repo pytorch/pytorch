@@ -375,19 +375,16 @@ class GraphModule(torch.nn.Module):
         getitem_2: "f32[]" = invoke_subgraph_13[0];  invoke_subgraph_13 = None
         partitioned_fw_subgraph_1_0 = self.partitioned_fw_subgraph_1_0
 
-        invoke_subgraph_15 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_1_0, 'partitioned_fw_subgraph_1_0', cos, sin);  partitioned_fw_subgraph_1_0 = cos = sin = None
-        getitem_19: "f32[]" = invoke_subgraph_15[3]
-        getitem_18: "f32[10, 20]" = invoke_subgraph_15[2]
-        getitem_17: "f32[10, 10]" = invoke_subgraph_15[1]
-
-        getitem_4: "f32[10, 10]" = invoke_subgraph_15[0];  invoke_subgraph_15 = None
+        invoke_subgraph_15 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_1_0, 'partitioned_fw_subgraph_1_0', cos, sin);  partitioned_fw_subgraph_1_0 = None
+        getitem_17: "f32[10, 10]" = invoke_subgraph_15[0]
+        getitem_18: "f32[]" = invoke_subgraph_15[1];  invoke_subgraph_15 = None
 
         sin_1: "f32[]" = torch.ops.aten.sin.default(getitem)
 
         mul: "f32[]" = torch.ops.aten.mul.Tensor(sin_1, getitem_2);  sin_1 = None
-        mul_1: "f32[10, 10]" = torch.ops.aten.mul.Tensor(mul, getitem_4);  mul = None
+        mul_1: "f32[10, 10]" = torch.ops.aten.mul.Tensor(mul, getitem_17);  mul = None
         add: "f32[10, 10]" = torch.ops.aten.add.Tensor(mul_1, getitem_1);  mul_1 = getitem_1 = None
-        return (add, primals_1, primals_2, getitem, getitem_2, getitem_19, getitem_18, getitem_17, getitem_4)
+        return (add, primals_1, primals_2, cos, getitem, sin, getitem_2, getitem_17, getitem_18)
 
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "f32[10, 10]", primals_1: "f32[10, 20]"):
@@ -402,14 +399,14 @@ class GraphModule(torch.nn.Module):
 
     class partitioned_fw_subgraph_1_0(torch.nn.Module):
         def forward(self, primals_0: "f32[10, 10]", primals_1: "f32[10, 20]"):
-            add: "f32[10, 10]" = torch.ops.aten.add.Tensor(primals_0, 2)
+            add: "f32[10, 10]" = torch.ops.aten.add.Tensor(primals_0, 2);  primals_0 = None
 
-            add_1: "f32[10, 20]" = torch.ops.aten.add.Tensor(primals_1, 3)
+            add_1: "f32[10, 20]" = torch.ops.aten.add.Tensor(primals_1, 3);  primals_1 = None
 
             cos: "f32[10, 20]" = torch.ops.aten.cos.default(add_1);  add_1 = None
             sum_1: "f32[]" = torch.ops.aten.sum.default(cos);  cos = None
             mul: "f32[10, 10]" = torch.ops.aten.mul.Tensor(add, sum_1);  add = None
-            return (mul, primals_0, primals_1, sum_1)
+            return (mul, sum_1)
 """,
         )
 

@@ -27,6 +27,7 @@ from torch._dynamo.testing import (
     InductorAndRecordGraphs,
     normalize_gm,
 )
+from torch._functorch._aot_autograd._partitioner_invoke_subgraph import _unalias_outputs
 from torch._higher_order_ops.auto_functionalize import FunctionalCallableWithEpilogue
 from torch._higher_order_ops.schema import find_hop_schema
 from torch._higher_order_ops.utils import FunctionalizeCtxWrapper
@@ -41,6 +42,7 @@ from torch._subclasses.functional_tensor import (
     FunctionalTensorMode,
     PythonFunctionalizeAPI,
 )
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.graph import _BoxedCodeGen
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -482,11 +484,11 @@ class TestInvokeSubgraphCompile(TestCase):
         )
         self.assertExpectedInline(
             str(fw_schema[0]),
-            """invoke_subgraph(Any subgraph, str identifier, Tensor arg0, Tensor arg1) -> (Tensor, Tensor, Tensor)""",
+            """invoke_subgraph(Any subgraph, str identifier, Tensor arg0, Tensor arg1) -> ((Tensor))""",
         )
         self.assertExpectedInline(
             str(fw_schema[1]),
-            """invoke_subgraph(Any subgraph, str identifier, Tensor arg0, Tensor arg1) -> (Tensor, Tensor, Tensor)""",
+            """invoke_subgraph(Any subgraph, str identifier, Tensor arg0, Tensor arg1) -> ((Tensor))""",
         )
         self.assertExpectedInline(
             str(bw_schema[0]),
@@ -610,38 +612,32 @@ class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[8]", primals_2: "f32[8]", primals_3: "f32[8]"):
         partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
         invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', primals_2, primals_3, primals_1);  partitioned_fw_subgraph_0_0 = None
-        getitem_12: "f32[8]" = invoke_subgraph_4[3]
-        getitem_11: "f32[8]" = invoke_subgraph_4[2]
-        getitem_10: "f32[8]" = invoke_subgraph_4[1]
-        getitem: "f32[8]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
+        getitem_10: "f32[8]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
         partitioned_fw_subgraph_0_1 = self.partitioned_fw_subgraph_0_0
-        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', primals_2, primals_3, primals_1);  partitioned_fw_subgraph_0_1 = primals_2 = primals_3 = primals_1 = None
-        getitem_15: "f32[8]" = invoke_subgraph_6[3]
-        getitem_14: "f32[8]" = invoke_subgraph_6[2]
-        getitem_13: "f32[8]" = invoke_subgraph_6[1]
-        getitem_1: "f32[8]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
-        add: "f32[8]" = torch.ops.aten.add.Tensor(getitem, getitem_1);  getitem = getitem_1 = None
-        return (add, getitem_12, getitem_11, getitem_10, getitem_15, getitem_14, getitem_13)
+        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', primals_2, primals_3, primals_1);  partitioned_fw_subgraph_0_1 = None
+        getitem_11: "f32[8]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
+        add: "f32[8]" = torch.ops.aten.add.Tensor(getitem_10, getitem_11);  getitem_10 = getitem_11 = None
+        return (add, primals_1, primals_2, primals_3)
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "f32[8]", primals_1: "f32[8]", primals_2: "f32[8]"):
-            mul: "f32[8]" = torch.ops.aten.mul.Tensor(primals_0, primals_1)
+            mul: "f32[8]" = torch.ops.aten.mul.Tensor(primals_0, primals_1);  primals_0 = primals_1 = None
             sin: "f32[8]" = torch.ops.aten.sin.default(mul);  mul = None
             mul_1: "f32[8]" = torch.ops.aten.mul.Tensor(sin, 5);  sin = None
-            mul_2: "f32[8]" = torch.ops.aten.mul.Tensor(mul_1, primals_2);  mul_1 = None
-            return (mul_2, primals_0, primals_1, primals_2)""",
+            mul_2: "f32[8]" = torch.ops.aten.mul.Tensor(mul_1, primals_2);  mul_1 = primals_2 = None
+            return (mul_2,)""",
             ignore_empty_lines=True,
         )
         self.assertExpectedInline(
             normalize_gm(backend.bw_graphs[0].print_readable(print_output=False)),
             """\
 class GraphModule(torch.nn.Module):
-    def forward(self, getitem_12: "f32[8]", getitem_11: "f32[8]", getitem_10: "f32[8]", getitem_15: "f32[8]", getitem_14: "f32[8]", getitem_13: "f32[8]", tangents_1: "f32[8]"):
+    def forward(self, primals_1: "f32[8]", primals_2: "f32[8]", primals_3: "f32[8]", tangents_1: "f32[8]"):
         partitioned_bw_subgraph_0_1 = self.partitioned_bw_subgraph_0_0
-        invoke_subgraph_7 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_0', getitem_13, getitem_14, getitem_15, tangents_1);  partitioned_bw_subgraph_0_1 = getitem_13 = getitem_14 = getitem_15 = None
+        invoke_subgraph_7 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_0', primals_2, primals_3, primals_1, tangents_1);  partitioned_bw_subgraph_0_1 = None
         getitem_2: "f32[8]" = invoke_subgraph_7[0]
         getitem_3: "f32[8]" = invoke_subgraph_7[1];  invoke_subgraph_7 = None
         partitioned_bw_subgraph_0_0 = self.partitioned_bw_subgraph_0_0
-        invoke_subgraph_5 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', getitem_10, getitem_11, getitem_12, tangents_1);  partitioned_bw_subgraph_0_0 = getitem_10 = getitem_11 = getitem_12 = tangents_1 = None
+        invoke_subgraph_5 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', primals_2, primals_3, primals_1, tangents_1);  partitioned_bw_subgraph_0_0 = primals_2 = primals_3 = primals_1 = tangents_1 = None
         getitem_6: "f32[8]" = invoke_subgraph_5[0]
         getitem_7: "f32[8]" = invoke_subgraph_5[1];  invoke_subgraph_5 = None
         add_1: "f32[8]" = torch.ops.aten.add.Tensor(getitem_2, getitem_6);  getitem_2 = getitem_6 = None
@@ -882,34 +878,27 @@ class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[8]"):
         partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
         invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', primals_1);  partitioned_fw_subgraph_0_0 = None
-        getitem_7: "b8[8]" = invoke_subgraph_4[2]
-        getitem_6: "f32[8]" = invoke_subgraph_4[1]
-        getitem: "f32[8]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
+        getitem_6: "f32[8]" = invoke_subgraph_4[0]
+        getitem_7: "b8[8]" = invoke_subgraph_4[1];  invoke_subgraph_4 = None
         partitioned_fw_subgraph_1_0 = self.partitioned_fw_subgraph_1_0
-        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_1_0, 'partitioned_fw_subgraph_1_0', primals_1);  partitioned_fw_subgraph_1_0 = primals_1 = None
-        getitem_8: "f32[8]" = invoke_subgraph_6[1]
-        getitem_1: "f32[8]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
-
-        add: "f32[8]" = torch.ops.aten.add.Tensor(getitem, getitem_1);  getitem = getitem_1 = None
-        return (add, getitem_7, getitem_6, getitem_8)
-
+        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_1_0, 'partitioned_fw_subgraph_1_0', primals_1);  partitioned_fw_subgraph_1_0 = None
+        getitem_8: "f32[8]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
+        add: "f32[8]" = torch.ops.aten.add.Tensor(getitem_6, getitem_8);  getitem_6 = getitem_8 = None
+        return (add, primals_1, getitem_7)
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "f32[8]"):
-            sin: "f32[8]" = torch.ops.aten.sin.default(primals_0)
-
+            sin: "f32[8]" = torch.ops.aten.sin.default(primals_0);  primals_0 = None
             inductor_seeds_default: "i64[1]" = torch.ops.prims.inductor_seeds.default(1, device(type='cpu'))
-
             inductor_lookup_seed_default: "i64[]" = torch.ops.prims.inductor_lookup_seed.default(inductor_seeds_default, 0);  inductor_seeds_default = None
             inductor_random_default: "f32[8]" = torch.ops.prims.inductor_random.default([8], inductor_lookup_seed_default, 'rand');  inductor_lookup_seed_default = None
             gt: "b8[8]" = torch.ops.aten.gt.Scalar(inductor_random_default, 0.5);  inductor_random_default = None
             mul: "f32[8]" = torch.ops.aten.mul.Tensor(gt, sin);  sin = None
             mul_1: "f32[8]" = torch.ops.aten.mul.Tensor(mul, 2.0);  mul = None
-            return (mul_1, primals_0, gt)
-
+            return (mul_1, gt)
     class partitioned_fw_subgraph_1_0(torch.nn.Module):
         def forward(self, primals_0: "f32[8]"):
-            sin: "f32[8]" = torch.ops.aten.sin.default(primals_0)
-            return (sin, primals_0)
+            sin: "f32[8]" = torch.ops.aten.sin.default(primals_0);  primals_0 = None
+            return (sin,)
 """,
                 ignore_empty_lines=True,
             )
@@ -1022,22 +1011,16 @@ class GraphModule(torch.nn.Module):
 class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[8]", primals_2: "f32[8]"):
         partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
-        invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', primals_1, primals_2);  partitioned_fw_subgraph_0_0 = primals_1 = None
-        getitem_9: "f32[8]" = invoke_subgraph_4[2]
-        getitem_8: "f32[8]" = invoke_subgraph_4[1]
-        getitem: "f32[8]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
-
+        invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', primals_1, primals_2);  partitioned_fw_subgraph_0_0 = None
+        getitem_8: "f32[8]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
         partitioned_fw_subgraph_0_1 = self.partitioned_fw_subgraph_0_0
-        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', getitem, primals_2);  partitioned_fw_subgraph_0_1 = getitem = primals_2 = None
-        getitem_11: "f32[8]" = invoke_subgraph_6[2]
-        getitem_10: "f32[8]" = invoke_subgraph_6[1]
-        getitem_1: "f32[8]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
-        return (getitem_1, getitem_9, getitem_8, getitem_11, getitem_10)
-
+        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', getitem_8, primals_2);  partitioned_fw_subgraph_0_1 = None
+        getitem_9: "f32[8]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
+        return (getitem_9, primals_1, primals_2, getitem_8)
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "f32[8]", primals_1: "f32[8]"):
-            mul: "f32[8]" = torch.ops.aten.mul.Tensor(primals_0, primals_1)
-            return (mul, primals_0, primals_1)
+            mul: "f32[8]" = torch.ops.aten.mul.Tensor(primals_0, primals_1);  primals_0 = primals_1 = None
+            return (mul,)
 """,
             ignore_empty_lines=True,
         )
@@ -1105,19 +1088,17 @@ class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[10]", primals_2: "f32[10, 10]", primals_3: "f32[10, 10]"):
         partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
         invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', primals_3, primals_2, primals_1);  partitioned_fw_subgraph_0_0 = None
-        getitem_10: "f32[10, 10]" = invoke_subgraph_4[1]
-        getitem: "f32[10, 10]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
+        getitem_10: "f32[10, 10]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
         partitioned_fw_subgraph_0_1 = self.partitioned_fw_subgraph_0_0
-        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', primals_3, primals_2, primals_1);  partitioned_fw_subgraph_0_1 = primals_3 = primals_2 = primals_1 = None
-        getitem_11: "f32[10, 10]" = invoke_subgraph_6[1]
-        getitem_1: "f32[10, 10]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
-        add: "f32[10, 10]" = torch.ops.aten.add.Tensor(getitem, getitem_1);  getitem = getitem_1 = None
-        return (add, getitem_10, getitem_11)
+        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', primals_3, primals_2, primals_1);  partitioned_fw_subgraph_0_1 = primals_2 = primals_1 = None
+        getitem_11: "f32[10, 10]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
+        add: "f32[10, 10]" = torch.ops.aten.add.Tensor(getitem_10, getitem_11);  getitem_10 = getitem_11 = None
+        return (add, primals_3)
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "f32[10, 10]", primals_1: "f32[10, 10]", primals_2: "f32[10]"):
             t: "f32[10, 10]" = torch.ops.aten.t.default(primals_1);  primals_1 = None
-            addmm: "f32[10, 10]" = torch.ops.aten.addmm.default(primals_2, primals_0, t);  primals_2 = t = None
-            return (addmm, primals_0)""",
+            addmm: "f32[10, 10]" = torch.ops.aten.addmm.default(primals_2, primals_0, t);  primals_2 = primals_0 = t = None
+            return (addmm,)""",
             ignore_empty_lines=True,
         )
 
@@ -2441,26 +2422,23 @@ class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[8, 8]", primals_2: "f32[8, 8]"):
         partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
 
-        invoke_subgraph_2 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', primals_1, primals_2);  partitioned_fw_subgraph_0_0 = primals_1 = primals_2 = None
-        getitem_6: "f32[8, 8]" = invoke_subgraph_2[3]
-        getitem_5: "f32[8, 8]" = invoke_subgraph_2[2]
-        getitem_4: "f32[8, 8]" = invoke_subgraph_2[1]
+        invoke_subgraph_2 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', primals_1, primals_2);  partitioned_fw_subgraph_0_0 = None
+        getitem_4: "f32[8, 8]" = invoke_subgraph_2[0]
+        getitem_5: "f32[8, 8]" = invoke_subgraph_2[1];  invoke_subgraph_2 = None
+        t: "f32[8, 8]" = torch.ops.aten.t.default(primals_1);  primals_1 = None
+        t_1: "f32[8, 8]" = torch.ops.aten.t.default(primals_2);  primals_2 = None
 
-        getitem: "f32[8, 8]" = invoke_subgraph_2[0];  invoke_subgraph_2 = None
-        sin: "f32[8, 8]" = torch.ops.aten.sin.default(getitem)
+        sin: "f32[8, 8]" = torch.ops.aten.sin.default(getitem_4)
 
-        cos: "f32[8, 8]" = torch.ops.aten.cos.default(getitem);  getitem = None
-        return (sin, getitem_6, getitem_5, getitem_4, cos)
+        cos: "f32[8, 8]" = torch.ops.aten.cos.default(getitem_4);  getitem_4 = None
+        return (sin, getitem_5, t, t_1, cos)
 
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "f32[8, 8]", primals_1: "f32[8, 8]"):
-            mm: "f32[8, 8]" = torch.ops.aten.mm.default(primals_0, primals_1)
+            mm: "f32[8, 8]" = torch.ops.aten.mm.default(primals_0, primals_1);  primals_0 = primals_1 = None
 
             sin: "f32[8, 8]" = torch.ops.aten.sin.default(mm)
-
-            t: "f32[8, 8]" = torch.ops.aten.t.default(primals_0);  primals_0 = None
-            t_1: "f32[8, 8]" = torch.ops.aten.t.default(primals_1);  primals_1 = None
-            return (sin, mm, t, t_1)
+            return (sin, mm)
 """,
             )
 
@@ -2468,11 +2446,11 @@ class GraphModule(torch.nn.Module):
                 normalize_gm(backend.bw_graphs[0].print_readable(print_output=False)),
                 """\
 class GraphModule(torch.nn.Module):
-    def forward(self, getitem_6: "f32[8, 8]", getitem_5: "f32[8, 8]", getitem_4: "f32[8, 8]", cos: "f32[8, 8]", tangents_1: "f32[8, 8]"):
+    def forward(self, getitem_5: "f32[8, 8]", t: "f32[8, 8]", t_1: "f32[8, 8]", cos: "f32[8, 8]", tangents_1: "f32[8, 8]"):
         mul: "f32[8, 8]" = torch.ops.aten.mul.Tensor(tangents_1, cos);  tangents_1 = cos = None
         partitioned_bw_subgraph_0_0 = self.partitioned_bw_subgraph_0_0
 
-        invoke_subgraph_3 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', getitem_4, getitem_5, getitem_6, mul);  partitioned_bw_subgraph_0_0 = getitem_4 = getitem_5 = getitem_6 = mul = None
+        invoke_subgraph_3 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', getitem_5, t, t_1, mul);  partitioned_bw_subgraph_0_0 = getitem_5 = t = t_1 = mul = None
 
         getitem_1: "f32[8, 8]" = invoke_subgraph_3[0]
         getitem_2: "f32[8, 8]" = invoke_subgraph_3[1];  invoke_subgraph_3 = None
@@ -2929,39 +2907,31 @@ class GraphModule(torch.nn.Module):
 class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[s77, 16]", primals_2: "Sym(s77)"):
         partitioned_fw_subgraph_0_1 = self.partitioned_fw_subgraph_0_1
-        invoke_subgraph_8 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_1', primals_2, primals_1);  partitioned_fw_subgraph_0_1 = primals_1 = None
-        getitem_17: "Sym(s77)" = invoke_subgraph_8[2]
-        getitem_16: "f32[s77, 16]" = invoke_subgraph_8[1]
-        getitem: "f32[s77, 16]" = invoke_subgraph_8[0];  invoke_subgraph_8 = None
+        invoke_subgraph_8 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_1', primals_2, primals_1);  partitioned_fw_subgraph_0_1 = None
+        getitem_16: "f32[s77, 16]" = invoke_subgraph_8[0];  invoke_subgraph_8 = None
         partitioned_fw_subgraph_0_2 = self.partitioned_fw_subgraph_0_1
-        invoke_subgraph_10 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_2, 'partitioned_fw_subgraph_0_1', primals_2, getitem);  partitioned_fw_subgraph_0_2 = getitem = None
-        getitem_19: "Sym(s77)" = invoke_subgraph_10[2]
-        getitem_18: "f32[s77, 16]" = invoke_subgraph_10[1]
-        getitem_1: "f32[s77, 16]" = invoke_subgraph_10[0];  invoke_subgraph_10 = None
-        sin: "f32[s77, 16]" = torch.ops.aten.sin.default(getitem_1)
+        invoke_subgraph_10 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_2, 'partitioned_fw_subgraph_0_1', primals_2, getitem_16);  partitioned_fw_subgraph_0_2 = None
+        getitem_17: "f32[s77, 16]" = invoke_subgraph_10[0];  invoke_subgraph_10 = None
+        sin: "f32[s77, 16]" = torch.ops.aten.sin.default(getitem_17)
         partitioned_fw_subgraph_0_3 = self.partitioned_fw_subgraph_0_1
-        invoke_subgraph_12 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_3, 'partitioned_fw_subgraph_0_1', primals_2, sin);  partitioned_fw_subgraph_0_3 = sin = None
-        getitem_21: "Sym(s77)" = invoke_subgraph_12[2]
-        getitem_20: "f32[s77, 16]" = invoke_subgraph_12[1]
-        getitem_2: "f32[s77, 16]" = invoke_subgraph_12[0];  invoke_subgraph_12 = None
+        invoke_subgraph_12 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_3, 'partitioned_fw_subgraph_0_1', primals_2, sin);  partitioned_fw_subgraph_0_3 = None
+        getitem_18: "f32[s77, 16]" = invoke_subgraph_12[0];  invoke_subgraph_12 = None
         partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
-        invoke_subgraph_14 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', primals_2, getitem_2);  partitioned_fw_subgraph_0_0 = None
-        getitem_23: "Sym(s77)" = invoke_subgraph_14[2]
-        getitem_22: "f32[s77, 16]" = invoke_subgraph_14[1]
-        getitem_3: "f32[s77, 16]" = invoke_subgraph_14[0];  invoke_subgraph_14 = None
-        sum_1: "f32[]" = torch.ops.aten.sum.default(getitem_2);  getitem_2 = None
-        sum_2: "f32[]" = torch.ops.aten.sum.default(getitem_3);  getitem_3 = None
+        invoke_subgraph_14 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', primals_2, getitem_18);  partitioned_fw_subgraph_0_0 = None
+        getitem_19: "f32[s77, 16]" = invoke_subgraph_14[0];  invoke_subgraph_14 = None
+        sum_1: "f32[]" = torch.ops.aten.sum.default(getitem_18)
+        sum_2: "f32[]" = torch.ops.aten.sum.default(getitem_19);  getitem_19 = None
         add: "f32[]" = torch.ops.aten.add.Tensor(sum_1, sum_2);  sum_1 = sum_2 = None
-        cos: "f32[s77, 16]" = torch.ops.aten.cos.default(getitem_1);  getitem_1 = None
-        return (add, getitem_16, getitem_18, getitem_20, getitem_22, cos, primals_2, getitem_17, getitem_19, getitem_21, getitem_23)
+        cos: "f32[s77, 16]" = torch.ops.aten.cos.default(getitem_17);  getitem_17 = None
+        return (add, primals_1, getitem_16, sin, getitem_18, cos, primals_2)
     class partitioned_fw_subgraph_0_1(torch.nn.Module):
         def forward(self, primals_0: "Sym(s77)", primals_1: "f32[s77, 16]"):
-            cos: "f32[s77, 16]" = torch.ops.aten.cos.default(primals_1)
-            return (cos, primals_1, primals_0)
+            cos: "f32[s77, 16]" = torch.ops.aten.cos.default(primals_1);  primals_1 = None
+            return (cos,)
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "Sym(s77)", primals_1: "f32[s77, 16]"):
-            cos: "f32[s77, 16]" = torch.ops.aten.cos.default(primals_1)
-            return (cos, primals_1, primals_0)"""
+            cos: "f32[s77, 16]" = torch.ops.aten.cos.default(primals_1);  primals_1 = None
+            return (cos,)"""
             self.assertExpectedInline(
                 normalize_gm(backend.fw_graphs[0].print_readable(print_output=False)),
                 fw_expected,
@@ -2969,21 +2939,21 @@ class GraphModule(torch.nn.Module):
             )
             bw_expected = """\
 class GraphModule(torch.nn.Module):
-    def forward(self, primals_2: "Sym(s77)", getitem_17: "Sym(s77)", getitem_19: "Sym(s77)", getitem_21: "Sym(s77)", getitem_23: "Sym(s77)", getitem_16: "f32[s77, 16]", getitem_18: "f32[s77, 16]", getitem_20: "f32[s77, 16]", getitem_22: "f32[s77, 16]", cos: "f32[s77, 16]", tangents_1: "f32[]"):
-        expand: "f32[s77, 16]" = torch.ops.aten.expand.default(tangents_1, [primals_2, 16]);  tangents_1 = primals_2 = None
+    def forward(self, primals_2: "Sym(s77)", primals_1: "f32[s77, 16]", getitem_16: "f32[s77, 16]", sin: "f32[s77, 16]", getitem_18: "f32[s77, 16]", cos: "f32[s77, 16]", tangents_1: "f32[]"):
+        expand: "f32[s77, 16]" = torch.ops.aten.expand.default(tangents_1, [primals_2, 16]);  tangents_1 = None
         partitioned_bw_subgraph_0_0 = self.partitioned_bw_subgraph_0_0
-        invoke_subgraph_15 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', getitem_23, getitem_22, expand);  partitioned_bw_subgraph_0_0 = getitem_23 = getitem_22 = None
+        invoke_subgraph_15 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', primals_2, getitem_18, expand);  partitioned_bw_subgraph_0_0 = getitem_18 = None
         getitem_5: "f32[s77, 16]" = invoke_subgraph_15[1];  invoke_subgraph_15 = None
         add_1: "f32[s77, 16]" = torch.ops.aten.add.Tensor(expand, getitem_5);  expand = getitem_5 = None
         partitioned_bw_subgraph_0_3 = self.partitioned_bw_subgraph_0_1
-        invoke_subgraph_13 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_3, 'partitioned_bw_subgraph_0_1', getitem_21, getitem_20, add_1);  partitioned_bw_subgraph_0_3 = getitem_21 = getitem_20 = add_1 = None
+        invoke_subgraph_13 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_3, 'partitioned_bw_subgraph_0_1', primals_2, sin, add_1);  partitioned_bw_subgraph_0_3 = sin = add_1 = None
         getitem_8: "f32[s77, 16]" = invoke_subgraph_13[1];  invoke_subgraph_13 = None
         mul: "f32[s77, 16]" = torch.ops.aten.mul.Tensor(getitem_8, cos);  getitem_8 = cos = None
         partitioned_bw_subgraph_0_2 = self.partitioned_bw_subgraph_0_1
-        invoke_subgraph_11 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_2, 'partitioned_bw_subgraph_0_1', getitem_19, getitem_18, mul);  partitioned_bw_subgraph_0_2 = getitem_19 = getitem_18 = mul = None
+        invoke_subgraph_11 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_2, 'partitioned_bw_subgraph_0_1', primals_2, getitem_16, mul);  partitioned_bw_subgraph_0_2 = getitem_16 = mul = None
         getitem_11: "f32[s77, 16]" = invoke_subgraph_11[1];  invoke_subgraph_11 = None
         partitioned_bw_subgraph_0_1 = self.partitioned_bw_subgraph_0_1
-        invoke_subgraph_9 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_1', getitem_17, getitem_16, getitem_11);  partitioned_bw_subgraph_0_1 = getitem_17 = getitem_16 = getitem_11 = None
+        invoke_subgraph_9 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_1', primals_2, primals_1, getitem_11);  partitioned_bw_subgraph_0_1 = primals_2 = primals_1 = getitem_11 = None
         getitem_14: "f32[s77, 16]" = invoke_subgraph_9[1];  invoke_subgraph_9 = None
         return (getitem_14, None)
     class partitioned_bw_subgraph_0_0(torch.nn.Module):
@@ -3130,28 +3100,26 @@ class GraphModule(torch.nn.Module):
 class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[8, 8]"):
         partitioned_fw_subgraph_0_1 = self.partitioned_fw_subgraph_0_1
-        invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_1', primals_1);  partitioned_fw_subgraph_0_1 = primals_1 = None
-        getitem_10: "f32[8, 8]" = invoke_subgraph_4[2]
-        getitem: "f32[8, 8]" = invoke_subgraph_4[0]
-        getitem_1: "f32[8, 8]" = invoke_subgraph_4[1];  invoke_subgraph_4 = None
+        invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_1', primals_1);  partitioned_fw_subgraph_0_1 = None
+        getitem_10: "f32[8, 8]" = invoke_subgraph_4[0]
+        getitem_11: "f32[8, 8]" = invoke_subgraph_4[1];  invoke_subgraph_4 = None
         partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
-        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', getitem);  partitioned_fw_subgraph_0_0 = getitem = None
-        getitem_11: "f32[8, 8]" = invoke_subgraph_6[2]
-        getitem_2: "f32[8, 8]" = invoke_subgraph_6[0]
-        getitem_3: "f32[8, 8]" = invoke_subgraph_6[1];  invoke_subgraph_6 = None
-        add: "f32[8, 8]" = torch.ops.aten.add.Tensor(getitem_1, getitem_2);  getitem_1 = getitem_2 = None
-        add_1: "f32[8, 8]" = torch.ops.aten.add.Tensor(add, getitem_3);  add = getitem_3 = None
-        return (add_1, getitem_10, getitem_11)
+        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', getitem_10);  partitioned_fw_subgraph_0_0 = None
+        getitem_12: "f32[8, 8]" = invoke_subgraph_6[0]
+        getitem_13: "f32[8, 8]" = invoke_subgraph_6[1];  invoke_subgraph_6 = None
+        add: "f32[8, 8]" = torch.ops.aten.add.Tensor(getitem_11, getitem_12);  getitem_11 = getitem_12 = None
+        add_1: "f32[8, 8]" = torch.ops.aten.add.Tensor(add, getitem_13);  add = getitem_13 = None
+        return (add_1, primals_1, getitem_10)
     class partitioned_fw_subgraph_0_1(torch.nn.Module):
         def forward(self, primals_0: "f32[8, 8]"):
             sin: "f32[8, 8]" = torch.ops.aten.sin.default(primals_0)
-            cos: "f32[8, 8]" = torch.ops.aten.cos.default(primals_0)
-            return (sin, cos, primals_0)
+            cos: "f32[8, 8]" = torch.ops.aten.cos.default(primals_0);  primals_0 = None
+            return (sin, cos)
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "f32[8, 8]"):
             sin: "f32[8, 8]" = torch.ops.aten.sin.default(primals_0)
-            cos: "f32[8, 8]" = torch.ops.aten.cos.default(primals_0)
-            return (sin, cos, primals_0)
+            cos: "f32[8, 8]" = torch.ops.aten.cos.default(primals_0);  primals_0 = None
+            return (sin, cos)
 """,
         )
 
@@ -3164,12 +3132,12 @@ class GraphModule(torch.nn.Module):
             ),
             """\
 class GraphModule(torch.nn.Module):
-    def forward(self, getitem_10: "f32[8, 8]", getitem_11: "f32[8, 8]", tangents_1: "f32[8, 8]"):
+    def forward(self, primals_1: "f32[8, 8]", getitem_10: "f32[8, 8]", tangents_1: "f32[8, 8]"):
         partitioned_bw_subgraph_0_0 = self.partitioned_bw_subgraph_0_0
-        invoke_subgraph_7 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', getitem_11, tangents_1, tangents_1);  partitioned_bw_subgraph_0_0 = getitem_11 = None
+        invoke_subgraph_7 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', getitem_10, tangents_1, tangents_1);  partitioned_bw_subgraph_0_0 = getitem_10 = None
         getitem_4: "f32[8, 8]" = invoke_subgraph_7[0];  invoke_subgraph_7 = None
         partitioned_bw_subgraph_0_1 = self.partitioned_bw_subgraph_0_1
-        invoke_subgraph_5 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_1', getitem_10, getitem_4, tangents_1);  partitioned_bw_subgraph_0_1 = getitem_10 = getitem_4 = tangents_1 = None
+        invoke_subgraph_5 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_1', primals_1, getitem_4, tangents_1);  partitioned_bw_subgraph_0_1 = primals_1 = getitem_4 = tangents_1 = None
         getitem_7: "f32[8, 8]" = invoke_subgraph_5[0];  invoke_subgraph_5 = None
         return (getitem_7,)
     class partitioned_bw_subgraph_0_0(torch.nn.Module):
@@ -3322,22 +3290,22 @@ class <lambda>(torch.nn.Module):
     def forward(self, arg0_1: "f32[4, 4]", arg1_1: "f32[4, 4]"):
         partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
         invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', arg1_1, arg0_1);  partitioned_fw_subgraph_0_0 = None
-        getitem_8: "f32[4, 4]" = invoke_subgraph_4[1]
-        getitem: "f32[4, 4]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
+        getitem_8: "f32[4, 4]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
+        t: "f32[4, 4]" = torch.ops.aten.t.default(arg1_1)
         partitioned_fw_subgraph_0_1 = self.partitioned_fw_subgraph_0_0
-        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', arg1_1, arg0_1);  partitioned_fw_subgraph_0_1 = arg1_1 = arg0_1 = None
-        getitem_9: "f32[4, 4]" = invoke_subgraph_6[1]
-        getitem_1: "f32[4, 4]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
-        add: "f32[4, 4]" = torch.ops.aten.add.Tensor(getitem, getitem_1);  getitem = getitem_1 = None
+        invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', arg1_1, arg0_1);  partitioned_fw_subgraph_0_1 = arg0_1 = None
+        getitem_9: "f32[4, 4]" = invoke_subgraph_6[0];  invoke_subgraph_6 = None
+        t_1: "f32[4, 4]" = torch.ops.aten.t.default(arg1_1);  arg1_1 = None
+        add: "f32[4, 4]" = torch.ops.aten.add.Tensor(getitem_8, getitem_9);  getitem_8 = getitem_9 = None
         sum_1: "f32[]" = torch.ops.aten.sum.default(add);  add = None
         detach: "f32[]" = torch.ops.aten.detach.default(sum_1)
         ones_like: "f32[]" = torch.ops.aten.ones_like.default(sum_1, pin_memory = False, memory_format = torch.preserve_format);  sum_1 = None
         expand: "f32[4, 4]" = torch.ops.aten.expand.default(ones_like, [4, 4]);  ones_like = None
         partitioned_bw_subgraph_0_1 = self.partitioned_bw_subgraph_0_0
-        invoke_subgraph_7 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_0', getitem_9, expand);  partitioned_bw_subgraph_0_1 = getitem_9 = None
+        invoke_subgraph_7 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_0', t_1, expand);  partitioned_bw_subgraph_0_1 = t_1 = None
         getitem_3: "f32[4, 4]" = invoke_subgraph_7[1];  invoke_subgraph_7 = None
         partitioned_bw_subgraph_0_0 = self.partitioned_bw_subgraph_0_0
-        invoke_subgraph_5 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', getitem_8, expand);  partitioned_bw_subgraph_0_0 = getitem_8 = expand = None
+        invoke_subgraph_5 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', t, expand);  partitioned_bw_subgraph_0_0 = t = expand = None
         getitem_6: "f32[4, 4]" = invoke_subgraph_5[1];  invoke_subgraph_5 = None
         add_1: "f32[4, 4]" = torch.ops.aten.add.Tensor(getitem_3, getitem_6);  getitem_3 = getitem_6 = None
         return (detach, add_1)
@@ -3353,9 +3321,8 @@ class <lambda>(torch.nn.Module):
             return (None, mm_1, mm)
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "f32[4, 4]", primals_1: "f32[4, 4]"):
-            mm: "f32[4, 4]" = torch.ops.aten.mm.default(primals_0, primals_1);  primals_1 = None
-            t: "f32[4, 4]" = torch.ops.aten.t.default(primals_0);  primals_0 = None
-            return (mm, t)
+            mm: "f32[4, 4]" = torch.ops.aten.mm.default(primals_0, primals_1);  primals_0 = primals_1 = None
+            return (mm,)
     class partitioned_bw_subgraph_0_0(torch.nn.Module):
         def forward(self, t: "f32[4, 4]", tangents_0: "f32[4, 4]"):
             mm_1: "f32[4, 4]" = torch.ops.aten.mm.default(t, tangents_0);  t = tangents_0 = None
@@ -3568,6 +3535,83 @@ class TestInvokeSubgraphAliases(TestCase):
         x = torch.randn(8, 8, device=device, requires_grad=True)
         y = torch.randn(8, 8, device=device, requires_grad=True)
         self._check_against_eager(torch.compile(fn, fullgraph=True), fn, x, y)
+
+    @parametrize("op", ("matmul", "cat", "split"))
+    @parametrize("dynamic", (False, True))
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    @inductor_config.patch(allow_buffer_reuse=True)
+    def test_outputs_share_storage(self, device, op, dynamic):
+        # matmul saves views of its inputs, cat returns two slices of one tensor
+        # as gradients, and split saves two views of an intermediate.
+        @nested_compile_region
+        def region(a, b):
+            if op == "matmul":
+                return torch.tanh(a.t() @ b)
+            if op == "cat":
+                return torch.cat([a, b]) * 2
+            left, right = torch.exp(a * b).split(4, dim=1)
+            return left.tanh() * right
+
+        def fn(x, y):
+            return region(x, x + 1).sum() + region(y, y + 1).sum()
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+        for rows in (8, 16) if dynamic else (8,):
+            x = torch.rand(rows, 8, device=device, requires_grad=True)
+            y = torch.rand(rows, 8, device=device, requires_grad=True)
+            self._check_against_eager(compiled, fn, x, y)
+
+    @torch._dynamo.config.patch(
+        trace_autograd_ops=True, inline_single_use_invoke_subgraph=False
+    )
+    def test_outputs_share_storage_train_step(self, device):
+        # The forward and backward regions are in one graph, so the sizes of the
+        # gradient slices must not come from an output of the forward region.
+        @nested_compile_region
+        def region(a, b):
+            return torch.cat([a, b]) * 2
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(8, 8, device=device) / 8)
+                self.weight.grad = torch.zeros_like(self.weight)
+
+            def forward(self, x):
+                y = x @ self.weight
+                loss = region(y, y.sin()).square().sum()
+                loss.backward()
+                return loss.detach()
+
+        model, model_ref = Model(), Model()
+        compiled = torch.compile(model, fullgraph=True, dynamic=True)
+        for rows in (4, 8):
+            x = torch.rand(rows, 8, device=device)
+            self.assertEqual(compiled(x), model_ref(x))
+            self.assertEqual(model.weight.grad, model_ref.weight.grad)
+
+    def test_unalias_outputs(self, device):
+        def fn(x, y):
+            base = x.sin()
+            view = base.view(base.shape[0] * 2, -1)
+            # The caller does not have this size, so this view gets copied
+            other_view = base.view(torch.cat([x, y]).shape[0], -1)
+            return base + 1, base, view, y.t(), None, view[1:], other_view, y
+
+        x = torch.randn(4, 6, device=device)
+        y = torch.randn(4, 6, device=device)
+        gm = make_fx(fn, tracing_mode="symbolic")(x, y)
+        rebuild = _unalias_outputs(gm)
+
+        outputs = gm(x, y)
+        tensors = [out for out in outputs if isinstance(out, torch.Tensor)]
+        storages = {t.untyped_storage()._cdata for t in (*tensors, x, y)}
+        self.assertEqual(len(storages), len(tensors) + 2)
+        self.assertEqual(len(outputs), 4)
+        self.assertEqual(torch.fx.GraphModule({}, rebuild)(*outputs, x, y), fn(x, y))
+
+        gm = make_fx(lambda x: (x.sin(), x.cos()[1:]), tracing_mode="symbolic")(x)
+        self.assertIsNone(_unalias_outputs(gm))
 
     @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
     @inductor_config.patch(allow_buffer_reuse=True)
@@ -6804,7 +6848,7 @@ class TestInvokeSubgraphTrainStepCapture(TestCase):
 
         @nested_compile_region(options=config)
         def nested_fn(x):
-            return x.sin()
+            return x.exp()
 
         class Model(torch.nn.Module):
             def __init__(self):
@@ -6835,8 +6879,8 @@ class GraphModule(torch.nn.Module):
         mm: "f32[4, 4]" = torch.ops.aten.mm.default(arg1_1, t);  t = None
         partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
         invoke_subgraph_2 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', mm);  partitioned_fw_subgraph_0_0 = None
-        getitem: "f32[4, 4]" = invoke_subgraph_2[0];  invoke_subgraph_2 = None
-        detach_1: "f32[4, 4]" = torch.ops.aten.detach.default(getitem);  getitem = None
+        getitem_3: "f32[4, 4]" = invoke_subgraph_2[0];  invoke_subgraph_2 = None
+        detach_1: "f32[4, 4]" = torch.ops.aten.detach.default(getitem_3);  getitem_3 = None
         t_1: "f32[4, 1]" = torch.ops.aten.t.default(arg2_1)
         mm_1: "f32[4, 1]" = torch.ops.aten.mm.default(detach_1, t_1)
         sum_1: "f32[]" = torch.ops.aten.sum.default(mm_1);  mm_1 = None
@@ -6855,7 +6899,7 @@ class GraphModule(torch.nn.Module):
         partitioned_bw_subgraph_0_0 = self.partitioned_bw_subgraph_0_0
         partitioned_fw_subgraph_0_0_recomputed = self.partitioned_fw_subgraph_0_0
         invoke_subgraph_2_recomputed = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0_recomputed, 'partitioned_fw_subgraph_0_0', mm);  partitioned_fw_subgraph_0_0_recomputed = mm = None
-        getitem_3_recomputed: "f32[4, 4]" = invoke_subgraph_2_recomputed[1];  invoke_subgraph_2_recomputed = None
+        getitem_3_recomputed: "f32[4, 4]" = invoke_subgraph_2_recomputed[0];  invoke_subgraph_2_recomputed = None
         invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', getitem_3_recomputed, copy);  partitioned_bw_subgraph_0_0 = getitem_3_recomputed = copy = None
         getitem_1: "f32[4, 4]" = invoke_subgraph_4[0];  invoke_subgraph_4 = None
         t_6: "f32[4, 4]" = torch.ops.aten.t.default(getitem_1);  getitem_1 = None
@@ -6868,12 +6912,11 @@ class GraphModule(torch.nn.Module):
         return (detach_2, copy_2, copy_1)
     class partitioned_fw_subgraph_0_0(torch.nn.Module):
         def forward(self, primals_0: "f32[4, 4]"):
-            sin: "f32[4, 4]" = torch.ops.aten.sin.default(primals_0)
-            return (sin, primals_0)
+            exp: "f32[4, 4]" = torch.ops.aten.exp.default(primals_0);  primals_0 = None
+            return (exp,)
     class partitioned_bw_subgraph_0_0(torch.nn.Module):
-        def forward(self, primals_0: "f32[4, 4]", tangents_0: "f32[4, 4]"):
-            cos: "f32[4, 4]" = torch.ops.aten.cos.default(primals_0);  primals_0 = None
-            mul: "f32[4, 4]" = torch.ops.aten.mul.Tensor(tangents_0, cos);  tangents_0 = cos = None
+        def forward(self, exp: "f32[4, 4]", tangents_0: "f32[4, 4]"):
+            mul: "f32[4, 4]" = torch.ops.aten.mul.Tensor(tangents_0, exp);  tangents_0 = exp = None
             return (mul,)
 """,
             ignore_comments=True,

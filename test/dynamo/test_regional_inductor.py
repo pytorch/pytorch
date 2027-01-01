@@ -823,9 +823,9 @@ def forward(self, tangents_0):
                 inner_captured_gms[0].code.strip(),
                 """\
 def forward(self, primals_0, primals_1):
-    mul = torch.ops.aten.mul.Tensor(primals_0, primals_1)
+    mul = torch.ops.aten.mul.Tensor(primals_0, primals_1);  primals_0 = primals_1 = None
     add = torch.ops.aten.add.Tensor(mul, 1);  mul = None
-    return (add, primals_0, primals_1)""",
+    return (add,)""",
                 ignore_comments=True,
                 ignore_empty_lines=True,
             )
@@ -848,38 +848,34 @@ def forward(self, primals_0, primals_1, tangents_0):
 def forward(self, primals_1, primals_2):
     sin = torch.ops.aten.sin.default(primals_1)
     partitioned_fw_subgraph_0_0 = self.partitioned_fw_subgraph_0_0
-    invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', sin, primals_2);  partitioned_fw_subgraph_0_0 = sin = None
-    getitem_9 = invoke_subgraph_4[2]
-    getitem_8 = invoke_subgraph_4[1]
-    getitem = invoke_subgraph_4[0];  invoke_subgraph_4 = None
-    sin_1 = torch.ops.aten.sin.default(getitem)
+    invoke_subgraph_4 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_0, 'partitioned_fw_subgraph_0_0', sin, primals_2);  partitioned_fw_subgraph_0_0 = None
+    getitem_8 = invoke_subgraph_4[0];  invoke_subgraph_4 = None
+    sin_1 = torch.ops.aten.sin.default(getitem_8)
     sin_2 = torch.ops.aten.sin.default(sin_1)
     partitioned_fw_subgraph_0_1 = self.partitioned_fw_subgraph_0_0
-    invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', sin_2, primals_2);  partitioned_fw_subgraph_0_1 = sin_2 = primals_2 = None
-    getitem_11 = invoke_subgraph_6[2]
-    getitem_10 = invoke_subgraph_6[1]
-    getitem_1 = invoke_subgraph_6[0];  invoke_subgraph_6 = None
-    sin_3 = torch.ops.aten.sin.default(getitem_1)
-    return (sin_3, primals_1, getitem_9, getitem_8, getitem, sin_1, getitem_11, getitem_10, getitem_1)""",
+    invoke_subgraph_6 = torch.ops.higher_order.invoke_subgraph(partitioned_fw_subgraph_0_1, 'partitioned_fw_subgraph_0_0', sin_2, primals_2);  partitioned_fw_subgraph_0_1 = None
+    getitem_9 = invoke_subgraph_6[0];  invoke_subgraph_6 = None
+    sin_3 = torch.ops.aten.sin.default(getitem_9)
+    return (sin_3, primals_1, primals_2, sin, getitem_8, sin_1, sin_2, getitem_9)""",
             ignore_comments=True,
             ignore_empty_lines=True,
         )
         self.assertExpectedInline(
             captured_gms[1].code.strip(),
             """\
-def forward(self, primals_1, getitem_9, getitem_8, getitem, sin_1, getitem_11, getitem_10, getitem_1, tangents_1):
-    cos = torch.ops.aten.cos.default(getitem_1);  getitem_1 = None
+def forward(self, primals_1, primals_2, sin, getitem_8, sin_1, sin_2, getitem_9, tangents_1):
+    cos = torch.ops.aten.cos.default(getitem_9);  getitem_9 = None
     mul = torch.ops.aten.mul.Tensor(tangents_1, cos);  tangents_1 = cos = None
     partitioned_bw_subgraph_0_1 = self.partitioned_bw_subgraph_0_0
-    invoke_subgraph_7 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_0', getitem_10, getitem_11, mul);  partitioned_bw_subgraph_0_1 = getitem_10 = getitem_11 = mul = None
+    invoke_subgraph_7 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_1, 'partitioned_bw_subgraph_0_0', sin_2, primals_2, mul);  partitioned_bw_subgraph_0_1 = sin_2 = mul = None
     getitem_2 = invoke_subgraph_7[0]
     getitem_3 = invoke_subgraph_7[1];  invoke_subgraph_7 = None
     cos_1 = torch.ops.aten.cos.default(sin_1);  sin_1 = None
     mul_1 = torch.ops.aten.mul.Tensor(getitem_2, cos_1);  getitem_2 = cos_1 = None
-    cos_2 = torch.ops.aten.cos.default(getitem);  getitem = None
+    cos_2 = torch.ops.aten.cos.default(getitem_8);  getitem_8 = None
     mul_2 = torch.ops.aten.mul.Tensor(mul_1, cos_2);  mul_1 = cos_2 = None
     partitioned_bw_subgraph_0_0 = self.partitioned_bw_subgraph_0_0
-    invoke_subgraph_5 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', getitem_8, getitem_9, mul_2);  partitioned_bw_subgraph_0_0 = getitem_8 = getitem_9 = mul_2 = None
+    invoke_subgraph_5 = torch.ops.higher_order.invoke_subgraph(partitioned_bw_subgraph_0_0, 'partitioned_bw_subgraph_0_0', sin, primals_2, mul_2);  partitioned_bw_subgraph_0_0 = sin = primals_2 = mul_2 = None
     getitem_5 = invoke_subgraph_5[0]
     getitem_6 = invoke_subgraph_5[1];  invoke_subgraph_5 = None
     add = torch.ops.aten.add.Tensor(getitem_3, getitem_6);  getitem_3 = getitem_6 = None
@@ -1009,10 +1005,10 @@ def forward(self, arg0_1, arg1_1):
 def forward(self, primals_0, primals_1, primals_2, primals_3, primals_4, primals_5, primals_6, primals_7, primals_8):
     sdpa_score0 = self.sdpa_score0
     sdpa_mask0 = self.sdpa_mask0
-    flex_attention = torch.ops.higher_order.flex_attention(primals_0, primals_0, primals_0, sdpa_score0, (768, 768, primals_1, primals_2, primals_3, primals_4, primals_5, primals_6, primals_7, primals_8, None, None, None, None, 128, 128, sdpa_mask0), 0.125, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), (), out_dtype = None);  sdpa_score0 = sdpa_mask0 = None
+    flex_attention = torch.ops.higher_order.flex_attention(primals_0, primals_0, primals_0, sdpa_score0, (768, 768, primals_1, primals_2, primals_3, primals_4, primals_5, primals_6, primals_7, primals_8, None, None, None, None, 128, 128, sdpa_mask0), 0.125, {'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}, (), (), out_dtype = None);  primals_0 = sdpa_score0 = primals_1 = primals_2 = primals_3 = primals_4 = primals_5 = primals_6 = primals_7 = primals_8 = sdpa_mask0 = None
     getitem = flex_attention[0]
     getitem_1 = flex_attention[1];  flex_attention = None
-    return (getitem, primals_0, primals_1, primals_2, primals_3, primals_4, primals_5, primals_6, primals_7, primals_8, getitem, getitem_1)""",
+    return (getitem, getitem_1)""",
                 ignore_comments=True,
                 ignore_empty_lines=True,
             )
@@ -1651,21 +1647,21 @@ def forward(self, primals_0, primals_1, primals_2, primals_3, primals_4, primals
             """\
 def forward(self, primals_0, primals_1):
     amax = torch.ops.aten.amax.default(primals_0, [1], True)
-    sub = torch.ops.aten.sub.Tensor(primals_0, amax)
+    sub = torch.ops.aten.sub.Tensor(primals_0, amax);  primals_0 = None
     exp = torch.ops.aten.exp.default(sub)
     sum_1 = torch.ops.aten.sum.dim_IntList(exp, [1], True);  exp = None
     log = torch.ops.aten.log.default(sum_1);  sum_1 = None
     sub_1 = torch.ops.aten.sub.Tensor(sub, log);  sub = None
     ne = torch.ops.aten.ne.Scalar(primals_1, -100)
     full_default = torch.ops.aten.full.default([], 0, dtype = torch.int64, layout = torch.strided, device = device(type='cpu'), pin_memory = False)
-    where = torch.ops.aten.where.self(ne, primals_1, full_default);  full_default = None
+    where = torch.ops.aten.where.self(ne, primals_1, full_default);  primals_1 = full_default = None
     unsqueeze = torch.ops.aten.unsqueeze.default(where, 1);  where = None
     gather = torch.ops.aten.gather.default(sub_1, 1, unsqueeze);  sub_1 = unsqueeze = None
     squeeze = torch.ops.aten.squeeze.dim(gather, 1);  gather = None
     neg = torch.ops.aten.neg.default(squeeze);  squeeze = None
     full_default_1 = torch.ops.aten.full.default([], 0.0, dtype = torch.float32, layout = torch.strided, device = device(type='cpu'), pin_memory = False)
     where_1 = torch.ops.aten.where.self(ne, neg, full_default_1);  ne = neg = full_default_1 = None
-    return (where_1, primals_0, primals_1, amax, log)""",
+    return (where_1, amax, log)""",
             ignore_comments=True,
             ignore_empty_lines=True,
         )

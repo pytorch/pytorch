@@ -3,6 +3,7 @@ Partitioning of the joint graphs of invoke_subgraph regions inside a joint graph
 See run_joint_graph_passes_on_hops.
 """
 
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -13,6 +14,9 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+from torch._dispatch.python import enable_python_dispatcher
+from torch._guards import detect_fake_mode
+from torch._inductor.fx_passes.control_dependencies import control_deps
 from torch.fx.experimental.proxy_tensor import is_sym_node
 from torch.utils._ordered_set import OrderedSet
 
@@ -34,6 +38,10 @@ class InvokeSubgraphHopGraphs:
     new_bw_hop_gm: torch.fx.GraphModule
     new_num_sym_nodes: int
     new_num_saved_nodes: int
+
+    # See _unalias_outputs
+    rebuild_fw_outputs: torch.fx.Graph | None
+    rebuild_bw_outputs: torch.fx.Graph | None
 
 
 def prepare_for_partitioner(
@@ -262,6 +270,125 @@ def _find_extra_fws(
     return extra_fws_by_id
 
 
+# These return a view of their first argument, but their schemas do not say so.
+_UNSAFE_VIEW_OPS = (
+    torch.ops.aten._unsafe_view,
+    torch.ops.aten.unsafe_split,
+    torch.ops.aten.unsafe_split_with_sizes,
+)
+
+
+def _view_source(node: torch.fx.Node) -> torch.fx.Node | None:
+    """The tensor that `node` is a view of, or None if it is not a view."""
+    if node.target is operator.getitem:
+        # `node` can be an output of a multi-output view such as split
+        node = node.all_input_nodes[0]
+    target = node.target
+    if isinstance(target, torch._ops.OpOverload) and (
+        target.is_view or target.overloadpacket in _UNSAFE_VIEW_OPS
+    ):
+        return node.all_input_nodes[0]
+    return None
+
+
+def _unalias_outputs(gm: torch.fx.GraphModule) -> torch.fx.Graph | None:
+    """
+    invoke_subgraph assumes that the outputs of its subgraph alias neither the
+    inputs nor each other. The partitioner breaks that: the forward returns
+    saved tensors that are primals, views of primals or a forward output, and
+    the backward can return one tensor, or views of one tensor, as several
+    gradients.
+
+    Rewrite `gm` to return each storage once, and nothing that the caller can
+    get from the inputs: no storage of an input, and no size computed from the
+    inputs. If that changes the outputs, return a graph that takes the new
+    outputs of `gm` followed by its inputs, and rebuilds the old outputs by
+    replaying the views. The caller inlines it after each call of `gm`.
+    """
+    graph = gm.graph
+    output_node = graph.output_node()
+    old_outputs: Any = output_node.args[0]
+    inputs = graph.find_nodes(op="placeholder")
+
+    bases: dict[torch.fx.Node, torch.fx.Node] = {}
+    num_outputs_of_base: dict[torch.fx.Node, int] = defaultdict(int)
+    for out in old_outputs:
+        if out is not None and isinstance(out.meta["val"], torch.Tensor):
+            base = out
+            while (source := _view_source(base)) is not None:
+                base = source
+            bases[out] = base
+            num_outputs_of_base[base] += 1
+    # A view that is the only output of its storage can stay
+    bases = {
+        out: base if base.op == "placeholder" or num_outputs_of_base[base] > 1 else out
+        for out, base in bases.items()
+    }
+
+    # What the caller can compute. Sizes that `gm` returns are not included:
+    # Inductor does not support using them in the graph that calls `gm`.
+    replayable = OrderedSet([*inputs, *bases.values()])
+    for node in graph.nodes:
+        if (
+            node.op == "call_function"
+            and (is_sym_node(node) or _view_source(node) is not None)
+            and all(arg in replayable for arg in node.all_input_nodes)
+        ):
+            replayable.add(node)
+
+    new_outputs: list[torch.fx.Node | None] = []
+    copies: dict[torch.fx.Node, torch.fx.Node] = {}
+    for out in old_outputs:
+        if out is None:
+            new_outputs.append(None)
+            continue
+        if out not in replayable and out in bases and out not in copies:
+            # This view needs a size that only `gm` has
+            with graph.inserting_before(output_node):
+                copies[out] = graph.call_function(torch.ops.aten.clone.default, (out,))
+            copies[out].meta = {**out.meta, "val": out.meta["val"].clone()}
+            new_outputs.append(copies[out])
+        if out in bases:
+            returned = bases[out]
+        elif out in replayable:
+            continue
+        else:
+            returned = out
+        if returned not in new_outputs and returned.op != "placeholder":
+            new_outputs.append(returned)
+    if new_outputs == list(old_outputs):
+        return None
+
+    rebuild = torch.fx.Graph()
+    env: dict[torch.fx.Node, torch.fx.Node] = {}
+    for idx, out in enumerate(new_outputs):
+        new_output = rebuild.placeholder(f"output_{idx}")
+        if out is not None:
+            env[out] = new_output
+    for node in inputs:
+        env[node] = rebuild.placeholder(node.name)
+    for node in graph.nodes:
+        if node in replayable and node not in env:
+            env[node] = rebuild.node_copy(node, env.__getitem__)
+    rebuild.output(
+        tuple(out if out is None else env[copies.get(out, out)] for out in old_outputs)
+    )
+    rebuild.eliminate_dead_code()
+    rebuild.lint()
+
+    if "desc" in output_node.meta:
+        descs = {
+            copies.get(out, bases.get(out, out)): desc
+            for out, desc in zip(old_outputs, output_node.meta["desc"])
+        }
+        output_node.meta["desc"] = [descs.get(out) for out in new_outputs]
+    output_node.args = (tuple(new_outputs),)
+    graph.eliminate_dead_code()
+    graph.lint()
+    gm.recompile()
+    return rebuild
+
+
 def _partition_hop(
     joint_gm: torch.fx.GraphModule,
     bw_hop_node: Any,
@@ -349,6 +476,8 @@ def _partition_hop(
         new_bw_hop_gm=new_bw_hop_gm,
         new_num_sym_nodes=len(symint_outputs),
         new_num_saved_nodes=len(extra_outputs) - len(symint_outputs),
+        rebuild_fw_outputs=_unalias_outputs(new_fw_hop_gm),
+        rebuild_bw_outputs=_unalias_outputs(new_bw_hop_gm),
     )
 
 
@@ -401,6 +530,10 @@ class _HopStitcher:
     with the fw node that has the same `call_id`, so the saved tensors of a fw
     call go to the bw of that call, whatever the order of the nodes in the
     graph.
+
+    The signatures above are the ones before _unalias_outputs, which removes
+    the outputs that alias an input or another output. _get_outputs gives the
+    old outputs back at each call.
     """
 
     def __init__(self, joint_gm: torch.fx.GraphModule) -> None:
@@ -416,17 +549,98 @@ class _HopStitcher:
         self.already_added_new_hop_mods.add(new_subgraph_attr_name)
         return new_subgraph_attr_name
 
+    def _get_outputs(
+        self,
+        new_node: torch.fx.Node,
+        rebuild_outputs: torch.fx.Graph | None,
+        wanted: range,
+    ) -> Any:
+        """
+        Nodes for the outputs that the subgraph of `new_node` had before
+        _unalias_outputs, indexable by `wanted`.
+        """
+        graph = self.joint_gm.graph
+
+        def get_output(idx: int) -> torch.fx.Node:
+            output = graph.call_function(operator.getitem, args=(new_node, idx))
+            output.meta = copy.copy(new_node.meta)
+            output.meta["val"] = new_node.meta["val"][idx]
+            return output
+
+        if rebuild_outputs is None:
+            with graph.inserting_after(new_node):
+                return {idx: get_output(idx) for idx in wanted}
+
+        with graph.inserting_before(new_node.next):
+            placeholders = rebuild_outputs.find_nodes(op="placeholder")
+            num_outputs = len(new_node.meta["val"])
+            # The operands can be fewer: thread_graphsafe_rng_from_hops passes
+            # the RNG states later.
+            env: dict[torch.fx.Node, Any] = dict(
+                zip(placeholders[num_outputs:], new_node.args[2:])
+            )
+            for idx, node in enumerate(placeholders[:num_outputs]):
+                if node.users:
+                    env[node] = get_output(idx)
+            for node in rebuild_outputs.nodes:
+                if node.op != "call_function":
+                    continue
+                replayed = graph.node_copy(node, env.__getitem__)
+                replayed.meta = copy.copy(new_node.meta)
+                # Not the `val` of `node`: the view has to share the storage of
+                # the operand or output of this call.
+                args, kwargs = torch.fx.map_arg(
+                    (replayed.args, replayed.kwargs), lambda n: n.meta["val"]
+                )
+                with (
+                    detect_fake_mode((args, kwargs)) or contextlib.nullcontext(),
+                    enable_python_dispatcher(),
+                ):
+                    replayed.meta["val"] = replayed.target(*args, **kwargs)  # type: ignore[operator]
+                env[node] = replayed
+            return torch.fx.map_arg(
+                rebuild_outputs.output_node().args[0], env.__getitem__
+            )
+
+    def _replace_hop_node(
+        self,
+        old_node: torch.fx.Node,
+        new_node: torch.fx.Node,
+        rebuild_outputs: torch.fx.Graph | None,
+        wanted: range,
+    ) -> list[torch.fx.Node]:
+        """
+        Replace `old_node` by `new_node`, whose outputs before _unalias_outputs
+        start with those of `old_node`. Return the ones at the `wanted` indices.
+        """
+        outputs = self._get_outputs(new_node, rebuild_outputs, wanted)
+        if rebuild_outputs is None:
+            old_node.replace_all_uses_with(new_node)
+        else:
+            for user in list(old_node.users):
+                if user.target is operator.getitem:
+                    user.replace_all_uses_with(outputs[user.args[1]])
+                    self.joint_gm.graph.erase_node(user)
+                elif user.target is control_deps and old_node not in user.args[1:]:
+                    # Only orders the call, does not read its outputs
+                    user.replace_input_with(old_node, new_node)
+                else:
+                    raise AssertionError(f"unexpected use of {old_node}: {user}")
+        self.joint_gm.graph.erase_node(old_node)
+        return [outputs[idx] for idx in wanted]
+
     def rewrite_fw_node(
         self,
         fw_node: torch.fx.Node,
         identifier: str,
-        new_fw_hop_gm: torch.fx.GraphModule,
+        hop_graphs: InvokeSubgraphHopGraphs,
         saved_output_indices: range,
     ) -> list[torch.fx.Node]:
         """
-        Replace `fw_node` by a call of `new_fw_hop_gm`, which has the same
-        inputs and returns (*fw_outs, *saved_tensors, *sym_nodes), and return
-        getitem nodes for the outputs at `saved_output_indices`.
+        Replace `fw_node` by a call of the new_fw_hop_gm, which has the same
+        inputs and, before _unalias_outputs, returns
+        (*fw_outs, *saved_tensors, *sym_nodes). Return the nodes of the outputs
+        at `saved_output_indices`.
         """
         from torch._higher_order_ops import invoke_subgraph
 
@@ -437,6 +651,7 @@ class _HopStitcher:
                 f"expected fw invoke_subgraph HOP args[0] to be torch.fx.Node, "
                 f"got {type(fw_subgraph_attr)}"
             )
+        new_fw_hop_gm = hop_graphs.new_fw_hop_gm
         with graph.inserting_after(fw_node):
             new_fw_mod_attr_name = self.add_new_hop_gm(new_fw_hop_gm, f"fw{identifier}")
             new_fw_mod_attr = graph.get_attr(new_fw_mod_attr_name)
@@ -453,19 +668,9 @@ class _HopStitcher:
             )
             _propagate_meta_info(new_fw_hop_gm, new_fw_node, fw_node)
 
-        saved_outputs = []
-        with graph.inserting_after(new_fw_node):
-            for fw_out_idx in saved_output_indices:
-                saved_tensor_node = graph.call_function(
-                    the_function=operator.getitem, args=(new_fw_node, fw_out_idx)
-                )
-                saved_tensor_node.meta = copy.copy(new_fw_node.meta)
-                saved_tensor_node.meta["val"] = new_fw_node.meta["val"][fw_out_idx]
-                saved_outputs.append(saved_tensor_node)
-
-        fw_node.replace_all_uses_with(new_fw_node)
-        graph.erase_node(fw_node)
-        return saved_outputs
+        return self._replace_hop_node(
+            fw_node, new_fw_node, hop_graphs.rebuild_fw_outputs, saved_output_indices
+        )
 
     def rewrite_bw_node(
         self,
@@ -536,8 +741,9 @@ class _HopStitcher:
                     "nested_region_config": bw_region_config,
                 }
 
-        bw_node.replace_all_uses_with(new_bw_node)
-        graph.erase_node(bw_node)
+        self._replace_hop_node(
+            bw_node, new_bw_node, hop_graphs.rebuild_bw_outputs, range(0)
+        )
 
 
 def run_joint_graph_passes_on_hops(
@@ -614,7 +820,7 @@ def run_joint_graph_passes_on_hops(
         extra_fw_outputs = stitcher.rewrite_fw_node(
             fw_node,
             identifier,
-            hop_graphs.new_fw_hop_gm,
+            hop_graphs,
             range(num_fw_outs, num_fw_outs + num_extra_outs),
         )
         stitcher.rewrite_bw_node(bw_node, fw_node, hop_graphs, extra_fw_outputs)
@@ -625,7 +831,7 @@ def run_joint_graph_passes_on_hops(
     for identifier, extras in extra_fws_by_id.items():
         for fw_node in extras:
             stitcher.rewrite_fw_node(
-                fw_node, identifier, new_hop_graphs[identifier].new_fw_hop_gm, range(0)
+                fw_node, identifier, new_hop_graphs[identifier], range(0)
             )
 
     joint_gm.graph.eliminate_dead_code()
