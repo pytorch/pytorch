@@ -2897,6 +2897,9 @@ class CachingAutotuner(KernelInterface):
             kernel_symbol=kernel_symbol,
             signature=signature,
             num_cpu_threads=num_cpu_threads,
+            def_args=launcher.def_args,
+            kernel_config=config_to_dict(launcher.config),
+            inductor_meta=self.inductor_meta,
         )
         self.cpu_kernel_saved = True
 
