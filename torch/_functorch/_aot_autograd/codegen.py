@@ -106,6 +106,15 @@ class PySourceBuilder(IndentedBuffer):
         )
 
 
+def _codegen_normalize_as_list(
+    buf: PySourceBuilder, var_name: str, *, indent_level: int
+) -> None:
+    buf.emit(f"if isinstance({var_name}, tuple):", indent=indent_level)
+    buf.emit(f"{var_name} = list({var_name})", indent=indent_level + 1)
+    buf.emit(f"elif not isinstance({var_name}, list):", indent=indent_level)
+    buf.emit(f"{var_name} = [{var_name}]", indent=indent_level + 1)
+
+
 # Thread-local sinks for the source of every runtime-wrapper function codegen'd via
 # ``_compile_and_exec_source``. One aggregates the tlparse artifact; the optional
 # capture sink records ``GeneratedSource`` objects so AOT-to-Python lowering can
