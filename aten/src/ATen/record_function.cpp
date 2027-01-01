@@ -862,6 +862,7 @@ void RecordFunction::before(RecordFunction::FunctionDescriptor fn, int64_t seque
   return defaultNodeId;
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 RecordFunction::~RecordFunction() {
   end();
 }
