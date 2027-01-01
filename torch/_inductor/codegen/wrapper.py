@@ -107,7 +107,7 @@ from .triton_utils import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
-    from types import BuiltinFunctionType, FunctionType
+    from types import BuiltinFunctionType, CodeType, FunctionType
 
     import triton
 
@@ -692,6 +692,16 @@ class TritonKernelSource:
     symbol_map: dict[str, str]
 
 
+@functools.lru_cache(maxsize=256)
+def _triton_global_load_names(code: CodeType) -> frozenset[str]:
+    """Reuse bytecode scans across kernels without caching their global bindings."""
+    return frozenset(
+        instruction.argval
+        for instruction in dis.get_instructions(code)
+        if instruction.opname == "LOAD_GLOBAL"
+    )
+
+
 def user_defined_triton_kernel_transitive_closure(
     kernel, epilogue_fusion: tuple[ir.ComputedBuffer, str] | None = None
 ) -> list[TritonKernelSource]:
@@ -755,17 +765,10 @@ def user_defined_triton_kernel_transitive_closure(
     symbols_included = OrderedSet([kernel.__name__])
 
     def traverse(cur_kernel) -> None:
-        # here we extract the unqualified names (i.e., not attributes and
-        # without prepended module name) loaded in the kernel code, which
-        # are matched with the co_names and __globals__ below to codegen
-        # the respective imports necessary for the kernel compilation
-        unqualified_loads = OrderedSet(
-            inst.argval
-            for inst in dis.Bytecode(cur_kernel.fn)
-            if inst.opname == "LOAD_GLOBAL"
-        )
+        code = cur_kernel.fn.__code__
+        unqualified_loads = None
         global_annotations = cur_kernel.fn.__globals__.get("__annotations__", {})
-        for symbol_name in cur_kernel.fn.__code__.co_names:
+        for symbol_name in code.co_names:
             if symbol_name in symbols_included:
                 continue
             if symbol_name in cur_kernel.fn.__globals__:
@@ -778,7 +781,8 @@ def user_defined_triton_kernel_transitive_closure(
                     add_source_module(symbol, source, symbol_name)
                     symbols_included.add(symbol_name)
                     traverse(symbol)
-                elif ConstexprFunction is not None and isinstance(
+                    continue
+                if ConstexprFunction is not None and isinstance(
                     symbol, ConstexprFunction
                 ):
                     # Import dtype class if used in type annotations
@@ -802,7 +806,8 @@ def user_defined_triton_kernel_transitive_closure(
                     add_source_module(symbol, source, symbol_name)
                     symbols_included.add(symbol_name)
                     traverse(symbol)
-                elif isinstance(symbol, (int, str, bool, constexpr)):
+                    continue
+                if isinstance(symbol, (int, str, bool, constexpr)):
                     source = IndentedBuffer()
                     source.newline()
                     if isinstance(symbol, constexpr):
@@ -823,9 +828,20 @@ def user_defined_triton_kernel_transitive_closure(
                         source.writeline(f"{symbol_name} = {symbol_str}")
                     add_source_module(cur_kernel, source)
                     symbols_included.add(symbol_name)
-                elif (
-                    symbol_name in unqualified_loads
-                    and symbol_name not in ("triton", "tl")
+                    continue
+                if symbol_name == "tl":  # already imported
+                    continue
+                if unqualified_loads is None:
+                    try:
+                        unqualified_loads = _triton_global_load_names(code)
+                    except TypeError:
+                        # Rewritten code can have unhashable entries in co_consts.
+                        unqualified_loads = _triton_global_load_names.__wrapped__(code)
+                if symbol_name not in unqualified_loads:
+                    # co_names also includes attributes like store in tl.store.
+                    continue
+                if (
+                    symbol_name != "triton"
                     and inspect.ismodule(symbol)
                     and (
                         symbol.__name__ == "triton"
@@ -840,9 +856,7 @@ def user_defined_triton_kernel_transitive_closure(
                     add_source_module(None, source)
                     symbols_included.add(symbol_name)
                 elif (
-                    symbol_name in unqualified_loads
-                    and symbol_name != "tl"  # already imported
-                    and hasattr(symbol, "__module__")
+                    hasattr(symbol, "__module__")
                     # only codegen imports from triton; JITFunctions
                     # imported from other modules will be codegened
                     # in the separate branch above

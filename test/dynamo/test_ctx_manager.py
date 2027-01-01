@@ -579,7 +579,7 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled.dtype, torch.float32)
 
     def test_autocast_ctor_signature_is_pinned(self):
-        # builder.py and ctx_manager.py each hard-code this parameter list, in
+        # wrap_autocast and ctx_manager.py each hard-code this parameter list, in
         # attribute-name and parameter-name form respectively; a new or reordered
         # constructor parameter has to be reflected in both.
         self.assertEqual(
@@ -3319,6 +3319,32 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
                 mempool_enter = source.index("with torch.cuda.use_mem_pool(")
                 stream_enter = source.index("with stream")
                 self.assertLess(mempool_enter, stream_enter)
+
+    @requires_cuda_and_triton
+    def test_cuda_use_mem_pool_block_not_reused_outside_pool_inductor(self):
+        torch.cuda.empty_cache()
+
+        def fn(pool, x, t):
+            with torch.cuda.use_mem_pool(pool):
+                u = t * 0.5
+            # The event sync wraps u in an ordering barrier that renames it.
+            e = torch.cuda.Event()
+            e.record()
+            return x * 2 + (u + 1).sum(dim=0, keepdim=True)
+
+        pool = torch.cuda.MemPool()
+        x, t = (torch.randn(64, 64, device="cuda") for _ in range(2))
+        expected = fn(pool, x, t)
+        res = torch.compile(fn, backend="inductor", fullgraph=True)(pool, x, t)
+        torch.cuda.synchronize()
+        self.assertEqual(res, expected)
+        # res is allocated outside the pool, so it must not take over u's block.
+        ptr = res.data_ptr()
+        in_pool = any(
+            seg["address"] <= ptr < seg["address"] + seg["total_size"]
+            for seg in torch.cuda.memory.memory_snapshot(pool.id)
+        )
+        self.assertFalse(in_pool)
 
     @requires_cuda_and_triton
     @unittest.skipIf(torch.cuda.device_count() < 2, "requires multiple cuda devices")

@@ -38,7 +38,10 @@ def gen_compile_commands() -> None:
     os.environ["USE_PRECOMPILED_HEADERS"] = "1"
     os.environ["CC"] = "clang"
     os.environ["CXX"] = "clang++"
-    run_cmd(["cmake", "-S", ".", "-B", "build", "-G", "Ninja"])
+    # Mark fmt as a system library so clang-tidy skips findings in its headers.
+    run_cmd(
+        ["cmake", "-S", ".", "-B", "build", "-G", "Ninja", "-DFMT_SYSTEM_HEADERS=ON"]
+    )
 
 
 def run_autogen() -> None:
