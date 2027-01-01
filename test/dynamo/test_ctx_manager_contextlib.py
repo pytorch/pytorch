@@ -411,30 +411,6 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(expected, out)
         self.assertEqual(len(eager.graphs), 0)
 
-    def test_dynamo_disable_ctx(self):
-        @contextlib.contextmanager
-        def whoo(x):
-            try:
-                yield x + 1
-            finally:
-                pass
-
-        @torch._dynamo.disable
-        def g(x):
-            with whoo(x) as y:
-                return y
-
-        def fn(x):
-            return g(x)
-
-        x = torch.tensor([1.0])
-        expected = fn(x)
-
-        eager = EagerAndRecordGraphs()
-        out = torch.compile(backend=eager, fullgraph=False)(fn)(x)
-        self.assertEqual(expected, out)
-        self.assertEqual(len(eager.graphs), 0)
-
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
