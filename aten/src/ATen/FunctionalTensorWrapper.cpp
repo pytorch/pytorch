@@ -222,6 +222,10 @@ void FunctionalTensorWrapper::mutate_view_meta(const std::shared_ptr<at::functio
 // But we can't just replace the underlying memory backing `tensor` with `tmp` - a batched tensor takes up more space!
 // Instead, every input, intermediate and output of the program is wrapped in a FunctionalTensorImpl, which wraps the underlying tensor.
 void FunctionalTensorWrapper::replace_(const Tensor& other, bool from_lazy_regenerate) {
+  // Optional out results are undefined. Leave the caller's tensor unchanged.
+  if (!other.defined()) {
+    return;
+  }
   // TODO: going to need to change this if we want nested functionalize() transforms.
   TORCH_INTERNAL_ASSERT(!at::functionalization::impl::isFunctionalTensor(other));
   value_ = other;
