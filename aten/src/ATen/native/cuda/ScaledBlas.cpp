@@ -25,6 +25,10 @@
 #include <ATen/native/cuda/cuBlasCommonArgs.h>
 #include <ATen/ceil_div.h>
 
+#ifdef USE_ROCM
+#include <ATen/cuda/detail/ROCmArch.h>
+#endif
+
 #ifdef USE_MSLK
 #include <mslk/gemm/gemm_torch.h>
 #endif
@@ -604,6 +608,48 @@ _scaled_gemm(
   if (tn_only) {
     TORCH_CHECK(args.transa == 't' && args.transb == 'n', tn_only_msg);
   }
+#ifdef USE_ROCM
+  // TODO: remove once hipBLASLt (measured on 8f131215) adds fast M % 8 != 0
+  // row-wise FP8 kernels on gfx1250. For large N, non-aligned M falls back to
+  // kernels up to 4x slower; for small N or tiny M (< 32), padding overhead
+  // outweighs the gain. Allocates temporary mat1_padded and out_padded buffers
+  // alongside out for the call; TunableOp keys on and times M_padded (GEMM
+  // only, excluding padding copies).
+  constexpr int64_t kGfx1250RowwiseMAlign = 8;
+  constexpr int64_t kGfx1250RowwiseMAlignMinM = 32;
+  constexpr int64_t kGfx1250RowwiseMAlignMinN = 4096;
+  const int64_t M = mat1.size(0);
+  if (scaling_choice_a == ScalingType::RowWise &&
+      scaling_choice_b == ScalingType::RowWise && !epilogue.accumulator &&
+      M >= kGfx1250RowwiseMAlignMinM && M % kGfx1250RowwiseMAlign != 0 &&
+      mat2.size(1) >= kGfx1250RowwiseMAlignMinN &&
+      at::cuda::detail::is_gfx1250(mat1.device().index())) {
+    const int64_t M_padded = round_up<int64_t>(M, kGfx1250RowwiseMAlign);
+    Tensor mat1_padded = at::empty({M_padded, mat1.size(1)}, mat1.options());
+    mat1_padded.narrow(0, 0, M).copy_(mat1);
+    mat1_padded.narrow(0, M, M_padded - M).zero_();
+    Tensor scale_a_padded = at::ones({M_padded, 1}, scale_a.options());
+    scale_a_padded.narrow(0, 0, M).copy_(scale_a.reshape({M, 1}));
+    Tensor out_padded = at::empty({M_padded, out.size(1)}, out.options());
+    _scaled_gemm(
+        mat1_padded,
+        mat2,
+        scale_a_padded,
+        scale_b,
+        scaling_choice_a,
+        scaling_choice_b,
+        swizzle_choice_a,
+        swizzle_choice_b,
+        bias,
+        use_fast_accum,
+        out_padded,
+        epilogue,
+        scale_result,
+        device_alpha);
+    out.copy_(out_padded.narrow(0, 0, M));
+    return out;
+  }
+#endif
   std::optional<Tensor> effective_accumulator = epilogue.accumulator;
   // Some cuBLASLt algorithms skip the D write for distinct C/D when M=1.
   if (effective_accumulator && mat1.size(0) == 1 &&
