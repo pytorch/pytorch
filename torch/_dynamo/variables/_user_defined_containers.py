@@ -4,6 +4,8 @@ import collections
 from collections.abc import Iterable
 from typing import Any, TYPE_CHECKING
 
+import torch
+
 from .. import variables
 from ..exc import raise_observed_exception
 from ..utils import (
@@ -278,6 +280,8 @@ class DefaultDictVariable(ConstDictVariable):
         if not isinstance(self_, DefaultDictVariable):
             raise AssertionError(f"Expected DefaultDictVariable, got {type(self_)}")
 
+        if torch._has_frozendict and isinstance(other_, variables.FrozenDictVariable):
+            other_.unsupported("defaultdict union with frozendict")
         if not pydict_check(other_):
             return variables.ConstantVariable.create(NotImplemented)
 

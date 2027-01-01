@@ -5,6 +5,8 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import Any, TYPE_CHECKING
 
+import torch
+
 from .. import graph_break_hints, polyfills, variables
 from ..exc import raise_observed_exception, raise_type_error, unimplemented, Unsupported
 from ..guards import GuardBuilder, install_guard, strip_local_scope
@@ -170,11 +172,37 @@ class DictBuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return tx.inline_user_function_return(
+        result = tx.inline_user_function_return(
             VariableTracker.build(tx, polyfills.dict_fromkeys),
             [user_cls, *args],
             kwargs,
         )
+        if torch._has_frozendict and isinstance(result, variables.FrozenDictVariable):
+            variables.FrozenDictVariable.unsupported("frozen dict.fromkeys result")
+        return result
+
+
+if torch._has_frozendict:
+
+    class FrozenDictBuiltinVariable(TypeVariable):
+        _fn = torch._frozendict
+
+        def call_function(
+            self,
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker:
+            return variables.FrozenDictVariable.construct(tx, args, kwargs)
+
+        def tp_new_impl(
+            self,
+            tx: "InstructionTranslatorBase",
+            args: list[VariableTracker],
+            kwargs: dict[str, VariableTracker],
+        ) -> VariableTracker:
+            # Unlike frozendict(d), an explicit __new__ allocates a fresh object.
+            variables.FrozenDictVariable.unsupported("frozendict.__new__")
 
 
 class IterBuiltinVariable(BuiltinVariable):

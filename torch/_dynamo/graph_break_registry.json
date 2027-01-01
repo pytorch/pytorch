@@ -3308,6 +3308,16 @@
       ]
     }
   ],
+  "GB9606": [
+    {
+      "Gb_type": "Unsupported frozendict operation",
+      "Context": "context",
+      "Explanation": "Dynamo cannot trace this frozendict operation while preserving Python semantics.",
+      "Hints": [
+        "Run this operation outside the compiled region."
+      ]
+    }
+  ],
   "GB0173": [
     {
       "Gb_type": "backward_state does not support export",
