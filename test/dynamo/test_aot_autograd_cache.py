@@ -95,9 +95,6 @@ def _acc_supports_bf16():
 
 
 ACC_SUPPORTS_BF16 = _acc_supports_bf16()
-device_type = (
-    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
-)
 
 
 @torch._dynamo.allow_in_graph
@@ -1391,7 +1388,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
             return MyAutogradFunction.apply(a)
 
         a = torch.randn(5, device=ACC_TYPE, requires_grad=True)
-        a = torch.randn(5, device=device_type, requires_grad=True)
         a2 = a.clone().detach_().requires_grad_(True)
         compiled_fn = torch.compile(fn, backend="inductor")
         result = compiled_fn(a)
@@ -1506,7 +1502,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
             return MyAutogradFunction.apply(a)
 
         a = torch.randn(5, device=ACC_TYPE, requires_grad=True)
-        a = torch.randn(5, device=device_type, requires_grad=True)
         a2 = a.clone().detach_().requires_grad_(True)
         compiled_fn = torch.compile(fn, backend="inductor")
         result = compiled_fn(a)
@@ -1552,7 +1547,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         def fn(a):
             return MyAutogradFunction.apply(a)
 
-        a = torch.randn(5, device=device_type, requires_grad=True)
+        a = torch.randn(5, device=ACC_TYPE, requires_grad=True)
         result = torch.compile(fn, backend="inductor")(a)
         result.sum().backward()
         self.assertEqual(fn(a), result)
@@ -2721,8 +2716,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
         x = torch.randn(10, device=ACC_TYPE)
         y = torch.randn(10, device=ACC_TYPE)
-        x = torch.randn(10, device=device_type)
-        y = torch.randn(10, device=device_type)
         with torch.no_grad():
             result = f(x, y)
             self.assertEqual(result, x.sin() + y)
@@ -2780,7 +2773,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     def test_saved_tensors_hooks_autograd_cache(self):
         ctx = torch.autograd.graph.saved_tensors_hooks
         device = torch.device(f"{ACC_TYPE}:0")
-        device = torch.device(f"{device_type}:0")
 
         def pack_cpu(x):
             return x.to(device="cpu")
@@ -2896,7 +2888,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
             return x
 
         device = torch.device(f"{ACC_TYPE}:0")
-        device = torch.device(f"{device_type}:0")
         backend = "inductor"
 
         def inp_fn():
@@ -4379,11 +4370,6 @@ class _MockEntryForPickleTest:
 @inductor_config.patch("fx_graph_cache", True)
 @instantiate_parametrized_tests
 class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
-    @property
-    def device_type(self) -> str:
-        return ACC_TYPE
-        return device_type
-
     def default_config(self):
         return AOTConfig(
             fw_compiler=None,
