@@ -11,6 +11,7 @@
 #include "torch/csrc/autograd/utils/python_arg_parsing.h"
 #include "torch/csrc/utils/pycfunction_helpers.h"
 #include "torch/csrc/utils/python_arg_parser.h"
+#include "torch/csrc/utils/python_arg_parser_fast.h"
 #include "torch/csrc/utils/structseq.h"
 #include "torch/csrc/utils/tensor_memoryformats.h"
 

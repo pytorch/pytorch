@@ -27,8 +27,7 @@ from .aux_vectorization import (
     select_score_mod_vec_size,
 )
 from .common import (
-    create_indices_fake,
-    create_num_blocks_fake_generator,
+    block_mask_input_gen_fns,
     infer_dense_strides,
     load_flex_template,
     SubgraphResults,
@@ -566,17 +565,10 @@ def create_flex_flash_attention_kernel(
 
     input_gen_fns: dict[int, Callable] | None = None
     if needs_block_mask:
-        input_gen_fns = {
-            4: create_num_blocks_fake_generator(kv_indices),
-            5: create_indices_fake,
-        }
-        if has_full_blocks:
-            input_gen_fns.update(
-                {
-                    6: create_num_blocks_fake_generator(full_kv_indices),
-                    7: create_indices_fake,
-                }
-            )
+        sparse_indices = (
+            [kv_indices, full_kv_indices] if has_full_blocks else [kv_indices]
+        )
+        input_gen_fns = block_mask_input_gen_fns(4, sparse_indices)
 
     template_output, _ = autotune_select_algorithm(
         "flex_flash_attention",
@@ -916,12 +908,7 @@ def create_flex_flash_attention_backward_kernel(
 
     input_gen_fns: dict[int, Callable] | None = None
     if has_block_mask:
-        input_gen_fns = {
-            8: create_num_blocks_fake_generator(q_indices),
-            9: create_indices_fake,
-            10: create_num_blocks_fake_generator(full_q_indices),
-            11: create_indices_fake,
-        }
+        input_gen_fns = block_mask_input_gen_fns(8, [q_indices, full_q_indices])
 
     template_output, _ = autotune_select_algorithm(
         "flex_flash_attention_backward",
