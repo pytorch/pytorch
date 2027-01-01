@@ -15,6 +15,7 @@ try:
         test_ctx_manager,
         test_ctx_manager_autocast,
         test_ctx_manager_graph_breaks,
+        test_ctx_manager_sourceless,
         test_ctx_manager_user_defined,
         test_dataclasses,
         test_decorators,
@@ -76,6 +77,7 @@ except ImportError:
     import test_ctx_manager
     import test_ctx_manager_autocast
     import test_ctx_manager_graph_breaks
+    import test_ctx_manager_sourceless
     import test_ctx_manager_user_defined
     import test_dataclasses
     import test_decorators
@@ -165,6 +167,7 @@ tests = [
     test_ctx_manager_autocast.CtxManagerAutocastTests,
     test_ctx_manager_graph_breaks.CtxManagerGraphBreakTests,
     test_ctx_manager_user_defined.UserDefinedCtxManagerTests,
+    test_ctx_manager_sourceless.SourcelessCtxManagerTests,
     test_dataclasses.DataclassTests,
     test_decorators.DecoratorTests,
     test_dicts.DictTests,
