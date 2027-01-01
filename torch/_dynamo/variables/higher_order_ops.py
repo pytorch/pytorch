@@ -3030,6 +3030,162 @@ class BaseHOPVariable(WrapHigherOrderVariable):
         )
 
 
+# None placements are used to pass non-Tensors into the local_map function.
+# Containers passed this way can not hold tensors. Thus, Dynamo would have inlined
+# into them, and we handle None placements by assuming they will be desugared away.
+# This will need to be adjusted for dynamic shapes support.
+def _check_none_last(placements: Sequence[Any | None]) -> int:
+    seen_none = 0
+    for p in placements:
+        if p is None:
+            seen_none += 1
+        else:
+            if seen_none != 0:
+                raise AssertionError(
+                    "Tracing local_map is only currently supported with None placements last."
+                )
+    return seen_none
+
+
+def _localize_local_map_inputs(
+    tx: "InstructionTranslatorBase",
+    in_placements: Sequence[Any],
+    user_args: list[VariableTracker],
+    mesh: Any,
+) -> dict[VariableTracker, Any]:
+    """Give the tensor inputs their local example values; return the global ones."""
+    from torch._higher_order_ops.local_map import redistribute_fw_inputs
+
+    priors = {}
+    for placements, vt in zip(in_placements, user_args):
+        if isinstance(vt, variables.lazy.LazyVariableTracker):
+            vt = variables.lazy.LazyVariableTracker.realize_all(vt)
+
+        if not vt.is_tensor():
+            if placements is not None:
+                raise AssertionError(
+                    "Expected placements to be None for non-tensor input"
+                )
+            continue
+
+        global_tensor = vt.as_proxy().node.meta["example_value"]
+        # NOTE: We don't support local_map region relying on exact grad_fn information
+        # This is okay since accessing grad_fn is a graph break.
+        local_tensor = redistribute_fw_inputs(
+            (global_tensor,),
+            (placements,),
+            mesh,
+        )
+        local_tensor = local_tensor[0]
+
+        priors[vt] = global_tensor
+        vt.as_proxy().node.meta["example_value"] = local_tensor
+        # pyrefly: ignore [missing-attribute]
+        vt.synchronize_attributes(tx)
+    return priors
+
+
+def _check_local_map_counts(
+    body_gmod: GraphModule, expected_num_inputs: int, expected_num_outputs: int
+) -> None:
+    actual_num_inputs = len(body_gmod.graph.find_nodes(op="placeholder"))
+    if len(body_gmod.graph.find_nodes(op="output")) != 1:
+        raise AssertionError("Expected exactly one output node in body graph")
+    actual_num_outputs = len(body_gmod.graph.find_nodes(op="output")[0].args[0])
+
+    template = (
+        "Expecting {expected} {inputs_or_outputs} to local_map function based on placements"
+        ", but found {actual}. If the count matches for eager, "
+        "Dynamo may have flattened {inputs_or_outputs} to the function or found additional "
+        "tensors used via closures. "
+        "Please adjust the input placements to match what the traced graph sees: \n{gm_str}."
+    )
+
+    def make_error_msg(*args: Any) -> str:
+        expected_num, actual_num, inputs_or_outputs = args
+        gm_str = body_gmod.print_readable(print_output=False)
+        return template.format(
+            expected=expected_num,
+            inputs_or_outputs=inputs_or_outputs,
+            actual=actual_num,
+            gm_str=gm_str,
+        )
+
+    if expected_num_inputs != actual_num_inputs:
+        raise AssertionError(
+            make_error_msg(expected_num_inputs, actual_num_inputs, "inputs")
+        )
+    if expected_num_outputs != actual_num_outputs:
+        raise AssertionError(
+            make_error_msg(expected_num_outputs, actual_num_outputs, "outputs")
+        )
+
+
+def _check_local_map_arg_order(
+    user_args: list[VariableTracker],
+    p_args: tuple[Proxy, ...],
+    p_kwargs: dict[str, VariableTracker],
+    inputs_none_placements: int,
+) -> None:
+    if inputs_none_placements > 0:
+        expected_input_nodes = [
+            arg.as_proxy().node for arg in user_args[:-inputs_none_placements]
+        ]
+    else:
+        expected_input_nodes = [arg.as_proxy().node for arg in user_args]
+    actual_input_nodes = [proxy.node for proxy in p_args]
+    if actual_input_nodes[0].op != "get_attr":
+        raise AssertionError("Expected first actual input node op to be 'get_attr'")
+    if "subgraph" not in actual_input_nodes[0].target:  # type: ignore[attr-defined]
+        raise AssertionError("Expected 'subgraph' in first actual input node target")
+    if expected_input_nodes != actual_input_nodes[1:]:
+        raise AssertionError(
+            "local_map: unexpected argument ordering. Outer HOP args did "
+            "not match user call-site order "
+            f"(expected={expected_input_nodes}, actual={actual_input_nodes[1:]}). "
+            "automatic_with_forced_inputs should have preserved order; "
+            "please file an issue at https://github.com/pytorch/pytorch/issues."
+        )
+    if len(p_kwargs) != 0:
+        raise AssertionError("Expected p_kwargs to be empty")
+
+
+def _globalize_local_map_outputs(
+    tx: "InstructionTranslatorBase",
+    out: VariableTracker | None,
+    out_placements: Sequence[Any],
+    mesh: Any,
+) -> None:
+    """Give the tensor outputs their global example values."""
+    from torch._higher_order_ops.local_map import redistribute_fw_outputs
+
+    outs = out.items if isinstance(out, TupleVariable) else [out]
+    if len(outs) != len(out_placements):
+        raise AssertionError("Number of outputs must match number of out_placements")
+    for placements, vt in zip(out_placements, outs):
+        if not vt.is_tensor():  # type: ignore[attr-defined]
+            if placements is not None:
+                raise AssertionError(
+                    "Expected placements to be None for non-tensor output"
+                )
+            continue
+
+        local_tensor = vt.as_proxy().node.meta["example_value"]  # type: ignore[attr-defined]
+
+        # NOTE: We don't support code after the local_map region relying on exact grad_fn information
+        # This is okay since accessing grad_fn is a graph break.
+        global_tensor = redistribute_fw_outputs(
+            (local_tensor,),
+            (placements,),
+            mesh,
+            num_activations=0,  # this is not the joint
+        )
+        global_tensor = global_tensor[0]
+
+        vt.as_proxy().node.meta["example_value"] = global_tensor  # type: ignore[attr-defined]
+        vt.synchronize_attributes(tx)  # type: ignore[attr-defined]
+
+
 class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
     _HOP_NAME = "torch.ops.higher_order.local_map_hop"
 
@@ -3105,24 +3261,8 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
         out_placements = out_placements.as_python_constant()
         in_grad_placements = in_grad_placements.as_python_constant()
 
-        # None placements are used to pass non-Tensors into the local_map function.
-        # Containers passed this way can not hold tensors. Thus, Dynamo would have inlined
-        # into them, and we handle None placements by assuming they will be desugared away.
-        # This will need to be adjusted for dynamic shapes support.
-        def check_none_last(placements: Sequence[Any | None]) -> int:
-            seen_none = 0
-            for p in placements:
-                if p is None:
-                    seen_none += 1
-                else:
-                    if seen_none != 0:
-                        raise AssertionError(
-                            "Tracing local_map is only currently supported with None placements last."
-                        )
-            return seen_none
-
-        inputs_none_placements = check_none_last(in_placements)
-        output_none_placements = check_none_last(out_placements)
+        inputs_none_placements = _check_none_last(in_placements)
+        output_none_placements = _check_none_last(out_placements)
 
         local_map_kwargs = {
             "out_placements": out_placements,
@@ -3155,38 +3295,8 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
                 )
             )
 
-        from torch._higher_order_ops.local_map import (
-            redistribute_fw_inputs,
-            redistribute_fw_outputs,
-        )
-
         # Step 2: Convert inputs to local shapes
-        priors = {}
-        for placements, vt in zip(in_placements, user_args):
-            if isinstance(vt, variables.lazy.LazyVariableTracker):
-                vt = variables.lazy.LazyVariableTracker.realize_all(vt)
-
-            if not vt.is_tensor():
-                if placements is not None:
-                    raise AssertionError(
-                        "Expected placements to be None for non-tensor input"
-                    )
-                continue
-
-            global_tensor = vt.as_proxy().node.meta["example_value"]
-            # NOTE: We don't support local_map region relying on exact grad_fn information
-            # This is okay since accessing grad_fn is a graph break.
-            local_tensor = redistribute_fw_inputs(
-                (global_tensor,),
-                (placements,),
-                mesh,
-            )
-            local_tensor = local_tensor[0]
-
-            priors[vt] = global_tensor
-            vt.as_proxy().node.meta["example_value"] = local_tensor
-            # pyrefly: ignore [missing-attribute]
-            vt.synchronize_attributes(tx)
+        priors = _localize_local_map_inputs(tx, in_placements, user_args, mesh)
 
         # Step 3: Trace local_map subgraph with local tensors
         #
@@ -3217,62 +3327,9 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
 
         # Step 4: Validate traced graph signature still matches placement information
         expected_num_inputs = len(in_placements) - inputs_none_placements
-        actual_num_inputs = len(body_gmod.graph.find_nodes(op="placeholder"))
         expected_num_outputs = len(out_placements) - output_none_placements
-        if len(body_gmod.graph.find_nodes(op="output")) != 1:
-            raise AssertionError("Expected exactly one output node in body graph")
-        actual_num_outputs = len(body_gmod.graph.find_nodes(op="output")[0].args[0])
-
-        template = (
-            "Expecting {expected} {inputs_or_outputs} to local_map function based on placements"
-            ", but found {actual}. If the count matches for eager, "
-            "Dynamo may have flattened {inputs_or_outputs} to the function or found additional "
-            "tensors used via closures. "
-            "Please adjust the input placements to match what the traced graph sees: \n{gm_str}."
-        )
-
-        def make_error_msg(*args: Any) -> str:
-            expected_num, actual_num, inputs_or_outputs = args
-            gm_str = body_gmod.print_readable(print_output=False)
-            return template.format(
-                expected=expected_num,
-                inputs_or_outputs=inputs_or_outputs,
-                actual=actual_num,
-                gm_str=gm_str,
-            )
-
-        if expected_num_inputs != actual_num_inputs:
-            raise AssertionError(
-                make_error_msg(expected_num_inputs, actual_num_inputs, "inputs")
-            )
-        if expected_num_outputs != actual_num_outputs:
-            raise AssertionError(
-                make_error_msg(expected_num_outputs, actual_num_outputs, "outputs")
-            )
-
-        if inputs_none_placements > 0:
-            expected_input_nodes = [
-                arg.as_proxy().node for arg in user_args[:-inputs_none_placements]
-            ]
-        else:
-            expected_input_nodes = [arg.as_proxy().node for arg in user_args]
-        actual_input_nodes = [proxy.node for proxy in p_args]
-        if actual_input_nodes[0].op != "get_attr":
-            raise AssertionError("Expected first actual input node op to be 'get_attr'")
-        if "subgraph" not in actual_input_nodes[0].target:  # type: ignore[attr-defined]
-            raise AssertionError(
-                "Expected 'subgraph' in first actual input node target"
-            )
-        if expected_input_nodes != actual_input_nodes[1:]:
-            raise AssertionError(
-                "local_map: unexpected argument ordering. Outer HOP args did "
-                "not match user call-site order "
-                f"(expected={expected_input_nodes}, actual={actual_input_nodes[1:]}). "
-                "automatic_with_forced_inputs should have preserved order; "
-                "please file an issue at https://github.com/pytorch/pytorch/issues."
-            )
-        if len(p_kwargs) != 0:
-            raise AssertionError("Expected p_kwargs to be empty")
+        _check_local_map_counts(body_gmod, expected_num_inputs, expected_num_outputs)
+        _check_local_map_arg_order(user_args, p_args, p_kwargs, inputs_none_placements)
 
         # Step 5: Install local_map subgraph
         p_kwargs = {key: value.as_proxy() for key, value in kwargs.items()}
@@ -3292,33 +3349,7 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
             # pyrefly: ignore [missing-attribute]
             vt.synchronize_attributes(tx)
 
-        outs = out.items if isinstance(out, TupleVariable) else [out]
-        if len(outs) != len(out_placements):
-            raise AssertionError(
-                "Number of outputs must match number of out_placements"
-            )
-        for placements, vt in zip(out_placements, outs):
-            if not vt.is_tensor():  # type: ignore[attr-defined]
-                if placements is not None:
-                    raise AssertionError(
-                        "Expected placements to be None for non-tensor output"
-                    )
-                continue
-
-            local_tensor = vt.as_proxy().node.meta["example_value"]  # type: ignore[attr-defined]
-
-            # NOTE: We don't support code after the local_map region relying on exact grad_fn information
-            # This is okay since accessing grad_fn is a graph break.
-            global_tensor = redistribute_fw_outputs(
-                (local_tensor,),
-                (placements,),
-                mesh,
-                num_activations=0,  # this is not the joint
-            )
-            global_tensor = global_tensor[0]
-
-            vt.as_proxy().node.meta["example_value"] = global_tensor  # type: ignore[attr-defined]
-            vt.synchronize_attributes(tx)  # type: ignore[attr-defined]
+        _globalize_local_map_outputs(tx, out, out_placements, mesh)
 
         # TODO: Figure out how to handle output order diverging from eager
 
