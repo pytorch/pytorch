@@ -1124,6 +1124,7 @@
 # /.spin/
 # /BUCK.oss
 # /CMakeLists.txt
+# /CMakePresets.json
 # /Dockerfile
 # /Makefile
 # /buckbuild.bzl
@@ -1463,6 +1464,7 @@
 # /torch/_precompile.py
 # /torch/_precompile_driver.py
 # /torch/csrc/inductor/
+# /torch/precompile.pyi
 # /torch/utils/_indented_buffer.py
 # label: module: inductor, module: flex attention
 # owner: @drisspg

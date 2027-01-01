@@ -44,7 +44,6 @@ void set_env(const char* name, const char* value, bool overwrite) {
       "\", the error is: ",
       err);
 #endif
-  return;
 }
 
 // Remove an environment variable.

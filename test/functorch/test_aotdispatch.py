@@ -4660,6 +4660,55 @@ def forward(self, primals_1):
     return (as_strided_scatter, view_1)""",
         )
 
+    @functorch_config.patch(view_replay_for_aliased_outputs=True)
+    def test_input_mutation_aliases_offset_input_output_alias(self):
+        # b is a view of a with a non-zero storage offset and a different shape.
+        # Views of b that are returned must be regenerated relative to b (the
+        # original input), not relative to the synthetic base: replaying b's
+        # ViewMeta sequence on the base returned a[0] instead of b[0] and
+        # asserted on a shape mismatch for b.view(-1). Views of a (which is
+        # itself the synthetic base) are returned too.
+        def f(a, b):
+            a.add_(100)
+            return a[0], a.view(-1), b[0], b.view(-1)
+
+        def inp_callable(req_grad):
+            base = torch.arange(24.0, requires_grad=req_grad).reshape(4, 6)
+            x = base.add(1)
+            return [base], [x, x[1:]]
+
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=False), test_mutation=True
+        )
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=True), test_mutation=True
+        )
+
+    @functorch_config.patch(view_replay_for_aliased_outputs=True)
+    def test_input_mutation_aliases_offset_input_output_alias_view_replay(self):
+        # a is itself the synthetic base (b = a[1:]), so a's outputs must keep
+        # view replay; dropping their ViewMeta sequences would make inductor
+        # fall back to as_strided. b's outputs do take that fallback, so also
+        # check the gradients through it.
+        def f(a, b):
+            a.add_(100)
+            return a[0], a.view(-1), b[0], b.view(-1)
+
+        def run(fn):
+            leaf = torch.arange(24.0, requires_grad=True)
+            x = leaf.reshape(4, 6).add(1)
+            out = fn(x, x[1:])
+            sum(o.sum() for o in out).backward()
+            return out, x, leaf.grad
+
+        ref_out, ref_x, ref_grad = run(f)
+        out, x, grad = run(torch.compile(f, backend="inductor", fullgraph=True))
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_x, x)
+        self.assertEqual(ref_grad, grad)
+        self.assertEqual(type(out[0].grad_fn).__name__, "SelectBackward0")
+        self.assertEqual(type(out[1].grad_fn).__name__, "ViewBackward0")
+
     def test_input_aliased_with_mutation_output_alias(self):
         def f(a, b, c):
             # a and c alias
@@ -6206,7 +6255,9 @@ def forward(self, tangents_1):
         self.assertGreater(max_users, 1)
 
     def test_saved_tensors_hooks_pack_placement_aliases_and_outputs(self):
-        from torch._functorch._aot_autograd.graph_compile import _pack_insert_points
+        from torch._functorch._aot_autograd._saved_tensors_hooks import (
+            _pack_insert_points,
+        )
 
         aten = torch.ops.aten
         g = torch.fx.Graph()
@@ -6270,7 +6321,7 @@ def forward(self, tangents_1):
             self.assertIsNone(points[n])
 
     def test_saved_tensors_hooks_unpack_placement(self):
-        from torch._functorch._aot_autograd.graph_compile import _first_use
+        from torch._functorch._aot_autograd._saved_tensors_hooks import _first_use
 
         aten = torch.ops.aten
         g = torch.fx.Graph()
@@ -6289,7 +6340,7 @@ def forward(self, tangents_1):
         self.assertIsNone(_first_use(list(p2.users), order))
 
     def test_saved_tensors_hooks_placement_detects_streams(self):
-        from torch._functorch._aot_autograd.graph_compile import _uses_streams
+        from torch._functorch._aot_autograd._saved_tensors_hooks import _uses_streams
 
         aten = torch.ops.aten
 
@@ -12735,6 +12786,28 @@ def forward(self, primals_1, tangents_1):
         ]
         return new_graph, cd_nodes, gi_nodes
 
+    def test_extract_graph_keeps_inputs_that_must_be_in_backward(self):
+        from torch._functorch._aot_autograd.descriptors import DummyAOTOutput
+
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        given = g.call_function(torch.ops.aten.sin.default, (x,))
+        given.meta["partitioner_tag"] = "must_be_in_backward"
+        out = g.call_function(torch.ops.aten.cos.default, (given,))
+        g.output((out,))
+
+        def extract(inputs):
+            return _extract_graph_with_inputs_outputs(
+                g, inputs, [out], [DummyAOTOutput(0)], "forward"
+            )
+
+        self.assertEqual(
+            [n.name for n in extract([x, given]).find_nodes(op="placeholder")],
+            [x.name, given.name],
+        )
+        with self.assertRaisesRegex(AssertionError, "invalid"):
+            extract([x])
+
     def test_extract_graph_control_deps_mixed_validity(self):
         g, ins, outs, descs, _ = self._build_control_deps_graph(deps=["fwd", "bw"])
         _, cd_nodes, gi_nodes = self._extract_and_check(g, ins, outs, descs)
@@ -16152,13 +16225,8 @@ class MockFXGraphCache:
 
 
 # The following tests fail in strict caching mode (i.e. they bypass or
-# cache miss instead of cache hitting). They will be fixed in the PRs above this.
+# cache miss instead of cache hitting).
 FAILING_CACHE_TESTS = (
-    # BypassAOTAutogradCache: unsupported nodes
-    "test_backward_mutation_data",  # Custom Autograd Function
-    # "test_backward_mutation_metadata",  # Custom Autograd Function
-    "test_input_output_aliase_custom_autograd_function",
-    "test_view_of_custom_autograd_function_output_aliasing_input",
     # Not a bypass: effect tokens fail under the cache, even without aliased
     # inputs.
     "test_input_mutation_aliases_other_input_effect_tokens",

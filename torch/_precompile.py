@@ -391,8 +391,7 @@ class MakeFxTracer:
     A NON-STRICT single make_fx trace: it records the ATen ops of ONE execution of
     ``fn``, so a ``capture`` with this tracer takes exactly one call and refuses a
     second, and control flow and shapes are specialized to that call (the source of
-    the programming-model contract). Part of the prototype ``torch.compiler.precompile``
-    API, so it may change without a deprecation cycle.
+    the programming-model contract).
 
     The contract in brief (Note [precompile programming model] in
     ``torch/_precompile.py`` has the full list): every tensor ``fn`` reads is an
@@ -424,8 +423,7 @@ class DynamoTracer:
     An execution-driven multi-graph capture that analyzes the Python (bytecode)
     rather than tracing one path: it records graph-break continuations and every
     guarded recompilation the calls exercise, so a capture with this tracer takes
-    as many calls as you make, keyword arguments included. Part of the prototype
-    ``torch.compiler.precompile`` API, so it may change without a deprecation cycle.
+    as many calls as you make, keyword arguments included.
 
     ``guard_filter_fn`` takes the ``GuardFilterEntry`` records (``guard_type``,
     ``name``, ...) and returns one keep flag per entry. It filters the runtime
@@ -458,8 +456,6 @@ class PrecompiledRunnable:
     Removing an installed artifact's entries is not implemented yet either, so
     they stay installed until the process exits: serve an installed artifact
     from a process you can throw away.
-    Part of the prototype ``torch.compiler.precompile`` API, so it may change
-    without a deprecation cycle.
 
     Attributes:
         installed: Whether loading this artifact installed onto the captured
@@ -489,12 +485,11 @@ _R = TypeVar("_R")
 class Capture(Generic[_P, _R]):
     r"""The caller-driven capture ``torch.compiler.precompile.capture`` returns.
 
-    Part of the prototype ``torch.compiler.precompile`` API, so it may change
-    without a deprecation cycle. Enter it as a context manager to arm the
-    capture, call it exactly as you would ``fn`` inside the block -- each call
-    runs for real, is folded into the capture, and returns that run's result
-    -- and the artifact is written to the ``artifact_path`` / ``cache_path``
-    files when the block exits. How many calls a capture takes is the tracer's:
+    Enter it as a context manager to arm the capture, call it exactly as you
+    would ``fn`` inside the block -- each call runs for real, is folded into
+    the capture, and returns that run's result -- and the artifact is written
+    to the ``artifact_path`` / ``cache_path`` files when the block exits.
+    How many calls a capture takes is the tracer's:
     :class:`MakeFxTracer` takes exactly one. Call :meth:`save` inside the block
     to write what has been captured so far to those same files without ending
     the capture. A block that raises writes nothing it has not already saved,
@@ -548,6 +543,15 @@ class Capture(Generic[_P, _R]):
         with self._lock:
             self._check_active("calling save()")
             self._save()
+
+    def summary(self) -> PrecompileSummary:
+        r"""Coverage, recompilation, failure and guard information for everything
+        captured so far. Only a :class:`DynamoTracer` capture keeps one; any
+        other capture raises ``PrecompileError``.
+        """
+        raise PrecompileError(
+            "this capture has no summary: only a DynamoTracer capture keeps one."
+        )
 
     def _check_active(self, before: str) -> None:
         if self._state == "spent":
@@ -1912,7 +1916,7 @@ def _parse_artifact_metadata(python_code: str) -> dict[str, object]:
         "SERVING_MODE",
         "_ALLOW_SERVE_TIME_COMPILES",
         "CUDAGRAPH_CONFIG",
-        "INDUCTOR_OPTIONS",
+        "BACKEND_OPTIONS",
         "POLICY_DROPPED_GUARDS",
         "DROPPED_GUARD_CODE",
         "CUSTOM_OP_MODULES",
@@ -2695,6 +2699,10 @@ def _multigraph_frames(entry: Any) -> list[dict[str, Any]]:
             "python_module": code.python_module,
             "import_sources": dict(code.import_sources),
             "resume_names": list(code.function_names) if code.install_to_global else [],
+            # The module a resume name is bound in when it is not python_module:
+            # the frame that loads the continuation of a frame it inlined from
+            # another module is in its own module.
+            "resume_scopes": dict(code.function_scopes),
             "variants": [
                 {
                     "guards_state": guarded.guards_state,
@@ -2871,7 +2879,7 @@ def _build_multigraph_python_source(
     custom_ops: tuple[tuple[str, str], ...],
     custom_op_keys: Mapping[tuple[str, str], tuple[str, ...]],
     cudagraph_config: Mapping[str, Mapping[str, bool]] | None,
-    inductor_options: Mapping[str, object] | None,
+    options: Mapping[str, object] | None,
 ) -> str:
     """Render a multi-graph capture as ``python_code``.
 
@@ -2905,12 +2913,12 @@ def _build_multigraph_python_source(
         # What a serve-time compile is configured with: the capture's options and
         # CUDA graph settings, or None when the options have no literal form (a
         # custom pass), which load() refuses.
-        options = dict(inductor_options or {})
+        options = dict(options or {})
         try:
             recordable = ast.literal_eval(repr(options)) == options
         except (ValueError, SyntaxError):
             recordable = False
-        buf.writeline(f"INDUCTOR_OPTIONS = {options if recordable else None!r}")
+        buf.writeline(f"BACKEND_OPTIONS = {options if recordable else None!r}")
     buf.writeline(f"FN_NAME = {entry.fn_name!r}")
     buf.writeline(f"ENTRY_MODULE = {entry.codes[0].python_module!r}")
     buf.writeline("# Per backend, the CUDA graph config load() post-compiles it under.")
@@ -3020,7 +3028,10 @@ def _build_multigraph_python_source(
         "# base64(pickle) of the backend artifacts the frames call by name: the"
     )
     buf.writeline(
-        "# bundled AOTAutograd entries (inductor) or the captured fx graphs (eager)."
+        "# bundled AOTAutograd entries (inductor) or the captured fx graphs (eager);"
+    )
+    buf.writeline(
+        "# a custom backend's are either, or its SerializableCallable's bytes."
     )
     buf.writeline("# " + "=" * 70)
     buf.writeline(f"_BACKENDS = {_b64(dict(backends))!r}")
@@ -3045,7 +3056,7 @@ def _build_multigraph_artifact(
     custom_ops: tuple[tuple[str, str], ...],
     custom_op_keys: Mapping[tuple[str, str], tuple[str, ...]],
     cudagraph_config: Mapping[str, Mapping[str, bool]] | None = None,
-    inductor_options: Mapping[str, object] | None = None,
+    options: Mapping[str, object] | None = None,
 ) -> tuple[str, bytes]:
     """``(python_code, cache)`` for a multi-graph capture.
 
@@ -3076,7 +3087,7 @@ def _build_multigraph_artifact(
         unreachable,
         *imports,
         cudagraph_config,
-        inductor_options,
+        options,
     )
     inductor_bundle = None
     if backend == "inductor":
@@ -3839,10 +3850,10 @@ def no_compilation() -> contextlib.AbstractContextManager[None]:
 
     Only kernels already in the in-process kernel cache may run.
 
-    Unlike ``precompile.serving()``, which is thread-local, the policy is
-    process-wide. Nested and overlapping uses are depth-counted, so it stays
-    active until the last owner exits; callers must drain work they dispatched
-    (e.g. to compile workers) before that exit. While active,
+    The policy is process-wide, not thread-local. Nested and overlapping uses
+    are depth-counted, so it stays active until the last owner exits; callers
+    must drain work they dispatched (e.g. to compile workers) before that exit.
+    While active,
     ``TORCH_PRECOMPILE_NO_COMPILATION=1`` is exported so child processes
     inherit it, and setting exactly ``"1"`` before startup enables the policy
     for the whole process.
@@ -3890,7 +3901,7 @@ def _runnable_from_pair(
             "flag and would still refuse every uncovered call. Recapture it under "
             "this torch."
         )
-    if allow_serve_time_compiles and meta.get("INDUCTOR_OPTIONS", {}) is None:
+    if allow_serve_time_compiles and meta.get("BACKEND_OPTIONS", {}) is None:
         raise PrecompileError(
             "allow_serve_time_compiles=True: this artifact's capture took options "
             "that are not all Python literals (such as a custom pass), so a "
@@ -3988,11 +3999,6 @@ def capture(
 ) -> Capture[_P, _R]:
     """Capture ``fn`` across the calls YOUR loop makes, writing the artifact on exit.
 
-    .. warning::
-
-        This is a prototype API. Its signature, error types and artifact
-        format may change between releases without a deprecation cycle.
-
     Capture is caller-driven: this returns a capture object rather than running
     anything. Enter it as a context manager, call it exactly as you would ``fn``
     inside the block (a :class:`MakeFxTracer` capture takes exactly one call) --
@@ -4089,7 +4095,10 @@ def capture(
     backend callable. The artifact carries what the backend compiled, so the
     backend has to compile through AOTAutograd, with compilers that return an
     ``OutputCode`` (``aot_autograd(fw_compiler=...)``): its graphs are saved
-    through the AOTAutograd cache.
+    through the AOTAutograd cache. A backend that returns a
+    ``torch._dynamo.aot_compile_types.SerializableCallable`` instead is saved
+    through its own ``serialize_compile_artifacts``, and its class has to be
+    importable where the artifact is loaded.
     A backend that returns any other callable (a wrapper around the AOTAutograd
     one included), or whose compilers return Inductor's compiled graph without
     the backend being ``"inductor"``, raises
@@ -4119,8 +4128,12 @@ def capture(
     memory during the capture grows by roughly the backward's working set.
 
     ``mode`` and ``options`` configure Inductor as they do for
-    :func:`torch.compile`: at most one of them may be given, and only with
-    ``backend="inductor"``. They apply to every graph the capture compiles. A
+    :func:`torch.compile`: at most one of them may be given, and they apply to
+    every graph the capture compiles. With another backend, a
+    :class:`DynamoTracer` capture takes ``options`` alone and gives them to the
+    backend unchecked, as :func:`torch.compile` does: as the ``options``
+    keyword of each call to the backend. The rest of this paragraph is about
+    Inductor's options. A
     :class:`MakeFxTracer` capture refuses a ``mode`` or ``options`` that turns
     on ``triton.cudagraphs`` (such as ``mode="reduce-overhead"``) and serves
     no CUDA graphs whatever ``torch._inductor.config`` says: its module runs
@@ -4198,12 +4211,15 @@ def capture(
         )
     # Without mode or options the backend string compiles, as it always has.
     inductor: torch._TorchCompileInductorWrapper | None = None
-    if mode is not None or options is not None:
-        if backend != "inductor":
+    if backend != "inductor":
+        # A DynamoTracer capture gives options to the backend, as torch.compile does.
+        make_fx_options = options is not None and isinstance(tracer, MakeFxTracer)
+        if mode is not None or make_fx_options:
             raise ValueError(
-                f"precompile mode= and options= configure Inductor; backend={backend!r} "
-                "takes neither."
+                "precompile mode= configures Inductor, and so does options= in a "
+                f"MakeFxTracer capture; backend={backend!r} takes neither."
             )
+    elif mode is not None or options is not None:
         if mode is not None and options is not None:
             raise RuntimeError(
                 "Either mode or options can be specified, but both can't be "
@@ -4263,6 +4279,7 @@ def capture(
         session = precompile_capture(
             fn,
             backend=inductor or backend,
+            options=None if backend == "inductor" else options,
             guard_filter_fn=tracer.guard_filter_fn,
             recompile_limit=tracer.recompile_limit,
             dynamic=tracer.dynamic,
@@ -4285,11 +4302,6 @@ def load(
     allow_serve_time_compiles: bool = False,
 ) -> PrecompiledRunnable:
     """Reconstruct a runnable from the two files a precompile capture wrote.
-
-    .. warning::
-
-        This is a prototype API. Its signature, error types and artifact
-        format may change between releases without a deprecation cycle.
 
     Name the two files :func:`capture` wrote -- the ``python_code`` artifact and
     its ``cache``. A readable, current-format cache loads only
@@ -4381,8 +4393,8 @@ def load(
     ``allow_serve_time_compiles=True`` opts an installed artifact out of the
     refusal: a call no captured variant covers compiles with the artifact's
     backend and the capture's ``mode`` or ``options`` (recorded in the
-    artifact's ``INDUCTOR_OPTIONS``), as ``torch.compile`` would, under the
-    process-wide stance like any other compile. ``INDUCTOR_OPTIONS`` also
+    artifact's ``BACKEND_OPTIONS``), as ``torch.compile`` would, under the
+    process-wide stance like any other compile. Inductor's ``BACKEND_OPTIONS`` also
     holds ``triton.cudagraphs`` and ``triton.cudagraph_trees`` as the capture
     resolved them when ``capture()`` was called (its options over
     ``torch._inductor.config``), so a miss is lowered under the capture's two

@@ -1332,6 +1332,44 @@ class TreeMapWithPathCompileTests(TestCase):
         self.assertEqual(result["obj"].val, 84)
         self.assertTrue(torch.allclose(result["tensor"], torch.ones(2) + 1))
 
+    def test_optree_namespaced_registration(self) -> None:
+        """optree.tree_map_with_path traverses a type registered in the namespace it is called with, and treats it as a leaf otherwise."""
+        _require_optree(self)
+
+        class NamespacedContainer:
+            def __init__(self, items):
+                self.items = list(items)
+
+        optree.register_pytree_node(
+            NamespacedContainer,
+            lambda x: (x.items, None),
+            lambda _, children: NamespacedContainer(children),
+            namespace="test_namespace",
+        )
+
+        try:
+            tree = NamespacedContainer([torch.ones(2), torch.zeros(2)])
+
+            def mapper(kp, node):
+                if isinstance(node, torch.Tensor):
+                    return node + len(kp)
+                return node
+
+            def fn(arg, namespace):
+                return optree.tree_map_with_path(mapper, arg, namespace=namespace)
+
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            result = compiled(tree, "test_namespace")
+            self.assertIsInstance(result, NamespacedContainer)
+            self.assertEqual(result.items, [torch.ones(2) + 1, torch.zeros(2) + 1])
+
+            result = compiled(tree, "other_namespace")
+            self.assertIs(result, tree)
+        finally:
+            optree.unregister_pytree_node(
+                NamespacedContainer, namespace="test_namespace"
+            )
+
 
 if __name__ == "__main__":  # pragma: no cover
     run_tests()

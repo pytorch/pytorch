@@ -6,7 +6,7 @@
 namespace torch::profiler::impl {
 
 namespace {
-static constexpr TensorImplAddress NoTensorImpl{nullptr};
+constexpr TensorImplAddress NoTensorImpl{nullptr};
 
 // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
 struct RawTensorInfo {

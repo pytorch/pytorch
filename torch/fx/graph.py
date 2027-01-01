@@ -783,6 +783,16 @@ class CodeGen:
         def stringify_shape(shape: Iterable[object]) -> str:
             return f"[{', '.join([str(x) for x in shape])}]"
 
+        @functools.cache
+        def get_dtensor_info() -> tuple[
+            type[torch.Tensor] | None, Callable[..., str] | None
+        ]:
+            try:
+                from torch.distributed.tensor._api import DTensor, DTensorSpec
+            except ModuleNotFoundError:
+                return None, None
+            return DTensor, DTensorSpec.format_shard_order_str
+
         def emit_node(node: Node) -> None:
             maybe_type_annotation = (
                 "" if node.type is None else f" : {type_repr(node.type)}"
@@ -791,15 +801,7 @@ class CodeGen:
 
             if verbose:
                 # override annotation with more detailed information
-                try:
-                    from torch.distributed.tensor._api import DTensor, DTensorSpec
-
-                    dtensorspec_format_shard_order_str = (
-                        DTensorSpec.format_shard_order_str
-                    )
-                except ModuleNotFoundError:
-                    DTensor = None  # type: ignore[assignment,misc]
-                    dtensorspec_format_shard_order_str = None
+                DTensor, dtensorspec_format_shard_order_str = get_dtensor_info()
                 from torch._subclasses.meta_utils import is_sparse_compressed_layout
                 from torch.fx.experimental.proxy_tensor import py_sym_types
                 from torch.fx.passes.shape_prop import TensorMetadata
@@ -1386,6 +1388,11 @@ class _FindNodesLookupTable:
 
     def remove(self, node: Node) -> None:
         self.table[self._key(node)].pop(node)
+
+    def move_to_end(self, node: Node) -> None:
+        nodes = self.table[self._key(node)]
+        if node in nodes:
+            nodes[node] = nodes.pop(node)
 
     # TODO: should return list[Node], see _node_list.__iter__ comment
     def find_nodes(self, *, op: str, target: Target | None = None) -> list[Any]:
@@ -2761,7 +2768,7 @@ class Graph:
         # the removed node.
         removed_nodes = set()
         for node in reversed(self.nodes):
-            if not has_side_effect(node) and len(node.users) == 0:
+            if len(node.users) == 0 and not has_side_effect(node):
                 self.erase_node(node)
                 removed_nodes.add(node.name)
 
