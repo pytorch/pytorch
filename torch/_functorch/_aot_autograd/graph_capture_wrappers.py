@@ -26,6 +26,7 @@ from torch._custom_class_base import CustomClassBase
 from torch._decomp.decompositions_for_rng import PhiloxStateTracker
 from torch._guards import detect_fake_mode
 from torch._prims_common import CUDARngStateHelper
+from torch._subclasses.functional_tensor import FunctionalTensorMode
 from torch.fx.experimental.proxy_tensor import (
     _proxy_tensor_disable_update_tensor_tracker,
     get_proxy_mode,
@@ -102,6 +103,22 @@ from .utils import (
 )
 
 
+def _mutated_inputs_to_return(
+    args: list[FxValue] | tuple[FxValue, ...],
+    args_descs: list[AOTInput],
+    meta: ViewAndMutationMeta,
+) -> tuple[tuple[FxValue, ...], tuple[AOTOutput, ...]]:
+    mutated_input_pairs = [
+        (x, InputMutationAOTOutput(src))
+        for (i, (x, src)) in enumerate(zip(args, args_descs))
+        if i in meta.mutated_inp_runtime_indices
+    ]
+    if not mutated_input_pairs:
+        return (), ()
+    mutated_inputs_to_return, mutated_inputs_to_return_descs = zip(*mutated_input_pairs)
+    return mutated_inputs_to_return, mutated_inputs_to_return_descs
+
+
 # This function returns a new function that returns mutated inputs as outputs.
 # if keep_data_input_mutations is set, then we assume that data-only mutations
 # will be left in the graph, and we only return metadata-mutated inputs as outputs.
@@ -121,17 +138,9 @@ def fn_input_mutations_to_outputs(
         # The compiled fw will return mutated input tensors, *including* metadata-only mutation.
         # However, if keep_data_input_mutations is set, the compiled fw only needs to return metadata-mutated inputs.
         # (because data-only input mutations are handled directly in the compiled graph)
-        mutated_input_pairs = [
-            (x, InputMutationAOTOutput(src))
-            for (i, (x, src)) in enumerate(zip(args, args_descs))
-            if i in meta.mutated_inp_runtime_indices
-        ]
-        if mutated_input_pairs:
-            mutated_inputs_to_return, mutated_inputs_to_return_descs = zip(
-                *mutated_input_pairs
-            )
-        else:
-            mutated_inputs_to_return, mutated_inputs_to_return_descs = (), ()
+        mutated_inputs_to_return, mutated_inputs_to_return_descs = (
+            _mutated_inputs_to_return(args, args_descs, meta)
+        )
         return (
             (*mutated_inputs_to_return, *outs),
             (*mutated_inputs_to_return_descs, *outs_descs),
@@ -148,6 +157,63 @@ def disable_autocast() -> Generator[None, None, None]:
             if hasattr(torch, device_type):
                 stack.enter_context(torch.amp.autocast(device_type, enabled=False))
         yield
+
+
+def _intermediate_bases_to_return(
+    outs: list[FxValue],
+    outs_descs: list[AOTOutput],
+    meta: ViewAndMutationMeta,
+) -> tuple[list[Tensor | None], list[IntermediateBaseAOTOutput]]:
+    intermediate_bases = []
+    intermediate_bases_descs = []
+    for o, info, o_desc in zip(outs, meta.output_info, outs_descs):
+        if info.output_type == OutputType.alias_of_intermediate_save_as_output:
+            if not isinstance(o, torch.Tensor):
+                raise AssertionError(
+                    f"Expected tensor for intermediate base, got {type(o)}"
+                )
+            intermediate_bases.append(o._base)
+            intermediate_bases_descs.append(IntermediateBaseAOTOutput(o_desc))
+
+    if meta.num_intermediate_bases != len(intermediate_bases):
+        raise AssertionError(
+            f"num_intermediate_bases ({meta.num_intermediate_bases}) != len(intermediate_bases) ({len(intermediate_bases)})"
+        )
+    return intermediate_bases, intermediate_bases_descs
+
+
+def _out_grad_mask(
+    mutated_inputs_to_return: tuple[FxValue, ...],
+    outs: list[FxValue],
+    intermediate_bases: list[Tensor | None],
+    meta: ViewAndMutationMeta,
+) -> list[bool]:
+    mutated_inputs_grad_mask = [
+        meta.input_info[meta.mutated_inp_runtime_indices[i]].mutates_data
+        and meta.input_info[meta.mutated_inp_runtime_indices[i]].requires_grad
+        for (i, x) in enumerate(mutated_inputs_to_return)
+    ]
+
+    # Pass any (non-aliased) outputs in as tangents, since they'll be returned as outputs in the fw
+    # For outputs that are aliases of intermediates, we will have returned the output's _base as an output in the graph instead,
+    # which we *should* send to grad()
+    output_grad_mask = [
+        meta.output_info[i].output_type
+        in [
+            OutputType.non_alias,
+            OutputType.unsafe_view_alias,
+            OutputType.custom_function_view,
+        ]
+        # Also, only tensor outputs should participate in the backward
+        # (in particular, Symint outputs in the forward graph shouldn't get tangents)
+        and issubclass(meta.output_info[i].raw_type, Tensor)
+        and meta.output_info[i].requires_grad_for_backward
+        for (i, x) in enumerate(outs)
+    ]
+
+    intermediate_base_grad_mask = [True for _ in range(len(intermediate_bases))]
+
+    return mutated_inputs_grad_mask + output_grad_mask + intermediate_base_grad_mask
 
 
 # This function takes in a fn with external aliasing and mutation,
@@ -187,33 +253,12 @@ def fn_prepped_for_autograd(
                 f"output_info length ({len(meta.output_info)}) != outs length ({len(outs)})"
             )
 
-        mutated_input_pairs = [
-            (x, InputMutationAOTOutput(src))
-            for (i, (x, src)) in enumerate(zip(args_maybe_cloned, args_descs))
-            if i in meta.mutated_inp_runtime_indices
-        ]
-        if mutated_input_pairs:
-            mutated_inputs_to_return, mutated_inputs_to_return_descs = zip(
-                *mutated_input_pairs
-            )
-        else:
-            mutated_inputs_to_return, mutated_inputs_to_return_descs = (), ()
-
-        intermediate_bases = []
-        intermediate_bases_descs = []
-        for o, info, o_desc in zip(outs, meta.output_info, outs_descs):
-            if info.output_type == OutputType.alias_of_intermediate_save_as_output:
-                if not isinstance(o, torch.Tensor):
-                    raise AssertionError(
-                        f"Expected tensor for intermediate base, got {type(o)}"
-                    )
-                intermediate_bases.append(o._base)
-                intermediate_bases_descs.append(IntermediateBaseAOTOutput(o_desc))
-
-        if meta.num_intermediate_bases != len(intermediate_bases):
-            raise AssertionError(
-                f"num_intermediate_bases ({meta.num_intermediate_bases}) != len(intermediate_bases) ({len(intermediate_bases)})"
-            )
+        mutated_inputs_to_return, mutated_inputs_to_return_descs = (
+            _mutated_inputs_to_return(args_maybe_cloned, args_descs, meta)
+        )
+        intermediate_bases, intermediate_bases_descs = _intermediate_bases_to_return(
+            outs, outs_descs, meta
+        )
 
         # the compiled forward should return (mutated_inputs, user_outs, intermediate_bases)
         fw_outs_to_return = *mutated_inputs_to_return, *outs, *intermediate_bases
@@ -224,33 +269,8 @@ def fn_prepped_for_autograd(
         )
 
         # Also return a boolean mask specifying which outputs to this function will be used as tangents
-        mutated_inputs_grad_mask = [
-            meta.input_info[meta.mutated_inp_runtime_indices[i]].mutates_data
-            and meta.input_info[meta.mutated_inp_runtime_indices[i]].requires_grad
-            for (i, x) in enumerate(mutated_inputs_to_return)
-        ]
-
-        # Pass any (non-aliased) outputs in as tangents, since they'll be returned as outputs in the fw
-        # For outputs that are aliases of intermediates, we will have returned the output's _base as an output in the graph instead,
-        # which we *should* send to grad()
-        output_grad_mask = [
-            meta.output_info[i].output_type
-            in [
-                OutputType.non_alias,
-                OutputType.unsafe_view_alias,
-                OutputType.custom_function_view,
-            ]
-            # Also, only tensor outputs should participate in the backward
-            # (in particular, Symint outputs in the forward graph shouldn't get tangents)
-            and issubclass(meta.output_info[i].raw_type, Tensor)
-            and meta.output_info[i].requires_grad_for_backward
-            for (i, x) in enumerate(outs)
-        ]
-
-        intermediate_base_grad_mask = [True for _ in range(len(intermediate_bases))]
-
-        out_grad_mask = (
-            mutated_inputs_grad_mask + output_grad_mask + intermediate_base_grad_mask
+        out_grad_mask = _out_grad_mask(
+            mutated_inputs_to_return, outs, intermediate_bases, meta
         )
         if len(out_grad_mask) != len(fw_outs_to_return):
             raise AssertionError(
@@ -837,6 +857,124 @@ def apply_in_graph_mutations(
         inpt_old.copy_(inpt_new)
 
 
+def _handle_backward_input_mutations(
+    args: tuple[list[FxValue], ...], f_args: Any, meta: ViewAndMutationMeta
+) -> None:
+    # We support a limited amount of mutation of graph inputs during the backward pass.
+    # (This is used e.g. by Float8, which needs to update buffers during the backward pass)
+    # Here, we perform extra checks for primals that were mutated in the **backward**
+    # We're doing the checks here instead of doing them with the rest of the input mutation handling because:
+    # - We need to detect inputs that were mutated in the backward **separately** from mutations that happened
+    #   during the forward, because the handling is different: some input mutations from the forward
+    #   can be only handled in a fw-only runtime epilogue, and in theory if we wanted to handle those same
+    #   types of mutations in the backward we would need a bw-only runtime epilogue.
+    # - We could in theory have our analysis pass differentiate mutations in the fw from mutations in
+    #   the bw by running our analysis first on the fw-only graph, and then on the joint graph. This would
+    #   require an extra round of tracing though, so it's more efficient to do in-line here.
+    if not (
+        isinstance(args, tuple)
+        and len(args) == 2
+        and isinstance(args[0], (list, tuple))
+    ):
+        raise AssertionError(
+            f"expected args to be tuple of (list/tuple, ...), got {type(args)}"
+        )
+    # Only look at mutations that happened to forward inputs (e.g. fw buffers that were saved for bw)
+    primals_before = args[0]
+    primals_after = pytree.tree_map(from_fun, f_args[0])
+    for idx, (f_inpt, before, after, inpt_info) in enumerate(
+        zip(f_args[0], primals_before, primals_after, meta.input_info)
+    ):
+        # Store information about mutations in joint(for backward analysis)
+        joint_mutates_data = has_data_mutation(f_inpt)
+
+        joint_mutates_metadata = has_metadata_mutation(
+            f_inpt, before, check_only_storage_mutation=False
+        )
+
+        # Ban metadata mutations on fw inputs during the bw
+        if not inpt_info.mutates_metadata:
+            if joint_mutates_metadata:
+                raise AssertionError(
+                    "Found a graph input that had its metadata mutated in the backward. This is not supported"
+                )
+
+        # Ban storage resizing on fw inputs during the bw
+        if not inpt_info.mutation_inductor_storage_resize:
+            if was_inductor_storage_resized(f_inpt):
+                raise AssertionError(
+                    "Found a graph input that had storage resizing in the backward. This is not supported"
+                )
+
+        # Allow data mutations on fw inputs during the bw, but only if they do not require grad
+        # So we can guarantee that we can keep the mutations in the graph
+        if (
+            joint_mutates_data
+            and not inpt_info.mutates_data
+            and not inpt_info.mutates_storage_metadata
+        ):
+            # Not banning here mutations on inpt_info.requires_grad -
+            # we'll check at runtime and fail only when backward is under torch.is_grad_enabled (create_graph)
+            # Add node meta for copy_ for partitioner that this node should be in backward graph.
+            with (
+                torch.fx.traceback.preserve_node_meta(),
+                set_partitioner_tag_must_be_in_backward(),
+            ):
+                # before and after should be tensors if we're calling copy_ on them
+                if not (
+                    isinstance(before, torch.Tensor) and isinstance(after, torch.Tensor)
+                ):
+                    raise AssertionError(
+                        f"expected both before and after to be Tensors, got {type(before)} and {type(after)}"
+                    )
+                # no_grad prevents the FakeTensor's requires_grad from
+                # triggering check_inplace during tracing.  The
+                # requires_grad case is checked at runtime instead
+                with torch.no_grad():
+                    before.copy_(after)
+            meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw.append(idx)
+    # Now that we covered mutations to *forward* inputs during the backward,
+    # we also need to cover mutations to *backward-only* inputs during the backward (e.g. mutation to a grad_out).
+    # Today, we will just error in all cases of this happening unless someone needs us to support it.
+    tangents_before = args[1]
+    tangents_after = pytree.tree_map(from_fun, f_args[1])
+    for f_inpt, before, after in zip(f_args[1], tangents_before, tangents_after):
+        if has_metadata_mutation(f_inpt, before, check_only_storage_mutation=False):
+            raise AssertionError(
+                "Found an input to the backward that had metadata mutated "
+                "during the backward pass. This is not supported"
+            )
+        if has_data_mutation(f_inpt):
+            can_be_in_graph = _check_if_mutation_can_be_in_graph(
+                keep_input_mutations=True,
+                mutates_data=True,
+                mutates_metadata=False,
+                mutations_hidden_from_autograd=are_all_mutations_hidden_from_autograd(
+                    f_inpt
+                ),
+                mutations_under_no_grad_or_inference_mode=are_all_mutations_under_no_grad_or_inference_mode(
+                    f_inpt
+                ),
+                mutates_storage_metadata=False,
+                mutation_inductor_storage_resize=was_inductor_storage_resized(f_inpt),
+                requires_grad=f_inpt.requires_grad,
+            )
+            if not can_be_in_graph:
+                raise AssertionError(
+                    "a backward input that had data mutated in an autograd-aware way. This is not supported"
+                )
+            # Perform the input mutation
+            with torch.fx.traceback.preserve_node_meta():
+                # before and after should be tensors if we're calling copy_ on them
+                if not (
+                    isinstance(before, torch.Tensor) and isinstance(after, torch.Tensor)
+                ):
+                    raise AssertionError(
+                        f"expected both before and after to be Tensors, got {type(before)} and {type(after)}"
+                    )
+                before.copy_(after)
+
+
 # This creates the final function that we want to trace using make_fx(),
 # in both aot_dispatch_autograd and aot_dispatch_base.
 # Preconditions:
@@ -906,129 +1044,7 @@ def create_functionalized_fn(
                 f_outs, f_outs_descs = call_and_expect_output_descs(fn, f_args)
 
             if trace_joint:
-                # We support a limited amount of mutation of graph inputs during the backward pass.
-                # (This is used e.g. by Float8, which needs to update buffers during the backward pass)
-                # Here, we perform extra checks for primals that were mutated in the **backward**
-                # We're doing the checks here instead of doing them with the rest of the input mutation handling because:
-                # - We need to detect inputs that were mutated in the backward **separately** from mutations that happened
-                #   during the forward, because the handling is different: some input mutations from the forward
-                #   can be only handled in a fw-only runtime epilogue, and in theory if we wanted to handle those same
-                #   types of mutations in the backward we would need a bw-only runtime epilogue.
-                # - We could in theory have our analysis pass differentiate mutations in the fw from mutations in
-                #   the bw by running our analysis first on the fw-only graph, and then on the joint graph. This would
-                #   require an extra round of tracing though, so it's more efficient to do in-line here.
-                if not (
-                    isinstance(args, tuple)
-                    and len(args) == 2
-                    and isinstance(args[0], (list, tuple))
-                ):
-                    raise AssertionError(
-                        f"expected args to be tuple of (list/tuple, ...), got {type(args)}"
-                    )
-                # Only look at mutations that happened to forward inputs (e.g. fw buffers that were saved for bw)
-                primals_before = args[0]
-                primals_after = pytree.tree_map(from_fun, f_args[0])
-                for idx, (f_inpt, before, after, inpt_info) in enumerate(
-                    zip(f_args[0], primals_before, primals_after, meta.input_info)
-                ):
-                    # Store information about mutations in joint(for backward analysis)
-                    joint_mutates_data = has_data_mutation(f_inpt)
-
-                    joint_mutates_metadata = has_metadata_mutation(
-                        f_inpt, before, check_only_storage_mutation=False
-                    )
-
-                    # Ban metadata mutations on fw inputs during the bw
-                    if not inpt_info.mutates_metadata:
-                        if joint_mutates_metadata:
-                            raise AssertionError(
-                                "Found a graph input that had its metadata mutated in the backward. This is not supported"
-                            )
-
-                    # Ban storage resizing on fw inputs during the bw
-                    if not inpt_info.mutation_inductor_storage_resize:
-                        if was_inductor_storage_resized(f_inpt):
-                            raise AssertionError(
-                                "Found a graph input that had storage resizing in the backward. This is not supported"
-                            )
-
-                    # Allow data mutations on fw inputs during the bw, but only if they do not require grad
-                    # So we can guarantee that we can keep the mutations in the graph
-                    if (
-                        joint_mutates_data
-                        and not inpt_info.mutates_data
-                        and not inpt_info.mutates_storage_metadata
-                    ):
-                        # Not banning here mutations on inpt_info.requires_grad -
-                        # we'll check at runtime and fail only when backward is under torch.is_grad_enabled (create_graph)
-                        # Add node meta for copy_ for partitioner that this node should be in backward graph.
-                        with (
-                            torch.fx.traceback.preserve_node_meta(),
-                            set_partitioner_tag_must_be_in_backward(),
-                        ):
-                            # before and after should be tensors if we're calling copy_ on them
-                            if not (
-                                isinstance(before, torch.Tensor)
-                                and isinstance(after, torch.Tensor)
-                            ):
-                                raise AssertionError(
-                                    f"expected both before and after to be Tensors, got {type(before)} and {type(after)}"
-                                )
-                            # no_grad prevents the FakeTensor's requires_grad from
-                            # triggering check_inplace during tracing.  The
-                            # requires_grad case is checked at runtime instead
-                            with torch.no_grad():
-                                before.copy_(after)
-                        meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw.append(
-                            idx
-                        )
-                # Now that we covered mutations to *forward* inputs during the backward,
-                # we also need to cover mutations to *backward-only* inputs during the backward (e.g. mutation to a grad_out).
-                # Today, we will just error in all cases of this happening unless someone needs us to support it.
-                tangents_before = args[1]
-                tangents_after = pytree.tree_map(from_fun, f_args[1])
-                for f_inpt, before, after in zip(
-                    f_args[1], tangents_before, tangents_after
-                ):
-                    if has_metadata_mutation(
-                        f_inpt, before, check_only_storage_mutation=False
-                    ):
-                        raise AssertionError(
-                            "Found an input to the backward that had metadata mutated "
-                            "during the backward pass. This is not supported"
-                        )
-                    if has_data_mutation(f_inpt):
-                        can_be_in_graph = _check_if_mutation_can_be_in_graph(
-                            keep_input_mutations=True,
-                            mutates_data=True,
-                            mutates_metadata=False,
-                            mutations_hidden_from_autograd=are_all_mutations_hidden_from_autograd(
-                                f_inpt
-                            ),
-                            mutations_under_no_grad_or_inference_mode=are_all_mutations_under_no_grad_or_inference_mode(
-                                f_inpt
-                            ),
-                            mutates_storage_metadata=False,
-                            mutation_inductor_storage_resize=was_inductor_storage_resized(
-                                f_inpt
-                            ),
-                            requires_grad=f_inpt.requires_grad,
-                        )
-                        if not can_be_in_graph:
-                            raise AssertionError(
-                                "a backward input that had data mutated in an autograd-aware way. This is not supported"
-                            )
-                        # Perform the input mutation
-                        with torch.fx.traceback.preserve_node_meta():
-                            # before and after should be tensors if we're calling copy_ on them
-                            if not (
-                                isinstance(before, torch.Tensor)
-                                and isinstance(after, torch.Tensor)
-                            ):
-                                raise AssertionError(
-                                    f"expected both before and after to be Tensors, got {type(before)} and {type(after)}"
-                                )
-                            before.copy_(after)
+                _handle_backward_input_mutations(args, f_args, meta)
 
             if aot_config.keep_inference_input_mutations:
                 # Note: This is a bit annoying. There's a layering issue here, where:
@@ -1187,6 +1203,78 @@ def create_functionalized_fn(
     return helper, args, args_descs
 
 
+def _split_input_tokens(
+    args: Any, num_tokens: int, trace_joint: bool
+) -> tuple[Any, Any]:
+    # See Note [Side-Effectful Tokens in AOTAutograd]
+    if trace_joint:
+        if not (isinstance(args, tuple) and isinstance(args[0], (list, tuple))):
+            raise AssertionError(
+                f"expected args to be tuple with first element as list/tuple, got {type(args)}"
+            )
+        tokens = args[0][:num_tokens]
+        if not all(token.numel() == 0 for token in tokens):
+            raise AssertionError("all tokens must have numel() == 0")
+        args = (args[0][num_tokens:], *args[1:])
+    else:
+        tokens = args[:num_tokens]
+        if not all(token.numel() == 0 for token in tokens):
+            raise AssertionError("all tokens must have numel() == 0")
+        args = args[num_tokens:]
+    return tokens, args
+
+
+def _add_output_tokens(
+    outs: Any,
+    outs_descs: Any,
+    functional_tensor_mode: FunctionalTensorMode,
+    *,
+    meta: ViewAndMutationMeta,
+    trace_joint: bool,
+    num_tokens: int,
+) -> Any:
+    # Return both the tokens and the outputs
+    # See Note [Side-Effectful Tokens in AOTAutograd]
+    if trace_joint:
+        if len(outs) != 2:
+            raise AssertionError(
+                f"expected len(outs) == 2 for joint trace, got {len(outs)}"
+            )
+        if len(functional_tensor_mode._tokens_forward_output) != num_tokens:
+            raise AssertionError(
+                f"expected {num_tokens} forward output tokens, got {len(functional_tensor_mode._tokens_forward_output)}"
+            )
+        fwd_out_tokens = functional_tensor_mode._tokens_forward_output.values()
+
+        bwd_out_tokens = functional_tensor_mode._tokens.values()
+
+        f_fwd_out_tokens = [from_fun(t) for t in fwd_out_tokens]
+        f_bwd_out_tokens = [from_fun(t) for t in bwd_out_tokens]
+        f_fwd_out_tokens_descs = [
+            ForwardTokenAOTOutput(i) for i in range(len(fwd_out_tokens))
+        ]
+        f_bwd_out_tokens_descs = [
+            BackwardTokenAOTOutput(i) for i in range(len(bwd_out_tokens))
+        ]
+
+        meta.num_backward_tokens = len(bwd_out_tokens)
+        return (
+            ((*f_fwd_out_tokens, *outs[0]), (*outs[1], *f_bwd_out_tokens)),
+            (
+                (*f_fwd_out_tokens_descs, *outs_descs[0]),
+                (*outs_descs[1], *f_bwd_out_tokens_descs),
+            ),
+        )
+
+    out_tokens = [from_fun(t) for t in functional_tensor_mode._tokens.values()]
+    # TODO: can probably do a little more resolution here
+    out_tokens_descs = [
+        ForwardTokenAOTOutput(i)
+        for i in range(len(functional_tensor_mode._tokens.values()))
+    ]
+    return ((*out_tokens, *outs), (*out_tokens_descs, *outs_descs))
+
+
 def handle_effect_tokens_fn(
     fn: Callable[..., Any],
     args: Any,
@@ -1206,21 +1294,7 @@ def handle_effect_tokens_fn(
         )
 
         with disable_above:
-            # See Note [Side-Effectful Tokens in AOTAutograd]
-            if trace_joint:
-                if not (isinstance(args, tuple) and isinstance(args[0], (list, tuple))):
-                    raise AssertionError(
-                        f"expected args to be tuple with first element as list/tuple, got {type(args)}"
-                    )
-                tokens = args[0][:num_tokens]
-                if not all(token.numel() == 0 for token in tokens):
-                    raise AssertionError("all tokens must have numel() == 0")
-                args = (args[0][num_tokens:], *args[1:])
-            else:
-                tokens = args[:num_tokens]
-                if not all(token.numel() == 0 for token in tokens):
-                    raise AssertionError("all tokens must have numel() == 0")
-                args = args[num_tokens:]
+            tokens, args = _split_input_tokens(args, num_tokens, trace_joint)
 
             # Populate the current FunctionalTensorMode with the tokens per
             # operator. See Note [FunctionalTensorMode is Stateful]
@@ -1236,46 +1310,14 @@ def handle_effect_tokens_fn(
             # Run the joint
             outs, outs_descs = call_and_expect_output_descs(fn, args)
 
-        # Return both the tokens and the outputs
-        # See Note [Side-Effectful Tokens in AOTAutograd]
-        if trace_joint:
-            if len(outs) != 2:
-                raise AssertionError(
-                    f"expected len(outs) == 2 for joint trace, got {len(outs)}"
-                )
-            if len(functional_tensor_mode._tokens_forward_output) != num_tokens:
-                raise AssertionError(
-                    f"expected {num_tokens} forward output tokens, got {len(functional_tensor_mode._tokens_forward_output)}"
-                )
-            fwd_out_tokens = functional_tensor_mode._tokens_forward_output.values()
-
-            bwd_out_tokens = functional_tensor_mode._tokens.values()
-
-            f_fwd_out_tokens = [from_fun(t) for t in fwd_out_tokens]
-            f_bwd_out_tokens = [from_fun(t) for t in bwd_out_tokens]
-            f_fwd_out_tokens_descs = [
-                ForwardTokenAOTOutput(i) for i in range(len(fwd_out_tokens))
-            ]
-            f_bwd_out_tokens_descs = [
-                BackwardTokenAOTOutput(i) for i in range(len(bwd_out_tokens))
-            ]
-
-            meta.num_backward_tokens = len(bwd_out_tokens)
-            return (
-                ((*f_fwd_out_tokens, *outs[0]), (*outs[1], *f_bwd_out_tokens)),
-                (
-                    (*f_fwd_out_tokens_descs, *outs_descs[0]),
-                    (*outs_descs[1], *f_bwd_out_tokens_descs),
-                ),
-            )
-
-        out_tokens = [from_fun(t) for t in functional_tensor_mode._tokens.values()]
-        # TODO: can probably do a little more resolution here
-        out_tokens_descs = [
-            ForwardTokenAOTOutput(i)
-            for i in range(len(functional_tensor_mode._tokens.values()))
-        ]
-        return ((*out_tokens, *outs), (*out_tokens_descs, *outs_descs))
+        return _add_output_tokens(
+            outs,
+            outs_descs,
+            functional_tensor_mode,
+            meta=meta,
+            trace_joint=trace_joint,
+            num_tokens=num_tokens,
+        )
 
     # Additionally pass in tokens as inputs
     # See Note [Side-Effectful Tokens in AOTAutograd]
