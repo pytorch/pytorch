@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import operator
 import unittest
 
 import torch
@@ -94,6 +95,29 @@ class TestMoveConstructorsToGpu(TestCase):
         self.assertEqual(out, index_with_arange(inp))
         # the arange reaches no output, so it must still move to the device
         FileCheck().check_not("cpp_fused").run(code[0])
+
+    @torch._inductor.config.patch({"triton.cudagraphs": True, "graph_partition": True})
+    def test_mixed_dtype_cpu_scalars_cudagraphs(self, device):
+        # Float32 must be present alongside int64/bool so aten.cat would
+        # otherwise promote int64 (losing precision) and bool to float32.
+        def mixed_dtype_cpu_scalars(xf, xi, xb, sf, si, sb):
+            a = xf + sf
+            b = xi + si
+            c = xb & sb
+            return torch.where(sb, a, xf), b, c
+
+        xf = torch.zeros(4, device=device, dtype=torch.float32)
+        xi = torch.zeros(4, device=device, dtype=torch.int64)
+        xb = torch.ones(4, device=device, dtype=torch.bool)
+        sf = torch.tensor(1.5, device="cpu", dtype=torch.float32)
+        si = torch.tensor((1 << 50) + 1, device="cpu", dtype=torch.int64)
+        sb = torch.tensor(True, device="cpu", dtype=torch.bool)
+
+        torch._dynamo.reset()
+        expected = mixed_dtype_cpu_scalars(xf, xi, xb, sf, si, sb)
+        actual = torch.compile(mixed_dtype_cpu_scalars)(xf, xi, xb, sf, si, sb)
+        for e, a in zip(expected, actual):
+            self.assertEqual(e, a, exact_device=True, exact_dtype=True)
 
     def test_non_convertable_op_failure(self, device):
         def foo(x):
@@ -275,7 +299,7 @@ class TestMoveConstructorsGeneric(TestCase):
         # Keep s_cpu_out returned directly to ensure output-only CPU placeholders stay on CPU.
         graph.output((where_bool, add_i64, and_bool, s_cpu_out))
 
-        ConstructorMoverPass("cuda", allow_inputs=True)(graph)
+        ConstructorMoverPass("cuda", allow_inputs=True, allow_outputs=True)(graph)
         graph.lint()
 
         cat_nodes = [n for n in graph.nodes if n.target is aten.cat.default]
@@ -291,13 +315,15 @@ class TestMoveConstructorsGeneric(TestCase):
             dtype = next(iter(dtypes))
             cat_dtypes[dtype] = input_nodes
 
-        self.assertEqual(cat_dtypes[torch.float32], [s_f32_a, s_f32_b])
+        # With allow_outputs=True (matching production), s_cpu_out joins the
+        # float32 batch while its direct output use stays on the CPU placeholder.
+        self.assertEqual(cat_dtypes[torch.float32], [s_f32_a, s_f32_b, s_cpu_out])
         self.assertEqual(cat_dtypes[torch.int64], [s_i64])
         self.assertEqual(cat_dtypes[torch.bool], [s_bool])
 
-        # Verify each consumer reads from a getitem tied to its matching dtype cat.
-        def source_dtype_of(scalar_node):
-            self.assertEqual(scalar_node.target.__name__, "getitem")
+        # Verify each consumer reads from the exact source placeholder via getitem.
+        def source_placeholder_of(scalar_node):
+            self.assertIs(scalar_node.target, operator.getitem)
             unbind_node = scalar_node.args[0]
             self.assertIs(unbind_node.target, aten.unbind.int)
             device_put_node = unbind_node.args[0]
@@ -305,13 +331,13 @@ class TestMoveConstructorsGeneric(TestCase):
             cat_node = device_put_node.args[0]
             self.assertIs(cat_node.target, aten.cat.default)
             idx = scalar_node.args[1]
-            return cat_node.args[0][idx].args[0].meta["val"].dtype
+            return cat_node.args[0][idx].args[0]
 
-        self.assertEqual(source_dtype_of(add_f32_a.args[1]), torch.float32)
-        self.assertEqual(source_dtype_of(add_f32_b.args[1]), torch.float32)
-        self.assertEqual(source_dtype_of(add_i64.args[1]), torch.int64)
-        self.assertEqual(source_dtype_of(where_bool.args[0]), torch.bool)
-        self.assertEqual(source_dtype_of(and_bool.args[1]), torch.bool)
+        self.assertIs(source_placeholder_of(add_f32_a.args[1]), s_f32_a)
+        self.assertIs(source_placeholder_of(add_f32_b.args[1]), s_f32_b)
+        self.assertIs(source_placeholder_of(add_i64.args[1]), s_i64)
+        self.assertIs(source_placeholder_of(where_bool.args[0]), s_bool)
+        self.assertIs(source_placeholder_of(and_bool.args[1]), s_bool)
 
         # The redundant device_put for s_i64 must still be eliminated.
         remaining_puts = [
@@ -322,20 +348,6 @@ class TestMoveConstructorsGeneric(TestCase):
         # The returned CPU placeholder must remain directly referenced by output.
         output_node = next(n for n in graph.nodes if n.op == "output")
         self.assertIs(output_node.args[0][3], s_cpu_out)
-
-        # Running cat/unbind on real CPU scalars per batch preserves exact values/dtypes.
-        real_values = {
-            s_f32_a: torch.tensor(1.5, dtype=torch.float32),
-            s_i64: torch.tensor((1 << 50) + 1, dtype=torch.int64),
-            s_f32_b: torch.tensor(2.5, dtype=torch.float32),
-            s_bool: torch.tensor(True, dtype=torch.bool),
-        }
-        for dtype, nodes in cat_dtypes.items():
-            batched = torch.cat([real_values[n].unsqueeze(0) for n in nodes])
-            self.assertEqual(batched.dtype, dtype)
-            for got, node in zip(batched.unbind(0), nodes):
-                self.assertEqual(got.dtype, real_values[node].dtype)
-                self.assertEqual(got.item(), real_values[node].item())
 
     def test_cpu_scalar_placeholders_single_dtype_single_batch(self):
         from torch._inductor.fx_passes.post_grad import ConstructorMoverPass

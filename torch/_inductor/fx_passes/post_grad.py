@@ -3592,7 +3592,7 @@ class ConstructorMoverPass:
         target_device = next(iter(target_devices))
         movable_cpu_placeholders = movable_constructors & cpu_placeholders
         if movable_cpu_placeholders:
-            # Group by dtype so aten.cat does not type-promote mixed scalar inputs.
+            # Emit a separate transfer batch per dtype to avoid type promotion in aten.cat.
             placeholders_by_dtype: dict[torch.dtype, list[fx.Node]] = defaultdict(list)
             for elem in movable_cpu_placeholders:
                 placeholders_by_dtype[elem.meta["val"].dtype].append(elem)
