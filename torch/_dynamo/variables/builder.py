@@ -51,7 +51,7 @@ from torch._dynamo.utils import (
     normalize_count_iter,
 )
 from torch._functorch._aot_autograd.utils import is_async_collective_tensor_type
-from torch._guards import TracingContext
+from torch._guards import Guard, TracingContext
 from torch._higher_order_ops.flat_apply import flat_apply
 from torch._higher_order_ops.torchbind import call_torchbind
 from torch._library.opaque_object import (
@@ -1610,46 +1610,11 @@ class VariableBuilder:
             # graph, and unpack it locally.
             # e.g. instead of `def forward(self, L_inputs_0_, L_inputs_1_, ...):`, we have
             # `def forward(self, L_inputs_):`
-            source = self.source
-            if not isinstance(value, list):
-                raise AssertionError(f"Expected list for steal_arg, got {type(value)}")
-            tensor_list_proxy = self.tx.output.root_tracer.create_graph_input(
-                re.sub(r"[^a-zA-Z0-9]+", "_", self.name),
-                type(value),
-                value,
-                source=source,
-            )
-            tensor_list_proxy.node.meta["steal_arg"] = True
-
-            list_variable = wrap_fx_proxy_cls(
-                target_cls=TensorVariable,
-                tx=self.tx,
-                proxy=tensor_list_proxy,
-                example_value=value,
-                subclass_type=None,
-                source=source,
-            )
-
-            # Apply relevant logic from `VariableTracker.build(value[i])`
-            # (except for the `create_graph_input` stuff).
-            guards = []
-            # type: ignore[attr-defined]
-            for i, tensor_variable in enumerate(list_variable.items):
-                source_i = GetItemSource(base=source, index=i, index_is_slice=False)
-                # access unpacked tensor from this list instead of from a lifted arg
-                self.tx.output.input_source_to_var[source_i] = tensor_variable
-                tensor_variable.proxy.node.meta["tensor_dict"] = _extract_tensor_dict(
-                    value[i]
-                )
-                guard = functools.partial(
-                    GuardBuilder.TENSOR_MATCH, value=TensorWeakRef(value[i])
-                )
-                guards.append(source_i.make_guard(guard))
-
+            tensor_list_proxy, guards = self._lift_stolen_tensor_list(value)
             install_guard(*guards, skip=1)
 
             grapharg = GraphArg(
-                source,
+                self.source,
                 value,
                 pass_arg_as_tensor=False,
                 fake_tensor=None,
@@ -1697,6 +1662,46 @@ class VariableBuilder:
         if istype(value, (list, collections.deque)):
             return self.tx.output.side_effects.track_mutable(value, result)
         return result
+
+    def _lift_stolen_tensor_list(
+        self, value: object
+    ) -> tuple[torch.fx.Proxy, list[Guard]]:
+        source = self.source
+        if not isinstance(value, list):
+            raise AssertionError(f"Expected list for steal_arg, got {type(value)}")
+        tensor_list_proxy = self.tx.output.root_tracer.create_graph_input(
+            re.sub(r"[^a-zA-Z0-9]+", "_", self.name),
+            type(value),
+            value,
+            source=source,
+        )
+        tensor_list_proxy.node.meta["steal_arg"] = True
+
+        list_variable = wrap_fx_proxy_cls(
+            target_cls=TensorVariable,
+            tx=self.tx,
+            proxy=tensor_list_proxy,
+            example_value=value,
+            subclass_type=None,
+            source=source,
+        )
+
+        # Apply relevant logic from `VariableTracker.build(value[i])`
+        # (except for the `create_graph_input` stuff).
+        guards = []
+        # type: ignore[attr-defined]
+        for i, tensor_variable in enumerate(list_variable.items):
+            source_i = GetItemSource(base=source, index=i, index_is_slice=False)
+            # access unpacked tensor from this list instead of from a lifted arg
+            self.tx.output.input_source_to_var[source_i] = tensor_variable
+            tensor_variable.proxy.node.meta["tensor_dict"] = _extract_tensor_dict(
+                value[i]
+            )
+            guard = functools.partial(
+                GuardBuilder.TENSOR_MATCH, value=TensorWeakRef(value[i])
+            )
+            guards.append(source_i.make_guard(guard))
+        return tensor_list_proxy, guards
 
     def wrap_tuple_iterator(self, value: tuple_iterator) -> VariableTracker:
         self.install_guards(GuardBuilder.TUPLE_ITERATOR_LEN)
@@ -1870,107 +1875,9 @@ class VariableBuilder:
             )
 
         if inspect.getattr_static(value, "_is_fsdp_managed_module", False):
-            # See note [Dynamo treats FSDP wrapped modules as UnspecializedNNModule]
-            # in fully_sharded_data_parallel.py for more information
-
-            # we can't do this assert inside FSDP constructor,
-            # since we don't know yet whether dynamo will be used
-            if not inspect.getattr_static(value, "_fsdp_use_orig_params", False):
-                unimplemented(
-                    gb_type="FSDP with use_orig_params=False",
-                    context="",
-                    explanation="Dynamo only supports FSDP with use_orig_params=True",
-                    hints=[],
-                )
-
-            # Note on FSDP guarding
-            # Eager FSDP already assumes (requires, but without enforcement)
-            # that users don't mutate their model parameters/structure after
-            # FSDP wrapping, because FSDP wouldn't notice or update its
-            # FlatParams.
-            #
-            # Therefore, torch.compile can skip guarding on params or submodule
-            # structure of fsdp_managed modules, by using FSDPNNModuleSource as
-            # the guard source.  This behavior is gated on
-            # config.skip_fsdp_guards.
-            self.install_guards(GuardBuilder.TYPE_MATCH)
-            result = FSDPManagedNNModuleVariable(value, source=self.get_source())
-            if not SideEffects.cls_supports_mutation_side_effects(type(value)):
-                # don't allow STORE_ATTR mutation with custom __setattr__
-                return result
-            return self.tx.output.side_effects.track_object_existing(value, result)
+            return self._wrap_fsdp_managed_module(value)
         elif mutation_guard.is_dynamic_nn_module(value, self.tx.export):
-            # created dynamically, don't specialize on it
-
-            # Note [Tracing a torch.compiled function]
-            # when make_fx tracing a compiled function, we need
-            if isinstance(value, torch.fx.experimental.proxy_tensor._AttrProxy):
-                # type: ignore[attr-defined]
-                value = value.get_base()
-                self.source = AttrProxySource(self.source)
-                # __call__ checked the AttrProxy identity, while side effects
-                # track the unwrapped module. Check again after normalization.
-                if (result := self._reuse_tracked_variable(value)) is not None:
-                    return result
-
-            freezing = is_parameter_freezing()
-
-            # Guard against the case where user may overwrite named parameters
-            # / named buffers
-            # NOTE: This is not likely to happen but worth guarding to avoid
-            # exception
-            if (
-                callable(value.named_parameters)
-                # type: ignore[attr-defined]
-                and value.named_parameters.__func__ is og_module_named_parameters_fn_ptr
-            ):
-                try:  # catch TypeErrors in named_parameters() from unserializable nn modules
-                    # type: ignore[attr-defined]
-                    for _, p in value.named_parameters():
-                        self.mark_static_input(p, guard=freezing)
-                except TypeError as e:
-                    raise_observed_exception(type(e), self.tx, args=list(e.args))
-
-            if (
-                callable(value.named_buffers)
-                # type: ignore[attr-defined]
-                and value.named_buffers.__func__ is og_module_named_buffers_fn_ptr
-            ):
-                try:  # catch TypeErrors in named_parameters() from unserializable nn modules
-                    # type: ignore[attr-defined]
-                    for _, b in value.named_buffers():
-                        self.mark_static_input(b, guard=freezing)
-                except TypeError as e:
-                    raise_observed_exception(type(e), self.tx, args=list(e.args))
-
-            if freezing:
-                # we need to add the module to tracing context
-                # in order to allow its params to get invalidated
-                # this will get cleaned up once compile ends
-                self.tx.output.nn_modules[self.name] = value
-
-            if (
-                value.__module__.startswith(("torch.nn.modules", "torch.ao."))
-                and not value.__module__.startswith("torch.nn.modules.container")
-            ) or getattr(value.__class__, "_dynamo_marked_static", False):
-                new_source = self.source
-                if not self.tx.output.export or config.install_free_tensors:
-                    new_source = UnspecializedBuiltinNNModuleSource(self.source)
-                result = UnspecializedBuiltinNNModuleVariable(value, source=new_source)
-                install_guard(new_source.make_guard(GuardBuilder.TYPE_MATCH))
-            else:
-                new_source = self.source
-                if not self.tx.output.export or config.install_free_tensors:
-                    new_source = UnspecializedNNModuleSource(self.source)
-                result = UnspecializedNNModuleVariable(value, source=new_source)
-                install_guard(new_source.make_guard(GuardBuilder.TYPE_MATCH))
-
-            self.tx.output.add_fqn_info_for_inlined_modules(value, self.source)
-
-            if not SideEffects.cls_supports_mutation_side_effects(type(value)):
-                # don't allow STORE_ATTR mutation with custom __setattr__
-                return result
-            return self.tx.output.side_effects.track_object_existing(value, result)
+            return self._wrap_dynamic_nn_module(value)
         elif issubclass(
             value.__class__, torch.nn.parallel.distributed.DistributedDataParallel
         ):
@@ -1983,6 +1890,110 @@ class VariableBuilder:
                 source=self.get_source(),
                 # Guards are added inside register_attr_or_module
             )
+
+    def _wrap_fsdp_managed_module(self, value: torch.nn.Module) -> VariableTracker:
+        # See note [Dynamo treats FSDP wrapped modules as UnspecializedNNModule]
+        # in fully_sharded_data_parallel.py for more information
+
+        # we can't do this assert inside FSDP constructor,
+        # since we don't know yet whether dynamo will be used
+        if not inspect.getattr_static(value, "_fsdp_use_orig_params", False):
+            unimplemented(
+                gb_type="FSDP with use_orig_params=False",
+                context="",
+                explanation="Dynamo only supports FSDP with use_orig_params=True",
+                hints=[],
+            )
+
+        # Note on FSDP guarding
+        # Eager FSDP already assumes (requires, but without enforcement)
+        # that users don't mutate their model parameters/structure after
+        # FSDP wrapping, because FSDP wouldn't notice or update its
+        # FlatParams.
+        #
+        # Therefore, torch.compile can skip guarding on params or submodule
+        # structure of fsdp_managed modules, by using FSDPNNModuleSource as
+        # the guard source.  This behavior is gated on
+        # config.skip_fsdp_guards.
+        self.install_guards(GuardBuilder.TYPE_MATCH)
+        result = FSDPManagedNNModuleVariable(value, source=self.get_source())
+        if not SideEffects.cls_supports_mutation_side_effects(type(value)):
+            # don't allow STORE_ATTR mutation with custom __setattr__
+            return result
+        return self.tx.output.side_effects.track_object_existing(value, result)
+
+    def _wrap_dynamic_nn_module(self, value: torch.nn.Module) -> VariableTracker:
+        # created dynamically, don't specialize on it
+
+        # Note [Tracing a torch.compiled function]
+        # when make_fx tracing a compiled function, we need
+        if isinstance(value, torch.fx.experimental.proxy_tensor._AttrProxy):
+            # type: ignore[attr-defined]
+            value = value.get_base()
+            self.source = AttrProxySource(self.source)
+            # __call__ checked the AttrProxy identity, while side effects
+            # track the unwrapped module. Check again after normalization.
+            if (result := self._reuse_tracked_variable(value)) is not None:
+                return result
+
+        freezing = is_parameter_freezing()
+
+        # Guard against the case where user may overwrite named parameters
+        # / named buffers
+        # NOTE: This is not likely to happen but worth guarding to avoid
+        # exception
+        if (
+            callable(value.named_parameters)
+            # type: ignore[attr-defined]
+            and value.named_parameters.__func__ is og_module_named_parameters_fn_ptr
+        ):
+            try:  # catch TypeErrors in named_parameters() from unserializable nn modules
+                # type: ignore[attr-defined]
+                for _, p in value.named_parameters():
+                    self.mark_static_input(p, guard=freezing)
+            except TypeError as e:
+                raise_observed_exception(type(e), self.tx, args=list(e.args))
+
+        if (
+            callable(value.named_buffers)
+            # type: ignore[attr-defined]
+            and value.named_buffers.__func__ is og_module_named_buffers_fn_ptr
+        ):
+            try:  # catch TypeErrors in named_parameters() from unserializable nn modules
+                # type: ignore[attr-defined]
+                for _, b in value.named_buffers():
+                    self.mark_static_input(b, guard=freezing)
+            except TypeError as e:
+                raise_observed_exception(type(e), self.tx, args=list(e.args))
+
+        if freezing:
+            # we need to add the module to tracing context
+            # in order to allow its params to get invalidated
+            # this will get cleaned up once compile ends
+            self.tx.output.nn_modules[self.name] = value
+
+        if (
+            value.__module__.startswith(("torch.nn.modules", "torch.ao."))
+            and not value.__module__.startswith("torch.nn.modules.container")
+        ) or getattr(value.__class__, "_dynamo_marked_static", False):
+            new_source = self.source
+            if not self.tx.output.export or config.install_free_tensors:
+                new_source = UnspecializedBuiltinNNModuleSource(self.source)
+            result = UnspecializedBuiltinNNModuleVariable(value, source=new_source)
+            install_guard(new_source.make_guard(GuardBuilder.TYPE_MATCH))
+        else:
+            new_source = self.source
+            if not self.tx.output.export or config.install_free_tensors:
+                new_source = UnspecializedNNModuleSource(self.source)
+            result = UnspecializedNNModuleVariable(value, source=new_source)
+            install_guard(new_source.make_guard(GuardBuilder.TYPE_MATCH))
+
+        self.tx.output.add_fqn_info_for_inlined_modules(value, self.source)
+
+        if not SideEffects.cls_supports_mutation_side_effects(type(value)):
+            # don't allow STORE_ATTR mutation with custom __setattr__
+            return result
+        return self.tx.output.side_effects.track_object_existing(value, result)
 
     def wrap_literal(self, value: object) -> VariableTracker:
         # NOTE: DynamicInt (subclass of int) and SymInt inputs never reach here
@@ -3659,60 +3670,9 @@ class SourcelessBuilder:
                 descriptor, SourcelessBuilder.create(tx, value.__self__)
             )
         elif isinstance(value, types.MethodType):
-            if isinstance(value.__self__, (type, abc.ABCMeta)):
-                # value is a classmethod, looked up again on its class by
-                # name. A non-function __func__ may have no __name__ (e.g. a
-                # functools.partial) or one naming another attribute (e.g.
-                # classmethod(len)); both reach the unsupported graph break.
-                func_name = getattr(value.__func__, "__name__", None)
-                if (
-                    func_name is not None
-                    and getattr(value.__self__, func_name, None) == value
-                ):
-                    cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
-                    try:
-                        # pyrefly: ignore[bad-argument-type]
-                        return cls_obj_vt.tp_getattro_impl(tx, func_name)
-                    except NotImplementedError:
-                        pass  # failthrough to unimplemented branch
-            else:
-                # Instance method - look up the VT for __self__ via side
-                # effects. Build a sourceless receiver only for allowlisted
-                # clone/class pairs whose clone reconstruction does not read
-                # or mutate it. inference_mode.clone is excluded because it
-                # requires a source for self.mode.
-                obj_vt = tx.output.side_effects.id_to_variable.get(id(value.__self__))
-                if obj_vt is None and isinstance(
-                    value.__self__, torch.utils._contextlib._DecoratorContextManager
-                ):
-                    if is_reconstructable_decorator_ctx_manager_clone(
-                        value.__func__, type(value.__self__)
-                    ) and (
-                        value.__func__
-                        is not torch.autograd.grad_mode.inference_mode.clone
-                    ):
-                        obj_vt = UserDefinedObjectVariable(value.__self__)
-                    else:
-                        unimplemented(
-                            gb_type="Sourceless _DecoratorContextManager method reconstruction unsupported",
-                            context=f"{type(value.__self__)}.{value.__func__.__name__}",
-                            explanation=(
-                                f"{type(value.__self__)} was reached without a "
-                                "source (e.g. via a closure cell) and "
-                                f"{value.__func__.__name__} cannot be "
-                                "reconstructed safely, so "
-                                "Dynamo cannot safely inline it without risking "
-                                "a mutation on an object it can't track."
-                            ),
-                            hints=[*graph_break_hints.SUPPORTABLE],
-                        )
-                if obj_vt is not None:
-                    return torch._dynamo.variables.UserMethodVariable(
-                        torch._dynamo.variables.UserFunctionVariable(
-                            value.__func__, source=None
-                        ),
-                        obj_vt,
-                    )
+            result = SourcelessBuilder._create_method(tx, value)
+            if result is not None:
+                return result
         elif isinstance(value, torch.fx.graph_module.GraphModule):
             return SourcelessGraphModuleVariable(value)
         elif isinstance(
@@ -3810,6 +3770,65 @@ class SourcelessBuilder:
             explanation=f"SourcelessBuilder.create does not know how to wrap {value_type}",
             hints=[*graph_break_hints.DYNAMO_BUG],
         )
+
+    @staticmethod
+    def _create_method(
+        tx: "InstructionTranslatorBase", value: types.MethodType
+    ) -> VariableTracker | None:
+        if isinstance(value.__self__, (type, abc.ABCMeta)):
+            # value is a classmethod, looked up again on its class by
+            # name. A non-function __func__ may have no __name__ (e.g. a
+            # functools.partial) or one naming another attribute (e.g.
+            # classmethod(len)); both reach the unsupported graph break.
+            func_name = getattr(value.__func__, "__name__", None)
+            if (
+                func_name is not None
+                and getattr(value.__self__, func_name, None) == value
+            ):
+                cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
+                try:
+                    # pyrefly: ignore[bad-argument-type]
+                    return cls_obj_vt.tp_getattro_impl(tx, func_name)
+                except NotImplementedError:
+                    pass  # failthrough to unimplemented branch
+        else:
+            # Instance method - look up the VT for __self__ via side
+            # effects. Build a sourceless receiver only for allowlisted
+            # clone/class pairs whose clone reconstruction does not read
+            # or mutate it. inference_mode.clone is excluded because it
+            # requires a source for self.mode.
+            obj_vt = tx.output.side_effects.id_to_variable.get(id(value.__self__))
+            if obj_vt is None and isinstance(
+                value.__self__, torch.utils._contextlib._DecoratorContextManager
+            ):
+                if is_reconstructable_decorator_ctx_manager_clone(
+                    value.__func__, type(value.__self__)
+                ) and (
+                    value.__func__ is not torch.autograd.grad_mode.inference_mode.clone
+                ):
+                    obj_vt = UserDefinedObjectVariable(value.__self__)
+                else:
+                    unimplemented(
+                        gb_type="Sourceless _DecoratorContextManager method reconstruction unsupported",
+                        context=f"{type(value.__self__)}.{value.__func__.__name__}",
+                        explanation=(
+                            f"{type(value.__self__)} was reached without a "
+                            "source (e.g. via a closure cell) and "
+                            f"{value.__func__.__name__} cannot be "
+                            "reconstructed safely, so "
+                            "Dynamo cannot safely inline it without risking "
+                            "a mutation on an object it can't track."
+                        ),
+                        hints=[*graph_break_hints.SUPPORTABLE],
+                    )
+            if obj_vt is not None:
+                return torch._dynamo.variables.UserMethodVariable(
+                    torch._dynamo.variables.UserFunctionVariable(
+                        value.__func__, source=None
+                    ),
+                    obj_vt,
+                )
+        return None
 
     @staticmethod
     def wrap_constant_literal(value: object) -> VariableTracker:
