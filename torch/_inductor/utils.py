@@ -2858,7 +2858,9 @@ def grouped_mm_needs_offsets_on_host(
         # mismatched pairs to the fallback, so stay conservative.
         return True
     major = torch.cuda.get_device_capability(device)[0]
-    # CUTLASS grouped GEMM: bf16 only, sm90/sm100 only (no group-count cap).
+    # CUTLASS grouped GEMM: bf16 only, sm90/sm100 only. ATen's GroupMM.cu has
+    # TORCH_CHECK(group_count < 1024), which raises in eager too, so no cap
+    # needs modeling here.
     if major in (9, 10) and dtype == torch.bfloat16:
         return False
     # cuBLASLt grouped GEMM: sm90-sm110, CUDA_VERSION >= 13030 (CUDA 13.3), and
@@ -5806,8 +5808,9 @@ def _grouped_mm_ops() -> tuple[torch._ops.OpOverload, ...]:
 def _extern_grouped_mm_needs_offsets_on_host(node: ExternKernel) -> bool:
     """Whether a lowered ATen `_grouped_mm` extern node will copy `offs` to host.
 
-    Checked post-lowering on extern/fallback kernels only, so template lowerings
-    (e.g. `triton_grouped_mm_template`) remain cudagraphable.
+    Checked post-lowering on extern/fallback kernels only, so Triton template
+    lowerings (e.g. `triton_grouped_mm_template`) remain cudagraphable. CuTeDSL
+    templates are not covered: they read device tensors on the host (#199909).
     """
     op_overload = node.op_overload
     if (
