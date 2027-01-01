@@ -13,6 +13,8 @@ import unittest
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     TestCase,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
@@ -392,6 +394,16 @@ class TensorLike:
         # In this case _torch_function_ should override TensorLike objects
         return HANDLED_FUNCTIONS_TENSOR_LIKE[func](*args, **kwargs)
 
+class DisabledList(list):
+    __torch_function__ = torch._C._disabled_torch_function_impl
+
+
+class DisabledTuple(tuple):
+    __slots__ = ()
+    __torch_function__ = torch._C._disabled_torch_function_impl
+
+
+@instantiate_parametrized_tests
 class TestTorchFunctionOverride(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -628,6 +640,71 @@ class TestTorchFunctionOverride(TestCase):
                 return NotImplemented
 
         self.assertEqual(NothingImplemented() ** RPowOnly(), -1)
+
+    @parametrize(
+        "op",
+        [torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid],
+        name_fn=lambda op: op.__name__,
+    )
+    @parametrize(
+        "sequence", [list, tuple, DisabledList, DisabledTuple], name_fn=lambda seq: seq.__name__
+    )
+    @parametrize("custom_iterator", [False, True])
+    def test_torch_function_in_tensor_sequence(self, op, sequence, custom_iterator):
+        class Subclass(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return func, args, kwargs
+
+        if custom_iterator:
+            class CustomSequence(sequence):
+                def __iter__(self):
+                    raise AssertionError("The tensor sequence should not be iterated")
+
+            sequence = CustomSequence
+
+        tensors = sequence([torch.ones(2), Subclass([1, 2])])
+        kwargs = {"indexing": "xy"} if op is torch.meshgrid else {}
+        func, args, received_kwargs = op(tensors, **kwargs)
+        self.assertIs(func, op)
+        self.assertEqual(len(args), 1)
+        self.assertIs(args[0], tensors)
+        self.assertEqual(received_kwargs, kwargs)
+
+    @parametrize(
+        "op",
+        [torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid],
+        name_fn=lambda op: op.__name__,
+    )
+    def test_no_tensor_args_with_mode(self, op):
+        class Mode(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return func, args
+
+        with Mode():
+            func, args = op()
+        self.assertIs(func, op)
+        self.assertEqual(args, ())
+
+    @parametrize("sequence", [list, DisabledList, DisabledTuple], name_fn=lambda seq: seq.__name__)
+    def test_meshgrid_sequence_with_mode(self, sequence):
+        class Mode(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                seen_types.append(types)
+                return NotImplemented
+
+        class Subclass(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return func, kwargs
+
+        seen_types = []
+        tensors = sequence([torch.ones(2), Subclass([1, 2])])
+        with Mode():
+            func, kwargs = torch.meshgrid(tensors)
+        self.assertEqual(seen_types, [(Subclass, torch.Tensor)])
+        self.assertIs(func, torch.meshgrid)
+        self.assertEqual(kwargs, {"indexing": None})
 
     def test_torch_function_in_lists(self):
         """Test that __torch_function__ is called for objects inside lists"""
@@ -919,6 +996,66 @@ class TestTorchFunctionOverride(TestCase):
             expected = torch.sum(torch.abs(inp - tgt) * w) / torch.sum(w)
         self.assertEqual(out, expected)
 
+    def test_fastcall_varargs_and_kwargs_torch_function(self):
+        recorded = []
+
+        class Sub(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                recorded.append((func.__name__, args, dict(kwargs or {})))
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        a = torch.arange(6, dtype=torch.float32)
+        b = torch.ones(6, dtype=torch.float32)
+        s = a.as_subclass(Sub)
+        r_view = s.view(2, 3)
+        r_add = torch.add(s, b, alpha=2)
+        r_eq = s == b
+        seen = list(recorded)
+        self.assertEqual(r_view.shape, (2, 3))
+        self.assertEqual(r_add.as_subclass(torch.Tensor), a + 2 * b)
+        self.assertEqual(r_eq.shape, (6,))
+        self.assertEqual([r[0] for r in seen], ["view", "add", "__eq__"])
+        self.assertEqual(seen[0][1][1:], (2, 3))
+        self.assertEqual(seen[1][2], {"alpha": 2})
+        self.assertIs(seen[2][1][0], s)
+        self.assertIs(seen[2][1][1], b)
+
+    @skipIfTorchDynamo("tests exact eager __torch_function__ call counts")
+    def test_fast_path_parameter_subclass(self):
+        p = torch.nn.Parameter(torch.ones(3))
+        self.assertEqual(torch.add(p, p), torch.full((3,), 2.0))
+        seen = []
+
+        class ParamSub(torch.nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen.append(func.__name__)
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        ps = ParamSub(torch.ones(3))
+        self.assertEqual(torch.add(ps, ps), torch.full((3,), 2.0))
+        self.assertEqual(ps.add(p), torch.full((3,), 2.0))
+        self.assertEqual(seen, ["add", "add"])
+
+    @skipIfTorchDynamo("tests exact eager __torch_function__ dispatch on scalar fast paths")
+    def test_scalar_fast_path_torch_function_fallback(self):
+        seen = []
+
+        class TFSub(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen.append(func.__name__)
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        # First arg unpacks exact scalar, second fails exact Tensor -> fallback to __torch_function__.
+        s = torch.ones(3).as_subclass(TFSub)
+        self.assertEqual(torch.add(1, s).as_subclass(torch.Tensor), torch.full((3,), 2.0))
+        self.assertEqual((s == 1).shape, (3,))
+        self.assertEqual(seen, ["add", "__eq__"])
 
 def generate_tensor_like_override_tests(cls):
     from torch.testing._internal.generated.annotated_fn_args import annotated_args
@@ -2002,6 +2139,7 @@ class TestTorchFunctionMode(TestCase):
 
 
 
+@instantiate_parametrized_tests
 class TestTorchFunctionRedispatch(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -2022,6 +2160,72 @@ class TestTorchFunctionRedispatch(TestCase):
     @staticmethod
     def _filter_log(call_log, allowed_qualnames):
         return [e for e in call_log if e[0] in allowed_qualnames]
+
+    @parametrize(
+        "op",
+        [torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid],
+        name_fn=lambda op: op.__name__,
+    )
+    @parametrize("form", ["single", "variadic", "list", "tuple"])
+    @torch.compiler.disable(reason="Dynamo tracing changes the override call log")
+    def test_redispatch_with_tensor_sequence(self, op, form):
+        def args(x):
+            if form == "single":
+                return (x,)
+            if form == "variadic":
+                return (x, x)
+            if form == "list":
+                return ([x],)
+            return ((x,),)
+
+        tensor = torch.tensor(1.0)
+        calls = []
+        wrapped = RedispatchTensor(tensor, call_log=calls)
+        kwargs = {"indexing": "xy"} if op is torch.meshgrid else {}
+        result = op(*args(wrapped), **kwargs)
+        self.assertEqual(calls, [(op.__qualname__, (RedispatchTensor,))])
+        with torch._C.DisableTorchFunction():
+            self.assertEqual(result, op(*args(tensor), **kwargs))
+
+    @skipIfTorchDynamo("tests exact eager __torch_function__ redispatch and skip_next TLS")
+    def test_fast_path_redispatch_consumes_skip_next(self):
+        mode_seen = []
+
+        class Mode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                mode_seen.append(func.__name__)
+                return func(*args, **(kwargs or {}))
+
+        a, b = torch.arange(3, dtype=torch.float32), torch.ones(3, dtype=torch.float32)
+        # Outside Mode: directly exercises can_use_fast_path's !peek_skip_next() guard.
+        self.assertEqual(torch.overrides.redispatch_function(torch.add, (), (a, b), {}), a + b)
+        with Mode():
+            r1 = torch.add(a, b)
+            r2 = torch.overrides.redispatch_function(torch.add, (), (a, b), {})
+        self.assertEqual((r1, r2), (a + b, a + b))
+        self.assertEqual(mode_seen, ["add"])
+
+    @skipIfTorchDynamo("tests exact eager __torch_function__ redispatch on scalar fast paths")
+    def test_scalar_fast_path_redispatch_consumes_skip_next(self):
+        mode_seen = []
+
+        class Mode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                mode_seen.append(func.__name__)
+                return func(*args, **(kwargs or {}))
+
+        a = torch.tensor([1.0, 2.0])
+        # Verify redispatch_function does not leak skip_next before Mode runs,
+        # and that Mode intercepts +, ==, > (catching a missing guard on __eq__).
+        self.assertEqual(
+            torch.overrides.redispatch_function(torch.Tensor.__eq__, (), (a, 1), {}),
+            torch.tensor([True, False]),
+        )
+        with Mode():
+            _ = a + 1
+            _ = a == 1
+            _ = a > 1
+        self.assertEqual(mode_seen, ["add", "__eq__", "gt"])
 
     def test_simple(self):
         call_log = []

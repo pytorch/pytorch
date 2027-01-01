@@ -27,8 +27,8 @@ C10_METAL_CONSTEXPR uint32_t scaled_mm_nvfp4_block = 16;
 // K values each lane of the block-scaled few rows kernel decodes per step: one
 // MXFP8 block (32 bytes) or two NVFP4 blocks (16 bytes).
 C10_METAL_CONSTEXPR uint32_t scaled_mm_blockwise_chunk = 32;
-// Output tile of the block-scaled MPP kernel, and the K values of each row of A
-// and column of B it decodes per K step
+// Output tile of the block-scaled and K-contiguous fp8 MPP kernels, and the K
+// values of each row of A and column of B they decode per K step
 C10_METAL_CONSTEXPR uint32_t scaled_mm_blockwise_tile = 64;
 C10_METAL_CONSTEXPR uint32_t scaled_mm_blockwise_step = 64;
 
