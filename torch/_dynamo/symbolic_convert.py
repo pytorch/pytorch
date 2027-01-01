@@ -906,6 +906,111 @@ def _record_graph_break_ops(package: Any, popped: list[VariableTracker]) -> None
                 log.debug("precompile: dropped a graph-break op", exc_info=True)
 
 
+def _graph_break_under_generic_context_managers(
+    self: InstructionTranslatorBase, excp: Unsupported | UserError
+) -> NoReturn:
+    # We don't support graph break under GenericContextWrappingVariable,
+    # If there is, we roll back to the checkpoint and fall back.
+    if isinstance(excp, Unsupported):
+        excp.remove_from_stats()
+    preserve_skip_frame = excp.skip_frame and excp.preserve_skip_frame_after_inline
+    unimplemented(
+        gb_type="Graph break under GenericContextWrappingVariable",
+        context=f"Active generic context managers: {self.active_generic_context_managers}",
+        explanation="Attempted to graph break in an active context manager(s) that doesn't support graph breaking.",
+        hints=[
+            "Move the offending context manager(s) to outside the compiled region.",
+            *graph_break_hints.CAUSED_BY_EARLIER_GRAPH_BREAK,
+        ],
+        from_exc=excp,
+        skip_frame=preserve_skip_frame,
+        preserve_skip_frame_after_inline=preserve_skip_frame,
+        # Only a preserved whole-frame skip may remain
+        # invocation-scoped; replacement graph breaks are cached.
+        apply_to_code=(excp.apply_to_code if preserve_skip_frame else True),
+    )
+
+
+def _compile_partial_graph_and_resume(
+    self: InstructionTranslatorBase,
+    inst: Instruction,
+    reason: GraphCompileReason,
+    push: bool,
+) -> None:
+    """
+    Compile the graph up to the unsupported instruction `inst`, run `inst` itself in
+    the output code, then call the resume function(s) for the rest of the frame(s).
+    """
+    if sys.version_info < (3, 12) and inst.opname == "CALL":
+        # stack effect for PRECALL + CALL is split between the two instructions
+        stack_effect = dis.stack_effect(
+            dis.opmap["PRECALL"], inst.arg
+        ) + dis.stack_effect(dis.opmap["CALL"], inst.arg)
+    else:
+        stack_effect = dis.stack_effect(inst.opcode, inst.arg)
+
+    # When warnings.warn is called from an inlined frame, replace
+    # it on the symbolic stack before compile_subgraph so the codegen
+    # naturally reconstructs the wrapper via LOAD_GLOBAL.
+    if self.parent is not None:
+        self._maybe_replace_warnings_warn_on_stack(inst)
+
+    log.debug("%s triggered compile", inst.opname)
+    all_stack_locals_metadata = self.output.compile_subgraph(
+        self, reason=reason, stack_pops=int(push) - stack_effect
+    )
+    cg = PyCodegen(self.output.root_tx)
+    cleanup: list[Instruction] = []
+    _reconstruct_block_stack(self, cg, cleanup)
+    self.output.add_output_instructions(cg.get_instructions())
+    del cg
+
+    # For inlined frames, use the root frame's current instruction
+    # positions so the output code maps to the correct source line.
+    # The output code is always for the root function, so line numbers
+    # from inlined child frames would be wrong.
+    positions_inst = (
+        self.output.root_tx.current_instruction if self.parent is not None else inst
+    )
+
+    if inst.opname == "CALL":
+        kw_names = (
+            self.kw_names.as_python_constant() if self.kw_names is not None else ()
+        )
+        if len(kw_names) > 0:
+            # KW_NAMES no longer used in 3.13
+            if not (sys.version_info < (3, 13)):
+                raise AssertionError("expected sys.version_info < (3, 13) to be true")
+            self.output.add_output_instructions(
+                [create_instruction("KW_NAMES", argval=kw_names)]
+            )
+        if inst.arg is None:
+            raise AssertionError("expected inst.arg is not None to be true")
+        call_insts = create_call_function(inst.arg, False)
+        call_insts[-1].copy_positions(positions_inst)
+        self.output.add_output_instructions(call_insts)
+    else:
+        # copy instruction, but without exception table data
+        if inst.target is not None:
+            raise AssertionError("expected inst.target is None to be true")
+        inst_copy = copy.copy(inst)
+        inst_copy.exn_tab_entry = None
+        inst_copy.copy_positions(positions_inst)
+        self.output.add_output_instructions([inst_copy])
+
+    self.output.add_output_instructions(cleanup)
+
+    self.popn(int(push) - stack_effect)
+    if push:
+        self.push(UnknownVariable())
+    self.output.add_output_instructions(
+        self.create_call_resume_at(
+            self.next_instruction,
+            all_stack_locals_metadata,
+        )
+    )
+
+
 # NOTE: for the purposes of nested graph breaks, break_graph_if_unsupported only works on instructions
 # with 0 or 1 outputs. If you wish to support bytecodes with 2+ outputs, either rewrite the instruction
 # into a sequence of simpler instructions, or file an issue for consultation.
@@ -932,7 +1037,9 @@ def break_graph_if_unsupported(
                     raise AssertionError(
                         "expected speculation.reason is not None to be true"
                     )
-                return handle_graph_break(self, inst, speculation.reason)
+                return _compile_partial_graph_and_resume(
+                    self, inst, speculation.reason, push
+                )
             records = _records_graph_break_ops(self)
             stack: list[VariableTracker] = self.stack[:] if records else []
             try:
@@ -948,31 +1055,7 @@ def break_graph_if_unsupported(
                     # raise original graph break if fullgraph/error_on_graph_break=True
                     if self.one_graph or self.error_on_graph_break:
                         raise
-
-                    # We don't support graph break under GenericContextWrappingVariable,
-                    # If there is, we roll back to the checkpoint and fall back.
-                    if isinstance(excp, Unsupported):
-                        excp.remove_from_stats()
-                    preserve_skip_frame = (
-                        excp.skip_frame and excp.preserve_skip_frame_after_inline
-                    )
-                    unimplemented(
-                        gb_type="Graph break under GenericContextWrappingVariable",
-                        context=f"Active generic context managers: {self.active_generic_context_managers}",
-                        explanation="Attempted to graph break in an active context manager(s) that doesn't support graph breaking.",
-                        hints=[
-                            "Move the offending context manager(s) to outside the compiled region.",
-                            *graph_break_hints.CAUSED_BY_EARLIER_GRAPH_BREAK,
-                        ],
-                        from_exc=excp,
-                        skip_frame=preserve_skip_frame,
-                        preserve_skip_frame_after_inline=preserve_skip_frame,
-                        # Only a preserved whole-frame skip may remain
-                        # invocation-scoped; replacement graph breaks are cached.
-                        apply_to_code=(
-                            excp.apply_to_code if preserve_skip_frame else True
-                        ),
-                    )
+                    _graph_break_under_generic_context_managers(self, excp)
 
                 if excp.skip_frame:
                     raise
@@ -1004,86 +1087,6 @@ def break_graph_if_unsupported(
             finally:
                 self.current_instruction_push = prev_push
             speculation.fail_and_restart_analysis(self)
-
-        def handle_graph_break(
-            self: InstructionTranslatorBase,
-            inst: Instruction,
-            reason: GraphCompileReason,
-        ) -> None:
-            if sys.version_info < (3, 12) and inst.opname == "CALL":
-                # stack effect for PRECALL + CALL is split between the two instructions
-                stack_effect = dis.stack_effect(
-                    dis.opmap["PRECALL"], inst.arg
-                ) + dis.stack_effect(dis.opmap["CALL"], inst.arg)
-            else:
-                stack_effect = dis.stack_effect(inst.opcode, inst.arg)
-
-            # When warnings.warn is called from an inlined frame, replace
-            # it on the symbolic stack before compile_subgraph so the codegen
-            # naturally reconstructs the wrapper via LOAD_GLOBAL.
-            if self.parent is not None:
-                self._maybe_replace_warnings_warn_on_stack(inst)
-
-            log.debug("%s triggered compile", inst.opname)
-            all_stack_locals_metadata = self.output.compile_subgraph(
-                self, reason=reason, stack_pops=int(push) - stack_effect
-            )
-            cg = PyCodegen(self.output.root_tx)
-            cleanup: list[Instruction] = []
-            _reconstruct_block_stack(self, cg, cleanup)
-            self.output.add_output_instructions(cg.get_instructions())
-            del cg
-
-            # For inlined frames, use the root frame's current instruction
-            # positions so the output code maps to the correct source line.
-            # The output code is always for the root function, so line numbers
-            # from inlined child frames would be wrong.
-            positions_inst = (
-                self.output.root_tx.current_instruction
-                if self.parent is not None
-                else inst
-            )
-
-            if inst.opname == "CALL":
-                kw_names = (
-                    self.kw_names.as_python_constant()
-                    if self.kw_names is not None
-                    else ()
-                )
-                if len(kw_names) > 0:
-                    # KW_NAMES no longer used in 3.13
-                    if not (sys.version_info < (3, 13)):
-                        raise AssertionError(
-                            "expected sys.version_info < (3, 13) to be true"
-                        )
-                    self.output.add_output_instructions(
-                        [create_instruction("KW_NAMES", argval=kw_names)]
-                    )
-                if inst.arg is None:
-                    raise AssertionError("expected inst.arg is not None to be true")
-                call_insts = create_call_function(inst.arg, False)
-                call_insts[-1].copy_positions(positions_inst)
-                self.output.add_output_instructions(call_insts)
-            else:
-                # copy instruction, but without exception table data
-                if inst.target is not None:
-                    raise AssertionError("expected inst.target is None to be true")
-                inst_copy = copy.copy(inst)
-                inst_copy.exn_tab_entry = None
-                inst_copy.copy_positions(positions_inst)
-                self.output.add_output_instructions([inst_copy])
-
-            self.output.add_output_instructions(cleanup)
-
-            self.popn(int(push) - stack_effect)
-            if push:
-                self.push(UnknownVariable())
-            self.output.add_output_instructions(
-                self.create_call_resume_at(
-                    self.next_instruction,
-                    all_stack_locals_metadata,
-                )
-            )
 
         return wrapper
 
