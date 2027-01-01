@@ -187,7 +187,6 @@ static void sort_radix(const Tensor& input,
   MPSStream* mpsStream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
     @autoreleasepool {
-      auto enc = mpsStream->commandEncoder();
       auto count_pso = use_fused_count_scan ? nil : lib.getPipelineStateForFunc(count_kernel);
       auto count_scan_pso = use_fused_count_scan ? lib.getPipelineStateForFunc(count_scan_kernel) : nil;
       MTLComputePipelineState_t scan_pso = nil;
@@ -212,6 +211,7 @@ static void sort_radix(const Tensor& input,
         const auto dims = c10::metal::vec3<int32_t>{sort_size, n_blocks, shift};
         const auto flags = std::array<uint8_t, 2>{static_cast<uint8_t>(descending), static_cast<uint8_t>(first_pass)};
 
+        auto enc = mpsStream->commandEncoder();
         if (use_fused_count_scan) {
           getMPSProfiler().beginProfileKernel(count_scan_pso, count_scan_kernel, {k_in}, mpsStream);
           [enc setComputePipelineState:count_scan_pso];
@@ -228,6 +228,7 @@ static void sort_radix(const Tensor& input,
 
           if (!use_fused_scan) {
             getMPSProfiler().beginProfileKernel(scan_pso, "radix_scan", {histograms}, mpsStream);
+            enc = mpsStream->commandEncoder();
             [enc setComputePipelineState:scan_pso];
             mtl_setArgs(enc, histograms, n_entries);
             [enc dispatchThreadgroups:MTLSizeMake(1, n_rows, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
@@ -238,6 +239,7 @@ static void sort_radix(const Tensor& input,
         auto pso = use_direct ? scatter_final_pso : scatter_pso;
         const auto& kernel_name = use_direct ? scatter_final_kernel : scatter_kernel;
         getMPSProfiler().beginProfileKernel(pso, kernel_name, {k_in}, mpsStream);
+        enc = mpsStream->commandEncoder();
         [enc setComputePipelineState:pso];
         if (use_direct && sel_mode) {
           mtl_setArgs(
@@ -409,6 +411,7 @@ static void sort_multi_block(const Tensor& input,
           // keyed merges sort keys ascending (direction already baked into the key).
           const bool stage_desc = (keyed && !is_last) ? false : descending;
           getMPSProfiler().beginProfileKernel(pso, is_last ? final_fn : merge_fn, {v_in}, mpsStream);
+          enc = mpsStream->commandEncoder();
           [enc setComputePipelineState:pso];
           const auto dims = c10::metal::vec3<int32_t>{sort_size, merge_tiles, n_blocks};
           if (is_last && sel_mode) {

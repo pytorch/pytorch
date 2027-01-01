@@ -74,6 +74,7 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, requires_triton
 from torch.testing._internal.triton_utils import requires_gpu_and_triton
 from torch.testing._internal.two_tensor import TwoTensor
+from torch.utils._triton import get_triton_version
 from torch.utils.checkpoint import (
     checkpoint,
     CheckpointPolicy,
@@ -1738,6 +1739,37 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 3)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_custom_op_effect_change_misses(self):
+        from torch._library.effects import EffectType
+
+        with torch.library._scoped_library(
+            "mylib_effect_change_aot", "FRAGMENT"
+        ) as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            lib.impl("f", lambda x: x.clone(), "CompositeExplicitAutograd")
+            lib._register_fake("f", lambda x: torch.empty_like(x))
+            op = torch.ops.mylib_effect_change_aot.f.default
+
+            def fn(x):
+                return op(x * 2) + 1
+
+            x = torch.randn(8)
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+            self._clear_dynamo_and_codecache()
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+            self._clear_dynamo_and_codecache()
+            lib._register_effectful_op("mylib_effect_change_aot::f", EffectType.ORDERED)
+            self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
@@ -4710,6 +4742,27 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             BypassAOTAutogradCache, lambda: self.gen_cache_key(fn, config)
         )
 
+    @requires_triton()
+    @parametrize(
+        "version,bypass", [("3.1.0", True), ("3.2.0", False), ("3.10.0", False)]
+    )
+    def test_triton_version_check(self, version, bypass):
+        # As strings, "3.10.0" < "3.2.0".
+        def fn(x):
+            return x.sin()
+
+        config = self.default_config()
+        get_triton_version.cache_clear()
+        self.addCleanup(get_triton_version.cache_clear)
+        with patch.object(triton, "__version__", version):
+            if bypass:
+                with self.assertRaisesRegex(
+                    BypassAOTAutogradCache, "requires triton 3.2.0"
+                ):
+                    self.gen_cache_key(fn, config)
+            else:
+                self.gen_cache_key(fn, config)
+
     def test_private_namespace(self):
         # TODO: anyone who monkeypatches a **public** function into torch namespace with @allow_in_graph
         # could still break our sanity check and cache something bad. But that's an edge case we'll take the risk on.
@@ -4890,9 +4943,9 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
     def test_refs_tensor_in_graph_is_cacheable(self):
         # torch.tensor(data) with a data-dependent scalar in `data` traces a raw
         # torch._refs.tensor node instead of decomposing (see
-        # torch/_dynamo/variables/torch.py). Its behavior is fully determined by
-        # its args (the data list, whose scalars are graph nodes/constants), so
-        # it must be cacheable. See #191106.
+        # torch/_dynamo/variables/_torch_handlers_tensors.py). Its behavior is
+        # fully determined by its args (the data list, whose scalars are graph
+        # nodes/constants), so it must be cacheable. See #191106.
         def fn(x):
             return torch.tensor([x.sum().item(), 2.0, 3.0])
 
@@ -5725,6 +5778,92 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         # Same tensor should produce the same hash
         hash_val2 = pickler.get_hash(t)
         self.assertEqual(hash_val, hash_val2)
+
+    def test_current_accelerator_device_index_in_cache_key(self):
+        aot_config = self.default_config()
+
+        with FakeTensorMode():
+            fake_cpu = torch.empty(4, device="cpu")
+            fake_cuda = torch.empty(4, device="cuda:0")
+
+        def make_input_and_arange_gm(input_val):
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["example_value"] = input_val
+            add = graph.call_function(torch.add, (x, 1))
+            add.meta["example_value"] = input_val
+            arange = graph.call_function(
+                torch.arange, (4,), {"device": torch.device("cuda")}
+            )
+            arange.meta["example_value"] = fake_cuda
+            graph.output((add, arange))
+            return torch.fx.GraphModule({}, graph)
+
+        def keys_for_devices(gm, example_inputs, *, compile_on_one_rank=False):
+            ctx = TracingContext(FakeTensorMode(shape_env=ShapeEnv()))
+            with (
+                torch._guards.tracing(ctx),
+                torch.compiler.config.patch(compile_on_one_rank=compile_on_one_rank),
+                patch.object(
+                    torch.accelerator,
+                    "current_accelerator",
+                    return_value=torch.device("cuda"),
+                ),
+                patch.object(torch.accelerator, "is_available", return_value=True),
+                patch(
+                    "torch._inductor.codecache.is_accelerator_initialized",
+                    return_value=True,
+                ),
+                patch.object(
+                    torch.accelerator, "current_device_index", return_value=0
+                ) as get_device_index,
+            ):
+                with sanitize_gm_for_cache(gm):
+                    key0, _ = autograd_cache_key(gm, example_inputs, aot_config, None)
+                get_device_index.return_value = 1
+                with sanitize_gm_for_cache(gm):
+                    key1, _ = autograd_cache_key(gm, example_inputs, aot_config, None)
+                return key0, key1, get_device_index.call_count
+
+        with self.subTest("cpu_input_to_cuda"):
+            gm = torch.fx.symbolic_trace(lambda x: (x.to("cuda") + 1,))
+            for node in gm.graph.nodes:
+                if node.op == "placeholder":
+                    node.meta["example_value"] = fake_cpu
+                elif node.op in ("call_method", "call_function"):
+                    node.meta["example_value"] = fake_cuda
+            key0, key1, _ = keys_for_devices(gm, [fake_cpu])
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("cpu_input_cuda_factory"):
+            key0, key1, _ = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu), [fake_cpu]
+            )
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("gpu_input_unqualified_factory"):
+            key0, key1, _ = keys_for_devices(
+                make_input_and_arange_gm(fake_cuda), [fake_cuda]
+            )
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("pure_cpu_graph_shares_cache_and_skips_device_query"):
+            gm = torch.fx.symbolic_trace(lambda x: (x.sin(),))
+            for node in gm.graph.nodes:
+                if node.op in ("placeholder", "call_method"):
+                    node.meta["example_value"] = fake_cpu
+            key0, key1, calls = keys_for_devices(gm, [fake_cpu])
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
+
+        with self.subTest("compile_on_one_rank_omits_current_device_index"):
+            key0, key1, calls = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu),
+                [fake_cpu],
+                compile_on_one_rank=True,
+            )
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
 
 
 def _subprocess_gen_dtensor_cache_key(queue):

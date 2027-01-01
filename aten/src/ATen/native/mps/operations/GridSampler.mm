@@ -332,6 +332,7 @@ std::tuple<Tensor, Tensor> grid_sampler_2d_backward_mps(const Tensor& grad_outpu
         auto grid_pso = lib.getPipelineStateForFunc(grid_name);
         getMPSProfiler().beginProfileKernel(
             grid_pso, "grid_sampler_2d_backward_grid", {grad_output, input, grid}, mpsStream);
+        computeEncoder = mpsStream->commandEncoder();
         [computeEncoder setComputePipelineState:grid_pso];
         set_args(computeEncoder, i32, grad_grid, grad_output, input, grid);
         mtl_dispatch1DJob(computeEncoder, grid_pso, num_threads);

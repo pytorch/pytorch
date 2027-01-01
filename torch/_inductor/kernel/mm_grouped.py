@@ -1,15 +1,13 @@
 # mypy: allow-untyped-defs
 import logging
-from dataclasses import asdict, dataclass
-from typing import Any, cast
+from dataclasses import asdict
+from typing import Any, cast, TYPE_CHECKING
 
 import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
 from torch._inductor.codegen.flydsl.flydsl_template import FlyDSLTemplate
 from torch._inductor.codegen.gluon.gluon_template import GluonTemplate
-from torch._inductor.heuristics.template.cutedsl import get_groupgemm_configs
-from torch._inductor.runtime.triton_compat import tl
 from torch._inductor.virtualized import V
 from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
@@ -17,6 +15,7 @@ from torch.utils._triton import has_triton
 from .. import config as inductor_config
 from ..codegen.wrapper import PythonWrapperCodegen
 from ..ir import ChoiceCaller, FlexibleLayout, is_unaligned, Layout, TensorBox
+from ..kernel_inputs import GroupedMMKernelInputs
 from ..lowering import fallback_handler, register_lowering
 from ..select_algorithm import (
     autotune_select_algorithm,
@@ -25,16 +24,10 @@ from ..select_algorithm import (
     TritonTemplate,
 )
 from ..utils import (
-    _descriptor_shape_fits_in_int32,
     _descriptor_shapes_fit_in_int32,
-    _tma_descriptor_max_offset_fits_in_int32,
-    can_use_tma,
     flydsl_device_properties,
     flydsl_xcc_count,
-    get_gpu_shared_memory,
-    get_num_sms,
     GPU_ALIGN_BYTES,
-    has_free_symbols,
     is_bf16x9_matmul,
     use_aten_gemm_kernels,
     use_blackwell_cutedsl_grouped_mm,
@@ -52,135 +45,12 @@ from .mm_common import (
 )
 
 
+if TYPE_CHECKING:
+    from ..codegen.common import KernelTemplate
+
+
 log = logging.getLogger(__name__)
 aten = torch.ops.aten
-
-
-@dataclass
-class Config:
-    kwargs: dict[str, int]
-    num_stages: int
-    num_warps: int
-    num_ctas: int = 1
-
-
-_NV_CONFIGS = [
-    Config(
-        {
-            "BLOCK_M": block_size_m,
-            "BLOCK_N": block_size_n,
-            "BLOCK_K": block_size_k,
-        },
-        num_stages=num_stages,
-        num_warps=num_warps,
-    )
-    for block_size_m in [16, 32, 64, 128]
-    for block_size_n in [64, 128, 256]
-    for block_size_k in [64, 128, 256]
-    for num_stages in [3, 4]
-    for num_warps in [4, 8]
-]
-
-
-def grouped_mm_configs():
-    return _NV_CONFIGS
-
-
-def early_config_prune(g, m, dtsize, configs, named_args):
-    pruned_configs = []
-    for config in configs:
-        kw = config.kwargs
-        BLOCK_M, BLOCK_N, BLOCK_K, num_stages = (
-            kw["BLOCK_M"],
-            kw["BLOCK_N"],
-            kw["BLOCK_K"],
-            config.num_stages,
-        )
-
-        # 1. Prune NV configs depending on g and m.
-        if not has_free_symbols((g, m)):
-            a_is_2d, b_is_2d = named_args["A_IS_2D"], named_args["B_IS_2D"]
-            m_avg = m // g if a_is_2d and not b_is_2d else m
-            if m_avg <= 16:
-                if BLOCK_M > 32:
-                    continue
-            elif m_avg <= 32:
-                if BLOCK_M > 64:
-                    continue
-            elif m_avg <= 64:
-                if BLOCK_M <= 16:
-                    continue
-            else:
-                if BLOCK_M <= 32:
-                    continue
-
-        # 2. make sure we have enough smem
-        max_shared_memory = get_gpu_shared_memory()
-
-        required_shared_memory = (BLOCK_M + BLOCK_N) * BLOCK_K * num_stages * dtsize
-        if required_shared_memory > max_shared_memory:
-            continue
-
-        pruned_configs.append(config)
-
-    return pruned_configs
-
-
-def gluon_grouped_mm_configs(dtype_AB, g, m, n, k, a_is_2d, b_is_2d):
-    from torch._inductor.heuristics.template.gluon import (
-        get_epilogue_subtile,
-        get_grouped_mm_configs,
-        prune_grouped_mm_configs,
-    )
-
-    gluon_configs = get_grouped_mm_configs(
-        dtype_AB=dtype_AB,
-        k_is_varying=a_is_2d and b_is_2d,
-    )
-    if not has_free_symbols((g, m, n, k)):
-        gluon_configs = prune_grouped_mm_configs(
-            gluon_configs,
-            int(g),
-            int(m),
-            int(n),
-            int(k),
-            a_is_2d,
-            b_is_2d,
-            get_num_sms(),
-        )
-
-    configs = []
-    for gluon_config in gluon_configs:
-        num_ctas = 2 if gluon_config.USE_TWO_CTA else 1
-        epilogue_n, epilogue_stages = get_epilogue_subtile(
-            gluon_config.BLOCK_M,
-            gluon_config.BLOCK_N,
-            gluon_config.USE_TMA_STORE,
-            gluon_config.USE_TWO_CTA,
-        )
-        configs.append(
-            Config(
-                kwargs={
-                    "BLOCK_M": gluon_config.BLOCK_M,
-                    "BLOCK_N": gluon_config.BLOCK_N,
-                    "BLOCK_K": gluon_config.BLOCK_K,
-                    "NUM_LOAD_BUFFERS": gluon_config.NUM_LOAD_BUFFERS,
-                    "NUM_ACC_BUFFERS": gluon_config.NUM_ACC_BUFFERS,
-                    "NUM_STORE_WARPS": gluon_config.NUM_STORE_WARPS,
-                    "GROUP_SIZE_N": gluon_config.GROUP_SIZE_N,
-                    "USE_TMA_STORE": gluon_config.USE_TMA_STORE,
-                    "USE_TWO_CTA": gluon_config.USE_TWO_CTA,
-                    "EPILOGUE_N": epilogue_n,
-                    "EPILOGUE_STAGES": epilogue_stages,
-                    "NUM_PROGRAMS": get_num_sms() // num_ctas,
-                },
-                num_stages=1,  # Dummy value; NUM_LOAD_BUFFERS/NUM_ACC_BUFFERS drive pipelining instead.
-                num_warps=gluon_config.NUM_STORE_WARPS,
-                num_ctas=num_ctas,
-            ),
-        )
-
-    return configs
 
 
 gluon_grouped_mm_template = GluonTemplate(
@@ -696,8 +566,6 @@ def _tuned_grouped_mm_common(
             g = V.graph.sizevars.check_equals_and_simplify(g1, g2)
             k = V.graph.sizevars.check_equals(k1, k2)
             a_is_2d, b_is_2d = False, False
-    a_is_k_major = mat_a.get_stride()[-1] == 1
-    b_is_k_major = mat_b.get_stride()[-2] == 1
 
     scaled = scale_a is not None
 
@@ -710,6 +578,7 @@ def _tuned_grouped_mm_common(
         and can_use_gluon_kernel(mat_a, mat_b, offs, bias, scale_result)
     )
 
+    templates: list[KernelTemplate | ExternKernelChoice] = []
     if (
         is_nonzero
         and use_triton_template(layout)
@@ -717,48 +586,22 @@ def _tuned_grouped_mm_common(
         and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
         and (not scaled or has_scaled_grouped_mm_triton_support(mat_a, mat_b))
     ):
-        triton_has_make_tensor_descriptor = hasattr(tl, "make_tensor_descriptor")
-        triton_has_experimental_make_tensor_descriptor = hasattr(
-            tl, "_experimental_make_tensor_descriptor"
+        templates.append(kernel_template)
+    if use_gluon:
+        templates.append(gluon_grouped_mm_template)
+    if templates:
+        kernel_inputs = GroupedMMKernelInputs(
+            input_nodes, layout, g, scalars=dict(use_fast_accum=use_fast_accum)
         )
-        use_tma_load = (
-            (
-                triton_has_make_tensor_descriptor
-                or triton_has_experimental_make_tensor_descriptor
-            )
-            and _descriptor_shape_fits_in_int32(mat_a.get_size(), add_guards=True)
-            and _descriptor_shape_fits_in_int32(mat_b.get_size(), add_guards=True)
-            and _tma_descriptor_max_offset_fits_in_int32(mat_a, add_guards=True)
-            and _tma_descriptor_max_offset_fits_in_int32(mat_b, add_guards=True)
+        choices.extend(
+            V.choices.get_template_configs(kernel_inputs, templates, algorithm_name)
         )
-        kwargs = {
-            "SCALED": scaled,
-            "A_IS_2D": a_is_2d,
-            "B_IS_2D": b_is_2d,
-            "A_IS_K_MAJOR": a_is_k_major,
-            "B_IS_K_MAJOR": b_is_k_major,
-            "USE_FAST_ACCUM": use_fast_accum,
-            "NUM_SMS": get_num_sms(),
-            "USE_TMA_LOAD": use_tma_load,
-            "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": triton_has_experimental_make_tensor_descriptor,
-        }
-
-        for config in early_config_prune(
-            g, m, mat_a.dtype.itemsize, grouped_mm_configs(), kwargs
-        ):
-            kernel_template.maybe_append_choice(
-                choices,
-                input_nodes=input_nodes,
-                layout=layout,
-                num_stages=config.num_stages,
-                num_warps=config.num_warps,
-                **kwargs,
-                **config.kwargs,
-            )
 
     if use_blackwell_cutedsl_grouped_mm(
         mat_a, mat_b, layout, a_is_2d, b_is_2d, offs, bias, scale_result
     ):
+        from torch._inductor.heuristics.template.cutedsl import get_groupgemm_configs
+
         for config in get_groupgemm_configs():
             kwargs = dict(
                 ACC_DTYPE="cutlass.Float32",
@@ -809,42 +652,6 @@ def _tuned_grouped_mm_common(
             input_nodes,
             accumulator_type=torch.float32,
         )
-
-    if use_gluon:
-        kwargs = {
-            "A_IS_2D": a_is_2d,
-            "B_IS_2D": b_is_2d,
-            "A_IS_K_MAJOR": a_is_k_major,
-            "B_IS_K_MAJOR": b_is_k_major,
-        }
-        # Both stores are autotuned, regardless of triton.enable_template_tma_store.
-        # When N varies, a TMA store needs 16-byte aligned group offsets. Eager needs
-        # them only for bf16, so don't add the requirement for other dtypes.
-        n_is_varying = b_is_2d and not a_is_2d
-        can_use_tma_store = (
-            not n_is_varying or mat_a.get_dtype() == torch.bfloat16
-        ) and can_use_tma(output_layout=layout, add_guards=True)
-        # Lazy compile launches without a cluster.
-        lazy_cpp_wrapper = (
-            V.graph.cpp_wrapper
-            and inductor_config.triton.autotune_at_compile_time is False
-        )
-        for config in gluon_grouped_mm_configs(
-            mat_a.get_dtype(), g, m, n, k, a_is_2d, b_is_2d
-        ):
-            if config.kwargs["USE_TMA_STORE"] and not can_use_tma_store:
-                continue
-            if config.num_ctas > 1 and lazy_cpp_wrapper:
-                continue
-            gluon_grouped_mm_template.maybe_append_choice(
-                choices,
-                input_nodes=input_nodes,
-                layout=layout,
-                num_stages=config.num_stages,
-                num_warps=config.num_warps,
-                num_ctas=config.num_ctas,
-                **(kwargs | config.kwargs),
-            )
 
     input_gen_fns = {}
     if offs is not None:

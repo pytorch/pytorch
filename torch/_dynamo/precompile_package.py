@@ -301,9 +301,12 @@ class _CapturePackage(CompilePackage):
         python_code: types.CodeType,
         python_module: str,
         function_name: str,
+        scope_module: str,
     ) -> None:
         self.note_compute()
-        super().add_resume_function(python_code, python_module, function_name)
+        super().add_resume_function(
+            python_code, python_module, function_name, scope_module
+        )
 
     def op_devices(
         self, backends: dict[str, BackendCacheArtifact[Any]]
@@ -670,9 +673,11 @@ class PrecompileSession(Generic[_P, _R]):
     ) -> tuple[_DynamoCacheEntry, frozenset[tuple[str, str, int]]]:
         """The entry to render, and the frames it serves eagerly.
 
-        A frame Dynamo compiled on its own can hold no graph at all, e.g. a
-        ``WeakKeyDictionary`` lookup called from a non-recursively disabled
-        frame. Its variants fold what they read into constants behind guards,
+        A frame Dynamo compiled on its own can hold no graph at all. Dynamo
+        skips most frames that trace no ops, under a capture as under
+        torch.compile, and those are eager fallbacks with no variant; it still
+        compiles one whose locals hold an nn.Module class, for example. Such a
+        frame's variants fold what they read into constants behind guards,
         so one that lost a guard to the filter, or whose guards could not be
         serialized at all (a bypass), could serve a stale answer or none.
         Running its original bytecode instead is always correct and gives up
