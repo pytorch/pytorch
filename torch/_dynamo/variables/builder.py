@@ -3670,60 +3670,9 @@ class SourcelessBuilder:
                 descriptor, SourcelessBuilder.create(tx, value.__self__)
             )
         elif isinstance(value, types.MethodType):
-            if isinstance(value.__self__, (type, abc.ABCMeta)):
-                # value is a classmethod, looked up again on its class by
-                # name. A non-function __func__ may have no __name__ (e.g. a
-                # functools.partial) or one naming another attribute (e.g.
-                # classmethod(len)); both reach the unsupported graph break.
-                func_name = getattr(value.__func__, "__name__", None)
-                if (
-                    func_name is not None
-                    and getattr(value.__self__, func_name, None) == value
-                ):
-                    cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
-                    try:
-                        # pyrefly: ignore[bad-argument-type]
-                        return cls_obj_vt.tp_getattro_impl(tx, func_name)
-                    except NotImplementedError:
-                        pass  # failthrough to unimplemented branch
-            else:
-                # Instance method - look up the VT for __self__ via side
-                # effects. Build a sourceless receiver only for allowlisted
-                # clone/class pairs whose clone reconstruction does not read
-                # or mutate it. inference_mode.clone is excluded because it
-                # requires a source for self.mode.
-                obj_vt = tx.output.side_effects.id_to_variable.get(id(value.__self__))
-                if obj_vt is None and isinstance(
-                    value.__self__, torch.utils._contextlib._DecoratorContextManager
-                ):
-                    if is_reconstructable_decorator_ctx_manager_clone(
-                        value.__func__, type(value.__self__)
-                    ) and (
-                        value.__func__
-                        is not torch.autograd.grad_mode.inference_mode.clone
-                    ):
-                        obj_vt = UserDefinedObjectVariable(value.__self__)
-                    else:
-                        unimplemented(
-                            gb_type="Sourceless _DecoratorContextManager method reconstruction unsupported",
-                            context=f"{type(value.__self__)}.{value.__func__.__name__}",
-                            explanation=(
-                                f"{type(value.__self__)} was reached without a "
-                                "source (e.g. via a closure cell) and "
-                                f"{value.__func__.__name__} cannot be "
-                                "reconstructed safely, so "
-                                "Dynamo cannot safely inline it without risking "
-                                "a mutation on an object it can't track."
-                            ),
-                            hints=[*graph_break_hints.SUPPORTABLE],
-                        )
-                if obj_vt is not None:
-                    return torch._dynamo.variables.UserMethodVariable(
-                        torch._dynamo.variables.UserFunctionVariable(
-                            value.__func__, source=None
-                        ),
-                        obj_vt,
-                    )
+            result = SourcelessBuilder._create_method(tx, value)
+            if result is not None:
+                return result
         elif isinstance(value, torch.fx.graph_module.GraphModule):
             return SourcelessGraphModuleVariable(value)
         elif isinstance(
@@ -3821,6 +3770,65 @@ class SourcelessBuilder:
             explanation=f"SourcelessBuilder.create does not know how to wrap {value_type}",
             hints=[*graph_break_hints.DYNAMO_BUG],
         )
+
+    @staticmethod
+    def _create_method(
+        tx: "InstructionTranslatorBase", value: types.MethodType
+    ) -> VariableTracker | None:
+        if isinstance(value.__self__, (type, abc.ABCMeta)):
+            # value is a classmethod, looked up again on its class by
+            # name. A non-function __func__ may have no __name__ (e.g. a
+            # functools.partial) or one naming another attribute (e.g.
+            # classmethod(len)); both reach the unsupported graph break.
+            func_name = getattr(value.__func__, "__name__", None)
+            if (
+                func_name is not None
+                and getattr(value.__self__, func_name, None) == value
+            ):
+                cls_obj_vt = SourcelessBuilder.create(tx, value.__self__)
+                try:
+                    # pyrefly: ignore[bad-argument-type]
+                    return cls_obj_vt.tp_getattro_impl(tx, func_name)
+                except NotImplementedError:
+                    pass  # failthrough to unimplemented branch
+        else:
+            # Instance method - look up the VT for __self__ via side
+            # effects. Build a sourceless receiver only for allowlisted
+            # clone/class pairs whose clone reconstruction does not read
+            # or mutate it. inference_mode.clone is excluded because it
+            # requires a source for self.mode.
+            obj_vt = tx.output.side_effects.id_to_variable.get(id(value.__self__))
+            if obj_vt is None and isinstance(
+                value.__self__, torch.utils._contextlib._DecoratorContextManager
+            ):
+                if is_reconstructable_decorator_ctx_manager_clone(
+                    value.__func__, type(value.__self__)
+                ) and (
+                    value.__func__ is not torch.autograd.grad_mode.inference_mode.clone
+                ):
+                    obj_vt = UserDefinedObjectVariable(value.__self__)
+                else:
+                    unimplemented(
+                        gb_type="Sourceless _DecoratorContextManager method reconstruction unsupported",
+                        context=f"{type(value.__self__)}.{value.__func__.__name__}",
+                        explanation=(
+                            f"{type(value.__self__)} was reached without a "
+                            "source (e.g. via a closure cell) and "
+                            f"{value.__func__.__name__} cannot be "
+                            "reconstructed safely, so "
+                            "Dynamo cannot safely inline it without risking "
+                            "a mutation on an object it can't track."
+                        ),
+                        hints=[*graph_break_hints.SUPPORTABLE],
+                    )
+            if obj_vt is not None:
+                return torch._dynamo.variables.UserMethodVariable(
+                    torch._dynamo.variables.UserFunctionVariable(
+                        value.__func__, source=None
+                    ),
+                    obj_vt,
+                )
+        return None
 
     @staticmethod
     def wrap_constant_literal(value: object) -> VariableTracker:
