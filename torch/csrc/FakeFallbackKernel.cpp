@@ -1291,7 +1291,11 @@ void fakeFallback(
       });
   // Detach copies its constant and shadow real tensor in C++; generic
   // propagation would attach a Python object before _make_subclass can wrap it.
-  if (!is_detach && any_constant && all_constant && !symbolic_sizes &&
+  // requires_grad_ updates the fake's metadata without changing its value.
+  const bool preserve_constant = is_detach ||
+      (schema.name() == "aten::requires_grad_" &&
+       schema.overload_name().empty());
+  if (!preserve_constant && any_constant && all_constant && !symbolic_sizes &&
       !op.hasTag(at::Tag::nondeterministic_seeded) &&
       (!op.hasTag(at::Tag::inplace_view) ||
        (schema.name() == "aten::detach_" && schema.overload_name().empty())) &&
@@ -1360,7 +1364,7 @@ void fakeFallback(
       }
     });
   }
-  if (!is_detach && any_constant) {
+  if (!preserve_constant && any_constant) {
     invalidate_written_to_constants(op, *stack, mode);
   }
 
@@ -1443,8 +1447,24 @@ void fakeFallback(
       schema.name() == "aten::_foreach_copy" && schema.overload_name().empty();
   const bool allows_meta =
       schema.name() == "aten::add_" && schema.overload_name() == "Tensor";
+  const bool scalar_fill = schema.overload_name() == "Tensor" &&
+      (schema.name() == "aten::fill" || schema.name() == "aten::fill_") &&
+      (*stack)[arguments_begin + 1].toTensor().dim() == 0;
   const auto _find_common_device =
       [&](bool resolve) -> std::optional<c10::Device> {
+    // A scalar fill value never determines the device, even for a 0-d CPU self.
+    if (scalar_fill) {
+      const auto& dst = input_devices.front().first;
+      const auto& value = input_devices.back().first;
+      // A meta value has no data to materialize on a real destination.
+      if (value.is_meta() && !dst.is_meta()) {
+        if (!resolve) {
+          return std::nullopt;
+        }
+        fake_raise_device_mismatch(op, dst, value);
+      }
+      return dst;
+    }
     std::optional<c10::Device> common_device;
     bool common_is_cpu_zero_dim = false;
     for (const auto& [input_device, is_cpu_zero_dim] : input_devices) {

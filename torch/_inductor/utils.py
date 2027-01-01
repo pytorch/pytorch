@@ -1870,6 +1870,8 @@ FORBIDDEN_CUDAGRAPH_OPS = frozenset(
         "aten._local_scalar_dense",
         # cuSOLVER-backed linalg.eigh is not CUDA graph capturable.
         "aten._linalg_eigh.default",
+        # not decomposed on Halide/Pallas; the eager fallback syncs.
+        "aten.masked_scatter_backward.default",
         # Technically, it's not necessary to ban this, because an
         # assert_scalar with constant arguments can be validly run
         # with CUDA graphs, but the operator is also pointless with
@@ -4381,6 +4383,14 @@ def get_device_tflops(
     elif resolved_device.type == "xpu":
         is_tf32 = bool(torch.backends.mkldnn.allow_tf32)
     return _get_device_tflops(dtype, resolved_device, is_tf32)
+
+
+def is_accelerator_initialized(accelerator: torch.device) -> bool:
+    is_initialized = getattr(
+        torch.get_device_module(accelerator), "is_initialized", None
+    )
+    # Device modules without is_initialized are assumed ready.
+    return is_initialized is None or is_initialized()
 
 
 def _current_accelerator_device() -> torch.device | None:

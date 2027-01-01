@@ -205,6 +205,7 @@ static void scan_multiblock_mps_impl(const Tensor& input, const Tensor& output, 
       // (cached) block_sums, so no separate block-sum scan pass is needed.
       auto carryPSO = lib.getPipelineStateForFunc(carry_name);
       getMPSProfiler().beginProfileKernel(carryPSO, op_name, {input, output}, mpsStream);
+      enc = mpsStream->commandEncoder();
       [enc setComputePipelineState:carryPSO];
       mtl_setArgs(enc, input, output, block_sums, axis_size, block_size, num_blocks);
       [enc dispatchThreads:MTLSizeMake(tg * num_blocks, n_scans, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -380,6 +381,7 @@ static void scan_strided_multiblock_mps_impl(const Tensor& input,
 
       auto sumsPSO = lib.getPipelineStateForFunc(sums_name);
       getMPSProfiler().beginProfileKernel(sumsPSO, op_name, {block_sums}, mpsStream);
+      enc = mpsStream->commandEncoder();
       [enc setComputePipelineState:sumsPSO];
       mtl_setArgs(enc, block_sums, num_blocks);
       [enc dispatchThreads:MTLSizeMake(256, n_scans, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -387,6 +389,7 @@ static void scan_strided_multiblock_mps_impl(const Tensor& input,
 
       auto carryPSO = lib.getPipelineStateForFunc(carry_name);
       getMPSProfiler().beginProfileKernel(carryPSO, op_name, {input, output}, mpsStream);
+      enc = mpsStream->commandEncoder();
       [enc setComputePipelineState:carryPSO];
       mtl_setArgs(enc, input, output, block_sums, axis_size, n_irows, stride_blocks, block_size, num_blocks, n_orows);
       [enc dispatchThreads:MTLSizeMake(tg, grid_y, grid_z) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -448,6 +451,7 @@ static void scan_vec_multiblock_mps_impl(const Tensor& input,
 
       auto carryPSO = lib.getPipelineStateForFunc(carry_name);
       getMPSProfiler().beginProfileKernel(carryPSO, op_name, {input, output}, mpsStream);
+      enc = mpsStream->commandEncoder();
       [enc setComputePipelineState:carryPSO];
       mtl_setArgs(enc, input, output, block_sums, axis_size, block_size, num_blocks, n_orows);
       [enc dispatchThreads:MTLSizeMake(tg, grid_y, grid_z) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
