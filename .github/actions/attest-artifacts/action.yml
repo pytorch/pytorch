@@ -1,0 +1,37 @@
+name: Attest build artifacts
+
+description: |
+  Attests the build provenance of every file under each directory. Each subject
+  is named "<build name>/<path under the directory>", which ties the file to the
+  artifact it was built for. verify-attestations checks that name.
+
+inputs:
+  artifacts:
+    description: One "<build name> <directory>" pair per line
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: List subjects
+      id: subjects
+      shell: bash
+      env:
+        ARTIFACTS: ${{ inputs.artifacts }}
+      run: |
+        set -euo pipefail
+        subjects="${RUNNER_TEMP}/attest-subjects.sha256"
+        : > "${subjects}"
+        while read -r build_name dir; do
+          [[ -n "${build_name}" ]] || continue
+          # -L because upload-artifact stores the target of a symlink as a file
+          (cd "${dir}" && find -L . -type f -printf '%P\0' | sort -z | xargs -0 -r sha256sum) \
+            | sed "s|  |  ${build_name}/|" >> "${subjects}"
+        done <<< "${ARTIFACTS}"
+        cat "${subjects}"
+        echo "path=${subjects}" >> "${GITHUB_OUTPUT}"
+
+    - name: Attest build provenance
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-checksums: ${{ steps.subjects.outputs.path }}
