@@ -499,9 +499,10 @@ def transform_args(
                             and is_triton(device)
                             and config.triton.codegen_upcast_to_fp32
                         )
+                        # Also XPU, whose kernels can read a CPU scalar.
                         or (
                             config.emulate_precision_casts_on_saved_tensors
-                            and device.type == "cpu"
+                            and device.type != "cuda"
                             and len(arg.get_size()) == 0
                         )
                     )
@@ -1277,7 +1278,7 @@ def to_dtype(
     low_pr_fp = (torch.bfloat16, torch.float16)
     # The CPU compute type of float16 and bfloat16 is float32, so keeping the
     # value there would round float64 again at the next cast, unlike eager.
-    # Triton's to_dtype already rounds float64 once.
+    # Triton's to_dtype already rounds float64 once on CUDA.
     device = x.get_device()
     round_once = (
         config.emulate_precision_casts_on_saved_tensors
