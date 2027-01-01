@@ -3,6 +3,7 @@ import gc
 import re
 import threading
 import unittest
+import warnings
 from datetime import timedelta
 
 import torch
@@ -653,6 +654,88 @@ class TestWithNCCL(DistributedTestBase):
 
         self.assertTrue(torch.allclose(compile_w_grad, eager_w_grad))
 
+    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @skip_if_lt_x_gpu(2)
+    def test_inductor_bool_collectives(self) -> None:
+        self._init_process_group()
+        pg = dist.group.WORLD
+        pg_name = pg.group_name
+        peer = 1 - self.rank
+        x = torch.tensor(
+            [self.rank == 0, True, self.rank == 1, False],
+            dtype=torch.bool,
+            device=self.device,
+        )
+        x_rs = torch.tensor(
+            [(self.rank + i) % 3 != 1 for i in range(4 * self.world_size)],
+            dtype=torch.bool,
+            device=self.device,
+        )
+        x_2d = torch.tensor(
+            [[self.rank == 0, True], [False, self.rank == 1]],
+            dtype=torch.bool,
+            device=self.device,
+        )
+        v_ag = torch.arange(
+            1, 4 * self.world_size + 1, dtype=torch.float32, device=self.device
+        )
+        v_loc = torch.arange(1, 5, dtype=torch.float32, device=self.device)
+
+        def fn(inp, inp_rs, inp_2d, val_ag, val_loc):
+            ag = funcol.all_gather_single(inp, 0, pg)
+            rs_sum = funcol.reduce_scatter_single(inp_rs, "sum", 0, pg)
+            rs_max = funcol.reduce_scatter_single(inp_rs, "max", 0, pg)
+            bc = funcol.broadcast(inp, 1, pg)
+            a2a = funcol.all_to_all_single(inp, [2, 2], [2, 2], pg)
+            ar = funcol.all_reduce(inp, "max", pg)
+            out_ag = torch.zeros(
+                inp.numel() * self.world_size, dtype=torch.bool, device=inp.device
+            )
+            ag_out = funcol.wait_tensor(
+                torch.ops._c10d_functional.all_gather_into_tensor_out(
+                    inp, self.world_size, pg_name, out=out_ag
+                )
+            )
+            out_rs = torch.zeros(inp.numel(), dtype=torch.bool, device=inp.device)
+            rs_out = funcol.wait_tensor(
+                torch.ops._c10d_functional.reduce_scatter_tensor_out(
+                    inp_rs, "min", self.world_size, pg_name, out=out_rs
+                )
+            )
+            shard_a2a = torch.ops._dtensor.shard_dim_alltoall.default(
+                inp_2d, 0, 1, pg_name
+            )
+            if self.rank == 0:
+                funcol.wait_tensor(
+                    torch.ops._c10d_functional.isend(inp, peer, 0, pg_name)
+                )
+                p2p = inp
+            else:
+                recv_buf = torch.zeros_like(inp)
+                p2p = funcol.wait_tensor(
+                    torch.ops._c10d_functional.irecv(recv_buf, peer, 0, pg_name)
+                )
+            return (
+                ~ag,
+                torch.where(ag, val_ag, -val_ag),
+                rs_sum,
+                ~rs_sum,
+                torch.where(rs_max, val_loc, -val_loc),
+                ~bc,
+                ~a2a,
+                ~ar,
+                ~ag_out,
+                ~rs_out,
+                ~shard_a2a,
+                ~p2p,
+            )
+
+        expected = fn(x, x_rs, x_2d, v_ag, v_loc)
+        actual = torch.compile(fn, fullgraph=True)(x, x_rs, x_2d, v_ag, v_loc)
+        for act, exp in zip(actual, expected):
+            self.assertEqual(act.dtype, exp.dtype)
+            self.assertEqual(act, exp)
+
 
 def dummy_init_pg() -> None:
     if not dist.is_initialized():
@@ -953,6 +1036,114 @@ def find_buffer_assignments(code):
     return tuple(f"buf{match.group(1)}" for match in matches)
 
 
+def _check_inductor_bool_collectives(
+    tc: TestCase,
+    device: torch.device | str,
+    world_size: int,
+    *,
+    cpp_wrappers: tuple[bool, ...] = (False,),
+) -> None:
+    x = torch.tensor([True, False, True, False], dtype=torch.bool, device=device)
+    x_rs = torch.tensor(
+        [True, False, True, True, False, True, False, False],
+        dtype=torch.bool,
+        device=device,
+    )
+    v_ag = torch.arange(1, 9, dtype=torch.float32, device=device)
+    v = torch.arange(1, 5, dtype=torch.float32, device=device)
+
+    def fn_ops(inp, inp_rs, val_ag, val):
+        ag = funcol.all_gather_single(inp, 0, "0")
+        rs = funcol.reduce_scatter_single(inp_rs, "max", 0, "0")
+        bc = funcol.broadcast(inp, 1, "0")
+        a2a = funcol.all_to_all_single(inp, [2, 2], [2, 2], "0")
+        ar = funcol.all_reduce(inp, "max", "0")
+        return (
+            ~ag,
+            torch.where(ag, val_ag, -val_ag),
+            ~rs,
+            torch.where(rs, val, -val),
+            ~bc,
+            torch.where(bc, val, -val),
+            ~a2a,
+            ~ar,
+        )
+
+    eager = fn_ops(x, x_rs, v_ag, v)
+    for cpp_wrapper in cpp_wrappers:
+        torch._dynamo.reset()
+        with (
+            torch._inductor.config.patch({"cpp_wrapper": cpp_wrapper}),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            compiled = torch.compile(fn_ops, fullgraph=True)
+            actual, (code,) = run_and_get_code(compiled, x, x_rs, v_ag, v)
+        for act, exp in zip(actual, eager):
+            tc.assertEqual(act.dtype, exp.dtype)
+            tc.assertEqual(act, exp)
+        if not cpp_wrapper:
+            tc.assertNotIn("torch.int64", code)
+        non_bool_where = [
+            str(w.message)
+            for w in caught
+            if "tl.where with a non-boolean condition" in str(w.message)
+        ]
+        tc.assertEqual(non_bool_where, [])
+
+    def fn_inplace_and_p2p(inp, inp_rs):
+        out_ag = torch.zeros(
+            inp.numel() * world_size, dtype=torch.bool, device=inp.device
+        )
+        ag_out = funcol.wait_tensor(
+            torch.ops._c10d_functional.all_gather_into_tensor_out(
+                inp, world_size, "0", out=out_ag
+            )
+        )
+        out_rs = torch.zeros(inp.numel(), dtype=torch.bool, device=inp.device)
+        rs_out = funcol.wait_tensor(
+            torch.ops._c10d_functional.reduce_scatter_tensor_out(
+                inp_rs, "max", world_size, "0", out=out_rs
+            )
+        )
+        # An Inductor-allocated bool intermediate triggers reinplace to
+        # lower via _c10d_functional.broadcast_.
+        bc_in = funcol.wait_tensor(funcol.broadcast(~inp, 1, "0"))
+        funcol.wait_tensor(torch.ops._c10d_functional.isend(inp, 1, 0, "0"))
+        recv_buf = torch.zeros_like(inp)
+        recvd = funcol.wait_tensor(
+            torch.ops._c10d_functional.irecv(recv_buf, 1, 0, "0")
+        )
+        return ~ag_out, ~rs_out, ~bc_in, ~recvd
+
+    torch._dynamo.reset()
+    eager_p2p = fn_inplace_and_p2p(x, x_rs)
+    actual_p2p, (code_p2p,) = run_and_get_code(
+        torch.compile(fn_inplace_and_p2p, fullgraph=True), x, x_rs
+    )
+    for act, exp in zip(actual_p2p, eager_p2p):
+        tc.assertEqual(act.dtype, torch.bool)
+        tc.assertEqual(act, exp)
+    tc.assertIn("torch.ops._c10d_functional.broadcast_.default(", code_p2p)
+    tc.assertNotIn("torch.int64", code_p2p)
+
+    x_2d = torch.tensor([[True, False], [False, True]], dtype=torch.bool, device=device)
+
+    def fn_shard_a2a(inp_2d):
+        return ~torch.ops._dtensor.shard_dim_alltoall.default(inp_2d, 0, 1, "0")
+
+    for decompose in (False, True):
+        torch._dynamo.reset()
+        with torch._inductor.config.patch({"decompose_shard_dim_alltoall": decompose}):
+            eager_dt = fn_shard_a2a(x_2d)
+            actual_dt, (code_dt,) = run_and_get_code(
+                torch.compile(fn_shard_a2a, fullgraph=True), x_2d
+            )
+        tc.assertEqual(actual_dt.dtype, torch.bool)
+        tc.assertEqual(actual_dt, eager_dt)
+        tc.assertNotIn("torch.int64", code_dt)
+
+
 class CompileTestCPU(TestCase):
     def setUp(self):
         super().setUp()
@@ -1069,6 +1260,34 @@ class CompileTestCPU(TestCase):
         torch._dynamo.reset()
         receive = Receive()
         self.assertEqual(AOTIRunnerUtil.run(receive, (arg,)), receive(arg))
+
+    @fresh_cache()
+    def test_inductor_bool_collectives_cpu(self):
+        _check_inductor_bool_collectives(
+            self, "cpu", self.world_size, cpp_wrappers=(False, True)
+        )
+
+    @fresh_cache()
+    def test_inductor_bool_rooted_collectives_cpu(self):
+        def func(arg: torch.Tensor) -> list[torch.Tensor]:
+            return [
+                ~funcol.wait_tensor(funcol.reduce(arg, 1, "max", "0")),
+                ~funcol.wait_tensor(funcol.gather_single(arg, 1, "0")),
+                ~funcol.wait_tensor(funcol.scatter_single(arg, 1, "0")),
+            ]
+
+        arg = torch.tensor(
+            [[True, False], [False, True], [True, True], [False, False]],
+            dtype=torch.bool,
+        )
+        eager = func(arg)
+        out, (code,) = run_and_get_code(torch.compile(func, fullgraph=True), arg)
+        for op in ("reduce", "gather", "scatter"):
+            self.assertIn(f"torch.ops._c10d_functional.{op}.default", code)
+        self.assertNotIn("torch.int64", code)
+        for act, exp in zip(out, eager):
+            self.assertEqual(act.dtype, torch.bool)
+            self.assertEqual(act.shape, exp.shape)
 
 
 class CompileTest(TestCase):
@@ -1603,6 +1822,80 @@ class CompileTest(TestCase):
             .check(f"torch.ops._c10d_functional.wait_tensor.default({buf})")
             .run(code)
         )
+
+    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @fresh_cache()
+    def test_inductor_bool_collectives_gpu(self):
+        _check_inductor_bool_collectives(self, self.device, self.world_size)
+
+    @unittest.skipIf(
+        not HAS_GPU or not hasattr(torch.ops.symm_mem, "one_shot_all_reduce"),
+        "requires GPU and symm_mem ops",
+    )
+    @fresh_cache()
+    def test_inductor_symm_mem_no_type_promotion(self):
+        import torch.distributed._symmetric_memory as _symm_mem
+        from torch._inductor.compile_fx import compile_fx_inner
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        _ = _symm_mem
+        symm = torch.ops.symm_mem
+        with torch.library._scoped_library("symm_mem", "IMPL") as lib:
+            lib.impl("all_to_all_vdev", lambda *args: None, "Meta")
+            lib.impl("tile_reduce", lambda *args: None, "Meta")
+
+            inp_bf16 = torch.ones((8, 4), dtype=torch.bfloat16, device=self.device)
+            out_bf16 = torch.zeros((8, 4), dtype=torch.bfloat16, device=self.device)
+            splits_i64 = torch.tensor([4, 4], dtype=torch.int64, device=self.device)
+            splits_off_i64 = torch.zeros((2, 2), dtype=torch.int64, device=self.device)
+
+            def fn_a2a(inp, out, in_splits, out_splits_offsets):
+                symm.all_to_all_vdev.default(
+                    inp.reshape(-1), out.reshape(-1), in_splits, out_splits_offsets, "0"
+                )
+                symm.all_to_all_vdev_2d.default(
+                    inp, out, in_splits, out_splits_offsets, "0", 8
+                )
+                symm.all_to_all_vdev_2d_offset.default(
+                    inp, out, out_splits_offsets, out_splits_offsets, "0"
+                )
+                symm.tile_reduce.default(inp, out, 1, "0", "sum")
+                return (out,)
+
+            a2a_args = [inp_bf16, out_bf16, splits_i64, splits_off_i64]
+            gm_a2a = make_fx(fn_a2a, tracing_mode="fake")(*a2a_args)
+            code_a2a = compile_fx_inner(gm_a2a, a2a_args).source_code
+            # Split/offset int64 tensors must be passed straight through without
+            # being promoted to bfloat16.
+            FileCheck().check("torch.ops.symm_mem.all_to_all_vdev.default(").check_same(
+                "in_splits_1, out_splits_offsets_1, '0')"
+            ).run(code_a2a)
+            FileCheck().check(
+                "torch.ops.symm_mem.all_to_all_vdev_2d.default("
+            ).check_same("in_splits_1, out_splits_offsets_1, '0', 8)").run(code_a2a)
+            FileCheck().check(
+                "torch.ops.symm_mem.all_to_all_vdev_2d_offset.default("
+            ).check_same("out_splits_offsets_1, out_splits_offsets_1, '0')").run(
+                code_a2a
+            )
+            FileCheck().check("torch.ops.symm_mem.tile_reduce.default(").run(code_a2a)
+
+            inp_bool = torch.ones((4, 4), dtype=torch.bool, device=self.device)
+            out_bool = torch.zeros((4, 4), dtype=torch.bool, device=self.device)
+
+            def fn_bool_symm(inp, out_tile):
+                symm.tile_reduce.default(inp, out_tile, 1, "0", "sum")
+                ar = symm.one_shot_all_reduce.default(inp, "sum", "0")
+                return (~out_tile, ~ar)
+
+            bool_args = [inp_bool, out_bool]
+            gm_bool = make_fx(fn_bool_symm, tracing_mode="fake")(*bool_args)
+            code_bool = compile_fx_inner(gm_bool, bool_args).source_code
+            self.assertNotIn("torch.int64", code_bool)
+            FileCheck().check("torch.ops.symm_mem.tile_reduce.default(").check_same(
+                "1, '0', 'sum')"
+            ).run(code_bool)
+            FileCheck().check("torch.ops.symm_mem.one_shot_all_reduce").run(code_bool)
 
 
 class ACTCompileTest(TestCase):

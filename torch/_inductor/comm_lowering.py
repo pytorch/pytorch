@@ -221,8 +221,10 @@ def register_comm_lowerings():
     )
 
     def register_comm_lowering(fn):
+        # Disable elementwise type promotion so int metadata args (e.g. group_size,
+        # src) do not promote bool tensors to int64.
         add_layout_constraint(fn, constrain_to_fx_strides)
-        return register_lowering(fn)
+        return register_lowering(fn, type_promotion_kind=None)
 
     c10d = torch.ops._c10d_functional
 
@@ -546,6 +548,11 @@ def register_symm_mem_lowerings():
 
     from .lowering import register_lowering
 
+    def register_symm_mem_lowering(fn):
+        # Disable elementwise type promotion across int/bool metadata args and
+        # mixed-dtype data/split tensors (e.g. all_to_all_vdev).
+        return register_lowering(fn, type_promotion_kind=None)
+
     def _copy_input_to_comm_buffer(
         inp: ir.TensorBox,
         comm_buffer_type: ir.CommBufferType,
@@ -621,7 +628,7 @@ def register_symm_mem_lowerings():
             )
         )
 
-    @register_lowering(symm_mem.one_shot_all_reduce)
+    @register_symm_mem_lowering(symm_mem.one_shot_all_reduce)
     def _symm_mem_one_shot_all_reduce(
         inp: ir.TensorBox,
         reduce_op: str,
@@ -638,7 +645,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.one_shot_all_reduce_out)
+    @register_symm_mem_lowering(symm_mem.one_shot_all_reduce_out)
     def _symm_mem_one_shot_all_reduce_out(
         inp: ir.TensorBox,
         reduce_op: str,
@@ -657,7 +664,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.one_shot_all_reduce_copy)
+    @register_symm_mem_lowering(symm_mem.one_shot_all_reduce_copy)
     def _symm_mem_one_shot_all_reduce_copy(
         symm_buffer: ir.TensorBox,
         local_input: ir.TensorBox,
@@ -676,7 +683,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.one_shot_all_reduce_copy_out)
+    @register_symm_mem_lowering(symm_mem.one_shot_all_reduce_copy_out)
     def _symm_mem_one_shot_all_reduce_copy_out(
         symm_buffer: ir.TensorBox,
         local_input: ir.TensorBox,
@@ -697,7 +704,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.two_shot_all_reduce_)
+    @register_symm_mem_lowering(symm_mem.two_shot_all_reduce_)
     def _symm_mem_two_shot_all_reduce_(
         inp: ir.TensorBox,
         reduce_op: str,
@@ -712,7 +719,7 @@ def register_symm_mem_lowerings():
         )
         return inp
 
-    @register_lowering(symm_mem.two_shot_all_reduce_out)
+    @register_symm_mem_lowering(symm_mem.two_shot_all_reduce_out)
     def _symm_mem_two_shot_all_reduce_out(
         inp: ir.TensorBox,
         reduce_op: str,
@@ -731,7 +738,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.multimem_all_reduce_)
+    @register_symm_mem_lowering(symm_mem.multimem_all_reduce_)
     def _symm_mem_multimem_all_reduce_(
         inp: ir.TensorBox,
         reduce_op: str,
@@ -746,7 +753,7 @@ def register_symm_mem_lowerings():
         )
         return inp
 
-    @register_lowering(symm_mem.multimem_one_shot_all_reduce)
+    @register_symm_mem_lowering(symm_mem.multimem_one_shot_all_reduce)
     def _symm_mem_multimem_one_shot_all_reduce(
         inp: ir.TensorBox,
         reduce_op: str,
@@ -763,7 +770,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.multimem_one_shot_all_reduce_out)
+    @register_symm_mem_lowering(symm_mem.multimem_one_shot_all_reduce_out)
     def _symm_mem_multimem_one_shot_all_reduce_out(
         inp: ir.TensorBox,
         reduce_op: str,
@@ -782,7 +789,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.multimem_one_shot_reduce_out)
+    @register_symm_mem_lowering(symm_mem.multimem_one_shot_reduce_out)
     def _symm_mem_multimem_one_shot_reduce_out(
         inp: ir.TensorBox,
         reduce_op: str,
@@ -803,7 +810,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.multimem_all_gather_out)
+    @register_symm_mem_lowering(symm_mem.multimem_all_gather_out)
     def _symm_mem_multimem_all_gather_out(
         inp: ir.TensorBox,
         group_name: str,
@@ -820,7 +827,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.reduce_scatter_out)
+    @register_symm_mem_lowering(symm_mem.reduce_scatter_out)
     def _symm_mem_reduce_scatter_out(
         inp: ir.TensorBox,
         group_name: str,
@@ -839,7 +846,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem.all_to_all_vdev)
+    @register_symm_mem_lowering(symm_mem.all_to_all_vdev)
     def _symm_mem_all_to_all_vdev(
         inp: ir.TensorBox,
         out: ir.TensorBox,
@@ -859,7 +866,7 @@ def register_symm_mem_lowerings():
         )
         return None
 
-    @register_lowering(symm_mem.all_to_all_vdev_2d)
+    @register_symm_mem_lowering(symm_mem.all_to_all_vdev_2d)
     def _symm_mem_all_to_all_vdev_2d(
         inp: ir.TensorBox,
         out: ir.TensorBox,
@@ -881,7 +888,7 @@ def register_symm_mem_lowerings():
         )
         return None
 
-    @register_lowering(symm_mem.all_to_all_vdev_2d_offset)
+    @register_symm_mem_lowering(symm_mem.all_to_all_vdev_2d_offset)
     def _symm_mem_all_to_all_vdev_2d_offset(
         inp: ir.TensorBox,
         out: ir.TensorBox,
@@ -901,7 +908,7 @@ def register_symm_mem_lowerings():
         )
         return None
 
-    @register_lowering(symm_mem.tile_reduce)
+    @register_symm_mem_lowering(symm_mem.tile_reduce)
     def _symm_mem_tile_reduce(
         in_tile: ir.TensorBox,
         out_tile: ir.TensorBox,
@@ -921,7 +928,7 @@ def register_symm_mem_lowerings():
         )
         return None
 
-    @register_lowering(symm_mem.multi_root_tile_reduce)
+    @register_symm_mem_lowering(symm_mem.multi_root_tile_reduce)
     def _symm_mem_multi_root_tile_reduce(
         in_tiles,  # list of TensorBox
         out_tile: ir.TensorBox,
@@ -942,7 +949,7 @@ def register_symm_mem_lowerings():
         )
         return None
 
-    @register_lowering(symm_mem._low_contention_all_gather)
+    @register_symm_mem_lowering(symm_mem._low_contention_all_gather)
     def _symm_mem_low_contention_all_gather(
         inp: ir.TensorBox,
         group_name: str,
@@ -957,7 +964,7 @@ def register_symm_mem_lowerings():
             group_name,
         )
 
-    @register_lowering(symm_mem._low_contention_all_gather_ce_multicast)
+    @register_symm_mem_lowering(symm_mem._low_contention_all_gather_ce_multicast)
     def _symm_mem_low_contention_all_gather_ce_multicast(
         inp: ir.TensorBox,
         group_name: "torch.distributed.distributed_c10d.GroupName",
@@ -968,7 +975,7 @@ def register_symm_mem_lowerings():
             group_name,
         )
 
-    @register_lowering(symm_mem._low_contention_all_gather_ce_multicast_out)
+    @register_symm_mem_lowering(symm_mem._low_contention_all_gather_ce_multicast_out)
     def _symm_mem_low_contention_all_gather_ce_multicast_out(
         inp: ir.TensorBox,
         group_name: "torch.distributed.distributed_c10d.GroupName",
@@ -993,7 +1000,7 @@ def register_symm_mem_lowerings():
             ),
         )
 
-    @register_lowering(symm_mem._low_contention_reduce_scatter)
+    @register_symm_mem_lowering(symm_mem._low_contention_reduce_scatter)
     def _symm_mem_low_contention_reduce_scatter(
         inp: ir.TensorBox,
         reduce_op: str,
