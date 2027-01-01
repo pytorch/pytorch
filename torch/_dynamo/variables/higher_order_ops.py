@@ -610,40 +610,73 @@ def _check_supported_callable_arg(
         )
 
 
+def _same_node_args(
+    a_nodes: Iterable[Any],
+    b_nodes: Iterable[Any],
+    node_map: dict[torch.fx.Node, torch.fx.Node],
+) -> bool:
+    for arg_a, arg_b in zip(a_nodes, b_nodes):
+        if isinstance(arg_a, torch.fx.Node):
+            if node_map[arg_a] != arg_b:
+                return False
+        elif isinstance(arg_a, slice):
+            if not isinstance(arg_b, slice):
+                return False
+            if not _same_node_args(
+                (arg_a.start, arg_a.stop, arg_a.step),
+                (arg_b.start, arg_b.stop, arg_b.step),
+                node_map,
+            ):
+                return False
+        elif not constants_identical(arg_a, arg_b):
+            # This is a catch-all for everything else. `slice` was a
+            # surprise but can there be other data structures that can
+            # contain fx.Nodes in them? Float constants are compared
+            # bitwise: two graphs differing only by 0.0 vs -0.0 must not
+            # be deduplicated, and identical nan constants should be.
+            return False
+    return True
+
+
+def _fake_tensor_cache_key(
+    value: torch.Tensor, fake_mode: "FakeTensorMode | CppFakeTensorMode"
+) -> list[Any]:
+    from torch._subclasses._fake_tensor_utils import _CacheKeyState
+    from torch._subclasses.fake_tensor import extract_tensor_metadata
+
+    result: list[Any] = []
+    state = _CacheKeyState(fake_mode.shape_env)
+    metadata = extract_tensor_metadata(value)
+    metadata._flatten_into(result, fake_mode, state)
+    return result
+
+
+def _same_placeholder_values(
+    a_value: Any, b_value: Any, fake_mode: "FakeTensorMode | CppFakeTensorMode"
+) -> bool:
+    if isinstance(a_value, torch.Tensor):
+        if not isinstance(b_value, torch.Tensor):
+            return False
+        a_key = _fake_tensor_cache_key(a_value, fake_mode)
+        if a_key != _fake_tensor_cache_key(b_value, fake_mode):
+            return False
+    elif isinstance(a_value, torch.SymInt):
+        if not isinstance(b_value, torch.SymInt):
+            return False
+        if a_value is not b_value:
+            return False
+    return True
+
+
 def are_same_graph_modules(
     fn_name: str,
     a_mod: GraphModule,
     b_mod: GraphModule,
     fake_mode: "FakeTensorMode | CppFakeTensorMode",
 ) -> bool:
-    from torch._subclasses._fake_tensor_utils import _CacheKeyState
-    from torch._subclasses.fake_tensor import extract_tensor_metadata
-
     # Maps the equivalent nodes from a to b
     # pyrefly: ignore [implicit-any]
     node_map = {}
-
-    def check_all_args(a_nodes: Iterable[Any], b_nodes: Iterable[Any]) -> bool:
-        for arg_a, arg_b in zip(a_nodes, b_nodes):
-            if isinstance(arg_a, torch.fx.Node):
-                if node_map[arg_a] != arg_b:
-                    return False
-            elif isinstance(arg_a, slice):
-                if not isinstance(arg_b, slice):
-                    return False
-                if not check_all_args(
-                    (arg_a.start, arg_a.stop, arg_a.step),
-                    (arg_b.start, arg_b.stop, arg_b.step),
-                ):
-                    return False
-            elif not constants_identical(arg_a, arg_b):
-                # This is a catch-all for everything else. `slice` was a
-                # surprise but can there be other data structures that can
-                # contain fx.Nodes in them? Float constants are compared
-                # bitwise: two graphs differing only by 0.0 vs -0.0 must not
-                # be deduplicated, and identical nan constants should be.
-                return False
-        return True
 
     for a_node, b_node in zip(a_mod.graph.nodes, b_mod.graph.nodes):
         if a_node.op != b_node.op:
@@ -652,34 +685,14 @@ def are_same_graph_modules(
         if a_node.op == "placeholder":
             a_value = a_node.meta["example_value"]
             b_value = b_node.meta["example_value"]
-
-            if isinstance(a_value, torch.Tensor):
-                if not isinstance(b_value, torch.Tensor):
-                    return False
-                # Extract fake tensor metadata for a and b and then compare
-                # pyrefly: ignore [implicit-any]
-                a_result = []
-                state = _CacheKeyState(fake_mode.shape_env)
-                a_metadata = extract_tensor_metadata(a_value)
-                a_metadata._flatten_into(a_result, fake_mode, state)
-
-                b_result = []
-                state = _CacheKeyState(fake_mode.shape_env)
-                b_metadata = extract_tensor_metadata(b_value)
-                b_metadata._flatten_into(b_result, fake_mode, state)
-                if a_result != b_result:
-                    return False
-            elif isinstance(a_value, torch.SymInt):
-                if not isinstance(b_value, torch.SymInt):
-                    return False
-                if a_value is not b_value:
-                    return False
+            if not _same_placeholder_values(a_value, b_value, fake_mode):
+                return False
         elif a_node.op == "call_function":
             if a_node.target is not b_node.target:
                 return False
             a_flat, _ = pytree.tree_flatten((a_node.args, a_node.kwargs))
             b_flat, _ = pytree.tree_flatten((b_node.args, b_node.kwargs))
-            if not check_all_args(a_flat, b_flat):
+            if not _same_node_args(a_flat, b_flat, node_map):
                 hc_log.debug(
                     "%s: Graph comparison failed at node (call_function): %s",
                     fn_name,
@@ -691,7 +704,7 @@ def are_same_graph_modules(
                 return False
             a_flat, _ = pytree.tree_flatten((a_node.args, a_node.kwargs))
             b_flat, _ = pytree.tree_flatten((b_node.args, b_node.kwargs))
-            if not check_all_args(a_flat, b_flat):
+            if not _same_node_args(a_flat, b_flat, node_map):
                 hc_log.debug(
                     "%s: Graph comparison failed at node (call_method) : %s",
                     fn_name,
@@ -701,7 +714,7 @@ def are_same_graph_modules(
         elif a_node.op == "output":
             a_flat, _ = pytree.tree_flatten((a_node.args, a_node.kwargs))
             b_flat, _ = pytree.tree_flatten((b_node.args, b_node.kwargs))
-            if not check_all_args(a_flat, b_flat):
+            if not _same_node_args(a_flat, b_flat, node_map):
                 hc_log.debug("%s: Graph comparison failed at the output node", fn_name)
                 return False
         elif a_node.op == "get_attr":
@@ -728,6 +741,104 @@ def are_same_graph_modules(
     return True
 
 
+def _forced_graph_input(
+    a: VariableTracker,
+    idx: int,
+    tracer: "SubgraphTracer",
+    tx: "InstructionTranslatorBase",
+    sub_args_names: Sequence[str] | None,
+    overridden_bwd_args_dtypes: Sequence[torch.dtype | None] | None,
+) -> VariableTracker:
+    from .builder import wrap_fx_proxy_cls
+
+    if isinstance(a, LazyVariableTracker):
+        a = a.realize()
+    if isinstance(a, variables.TensorVariable):
+        node = a.maybe_fx_node()
+        if node is None:
+            raise AssertionError("Expected TensorVariable to have an fx node")
+        example_value = node.meta["example_value"]
+        if (
+            overridden_bwd_args_dtypes is not None
+            and overridden_bwd_args_dtypes[idx] is not None
+        ):
+            example_value = example_value.to(overridden_bwd_args_dtypes[idx])
+        arg_name = (
+            a.as_proxy().node.name if sub_args_names is None else sub_args_names[idx]
+        )
+        new_proxy = tracer.create_graph_input(arg_name, a.python_type(), example_value)
+        a = wrap_fx_proxy_cls(
+            target_cls=type(a),
+            tx=tx,
+            proxy=new_proxy,
+            example_value=example_value,
+        )
+    return a
+
+
+def _manual_graph_input(
+    a: VariableTracker,
+    idx: int,
+    sub_args: list[VariableTracker],
+    tracer: "SubgraphTracer",
+    tx: "InstructionTranslatorBase",
+    description: str,
+    sub_args_names: Sequence[str] | None,
+) -> VariableTracker:
+    from . import AutogradFunctionContextVariable
+    from .builder import wrap_fx_proxy_cls
+
+    if a.is_python_constant():
+        # This arg is not used in the body of the higher order op.
+        # Currently, this new input is added to make the calls
+        # happy, which expect a fixed number of arguments. In
+        # future, we can clean this up.
+        arg_name = (
+            "const_unused"
+            if sub_args_names is None
+            else f"const_unused_{sub_args_names[idx]}"
+        )
+        tracer.create_graph_input(arg_name, a.python_type(), a.as_python_constant())
+        return a
+    # Weird special case, we probably want to delete it or fold it
+    # into the next case (of `a` being placeable into a graph)
+    elif isinstance(a, AutogradFunctionContextVariable):
+        example_value = a.as_proxy().node.meta["example_value"]
+        arg_name = (
+            a.as_proxy().node.name if sub_args_names is None else sub_args_names[idx]
+        )
+        tracer.create_graph_input(arg_name, a.python_type(), example_value)
+        return a
+    # If `a` can be put into a graph
+    elif a.maybe_fx_node() is not None:
+        node = a.maybe_fx_node()
+        if node is None:
+            raise AssertionError(
+                "Expected a non-None fx node after maybe_fx_node() check"
+            )
+        example_value = node.meta.get("example_value", None)
+        arg_name = node.name if sub_args_names is None else sub_args_names[idx]
+        new_proxy = tracer.create_graph_input(arg_name, a.python_type(), example_value)
+        return wrap_fx_proxy_cls(
+            target_cls=type(a),
+            tx=tx,
+            proxy=new_proxy,
+            example_value=example_value,
+        )
+    # If `a` cannot be put into a graph
+    else:
+        # HOPs work much better if they use speculate_subgraph(set_subgraph_inputs="automatic").
+        unimplemented(
+            gb_type="HOP body taking non-Tensor as input",
+            context=str(sub_args),
+            explanation=f"{description} with body that accepts non-Tensors as input. "
+            f"Got type {a.python_type()} at index {idx}.",
+            hints=[
+                *graph_break_hints.USER_ERROR,
+            ],
+        )
+
+
 def validate_args_and_maybe_create_graph_inputs(
     sub_args: list[VariableTracker],
     tracer: "SubgraphTracer",
@@ -741,8 +852,7 @@ def validate_args_and_maybe_create_graph_inputs(
     inputs: the gradients an autograd.Function declares via
     ``ctx.set_output_grad_dtype``.
     """
-    from . import AutogradFunctionContextVariable
-    from .builder import SourcelessBuilder, wrap_fx_proxy_cls
+    from .builder import SourcelessBuilder
 
     if tracer.parent is None:
         raise AssertionError("tracer.parent must not be None")
@@ -780,100 +890,20 @@ def validate_args_and_maybe_create_graph_inputs(
         for idx, a in enumerate(sub_args):
             if not isinstance(a, VariableTracker):
                 raise AssertionError("Expected each sub_arg to be a VariableTracker")
-            new_arg = None
             if set_subgraph_inputs == "automatic":
                 args.append(a)
-                continue
             elif set_subgraph_inputs == "automatic_with_forced_inputs":
-                if isinstance(a, LazyVariableTracker):
-                    a = a.realize()
-                if isinstance(a, variables.TensorVariable):
-                    node = a.maybe_fx_node()
-                    if node is None:
-                        raise AssertionError(
-                            "Expected TensorVariable to have an fx node"
-                        )
-                    example_value = node.meta["example_value"]
-                    if (
-                        overridden_bwd_args_dtypes is not None
-                        and overridden_bwd_args_dtypes[idx] is not None
-                    ):
-                        example_value = example_value.to(
-                            overridden_bwd_args_dtypes[idx]
-                        )
-                    arg_name = (
-                        a.as_proxy().node.name
-                        if sub_args_names is None
-                        else sub_args_names[idx]
+                args.append(
+                    _forced_graph_input(
+                        a, idx, tracer, tx, sub_args_names, overridden_bwd_args_dtypes
                     )
-                    new_proxy = tracer.create_graph_input(
-                        arg_name, a.python_type(), example_value
-                    )
-                    a = wrap_fx_proxy_cls(
-                        target_cls=type(a),
-                        tx=tx,
-                        proxy=new_proxy,
-                        example_value=example_value,
-                    )
-                args.append(a)
-                continue
-
-            if a.is_python_constant():
-                # This arg is not used in the body of the higher order op.
-                # Currently, this new input is added to make the calls
-                # happy, which expect a fixed number of arguments. In
-                # future, we can clean this up.
-                arg_name = (
-                    "const_unused"
-                    if sub_args_names is None
-                    else f"const_unused_{sub_args_names[idx]}"
                 )
-                tracer.create_graph_input(
-                    arg_name, a.python_type(), a.as_python_constant()
-                )
-                new_arg = a
-            # Weird special case, we probably want to delete it or fold it
-            # into the next case (of `a` being placeable into a graph)
-            elif isinstance(a, AutogradFunctionContextVariable):
-                example_value = a.as_proxy().node.meta["example_value"]
-                arg_name = (
-                    a.as_proxy().node.name
-                    if sub_args_names is None
-                    else sub_args_names[idx]
-                )
-                tracer.create_graph_input(arg_name, a.python_type(), example_value)
-                new_arg = a
-            # If `a` can be put into a graph
-            elif a.maybe_fx_node() is not None:
-                node = a.maybe_fx_node()
-                if node is None:
-                    raise AssertionError(
-                        "Expected a non-None fx node after maybe_fx_node() check"
-                    )
-                example_value = node.meta.get("example_value", None)
-                arg_name = node.name if sub_args_names is None else sub_args_names[idx]
-                new_proxy = tracer.create_graph_input(
-                    arg_name, a.python_type(), example_value
-                )
-                new_arg = wrap_fx_proxy_cls(
-                    target_cls=type(a),
-                    tx=tx,
-                    proxy=new_proxy,
-                    example_value=example_value,
-                )
-            # If `a` cannot be put into a graph
             else:
-                # HOPs work much better if they use speculate_subgraph(set_subgraph_inputs="automatic").
-                unimplemented(
-                    gb_type="HOP body taking non-Tensor as input",
-                    context=str(sub_args),
-                    explanation=f"{description} with body that accepts non-Tensors as input. "
-                    f"Got type {a.python_type()} at index {idx}.",
-                    hints=[
-                        *graph_break_hints.USER_ERROR,
-                    ],
+                args.append(
+                    _manual_graph_input(
+                        a, idx, sub_args, tracer, tx, description, sub_args_names
+                    )
                 )
-            args.append(new_arg)
         return args
 
 
