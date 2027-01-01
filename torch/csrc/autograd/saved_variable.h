@@ -34,6 +34,7 @@ class TORCH_API SavedVariable {
   SavedVariable(SavedVariable&&) = default;
   SavedVariable& operator=(const SavedVariable&) = delete;
   SavedVariable& operator=(SavedVariable&&) = default;
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~SavedVariable() {
     if (fw_grad_) {
       // See note [ Using ForwardGrad ]
