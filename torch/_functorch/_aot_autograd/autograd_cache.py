@@ -251,6 +251,26 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
     return False
 
 
+def _validated_user_cache_hash(node: Node) -> str | None:
+    """Return the user_cache_hash that authorizes caching this wrapped node.
+
+    Admission (check_node_safe) and key collection share this rule: a missing,
+    None or empty hash returns None, so admission falls through to the ordinary
+    checks and collection skips the node. Any other non-string hash is a
+    producer bug (a tensor, for one, would silently key its metadata), so it
+    raises AssertionError; an ordinary compile records that as a hard-exception
+    bypass and strict mode re-raises it.
+    """
+    if not node.meta.get("is_wrapped", False):
+        return None
+    cache_hash = node.meta.get("user_cache_hash")
+    if cache_hash is not None and not isinstance(cache_hash, str):
+        raise AssertionError(
+            f"user_cache_hash on {node.name} must be a str, got {type(cache_hash).__name__}"
+        )
+    return cache_hash or None
+
+
 def check_node_safe(node: Node) -> None:
     """
     Checks that the node only uses supported operators. We are starting with very
@@ -352,12 +372,11 @@ def check_node_safe(node: Node) -> None:
 
     # I'd love to use a match statement here, but it wasn't introduced until py3.10
     if node.op == "call_function":
-        if node.meta and node.meta.get("is_wrapped", False):
-            # This is fx.wrap function
-            # By default we BypassAOTAutogradCache for unknown functions,
-            # But if user explicitly specified cache hash - allow caching it.
-            if node.meta.get("user_cache_hash", None):
-                return
+        # This is fx.wrap function
+        # By default we BypassAOTAutogradCache for unknown functions,
+        # But if user explicitly specified cache hash - allow caching it.
+        if _validated_user_cache_hash(node) is not None:
+            return
         if isinstance(node.target, str):
             raise AssertionError(
                 f"expected node.target to not be a string, got {node.target}"
@@ -410,7 +429,7 @@ def check_node_safe(node: Node) -> None:
 
 def check_cacheable(gm: torch.fx.GraphModule) -> None:
     """
-    Checks that the graph module only uses supported operators
+    Checks that the graph module and its subgraphs only use supported operators.
     """
     if torch._inductor.config.freezing:
         raise BypassAOTAutogradCache("Cannot cache a graph with freezing enabled")
@@ -427,9 +446,22 @@ def check_cacheable(gm: torch.fx.GraphModule) -> None:
         )
     # Nested GraphModules (HOP bodies, saved tensors hooks) are hashed as code, but
     # what they call (e.g. an allow_in_graph function) is not, so check them too.
-    for module in _iter_graph_modules(gm):
-        for node in module.graph.nodes:
-            check_node_safe(node)
+    for module_name, module in _iter_named_graph_modules(gm):
+        try:
+            for node in module.graph.nodes:
+                check_node_safe(node)
+        except Exception as e:
+            # Keep the exception's type: record_bypass uses it to tell bypasses
+            # from hard errors. Only rewrite a message that str(e) renders
+            # verbatim; OSError, KeyError and multi-arg exceptions don't.
+            if (
+                module_name
+                and type(e).__str__ is BaseException.__str__
+                and len(e.args) <= 1
+                and all(isinstance(arg, str) for arg in e.args)
+            ):
+                e.args = (f"{e.args[0] if e.args else ''}\nSubgraph: {module_name}",)
+            raise
 
 
 def _get_context_fn_cache_hash(context_fn: Callable[..., Any]) -> str | None:
@@ -454,12 +486,12 @@ def _get_context_fn_cache_hash(context_fn: Callable[..., Any]) -> str | None:
     return None
 
 
-def _iter_graph_modules(
+def _iter_named_graph_modules(
     gm: torch.fx.GraphModule,
-) -> Generator[torch.fx.GraphModule, None, None]:
-    for module in gm.modules():
+) -> Generator[tuple[str, torch.fx.GraphModule], None, None]:
+    for name, module in gm.named_modules():
         if isinstance(module, torch.fx.GraphModule):
-            yield module
+            yield name, module
 
 
 def _get_constant_annotations(node: Node) -> tuple[tuple[str, Any], ...]:
@@ -482,7 +514,7 @@ def _collect_context_fn_hashes(gm: torch.fx.GraphModule) -> list[str]:
     lacks a cache_hash attribute.
     """
     hashes = []
-    for module in _iter_graph_modules(gm):
+    for _, module in _iter_named_graph_modules(gm):
         context_fn = module.meta.get("_checkpoint_context_fn")
         if context_fn is not None:
             cache_hash = _get_context_fn_cache_hash(context_fn)
@@ -499,29 +531,16 @@ def _collect_context_fn_hashes(gm: torch.fx.GraphModule) -> list[str]:
     return hashes
 
 
-def _collect_wrapped_user_cache_hashes(gm: torch.fx.GraphModule) -> list[str]:
-    wrapped_user_cache_hashes = []
-    for node in gm.graph.nodes:
-        if node.meta and node.meta.get("is_wrapped", False):
-            wrapped_user_cache_hashes.append(node.meta["user_cache_hash"])
-    return wrapped_user_cache_hashes
-
-
-def _collect_saved_tensors_hooks_fx_wrap_cache_hashes(
+def _collect_wrapped_user_cache_hashes(
     gm: torch.fx.GraphModule,
-) -> tuple[list[str], list[str]]:
-    if not hasattr(gm, "saved_tensors_hooks_pack_0"):
-        return ([], [])
-
-    return (
-        _collect_wrapped_user_cache_hashes(
-            # pyrefly: ignore[bad-argument-type]
-            gm.saved_tensors_hooks_pack_0
-        ),
-        _collect_wrapped_user_cache_hashes(
-            # pyrefly: ignore[bad-argument-type]
-            gm.saved_tensors_hooks_unpack_0
-        ),
+) -> tuple[tuple[str, int, str], ...]:
+    # Key each hash by its node's position: wrapped nodes without a hash would
+    # otherwise let the remaining hashes shift between nodes.
+    return tuple(
+        (module_name, node_index, cache_hash)
+        for module_name, module in _iter_named_graph_modules(gm)
+        for node_index, node in enumerate(module.graph.nodes)
+        if (cache_hash := _validated_user_cache_hash(node)) is not None
     )
 
 
@@ -636,7 +655,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
             raise AssertionError("Triton is not available")
 
         triton_kernels = []
-        for module in _iter_graph_modules(gm):
+        for _, module in _iter_named_graph_modules(gm):
             for node in module.graph.nodes:
                 triton_kernels.extend(self._iter_triton_kernels_from_node(node))
 
@@ -677,9 +696,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         self.aot_config = aot_config
         self.act_input_paths = tuple(act_input_paths)
         self._record_runtime_state(gm)
-        self.saved_tensors_hooks_fx_wrap_cache_hashes = (
-            _collect_saved_tensors_hooks_fx_wrap_cache_hashes(gm)
-        )
+        self.wrapped_user_cache_hashes = _collect_wrapped_user_cache_hashes(gm)
         self.sac_context_fn_hashes = _collect_context_fn_hashes(gm)
 
         # node.meta is stripped by GraphModule.__reduce__, so preserve the
@@ -689,8 +706,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         # a frame per annotation value, producing graphs that differ only here.
         self.constant_annotations = tuple(
             (module_name, node_index, annotations)
-            for module_name, module in gm.named_modules()
-            if isinstance(module, torch.fx.GraphModule)
+            for module_name, module in _iter_named_graph_modules(gm)
             for node_index, node in enumerate(module.graph.nodes)
             if (annotations := _get_constant_annotations(node))
         )
