@@ -147,6 +147,7 @@ if TYPE_CHECKING:
 
     from torch._higher_order_ops.effects import _EffectType
     from torch.fx import GraphModule
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.fx.graph import Graph
 
     from .codegen.wrapper import PythonWrapperCodegen
@@ -432,7 +433,7 @@ class GraphLowering(torch.fx.Interpreter):
         name: str | None = None,
         inputs_to_check: Sequence[int] | None = None,
         fx_wrapper: bool = False,
-        get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] | None = None,
+        get_decomp_fn: Callable[..., _DecompositionTable] | None = None,
         partition_plan: GraphPartitionPlan | None = None,
     ) -> None:
         super().__init__(gm)
@@ -580,10 +581,9 @@ class GraphLowering(torch.fx.Interpreter):
         # Buffers that share memory through a realized alias (e.g. the output of a
         # fallback view kernel such as aten.view.dtype), in both directions: the
         # aliased buffer maps to its aliases and each alias to the buffer it
-        # aliases. Built incrementally by buffers_sharing_memory, while lowering
-        # and then for the scheduler, from the tail of self.buffers: buffers are
-        # only appended to it, and an alias that a buffer gets after it was
-        # indexed is not seen.
+        # aliases. Built incrementally by buffers_sharing_memory from the tail of
+        # self.buffers: buffers are only appended to it, and an alias that a
+        # buffer gets after it was indexed is not seen.
         self._buffer_aliases: defaultdict[str, list[str]] = defaultdict(list)
         self._buffer_aliases_indexed_upto: int = 0
         self.name_to_op: dict[str, ir.Operation] = {}
@@ -2133,7 +2133,14 @@ class GraphLowering(torch.fx.Interpreter):
             return None
         if is_call_function:
             args, kwargs = self.fetch_args_kwargs_from_env(n)
-            origins |= gather_origins(args, kwargs)
+            origin_args = args
+            if n.target is operator.getitem and isinstance(
+                args[0], (list, tuple, dict)
+            ):
+                # The other items don't matter. A foreach op has a getitem for each of
+                # its items, so gathering the origins of all of them is quadratic.
+                origin_args = (args[0][args[1]],)
+            origins |= gather_origins(origin_args, kwargs)
             self._realize_inputs_at_context_boundaries(n)
         node_mempool = self._get_node_mempool(n)
         if node_mempool is not None and self.disable_cudagraphs_reason is None:
@@ -3397,6 +3404,11 @@ class GraphLowering(torch.fx.Interpreter):
 
     def get_output_names(self) -> list[str]:
         return self._get_output_names(self.graph_outputs)
+
+    @functools.cached_property
+    def final_output_names(self) -> OrderedSet[str]:
+        """The output names for codegen, which looks up each buffer that it reuses."""
+        return OrderedSet(self.get_output_names())
 
     def is_zero_dim_cpu_buffer(self, name: str) -> bool:
         """Check CPU scalar eligibility, not whether codegen unwraps the buffer.

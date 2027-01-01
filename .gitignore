@@ -308,6 +308,9 @@ agent_space/
 # Downloaded bazel
 tools/bazel
 
+# Personal CMake presets
+CMakeUserPresets.json
+
 # Visual Studio Code files
 .vs
 /.vscode/*

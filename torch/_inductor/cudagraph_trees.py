@@ -88,6 +88,7 @@ from torch._inductor.cudagraph_utils import (
     PlaceholderInfo,
     WrappedFunction,
 )
+from torch._inductor.utils import is_accelerator_initialized
 from torch._library.opaque_object import is_custom_class_obj
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.storage import UntypedStorage
@@ -402,10 +403,7 @@ def get_manager(
         accelerator = torch.accelerator.current_accelerator()
         if accelerator is None or not tree_backend.is_graph_tree_backend_available():
             return None
-        device_module = torch.get_device_module(accelerator)
-        is_initialized = getattr(device_module, "is_initialized", None)
-        # Device modules without is_initialized are assumed ready.
-        if is_initialized is not None and not is_initialized():
+        if not is_accelerator_initialized(accelerator):
             return None
         device_index = torch.accelerator.current_device_index()
 
@@ -2588,6 +2586,7 @@ class CUDAGraphTreeManager:
         # mod2(mod1(x)).sum().backward()
 
         self.running_forwards_with_pending_backwards = False
+        self.backward_graph_task_id = -1
         self.mode: CompilationMode | None = None
 
         self.disable_invalidate_aliases = (
@@ -2610,13 +2609,14 @@ class CUDAGraphTreeManager:
         if self.mode == CompilationMode.FORWARD:
             self.running_forwards_with_pending_backwards = True
         elif self.mode == CompilationMode.BACKWARD:
-            self.running_forwards_with_pending_backwards = False
+            self.set_to_running_backward()
 
         return out
 
     def set_to_running_backward(self) -> None:
         self.running_forwards_with_pending_backwards = False
         self.mode = CompilationMode.BACKWARD
+        self.backward_graph_task_id = torch._C._current_graph_task_id()
 
     def _get_cuda_graph_recorded_tensor_checker(self) -> Callable[[Tensor], bool]:
         return (
@@ -3120,7 +3120,14 @@ class CUDAGraphTreeManager:
         if self.user_invoked_mark_step():
             return True
 
+        if self.in_running_backward_graph_task():
+            return False
+
         return not self.running_forwards_with_pending_backwards
+
+    def in_running_backward_graph_task(self) -> bool:
+        graph_task_id = torch._C._current_graph_task_id()
+        return graph_task_id != -1 and graph_task_id == self.backward_graph_task_id
 
     def in_new_torch_compile_invocation(
         self, curr_generation: int | None = None
@@ -3311,6 +3318,7 @@ class CUDAGraphTreeManager:
         if (
             function_id in self.warned_functions
             or not self.in_new_torch_compile_invocation()
+            or self.in_running_backward_graph_task()
         ):
             return
 

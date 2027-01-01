@@ -429,6 +429,5 @@ void C10dLogger::log(const C10dLoggingData& data) {
   for (const auto& [key, value] : data.strings) {
     LOG(INFO) << key << ": " << value;
   }
-  return;
 }
 } // namespace c10d
