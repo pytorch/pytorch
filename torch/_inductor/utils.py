@@ -4385,6 +4385,14 @@ def get_device_tflops(
     return _get_device_tflops(dtype, resolved_device, is_tf32)
 
 
+def is_accelerator_initialized(accelerator: torch.device) -> bool:
+    is_initialized = getattr(
+        torch.get_device_module(accelerator), "is_initialized", None
+    )
+    # Device modules without is_initialized are assumed ready.
+    return is_initialized is None or is_initialized()
+
+
 def _current_accelerator_device() -> torch.device | None:
     accelerator = torch.accelerator.current_accelerator(check_available=True)
     if accelerator is None:

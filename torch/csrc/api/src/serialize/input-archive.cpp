@@ -135,14 +135,14 @@ void InputArchive::load_from(
 
 void InputArchive::load_from(
     const std::function<size_t(uint64_t, void*, size_t)>& read_func,
-    const std::function<size_t(void)>& size_func,
+    const std::function<size_t()>& size_func,
     std::optional<torch::Device> device /*= std::nullopt*/) {
   using caffe2::serialize::ReadAdapterInterface;
   class OurAdapter : public ReadAdapterInterface {
    public:
     OurAdapter(
         const std::function<size_t(uint64_t, void*, size_t)>& read_func,
-        const std::function<size_t(void)>& size_func)
+        const std::function<size_t()>& size_func)
         : read_func_(read_func), size_func_(size_func) {}
     size_t size() const override {
       return size_func_();
@@ -157,7 +157,7 @@ void InputArchive::load_from(
     // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members)
     const std::function<size_t(uint64_t, void*, size_t)>& read_func_;
     // NOLINTNEXTLINE(cppcoreguidelines-avoid-const-or-ref-data-members)
-    const std::function<size_t(void)>& size_func_;
+    const std::function<size_t()>& size_func_;
   };
   module_ = torch::jit::load(
       std::make_unique<OurAdapter>(read_func, size_func), device);

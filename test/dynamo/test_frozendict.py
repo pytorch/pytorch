@@ -580,17 +580,49 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(*args), fn(*args))
 
-    def test_expanded_proxy_keyword_fallback(self):
-        def fn(x, d):
-            try:
-                return frozendict(a=x + 1, **d.keys().mapping)["a"]
-            except TypeError:
-                return x - 1
+    def test_inlined_literal_keywords(self):
+        def make(y):
+            return frozendict(a=y)
+
+        def fn(x):
+            return make(x + 1)["a"] + 1
 
         x = torch.ones(1)
-        self.assert_fallback(
-            fn, x, dict(a=x), reason="keyword names without a runtime key source"
+        counter = CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=counter, fullgraph=True)(x), fn(x))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_inlined_expanded_keywords(self):
+        def make(d):
+            return frozendict(**d)
+
+        def fn(x, d):
+            return x + 1, make(d)
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        for _ in range(2):
+            key = "".join(["runtime", "_key"])
+            value, result = compiled(x, {key: x})
+            self.assertEqual(value, x + 1)
+            self.assertIs(next(iter(result)), key)
+            self.assertIs(result[key], x)
+        self.assertEqual(counter.frame_count, 0)
+
+    def test_expanded_proxy_keyword_fallback(self):
+        def fn(x, d):
+            return frozendict(a=x + 1, **d.keys().mapping)
+
+        x = torch.ones(1)
+        result = self.assert_fallback(
+            fn, x, dict(b=x), reason="keyword names without a runtime key source"
         )
+        self.assertIs(result["b"], x)
+        with self.assertRaisesRegex(
+            TypeError, "multiple values for keyword argument 'a'"
+        ):
+            torch.compile(fn, backend="eager")(x, dict(a=x))
 
     def test_lazy_member_alias(self):
         global _frozen_tensor
