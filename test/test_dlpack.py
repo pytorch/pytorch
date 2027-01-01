@@ -726,8 +726,8 @@ class TestTorchDlPackDevice(TestCase):
                     error_kind);
   }
   {
-    // A 1 PiB request cannot be satisfied, so the allocator must
-    // report the out-of-memory kind, with no backtrace in the message.
+    // A 1 PiB CPU request cannot be satisfied; std::bad_alloc is a plain
+    // c10::Error, so the kind is RuntimeError, with no backtrace.
     struct OomError {
       std::string kind;
       std::string message;
@@ -765,7 +765,50 @@ class TestTorchDlPackDevice(TestCase):
         "error message should not contain a C++ backtrace, got ",
         oom_error.message);
   }
-            // Test 3: managed_tensor_from_py_object_no_sync
+            // The same 1 PiB request on a CUDA device raises
+        // c10::OutOfMemoryError, so the kind is OutOfMemoryError.
+        if (tensor.is_cuda()) {
+          struct CudaOomError {
+            std::string kind;
+            std::string message;
+          };
+          CudaOomError cuda_oom_error;
+          auto set_cuda_oom_error = [](void* ctx, const char* kind,
+                                       const char* message) {
+            auto* error = static_cast<CudaOomError*>(ctx);
+            error->kind = kind;
+            error->message = message;
+          };
+          DLTensor cuda_huge_prototype{};
+          cuda_huge_prototype.device.device_type = kDLCUDA;
+          cuda_huge_prototype.device.device_id = tensor.get_device();
+          cuda_huge_prototype.ndim = 1;
+          int64_t cuda_huge_shape[1] = {int64_t{1} << 48};
+          cuda_huge_prototype.shape = cuda_huge_shape;
+          cuda_huge_prototype.dtype.code = kDLFloat;
+          cuda_huge_prototype.dtype.bits = 32;
+          cuda_huge_prototype.dtype.lanes = 1;
+          DLManagedTensorVersioned* cuda_huge_out = nullptr;
+          int cuda_huge_result = api->managed_tensor_allocator(
+              &cuda_huge_prototype,
+              &cuda_huge_out,
+              &cuda_oom_error,
+              set_cuda_oom_error);
+          TORCH_CHECK(
+              cuda_huge_result == -1,
+              "Allocator should fail for a 1 PiB CUDA request");
+          TORCH_CHECK(cuda_huge_out == nullptr);
+          TORCH_CHECK(
+              cuda_oom_error.kind == "OutOfMemoryError",
+              "expected OutOfMemoryError, got ",
+              cuda_oom_error.kind);
+          TORCH_CHECK(
+              cuda_oom_error.message.find("Exception raised from") ==
+                  std::string::npos,
+              "error message should not contain a C++ backtrace, got ",
+              cuda_oom_error.message);
+        }
+        // Test 3: managed_tensor_from_py_object_no_sync
             {
                 std::unique_ptr<PyObject, decltype(&Py_DecRef)> py_obj(
                     THPVariable_Wrap(tensor), &Py_DecRef);
