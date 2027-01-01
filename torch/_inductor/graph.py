@@ -1202,20 +1202,17 @@ class GraphLowering(torch.fx.Interpreter):
             return self.get_dtype(m.group(1))
         raise KeyError(f"could not find {buffer_name}")
 
-    def get_accumulate_dtype(self, buffer_name: str) -> torch.dtype:
+    def get_mutation_view_dtype(self, buffer_name: str) -> torch.dtype | None:
         """
-        The dtype an atomic_add to buffer_name adds in. This is the dtype of the
-        mutated view, which can differ from its storage dtype (get_dtype).
+        If buffer_name writes through a dtype view, the dtype of that view, which
+        an atomic_add must add in. get_dtype gives the storage dtype. None if there
+        is no such view; see MutationLayoutSHOULDREMOVE.get_mutation_view_dtype.
         """
-        storage_dtype = self.get_dtype(buffer_name)
         buf = self.name_to_buffer.get(buffer_name)
         layout = buf.get_layout() if buf is not None else None
         if not isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
-            return storage_dtype
-        view_dtype = layout.dtype
-        return (
-            storage_dtype if torch.bool in (view_dtype, storage_dtype) else view_dtype
-        )
+            return None
+        return layout.get_mutation_view_dtype()
 
     def get_numel(self, buffer_name: str) -> int | Expr:
         if buffer_name in self.constants:

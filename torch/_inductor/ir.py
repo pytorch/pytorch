@@ -6163,19 +6163,31 @@ class MutationLayoutSHOULDREMOVE(Layout):
             raise AssertionError("Expected isinstance(layout, Layout)")
         return layout
 
+    def get_mutation_view_dtype(self) -> torch.dtype | None:
+        """
+        The dtype of the dtype view being written through, or None if the target
+        has its storage's dtype. Also None if either dtype is bool, since codegen
+        loads and stores bool by value.
+        """
+        view_dtype, storage_dtype = self.dtype, self.get_buffer().get_dtype()
+        if view_dtype == storage_dtype or torch.bool in (view_dtype, storage_dtype):
+            return None
+        return view_dtype
+
     def bitcast_to_storage_dtype(self, node: Pointwise) -> Pointwise:
         """
         Stores write raw storage, whose dtype differs from the target's when the
         target is a dtype view. This is the store side of the bitcast in
         ReinterpretView.make_loader.
         """
-        view_dtype, storage_dtype = self.dtype, self.get_buffer().get_dtype()
-        # Codegen loads and stores bool by value, so leave it alone
-        if view_dtype == storage_dtype or torch.bool in (view_dtype, storage_dtype):
+        view_dtype = self.get_mutation_view_dtype()
+        if view_dtype is None:
             return node
         if isinstance(node, Scatter) and node.scatter_mode is not None:
-            # read-modify-write: codegen must add in the view dtype
+            # read-modify-write: codegen must add in the view dtype, see
+            # GraphLowering.get_mutation_view_dtype
             return node
+        storage_dtype = self.get_buffer().get_dtype()
         loader = node.make_loader()
 
         def inner_fn(index: Sequence[Expr]) -> OpsValue:

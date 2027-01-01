@@ -1337,7 +1337,17 @@ class HalideKernel(SIMDKernel):
         if mode is None:
             line = f"{var}[{index_str}] = hl.cast({halide_type(dtype)}, {value_str})"
         elif mode == "atomic_add":
-            line = f"{var}[{index_str}] += hl.cast({halide_type(dtype)}, {value_str})"
+            view_dtype = V.graph.get_mutation_view_dtype(name)
+            if view_dtype is None:
+                line = (
+                    f"{var}[{index_str}] += hl.cast({halide_type(dtype)}, {value_str})"
+                )
+            else:
+                old = f"hl.reinterpret({halide_type(view_dtype)}, {var}[{index_str}])"
+                new = f"{old} + hl.cast({halide_type(view_dtype)}, {value_str})"
+                line = (
+                    f"{var}[{index_str}] = hl.reinterpret({halide_type(dtype)}, {new})"
+                )
         else:
             raise NotImplementedError(f"store mode={mode}")
         self.body.writeline(DeferredLine(name, line))
