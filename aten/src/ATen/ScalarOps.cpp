@@ -2,7 +2,6 @@
 #include <ATen/Dispatch_v2.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/ScalarOps.h>
-#include <ATen/core/LegacyTypeDispatch.h>
 
 #include <unordered_set>
 
@@ -51,11 +50,30 @@ Tensor& scalar_fill(Tensor& self, const Scalar& value) {
   return self;
 }
 
-Tensor scalar_tensor_static(const Scalar& s, std::optional<ScalarType> dtype_opt, std::optional<Device> device_opt) {
-  at::tracer::impl::NoTracerDispatchMode tracer_guard;
-  at::AutoDispatchBelowAutograd mode;
+Tensor scalar_tensor_static(
+    const Scalar& s,
+    std::optional<ScalarType> dtype_opt,
+    std::optional<Device> device_opt) {
+  const ScalarType dtype = dtype_or_default(dtype_opt);
   Tensor result = at::detail::empty_cpu(
-      {}, dtype_opt, std::nullopt, device_opt, std::nullopt, std::nullopt);
+      {}, dtype, std::nullopt, device_opt, std::nullopt, std::nullopt);
+  const ScalarType stype = s.type();
+  // Fast-path the three Scalar::type() dtypes that scalar_to_tensor passes
+  // directly, skipping the AT_DISPATCH_V2 switch while reusing fill_inplace.
+  if (dtype == stype) {
+    if (dtype == kLong) {
+      fill_inplace<int64_t>(result, s);
+      return result;
+    }
+    if (dtype == kDouble) {
+      fill_inplace<double>(result, s);
+      return result;
+    }
+    if (dtype == kBool) {
+      fill_inplace<bool>(result, s);
+      return result;
+    }
+  }
   scalar_fill(result, s);
   return result;
 }
@@ -68,7 +86,9 @@ Tensor scalar_tensor_static(const Scalar& s, std::optional<ScalarType> dtype_opt
 //
 // If you modify this, you will need to adjust the blocklist in
 // tools/pyi/gen_pyi.py (and add hardcoded signatures for these
-// functions.)
+// functions) and `_ALLOW_NUMBERS_AS_TENSORS` in
+// tools/autograd/gen_python_functions.py (checked by
+// TestEmitFastPath.test_allow_numbers_as_tensors_sync).
 bool should_allow_numbers_as_tensors(std::string_view name) {
   static const std::unordered_set<std::string_view> allowed = {
       "add",

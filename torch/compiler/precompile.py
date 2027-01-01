@@ -1,11 +1,9 @@
-"""Public ``torch.compiler.precompile`` surface.
+"""Public ``torch.compiler.precompile`` surface, also importable as ``torch.precompile``.
 
-Prototype API: capture ``fn`` ahead of time from the caller's own calls and lower
-it to a self-contained Python source artifact plus an acceleration cache, then
-reload it in a fresh process. See :func:`capture` and :func:`load`, and Note
+Capture ``fn`` ahead of time from the caller's own calls and lower it to a
+self-contained Python source artifact plus an acceleration cache, then reload it
+in a fresh process. See :func:`capture` and :func:`load`, and Note
 [precompile programming model] in ``torch/_precompile.py`` for the contract.
-Signatures, error types and the artifact format may change between releases
-without a deprecation cycle.
 
 Distinct from ``torch._dynamo.config.caching_precompile`` (a ``torch.compile``
 guard-serialization caching mode), despite the shared word.

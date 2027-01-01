@@ -37,6 +37,7 @@ import itertools
 import json
 import os
 import posixpath
+import random
 import re
 import shlex
 import shutil
@@ -3108,6 +3109,7 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             "A_CLAUDE_ARGS",
             "B_CLAUDE_ARGS",
             # The canary share and opt-in list, read by prepare's routing step.
+            "BOT_LABEL_TIME",
             "PERCENT",
             "AUTHORS",
             "PR_AUTHOR",
@@ -5175,11 +5177,12 @@ class TestThePrConversationReachesTheReview(unittest.TestCase):
         "steps.freshness.outputs.fresh == 'true' && "
         "steps.freshness.outputs.too_large != 'true'"
     )
+    WRITERS = ("review", "review_sandbox")
 
     def setUp(self):
-        text = STAGE2.read_text()
-        self.prepare = strip_comments(job_block(text, "prepare"))
-        self.review = strip_comments(job_block(text, "review"))
+        self.text = STAGE2.read_text()
+        self.prepare = strip_comments(job_block(self.text, "prepare"))
+        self.review = strip_comments(job_block(self.text, "review"))
 
     def _step(self, job: str, name: str) -> str:
         hits = re.split(r"(?m)^      -(?: |$)", job)
@@ -5191,20 +5194,136 @@ class TestThePrConversationReachesTheReview(unittest.TestCase):
         out = re.search(r"fetch_pr_comments\.py .*--out (\S+)", fetch)
         self.assertIsNotNone(out, "the fetch step no longer names its output")
         f = out.group(1)
-        self.assertIn(f'wc -l < {f})" -ne 0', fetch)
-        self.assertIn(
-            f"{{ printf 'comments='; cat {f}; echo; }} >> \"$GITHUB_OUTPUT\"", fetch
-        )
+        self.assertIn(f"COMMENTS=$(gzip -9nc {f} | ", fetch)
         outputs = mapping_items(indented_block(self.prepare, "outputs:"))
         self.assertEqual(
             norm_expr(outputs["comments"]), "${{ steps.conversation.outputs.comments }}"
         )
-        write = self._step(self.review, "Write the PR conversation")
-        self.assertEqual(
-            env_values(write, "PR_COMMENTS"), ["${{ needs.prepare.outputs.comments }}"]
+        for job in self.WRITERS:
+            write = self._step(
+                strip_comments(job_block(self.text, job)), "Write the PR conversation"
+            )
+            self.assertEqual(
+                env_values(write, "PR_COMMENTS"),
+                ["${{ needs.prepare.outputs.comments }}"],
+            )
+            self.assertIn(f"> {self.PATH}\n", write)
+            self.assertNotIn("continue-on-error", write)
+            self.assertIn(
+                "\n        if: steps.diff.outputs.too_large == 'false'\n", write
+            )
+
+    def _fetch(self, conversation: str, td: str) -> tuple:
+        """Run prepare's step on `conversation`; its process and its outputs."""
+        (Path(td) / "conversation").write_text(conversation)
+        proc, out = run_step(
+            job_block(self.text, "prepare"),
+            "Fetch the PR conversation",
+            td,
+            {
+                "REPO": "o/r",
+                "PR_NUMBER": "1",
+                "HEAD_SHA": STUB_API_HEAD,
+                "BASE_SHA": STUB_API_BASE,
+            },
+            {"python3": "#!/bin/bash\ncp conversation pr-comments.json\n"},
         )
-        self.assertIn('[ -z "$PR_COMMENTS" ]', write)
-        self.assertIn(f"printf '%s' \"$PR_COMMENTS\" > {self.PATH}", write)
+        return proc, sole_outputs(self, out.read_text())
+
+    def _encode(self, conversation: str, td: str) -> str:
+        proc, outputs = self._fetch(conversation, td)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return outputs["comments"]
+
+    def _decode(self, job: str, value: str, td: str):
+        """Run `job`'s step on `value`; its process and the file it wrote."""
+        written = Path(td) / "pr-comments.json"
+        written.unlink(missing_ok=True)
+        proc, _ = run_step(
+            job_block(self.text, job),
+            "Write the PR conversation",
+            td,
+            {"PR_COMMENTS": value},
+            {},
+            rewrite=lambda body: body.replace("/tmp/", f"{td}/"),
+        )
+        return proc, written
+
+    @staticmethod
+    def _conversation(body: str) -> str:
+        return json.dumps(
+            {"previous_review_sha": "", "items": [{"body": body}]},
+            separators=(",", ":"),
+        )
+
+    def test_both_review_jobs_get_the_conversation_byte_for_byte(self):
+        # Text the runner's secret masker matches; it drops an output it would
+        # change.
+        masked = [
+            '-H "Authorization: Bearer ${HF_TOKEN}"',
+            "redis://user:secret@cache.invalid/0",
+        ]
+        # Growing bodies, so base64 needs every amount of padding.
+        bodies = [*masked, *("\u00e9 \U0001f600 " + "x7Q" * n for n in range(12))]
+        padding = set()
+        for body in bodies:
+            conversation = self._conversation(body)
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as td:
+                value = self._encode(conversation, td)
+                padding.add(value.count("."))
+                self.assertRegex(
+                    value, r"\A([A-Za-z0-9,:]{32} )*[A-Za-z0-9,:]{1,32}\.* \Z"
+                )
+                for job in self.WRITERS:
+                    proc, written = self._decode(job, value, td)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(written.read_text(), conversation, job)
+        self.assertEqual(padding, {0, 1, 2}, "a padding length went untested")
+
+    def test_the_largest_conversation_fits_the_environment_variable(self):
+        import fetch_pr_comments
+
+        # Random printable ASCII, the least compressible text the JSON can hold.
+        rng = random.Random(0)
+        alphabet = [chr(c) for c in range(32, 127) if chr(c) not in '"\\']
+        room = fetch_pr_comments.MAX_TOTAL_BYTES - len(self._conversation(""))
+        conversation = self._conversation("".join(rng.choices(alphabet, k=room)))
+        self.assertEqual(len(conversation), fetch_pr_comments.MAX_TOTAL_BYTES)
+        with tempfile.TemporaryDirectory() as td:
+            value = self._encode(conversation, td)
+            # Linux's MAX_ARG_STRLEN, which counts the name, `=` and the NUL.
+            self.assertLess(len(f"PR_COMMENTS={value}") + 1, 128 * 1024)
+            for job in self.WRITERS:
+                proc, written = self._decode(job, value, td)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(written.read_text(), conversation, job)
+
+    def test_a_file_that_is_not_one_object_is_not_handed_over(self):
+        whole = self._conversation("hi")
+        for text in ("", "\n", "null", "[]", whole[:-1], whole + whole):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as td:
+                proc, outputs = self._fetch(text, td)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("not one JSON object", proc.stdout)
+                self.assertNotIn("comments", outputs)
+
+    def test_a_missing_or_damaged_conversation_fails_the_review(self):
+        with tempfile.TemporaryDirectory() as td:
+            value = self._encode(self._conversation("please fix this " * 20), td)
+            damaged = {
+                "empty": "",
+                "cut": value[: len(value) // 2],
+                "one character short": value.rstrip(" .")[:-1],
+                "altered": value[:40] + ("A" if value[40] != "A" else "B") + value[41:],
+                # Decodes in full before base64 fails: only pipefail sees it.
+                "followed by junk": value + "!",
+                "not encoded": self._conversation("hi"),
+            }
+            for job in self.WRITERS:
+                for what, bad in damaged.items():
+                    with self.subTest(job=job, value=what):
+                        proc, _ = self._decode(job, bad, td)
+                        self.assertNotEqual(proc.returncode, 0)
 
     def test_the_model_is_granted_and_told_the_path(self):
         # Stage A is the reviewer; stage B only copies its review.
@@ -6950,6 +7069,70 @@ class TestThePrCheckoutIsNotAFullClone(unittest.TestCase):
         self.assertIn("did not arrive", proc.stdout + proc.stderr)
 
 
+class TestTheRequiredFetchesRetry(unittest.TestCase):
+    """GitHub answers some fetches with a 429 or a 5xx; without the merge base
+    there is no diff, so an unretried one costs the review."""
+
+    STEPS = (
+        ("review", "Fetch the merge base"),
+        ("review_sandbox", "Build the diff and apply the size gate"),
+    )
+
+    def _run(self, job: str, step: str, fail_first: int) -> tuple:
+        """The step with a `git` whose first `fail_first` fetches fail, and any
+        that does not name the merge base: its process, how many fetches it made
+        and the seconds it slept before each."""
+        with tempfile.TemporaryDirectory() as td:
+            calls = Path(td) / "fetches"
+            slept = Path(td) / "slept"
+            calls.write_text("")
+            slept.write_text("")
+            git = f"""#!/bin/bash
+case " $* " in
+  *" fetch "*{STUB_API_BASE}*)
+    echo x >> {calls}; [ "$(wc -l < {calls})" -gt {fail_first} ] ;;
+  *" fetch "*) exit 1 ;;
+  *" rev-parse "*) echo {"c" * 40} ;;
+esac
+"""
+            proc, _ = run_step(
+                job_block(STAGE2.read_text(), job),
+                step,
+                td,
+                {
+                    "HEAD_SHA": STUB_API_HEAD,
+                    "MERGE_BASE_SHA": STUB_API_BASE,
+                    "REPO": "o/r",
+                    "MAX_CHANGED_FILES": "10",
+                    "MAX_DIFF_BYTES": "10",
+                },
+                {"git": git, "sleep": f'#!/bin/bash\necho "$1" >> {slept}\n'},
+                rewrite=lambda body: body.replace("/tmp/", f"{td}/"),
+            )
+            return (
+                proc,
+                len(calls.read_text().split()),
+                [int(s) for s in slept.read_text().split()],
+            )
+
+    def test_a_failed_fetch_is_retried_until_it_succeeds(self):
+        for job, step in self.STEPS:
+            for failures in range(5):
+                with self.subTest(job=job, failures=failures):
+                    proc, fetches, slept = self._run(job, step, failures)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(fetches, failures + 1)
+                    self.assertEqual(slept, [10, 20, 30, 40][:failures])
+
+    def test_a_fetch_that_never_succeeds_fails_the_step(self):
+        for job, step in self.STEPS:
+            with self.subTest(job=job):
+                proc, fetches, slept = self._run(job, step, 99)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("::error::could not fetch", proc.stdout)
+                self.assertEqual((fetches, slept), (5, [10, 20, 30, 40]))
+
+
 class TestTheInterdiffReachesTheReview(unittest.TestCase):
     """A re-review is told what the author changed since the last automated review.
 
@@ -7411,11 +7594,17 @@ class TestTheProvenanceGuardsRejectWhenTheyDisagree(unittest.TestCase):
         read from the API, not whoever triggered the run."""
         prepare = strip_comments(job_block(STAGE2.read_text(), "prepare"))
         step = named_step(prepare, "Choose the review's runner")
+        self.assertLess(prepare.index("id: conversation"), prepare.index("id: route"))
         self.assertRegex(step, r"(?m)^        id: route$")
         env = mapping_items(indented_block(step, "env"))
         self.assertEqual(
             env,
             {
+                "BOT_LABEL_TIME": (
+                    "${{ steps.coords.outputs.trigger_event == 'labeled' && "
+                    "github.event.workflow_run.actor.login == 'pytorch-bot[bot]' && "
+                    "github.event.workflow_run.created_at || '' }}"
+                ),
                 "PERCENT": "${{ vars.PR_REVIEW_SANDBOX_PERCENT }}",
                 "AUTHORS": "${{ vars.PR_REVIEW_SANDBOX_AUTHORS }}",
                 "PR_AUTHOR": "${{ steps.freshness.outputs.author }}",
@@ -7555,8 +7744,12 @@ class TestTheReadersPremisesStillHold(unittest.TestCase):
         (STAGE2, "prepare", "Download Stage-1 artifact"),
         (STAGE2, "prepare", "Close out an oversized request"),
         (STAGE2, "prepare", "Corroborate the claimed PR against the trusted API"),
+        (STAGE2, "prepare", "Fetch the PR conversation"),
         (STAGE2, "prepare", "Choose the review's runner"),
         (STAGE2, "review", "Fetch the merge base"),
+        (STAGE2, "review", "Write the PR conversation"),
+        (STAGE2, "review_sandbox", "Build the diff and apply the size gate"),
+        (STAGE2, "review_sandbox", "Write the PR conversation"),
         (STAGE1, "capture", "Capture PR coordinates"),
         (SUITE_CI, "test", "Refuse a suppressed or emptied suite"),
     )
@@ -7959,8 +8152,8 @@ def eval_atoms(node, ctx: dict) -> bool:
 
 class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
     """`review_sandbox` runs `review`'s two stages in the OSDC agent sandbox for
-    the PRs the canary routes to it. Its stage texts are `review`'s with the task
-    pod's paths, so a review differs only in where it ran. `review` also takes a
+    the PRs the canary routes to it. The sandbox maps paths, drops harness-managed
+    flags and grants Stage A directory Read for guide discovery. `review` also takes a
     PR whose sandbox review never started. Exactly one of the two writes a PR's
     verdict, and `publish` reads that job's verdict and result and names it."""
 
@@ -7973,6 +8166,13 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         "--setting-sources user",
         "--strict-mcp-config",
     )
+    # Glob checks its starting directory outside the sandbox working directory.
+    # This substitution allows reads throughout the public trusted worktree.
+    GUIDE_READS = (
+        "Read(//home/sandbox/trusted/REVIEW.md),"
+        "Read(//home/sandbox/trusted/**/REVIEW.md)"
+    )
+    TRUSTED_READ = "Read(//home/sandbox/trusted)"
     # DENIED_FLAGS["claude-code"] in pytorch/ci-infra
     # osdc/modules/agent-sandbox/dispatcher/harness.py at 97e9ea77: the
     # dispatcher refuses a stage carrying any of them with HTTP 403.
@@ -8089,7 +8289,13 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         }
         for what, text in hosted.items():
             with self.subTest(what=what):
-                self.assertEqual(sandbox[what], sandbox_paths(text))
+                expected = sandbox_paths(text)
+                if what == "A args":
+                    self.assertEqual(
+                        expected.count(self.GUIDE_READS), 1, "revisit GUIDE_READS"
+                    )
+                    expected = expected.replace(self.GUIDE_READS, self.TRUSTED_READ)
+                self.assertEqual(sandbox[what], expected)
 
     def test_no_runner_path_or_runner_expression_reaches_the_pod(self):
         allowed = {"${{ needs.prepare.outputs.pr_number }}", "${{ github.repository }}"}
@@ -8370,7 +8576,42 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 os.listdir(work / "pr"), [".git"], "the PR is objects only"
             )
 
-    def route(self, percent, pr="12345", authors="", author="a-contributor"):
+    def test_recent_review_command_only_affects_bot_relabels(self):
+        end = "2026-12-28T12:05:00Z"
+        command = "@pytorchbot review"
+        for time, user, body, label_time, expected in (
+            ("12:00:00", "Alice", command, end, "sandbox"),
+            ("11:59:59", "Alice", command, end, "hosted"),
+            ("12:05:01", "Alice", command, end, "hosted"),
+            ("12:04:00", "Bob", command, end, "hosted"),
+            ("12:04:00", "Alice", "@pytorchbot merge", end, "hosted"),
+            ("12:04:00", "Alice", command, "", "hosted"),
+        ):
+            comment = {
+                "created_at": f"2026-12-28T{time}Z",
+                "kind": "issue_comment",
+                "author": user,
+                "body": body,
+            }
+            with self.subTest(comment=comment, label_time=label_time):
+                route, _ = self.route(
+                    "0", authors='["alice"]', label_time=label_time, comment=comment
+                )
+                self.assertEqual(route, expected)
+        # Without a retained command, keep the normal routing decision.
+        self.assertEqual(
+            self.route("0", authors='["alice"]', label_time=end)[0], "hosted"
+        )
+
+    def route(
+        self,
+        percent,
+        pr="12345",
+        authors="",
+        author="a-contributor",
+        label_time="",
+        comment=None,
+    ):
         with tempfile.TemporaryDirectory() as td:
             # Unset, the variable's expression is ''.
             env = {
@@ -8378,7 +8619,11 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 "PERCENT": "" if percent is None else percent,
                 "AUTHORS": authors,
                 "PR_AUTHOR": author,
+                "BOT_LABEL_TIME": label_time,
             }
+            (Path(td) / "pr-comments.json").write_text(
+                json.dumps({"items": [comment] if comment else []})
+            )
             proc, out = run_step(
                 strip_comments(job_block(self.text, "prepare")),
                 "Choose the review's runner",

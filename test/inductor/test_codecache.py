@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 import base64
 import copy
+import enum
 import functools
 import hashlib
 import io
@@ -43,6 +44,7 @@ from torch._inductor.cache_key import (
     SYSTEM_CACHE_KEY_STRATEGY,
 )
 from torch._inductor.codecache import (
+    _get_stable_obj_key,
     _relocatable_command_line,
     BypassFxGraphCache,
     CacheabilityValidator,
@@ -80,6 +82,7 @@ from torch._inductor.triton_bundler import (
 )
 from torch._inductor.utils import clear_caches, fresh_cache
 from torch._library import capture_triton
+from torch._library._out_variant import register_out_variant
 from torch._subclasses import FakeTensorMode
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
 from torch._utils_internal import get_file_path
@@ -624,6 +627,84 @@ if not torch._library.opaque_object.is_custom_class(_CyclicOpaque):
     torch._library.opaque_object.register_custom_class(_CyclicOpaque, typ="symbolic")
 
 
+class _OpaqueWithMembers(torch._custom_class_base.CustomClassBase):
+    """Test helper: opaque type modelling an object like ProcessGroup.
+
+    ``tag`` and ``ident`` are non-callable USE_REAL members and ``level`` is a
+    USE_REAL method that Dynamo evaluates with the real object at trace time.
+    ``name`` is a bound method that is not registered, matching
+    ProcessGroup.name, whose repr used to leak the address into the key.
+    """
+
+    def __init__(self, tag: str, ident: int, level: int = 0):
+        self.tag = tag
+        self.ident = ident
+        self._level = level
+
+    def name(self) -> str:
+        return f"{self.tag}-{id(self)}"
+
+    def level(self) -> int:
+        return self._level
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle")
+
+
+if not torch._library.opaque_object.is_custom_class(_OpaqueWithMembers):
+    torch._library.opaque_object.register_custom_class(
+        _OpaqueWithMembers,
+        typ="symbolic",
+        members={
+            "tag": torch._library.opaque_object.MemberType.USE_REAL,
+            "ident": torch._library.opaque_object.MemberType.USE_REAL,
+            "level": torch._library.opaque_object.MemberType.USE_REAL,
+        },
+    )
+
+
+class _OpaqueWithArgs(torch._custom_class_base.CustomClassBase):
+    """Test helper: USE_REAL method that takes a parameter (with a default)."""
+
+    def name(self) -> str:
+        return "must not fall back to name"
+
+    def merge(self, other=None):
+        return other
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle")
+
+
+if not torch._library.opaque_object.is_custom_class(_OpaqueWithArgs):
+    torch._library.opaque_object.register_custom_class(
+        _OpaqueWithArgs,
+        typ="symbolic",
+        members={"merge": torch._library.opaque_object.MemberType.USE_REAL},
+    )
+
+
+class _OpaqueWithNonPrimitive(torch._custom_class_base.CustomClassBase):
+    """Test helper: USE_REAL member that returns a non-primitive value."""
+
+    def name(self) -> str:
+        return "must not fall back to name"
+
+    def pair(self):
+        return (1, 2)
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle")
+
+
+if not torch._library.opaque_object.is_custom_class(_OpaqueWithNonPrimitive):
+    torch._library.opaque_object.register_custom_class(
+        _OpaqueWithNonPrimitive,
+        typ="symbolic",
+        members={"pair": torch._library.opaque_object.MemberType.USE_REAL},
+    )
+
+
 def _custom_empty(*args: object, **kwargs: object) -> None:
     return None
 
@@ -887,6 +968,97 @@ class TestFxGraphCache(TestCase):
         self.assertIsNone(graph)
         self.assertEqual(cache_info, {})
         self.assertIs(find_entry.call_args.args[3], evaluate_guards)
+
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Skip in fbcode/sandcastle")
+    @unittest.skipIf(
+        not torch.distributed.is_available()
+        or not torch.distributed.is_gloo_available(),
+        "requires torch.distributed with gloo",
+    )
+    def test_process_group_cache_key_is_stable_across_processes(self):
+        # https://github.com/pytorch/pytorch/issues/189541
+        script = textwrap.dedent(
+            """
+            import torch
+            import torch.distributed as dist
+            from torch._dynamo.utils import counters
+            from torch._inductor import config
+            from torch._inductor.codecache import _get_stable_obj_key
+
+            config.fx_graph_cache = True
+            config.fx_graph_remote_cache = False
+            torch._dynamo.reset()
+
+            dist.init_process_group(
+                backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
+
+            @torch.library.custom_op("mylib::op_with_pg", mutates_args={})
+            def op_with_pg(x: torch.Tensor, pg: dist.ProcessGroup) -> torch.Tensor:
+                return x.sin()
+
+            @op_with_pg.register_fake
+            def op_with_pg_fake(x, pg):
+                return torch.empty_like(x)
+
+            @torch.compile(backend="inductor")
+            def f(x):
+                return op_with_pg(x, dist.group.WORLD)
+
+            f(torch.randn(4))
+            subgroup = dist.new_group(ranks=[0])
+            print(f"WORLD_KEY {_get_stable_obj_key(dist.group.WORLD)}")
+            print(f"SUBGROUP_KEY {_get_stable_obj_key(subgroup)}")
+            print(
+                "HITS "
+                f"{counters['inductor']['fxgraph_cache_hit']} "
+                f"{counters['aot_autograd']['autograd_cache_hit']}"
+            )
+            dist.destroy_process_group()
+            """
+        )
+
+        def run(env):
+            out = subprocess.check_output([sys.executable, "-c", script], env=env)
+            parsed = {}
+            for line in out.decode().splitlines():
+                tag, _, rest = line.partition(" ")
+                if tag in ("WORLD_KEY", "SUBGROUP_KEY", "HITS"):
+                    parsed[tag] = rest
+            self.assertEqual(
+                set(parsed),
+                {"WORLD_KEY", "SUBGROUP_KEY", "HITS"},
+                out.decode(),
+            )
+            return parsed
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = os.environ.copy()
+            env["TORCHINDUCTOR_CACHE_DIR"] = tmpdir
+            first = run(env)
+            second = run(env)
+
+        # USE_REAL member values are baked into the graph, so the key must
+        # capture all of them (methods included), not just the attributes...
+        for member in (
+            "size",
+            "rank",
+            "_get_backend_name",
+            "group_name",
+            "group_desc",
+        ):
+            self.assertIn(member, first["WORLD_KEY"])
+        # ...and it must not contain the ProcessGroup's address.
+        self.assertNotIn("0x", first["WORLD_KEY"])
+        self.assertNotIn("0x", first["SUBGROUP_KEY"])
+        # ...and must be identical in a fresh process with a fresh object.
+        self.assertEqual(first["WORLD_KEY"], second["WORLD_KEY"])
+        self.assertEqual(first["SUBGROUP_KEY"], second["SUBGROUP_KEY"])
+        # Distinct groups must not collide.
+        self.assertNotEqual(first["WORLD_KEY"], first["SUBGROUP_KEY"])
+        # With a stable key, the second process hits both compile caches.
+        self.assertEqual(first["HITS"], "0 0")
+        self.assertEqual(second["HITS"], "1 1")
 
     def _check_cpu_thread_count_cache_key_no_input(self, return_expr):
         script = textwrap.dedent(
@@ -2143,6 +2315,124 @@ class TestFxGraphCache(TestCase):
 
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
+    def _assert_multigpu_cache_miss_then_hit(
+        self, fn, x, *, enable_autograd_cache, check_outputs
+    ):
+        hit_bucket = (
+            ("aot_autograd", "autograd_cache_hit")
+            if enable_autograd_cache
+            else ("inductor", "fxgraph_cache_hit")
+        )
+
+        def reset_in_memory():
+            PyCodeCache.cache_clear(purge=True)
+            torch._dynamo.reset()
+            clear_caches()
+            counters.clear()
+
+        with (
+            fresh_cache(),
+            functorch_config.patch(
+                {
+                    "enable_autograd_cache": enable_autograd_cache,
+                    "enable_remote_autograd_cache": False,
+                }
+            ),
+        ):
+            with torch.accelerator.device_index(0):
+                check_outputs(torch.compile(fn)(x), 0)
+
+            reset_in_memory()
+            with torch.accelerator.device_index(1):
+                check_outputs(torch.compile(fn)(x), 1)
+            self.assertEqual(counters[hit_bucket[0]][hit_bucket[1]], 0)
+
+            reset_in_memory()
+            with torch.accelerator.device_index(1):
+                check_outputs(torch.compile(fn)(x), 1)
+            self.assertEqual(counters[hit_bucket[0]][hit_bucket[1]], 1)
+
+    @config.patch("fx_graph_cache", True)
+    @config.patch("fx_graph_remote_cache", False)
+    @parametrize("enable_autograd_cache", [False, True])
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @requires_gpu_and_triton
+    def test_cpu_input_accelerator_factory_device_guards(self, enable_autograd_cache):
+        """
+        Graphs with CPU tensor inputs that create unqualified accelerator tensors
+        must include the current accelerator device index in both FXGraphCache
+        and AOTAutogradCache keys.
+        """
+        device_type = self.device_type
+
+        def f(x):
+            return x + 1, torch.arange(4, device=device_type)
+
+        def check_outputs(out, idx):
+            self.assertEqual(out[0].device, torch.device("cpu"))
+            self.assertEqual(out[1].device, torch.device(f"{device_type}:{idx}"))
+            self.assertEqual(out[1], torch.arange(4, device=f"{device_type}:{idx}"))
+
+        self._assert_multigpu_cache_miss_then_hit(
+            f,
+            torch.ones(4),
+            enable_autograd_cache=enable_autograd_cache,
+            check_outputs=check_outputs,
+        )
+
+    @config.patch("fx_graph_cache", True)
+    @config.patch("fx_graph_remote_cache", False)
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @requires_gpu_and_triton
+    def test_cpu_input_to_accelerator_device_guards(self):
+        """
+        Graphs with CPU tensor inputs that move tensors to an unqualified
+        accelerator device must not hit another device's AOTAutogradCache entry.
+        """
+        device_type = self.device_type
+
+        def f(x):
+            return x.to(device_type) + 1
+
+        def check_outputs(out, idx):
+            self.assertEqual(out.device, torch.device(f"{device_type}:{idx}"))
+            self.assertEqual(out, torch.full((4,), 2.0, device=f"{device_type}:{idx}"))
+
+        self._assert_multigpu_cache_miss_then_hit(
+            f,
+            torch.ones(4),
+            enable_autograd_cache=True,
+            check_outputs=check_outputs,
+        )
+
+    @config.patch("fx_graph_cache", True)
+    @config.patch("fx_graph_remote_cache", False)
+    @parametrize("enable_autograd_cache", [False, True])
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @requires_gpu_and_triton
+    def test_gpu_input_unqualified_factory_device_guards(self, enable_autograd_cache):
+        """
+        Even when inputs already live on GPU 0, a graph that allocates on an
+        unqualified accelerator device must not reuse GPU 0's cache entry when
+        GPU 1 is current.
+        """
+        device_type = self.device_type
+
+        def f(x):
+            return x + 1, torch.arange(4, device=device_type)
+
+        def check_outputs(out, idx):
+            self.assertEqual(out[0].device, torch.device(f"{device_type}:0"))
+            self.assertEqual(out[1].device, torch.device(f"{device_type}:{idx}"))
+            self.assertEqual(out[1], torch.arange(4, device=f"{device_type}:{idx}"))
+
+        self._assert_multigpu_cache_miss_then_hit(
+            f,
+            torch.ones(4, device=f"{device_type}:0"),
+            enable_autograd_cache=enable_autograd_cache,
+            check_outputs=check_outputs,
+        )
+
     @_skip_if_gpu_unavailable
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -2400,6 +2690,42 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(torch.compile(fn)(x), fn(x))
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    @config.patch({"fx_graph_cache": True})
+    @config.patch({"fx_graph_remote_cache": False})
+    def test_custom_op_out_variant_change_misses(self):
+        with torch.library._scoped_library("mylib_out_change_fx", "FRAGMENT") as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            lib.define("f_out(Tensor x, Tensor(a!) out) -> ()")
+            lib.impl("f", lambda x: x.clone(), "CompositeExplicitAutograd")
+            lib.impl(
+                "f_out",
+                lambda x, out: [out.copy_(x), None][1],
+                "CompositeExplicitAutograd",
+            )
+            lib._register_fake("f", lambda x: torch.empty_like(x))
+            op = torch.ops.mylib_out_change_fx.f.default
+            out_op = torch.ops.mylib_out_change_fx.f_out.default
+
+            def fn(x):
+                return op(x * 2) + 1
+
+            x = torch.randn(8)
+            self.assertEqual(torch.compile(fn)(x), fn(x))
+            self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
+
+            self.reset()
+            self.assertEqual(torch.compile(fn)(x), fn(x))
+            self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+            self.reset()
+            register_out_variant(op, out_op)
+            self.addCleanup(
+                torch._library._out_variant._manual_out_variant_registry.pop, op, None
+            )
+            self.assertEqual(torch.compile(fn)(x), fn(x))
+            self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+            self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -4136,6 +4462,71 @@ class TestFxGraphCacheHashing(TestCase):
         details = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
         return FxGraphCachePickler(gm).get_key(details)
 
+    def _op_cache_key(self, *ops):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output(tuple(graph.call_function(op, (x,)) for op in ops))
+        return self._fx_graph_cache_key(torch.fx.GraphModule({}, graph), [])
+
+    def test_custom_op_declarative_registrations_affect_cache_key(self):
+        with torch.library._scoped_library("test_decl_regs", "FRAGMENT") as lib:
+            for name in ("symm", "auto_out", "manual_out"):
+                lib.define(f"{name}(Tensor x) -> Tensor")
+            lib.define("manual_out_impl(Tensor x, Tensor(a!) out) -> ()")
+            ops = {
+                name: getattr(torch.ops.test_decl_regs, name).default
+                for name in ("symm", "auto_out", "manual_out")
+            }
+            before = {name: self._op_cache_key(op) for name, op in ops.items()}
+
+            lib.register_symm_mem_args("symm", ["x"])
+            lib.define(
+                "auto_out.out(Tensor x, *, Tensor(a!) out) -> Tensor(a!)",
+                tags=(torch.Tag.out,),
+            )
+            register_out_variant(
+                ops["manual_out"], torch.ops.test_decl_regs.manual_out_impl.default
+            )
+            self.addCleanup(
+                torch._library._out_variant._manual_out_variant_registry.pop,
+                ops["manual_out"],
+                None,
+            )
+
+            for name, op in ops.items():
+                with self.subTest(name):
+                    self.assertNotEqual(before[name], self._op_cache_key(op))
+
+    def test_custom_op_registrations_bound_to_overload(self):
+        with torch.library._scoped_library("test_decl_owner", "FRAGMENT") as lib:
+            lib.define("f(Tensor x) -> Tensor")
+            lib.define("g(Tensor x) -> Tensor")
+            lib.define("f_out(Tensor x, Tensor(a!) out) -> ()")
+            lib.define("g_out(Tensor x, Tensor(a!) out) -> ()")
+            first = torch.ops.test_decl_owner.f.default
+            second = torch.ops.test_decl_owner.g.default
+            first_out = torch.ops.test_decl_owner.f_out.default
+            second_out = torch.ops.test_decl_owner.g_out.default
+            self.addCleanup(
+                torch._library._out_variant._manual_out_variant_registry.pop,
+                first,
+                None,
+            )
+            self.addCleanup(
+                torch._library._out_variant._manual_out_variant_registry.pop,
+                second,
+                None,
+            )
+
+            register_out_variant(first, first_out)
+            register_out_variant(second, second_out)
+            before = self._op_cache_key(first, second)
+            register_out_variant(first, second_out)
+            register_out_variant(second, first_out)
+            after = self._op_cache_key(first, second)
+
+        self.assertNotEqual(before, after)
+
     def _no_input_factory_graph(self, device=None):
         graph = torch.fx.Graph()
         kwargs: dict[str, Any] = {"dtype": torch.float32}
@@ -4331,6 +4722,141 @@ class TestFxGraphCacheHashing(TestCase):
                 self.assertEqual(key_1, key_2)
         finally:
             torch.set_num_threads(orig_num_threads)
+
+    def test_current_accelerator_device_index_in_cache_key(self):
+        with torch._subclasses.FakeTensorMode():
+            fake_cpu = torch.empty(4, device="cpu")
+            fake_cuda = torch.empty(4, device="cuda:0")
+
+        def make_input_and_arange_gm(input_val):
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["val"] = input_val
+            add = graph.call_function(torch.add, (x, 1))
+            add.meta["val"] = input_val
+            arange = graph.call_function(
+                torch.arange, (4,), {"device": torch.device("cuda")}
+            )
+            arange.meta["val"] = fake_cuda
+            graph.output((add, arange))
+            return torch.fx.GraphModule({}, graph)
+
+        def keys_for_devices(
+            gm, example_inputs, *, compile_on_one_rank=False, initialized=True
+        ):
+            pickler_gm = (
+                gm if gm is not None else torch.fx.GraphModule({}, torch.fx.Graph())
+            )
+            with (
+                torch.compiler.config.patch(compile_on_one_rank=compile_on_one_rank),
+                mock.patch.object(
+                    torch.accelerator,
+                    "current_accelerator",
+                    return_value=torch.device("cuda"),
+                ),
+                mock.patch.object(torch.accelerator, "is_available", return_value=True),
+                mock.patch(
+                    "torch._inductor.codecache.is_accelerator_initialized",
+                    return_value=initialized,
+                ),
+                mock.patch.object(
+                    torch.accelerator, "current_device_index", return_value=0
+                ) as get_device_index,
+            ):
+                details0 = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
+                key0 = FxGraphCachePickler(pickler_gm).get_key(details0)
+                get_device_index.return_value = 1
+                details1 = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
+                key1 = FxGraphCachePickler(pickler_gm).get_key(details1)
+                return key0, key1, get_device_index.call_count
+
+        with self.subTest("cpu_input_cuda_factory"):
+            key0, key1, _ = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu), [fake_cpu]
+            )
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("cpu_input_to_cuda"):
+            gm = torch.fx.symbolic_trace(lambda x: x.to("cuda") + 1)
+            for node in gm.graph.nodes:
+                if node.op == "placeholder":
+                    node.meta["example_value"] = fake_cpu
+                elif node.op in ("call_method", "call_function"):
+                    node.meta["example_value"] = fake_cuda
+            key0, key1, _ = keys_for_devices(gm, [fake_cpu])
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("gpu_input_unqualified_factory"):
+            key0, key1, _ = keys_for_devices(
+                make_input_and_arange_gm(fake_cuda), [fake_cuda]
+            )
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("no_graph_no_tensor_inputs"):
+            key0, key1, _ = keys_for_devices(None, [])
+            self.assertNotEqual(key0, key1)
+
+        with self.subTest("pure_cpu_graph_shares_cache_and_skips_device_query"):
+            gm = torch.fx.symbolic_trace(lambda x: x.sin())
+            for node in gm.graph.nodes:
+                if node.op in ("placeholder", "call_method"):
+                    node.meta["val"] = fake_cpu
+            key0, key1, calls = keys_for_devices(gm, [fake_cpu])
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
+
+        with self.subTest("compile_on_one_rank_omits_current_device_index"):
+            key0, key1, calls = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu),
+                [fake_cpu],
+                compile_on_one_rank=True,
+            )
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
+
+        with self.subTest("uninitialized_accelerator_skips_device_query"):
+            key0, key1, calls = keys_for_devices(
+                make_input_and_arange_gm(fake_cpu), [fake_cpu], initialized=False
+            )
+            self.assertEqual(key0, key1)
+            self.assertEqual(calls, 0)
+
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "Skip in fbcode/sandcastle")
+    @unittest.skipIf(IS_WINDOWS or not torch.cuda.is_available(), "needs fork and CUDA")
+    def test_accelerator_graph_cache_key_in_forked_child(self):
+        # A forked child of a process that initialized CUDA cannot initialize it
+        # again, but it can still compile, so it has to get a cache key.
+        script = textwrap.dedent(
+            """
+            import os
+            import traceback
+
+            import torch
+            from torch._inductor.codecache import FxGraphHashDetails
+
+            torch.cuda.init()
+            with torch._subclasses.FakeTensorMode():
+                fake_cuda = torch.empty(4, device="cuda:0")
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["val"] = fake_cuda
+            graph.output((x,))
+            gm = torch.fx.GraphModule({}, graph)
+
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    details = FxGraphHashDetails(gm, [fake_cuda], {}, [])
+                    print("INDEX", details.default_cuda_device_index, flush=True)
+                except Exception:
+                    traceback.print_exc()
+                finally:
+                    os._exit(0)
+            os.waitpid(pid, 0)
+            """
+        )
+        out = subprocess.check_output([sys.executable, "-c", script]).decode()
+        self.assertIn("INDEX 0", out)
 
     def test_compiled_fx_graph_hash_details_are_not_debug_logged(self):
         graph = torch.fx.Graph()
@@ -5891,6 +6417,124 @@ class TestFxGraphCacheHashing(TestCase):
                 )
 
             self.assertNotEqual(h_pure, h_mut)
+
+    def test_opaque_object_cache_key_uses_use_real_members(self):
+        key = _get_stable_obj_key(_OpaqueWithMembers("a", 1, level=5))
+        type_id = f"{_OpaqueWithMembers.__module__}.{_OpaqueWithMembers.__qualname__}"
+        self.assertEqual(
+            key, f"{type_id}:{repr([('ident', 1), ('level', 5), ('tag', 'a')])}"
+        )
+        # ``name`` is not a registered member, so it must not leak into the key.
+        self.assertNotIn("name", key)
+        self.assertNotIn("0x", key)
+
+    def test_opaque_object_cache_key_distinguishes_member_values(self):
+        base_obj = _OpaqueWithMembers("a", 1, level=0)
+        base = _get_stable_obj_key(base_obj)
+        self.assertEqual(base, _get_stable_obj_key(_OpaqueWithMembers("a", 1, level=0)))
+        # The result of a USE_REAL method is baked into the graph, so it must
+        # change the key even when the other members are equal.
+        self.assertNotEqual(
+            base, _get_stable_obj_key(_OpaqueWithMembers("a", 1, level=1))
+        )
+        self.assertNotEqual(
+            base, _get_stable_obj_key(_OpaqueWithMembers("b", 1, level=0))
+        )
+        self.assertNotEqual(
+            base, _get_stable_obj_key(_OpaqueWithMembers("a", 2, level=0))
+        )
+
+    def test_opaque_object_key_is_used_by_fx_graph_cache_pickler(self):
+        self.addCleanup(
+            FxGraphCachePickler._pickleable_type_cache.pop, _OpaqueWithMembers, None
+        )
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        pickler = FxGraphCachePickler(gm)
+        # Keep both objects alive: with an address-based key, reusing a freed
+        # address would make the keys accidentally match.
+        a = _OpaqueWithMembers("a", 1, level=0)
+        b = _OpaqueWithMembers("a", 1, level=0)
+        c = _OpaqueWithMembers("a", 1, level=1)
+        self.assertEqual(pickler.dumps(a), pickler.dumps(b))
+        self.assertNotEqual(pickler.dumps(a), pickler.dumps(c))
+
+    def test_opaque_object_cache_key_bypasses_for_unevaluable_members(self):
+        # A USE_REAL method that takes a parameter, and a member that returns a
+        # non-primitive, cannot be captured in the key: the cache is bypassed
+        # instead of falling back to the address-bearing accessor probes.
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        for cls in (_OpaqueWithArgs, _OpaqueWithNonPrimitive):
+            self.addCleanup(FxGraphCachePickler._pickleable_type_cache.pop, cls, None)
+            with self.subTest(cls=cls.__name__):
+                self.assertIsNone(_get_stable_obj_key(cls()))
+                with self.assertRaisesRegex(
+                    BypassFxGraphCache, "Cannot produce stable cache key"
+                ):
+                    FxGraphCachePickler(gm).dumps(cls())
+
+    def test_unpicklable_enum_cache_key(self):
+        class Choice(enum.Enum):
+            FIRST = 1
+            SECOND = 2
+
+            def __reduce_ex__(self, protocol):
+                raise TypeError("cannot pickle")
+
+        self.addCleanup(FxGraphCachePickler._pickleable_type_cache.pop, Choice, None)
+        pickler = FxGraphCachePickler(torch.fx.GraphModule({}, torch.fx.Graph()))
+        self.assertNotEqual(pickler.dumps(Choice.FIRST), pickler.dumps(Choice.SECOND))
+
+    def test_opaque_object_cache_key_includes_guard_values(self):
+        obj = _OpaqueWithMembers("a", 1)
+        info = torch._library.opaque_object.get_opaque_obj_info(type(obj))
+        if info is None:
+            self.fail("Expected a registered opaque type")
+        # Only the guard sees the tag. No USE_REAL member can distinguish it.
+        with (
+            mock.patch.object(info, "members", {}),
+            mock.patch.object(info, "guard_fn", lambda x: [x.tag]),
+        ):
+            key = _get_stable_obj_key(obj)
+            self.assertIsNotNone(key)
+            self.assertEqual(key, _get_stable_obj_key(_OpaqueWithMembers("a", 1)))
+            self.assertNotEqual(key, _get_stable_obj_key(_OpaqueWithMembers("b", 1)))
+
+    def test_opaque_object_cache_key_bypasses_uncaptured_state(self):
+        opaque = torch._library.opaque_object
+        obj = _OpaqueWithMembers("a", 1)
+        info = opaque.get_opaque_obj_info(type(obj))
+        if info is None:
+            self.fail("Expected a registered opaque type")
+        with mock.patch.object(info, "members", {}):
+            self.assertIsNotNone(_get_stable_obj_key(obj))
+            for method in ("__eq__", "__ne__"):
+                with self.subTest(method=method), mock.patch.object(type(obj), method):
+                    self.assertIsNone(_get_stable_obj_key(obj))
+            with mock.patch.object(info, "opaque_typ", "constant"):
+                self.assertIsNone(_get_stable_obj_key(obj))
+            for guards in ([object()], [float("nan")], None):
+                with mock.patch.object(info, "guard_fn", return_value=guards):
+                    self.assertIsNone(_get_stable_obj_key(obj))
+            with mock.patch.object(info, "guard_fn", side_effect=RuntimeError):
+                self.assertIsNone(_get_stable_obj_key(obj))
+        with mock.patch.dict(info.members, {"tag": opaque.MemberType.INLINED}):
+            self.assertIsNone(_get_stable_obj_key(obj))
+
+    def test_opaque_object_cache_key_bypasses_primitive_subclasses(self):
+        class CustomInt(int):
+            def __repr__(self):
+                return "same"
+
+        self.assertIsNone(_get_stable_obj_key(_OpaqueWithMembers("a", CustomInt(1))))
+
+    @unittest.skipUnless(torch.distributed.is_available(), "requires distributed")
+    def test_opaque_object_cache_key_bypasses_optional_pybind_argument(self):
+        from torch.distributed.tensor.placement_types import Shard
+
+        # is_shard(dim=None) succeeds without arguments, but passing a dim
+        # can change its result.
+        with mock.patch.object(_OpaqueWithArgs, "merge", Shard(0).is_shard):
+            self.assertIsNone(_get_stable_obj_key(_OpaqueWithArgs()))
 
 
 class TestCudaCompileCommand(TestCase):

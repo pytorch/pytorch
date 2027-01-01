@@ -520,6 +520,19 @@ class IndexExprDep:
         )
 
 
+def without_deps(deps: OrderedSet[Dep], removed: OrderedSet[Dep]) -> OrderedSet[Dep]:
+    """
+    deps - removed, for large sets. Hashing a dep is slow, so look up only those
+    whose buffer is in both. Copying the set doesn't hash them.
+    """
+    names = dict.fromkeys(dep.name for dep in removed)
+    result = deps.copy()
+    for dep in deps:
+        if dep.name in names and dep in removed:
+            result.discard(dep)
+    return result
+
+
 @dataclasses.dataclass
 class ReadWrites:
     reads: OrderedSet[Dep]
@@ -561,7 +574,9 @@ class ReadWrites:
     @staticmethod
     def merge_list(read_writes: list["ReadWrites"]) -> "ReadWrites":
         all_writes = OrderedSet.union(*[rw.writes for rw in read_writes])
-        all_reads = OrderedSet.union(*[rw.reads for rw in read_writes]) - all_writes
+        all_reads = without_deps(
+            OrderedSet.union(*[rw.reads for rw in read_writes]), all_writes
+        )
         all_index_exprs = OrderedSet.union(*[rw.index_exprs for rw in read_writes])
         return ReadWrites(all_reads, all_writes, all_index_exprs)
 

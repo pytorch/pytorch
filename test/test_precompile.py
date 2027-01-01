@@ -63,6 +63,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
     instantiate_parametrized_tests,
+    IS_FBCODE,
     IS_MACOS,
     IS_WINDOWS,
     parametrize,
@@ -2984,12 +2985,35 @@ class TestPrecompile(TestCase):
         members = set(_PRECOMPILE_PUBLIC_MEMBERS)
         self.assertEqual(set(torch.compiler.precompile.__all__), exported)
         self.assertEqual(members, exported | {"PrecompileError"})
-        # A public API under the compiler namespace, deliberately NOT a top-level
-        # torch.* verb. __all__ membership and the attribute are independent, so pin
-        # both: re-adding the re-export alone would resurrect torch.precompile.
         self.assertIn("precompile", torch.compiler.__all__)
+
+    def test_torch_precompile_is_torch_compiler_precompile(self):
+        # One module under two names, not a copy. It is a namespace like
+        # torch.compiler, so it stays out of torch.__all__.
+        self.assertIs(torch.precompile, torch.compiler.precompile)
         self.assertNotIn("precompile", torch.__all__)
-        self.assertFalse(hasattr(torch, "precompile"))
+        # "import torch.precompile" and "from torch.precompile import ..." go
+        # through sys.modules, which the attribute alone does not fill.
+        imported = importlib.import_module("torch.precompile")
+        self.assertIs(imported, torch.compiler.precompile)
+
+    def test_torch_precompile_stub_matches_the_module(self):
+        # Type checkers resolve "import torch.precompile" through this stub,
+        # because no precompile.py exists; it has to keep up with the module.
+        stub = pathlib.Path(torch.__file__).with_name("precompile.pyi")
+        if IS_FBCODE and not stub.exists():
+            self.skipTest("this build does not package type stubs")
+        # Only re-exports and __all__: the stub declares nothing of its own.
+        *imports, exported = ast.parse(stub.read_text()).body
+        self.assertEqual({type(node) for node in imports}, {ast.ImportFrom})
+        # PrecompileError comes from torch.compiler, which exports it by name.
+        public = torch.compiler.precompile.__all__
+        expected = {(name, name, "torch.compiler.precompile") for name in public}
+        expected.add(("PrecompileError", "PrecompileError", "torch.compiler"))
+        found = {(a.name, a.asname, n.module) for n in imports for a in n.names}
+        self.assertEqual(found, expected)
+        # PrecompileError stays out of __all__, as it does at runtime.
+        self.assertEqual(ast.unparse(exported), f"__all__ = {public!r}")
 
     @parametrize("name", _PRECOMPILE_PUBLIC_MEMBERS)
     def test_precompile_public_members_resolve(self, name):
@@ -4532,6 +4556,12 @@ class TestPrecompileCapture(TestCase):
         kwargs.setdefault("tracer", MakeFxTracer())
         return capture(fn, artifact_path=self.artifact, cache_path=self.cache, **kwargs)
 
+    def test_a_make_fx_capture_has_no_summary(self):
+        with self._capture(backend="eager") as cap:
+            cap(self.model, self.x)
+            with self.assertRaisesRegex(PrecompileError, "only a DynamoTracer"):
+                cap.summary()
+
     @parametrize("backend", ["inductor", "eager"])
     def test_capture_and_load_round_trip(self, backend):
         # The call is served through the artifact, without the exec warning a load
@@ -5117,6 +5147,27 @@ print("backend events", mod.BACKEND_EVENTS)
 """
 
 
+# A second module whose functions inline breaking_helper from the golden module.
+_CROSS_MODULE_ENTRY = """
+from {} import breaking_helper
+
+
+def calls_helper(model, x):
+    return breaking_helper(model(x)) + 1
+
+
+def loops(model, x):
+    out = 0
+    for _ in range(2):
+        out = out + calls_helper(model, x)
+    return out
+
+
+def calls_loops(model, x):
+    return loops(model, x)
+"""
+
+
 class _NoOpPostGradPass(CustomGraphPass):
     def __call__(self, graph):
         pass
@@ -5458,6 +5509,29 @@ class TestPrecompileDynamoCapture(TestCase):
             self.assertIn('SERVING_MODE = "standalone"', f.read())
         calls = [((self.x2,), {}, y2), ((self.x3,), {}, y3)]
         self._serve_in_fresh_process(calls + calls[:1])
+
+    @skipIfCrossRef
+    @parametrize(
+        "fn_name,mode", [("calls_helper", "standalone"), ("calls_loops", "installed")]
+    )
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_break_in_a_helper_inlined_from_another_module_is_served(
+        self, fn_name, mode
+    ):
+        # calls_helper loads the continuation of the inlined helper from its own
+        # module, so a load has to bind the name there and not in the helper's.
+        # The loop keeps calls_helper from being inlined, so it is served installed.
+        name = "entry_" + self.module_name
+        with open(os.path.join(self.dir, name + ".py"), "w") as f:
+            f.write(_CROSS_MODULE_ENTRY.format(self.module_name))
+        self.addCleanup(sys.modules.pop, name, None)
+        # setUp imported from this directory, and its listing is cached.
+        importlib.invalidate_caches()
+        fn = getattr(importlib.import_module(name), fn_name)
+        with self._capture(fn, backend="eager") as cap:
+            y = cap(self.model, self.x2)
+        self.assertEqual(y, fn(self.model, self.x2))
+        self._serve_in_fresh_process([((self.x2,), {}, y)], mode=mode)
 
     @skipIfCrossRef
     @parametrize("backend", ["inductor", "eager"])
@@ -5814,11 +5888,12 @@ class TestPrecompileDynamoCapture(TestCase):
 
     @skipIfCrossRef
     @parametrize("installed", [False, True])
-    def test_graphless_frames_that_lose_guards_are_served_eagerly(self, installed):
-        # The disabled scale() leaves its callees compiled, so the registry
-        # lookup compiles WeakKeyDictionary.__contains__ and __getitem__ as
-        # frames of their own. They hold no graph, and their guards on the
-        # registry's weakrefs cannot be serialized.
+    def test_frames_that_trace_no_ops_are_served_eagerly(self, installed):
+        # The disabled scale() leaves its callees to Dynamo, so the registry
+        # lookup reaches WeakKeyDictionary.__contains__ and __getitem__ as
+        # frames of their own. They trace no ops, so Dynamo skips them, as
+        # under torch.compile, and their guards on the registry's weakrefs,
+        # which cannot be serialized, never reach the package.
         registry = f"{self.module_name}_registry"
         callee = "CHILD" if installed else f"{registry}.scale"
         entry = f"{self.module_name}_entry"
@@ -5921,6 +5996,9 @@ class TestPrecompileDynamoCapture(TestCase):
         # The filter drops every guard on FACTOR. factor() traces no ops and
         # is not bypassed, so the drop alone empties it; mul() traces an op and
         # the entry is what the artifact serves, so both keep their variants.
+        # Dynamo skips a frame that traces no ops, under a capture as under
+        # torch.compile, unless its locals hold an nn.Module class, which is
+        # why factor() binds one.
         from torch._dynamo.precompile_package import default_guard_filter_fn
 
         def drop_factor(entries):
@@ -5931,7 +6009,9 @@ class TestPrecompileDynamoCapture(TestCase):
         with open(os.path.join(self.dir, name + ".py"), "w") as f:
             f.write(
                 "import torch\n\nFACTOR = 2\n\n"
-                "def factor(module, n):\n    return FACTOR * n\n\n"
+                "def factor(module, n):\n"
+                "    kind = torch.nn.Module\n"
+                "    return FACTOR * n\n\n"
                 "def mul(x):\n    return x * FACTOR\n\n"
                 "@torch._dynamo.disable(recursive=False)\n"
                 "def scale(x):\n    return mul(x) * factor(torch.nn.Module(), 3)\n\n"
@@ -6074,6 +6154,8 @@ class TestPrecompileDynamoCapture(TestCase):
         # lookup() holds no graph and drops G['op'], so the capture serves it as
         # plain Python. Its recompile for k=1 then graph-breaks in a loop, which
         # flags it, but a frame served as plain Python has no variant to miss.
+        # It binds an nn.Module class so that Dynamo compiles it at all: a
+        # frame that traces no ops is skipped otherwise, as under torch.compile.
         name = f"{self.module_name}_lossy_fallback"
         with open(os.path.join(self.dir, name + ".py"), "w") as f:
             f.write(
@@ -6083,6 +6165,7 @@ class TestPrecompileDynamoCapture(TestCase):
                 "@torch._dynamo.disable\n"
                 "def opaque():\n    pass\n\n"
                 "def lookup(module, n, k):\n"
+                "    kind = torch.nn.Module\n"
                 "    for _ in range(k):\n        opaque()\n"
                 "    return op(module, n)\n\n"
                 "@torch._dynamo.disable(recursive=False)\n"
@@ -6103,7 +6186,10 @@ class TestPrecompileDynamoCapture(TestCase):
             self.assertEqual(cap(x, 0), x.sin() * 6)
             self.assertEqual(cap(x, 1), x.sin() * 6)
             summary = cap.summary()
-        self.assertEqual(summary.eager_fallbacks, (), summary)
+        # lookup() is not reported. The op it calls runs as a frame of its own
+        # once lookup() has fallen back; it traces no ops, so Dynamo skips it.
+        self.assertEqual(len(summary.eager_fallbacks), 1, summary)
+        self.assertTrue(summary.eager_fallbacks[0].startswith("_double ("), summary)
         self.assertNotIn("lookup", summary.uncovered_frames, summary)
         codes = {c.python_code.co_name: c for c in built.call_args.args[0].codes}
         lookup = codes["lookup"]
@@ -9664,6 +9750,7 @@ class TestPrecompileRuntimeCache(TestCase):
         self.assertEqual(owner.triton_kernels, {})
         self.assertIsNone(reference())
 
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
     def test_capture_ships_late_native_dependency(self):
         from pathlib import Path
 
