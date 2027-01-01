@@ -1,16 +1,43 @@
 # Owner(s): ["module: inductor"]
 
+import contextlib
+from unittest.mock import patch
 
 import torch
+from torch._higher_order_ops.map import map as hop_map
+from torch._higher_order_ops.scan import scan
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch.testing import FileCheck
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import parametrize
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_GPU_AND_TRITON,
     requires_gpu,
 )
+
+
+@contextlib.contextmanager
+def _scoped_add_one_lib(name):
+    with torch.library._scoped_library(name, "FRAGMENT") as lib:
+        lib.define(
+            "add_one_(Tensor(a!) x) -> Tensor",
+            tags=torch.Tag.pt2_compliant_tag,
+        )
+
+        def add_one_impl(x):
+            x.add_(1.0)
+            return x.clone()
+
+        lib.impl("add_one_", add_one_impl, "CompositeExplicitAutograd")
+
+        @torch.library.register_fake(f"{name}::add_one_", lib=lib)
+        def add_one_fake(x):
+            return x.clone()
+
+        yield getattr(torch.ops, name).add_one_
 
 
 class TestControlDeps(InductorTestCase):
@@ -310,25 +337,11 @@ class TestControlDeps(InductorTestCase):
 
     @config.patch(enable_auto_functionalized_v2=True)
     def test_control_deps_with_auto_functionalized_v2(self):
-        with torch.library._scoped_library("control_deps_auto_func", "FRAGMENT") as lib:
-            lib.define(
-                "add_one_(Tensor(a!) x) -> Tensor",
-                tags=torch.Tag.pt2_compliant_tag,
-            )
-
-            def add_one_impl(x):
-                x.add_(1.0)
-                return x.clone()
-
-            lib.impl("add_one_", add_one_impl, "CompositeExplicitAutograd")
-
-            @torch.library.register_fake("control_deps_auto_func::add_one_", lib=lib)
-            def add_one_fake(x):
-                return x.clone()
+        with _scoped_add_one_lib("control_deps_auto_func") as add_one_:
 
             def fn(x):
                 y = x * 2
-                z = torch.ops.control_deps_auto_func.add_one_(x)
+                z = add_one_(x)
                 return z + y
 
             def add_control_deps(graph):
@@ -389,6 +402,85 @@ class TestControlDeps(InductorTestCase):
                 )
 
             expected = fn(eager_x)
+            torch.testing.assert_close(result, expected)
+            torch.testing.assert_close(compiled_x, eager_x)
+
+    @config.patch(
+        {"enable_auto_functionalized_v2": True, "trace.provenance_tracking_level": 1}
+    )
+    def test_auto_functionalized_v2_as_control_deps_dependency(self):
+        from torch._inductor.fx_passes import post_grad
+        from torch._inductor.fx_passes.control_dependencies import (
+            preserve_node_ordering,
+        )
+
+        with _scoped_add_one_lib("control_deps_afv2_dep") as add_one_:
+
+            def fn(x, b):
+                z = add_one_(x)
+                y = b * 2
+                return z + y
+
+            def add_control_deps(graph):
+                from torch.utils._ordered_set import OrderedSet
+
+                (auto_func,) = graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.higher_order.auto_functionalized_v2,
+                )
+                (mul,) = graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.mul.Tensor
+                )
+                # Make auto_functionalized_v2 an ordering-only dependency of an
+                # independent op with no data edge from auto_func.
+                preserve_node_ordering(graph, {mul: OrderedSet([auto_func])})
+                return graph
+
+            orig_decompose = post_grad.decompose_auto_functionalized
+            checked_deps = []
+
+            def checked_decompose(graph):
+                result = orig_decompose(graph)
+                control_deps_nodes = graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.higher_order.control_deps,
+                )
+                if control_deps_nodes:
+                    self.assertEqual(len(control_deps_nodes), 1)
+                    self.assertEqual(
+                        graph.find_nodes(
+                            op="call_function",
+                            target=torch.ops.higher_order.auto_functionalized_v2,
+                        ),
+                        [],
+                    )
+                    additional_deps = control_deps_nodes[0].args[0]
+                    self.assertIsInstance(additional_deps, tuple)
+                    self.assertEqual(len(additional_deps), 1)
+                    unpacked = additional_deps[0]
+                    self.assertIsInstance(unpacked, tuple)
+                    self.assertEqual(len(unpacked), 2)
+                    self.assertTrue(all(isinstance(n, torch.fx.Node) for n in unpacked))
+                    checked_deps.append(unpacked)
+                return result
+
+            x = torch.zeros(8)
+            b = torch.arange(8, dtype=torch.float32)
+            compiled_x = x.clone()
+            eager_x = x.clone()
+
+            with (
+                config.patch(post_grad_custom_post_pass=add_control_deps),
+                patch.object(
+                    post_grad, "decompose_auto_functionalized", checked_decompose
+                ),
+            ):
+                result = torch.compile(fn, backend="inductor", fullgraph=True)(
+                    compiled_x, b
+                )
+
+            self.assertEqual(len(checked_deps), 1)
+            expected = fn(eager_x, b)
             torch.testing.assert_close(result, expected)
             torch.testing.assert_close(compiled_x, eager_x)
 
@@ -898,6 +990,67 @@ class TestControlDeps(InductorTestCase):
             result = torch.compile(fn, mode="reduce-overhead")(x, w)
         torch.accelerator.synchronize()
         torch.testing.assert_close(result, expected)
+
+    @requires_gpu()
+    def test_control_deps_in_scan_with_overlap_scheduling(self):
+        import torch.distributed as dist
+        from torch.distributed._functional_collectives import all_reduce, wait_tensor
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        def fn(x, w):
+            xs = torch.stack([x, x + 0.5, x + 1.0], dim=0)
+
+            def combine(carry, item):
+                a = wait_tensor(all_reduce(carry + item, "sum", dist.group.WORLD))
+                out = torch.tanh(a @ w) * 0.25
+                return out, out.clone()
+
+            final, ys = scan(combine, torch.zeros_like(x), xs)
+            return final.sum() + ys.sum()
+
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+        self.addCleanup(dist.destroy_process_group)
+        x = torch.randn(8, 8, device=GPU_TYPE)
+        w = torch.randn(8, 8, device=GPU_TYPE)
+        with config.patch(
+            {
+                "aten_distributed_optimizations.enable_overlap_scheduling": True,
+                "aten_distributed_optimizations.insert_overlap_deps": True,
+            }
+        ):
+            self.assertEqual(torch.compile(fn, fullgraph=True)(x, w), fn(x, w))
+
+
+class TestControlDepsRetrace(InductorTestCase):
+    @config.patch(fallback_random=True)
+    @parametrize("hop", ["scan", "map"])
+    def test_control_deps_in_scan_map_subgraph(self, device, hop):
+        def body(item):
+            r1 = torch.randn_like(item)
+            r2 = torch.randn_like(item)
+            return torch.tanh(item) * 0.25 + r1 - r2
+
+        def fn_scan(x):
+            def combine(carry, item):
+                out = body(carry + item)
+                return out, out.clone()
+
+            final, ys = scan(combine, torch.zeros_like(x), torch.stack([x, x + 0.5]))
+            return final.sum() + ys.sum()
+
+        def fn_map(x):
+            return hop_map(body, x)[0].sum()
+
+        fn = fn_scan if hop == "scan" else fn_map
+        x = torch.randn(8, 8, device=device)
+        compiled = torch.compile(fn, fullgraph=True)
+        torch.manual_seed(42)
+        expected = fn(x)
+        torch.manual_seed(42)
+        self.assertEqual(compiled(x), expected)
+
+
+instantiate_device_type_tests(TestControlDepsRetrace, globals())
 
 
 if __name__ == "__main__":

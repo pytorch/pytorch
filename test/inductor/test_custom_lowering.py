@@ -3,6 +3,8 @@
 from functools import partial
 from unittest import mock
 
+import sympy
+
 import torch
 from torch._inductor import config
 from torch._inductor.codegen.common import (
@@ -16,13 +18,27 @@ from torch._inductor.codegen.common import (
 )
 from torch._inductor.codegen.cpp import CppScheduling
 from torch._inductor.ir import Pointwise
-from torch._inductor.lowering import make_fallback, make_pointwise, register_lowering
+from torch._inductor.lowering import (
+    fallbacks,
+    force_fallback,
+    lowerings,
+    make_fallback,
+    make_pointwise,
+    register_lowering,
+    symint_lowerings,
+    user_lowerings,
+)
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import ops
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import HardwareClassification, skipIfRocm
-from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON, requires_triton
+from torch.testing._internal.inductor_utils import (
+    HAS_CPU,
+    HAS_TRITON,
+    patch_lowering,
+    requires_triton,
+)
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -73,6 +89,106 @@ class TestCustomLowering(InductorTestCase):
             raise AssertionError
         if torch.ops.helion_test.foo in torch._inductor.lowering.lowerings:
             raise AssertionError
+
+    def test_symint_args_lowering_promotes_with_symint(self):
+        @torch.library.custom_op("symint_lowering_test::promote", mutates_args={})
+        def promote(x: torch.Tensor, s: int) -> torch.Tensor:
+            return x.to(torch.result_type(x, s))
+
+        @promote.register_fake
+        def _(x, s):
+            return x.to(torch.result_type(x, s))
+
+        op = torch.ops.symint_lowering_test.promote.default
+        received = []
+
+        def promote_lowering(x, s):
+            received.append(s)
+            return x
+
+        def fn(x):
+            return torch.ops.symint_lowering_test.promote(x, x.shape[0] // 2)
+
+        x = torch.arange(6) % 2 == 0
+        try:
+            register_lowering(op, symint_args=True)(promote_lowering)
+            out = torch.compile(fn, dynamic=True, fullgraph=True)(x)
+        finally:
+            lowerings.pop(op, None)
+            symint_lowerings.discard(op)
+        self.assertEqual(out.dtype, torch.int64)
+        self.assertEqual(out, fn(x))
+        self.assertEqual(len(received), 1)
+        self.assertIsInstance(received[0], torch.SymInt)
+
+    def test_symint_args_registry_tracks_global_lowerings(self):
+        @torch.library.custom_op("symint_lowering_test::registry", mutates_args={})
+        def registry(x: torch.Tensor, s: int) -> torch.Tensor:
+            return x + s
+
+        op = torch.ops.symint_lowering_test.registry.default
+        try:
+            register_lowering(op, symint_args=True)(lambda x, s: x)
+            self.assertIn(op, symint_lowerings)
+            register_lowering(op)(lambda x, s: x)
+            self.assertNotIn(op, symint_lowerings)
+            register_lowering(op, symint_args=True, lowering_dict={})(lambda x, s: x)
+            self.assertNotIn(op, symint_lowerings)
+        finally:
+            lowerings.pop(op, None)
+            symint_lowerings.discard(op)
+
+    def test_force_fallback_restores_symint_lowering(self):
+        op = torch.ops.aten.add.Tensor
+        self.assertIn(op, symint_lowerings)
+        with force_fallback(op):
+            self.assertNotIn(op, symint_lowerings)
+        self.assertIn(op, symint_lowerings)
+        self.assertNotIn(op, fallbacks)
+
+    def test_patch_lowering_restores_symint_lowering(self):
+        op = torch.ops.aten.add.Tensor
+        original = lowerings[op]
+        self.assertIn(op, symint_lowerings)
+        with patch_lowering({op: (lambda x, y: x, True, None, False)}):
+            self.assertIsNot(lowerings[op], original)
+            self.assertNotIn(op, symint_lowerings)
+        self.assertIs(lowerings[op], original)
+        self.assertIn(op, symint_lowerings)
+
+    @config.patch(fx_graph_cache=False)
+    def test_user_lowering_of_symint_args_op_receives_sympy(self):
+        @torch.library.custom_op("symint_lowering_test::user", mutates_args={})
+        def user(x: torch.Tensor, s: int) -> torch.Tensor:
+            return x + s
+
+        @user.register_fake
+        def _(x, s):
+            return x + s
+
+        op = torch.ops.symint_lowering_test.user.default
+        add = lowerings[torch.ops.aten.add.Tensor]
+        received = []
+
+        def user_lowering(x, s):
+            received.append(s)
+            return add(x, s)
+
+        def fn(x):
+            return torch.ops.symint_lowering_test.user(x, x.shape[0] // 2)
+
+        try:
+            register_lowering(op, symint_args=True)(lambda x, s: add(x, s))
+            x = torch.randn(6)
+            self.assertEqual(torch.compile(fn, dynamic=True)(x), fn(x))
+            with mock.patch.dict(user_lowerings, {op: user_lowering}):
+                torch._dynamo.reset()
+                self.assertEqual(torch.compile(fn, dynamic=True)(x), fn(x))
+        finally:
+            lowerings.pop(op, None)
+            symint_lowerings.discard(op)
+        self.assertEqual(len(received), 1)
+        self.assertIsInstance(received[0], sympy.Expr)
 
     @config.patch(joint_graph_constant_folding=False)
     def test_constant_creation(self):

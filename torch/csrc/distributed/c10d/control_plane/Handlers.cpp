@@ -148,7 +148,7 @@ RegisterHandler waitCounterHandler{
 
 #if !defined(FBCODE_CAFFE2)
 // Initialize the wait counter backend
-[[maybe_unused]] static bool init_backend = []() {
+[[maybe_unused]] bool init_backend = []() {
   ensureWaitCounterBackendRegistered();
   return true;
 }();

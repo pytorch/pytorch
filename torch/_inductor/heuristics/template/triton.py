@@ -19,13 +19,17 @@ from torch._dynamo.utils import counters
 from torch._inductor.heuristics.registry import register_template_heuristic
 from torch._vendor.packaging.version import InvalidVersion, Version
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import Mod
+from torch.utils._sympy.functions import CeilDiv, Mod
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
 from ...autows_utils import has_two_ctas, meta_ws_enabled
-from ...kernel.bmm import bmm_template
+from ...kernel.bmm import (
+    bmm_template,
+    xpu_non_persistent_bmm_template,
+    xpu_persistent_bmm_template,
+)
 from ...kernel.mm import (
     blackwell_ws_persistent_tma_mm_template,
     mm_template,
@@ -37,34 +41,45 @@ from ...kernel.mm import (
     xpu_non_persistent_mm_template,
     xpu_persistent_mm_template,
 )
+from ...kernel.mm_grouped import (
+    triton_grouped_mm_template,
+    triton_scaled_grouped_mm_template,
+)
 from ...kernel.mm_plus_mm import mm_plus_mm_template
-from ...kernel_inputs import KernelInputs, MMKernelInputs
+from ...kernel_inputs import GroupedMMKernelInputs, KernelInputs, MMKernelInputs
 from ...runtime.hints import DeviceProperties
 from ...runtime.runtime_utils import next_power_of_2
+from ...runtime.triton_compat import tl
 from ...utils import (
+    _descriptor_shape_fits_in_int32,
     _rocm_version_tuple,
     _TDM_DIRECT_PATH_RELATIVE_POLICY_BYTES,
     _TDM_MIN_INNERMOST_REQUEST_BYTES,
+    _tma_descriptor_max_offset_fits_in_int32,
     clear_on_fresh_cache,
     commit_tdm_operand_layout,
     get_backend_num_stages,
     get_default_kpack,
+    get_gpu_shared_memory,
     get_num_sms,
     get_tma_workspace_arg,
     has_free_symbols,
+    has_strict_constraint,
     is_gfx1250_arch,
     kpack_supported,
     mfma_kdim,
     mfma_supported,
     rocm_gfx_arch,
-    strict_constraint_symbols,
     tdm_descriptor_row_major,
+    TMA_ALIGNMENT,
     TMA_DESCRIPTOR_SIZE,
     tma_inner_dim,
     triton_type,
+    use_triton_xpu_bmm_template,
     use_triton_xpu_template,
     using_b200,
     using_rocm_rdna3,
+    xpu_descriptor_store_compatible,
 )
 from ...virtualized import V
 from .gemm import GemmMaxAutotuneTemplateConfigHeuristics
@@ -131,9 +146,11 @@ def _log_origami_fallback(err: Exception) -> None:
     log.debug("Origami selection error: %s", err)
 
 
-def _origami_config_key(cfg: BaseConfig) -> tuple[int, int, int]:
-    """Tile dimensions; _filter_configs may change num_stages/num_warps but not these."""
-    return (cfg.block_m, cfg.block_n, cfg.block_k)
+def _origami_config_key(cfg: BaseConfig) -> tuple[int, int, int, int]:
+    """Tile dims plus Origami's occupancy (waves_per_eu); _filter_configs may
+    change num_stages/num_warps but not these. Configs without the attribute
+    (only reachable defensively) key at 0."""
+    return (cfg.block_m, cfg.block_n, cfg.block_k, int(getattr(cfg, "waves_per_eu", 0)))
 
 
 def _tdm_descriptor_orientation(kwargs: dict[str, Any]) -> tuple[bool, bool]:
@@ -193,6 +210,19 @@ def _tdm_descriptor_blocks_aligned(
     return block_ok(a_contiguous_block, dtype_size) and block_ok(
         b_contiguous_block, dtype_size
     )
+
+
+def _tdm_descriptor_block_fits_k(k: Any, block_k: int) -> bool:
+    """Whether a ``BLOCK_K``-wide descriptor block fits inside the K extent.
+
+    A descriptor load bound-checks against ``shape`` and zero-fills, so a block
+    wider than K is correct but mostly padding, and cannot win autotuning; this
+    only trims such blocks from the pool. A last block overhanging K
+    (``K % BLOCK_K != 0``) is the same bound-checked load and is kept.
+
+    Only blocks provably wider than K are dropped, so a symbolic K keeps the full pool.
+    """
+    return not V.graph.sizevars.statically_known_lt(k, block_k)
 
 
 def _filter_tdm_descriptor_block_configs(
@@ -511,6 +541,14 @@ class GemmConfig(BaseConfig):
 
 
 ConvConfig = BaseConfig
+
+
+@dataclasses.dataclass
+class XPUGemmConfig(GemmConfig):
+    """Gemm configuration for the XPU descriptor templates."""
+
+    # K-slices per output tile, reduced in-kernel through a workspace; 1 = off.
+    split_k: int = dataclasses.field(kw_only=True, default=1)
 
 
 @dataclasses.dataclass
@@ -1111,6 +1149,16 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
             GemmConfig(32, 32, 128, 1, 8),
             GemmConfig(64, 64, 16, 2, 4),
             GemmConfig(32, 32, 16, 1, 2),
+        ]
+
+        # Pruned per problem by GroupedMMTemplateConfigMixin.
+        self.grouped_mm_configs: list[BaseConfig] = [
+            GemmConfig(block_m, block_n, block_k, num_stages, num_warps)
+            for block_m in [16, 32, 64, 128]
+            for block_n in [64, 128, 256]
+            for block_k in [64, 128, 256]
+            for num_stages in [3, 4]
+            for num_warps in [4, 8]
         ]
 
         self.conv_configs: list[BaseConfig] = [
@@ -2757,6 +2805,57 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             GemmConfig(32, 64, 128, 2, 2),
             GemmConfig(64, 64, 32, 2, 8),
         ]
+        # Xe2 (BMG) tile pools of the XPU descriptor mm templates.
+        self.xpu_persistent_configs: list[BaseConfig] = [
+            GemmConfig(16, 512, 64, 2, 8),
+            GemmConfig(32, 256, 32, 2, 16),
+            GemmConfig(32, 256, 128, 3, 32),
+            GemmConfig(128, 128, 64, 2, 16),
+            GemmConfig(128, 128, 64, 3, 16),
+            GemmConfig(128, 128, 64, 3, 32),
+            GemmConfig(128, 128, 128, 2, 16),
+            GemmConfig(128, 256, 16, 4, 32),
+            GemmConfig(128, 256, 32, 3, 32),
+            GemmConfig(128, 256, 64, 2, 32),
+            GemmConfig(128, 512, 32, 2, 32),
+            GemmConfig(128, 512, 32, 3, 32),
+            GemmConfig(128, 512, 32, 4, 32),
+            GemmConfig(256, 128, 64, 2, 32),
+            GemmConfig(256, 256, 32, 5, 32),
+            GemmConfig(512, 128, 32, 1, 32),
+        ]
+        self.xpu_non_persistent_configs: list[BaseConfig] = [
+            GemmConfig(4, 512, 256, 1, 8),
+            GemmConfig(8, 128, 32, 2, 4),
+            GemmConfig(8, 256, 128, 3, 8),
+            GemmConfig(16, 64, 64, 4, 4),
+            GemmConfig(16, 128, 64, 4, 8),
+            GemmConfig(32, 128, 64, 3, 16),
+            GemmConfig(32, 256, 64, 1, 8),
+            GemmConfig(32, 512, 128, 1, 16),
+            GemmConfig(64, 64, 64, 2, 16),
+            # The pool above tops out at BM=64, which leaves the mid-M range
+            # (M in the low hundreds) with no wide tile at all. Measured on
+            # bmm(32x381x200, 32x200x1600): the pool's best is
+            # (32,256,64,1,8) at 238.5us, while (128,128,32,2,8) reaches
+            # 159.7us -- 1.49x, and it also wins 7 of the 24 workload bmm
+            # shapes. (128,256,32,2,16) is the runner-up on the same shape
+            # (171.0us) and wins 3. (64,128,64,2,16) is the sweep winner on
+            # three mm/addmm shapes where the pool only has BN=64.
+            GemmConfig(128, 128, 32, 2, 8),
+            GemmConfig(128, 256, 32, 2, 16),
+            GemmConfig(64, 128, 64, 2, 16),
+        ]
+        # For small M*N with a long K, where the tiles alone cannot fill the Xe
+        # cores: each tile is split across `split_k` work-groups and the partials
+        # are reduced in-kernel through a workspace.
+        self.xpu_non_persistent_split_k_configs: list[BaseConfig] = [
+            XPUGemmConfig(16, 128, 64, 2, 8, split_k=2),
+            XPUGemmConfig(64, 64, 32, 2, 8, split_k=4),
+            XPUGemmConfig(64, 128, 64, 2, 8, split_k=4),
+            XPUGemmConfig(128, 64, 64, 2, 8, split_k=4),
+            XPUGemmConfig(128, 64, 64, 2, 16, split_k=2),
+        ]
         self.xpu_default_flex_config = {
             (torch.float32, 64): FlexConfig(128, 32, 1, 16),
             (torch.float32, 128): FlexConfig(128, 32, 1, 16),
@@ -2893,15 +2992,6 @@ def _bounded_range_spans(dim: Any, threshold: int) -> bool:
     return vr.upper not in (int_oo, sympy.oo) and vr.lower < threshold <= vr.upper
 
 
-def _has_strict_constraint(dims: Sequence[Any]) -> bool:
-    """Whether any of dims depends on an input dim under a user min/max."""
-    shape_env = V.graph.sizevars.shape_env
-    free = OrderedSet(
-        s for d in dims for s in shape_env.replace(sympy.sympify(d)).free_symbols
-    )
-    return bool(free) and any(s in free for s in strict_constraint_symbols(shape_env))
-
-
 def _cuda_tf32_major(device: torch.device) -> int | None:
     """Compute capability major of device if it supports TF32, else None.
 
@@ -2923,8 +3013,13 @@ def mm_allow_tf32(
     k: Any,
     device: torch.device | str | None,
     dtype: torch.dtype | None = None,
+    *,
+    batched: bool = False,
 ) -> bool:
-    """Whether a Triton GEMM template should use TF32, matching eager matmul."""
+    """Whether a Triton GEMM template should use TF32, matching eager matmul.
+
+    ``batched`` selects the bmm/baddbmm thresholds.
+    """
     if isinstance(device, str):
         device = torch.device(device)
     device_type = device.type if device is not None else None
@@ -2937,23 +3032,48 @@ def mm_allow_tf32(
         else:
             allow_tf32 = bool(iface.allow_tf32())
     if device_type == "cuda" and allow_tf32:
-        # Match when cuBLAS uses TF32 (reverse engineered on H100, CUDA 12.8).
+        # Match when cuBLAS uses TF32. SM10x, measured on B200 with cuBLAS 12.8.5.5
+        # and 13.1.1.3 (no version gate): M >= 17 and min(N, K) >= 16 (64 for
+        # batched GEMMs, whose cuBLAS choice depends on layout), or M == 16 and
+        # min(N, K) >= 512, kept from H100 though cuBLAS runs a few such M == 16
+        # layouts in fp32. Other GPUs, including the unmeasured SM11x/SM12x, keep
+        # the H100-derived rule.
         # Only fp32 dots read ALLOW_TF32. Backed dynamic dims follow their hint
         # and get a guard; unbacked dims, AOT mode (no runtime guard check),
         # dims whose bounded range spans a threshold, and dims under a user
         # min/max (a guard would narrow the user's range) need a proof.
-        thresholds = [(m, 16), (n, 512), (k, 512)]
-        size_threshold = sympy.And(*(sympy.Ge(d, t) for d, t in thresholds))
-        fp32_tf32 = (
-            dtype == torch.float32
-            and device is not None
-            and _cuda_tf32_major(device) is not None
+        tf32_major = (
+            _cuda_tf32_major(device)
+            if dtype == torch.float32 and device is not None
+            else None
         )
+        fp32_tf32 = tf32_major is not None
+        if not torch.version.hip and tf32_major == 10:
+            min_nk = 64 if batched else 16
+            thresholds = [
+                (m, 16),
+                (m, 17),
+                (n, min_nk),
+                (k, min_nk),
+                (n, 512),
+                (k, 512),
+            ]
+            size_threshold = sympy.And(
+                sympy.Ge(m, 16),
+                sympy.Ge(n, min_nk),
+                sympy.Ge(k, min_nk),
+                sympy.Or(
+                    sympy.Ge(m, 17), sympy.And(sympy.Ge(n, 512), sympy.Ge(k, 512))
+                ),
+            )
+        else:
+            thresholds = [(m, 16), (n, 512), (k, 512)]
+            size_threshold = sympy.And(*(sympy.Ge(d, t) for d, t in thresholds))
         if (
             not fp32_tf32
             or V.graph.aot_mode
             or any(_bounded_range_spans(d, t) for d, t in thresholds)
-            or _has_strict_constraint([d for d, _ in thresholds])
+            or has_strict_constraint([d for d, _ in thresholds])
         ):
             return V.graph.sizevars.statically_known_true(size_threshold)
         return bool(V.graph.sizevars.guard_or_false(size_threshold))
@@ -3013,14 +3133,15 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
     # kernels are unaffected.
     ascending_k: bool = False
 
-    def _allow_tf32(self, kernel_inputs: KernelInputs) -> bool:
+    def _allow_tf32(self, kernel_inputs: KernelInputs, op_name: str) -> bool:
         if not isinstance(kernel_inputs, MMKernelInputs):
             raise AssertionError(f"Expected MMKernelInputs, got {type(kernel_inputs)}")
         m, n, k = kernel_inputs.mnk_symbolic()
         dtype = kernel_inputs.mat1mat2()[0].get_dtype()
         # Skip the gate (and its guard) when this template yields no configs.
+        batched = op_name in ("bmm", "baddbmm")
         return self.should_run(kernel_inputs) and mm_allow_tf32(
-            m, n, k, kernel_inputs.device(), dtype
+            m, n, k, kernel_inputs.device(), dtype, batched=batched
         )
 
     def get_extra_kwargs(
@@ -3029,7 +3150,7 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         op_name: str,
     ) -> dict[str, Any]:
         extra_kwargs = {
-            "ALLOW_TF32": self._allow_tf32(kernel_inputs),
+            "ALLOW_TF32": self._allow_tf32(kernel_inputs, op_name),
         }
         # Scoped to XPU (self.ascending_k) and to the templates that reference
         # the key. The mm/addmm/... ops via mm_template are excluded because
@@ -3077,8 +3198,8 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         device: Any,
         a_stride: Any,
         b_stride: Any,
-    ) -> tuple[list[BaseConfig], dict[tuple[int, int, int], tuple[Any, Any]]]:
-        """Origami's picks for one problem, plus (occupancy, group_m) per tile key.
+    ) -> tuple[list[BaseConfig], dict[tuple[int, int, int, int], tuple[Any, Any]]]:
+        """Origami's picks, plus (occupancy, group_m) per (tile, occupancy) key.
 
         Raises whatever Origami raises; the caller falls back on _ORIGAMI_ERRORS.
         """
@@ -3098,17 +3219,43 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         # see TODO at top of file for the upstream-API migration plan.
         problem = _origami_problem(selector)
         hardware = _origami_hardware(selector)
+        # The generated pool carries several entries per (tile, occupancy)
+        # that differ only in fields the perf model does not read, so they
+        # score identically and a raw top-K spends most of its budget
+        # re-returning the same configs (#208663). select_topk_configs ranks
+        # the list it is given, so dedup the pool by (tile, occupancy) first.
+        # Dropping the repeats discards their other config_t fields; that is
+        # lossless for the model's ranking while equal (tile, occupancy)
+        # entries score equally, which test_origami_topk_dedups_duplicate_
+        # pool_entries pins (grid/workgroup mapping on the survivor is not
+        # pinned; it only affects performance).
+        unique_cfgs: list[Any] = []
+        pool_seen: OrderedSet[tuple[int, int, int, int]] = OrderedSet()
+        for cfg in _origami_configs(selector):
+            pool_key = (cfg.mt.m, cfg.mt.n, cfg.mt.k, cfg.occupancy)
+            if pool_key not in pool_seen:
+                pool_seen.add(pool_key)
+                unique_cfgs.append(cfg)
         topk_results = origami_module.select_topk_configs(
             problem,
             hardware,
-            _origami_configs(selector),
+            unique_cfgs,
             config.rocm.origami_topk,
         )
 
+        # Each distinct (tile, occupancy) pick becomes its own autotune
+        # choice: occupancy (waves_per_eu) variants of one tile measure
+        # differently (#208663's wins come from benchmarking them), so
+        # autotune must see all of them. The occupancy rides on the config
+        # as waves_per_eu, which keys origami_params below and survives
+        # _filter_configs (in-tree filters rewrite num_stages in place or
+        # drop whole configs, never rebuild). The seen
+        # guard keeps duplicate top-K entries from emitting the same kernel
+        # twice.
         seen: OrderedSet[tuple[int, int, int, int]] = OrderedSet()
         origami_configs: list[BaseConfig] = []
-        # Tile key -> (occupancy, group_m) for converting the filtered configs.
-        origami_params: dict[tuple[int, int, int], tuple[Any, Any]] = {}
+        # (tile, occupancy) key -> (occupancy, group_m) for filtered configs.
+        origami_params: dict[tuple[int, int, int, int], tuple[Any, Any]] = {}
         try:
             warp_size = DeviceProperties.create(device).warp_size or 64
         except (RuntimeError, AttributeError) as e:
@@ -3145,13 +3292,14 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
             # ROCmConfigHeuristic._filter_configs normalizes num_stages to
             # self.default_num_stages, so seed with that value to keep the
             # in-flight GemmConfig consistent with the post-filter state.
-            base_config = GemmConfig(
+            base_config = ROCmGemmConfig(
                 block_m=cfg.mt.m,
                 block_n=cfg.mt.n,
                 block_k=cfg.mt.k,
                 num_stages=self.default_num_stages,
                 num_warps=num_warps,
                 group_m=wgm_result.wgm,
+                waves_per_eu=cfg.occupancy,
             )
             origami_configs.append(base_config)
             origami_params[_origami_config_key(base_config)] = (
@@ -3284,7 +3432,7 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
                 origami_configs, origami_triton_configs = [], {}
 
             # Revalidate the reconstructed Origami tiles. The candidate pool was
-            # filtered above, but selected results are rebuilt as GemmConfig objects.
+            # filtered above, but selected results are rebuilt as ROCmGemmConfig objects.
             if self.uses_tdm_configs:
                 a_row_major, b_row_major = _tdm_descriptor_orientation(kwargs)
                 origami_config_count = len(origami_configs)
@@ -3568,10 +3716,9 @@ class TMATemplateConfigMixin(TMAWorkspaceMixin, MMTemplateConfigMixin):
     TMA-specific mixin that uses persistent configs and adds TMA options.
     This inherits from MMTemplateConfigMixin and overrides config generation.
 
-    ``ROCmPersistentTDMTemplateConfigHeuristic`` and
-    ``XPUDescriptorMMTemplateConfigMixin`` feed the same Jinja template with
-    deliberately different probes (unit-stride row-majorness, stable descriptor
-    API, no workspace). Keep all three in sync when adding a variable.
+    ``ROCmPersistentTDMTemplateConfigHeuristic`` feeds the same Jinja template
+    with deliberately different probes (unit-stride row-majorness, stable
+    descriptor API, no workspace). Keep both in sync when adding a variable.
     """
 
     def _get_template_configs_impl(
@@ -3662,7 +3809,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             raise AssertionError("Blackwell GEMM requires MMKernelInputs")
         _, mat2 = kernel_inputs.mat1mat2()
         element_size = mat2.get_dtype().itemsize
-        allow_tf32 = self._allow_tf32(kernel_inputs)
+        allow_tf32 = self._allow_tf32(kernel_inputs, op_name)
 
         # Get base template configs from superclass
         for template_kwargs in super()._get_template_configs_impl(
@@ -3680,6 +3827,8 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             if use_meta_ws and not self._autows_constraints_ok(
                 template_kwargs, element_size=element_size
             ):
+                continue
+            if not self._epilogue_tma_box_ok(template_kwargs):
                 continue
             # Some Triton versions requires num_warps >= 4 for WS
             # to avoid compilation issues. Triton disables WS if num_warps < 4
@@ -3710,6 +3859,21 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
             yield out
+
+    @staticmethod
+    def _epilogue_tma_box_ok(template_kwargs: dict[str, Any]) -> bool:
+        """TMA epilogue stores and loads use boxes BLOCK_N // EPILOGUE_SUBTILE
+        wide, and a TMA box needs at least TMA_ALIGNMENT bytes in its last
+        dimension. Fused epilogue buffers can be narrower than the GEMM output
+        (e.g. an fp8 cast), so check the width at a 1-byte element size."""
+        if not (
+            template_kwargs.get("tma_store")
+            or template_kwargs.get("tma_load_for_template_epilogue")
+        ):
+            return True
+        subtile = template_kwargs.get("EPILOGUE_SUBTILE", 1)
+        min_itemsize = 1
+        return template_kwargs["BLOCK_N"] // subtile * min_itemsize >= TMA_ALIGNMENT
 
     @staticmethod
     def _autows_constraints_ok(
@@ -4042,6 +4206,80 @@ class ScaledBlackwellTMAConfigMixin(
         """
         configs = [c for c in configs if c.block_k >= 32]
         return super()._filter_configs(configs)
+
+
+class GroupedMMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
+    """
+    Configs of the persistent grouped mm template, for grouped_mm and
+    scaled_grouped_mm. Expects GroupedMMKernelInputs and a BaseConfigHeuristic.
+    """
+
+    grouped_mm_configs: list[BaseConfig]
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, GroupedMMKernelInputs):
+            raise AssertionError("Expect GroupedMMKernelInputs")
+        mat_a, mat_b = kernel_inputs.mat1mat2()
+        a_is_2d = len(mat_a.get_size()) == 2
+        b_is_2d = len(mat_b.get_size()) == 2
+        experimental_descriptor = hasattr(tl, "_experimental_make_tensor_descriptor")
+        use_tma_load = (
+            (hasattr(tl, "make_tensor_descriptor") or experimental_descriptor)
+            and _descriptor_shape_fits_in_int32(mat_a.get_size(), add_guards=True)
+            and _descriptor_shape_fits_in_int32(mat_b.get_size(), add_guards=True)
+            and _tma_descriptor_max_offset_fits_in_int32(mat_a, add_guards=True)
+            and _tma_descriptor_max_offset_fits_in_int32(mat_b, add_guards=True)
+        )
+        template_kwargs = {
+            "SCALED": op_name == "scaled_grouped_mm",
+            "A_IS_2D": a_is_2d,
+            "B_IS_2D": b_is_2d,
+            "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
+            "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
+            "USE_FAST_ACCUM": kernel_inputs.get_scalar("use_fast_accum"),
+            "NUM_SMS": get_num_sms(),
+            "USE_TMA_LOAD": use_tma_load,
+            "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": experimental_descriptor,
+        }
+
+        g = kernel_inputs.num_groups()
+        m, _, _ = kernel_inputs.mnk_symbolic()
+        dtype_size = kernel_inputs.dtype().itemsize
+        max_shared_memory = get_gpu_shared_memory()
+        for c in self.grouped_mm_configs:
+            # 1. Prune configs depending on g and m.
+            if not has_free_symbols((g, m)):
+                m_avg = m // g if a_is_2d and not b_is_2d else m
+                if m_avg <= 16:
+                    if c.block_m > 32:
+                        continue
+                elif m_avg <= 32:
+                    if c.block_m > 64:
+                        continue
+                elif m_avg <= 64:
+                    if c.block_m <= 16:
+                        continue
+                elif c.block_m <= 32:
+                    continue
+
+            # 2. make sure we have enough smem
+            smem = (c.block_m + c.block_n) * c.block_k * c.num_stages * dtype_size
+            if smem > max_shared_memory:
+                continue
+
+            yield {
+                **template_kwargs,
+                "BLOCK_M": c.block_m,
+                "BLOCK_N": c.block_n,
+                "BLOCK_K": c.block_k,
+                "num_stages": c.num_stages,
+                "num_warps": c.num_warps,
+            }
 
 
 # Size bounds for the small-matrix bmm config, measured on B200 (see PR #207890).
@@ -4622,6 +4860,22 @@ class CUDAInt8MMTemplateConfigHeuristic(INT8MMTemplateConfigMixin, CUDAConfigHeu
         self.exhaustive_configs = self.int8_mm_configs
 
 
+@register_template_heuristic(
+    triton_grouped_mm_template.uid,
+    "cuda",
+    register=torch.version.hip is None,
+)
+@register_template_heuristic(
+    triton_scaled_grouped_mm_template.uid,
+    "cuda",
+    register=torch.version.hip is None,
+)
+class CUDAGroupedMMTemplateConfigHeuristic(
+    GroupedMMTemplateConfigMixin, CUDAConfigHeuristic
+):
+    """Grouped MM template heuristic for CUDA"""
+
+
 # ROCm template-specific classes
 
 
@@ -4739,6 +4993,22 @@ class ROCmMMPlusMMTemplateConfigHeuristic(
         self.exhaustive_configs = self.mm_plus_mm_configs
 
 
+@register_template_heuristic(
+    triton_grouped_mm_template.uid,
+    "cuda",
+    register=IS_ROCM,
+)
+@register_template_heuristic(
+    triton_scaled_grouped_mm_template.uid,
+    "cuda",
+    register=IS_ROCM,
+)
+class ROCmGroupedMMTemplateConfigHeuristic(
+    GroupedMMTemplateConfigMixin, ROCmConfigHeuristic
+):
+    """Grouped MM template heuristic for ROCm"""
+
+
 # CPU template-specific classes
 
 
@@ -4829,6 +5099,9 @@ class XPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
 
     # Used instead of mm_configs when the XPU mm templates take the mm: the
     # only triton_mm configs that still win next to them on BMG (Xe2).
+    # Also used for the bmm template (plain triton_bmm next to the XPU bmm
+    # descriptor templates): there it won 2/54 blocks and both winning configs
+    # are in this list, so the 23 -> 7 shrink costs nothing measurable.
     xpu_template_companion_configs = [
         GemmConfig(64, 32, 32, 5, 8),
         GemmConfig(64, 64, 16, 2, 4),
@@ -4851,13 +5124,27 @@ class XPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
         op_name: str,
         **kwargs,
     ) -> Generator[dict[str, Any], None, None]:
-        if (
-            op_name == "mm"
-            and config.max_autotune_gemm_search_space != "EXHAUSTIVE"
-            and _xpu_descriptor_row_major(kernel_inputs) is not None
-        ):
-            # A call-time keyword overrides the partial's configs=self.mm_configs.
-            kwargs["configs"] = self.xpu_template_companion_configs
+        if config.max_autotune_gemm_search_space != "EXHAUSTIVE":
+            # The 2D (mm/addmm) and 3D (bmm/baddbmm) descriptor templates have
+            # separate admission checks; each has its own rank in the strides.
+            if op_name in ("mm", "addmm"):
+                admitted = _xpu_descriptor_row_major(kernel_inputs) is not None
+            elif op_name in ("bmm", "baddbmm"):
+                admitted = _xpu_bmm_descriptor_row_major(kernel_inputs) is not None
+            else:
+                admitted = False
+            if admitted and isinstance(kernel_inputs, MMKernelInputs):
+                _, _, k = kernel_inputs.mnk_symbolic()
+                min_block_k = min(
+                    c.block_k
+                    for c in (
+                        *self.xpu_persistent_configs,
+                        *self.xpu_non_persistent_configs,
+                    )
+                )
+                if _tdm_descriptor_block_fits_k(k, min_block_k):
+                    # A call-time keyword overrides the partial's configs=self.mm_configs.
+                    kwargs["configs"] = self.xpu_template_companion_configs
         yield from super()._get_template_configs_impl(kernel_inputs, op_name, **kwargs)
 
 
@@ -4932,7 +5219,14 @@ class XPUInt8MMTemplateConfigHeuristic(INT8MMTemplateConfigMixin, XPUConfigHeuri
 
 class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     """Shared logic for the XPU mm templates, which drive the persistent descriptor
-    template (stable descriptor API, no workspace) with their own Xe2-tuned pools."""
+    template (stable descriptor API) with their own Xe2-tuned pools."""
+
+    # Store the output tile through a tensor descriptor when its layout allows it.
+    descriptor_store = False
+
+    # Size of the fixed split-K counter region, and so the largest tile count that
+    # may split K. Past ~8 work-groups per Xe core the tiles already fill the GPU.
+    SPLIT_K_MAX_TILES = 256
 
     def __init__(self) -> None:
         super().__init__()
@@ -4942,16 +5236,84 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     def _num_sms(self) -> int:
         return get_num_sms()
 
+    def _get_extra_config_key_and_kwargs(
+        self, conf: BaseConfig
+    ) -> tuple[tuple[int | None, ...], dict[str, Any]]:
+        # Configs that differ only in split_k must not be deduplicated.
+        split_k = getattr(conf, "split_k", 1)
+        return (split_k,), {"SPLIT_K": split_k}
+
+    def _split_k_applies(
+        self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
+    ) -> bool:
+        """Whether a split-K config fits the counter region and K_MAIN has >= split_k tiles."""
+        split_k = template_kwargs["SPLIT_K"]
+        if split_k <= 1:
+            return True
+        m, n, k = kernel_inputs.mnk_symbolic()
+        bm, bn, bk = (template_kwargs[key] for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
+        num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
+        # Correctness: a tile id past the counter region would land in the partials.
+        if not V.graph.sizevars.statically_known_leq(num_tiles, self.SPLIT_K_MAX_TILES):
+            return False
+        k_main = V.graph.sizevars.optimization_hint(k, fallback=0) // 2 * 2
+        return (k_main + bk - 1) // bk >= split_k
+
+    def _split_k_kwargs(
+        self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        from ...codegen.common import WorkspaceArg, WorkspaceZeroMode
+
+        split_k = template_kwargs["SPLIT_K"]
+        if split_k <= 1:
+            return {}
+        m, n, _ = kernel_inputs.mnk_symbolic()
+        bm, bn = template_kwargs["BLOCK_M"], template_kwargs["BLOCK_N"]
+        num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
+        device = kernel_inputs.device()
+        # Keep arrival counters and partial tiles in separate workspaces:
+        # - counters (fixed 1 KiB): ZERO_PER_GRAPH and shared across every
+        #   split-K kernel in the graph, so the wrapper zero-fills only 1 KiB
+        #   once per graph call and each kernel re-zeroes its counters on exit.
+        # - partials: UNINITIALIZED (written before read), so no memset runs
+        #   and the buffer is freed right after the kernel instead of staying
+        #   live across the whole graph (and unbacked symbols in num_tiles are
+        #   allocated at the call site where they are already defined).
+        counters = WorkspaceArg(
+            count=sympy.Integer(self.SPLIT_K_MAX_TILES),
+            zero_mode=WorkspaceZeroMode.ZERO_PER_GRAPH,
+            device=device,
+            outer_name=WorkspaceArg.shared_name("splitk", device),
+            inner_name="ws_ptr",
+            dtype=torch.int32,
+        )
+        partials = WorkspaceArg(
+            count=num_tiles * split_k * bm * bn,
+            zero_mode=WorkspaceZeroMode.UNINITIALIZED,
+            device=device,
+            outer_name=WorkspaceArg.unique_name(),
+            inner_name="partials_ptr",
+            dtype=torch.float32,
+        )
+        return {"workspace_args": (counters, partials)}
+
     def _get_template_configs_impl(
         self,
         kernel_inputs: KernelInputs,
         op_name: str,
         **kwargs,
     ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            return
         flags = _xpu_descriptor_row_major(kernel_inputs)
         if flags is None:
             return
         dtype_size = kernel_inputs.dtype().itemsize
+        _m, _n, k = kernel_inputs.mnk_symbolic()
+        store_through_descriptor = (
+            self.descriptor_store
+            and xpu_descriptor_store_compatible(kernel_inputs.output_layout())
+        )
         for template_kwargs in super()._get_template_configs_impl(
             kernel_inputs, op_name, **kwargs
         ):
@@ -4965,12 +5327,19 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
                 block_ok=_tdm_block_legal,
             ):
                 continue
+            if not _tdm_descriptor_block_fits_k(k, template_kwargs["BLOCK_K"]):
+                continue
+            if not self._split_k_applies(kernel_inputs, template_kwargs):
+                continue
             yield {
                 **template_kwargs,
                 **flags,
                 "NUM_SMS": self._num_sms(),
-                "TMA_EXPERIMENTAL_API": False,
-                "K_LOOP_OVER_TILES": True,
+                # A pointer store of an addmm epilogue goes through an SLM layout conversion.
+                # A split-K reduction is the opposite: its descriptor store needs one.
+                "tma_store": store_through_descriptor
+                and template_kwargs["SPLIT_K"] == 1,
+                **self._split_k_kwargs(kernel_inputs, template_kwargs),
             }
 
 
@@ -4980,26 +5349,11 @@ class XPUPersistentMMTemplateConfigHeuristic(
 ):
     """Persistent MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
 
+    descriptor_store = True
+
     def __init__(self) -> None:
         super().__init__()
-        self.mm_configs = [
-            GemmConfig(16, 512, 64, 2, 8),
-            GemmConfig(32, 256, 32, 2, 16),
-            GemmConfig(32, 256, 128, 3, 32),
-            GemmConfig(128, 128, 64, 2, 16),
-            GemmConfig(128, 128, 64, 3, 16),
-            GemmConfig(128, 128, 64, 3, 32),
-            GemmConfig(128, 128, 128, 2, 16),
-            GemmConfig(128, 256, 16, 4, 32),
-            GemmConfig(128, 256, 32, 3, 32),
-            GemmConfig(128, 256, 64, 2, 32),
-            GemmConfig(128, 512, 32, 2, 32),
-            GemmConfig(128, 512, 32, 3, 32),
-            GemmConfig(128, 512, 32, 4, 32),
-            GemmConfig(256, 128, 64, 2, 32),
-            GemmConfig(256, 256, 32, 5, 32),
-            GemmConfig(512, 128, 32, 1, 32),
-        ]
+        self.mm_configs = list(self.xpu_persistent_configs)
         self.exhaustive_configs = self.mm_configs
 
     # A work-group walking at least this many K steps gets a barrier after each tile.
@@ -5026,23 +5380,200 @@ class XPUNonPersistentMMTemplateConfigHeuristic(
 ):
     """Non-persistent MM template heuristic for XPU (small M); configs are tuned on Xe2 (BMG)."""
 
+    # TODO: set descriptor_store = True once the Triton pin includes
+    # intel/intel-xpu-backend-for-triton#9015 (fixes 1-D addmm bias loads, #8829).
+
     def __init__(self) -> None:
         super().__init__()
-        self.mm_configs = [
-            GemmConfig(4, 512, 256, 1, 8),
-            GemmConfig(8, 128, 32, 2, 4),
-            GemmConfig(8, 256, 128, 3, 8),
-            GemmConfig(16, 64, 64, 4, 4),
-            GemmConfig(16, 128, 64, 4, 8),
-            GemmConfig(32, 128, 64, 3, 16),
-            GemmConfig(32, 256, 64, 1, 8),
-            GemmConfig(32, 512, 128, 1, 16),
-        ]
+        self.mm_configs = list(self.xpu_non_persistent_configs) + list(
+            self.xpu_non_persistent_split_k_configs
+        )
+        self.exhaustive_configs = self.mm_configs
+
+    def _num_sms(self) -> int:
+        # Above any reachable work-item count: one work-group per tile (or K-slice).
+        return 2**30
+
+
+@register_template_heuristic(xpu_persistent_mm_template.uid, "xpu", op_name="addmm")
+class XPUAddmmPersistentMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUPersistentMMTemplateConfigHeuristic
+):
+    """Addmm specific mixin for the XPU persistent mm template"""
+
+
+@register_template_heuristic(xpu_non_persistent_mm_template.uid, "xpu", op_name="addmm")
+class XPUAddmmNonPersistentMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUNonPersistentMMTemplateConfigHeuristic
+):
+    """Addmm specific mixin for the XPU non-persistent mm template"""
+
+
+def _xpu_bmm_descriptor_row_major(
+    kernel_inputs: KernelInputs,
+) -> dict[str, bool] | None:
+    """A_ROW_MAJOR / B_ROW_MAJOR for the XPU bmm descriptor templates, or None when
+    they do not take this bmm."""
+    if not isinstance(kernel_inputs, MMKernelInputs):
+        return None
+    mat1, mat2 = kernel_inputs.mat1mat2()
+    if not use_triton_xpu_bmm_template(
+        mat1, mat2, layout=kernel_inputs.output_layout()
+    ):
+        return None
+    return {
+        "A_ROW_MAJOR": bool(tdm_descriptor_row_major(mat1, rank=3)),
+        "B_ROW_MAJOR": bool(tdm_descriptor_row_major(mat2, rank=3)),
+    }
+
+
+class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
+    """Kwargs shared by the XPU bmm descriptor templates (defaults NUM_SMS to
+    ``get_num_sms()``; non-persistent overrides ``_num_sms()``).
+
+    Unlike the mm templates there is no split-K yet.
+    """
+
+    # Subclasses opt in (`descriptor_store = True`) to store the output tile
+    # through a rank-3 tensor descriptor when its layout allows it (pure bmm
+    # and persistent baddbmm opt in; non-persistent baddbmm overrides back to
+    # False pre-#9015). A pointer store of the bf16/fp16 DPAS accumulator
+    # degenerates into per-element scatter (`store.ugm.d32x64t`), which costs
+    # 4.4x the scalar ALU ops, 2.1x the SEND messages and 4.2x the L3 write
+    # requests of one 2D block store, and leaves the DPAS engine at 56% instead
+    # of 74% utilization.
+    descriptor_store = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.should_scale_configs = False
+
+    def _num_sms(self) -> int:
+        return get_num_sms()
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            return
+        flags = _xpu_bmm_descriptor_row_major(kernel_inputs)
+        if flags is None:
+            return
+        dtype_size = kernel_inputs.dtype().itemsize
+        _m, _n, k = kernel_inputs.mnk_symbolic()
+        store_through_descriptor = (
+            self.descriptor_store
+            and xpu_descriptor_store_compatible(kernel_inputs.output_layout())
+        )
+        # Only pure bmm pre-casts acc before the rank-3 reshape (needed for XPU
+        # 2D block stores); baddbmm runs addmm_epilogue in fp32 so pre-casting
+        # would double-round without unlocking block stores anyway.
+        # TODO(intel/intel-xpu-backend-for-triton#9293): drop the pre-cast once
+        # the Triton pin sinks the unit-dim reshape through the cast.
+        pre_cast_acc = op_name == "bmm"
+        for template_kwargs in super()._get_template_configs_impl(
+            kernel_inputs, op_name, **kwargs
+        ):
+            if not _tdm_descriptor_blocks_aligned(
+                template_kwargs["BLOCK_M"],
+                template_kwargs["BLOCK_N"],
+                template_kwargs["BLOCK_K"],
+                dtype_size,
+                a_row_major=flags["A_ROW_MAJOR"],
+                b_row_major=flags["B_ROW_MAJOR"],
+                block_ok=_tdm_block_legal,
+            ):
+                continue
+            if not _tdm_descriptor_block_fits_k(k, template_kwargs["BLOCK_K"]):
+                continue
+            yield {
+                **template_kwargs,
+                **flags,
+                "NUM_SMS": self._num_sms(),
+                "OUT_DTYPE": self._dtype_to_triton(kernel_inputs.out_dtype()),
+                "PRE_CAST_ACC": pre_cast_acc,
+                # `tma_store` is bound by TritonTemplate.generate's signature and
+                # only sets kernel.tma_store; the jinja source sees the kwargs, so
+                # it needs its own copy of the flag under a name it can read.
+                "tma_store": store_through_descriptor,
+                "TMA_STORE": store_through_descriptor,
+            }
+
+
+@register_template_heuristic(xpu_persistent_bmm_template.uid, "xpu")
+class XPUPersistentBMMTemplateConfigHeuristic(
+    XPUDescriptorBMMTemplateConfigMixin, XPUConfigHeuristic
+):
+    """Persistent descriptor bmm template heuristic for XPU (Xe2/BMG)."""
+
+    descriptor_store = True
+
+    # A work-group walking at least this many K steps gets a barrier after each tile.
+    TILE_BARRIER_MIN_K_STEPS = 1024
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mm_configs = list(self.xpu_persistent_configs)
+        self.exhaustive_configs = self.mm_configs
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        for template_kwargs in super()._get_template_configs_impl(
+            kernel_inputs, op_name, **kwargs
+        ):
+            yield {
+                **template_kwargs,
+                "TILE_BARRIER_MIN_K_STEPS": self.TILE_BARRIER_MIN_K_STEPS,
+            }
+
+
+@register_template_heuristic(xpu_non_persistent_bmm_template.uid, "xpu")
+class XPUNonPersistentBMMTemplateConfigHeuristic(
+    XPUDescriptorBMMTemplateConfigMixin, XPUConfigHeuristic
+):
+    """Non-persistent descriptor bmm template heuristic for XPU."""
+
+    descriptor_store = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mm_configs = list(self.xpu_non_persistent_configs)
         self.exhaustive_configs = self.mm_configs
 
     def _num_sms(self) -> int:
         # Above any reachable tile count, so the grid has one work-group per tile.
         return 2**30
+
+
+@register_template_heuristic(xpu_persistent_bmm_template.uid, "xpu", op_name="baddbmm")
+class XPUBaddbmmPersistentBMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUPersistentBMMTemplateConfigHeuristic
+):
+    """Baddbmm specific mixin for the XPU persistent bmm template"""
+
+
+@register_template_heuristic(
+    xpu_non_persistent_bmm_template.uid, "xpu", op_name="baddbmm"
+)
+class XPUBaddbmmNonPersistentBMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUNonPersistentBMMTemplateConfigHeuristic
+):
+    """Baddbmm specific mixin for the XPU non-persistent bmm template"""
+
+    # TODO(intel/intel-xpu-backend-for-triton#9015): re-enable once the Triton
+    # pin includes #9015/#8829. Because baddbmm runs addmm_epilogue in fp32
+    # before casting to bf16/fp16, a rank-3 descriptor store falls back to SLM
+    # staging on pre-#9015 Triton, costing 4-19% on small/medium non-persistent
+    # shapes; persistent baddbmm still wins by 21-27% on large shapes and keeps
+    # descriptor_store = True.
+    descriptor_store = False
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")

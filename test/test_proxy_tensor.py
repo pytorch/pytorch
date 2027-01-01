@@ -220,6 +220,104 @@ def forward(self, a_1):
         out2.sum().backward()
         self.assertEqual(a1.grad, a2.grad)
 
+    def test_pre_dispatch_requires_grad_(self):
+        def f(x):
+            y = x.clone()
+            y.requires_grad_()
+            return y, y.sin()
+
+        x = torch.randn(4)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(x)
+        self.assertIn(
+            torch.ops.aten.requires_grad_.default, [n.target for n in gm.graph.nodes]
+        )
+        y, z = gm(x)
+        self.assertTrue(y.requires_grad)
+        self.assertEqual(z, x.sin())
+        self.assertEqual(torch.autograd.grad(z.sum(), y)[0], x.cos())
+
+    def test_pre_dispatch_disable_requires_grad_(self):
+        def f(x, y):
+            x.requires_grad_(requires_grad=False)
+            return y.cos()
+
+        x = torch.randn(4, requires_grad=True)
+        y = torch.randn(4)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(x, y)
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+        other = torch.randn(4, requires_grad=True)
+        self.assertEqual(gm(other, y), y.cos())
+        self.assertFalse(other.requires_grad)
+
+    def test_pre_dispatch_requires_grad_inference_cache(self):
+        def f(x):
+            a, b = x.clone(), x.clone()
+            a.requires_grad_()
+            b.requires_grad_()
+            return b * 2 if b.requires_grad else b + 1
+
+        with torch.inference_mode():
+            x = torch.arange(4.0)
+            gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(x)
+            self.assertEqual(gm(x), x * 2)
+
+    def test_pre_dispatch_disable_grad_on_inference_inputs(self):
+        def f(x, y):
+            x.requires_grad_(False)
+            y.requires_grad_(False)
+            return y + 1 if y.requires_grad else y * 2
+
+        def inputs():
+            with torch.inference_mode():
+                return (
+                    torch.arange(4.0, requires_grad=True),
+                    torch.arange(4.0, requires_grad=True),
+                )
+
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(*inputs())
+        self.assertEqual(gm(*inputs()), torch.arange(4.0) * 2)
+
+    def test_pre_dispatch_requires_grad_constant(self):
+        def f(x):
+            c = torch.tensor(3.0)
+            c.requires_grad_()
+            return x * c.item() if c.requires_grad else x + 1
+
+        with torch.inference_mode():
+            x = torch.arange(4.0)
+            gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(x)
+            self.assertEqual(gm(x), x * 3)
+
+    def test_pre_dispatch_requires_grad_inside_vmap(self):
+        def f(x):
+            return x.requires_grad_()
+
+        with self.assertRaisesRegex(
+            RuntimeError, "attempting to call Tensor.requires_grad_"
+        ):
+            make_fx(
+                torch.func.vmap(f), pre_dispatch=True, tracing_mode=self.tracing_mode
+            )(torch.randn(2, 4))
+
+    def test_pre_dispatch_requires_grad_inside_functionalize(self):
+        def f(x):
+            y = x.clone()
+            with torch._functorch.eager_transforms.enable_inplace_requires_grad(True):
+                y.requires_grad_()
+            return y.sin()
+
+        gm = make_fx(
+            torch.func.functionalize(f),
+            pre_dispatch=True,
+            tracing_mode=self.tracing_mode,
+        )(torch.randn(4))
+        # Check the trace directly. Replaying it outside functionalize can
+        # access a captured tensor after its transform has exited.
+        targets = [n.target for n in gm.graph.nodes]
+        self.assertIn(torch.ops.aten.sin.default, targets)
+        self.assertNotIn(torch.ops.aten.requires_grad_.default, targets)
+
     def test_pre_dispatch_autocast_in_nested_make_fx(self):
         def g(x):
             with torch.autocast("cpu", dtype=torch.bfloat16):
@@ -978,6 +1076,17 @@ del TestGenericProxyTensor
 class TestRealProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_export_requires_grad_does_not_mutate_input(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                x.requires_grad_()
+                return x.sin()
+
+        ep = torch.export.export(M(), (torch.randn(4),), strict=False)
+        x = torch.randn(4)
+        ep.module()(x)
+        self.assertFalse(x.requires_grad)
+
     def test_cuda_graph_rejects_fake_inputs(self):
         with FakeTensorMode():
             x = torch.empty(3)
@@ -996,6 +1105,33 @@ class TestRealProxyTensor(TestCase):
         # Smoke tests
         make_fx(f, _error_on_data_dependent_ops=False)()
         make_fx(f, pre_dispatch=True, _error_on_data_dependent_ops=False)()
+
+    def test_non_strided_and_quantized_inputs(self):
+        # https://github.com/pytorch/pytorch/issues/208007
+        # extract_val used to call val.stride() on compressed sparse tensors
+        # and empty_strided on quantized tensors, both of which raise.
+        inputs = [
+            torch.randn(2, 3).to_sparse(),
+            torch.randn(2, 3).to_sparse_csr(),
+            torch.randn(2, 3).to_sparse_csc(),
+            torch.randn(4, 4).to_sparse_bsr((2, 2)),
+            torch.randn(4, 4).to_sparse_bsc((2, 2)),
+        ]
+        for x in inputs:
+            with self.subTest(layout=x.layout):
+                def f(t):
+                    return t.to_dense() + 1
+
+                gm = make_fx(f)(x)
+                self.assertEqual(gm(x), f(x))
+
+        x = torch.quantize_per_tensor(torch.randn(2, 3), 0.1, 0, torch.quint8)
+
+        def g(t):
+            return t.dequantize() + 1
+
+        gm = make_fx(g)(x)
+        self.assertEqual(gm(x), g(x))
 
     def test_disable_torch_fn_metadata_mode(self):
         class MyModule(nn.Module):
@@ -1288,6 +1424,31 @@ def _trace(f, *args):
 # TODO: Need to test the guards themselves specifically as well
 class TestSymbolicTracing(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_equivalent_metadata_symbols_reuse_proxy(self):
+        def f(x):
+            def fresh_size():
+                size = x.shape[0]
+                if isinstance(size, torch.SymInt):
+                    return size.node.shape_env.create_symintnode(
+                        size.node.expr, hint=size.node.hint
+                    )
+                return size
+
+            first = torch.empty(fresh_size())
+            second = torch.empty(fresh_size())
+            return first, second
+
+        gm = make_fx(f, tracing_mode="symbolic")(torch.randn(4))
+        allocations = [
+            node for node in gm.graph.nodes
+            if node.target == aten.empty.memory_format
+        ]
+        self.assertEqual(len(allocations), 2)
+        self.assertIs(allocations[0].args[0][0], allocations[1].args[0][0])
+        output = next(node for node in gm.graph.nodes if node.op == "output")
+        self.assertEqual(list(allocations[0].users), [output])
+        self.assertEqual(gm(torch.randn(7))[1].shape, (7,))
 
     def _test_dynamic(self, fn, trace_inputs, test_inputs, assert_eq=True):
         """
@@ -1751,9 +1912,8 @@ def forward(self, crop_camera_1, mask_1):
     expand = torch.ops.aten.expand.default(eye, [sym_size_int, 3, 3])
     view = torch.ops.aten.view.default(expand, [sym_size_int, 3, 3]);  expand = None
     sym_size_int_1 = torch.ops.aten.sym_size.int(crop_camera_1, 1)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(crop_camera_1, 2)
-    expand_1 = torch.ops.aten.expand.default(index, [sym_size_int, sym_size_int_1, sym_size_int_2]);  index = None
-    view_1 = torch.ops.aten.view.default(expand_1, [sym_size_int, sym_size_int_1, sym_size_int_2]);  expand_1 = sym_size_int_1 = sym_size_int_2 = None
+    expand_1 = torch.ops.aten.expand.default(index, [sym_size_int, sym_size_int_1, sym_size_int_1]);  index = None
+    view_1 = torch.ops.aten.view.default(expand_1, [sym_size_int, sym_size_int_1, sym_size_int_1]);  expand_1 = sym_size_int_1 = None
     bmm = torch.ops.aten.bmm.default(view, view_1);  view = view_1 = None
     view_2 = torch.ops.aten.view.default(bmm, [sym_size_int, 3, 3]);  bmm = None
     mul_11 = sym_size_int * 3
@@ -2396,7 +2556,7 @@ fake_tensor_failures = set()
 
 symbolic_tensor_failures = {
     xfail('geqrf', ''),  # aten.geqrf.default - couldn't find symbolic meta function/decomposition
-    xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.Tensor - couldn't find symbolic meta function/decomposition
+    xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.default - list lengths hit DynamicOutputShapeException
 }
 symbolic_tensor_segfaults = {
     skip('nn.functional.batch_norm')  # Segfault??

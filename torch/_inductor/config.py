@@ -625,7 +625,8 @@ use_torch_profiler_benchmarker: bool = Config(
 max_autotune = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE") == "1"
 
 # enable slow autotuning passes to select pointwise algorithms. Until
-# max_autotune_reduction stops defaulting to None, this also covers reductions.
+# max_autotune_reduction and max_autotune_foreach stop defaulting to None,
+# this also covers reductions and the foreach heuristic.
 max_autotune_pointwise = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE") == "1"
 
 # Widen the configs tried for reduction, persistent reduction and split
@@ -637,6 +638,16 @@ max_autotune_pointwise = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE") 
 # kernels.
 max_autotune_reduction: bool | None = get_tristate_env(
     "TORCHINDUCTOR_MAX_AUTOTUNE_REDUCTION"
+)
+
+# Widen the num_warps configs tried by the `foreach` heuristic, which handles
+# combo kernels that are not autotuned. None follows max_autotune_pointwise.
+# max_autotune=True enables this regardless.
+# TODO: once no callers rely on max_autotune_pointwise also covering the
+# foreach heuristic (they set max_autotune_foreach=True instead), default this
+# to False and remove the None fallback.
+max_autotune_foreach: bool | None = get_tristate_env(
+    "TORCHINDUCTOR_MAX_AUTOTUNE_FOREACH"
 )
 
 # enable slow autotuning passes to select gemm algorithms
@@ -701,6 +712,15 @@ autotune_cudagraph_benchmarking: bool = (
 # benchmark_gpu runs once per replay, so only the first captured call is cold.
 autotune_cudagraph_benchmarking_iters: int = int(
     os.environ.get("TORCHINDUCTOR_AUTOTUNE_CUDAGRAPH_BENCHMARKING_ITERS", "1")
+)
+
+# Device-side sleep (us) InductorBenchmarker enqueues between each L2 flush and the
+# start event on NVIDIA GPUs whenever max_autotune(_gemm) is set at benchmark time
+# (including Triton configs autotuned at first run), so host launch latency isn't
+# timed as kernel time. Timed runs stretch it to the estimated runtime, keeping long
+# kernels under the power cap. Off (0) by default since it adds compile time; 100 works.
+benchmark_pre_start_sleep_us: float = float(
+    os.environ.get("TORCHINDUCTOR_BENCHMARK_PRE_START_SLEEP_US", "0")
 )
 
 
@@ -879,6 +899,14 @@ max_autotune_conv_bwd_input_backends = os.environ.get(
 # power-capped serving.
 max_autotune_extern_gemm_preference: float = 1.0
 
+# When V.choices.extern_choice_preference (pref) is > 1.0 and the best extern is
+# slower than the best other choice by about pref (within min(pref, 1.05) of it),
+# re-benchmark both this many times, keeping each one's min, before the preference
+# decides. Collectives and prescreening skip it. 0 disables.
+max_autotune_near_tie_rebenchmark_reps: int = int(
+    os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_NEAR_TIE_REBENCHMARK_REPS", "3")
+)
+
 # Specify the size of the search space for GEMM autotuning.
 # DEFAULT     - balance between compile time overhead and performance
 # EXHAUSTIVE  - maximize performance
@@ -1003,6 +1031,12 @@ coordinate_descent_check_all_directions = (
 )
 coordinate_descent_search_radius = int(
     os.environ.get("TORCHINDUCTOR_COORDINATE_DESCENT_RADIUS", "1")
+)
+# Compile the configs that coordinate descent is about to time in the compile workers, a
+# batch at a time, when their process pool is ready. Off by default: it saves compile time
+# on some kernels but not on all.
+coordinate_descent_compile_ahead = (
+    os.environ.get("TORCHINDUCTOR_COORDINATE_DESCENT_COMPILE_AHEAD") == "1"
 )
 
 # AutoHeuristic is a framework that allows one to collect data from autotuning, use the data to learn a heuristic, and
@@ -1290,6 +1324,14 @@ max_epilogue_benchmarked_choices: int = Config(
 # how many nodes to allow into a single fusion
 max_fusion_size = 64
 
+# Disable fusion entirely: every lowered pointwise or reduction result that
+# would otherwise be inlined into its consumers is realized into its own
+# buffer during lowering, and the scheduler fuses nothing (vertical,
+# horizontal, template prologue/epilogue, foreach or combo kernels), so each
+# ATen-level op becomes its own kernel. Template kernels still run, unfused.
+# Intended for debugging and for measuring the benefit of fusion.
+no_fusion: bool = os.environ.get("TORCHINDUCTOR_NO_FUSION") == "1"
+
 # Minimum overlap ratio to consider fusion beneficial when inputs are shared by no indices overlapped.
 # Valid range: [0, 1]. Default to not fusion.
 min_overlap_ratio = 1.1
@@ -1341,10 +1383,8 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics, and by default turns off Triton's FMA
-# contraction (see triton.enable_fp_fusion). False does not opt out when
-# deterministic algorithms are enabled for this thread. WARNING: Expect perf hit
-# in this mode.
+# if we know they affect numerics. False does not opt out when deterministic
+# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
@@ -1471,12 +1511,9 @@ debug_index_asserts = False
 is_nightly_or_source = "dev" in torch.__version__ or "git" in torch.__version__
 developer_warnings = is_fbcode() or is_nightly_or_source
 
-# This pattern matches a special usage of scatter
-# 1. It's applied to a constant tensor
-# 2. The index tensor has size 1 in the scatter dimension
-# Such pattern generates a sparse matrix when the const tensor is all-zero.
-# We can lower this pattern to a pointwise kernel for more fusion opportunities
-# and saving memory footprint.
+# Rewrite full(c) + scatter (scatter.value, plus GPU-only scatter.src and
+# scatter_add such as gather backward) with a size-1 index along dim into a
+# pointwise where kernel for better fusion and lower peak memory.
 optimize_scatter_upon_const_tensor = (
     os.environ.get("TORCHINDUCTOR_OPTIMIZE_SCATTER_UPON_CONST_TENSOR", "1") == "1"
 )
@@ -2085,23 +2122,35 @@ assume_32bit_indexing: bool = False
 # no guard: one variant that serves every size, at the cost of 64-bit index math.
 avoid_32bit_indexing_guards: bool = False
 
-# When the sizes of a kernel cannot be proven to fit in int32, compile it with both
+# When the sizes of a kernel cannot be proven to fit in int32, generate it with both
 # 32-bit and 64-bit indexing and have the wrapper launch the 32-bit kernel whenever every
-# size fits, instead of guarding on the sizes. Costs a second compile of each covered
-# kernel (of every variant, with triton.multi_kernel). The 64-bit kernel is generated
-# with hints past int32 (codegen/simd.py _int64_kernel_hint_overrides): its size_hints,
-# from which its autotuning configs are generated, and the other hint-based choices
-# made while generating it. Choices made before that keep the example's hints, e.g.
+# size fits, instead of guarding on the sizes. Costs a second codegen of each covered
+# kernel (of every variant, with triton.multi_kernel); Triton compiles the 64-bit kernel
+# only on its first launch, when a size first passes int32, or with the graph in a
+# compile with torch._functorch.config.bundled_autograd_cache, which saves it into an
+# artifact; see Kernel.compile_on_first_launch. The 64-bit
+# kernel is generated with hints past int32, see codegen/simd.py
+# _int64_kernel_hint_overrides: its size_hints, from which its autotuning configs are
+# generated, and the other hint-based choices made while generating it. Choices made
+# before that keep the example's hints, e.g.
 # Reduction.num_splits at lowering and the memory-coalescing analysis that ranks
 # tilings. If the example inputs already exceed int32, only the 64-bit kernel is built,
 # as without this flag. Unbacked sizes, which have no hint to guard on, already get one
-# 64-bit kernel with no guard; for them, this adds the second compile to get 32-bit
+# 64-bit kernel with no guard; for them, this adds the second codegen to get 32-bit
 # speed when the sizes fit.
 # So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
 # assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
 # wrapper or triton.autotune_at_compile_time.
 dual_index_dtype_kernels: bool = False
+
+# With dual_index_dtype_kernels, generate a kernel's body once, with placeholders for
+# the index dtype, and make its int32 and int64 versions as copies of that kernel,
+# instead of generating the body twice from the nodes. This covers most kernels, not
+# all: when the body depends on the index dtype in another way, the int64 version is
+# generated from the nodes. See
+# Note [Shared body for the int32 and int64 versions] in codegen/simd.py.
+dual_index_dtype_shared_body: bool = True
 
 # For the user-written Triton kernels compiled with the model, ignore the unsupported
 # arguments passed to the @triton.autotune in the user's code; this is unsafe, as
@@ -2442,6 +2491,11 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # Emit reductions reading the kernel module's REDUCTION_ORDER global
+    # (default None, inheriting Triton's default) so a plugin can pick per kernel.
+    per_kernel_reduction_order: bool = (
+        os.environ.get("TORCHINDUCTOR_PER_KERNEL_REDUCTION_ORDER", "0") == "1"
+    )
     # torchTLX enablement. None (off) means TLX is never considered (standard
     # Inductor behavior); "allow" lets TLX compete via autotuning; "force"
     # uses only TLX templates plus forced epilogue fusion. Also a no-op
@@ -2515,6 +2569,26 @@ class triton:
     # large contiguous segment for later recordings to carve up, rather than
     # growing the pool a segment at a time, which reduces fragmentation.
     cudagraph_initial_mempool_allocation_gb: float | None = None
+
+    # Let a graph that runs outside CUDA graphs, while a cudagraph tree is running
+    # on its device, allocate its intermediate buffers in the dead memory of the
+    # tree's pool between replays, instead of growing the eager pool. Outputs, and
+    # buffers they alias, are allocated normally. See
+    # cudagraph_pool_borrow.borrowing_graph_pool.
+    borrow_cudagraph_pool = os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL") == "1"
+
+    # Record Python allocation stacks, so an escape error from borrowing the
+    # cudagraph pool (cudagraph_pool_borrow.borrowing_graph_pool) shows
+    # where each escaped block was allocated. Costs host time on every allocation.
+    borrow_cudagraph_pool_debug = (
+        os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_DEBUG") == "1"
+    )
+
+    # Check every call of a graph borrowing the cudagraph pool for borrowed
+    # memory outliving it, not only the first calls at each input shapes.
+    borrow_cudagraph_pool_always_check = (
+        os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_ALWAYS_CHECK") == "1"
+    )
 
     # Warn loudly when the number of cudagraphs due to dynamic shape
     # exceeds this limit
@@ -2596,19 +2670,10 @@ class triton:
     autotune_pointwise = True
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
-    # Which multiply-adds become FMAs can depend on the block size, so results can
-    # depend on the configs autotuning picks.
-    #   None (default): contract, except in deterministic and batch-invariant mode.
-    #   True: contract, even in deterministic and batch-invariant mode. For
-    #     workloads whose numerics baselines predate deterministic mode turning
-    #     contraction off.
-    #   False: never contract.
-    # emulate_precision_casts turns contraction off regardless. Explicit FMAs
-    # (tl.fma, e.g. in triton_helpers) are kept either way.
-    # fbcode defaults to True until internal deterministic-mode baselines move.
-    enable_fp_fusion: bool | None = get_tristate_env(
-        "TORCHINDUCTOR_ENABLE_FP_FUSION", True if is_fbcode() else None
-    )
+    # Which multiply-adds become FMAs can depend on the block size, so disable this
+    # for results that do not depend on the configs autotuning picks.
+    # emulate_precision_casts also disables it.
+    enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
 
     # max autotune gemm with cublasLt
     autotune_cublasLt = True
@@ -2822,7 +2887,7 @@ class triton:
     enable_persistent_tma_matmul = (
         os.environ.get("ENABLE_PERSISTENT_TMA_MATMUL", "0") == "1"
     )
-    # Intel XPU mm templates (mm_xpu_persistent, mm_xpu_non_persistent) for BF16/FP16.
+    # Intel XPU mm/bmm descriptor templates (mm_xpu_*, bmm_xpu_*) for BF16/FP16.
     enable_xpu_mm_templates = os.environ.get("ENABLE_XPU_MM_TEMPLATES", "1") == "1"
     # Try fusing row reductions of a Triton template's output into its epilogue,
     # for template configs whose output tile spans full rows. A fusion is kept
@@ -2877,6 +2942,12 @@ class triton:
     # it as an autotuning choice for all matmuls
     decompose_k_threshold = int(
         os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_THRESHOLD", "32")
+    )
+
+    # Offer ATen decompose_k for a backed dynamic K when the hints clear the
+    # threshold (not guarded); dims under a strict user min/max are skipped.
+    decompose_k_dynamic_k = (
+        os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_DYNAMIC_K", "0") == "1"
     )
 
     # Skip decompose_k splits whose chunk (K // split) exceeds this: fp32 accumulation
@@ -3114,6 +3185,14 @@ class aot_inductor:
 
     # flag to decide whether to create a submodule for constant graph.
     use_runtime_constant_folding: bool = False
+
+    # Whether to run the slow max-autotune passes and combo-kernel
+    # benchmarking for the constant-folding graph. That graph runs once at
+    # model load to pre-transform weights, so benchmarking many kernel
+    # configs for it spends compile time on kernels whose runtime does not
+    # recur. When False (the default), the constant graph is compiled with
+    # only default autotuning; set to True to tune it like the main graph.
+    autotune_const_graph: bool = False
 
     # Fail the compile unless AOTI's CUDA graph runtime can capture and correctly
     # replay the whole model, so it can run through
@@ -3437,18 +3516,28 @@ class cuda(cutlass):
 
     # Compile-time TunableOp integration for GEMMs, on both backends TunableOp
     # supports: hipBLASLt on ROCm and cuBLASLt on CUDA. "tune" tunes GEMMs during
-    # autotuning and records the solutions; with autotune_tunableop_ladder it
-    # also tunes a range of sizes of each GEMM's dynamic dim, the traced shape
-    # among them. A GEMM it skips (ladder off, static, several dynamic symbols,
-    # dynamic K, a non-dense operand, an operand still flexible at lowering, an
-    # unsupported choice, a CPU winner, an unbacked dim with no user hint, the
-    # layout-conflict fallback) is covered only with PYTORCH_TUNABLEOP_ENABLED
-    # set, by max-autotune benchmarking the aten choice here or a later run.
-    # Tuning happens while lowering, so a warm FxGraphCache or AOTAutogradCache
-    # hit tunes nothing at all: a tune pass needs a cold cache, or
-    # force_disable_caches. "reuse" instead borrows the nearest
-    # recorded shape, benchmarks it against the default, and records the
-    # winner. Run as separate passes: "tune" writes, "reuse" reads.
+    # autotuning and records the solutions; with autotune_tunableop_ladder it also
+    # tunes a range of sizes of each GEMM's dynamic dim, the traced shape among
+    # them. The skips are spread across queue_range_pretune (mode and ladder
+    # flag), maybe_range_pretune (static shape, dynamic K, CPU winner, a choice
+    # whose metas cannot be rebuilt, an operand still flexible after
+    # finalize()) and Scheduler.finalize_multi_template_buffers (the layout
+    # conflict fallback). A GEMM any of them skips has its traced shape tuned
+    # only where autotune leaves it more than one choice, so the aten candidate
+    # is benchmarked and routed through the
+    # worker. With max-autotune off there is only the aten choice,
+    # autotune returns without benchmarking, and the shape is covered only with
+    # PYTORCH_TUNABLEOP_ENABLED set on a later run. Tuning happens while
+    # lowering, so an FX or autotune cache hit skips it. A mode does not bypass
+    # those caches, it warns unless they are disabled; pipelined autotuning is
+    # turned off.
+    # "reuse" instead borrows the nearest recorded shape, benchmarks it against
+    # the default kernel, and records the winner. It borrows only where an aten
+    # GEMM is actually benchmarked, so it shares the precondition above: with
+    # max-autotune off, or on a single-choice or deterministic exit, or on an
+    # autotune cache hit, reuse does nothing. Run as separate passes:
+    # "tune" builds the results file, "reuse" borrows from it and appends its own
+    # verdicts to the same file, so copy it first to keep the two apart.
     # Taken as given: tunableop._mode() normalizes the value and warns on
     # unknown values, for env and patched values alike.
     autotune_tunableop_mode: Literal["off", "tune", "reuse"] = cast(
@@ -3464,10 +3553,11 @@ class cuda(cutlass):
         os.environ.get("TORCHINDUCTOR_AUTOTUNE_TUNABLEOP_TIMEOUT", "900")
     )
 
-    # Whether "tune" mode also tunes a ladder of sizes of each GEMM's dynamic
-    # dim. It gives runtime a chance of an exact hit on a size the compile never
-    # saw, and is nearly all of the tuning cost. Off, Inductor submits nothing:
-    # only PYTORCH_TUNABLEOP_ENABLED covers it, via max-autotune or a later run.
+    # Whether "tune" mode also tunes a ladder of sizes of each GEMM's dynamic dim.
+    # The ladder is what gives runtime a chance of an exact hit on a size the
+    # compile never saw, and is also nearly all of the tuning cost. With it off,
+    # the most that is tuned is the traced shape of each GEMM, and only where
+    # autotune benchmarks the aten choice at all -- see autotune_tunableop_mode.
     autotune_tunableop_ladder: bool = (
         os.environ.get("TORCHINDUCTOR_AUTOTUNE_TUNABLEOP_LADDER", "1") == "1"
     )
@@ -3754,9 +3844,15 @@ class trace:
         os.environ.get("TORCH_COMPILE_DEBUG_EXTEND", "0") == "1"
     )
 
-    # Emit a zero-length profiler event "inductor_provenance:<kernel>:<debug_handle>"
-    # before each Python wrapper kernel launch that has a provenance debug handle,
-    # so kernels in any profiler trace can be joined to the provenance artifacts.
+    # Emit a profiler event "inductor_provenance:<kernel>:<debug_handle>" at each
+    # kernel launch with a provenance debug handle (needs provenance tracking), so
+    # profiler traces can be joined to the provenance artifacts. Per wrapper:
+    # - Python wrapper: a zero-length event just before the launch.
+    # - AOTInductor: a record held open until the next call site, so a launch's
+    #   External id names its call site or a record nested in it. Costs a
+    #   RecordFunction per call site even with no profiler attached; CUDA graph
+    #   replays emit none.
+    # - JIT cpp_wrapper (non-AOT) and the constant-folding graph: nothing.
     provenance_profiler_markers = (
         os.environ.get("TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS", "0") == "1"
     )
@@ -3874,6 +3970,13 @@ class lookup_table:
 
 class test_configs:
     force_extern_kernel_in_multi_template: bool = False
+
+    # Raise on reads of an unfrozen FlexibleLayout's strides; see
+    # Note [FlexibleLayout strides] in ir.py. Off in production; inductor tests opt in
+    # via torch/_inductor/test_case.py.
+    strict_flexible_layout_strides = (
+        os.environ.get("TORCHINDUCTOR_STRICT_FLEXIBLE_LAYOUT_STRIDES", "0") == "1"
+    )
 
     # Force custom op autotuning choice selection:
     # - None: normal autotuning (default)

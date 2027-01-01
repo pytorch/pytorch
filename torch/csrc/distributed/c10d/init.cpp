@@ -106,7 +106,7 @@ bool registerGilChecker() {
   return true;
 }
 
-static bool registered = registerGilChecker();
+bool registered = registerGilChecker();
 #endif // USE_C10D_NCCL
 
 #ifdef USE_C10D_GLOO
@@ -129,7 +129,7 @@ bool registerGcCountGetter() {
   return true;
 }
 
-static bool registered_gc_count_getter = registerGcCountGetter();
+bool registered_gc_count_getter = registerGcCountGetter();
 #endif // USE_C10D_GLOO
 
 } // anonymous namespace
@@ -538,9 +538,7 @@ void _register_builtin_comm_hook(
 //   - https://docs.python.org/3/extending/newtypes_tutorial.html
 //   - https://docs.python.org/3/c-api/typeobj.html?highlight=tp_methods
 //   - https://github.com/pybind/pybind11/issues/2696
-static PyObject* reduceopmeta___instancecheck__(
-    PyObject* self,
-    PyObject* args) {
+PyObject* reduceopmeta___instancecheck__(PyObject* self, PyObject* args) {
   if (Py_TYPE(self) == Py_TYPE(args)) {
     Py_RETURN_TRUE;
   }
@@ -551,7 +549,7 @@ static PyObject* reduceopmeta___instancecheck__(
   Py_RETURN_FALSE;
 }
 // NOLINTNEXTLINE(*c-arrays)
-static PyMethodDef reduceopmeta_methods[] = {
+PyMethodDef reduceopmeta_methods[] = {
     {"__instancecheck__",
      reduceopmeta___instancecheck__,
      METH_O,
@@ -4555,7 +4553,8 @@ Attributes:
             passphrase. Requires NCCL 2.32.3+ built with
             ``TLS_BACKEND=OPENSSL3`` with ``libcrypto.so.3`` and
             ``libssl.so.3`` available at runtime; otherwise group or
-            communicator creation fails; ROCm is unsupported. Groups must not
+            communicator creation fails. On ROCm, the same applies to RCCL
+            2.32.3+ (ROCm 10.2+). Groups must not
             be constructed concurrently while a key is being set. If None and
             no key has been applied yet, the ``TORCH_NCCL_ENCRYPTION_PSK``
             environment variable is used when non-empty, so setting it after

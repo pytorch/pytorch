@@ -344,7 +344,7 @@ int64_t get_pynumber_slots(PyTypeObject* type) {
 }
 
 // Helper function to check if a type has a specific method defined in its MRO
-static bool type_has_method(PyTypeObject* type, const char* method_name) {
+bool type_has_method(PyTypeObject* type, const char* method_name) {
   // Check if the method is defined in the type or any of its base classes
   return PyObject_HasAttrString((PyObject*)type, method_name);
 }

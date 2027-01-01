@@ -1823,9 +1823,11 @@ def native_group_norm_backward(
             + torch.mul(input.reshape(N, group, cpg, HxW), c2)
             + c3
         )
+        # Keep in sync with group_norm_memory_format in aten/src/ATen/native/group_norm.cpp
         supports_memory_format = input.device.type in (
             "cpu",
             "cuda",
+            "xpu",
             "meta",
             torch._C._get_privateuse1_backend_name(),
         )
@@ -2099,10 +2101,14 @@ def _fused_rms_norm_backward(
     M = prod(outer_dims)  # type: ignore[arg-type]
     from torch.fx.experimental.symbolic_shapes import guard_or_false
 
+    # The kernels return d_weight in the weight's dtype, which can differ from the
+    # input's. This decomp is also the op's meta kernel, so it must agree with them.
+    weight_dtype = weight.dtype if weight is not None else input.dtype
+
     if guard_or_false(M == 0) or guard_or_false(N == 0):
         return (
             input.new_zeros(input_shape) if output_mask[0] else None,
-            input.new_zeros(input_shape[axis:]) if output_mask[1] else None,
+            input.new_zeros(inner_dims, dtype=weight_dtype) if output_mask[1] else None,
         )
 
     rstd = _unsqueeze_to_dim(rstd, input_cast.dim())  # type: ignore[union-attr]
@@ -2131,7 +2137,7 @@ def _fused_rms_norm_backward(
 
     return (
         _maybe_cast(d_input, input.dtype),
-        _maybe_cast(d_weight, input.dtype),
+        _maybe_cast(d_weight, weight_dtype),
     )
 
 
@@ -4819,11 +4825,9 @@ def _upsample_linear(
 
     for i in reversed(range(n_dims)):
         xscale = (xs_f32[i] - xs[i]).clamp(0.0, 1.0).to(dtype)
-        vs = [
-            # x1 * (1 - alpha) + x2 * alpha == x1 + (x2 - x1) * alpha
-            v1 + torch.mul(v2 - v1, xscale)
-            for v1, v2 in zip(vs[::2], vs[1::2])
-        ]
+        # Don't rewrite this as v1 + (v2 - v1) * xscale: v2 - v1 can overflow for finite
+        # v1 and v2, while a convex combination can't (and is what the kernels compute).
+        vs = [v1 * (1 - xscale) + v2 * xscale for v1, v2 in zip(vs[::2], vs[1::2])]
 
     if len(vs) != 1:
         raise AssertionError(f"Expected vs to have exactly 1 element, got {len(vs)}")
@@ -5185,17 +5189,21 @@ def _grid_sampler_2d(
             flips & 1 == 0, extra + coords_min, coords_span + coords_min - extra
         )
 
+    def clip_coordinates(coords: Tensor, size: int) -> Tensor:
+        # Like the CUDA and x86 CPU kernels, map NaN to 0
+        return torch.where(coords > 0, coords, 0).clamp(max=size - 1)
+
     def compute_coordinates(coords: Tensor, size: int) -> Tensor:
         if padding_mode == 0:  # Zero
             return coords
         elif padding_mode == 1:  # Borders
-            return torch.clamp(coords, 0, size - 1)
+            return clip_coordinates(coords, size)
         else:  # padding_mode == 2, Reflection
             if align_corners:
                 coords_reflected = reflect_coordinates(coords, 0, 2 * (size - 1))
             else:
                 coords_reflected = reflect_coordinates(coords, -1, 2 * size - 1)
-            return torch.clamp(coords_reflected, 0, size - 1)
+            return clip_coordinates(coords_reflected, size)
 
     def compute_source_index(coords: Tensor, size: int) -> Tensor:
         coords_un = unnormalize(coords, size)
@@ -6567,3 +6575,13 @@ def one_hot(self: Tensor, num_classes: int = -1) -> Tensor:
         self.unsqueeze(-1)
         == torch.arange(num_classes, dtype=self.dtype, device=self.device)
     ).to(torch.int64)
+
+
+@register_decomposition(aten.native_channel_shuffle)
+def native_channel_shuffle(input: Tensor, groups: int) -> Tensor:
+    # Registered in torch._decomp so static FakeTensor picks it up via
+    # is_torch_decomp_decomposition instead of falling through to C++
+    # math_channel_shuffle (contiguous) and disagreeing with AOT/Inductor on CPU.
+    import torch._refs.nn.functional as refs_F
+
+    return refs_F.channel_shuffle(input, groups)
