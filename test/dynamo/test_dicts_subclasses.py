@@ -281,7 +281,11 @@ class DictSubclassTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(actual, expected)
         self.assertEqual(cnts.frame_count, 2)
 
-    @parametrize("cls", [dict, SimpleDict, defaultdict])
+    @parametrize(
+        "cls",
+        [dict, SimpleDict, defaultdict]
+        + ([torch._frozendict] if torch._has_frozendict else []),
+    )
     def test_dict_fromkeys_bad_args(self, cls):
         def fn(x):
             msgs = []
