@@ -59,6 +59,8 @@ def _determine_prefix(files: list[str]) -> str:
     """
     possible_prefixes: defaultdict[str, set[int]] = defaultdict(set)
     for f in files:
+        if f.startswith("."):
+            continue
         m = exp.search(f)
         if m:
             p, r = m.groups()
@@ -85,7 +87,11 @@ def _disable_gc() -> Iterator[None]:
             gc.enable()
 
 
-def read_dir(args: argparse.Namespace) -> tuple[dict[str, dict[str, Any]], str]:
+def read_dir(
+    args: argparse.Namespace,
+    *,
+    skipped_files: list[str] | None = None,
+) -> tuple[dict[str, dict[str, Any]], str]:
     with _disable_gc():
         prefix = args.prefix
         details = {}
@@ -95,12 +101,25 @@ def read_dir(args: argparse.Namespace) -> tuple[dict[str, dict[str, Any]], str]:
         if not os.path.isdir(args.trace_dir):
             raise AssertionError(f"folder {args.trace_dir} does not exist")
         for root, _, files in os.walk(args.trace_dir):
+            allow_dot = bool(prefix and prefix.startswith("."))
             if prefix is None:
                 prefix = _determine_prefix(files)
-            for f in files:
+            for f in sorted(files):
+                if not allow_dot and f.startswith("."):
+                    continue
                 if (offset := f.find(prefix)) == -1:
                     continue
-                details[f] = read_dump(f[:offset] + prefix, os.path.join(root, f))
+                suffix = f[offset + len(prefix) :]
+                if not (suffix.isascii() and suffix.isdigit()):
+                    continue
+                path = os.path.join(root, f)
+                try:
+                    details[f] = read_dump(f[:offset] + prefix, path)
+                except (EOFError, pickle.UnpicklingError, ValueError) as e:
+                    logger.warning("Skipping unreadable dump file %s: %s", path, e)
+                    if skipped_files is not None:
+                        skipped_files.append(f)
+                    continue
                 filecount += 1
                 if not version:
                     version = str(details[f]["version"])

@@ -26,6 +26,9 @@ python fr_trace.py <dump dir containing trace files> [-o <output file>]
 - Omitting the optional output file will still yield analysis information to stdout
 - The output file is a pickle of the flat DB, which may change in format in the future.
 - This script is versioned so that we can ensure our future changes to flight recorder are backwards compatible.
+- Unreadable or corrupt pickle files are skipped with a warning. Missing ranks fail
+  strict analysis (naming both missing ranks and skipped files); pass
+  --allow-incomplete-ranks for best-effort partial analysis and majority culprit reporting.
 """
 
 import pickle
@@ -47,8 +50,9 @@ def main(args: Sequence[str] | None = None) -> None:
     # pyrefly: ignore [missing-attribute]
     if not args.trace_dir:
         raise AssertionError("Trace directory trace_dir is required")
+    skipped_dump_files: list[str] = []
     # pyrefly: ignore [bad-argument-type]
-    details, version = read_dir(args)
+    details, version = read_dir(args, skipped_files=skipped_dump_files)
     # pyrefly: ignore [missing-attribute]
     if args.transform_ft:
         # pyrefly: ignore [missing-attribute]
@@ -57,7 +61,7 @@ def main(args: Sequence[str] | None = None) -> None:
         # pyrefly: ignore [bad-argument-type]
         details = transform_ft(details, args.group_world_size)
     # pyrefly: ignore [bad-argument-type]
-    db = build_db(details, args, version)
+    db = build_db(details, args, version, skipped_dump_files=skipped_dump_files)
     # pyrefly: ignore [missing-attribute]
     if args.output:
         # pyrefly: ignore [no-matching-overload]
