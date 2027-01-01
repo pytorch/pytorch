@@ -2968,98 +2968,7 @@ def handle_traced_output(
         sizes = [ConstantVariable.create(x) for x in example_value]
         return SizeVariable(sizes, **options)
     elif isinstance(example_value, (tuple, list)):
-        set_example_value(proxy.node, example_value)
-        output_tensor_counts = collections.Counter(
-            id(value)
-            for value in torch.utils._pytree.tree_leaves(example_value)
-            if isinstance(value, torch.Tensor)
-        )
-        input_tensor_ids = {
-            id(value)
-            for input_node in proxy.node.all_input_nodes
-            for value in torch.utils._pytree.tree_leaves(
-                input_node.meta.get("example_value")
-            )
-            if isinstance(value, torch.Tensor)
-        }
-        unpacked = []
-        for i, val in enumerate(example_value):
-            if val is None:
-                # nn.MultiheadAttention() can return None, see issue #175
-                unpacked.append(
-                    ConstantVariable.create(None, **options),
-                )
-            else:
-                proxy_i = proxy.tracer.create_proxy(
-                    kind="call_function",
-                    target=operator.getitem,
-                    args=(proxy, i),
-                    kwargs={},
-                )
-
-                if "source" in options:
-                    # This path should only trigger for list stealing, so it's
-                    # safe to use `GetItemSource`.
-                    if not isinstance(example_value, list):
-                        raise AssertionError(
-                            f"Expected list for source path, got {type(example_value)}"
-                        )
-                    source = options["source"]
-                    options_i = options.copy()
-                    options_i["source"] = GetItemSource(
-                        base=source,
-                        index=i,
-                        index_is_slice=False,
-                    )
-                else:
-                    # use the same options object as parent
-                    options_i = options
-
-                # WARNING: this assumes the same target_cls as this tuple/list call
-                item = wrap_fx_proxy_cls(
-                    # pyrefly: ignore[bad-argument-type]
-                    target_cls=target_cls,
-                    tx=tx,
-                    proxy=proxy_i,
-                    example_value=val,
-                    **options_i,
-                )
-                if not isinstance(item, VariableTracker):
-                    raise AssertionError(f"Expected VariableTracker, got {type(item)}")
-                # Direct sourceless Tensor children with unique wrapper identities
-                # can replay attrs independently. Leave repeated Tensor objects and
-                # exact input Tensor objects untracked so setattr graph breaks.
-                if (
-                    isinstance(val, torch.Tensor)
-                    and item.is_tensor()
-                    and item.source is None
-                    and output_tensor_counts[id(val)] == 1
-                    and id(val) not in input_tensor_ids
-                ):
-                    tx.output.side_effects._track_obj(
-                        proxy_i, item, mutation_type_cls=AttributeMutationNew
-                    )
-                unpacked.append(item)
-        if isinstance(example_value, torch.Size):
-            # NB: Keep the old proxy around.  See SizeVariable for an
-            # explanation why
-            return SizeVariable(unpacked, proxy, **options)
-        elif istype(example_value, tuple):
-            return TupleVariable(unpacked, **options)
-        elif istype(example_value, (list, immutable_list)):
-            return ListVariable(unpacked, **options)
-        else:
-            if not is_namedtuple(example_value):
-                raise AssertionError(
-                    f"expected namedtuple or structseq but got {type(example_value)}"
-                )
-            return UserDefinedTupleVariable.get_vt_cls(type(example_value))(
-                example_value,
-                items=unpacked,
-                # options may carry mutation_type; default matches the old
-                # sourceless tuple_vt.
-                **{"mutation_type": ValueMutationNew(), **options},  # type: ignore[arg-type]
-            )
+        return _wrap_traced_sequence(example_value, tx, proxy, options, target_cls)
     elif example_value is None or proxy.node.target is torch.manual_seed:
         return ConstantVariable.create(None, **options)
     elif isinstance(example_value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
@@ -3207,6 +3116,107 @@ def handle_traced_output(
             context=f"example_value type: {typestr(example_value)}; op: {proxy.node.op}; target: {proxy.node.target}",
             explanation="torch.* ops that return a non-Tensor cannot be traced into the Dynamo FX graph output",
             hints=[],
+        )
+
+
+def _wrap_traced_sequence(
+    example_value: tuple[Any, ...] | list[Any],
+    tx: "InstructionTranslatorBase",
+    proxy: torch.fx.Proxy,
+    options: dict[str, Any],
+    target_cls: type[VTTypeAlias],
+) -> VariableTracker:
+    set_example_value(proxy.node, example_value)
+    output_tensor_counts = collections.Counter(
+        id(value)
+        for value in torch.utils._pytree.tree_leaves(example_value)
+        if isinstance(value, torch.Tensor)
+    )
+    input_tensor_ids = {
+        id(value)
+        for input_node in proxy.node.all_input_nodes
+        for value in torch.utils._pytree.tree_leaves(
+            input_node.meta.get("example_value")
+        )
+        if isinstance(value, torch.Tensor)
+    }
+    unpacked = []
+    for i, val in enumerate(example_value):
+        if val is None:
+            # nn.MultiheadAttention() can return None, see issue #175
+            unpacked.append(
+                ConstantVariable.create(None, **options),
+            )
+        else:
+            proxy_i = proxy.tracer.create_proxy(
+                kind="call_function",
+                target=operator.getitem,
+                args=(proxy, i),
+                kwargs={},
+            )
+
+            if "source" in options:
+                # This path should only trigger for list stealing, so it's
+                # safe to use `GetItemSource`.
+                if not isinstance(example_value, list):
+                    raise AssertionError(
+                        f"Expected list for source path, got {type(example_value)}"
+                    )
+                source = options["source"]
+                options_i = options.copy()
+                options_i["source"] = GetItemSource(
+                    base=source,
+                    index=i,
+                    index_is_slice=False,
+                )
+            else:
+                # use the same options object as parent
+                options_i = options
+
+            # WARNING: this assumes the same target_cls as this tuple/list call
+            item = wrap_fx_proxy_cls(
+                # pyrefly: ignore[bad-argument-type]
+                target_cls=target_cls,
+                tx=tx,
+                proxy=proxy_i,
+                example_value=val,
+                **options_i,
+            )
+            if not isinstance(item, VariableTracker):
+                raise AssertionError(f"Expected VariableTracker, got {type(item)}")
+            # Direct sourceless Tensor children with unique wrapper identities
+            # can replay attrs independently. Leave repeated Tensor objects and
+            # exact input Tensor objects untracked so setattr graph breaks.
+            if (
+                isinstance(val, torch.Tensor)
+                and item.is_tensor()
+                and item.source is None
+                and output_tensor_counts[id(val)] == 1
+                and id(val) not in input_tensor_ids
+            ):
+                tx.output.side_effects._track_obj(
+                    proxy_i, item, mutation_type_cls=AttributeMutationNew
+                )
+            unpacked.append(item)
+    if isinstance(example_value, torch.Size):
+        # NB: Keep the old proxy around.  See SizeVariable for an
+        # explanation why
+        return SizeVariable(unpacked, proxy, **options)
+    elif istype(example_value, tuple):
+        return TupleVariable(unpacked, **options)
+    elif istype(example_value, (list, immutable_list)):
+        return ListVariable(unpacked, **options)
+    else:
+        if not is_namedtuple(example_value):
+            raise AssertionError(
+                f"expected namedtuple or structseq but got {type(example_value)}"
+            )
+        return UserDefinedTupleVariable.get_vt_cls(type(example_value))(
+            example_value,
+            items=unpacked,
+            # options may carry mutation_type; default matches the old
+            # sourceless tuple_vt.
+            **{"mutation_type": ValueMutationNew(), **options},  # type: ignore[arg-type]
         )
 
 
