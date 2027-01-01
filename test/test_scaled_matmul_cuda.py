@@ -3746,12 +3746,13 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(actual, expected)
 
     @xfailIfNoFP8
-    @parametrize("rows", [1, 2, 3, 4])
+    @parametrize("rows", [1, 2, 3, 4, 130])
     @parametrize("out_dtype", [torch.float16, torch.bfloat16, torch.float32])
-    def test_scaled_mm_few_rows(self, device, rows, out_dtype):
-        k, n = 1040, 48
-        x = torch.randn(rows, k, device=device).to(e4m3_type)
-        y = torch.randn(n, k, device=device).to(e4m3_type).t()
+    def test_scaled_mm_k_contiguous(self, device, rows, out_dtype):
+        # Leaves partial tiles and a partial last K step; the padding makes the leading stride differ from K
+        k, n, pad = 1040, 48, 32
+        x = torch.randn(rows, k + pad, device=device).to(e4m3_type)[:, :k]
+        y = torch.randn(n, k + pad, device=device).to(e4m3_type)[:, :k].t()
         x_scale = torch.tensor(2.0, device=device)
         y_scale = torch.tensor(4.0, device=device)
         bias = None if out_dtype == torch.float32 else torch.randn(n, device=device, dtype=out_dtype)
@@ -3759,19 +3760,22 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         out_emulated = mm_float8_emulated(x, x_scale, y, y_scale, out_dtype, bias)
         accum_tol = k * torch.finfo(torch.float32).eps
         atol, rtol = accum_tol, max(accum_tol, torch.finfo(out_dtype).eps)
-        if "cuda" in device and not torch.version.hip:
-            # Allow for cuBLAS FP8 accumulation error near cancellation.
+        if "cuda" in device:
+            # Allow for cuBLAS and hipBLASLt FP8 accumulation error near cancellation.
             atol = 3e-3
         self.assertEqual(out, out_emulated, atol=atol, rtol=rtol)
 
     @xfailIfNoFP8
-    def test_scaled_mm_few_rows_fp8_values(self, device):
+    @parametrize("rows", [4, 8])
+    @parametrize("k", [16, 80])
+    def test_scaled_mm_k_contiguous_fp8_values(self, device, rows, k):
         values = torch.arange(256, dtype=torch.uint8).view(e4m3_type)
-        x = torch.tensor([-1, 1, 2**-9, float("nan")], dtype=e4m3_type).view(4, 1).repeat(1, 16)
-        y = values[:, None].repeat(1, 16).t()
+        x_values = torch.tensor([-1, 1, 2**-9, float("nan"), 0.5, 2, -2**-9, 448], dtype=e4m3_type)
+        x = x_values[:rows].view(rows, 1).repeat(1, k)
+        y = values[:, None].repeat(1, k).t()
         scale = torch.ones((), device=device)
         out = scaled_mm_wrap(x.to(device), y.to(device), scale, scale, out_dtype=torch.float32)
-        expected = x[:, :1].float() * values.float() * 16
+        expected = x[:, :1].float() * values.float() * k
         self.assertEqual(out.cpu(), expected, atol=0, rtol=0, equal_nan=True)
 
 
@@ -5471,6 +5475,63 @@ print("tunableop_keys_ok")
                 )
 
 
+
+    @skipIfRocm  # SWIZZLE_32_4_4 scales and the MSLK MXFP4 kernel are NVIDIA-only
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM or IS_WINDOWS, mx_skip_msg)
+    @parametrize("recipe", ["mxfp8", "mxfp4", "nvfp4"])
+    @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_blockwise_output_dtype(self, device, recipe, output_dtype) -> None:
+        # The CUDA MXFP4 kernel only writes row-major bf16 without bias; anything
+        # else used to be silently wrong (e.g. fp32 out read back packed bf16).
+        if recipe == "mxfp4" and IS_SM12X:
+            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+        M, K, N = 128, 256, 256
+        block_k = 16 if recipe == "nvfp4" else 32
+        scale_dtype = torch.float8_e4m3fn if recipe == "nvfp4" else torch.float8_e8m0fnu
+        # FP4-representable values with unit scales make the fp32 result exact.
+        fp4_values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+        x = fp4_values[torch.randint(0, 8, (M, K), device=device)] * (torch.randint(0, 2, (M, K), device=device) * 2 - 1)
+        y = fp4_values[torch.randint(0, 8, (N, K), device=device)] * (torch.randint(0, 2, (N, K), device=device) * 2 - 1)
+        if recipe == "mxfp8":
+            x_lowp, y_lowp = x.to(e4m3_type), y.to(e4m3_type)
+        else:
+            x_lowp = _float32_to_float4_e2m1fn_x2(x)
+            y_lowp = _float32_to_float4_e2m1fn_x2(y)
+        scale_a = to_blocked(torch.ones(M, K // block_k, device=device).to(scale_dtype))
+        scale_b = to_blocked(torch.ones(N, K // block_k, device=device).to(scale_dtype))
+        block = ScalingType.BlockWise1x16 if recipe == "nvfp4" else ScalingType.BlockWise1x32
+        swizzle = SwizzleType.SWIZZLE_32_4_4
+        ref = x @ y.t()
+        bias = torch.randn(N, device=device).to(output_dtype)
+
+        def run(bias=None, output_dtype=output_dtype):
+            return scaled_mm(
+                x_lowp, y_lowp.t(), scale_a, block, scale_b, block,
+                swizzle_a=swizzle, swizzle_b=swizzle, bias=bias, output_dtype=output_dtype,
+            )
+
+        if recipe == "mxfp4" and output_dtype != torch.bfloat16:
+            with self.assertRaisesRegex(ValueError, "MXFP4 scaled_mm on CUDA only supports bfloat16 output"):
+                run()
+            return
+        out = run()
+        self.assertEqual(out.dtype, output_dtype)
+        self.assertEqual(out, ref.to(output_dtype), atol=0, rtol=0)
+
+        if recipe != "mxfp4":
+            return
+        with self.assertRaisesRegex(ValueError, "MXFP4 scaled_mm on CUDA does not support bias"):
+            run(bias)
+        # 1-byte outputs (None defaults to mat_a's fp4x2 dtype) would overflow the bf16 writes.
+        for small_dtype in (torch.float8_e4m3fn, None):
+            with self.assertRaisesRegex(ValueError, "MXFP4 scaled_mm on CUDA only supports bfloat16 output"):
+                run(output_dtype=small_dtype)
+        out_t = torch.empty(N, M, device=device, dtype=output_dtype).t()
+        with self.assertRaisesRegex(ValueError, "MXFP4 scaled_mm on CUDA requires a contiguous output tensor"):
+            torch.ops.aten._scaled_mm_v2.out(
+                x_lowp, y_lowp.t(), [scale_a], [block.value], [swizzle.value],
+                [scale_b], [block.value], [swizzle.value], None, output_dtype, out=out_t,
+            )
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)

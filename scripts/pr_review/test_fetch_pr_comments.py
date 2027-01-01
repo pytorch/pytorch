@@ -1286,7 +1286,6 @@ class TestFailsClosed(unittest.TestCase):
             fpc.main(["--repo", REPO, "--pr", str(PR), "--out", "c.json"])
 
     def test_main_writes_a_single_line(self):
-        # The workflow hands the file over as a `name=value` job output.
         body = "a\nb\r\n"
         api = FakeApi(issue=[comment("maint", body=body)], maintainers={"maint"})
         with tempfile.TemporaryDirectory() as td, mock.patch.object(fpc, "gh_api", api):

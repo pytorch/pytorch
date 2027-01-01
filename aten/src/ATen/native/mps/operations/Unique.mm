@@ -118,6 +118,7 @@ static std::tuple<Tensor, Tensor, Tensor> _unique_rows_mps(const Tensor& self,
       if (return_counts) {
         id<MTLComputePipelineState> pso = lib.getPipelineStateForFunc("unique_counts");
         getMPSProfiler().beginProfileKernel(pso, "unique_counts", false, stream);
+        encoder = stream->commandEncoder();
         [encoder setComputePipelineState:pso];
         mtl_setArgs(encoder, bound_pos, counts, static_cast<uint64_t>(num_unique), static_cast<uint64_t>(rows));
         mtl_dispatch1DJob(encoder, pso, std::min(num_unique, max_threads));
