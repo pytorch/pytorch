@@ -3,11 +3,14 @@
 Test the FX IR backend.
 """
 
+import functools
 import itertools
 import operator
 import unittest
 from collections.abc import Callable
-from unittest.mock import MagicMock
+from concurrent.futures import Future
+from types import SimpleNamespace
+from unittest.mock import call, MagicMock
 
 import sympy
 
@@ -15,17 +18,26 @@ import torch
 import torch._inductor.codegen.common as common
 import torch.utils._pytree as pytree
 from torch._C._dynamo.guards import assert_alignment, assert_size_stride
-from torch._dynamo.exc import BackendCompilerFailed
 from torch._dynamo.utils import same
+from torch._higher_order_ops.compiled_kernel_wrap import (
+    compiled_kernel_side_table,
+    compiled_kernel_wrapper_functional,
+    compiled_kernel_wrapper_mutation,
+)
 from torch._higher_order_ops.triton_kernel_wrap import (
     kernel_side_table,
     triton_kernel_wrapper_mutation,
 )
 from torch._inductor import config
 from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
-from torch._inductor.codegen.cpp import CppScheduling
+from torch._inductor.codecache import LambdaFuture, PyCodeCache
 from torch._inductor.codegen.triton import TritonScheduling
-from torch._inductor.codegen.wrapper import PythonWrapperCodegen, UnbackedSymbolDefsLine
+from torch._inductor.codegen.wrapper import (
+    CompiledKernelCall,
+    FxKernelCall,
+    PythonWrapperCodegen,
+    UnbackedSymbolDefsLine,
+)
 from torch._inductor.codegen.wrapper_fxir import (
     FxConverter,
     replace_floor_div,
@@ -35,7 +47,11 @@ from torch._inductor.exc import InductorError
 from torch._inductor.runtime.runtime_utils import assert_tensor_metadata
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import fresh_cache
+from torch._inductor.virtualized import V
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.export import Dim
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     instantiate_parametrized_tests,
@@ -77,12 +93,7 @@ test_config = {
 }
 
 
-@requires_gpu_and_triton
-@config.patch(test_config)
-@instantiate_parametrized_tests
-class FxirTestCase(InductorTestCase):
-    device = GPU_TYPE
-
+class FxirTestCaseBase(InductorTestCase):
     def _count_ops(self, gm: torch.fx.GraphModule, target: Callable) -> int:
         return len(gm.graph.find_nodes(op="call_function", target=target))
 
@@ -117,7 +128,7 @@ class FxirTestCase(InductorTestCase):
                         changed = True
         return assert_nodes
 
-    def _run_and_capture_graphs(self, opt, args) -> torch.fx.GraphModule:
+    def _run_and_capture_graphs(self, opt, args) -> list[torch.fx.GraphModule]:
         gms = []
 
         orig_generate = FxConverter.generate
@@ -169,18 +180,26 @@ class FxirTestCase(InductorTestCase):
 
         self.assertTrue(same(ref, result))
 
-        # Verify all non-assertion, non-triton call_function nodes have metadata.
+        # Mutating kernel launches write into output buffers and return no value.
+        kernel_hops = (triton_kernel_wrapper_mutation, compiled_kernel_wrapper_mutation)
         for gm in gms:
             assert_nodes = self._get_assert_nodes(gm) if check_assertions else set()
             for node in gm.graph.nodes:
                 if (
                     node.op == "call_function"
-                    and node.target != triton_kernel_wrapper_mutation
+                    and node.target not in kernel_hops
                     and node not in assert_nodes
                 ):
                     self.assertTrue(node.meta.get("val", None) is not None)
 
         return gms
+
+
+@requires_gpu_and_triton
+@config.patch(test_config)
+@instantiate_parametrized_tests
+class FxirTestCase(FxirTestCaseBase):
+    device = GPU_TYPE
 
     @classmethod
     def setUpClass(cls):
@@ -1028,27 +1047,6 @@ class FxirTestCase(InductorTestCase):
 
         pred_tensor = torch.tensor([pred], device=self.device)
         self._compile_and_check(foo, [pred_tensor], expected_num_triton_kernels=2)
-
-    def test_cpp_raises(self):
-        """
-        Test the C++ CPU backend. C++ kernels are not yet supported, so for now check
-        that we get the expected exception.
-        """
-
-        def foo(x, y):
-            return x + y * 5
-
-        device = torch.device("cpu")
-        args = [torch.randn(5, device=device) for _ in range(2)]
-
-        cpp_backend = common.DeviceCodegen(CppScheduling, WrapperFxCodegen, None)
-        with (
-            unittest.mock.patch.dict(
-                common.device_codegens, {device.type: cpp_backend}
-            ),
-            self.assertRaisesRegex(BackendCompilerFailed, "Triton"),
-        ):
-            self._compile_and_check(foo, args)
 
     @parametrize("enable_tuning", (False, True))
     @parametrize("use_dynamic_shapes", (False, True))
@@ -2146,6 +2144,155 @@ class TestReplaceFloorDiv(InductorTestCase):
         self._check(expr)
 
 
+class TestFxKernelCall(InductorTestCase):
+    def test_call_controls_launcher_reuse(self):
+        get_stream = MagicMock()
+
+        class RunCall(FxKernelCall):
+            @staticmethod
+            @functools.cache
+            def launcher(kernel):
+                return lambda *args: kernel.run(*args, stream=get_stream())
+
+            def make_launcher(self, kernel, line):
+                return self.launcher(kernel)
+
+        class SymbolCall(FxKernelCall):
+            def make_launcher(self, kernel, line):
+                name, device = line.kernel_name, line.device
+                return lambda *args: getattr(kernel, name)(*args, get_stream(device))
+
+        device = torch.device("cuda", 0)
+        run, gemm = MagicMock(), MagicMock()
+        library = Future()
+        library.set_result(SimpleNamespace(gemm=gemm))
+        module = SimpleNamespace(dsl=MagicMock(run=run), gemm=library)
+        with V.set_graph_handler(MagicMock()), V.set_fake_mode(FakeTensorMode()):
+            wrapper = WrapperFxCodegen()
+            wrapper.define_kernel("dsl", "load_dsl()")
+            wrapper.define_kernel("gemm", "load_library()")
+            wrapper.generate_kernel_call("triton", [], device=device, triton=True)
+            for arg in (1, 2):
+                # A .run() kernel uses triton=True in the text wrapper.
+                wrapper.generate_kernel_call(
+                    "dsl", [arg], device=device, triton=True, fx_call=RunCall(())
+                )
+                wrapper.generate_kernel_call(
+                    "gemm",
+                    [arg],
+                    device=torch.device("cuda", arg - 1),
+                    triton=False,
+                    fx_call=SymbolCall(()),
+                )
+            converter = FxConverter(wrapper.lines, "", {}, [], {}, False)
+            with (
+                unittest.mock.patch.object(PyCodeCache, "load", return_value=module),
+                unittest.mock.patch.object(converter, "_generate_triton_call") as emit,
+            ):
+                gm = converter.generate()
+
+        emit.assert_called_once()
+        self.assertEqual(emit.call_args.args[0].kernel_name, "triton")
+        launches = gm.graph.find_nodes(
+            op="call_function", target=compiled_kernel_wrapper_mutation
+        )
+        dsl, gemm_idx, dsl_again, gemm_again = (
+            node.kwargs["kernel_idx"] for node in launches
+        )
+        self.assertEqual(dsl, dsl_again)
+        self.assertNotEqual(gemm_idx, gemm_again)
+        get_stream.assert_not_called()
+        get_stream.side_effect = [41, 41, 42, 42]
+        gm()
+        get_stream.assert_has_calls(
+            [call(), call(device), call(), call(torch.device("cuda", 1))]
+        )
+        run.assert_has_calls([call(1, stream=41), call(2, stream=42)])
+        gemm.assert_has_calls([call(1, 41), call(2, 42)])
+
+    def test_compiled_calls_share_callable_but_track_writes_per_call(self):
+        with V.set_graph_handler(MagicMock()):
+            wrapper = WrapperFxCodegen()
+            wrapper.define_kernel("kernel", "load_kernel()")
+            for index in (0, 1):
+                wrapper.generate_kernel_call(
+                    "kernel",
+                    ["x", "y", index],
+                    triton=False,
+                    fx_call=CompiledKernelCall(mutated_arg_indices=(index,)),
+                )
+
+        converter = FxConverter(wrapper.lines, "", {}, [], {}, False)
+        graph = converter.gm.graph
+        x = converter.buffer_to_node["x"] = graph.placeholder("x")
+        y = converter.buffer_to_node["y"] = graph.placeholder("y")
+        kernel = MagicMock()
+        module = MagicMock(kernel=LambdaFuture(lambda: kernel))
+        with unittest.mock.patch.object(PyCodeCache, "load", return_value=module):
+            for line in wrapper.lines:
+                line.codegen_fx(converter)(line)
+
+        first, second = graph.find_nodes(
+            op="call_function", target=compiled_kernel_wrapper_mutation
+        )
+        kernel_idx = first.kwargs["kernel_idx"]
+        self.assertIs(compiled_kernel_side_table.get_kernel(kernel_idx), kernel)
+        self.assertEqual(second.kwargs["kernel_idx"], kernel_idx)
+        self.assertEqual(first.kwargs["args"], (x, y, 0))
+        self.assertEqual(second.kwargs["args"], (x, y, 1))
+        self.assertEqual(first.kwargs["mutated_arg_indices"], (0,))
+        self.assertEqual(second.kwargs["mutated_arg_indices"], (1,))
+
+    def test_unsupported_call_is_rejected_before_loading_definitions(self):
+        with V.set_graph_handler(MagicMock()):
+            wrapper = WrapperFxCodegen()
+            wrapper.define_kernel("unsupported", "load_kernel()")
+            wrapper.generate_kernel_call("unsupported", [], triton=False)
+        converter = FxConverter(wrapper.lines, "", {}, [], {}, False)
+        with unittest.mock.patch.object(PyCodeCache, "load") as load:
+            with self.assertRaisesRegex(
+                NotImplementedError, "FxKernelCall.*unsupported"
+            ):
+                converter.generate()
+            load.assert_not_called()
+
+    def test_compiled_call_requires_callable(self):
+        with V.set_graph_handler(MagicMock()):
+            wrapper = WrapperFxCodegen()
+            wrapper.define_kernel("kernel", "None")
+            wrapper.generate_kernel_call(
+                "kernel", [], triton=False, fx_call=CompiledKernelCall(())
+            )
+            converter = FxConverter(wrapper.lines, "", {}, [], {}, False)
+            with self.assertRaisesRegex(NotImplementedError, "callable for kernel"):
+                converter.generate()
+
+    def test_cpp_template_call_preserves_argument_roles(self):
+        from torch._inductor.codegen.cpp_template_kernel import CppTemplateKernel
+
+        graph = MagicMock()
+        graph.fx_wrapper = False
+        graph.scheduler.mutation_real_name = {}
+        graph.get_dtype.return_value = torch.float32
+        with V.set_graph_handler(graph):
+            graph.wrapper_code = WrapperFxCodegen()
+            kernel = CppTemplateKernel("cpp_fused_0", num_threads=1)
+            args = kernel.args
+            args.make_inplace("old", "buf0")
+            args.input("buf1")
+            args.output("buf1")
+            args.output_buffers["dead"] = common.REMOVED
+            size = sympy.Symbol("s0", integer=True, positive=True)
+            args.size(size)
+            _, binding_args, _ = args.cpp_argdefs()
+            kernel.call_kernel("cpp_fused_0", MagicMock())
+
+        (line,) = graph.wrapper_code.lines
+        self.assertEqual([str(arg) for arg in line.call_args], binding_args)
+        self.assertEqual(line.call_args[-1], size)
+        self.assertEqual(line.fx_call, CompiledKernelCall(mutated_arg_indices=(0, 2)))
+
+
 class TestUnbackedSymbolDefs(InductorTestCase):
     """Tests for FxConverter._generate_unbacked_symbol_defs."""
 
@@ -2162,6 +2309,126 @@ class TestUnbackedSymbolDefs(InductorTestCase):
         line.output_name = "buf0"
         line.unbacked_bindings = {}
         self.assertIsNone(FxConverter._generate_unbacked_symbol_defs(conv, line))
+
+
+@config.patch({**test_config, "fx_wrapper": True})
+class FxirCpuCompiledKernelTestCase(FxirTestCaseBase):
+    """The FX backend embeds non-Triton CPU cpp_fused_* kernels as
+    compiled_kernel_wrapper_mutation HOP nodes instead of raising on them."""
+
+    def test_cpp_kernel_shared_by_parent_and_branches(self):
+        def foo(pred, x):
+            return torch.cond(pred, torch.sin, torch.sin, (x.sin(),))
+
+        gms = self._compile_and_check(
+            foo, (torch.tensor(True), torch.randn(13)), expected_num_triton_kernels=0
+        )
+        indices = [
+            node.kwargs["kernel_idx"]
+            for gm in gms
+            for node in gm.graph.find_nodes(
+                op="call_function", target=compiled_kernel_wrapper_mutation
+            )
+        ]
+        self.assertEqual(len(indices), 3)
+        self.assertEqual(len(set(indices)), 1)
+
+    def test_cpp_fused_kernel(self):
+        def foo(x, y):
+            return (x + y).relu() * 2.0
+
+        args = [torch.randn(8, 8, device="cpu") for _ in range(2)]
+        (gm,) = self._compile_and_check(foo, args, expected_num_triton_kernels=0)
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+        (mutation,) = gm.graph.find_nodes(
+            op="call_function", target=compiled_kernel_wrapper_mutation
+        )
+        self.assertEqual(gm(*args), foo(*args))
+        hop_fields = {"kernel_idx", "args", "mutated_arg_indices"}
+        self.assertEqual(set(mutation.kwargs), hop_fields)
+
+        functional = torch.func.functionalize(gm)
+        functional_gm = make_fx(functional, tracing_mode="fake")(*args)
+        (functional_node,) = functional_gm.graph.find_nodes(
+            op="call_function", target=compiled_kernel_wrapper_functional
+        )
+        self.assertFalse(functional_node.is_impure())
+        self.assertEqual(set(functional_node.kwargs) - {"tensor_bases"}, hop_fields)
+        self.assertEqual(
+            functional_node.kwargs["mutated_arg_indices"],
+            mutation.kwargs["mutated_arg_indices"],
+        )
+        self.assertEqual(functional_gm(*args), gm(*args))
+
+    def test_cpp_fused_kernel_with_extern(self):
+        # a @ b stays an aten extern; the pointwise tail fuses into a cpp kernel.
+        def foo(a, b):
+            return torch.relu(a @ b + a) * 2.0
+
+        args = [torch.randn(16, 16, device="cpu") for _ in range(2)]
+        gms = self._compile_and_check(foo, args, expected_num_triton_kernels=0)
+        self.assertTrue(
+            any(self._count_ops(gm, compiled_kernel_wrapper_mutation) for gm in gms)
+        )
+
+    def test_cpp_fused_kernel_dynamic_shapes(self):
+        # Dynamic shapes add sizevar args, which must reach the HOP as graph nodes.
+        def foo(x, y):
+            return (x + y).relu() * 2.0
+
+        args = [torch.randn(8, 8, device="cpu") for _ in range(2)]
+        gms = self._compile_and_check(
+            foo, args, expected_num_triton_kernels=0, compile_kwargs={"dynamic": True}
+        )
+        hop_nodes = [
+            node
+            for gm in gms
+            for node in gm.graph.find_nodes(
+                op="call_function", target=compiled_kernel_wrapper_mutation
+            )
+        ]
+
+        hop_args = [arg for node in hop_nodes for arg in node.kwargs["args"]]
+        self.assertEqual(
+            [arg for arg in hop_args if isinstance(arg, sympy.Expr)],
+            [],
+            "symbolic kernel args must be lifted to fx nodes, not embedded as exprs",
+        )
+        # Not vacuous: a sizevar really did reach the kernel.
+        self.assertTrue(
+            any(
+                isinstance(arg, torch.fx.Node)
+                and isinstance(arg.meta.get("val"), torch.SymInt)
+                for arg in hop_args
+            )
+        )
+
+
+class TestAOTFxirCpp(InductorTestCase):
+    @torch.no_grad()
+    def test_dynamic_size_from_tensor(self, device):
+        class AddOne(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        model = AddOne()
+        x = torch.randn(8, device=device)
+        ep = torch.export.export(model, (x,), dynamic_shapes=({0: Dim.DYNAMIC},))
+        gm = torch._inductor.aot_compile(
+            ep.module(), (x,), options={"fx_wrapper": True, **test_config}
+        )
+        (launch,) = gm.graph.find_nodes(
+            op="call_function", target=compiled_kernel_wrapper_mutation
+        )
+        self.assertEqual(launch.kwargs["mutated_arg_indices"], (1,))
+        self.assertIsInstance(launch.kwargs["args"][-1], torch.fx.Node)
+        self.assertEqual(gm(x), model(x))
+        y = torch.randn(19, device=device)
+        self.assertEqual(gm(y), model(y))
+
+
+instantiate_device_type_tests(TestAOTFxirCpp, globals(), only_for="cpu")
 
 
 if __name__ == "__main__":

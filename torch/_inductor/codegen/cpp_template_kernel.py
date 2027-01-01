@@ -19,7 +19,13 @@ from ..select_algorithm import PartialRender
 from ..utils import sympy_index_symbol, sympy_index_symbol_with_prefix
 from ..virtualized import V
 from .common import REMOVED
-from .cpp import CppKernel, CppKernelProxy, KernelGroup, ParallelDepth
+from .cpp import (
+    CppKernel,
+    CppKernelProxy,
+    generate_cpp_kernel_call,
+    KernelGroup,
+    ParallelDepth,
+)
 from .cpp_utils import cexpr_index, DTYPE_TO_CPP, LocalBufferContext
 
 
@@ -119,9 +125,7 @@ class CppTemplateKernel(CppKernel):
         return placeholder
 
     def call_kernel(self, name: str, node: ir.CppTemplateBuffer):
-        wrapper = V.graph.wrapper_code
-        _, call_args, arg_types = self.args.cpp_argdefs()
-        wrapper.generate_kernel_call(name, call_args, triton=False, arg_types=arg_types)
+        generate_cpp_kernel_call(V.graph.wrapper_code, name, self.args)
 
     def dtype(self, node: ir.Buffer) -> str:
         return DTYPE_TO_CPP[node.get_dtype()]

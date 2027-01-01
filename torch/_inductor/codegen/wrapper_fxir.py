@@ -6,6 +6,7 @@ import operator
 import textwrap
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future
 from typing import Any
 
 import sympy
@@ -16,12 +17,16 @@ from torch._export.passes._node_metadata_hook import (
     _node_metadata_hook,
     _set_node_metadata_hook,
 )
+from torch._higher_order_ops.compiled_kernel_wrap import (
+    compiled_kernel_side_table,
+    compiled_kernel_wrapper_mutation,
+)
 from torch._higher_order_ops.triton_kernel_wrap import (
     TraceableTritonKernelWrapper,
     tracing_triton_hopifier_singleton,
     triton_kernel_wrapper_mutation,
 )
-from torch._inductor.codecache import LambdaFuture, PyCodeCache
+from torch._inductor.codecache import CodeCacheFuture, PyCodeCache
 from torch._inductor.runtime.runtime_utils import assert_tensor_metadata
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.select_algorithm import extern_kernels  # noqa: F401
@@ -156,6 +161,10 @@ def replace_floor_div(expr: sympy.Expr) -> sympy.Expr:
     return expr.replace(sympy.floor, replace)
 
 
+def _kernel_prologue(wrapper: PythonWrapperCodegen) -> str:
+    return "\n".join([wrapper.imports.getvalue(), wrapper.header.getvalue()])
+
+
 class WrapperFxCodegen(PythonWrapperCodegen):
     """
     Backend to generate wrapper code as an FX IR graph.
@@ -166,6 +175,18 @@ class WrapperFxCodegen(PythonWrapperCodegen):
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
         self.subgms: dict[str, torch.fx.GraphModule] = {}
+        root = self.get_root_graph()
+        # Share definitions across the same wrappers that share src_to_kernel.
+        self.compiled_kernels: dict[str, object] = (
+            root.compiled_kernels
+            if root is not self and isinstance(root, WrapperFxCodegen)
+            else {}
+        )
+
+    def writeline(self, line: Any) -> None:
+        if isinstance(line, KernelDefinitionLine):
+            self.compiled_kernels[line.kernel_name] = line
+        super().writeline(line)
 
     def codegen_inputs(self) -> None:
         """
@@ -218,19 +239,14 @@ class WrapperFxCodegen(PythonWrapperCodegen):
     def _generate(self, is_inference: bool) -> tuple[FileBackedGraphModule, None]:
         self.run_wrapper_ir_passes(is_inference)
 
-        prologue = "\n".join(
-            [
-                self.imports.getvalue(),
-                self.header.getvalue(),
-            ]
-        )
         gm = FxConverter(
             lines=self.lines,
-            prologue=prologue,
+            prologue=_kernel_prologue(self),
             graph_inputs=self.get_fx_graph_inputs(),
             graph_outputs=self.get_graph_outputs(),
             subgms=self.subgms,
             is_subgraph=self.is_subgraph,
+            compiled_kernels=self.compiled_kernels,
         ).generate()
 
         compiled_fn = self.compile_graph(gm)
@@ -323,6 +339,7 @@ class FxConverter:
     graph_outputs: list[ir.IRNode]
     subgms: dict[str, torch.fx.GraphModule]
     is_subgraph: bool
+    compiled_kernels: dict[str, object] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
         torch.fx.node.has_side_effect(assert_alignment)
@@ -337,32 +354,6 @@ class FxConverter:
         self._unique_symbol_ids: Counter[str] = Counter()
         self.tracer = torch.fx.proxy.GraphAppendingTracer(graph)
         self.expr_to_proxy: dict[sympy.Expr, torch.fx.Proxy] = {}
-
-    def _import_kernel(self, code: str, kernel_name: str) -> CachingAutotuner:
-        """
-        Imports a kernel from source, possibly autotuning block parameters.
-        """
-        module_code = "\n".join([self.prologue, code])
-        mod = PyCodeCache.load(module_code)
-        kernel = getattr(mod, kernel_name)
-
-        if isinstance(kernel, LambdaFuture):
-            kernel = kernel.result()
-
-        if not isinstance(kernel, CachingAutotuner):
-            raise NotImplementedError(
-                textwrap.dedent(f"""
-                Unsupported type for kernel {kernel_name}: {type(kernel)}.
-                FX conversion only supports Triton kernels.
-            """)
-            )
-
-        # Parallel compile workers strip the Python function from the pickled
-        # JITFunction. FXIR stores the JITFunction in the Triton HOP side table,
-        # so reload it in the parent before runtime execution can need it.
-        kernel._ensure_kernel_loaded()
-
-        return kernel
 
     def _create_as_strided(
         self,
@@ -694,6 +685,18 @@ class FxConverter:
         """
         Main entrypoint for FX codegen.
         """
+        # Reject unsupported calls before loading any kernel definitions.
+        for line in self.lines:
+            if (
+                isinstance(line, KernelCallLine)
+                and not line.triton
+                and line.fx_call is None
+            ):
+                raise NotImplementedError(
+                    f"FX conversion requires an FxKernelCall for non-Triton kernel "
+                    f"{line.kernel_name} on {line.device}"
+                )
+
         self._generate_graph_inputs()
         self._generate_graph_constants()
         self._generate_subgm_getattrs()
@@ -1459,27 +1462,60 @@ class FxConverter:
             fx_node.name = result_buffer
             self.buffer_to_node[result_buffer] = fx_node
 
-    def _generate_kernel_call(self, line: WrapperLine) -> None:
+    def _generate_compiled_kernel_call(self, line: WrapperLine) -> None:
         if not isinstance(line, KernelCallLine):
             raise AssertionError(f"expected KernelCallLine, got {type(line)}")
-        if not line.triton:
-            raise NotImplementedError("FX conversion only supports Triton kernels.")
+        fx_call = line.fx_call
+        if fx_call is None:
+            raise AssertionError(f"missing FxKernelCall for {line.kernel_name}")
 
-        self._generate_triton_call(line)
+        launcher = fx_call.make_launcher(self._get_kernel(line.kernel_name), line)
+        args = tuple(
+            self._generate_sym_node(arg) if isinstance(arg, sympy.Expr) else arg
+            for arg in self._lookup_args(line.call_args, line.raw_args)
+        )
+        self.gm.graph.call_function(
+            compiled_kernel_wrapper_mutation,
+            kwargs={
+                "kernel_idx": compiled_kernel_side_table.add_kernel(launcher),
+                "mutated_arg_indices": fx_call.mutated_arg_indices,
+                "args": args,
+            },
+        )
+
+    def _get_kernel(self, name: str, prologue: str | None = None) -> object:
+        line = self.compiled_kernels[name]
+        if not isinstance(line, KernelDefinitionLine):
+            return line
+
+        # A subgraph can be converted before the parent that emitted the definition.
+        if prologue is None:
+            prologue = _kernel_prologue(line.wrapper)
+        kernel_code = PythonWrapperCodegen._format_kernel_definition(
+            line.kernel_name,
+            line.kernel_body,
+            metadata=line.metadata,
+            standalone=line.standalone,
+        )
+        mod = PyCodeCache.load("\n".join([prologue, kernel_code]))
+        kernel = getattr(mod, line.kernel_name)
+        if isinstance(kernel, (Future, CodeCacheFuture)):
+            kernel = kernel.result()
+        self.compiled_kernels[name] = kernel
+        return kernel
 
     def _generate_kernel_definition(self, line: WrapperLine) -> None:
         if not isinstance(line, KernelDefinitionLine):
             raise AssertionError(f"expected KernelDefinitionLine, got {type(line)}")
 
-        # Generate code for the kernel.
-        kernel_code = PythonWrapperCodegen._format_kernel_definition(
-            line.kernel_name, line.kernel_body, metadata=line.metadata
-        )
-
-        # Import the module and store the JIT kernel.
-        tuner = self._import_kernel(kernel_code, line.kernel_name)
-        wrapped = wrap_triton(tuner.fn)
-        self.kernels[line.kernel_name] = TritonKernel(tuner, wrapped)
+        self.compiled_kernels.setdefault(line.kernel_name, line)
+        kernel = self._get_kernel(line.kernel_name, self.prologue)
+        if isinstance(kernel, CachingAutotuner):
+            # Parallel compile workers strip the Python function from the JITFunction.
+            kernel._ensure_kernel_loaded()
+            self.kernels[line.kernel_name] = TritonKernel(
+                kernel, wrap_triton(kernel.fn)
+            )
 
     def _generate_symbolic_call_arg(self, line: WrapperLine) -> None:
         if not isinstance(line, SymbolicCallArgLine):
