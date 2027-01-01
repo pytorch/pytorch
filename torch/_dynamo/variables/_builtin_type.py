@@ -279,7 +279,12 @@ class TypeVariable(VariableTracker):
         try:
             attr = getattr(fn, name)
         except AttributeError as e:
-            raise_observed_exception(AttributeError, tx, args=list(e.args))
+            raise_observed_exception(
+                AttributeError,
+                tx,
+                args=list(e.args),
+                kwargs={"name": ConstantVariable.create(name), "obj": self},
+            )
         if is_torch_class(fn):
             # Torch types keep their trace-rule path through GetAttrVariable.
             return variables.GetAttrVariable(

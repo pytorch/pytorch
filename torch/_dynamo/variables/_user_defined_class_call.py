@@ -561,6 +561,8 @@ def construct_partial(
         )
     # The first arg, a callable (the ctor below will assert on types)
     fn = args[0]
+    if torch._has_frozendict and isinstance(fn, variables.FrozenDictBuiltinVariable):
+        variables.FrozenDictVariable.unsupported("functools.partial(frozendict)")
     rest_args = args[1:]
     if isinstance(fn, variables.functions.FunctoolsPartialVariable):
         inner_func, inner_args, inner_keywords = fn.native_fields or (

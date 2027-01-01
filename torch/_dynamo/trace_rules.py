@@ -4243,7 +4243,7 @@ def is_torch(filename: str) -> bool:
 Main entry point for looking up the trace rule (the Dynamo variable) for a given callable object.
 """
 
-BUILTIN_CALLABLES = {
+BUILTIN_CALLABLES: dict[Callable[..., Any], type[VariableTracker]] = {
     bool: BoolBuiltinVariable,
     bytearray: ByteArrayBuiltinVariable,
     bytes: BytesBuiltinVariable,
@@ -4261,6 +4261,12 @@ BUILTIN_CALLABLES = {
     str: StrBuiltinVariable,
     tuple: TupleBuiltinVariable,
 }
+
+
+if torch._has_frozendict:
+    from .variables import FrozenDictBuiltinVariable
+
+    BUILTIN_CALLABLES[torch._frozendict] = FrozenDictBuiltinVariable
 
 
 def lookup_callable(obj: Callable[..., Any]) -> type[VariableTracker] | None:

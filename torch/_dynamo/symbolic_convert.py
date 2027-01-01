@@ -1144,6 +1144,7 @@ class InstructionTranslatorBase(
     block_stack: list[BlockStackEntry]
     lineno: int
     kw_names: ConstantVariable | None
+    literal_kwargs: dict[str, VariableTracker] | None = None
     accept_prefix_inst: bool
     prefix_insts: list[Instruction]
     inline_depth: int
@@ -3668,12 +3669,18 @@ class InstructionTranslatorBase(
             # pyrefly: ignore [implicit-any]
             kwargs = {}
 
+        if call_kw:
+            # Only CALL_KW supplies literal names. Expanded and partial keywords
+            # can have equal names but different key objects on the next call.
+            self.literal_kwargs = kwargs
         try:
             # if call_function fails, need to set kw_names to None, otherwise
             # a subsequent call may have self.kw_names set to an old value
             self.call_function(fn, args, kwargs)
         finally:
             self.kw_names = None
+            if call_kw:
+                self.literal_kwargs = None
 
     @break_graph_if_unsupported(
         push=True,

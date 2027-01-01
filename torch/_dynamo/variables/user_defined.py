@@ -1714,6 +1714,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
             else:
                 callback = variables.ConstantVariable.create(None)
             return variables.WeakRefVariable.create(args[0], callback)
+        elif torch._has_frozendict and issubclass(self.value, torch._frozendict):
+            variables.FrozenDictVariable.unsupported("frozendict subclass constructor")
         elif self.value is functools.partial:
             return construct_partial(tx, args, kwargs)
         elif self.value is warnings.catch_warnings and not args:

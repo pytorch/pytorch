@@ -2747,8 +2747,8 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         def try_load_attr_int():
             try:
                 return int.__nonexistent__
-            except AttributeError:
-                return "missing"
+            except AttributeError as e:
+                return e.name, e.obj is int
 
         def try_load_attr_len():
             try:
