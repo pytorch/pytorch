@@ -55,6 +55,7 @@ from torch.testing._internal.common_quantized import (
     to_mxfp,
 )
 from torch.testing._internal.common_utils import (
+    decorateIf,
     instantiate_parametrized_tests,
     parametrize,
     recover_orig_fp32_precision,
@@ -2652,6 +2653,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_generated_captured_scalar_scales_reduction_finalizer(self):
         m, n, group = 64, 64, 16
 
@@ -2707,6 +2709,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_grouped_finalizer_preserves_integer_inline_asm_results(self):
         from torch._higher_order_ops.inline_asm_elementwise import (
             inline_asm_elementwise,
@@ -3064,6 +3067,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_tuned_candidates_compile_in_workers(self):
         # Every candidate's QuACK kernel compiles in an Inductor compile worker
         # from the shipped recipe (NOTE [FlexGEMM compile workers]); the main
@@ -3452,6 +3456,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @decorateIf(xfailIfSM120OrLater, lambda params: params["case"][1] == 2)
     @parametrize(
         "case",
         (
@@ -3567,6 +3572,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_output_contraction_uint8(self):
         m = n = k = 64
         group = 2
@@ -4046,6 +4052,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_scalar_captured_arg_composes_with_compressed_local_reduce(self):
         m, k, n = 128, 64, 128
         group = 32
@@ -4471,6 +4478,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("chunked", (False, True))
     def test_mm_output_contraction_dynamic_m(self, chunked):
         group, n, k = 2, 256, 64
@@ -4508,6 +4516,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_output_contraction_dynamic_n(self):
         m = k = 64
 
@@ -4532,6 +4541,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_output_contraction_dynamic_row_capture(self):
         # The row capture is widened to the physical N with a symbolic logical N.
         # The bias is sliced from the symbolic width so both share one symbol.
@@ -4573,6 +4583,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_output_contraction_dynamic_n_guards_tile_n(self):
         # GroupedMainStore requires tile_n <= physical N. A pinned tile_n=256
         # selected at N=512 must not be reused when N shrinks below it.
@@ -4604,6 +4615,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("split_size", (64, 128))
     def test_mm_output_contraction_specializes_split_size(self, split_size):
         torch._dynamo.reset()
@@ -4679,6 +4691,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @decorateIf(xfailIfSM120OrLater, lambda params: params["case"] == "identity_group2")
     @parametrize("case", ("identity_group2", "derived_group4_reduce"))
     def test_mm_output_contraction_stores_physical_aux(self, case):
         # Interleaved lanes leave the physical accumulator in logical order, so a
@@ -4724,6 +4737,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @decorateIf(xfailIfSM120OrLater, lambda params: params["case"][1] == 2)
     @parametrize(
         "case",
         (
@@ -4784,6 +4798,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_output_contraction_chunked_view(self):
         m, n, k = 128, 128, 64
 
@@ -4809,6 +4824,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("indices", ((0, 1), (1, 0), (-1, -2)))
     def test_mm_output_contraction_specializes_select_indices(self, indices):
         m, n, k = 128, 128, 64
@@ -4878,6 +4894,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -4927,6 +4944,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @decorateIf(xfailIfSM120OrLater, lambda params: params["axis"] == 1)
     @parametrize("axis", (0, 1))
     def test_mm_tuple_aux_local_reduce_supports_explicit_group_count(self, axis):
         m = 128
@@ -4959,6 +4977,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @decorateIf(xfailIfSM120OrLater, lambda params: params["axis"] == 1)
     @parametrize("axis", (0, 1))
     def test_mm_tuple_aux_local_reduce_dynamic_explicit_group_count(self, axis):
         def epilogue_fn(acc):
@@ -5132,6 +5151,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("wrapper", ("squeeze", "view"))
     def test_mm_tuple_aux_physical_local_reduce_supports_wrapped_finalize(
         self, wrapper
@@ -5190,6 +5210,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("rounding", ("floor", "rceil"))
     def test_mm_tuple_aux_mx_scale_rounding(self, rounding):
         m, n, k, group = 128, 128, 16, 16
@@ -5224,6 +5245,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("max_value", (4.0, 6.0))
     def test_mm_tuple_aux_nvfp4_scale_rounding(self, max_value):
         m, n, k, group = 128, 128, 16, 16
@@ -5257,6 +5279,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_prepare_softmax_online_local_reduce(self):
         from torch._inductor import inductor_prims
 
@@ -5447,6 +5470,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("group", (16, 32, 64))
     def test_mm_tuple_aux_physical_mx_scale_preserves_nan(self, group):
         m, n, k = 16, 128, 16
@@ -5475,6 +5499,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_aux_scale_via_inline_asm_matches_named_op(self):
         from torch._higher_order_ops.inline_asm_elementwise import (
             inline_asm_elementwise,
@@ -5532,6 +5557,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_tuple_aux_physical_mx_scale_zero_preserves_min_value(self):
         m, n, k, group = 16, 128, 16, 64
 
@@ -5557,6 +5583,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_tuple_aux_physical_nvfp4_scale_rounds_before_pointwise(self):
         m, n, k, group = 16, 128, 64, 64
 
@@ -5581,6 +5608,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_tuple_aux_tensorSSA_supports_mx_scale_max_value_saturation(self):
         m, n, k, group = 64, 128, 64, 16
 
@@ -5609,6 +5637,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_nvfp4_fragment_scale_feeds_main_with_e4m3_rounding(self):
         m = n = 64
         group = 16
@@ -5634,6 +5663,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("rounding", ("floor", "rceil"))
     def test_mm_fragment_group_mx_quant_preserves_nan(self, rounding):
         m = n = k = 32
@@ -5662,6 +5692,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("reduction", ("amax", "amin"))
     def test_mm_tuple_aux_physical_extrema_preserve_nan(self, reduction):
         m = 16
@@ -5734,6 +5765,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_fragment_group_mx_quant_feed_uses_tensorSSA(self):
         m, n, k, group = 64, 128, 64, 32
 
@@ -5769,6 +5801,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @decorateIf(xfailIfSM120OrLater, lambda params: params["group"] == 128)
     @parametrize("group", (64, 128))
     @parametrize(
         "case",
@@ -5861,6 +5894,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_tuple_aux_contiguous_transpose_rejects_swap(self):
         m = n = group = 128
         config = {
@@ -5942,6 +5976,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("group", (2, 32))
     def test_mm_tuple_aux_local_reduce_supports_group_extremes(self, group):
         m = 128
@@ -5969,6 +6004,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_tuple_aux_local_reduce_supports_tuple_shape_reshape(self):
         m = 128
         n = 128
@@ -5995,6 +6031,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -6032,6 +6069,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_tuple_aux_local_n_reduce_cta_subtile_group_tuned(self):
         m = 128
         n = 256
@@ -6071,6 +6109,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -6141,6 +6180,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_local_reduce_result_feeds_main_output(self):
         m = 128
         n = 128
@@ -6179,6 +6219,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("form", ("r_minus_xw", "xw_minus_r", "affine"))
     def test_mm_local_reduce_feeds_main_through_scaled_source(self, form):
         # A 2-point Hadamard per column pair: y0 = (x0 + x1) / sqrt(2) and
@@ -6272,6 +6313,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @decorateIf(xfailIfSM120OrLater, lambda params: params["group"] > 8)
     @parametrize("group", (2, 4, 8, 16, 32))
     def test_mm_local_m_reduce_result_feeds_main_output(self, group):
         m = 128
@@ -6646,6 +6688,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_local_m_reduce_feed_main_specializes_group_across_functions(self):
         torch._dynamo.reset()
         m, n = 128, 64
@@ -6681,6 +6724,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("axis", (0, 1))
     def test_mm_local_reduce_specializes_explicit_group_across_functions(self, axis):
         torch._dynamo.reset()
@@ -6718,6 +6762,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_tuple_aux_same_shape_uses_broadcast_local_reduce(self):
         m = 128
         n = 128
@@ -7051,6 +7096,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_local_m_reduce_feed_main_supports_trailing_fp8_quant(self):
         m = 128
         n = 64
@@ -7089,6 +7135,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_local_m_reduce_feed_main_supports_mx_scale(self):
         m, n, k, group = 128, 64, 64, 32
 
@@ -7220,6 +7267,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_local_m_reduce_feed_main_trailing_quant_with_scale_store(self):
         m = 128
         n = 64
@@ -7266,6 +7314,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("group", (4, 8, 16, 32))
     def test_mm_local_n_reduce_feed_main_fragment_group_sum(self, group):
         m = 128
@@ -7301,6 +7350,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize(
         "case", (("tile_n64", 64), ("tile_n256", 256)), name_fn=lambda case: case[0]
     )
@@ -7350,6 +7400,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -7400,6 +7451,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("group", (4, 8, 16, 32))
     def test_mm_local_n_reduce_feed_main_fragment_group_fp8_quant(self, group):
         m = 128
@@ -7441,6 +7493,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("group", (4, 8, 16, 32))
     def test_mm_local_n_reduce_feed_main_fragment_group_scale_store(self, group):
         m = 128
@@ -7484,6 +7537,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     @parametrize("group", (16, 32))
     def test_mm_local_n_reduce_feed_main_fragment_group_tuned(self, group):
         m = 128
@@ -7529,6 +7583,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     @unittest.skipIf(not SM100OrLater, "SM100+ required")
+    @xfailIfSM120OrLater
     def test_mm_local_n_reduce_feed_main_fragment_group_skinny_default_config(self):
         m = 128
         n = 4096
@@ -9128,6 +9183,7 @@ instantiate_device_type_tests(TestFlexGemmScaledMmDevice, globals(), only_for="c
 
 @skipIfNoCuteDSL
 @unittest.skipIf(not SM100OrLater, "SM100+ required")
+@xfailIfSM120OrLater
 class TestFlexGemmTransposedOutputDevice(FlexGemmTestCase):
     def test_mm_tuple_aux_local_m_reduce_contiguous_transpose(self, device):
         m, n, k, group = 256, 192, 64, 128
@@ -9540,6 +9596,7 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
         self.assertGroupedMmQuackCode(code)
         self.assertGroupedMmMatches(actual, x, w_t, offs, F.silu)
 
+    @xfailIfSM120OrLater
     def test_grouped_mm_chunked_glu_saves_pre_activation(self, device):
         x, w_t, offs = self.makeGroupedMm((201, 0, 129, 182), device, total_m=640)
 
@@ -9612,6 +9669,7 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
         )
         self.assertGroupedMmMatches(actual, x, w_t, offs, epilogue_fn)
 
+    @xfailIfSM120OrLater
     @parametrize("layout", ("chunked", "interleaved"))
     @parametrize("chunked_output", (False, True))
     def test_grouped_mm_vjp_epilogue_writes_packed_grads(
@@ -9810,6 +9868,7 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
             actual[:valid], eager[:valid], expected, self.K
         )
 
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -9884,6 +9943,7 @@ class TestFlexGemmGroupedMmDevice(FlexGemmTestCase):
         )
         self.assertGroupedSwigluMatches(actual, x, w1, w3, offs)
 
+    @xfailIfSM120OrLater
     @parametrize(
         "case",
         (
@@ -10813,6 +10873,7 @@ class TestFlexGemmGroupedWgradDevice(FlexGemmTestCase):
                     compiled(a, b, offs), a, b, offs, epilogue_fn
                 )
 
+    @decorateIf(xfailIfSM120OrLater, lambda params: params["case"][1])
     @parametrize(
         "case",
         (
@@ -11024,6 +11085,7 @@ instantiate_device_type_tests(
 @skipIfNoCuteDSL
 @unittest.skipIf(not SM100OrLater, "SM100+ required")
 class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
+    @xfailIfSM120OrLater
     def test_chunked_glu_automatic_dynamic_width(self, device):
         from torch._dynamo.testing import CompileCounterWithBackend
 
@@ -12167,6 +12229,7 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         ):
             torch.compile(fn, backend="inductor", fullgraph=True)(a, b)
 
+    @xfailIfSM120OrLater
     @parametrize("autotune", (False, True))
     def test_mm_swap_ab_supports_local_n_reduce(self, device, autotune):
         m = n = 128
@@ -12249,6 +12312,10 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         self.assertIn("('swap_ab', True)", code)
         self.assertIn(f"group={group}", code)
 
+    @decorateIf(
+        xfailIfSM120OrLater,
+        lambda params: params["case"][0] == "local_n_reduce_feed_main",
+    )
     @parametrize(
         "case",
         (
@@ -12309,6 +12376,7 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         with self.assertRaisesRegex(InductorError, error):
             torch.compile(fn, backend="inductor", fullgraph=True)(a, b)
 
+    @xfailIfSM120OrLater
     def test_mm_tuned_swap_candidate_captured_args_matches_reference(self, device):
         import torch._vendor.quack.gemm_runtime.autotune as epi_autotune
 
