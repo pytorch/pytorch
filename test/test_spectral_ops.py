@@ -931,6 +931,29 @@ class TestFFT(TestCase):
                         self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 11)  # default is cuda:1
 
     @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    def test_rfft_input_alignment(self, device, dtype):
+        # Reverse the batch dims and transform a non-last dim. A contiguous
+        # copy before sorting the batch dims would change the output strides.
+        x = torch.arange(49, device=device, dtype=dtype)[1:].view(3, 2, 8).permute(1, 2, 0)
+        expected = torch.fft.rfft(x.clone(), dim=1)  # clone preserves the input strides.
+        self.assertEqual(torch.fft.rfft(x, dim=1), expected, exact_stride=True)
+
+    @onlyCUDA
+    def test_rfft_input_alignment_compile(self, device):
+        # Regression for https://github.com/pytorch/pytorch/issues/209994
+        def f(x):
+            y = torch.fft.rfft(x)
+            return y.stride(), y.real + y.stride(0)
+
+        compiled = torch.compile(f, backend="aot_eager", fullgraph=True, dynamic=False)
+        x = torch.arange(49, device=device, dtype=torch.float)[1:].view(3, 2, 8).transpose(0, 1)
+        aligned = x.clone()
+        # DLPack preserves the misaligned pointer with a zero storage offset.
+        for inp in (aligned, x, aligned, torch.from_dlpack(x)):
+            self.assertEqual(compiled(inp), f(inp))
+
+    @onlyCUDA
     @dtypes(torch.cfloat, torch.cdouble)
     def test_cufft_context(self, device, dtype):
         # Regression test for https://github.com/pytorch/pytorch/issues/109448
