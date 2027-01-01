@@ -62,6 +62,7 @@ from ..utils import (
     dict_items,
     dict_keys,
     dict_values,
+    guard_if_dyn,
     istype,
     lazily_unpack,
     tracked_repr,
@@ -1442,7 +1443,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if op not in ("__eq__", "__ne__"):
             return ConstantVariable.create(NotImplemented)
         if torch._has_frozendict and isinstance(other, FrozenDictVariable):
-            other.unsupported("dict comparison")
+            left = FrozenDictVariable.construct(tx, [self], {})
+            return left.tp_richcompare_impl(tx, other, op)
         # Unwrap UserDefinedDictVariable to its base ConstDictVariable.
         # This is correct because CPython's dict_equal operates on the
         # internal C struct directly (ma_used, dk_entries, _Py_dict_lookup)
@@ -2141,16 +2143,79 @@ if torch._has_frozendict:
             "__reversed__": Method(lambda self, *_: self.unsupported("__reversed__")),
         }
 
+        def _literal_snapshot(self, op: str) -> "torch._frozendict[Any, Any]":
+            def check_digits(v: object) -> None:
+                # Stay below Python's minimum decimal digit limit even if it changes.
+                if (
+                    type(v) is int
+                    and v.bit_length() > 3 * sys.int_info.str_digits_check_threshold
+                ):
+                    self.unsupported(f"frozendict {op} with large integers")
+
+            # Let CPython hash and format only values with no user callbacks or identity hashes.
+            items = {}
+            for key, value in self.items.items():
+                # Guards and recompile hints can format integers even for hash().
+                name = key.vt.as_python_constant()
+                check_digits(name)
+                if (
+                    type(value) is variables.LazyConstantVariable
+                    and not value.is_realized()
+                ):
+                    check_digits(value.peek_value())
+                value = value.realize()
+                if (
+                    isinstance(value, variables.SymNodeVariable)
+                    and isinstance(value.sym_num, torch.SymInt)
+                    and value.sym_num.node.has_hint()
+                ):
+                    item = value.evaluate_expr()
+                elif ConstantVariable.is_constant_vt(value) and istype(
+                    value.value, (str, bytes, int, bool, float, complex, type(None))
+                ):
+                    item = value.value
+                else:
+                    self.unsupported("non-literal frozendict hash or repr")
+                check_digits(item)
+                items[name] = item
+            return torch._frozendict(items)
+
         def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-            self.unsupported("hash")
+            # AOT capture has no live frame state. A saved hash can outlive the hash seed.
+            if (
+                tx.output.frame_state is None
+                or tx.output.package is not None
+                or tx.export
+            ):
+                self.unsupported("process-dependent frozendict hash")
+            return hash(self._literal_snapshot("hash")), False
 
         def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-            self.unsupported("repr")
+            return ConstantVariable.create(repr(self._literal_snapshot("repr")))
 
         def tp_richcompare_impl(
             self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
         ) -> VariableTracker:
-            self.unsupported("comparison")
+            if not isinstance(other, (ConstDictVariable, FrozenDictVariable)):
+                # Eager ignores set elements. Tracing them can replay their __hash__.
+                if isinstance(
+                    other, (variables.SetVariable, variables.FrozensetVariable)
+                ):
+                    self.unsupported("frozendict comparison with a set")
+                return ConstantVariable.create(NotImplemented)
+            if op not in ("__eq__", "__ne__"):
+                return ConstantVariable.create(NotImplemented)
+            if isinstance(other, ConstDictVariable):
+                other = FrozenDictVariable.construct(tx, [other], {})
+            if len(self.items) != len(other.items):
+                return ConstantVariable.create(op == "__ne__")
+            for key, value in self.items.items():
+                rhs = other.items.get(key)
+                if rhs is None or not guard_if_dyn(
+                    generic_richcompare_bool(tx, value, rhs, "__eq__")
+                ):
+                    return ConstantVariable.create(op == "__ne__")
+            return ConstantVariable.create(op == "__eq__")
 
         def nb_or_impl(
             self,
