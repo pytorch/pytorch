@@ -21,10 +21,6 @@ bool has_key(
   return map.contains(key);
 }
 
-using torch::aot_inductor::convertSerializedLayout;
-using torch::aot_inductor::convertSerializedMemoryFormat;
-using torch::aot_inductor::convertSerializedScalarType;
-
 // Every call copies the prefilled stack, so a prefilled list is shared and
 // cannot be upcast to the List<Scalar> (List<optional<Scalar>>) a Scalar[]
 // (Scalar?[]) argument expects; build it with that element type up front.

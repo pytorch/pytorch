@@ -213,6 +213,7 @@ ncclResult_t NCCLException::getResult() const noexcept {
   return result_;
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 ProcessGroupNCCL::~ProcessGroupNCCL() {
   if (init_state_ == InitializationState::INITIALIZED) {
     TC_LOG(WARNING, this)

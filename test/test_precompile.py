@@ -63,6 +63,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
     instantiate_parametrized_tests,
+    IS_FBCODE,
     IS_MACOS,
     IS_WINDOWS,
     parametrize,
@@ -2984,12 +2985,35 @@ class TestPrecompile(TestCase):
         members = set(_PRECOMPILE_PUBLIC_MEMBERS)
         self.assertEqual(set(torch.compiler.precompile.__all__), exported)
         self.assertEqual(members, exported | {"PrecompileError"})
-        # A public API under the compiler namespace, deliberately NOT a top-level
-        # torch.* verb. __all__ membership and the attribute are independent, so pin
-        # both: re-adding the re-export alone would resurrect torch.precompile.
         self.assertIn("precompile", torch.compiler.__all__)
+
+    def test_torch_precompile_is_torch_compiler_precompile(self):
+        # One module under two names, not a copy. It is a namespace like
+        # torch.compiler, so it stays out of torch.__all__.
+        self.assertIs(torch.precompile, torch.compiler.precompile)
         self.assertNotIn("precompile", torch.__all__)
-        self.assertFalse(hasattr(torch, "precompile"))
+        # "import torch.precompile" and "from torch.precompile import ..." go
+        # through sys.modules, which the attribute alone does not fill.
+        imported = importlib.import_module("torch.precompile")
+        self.assertIs(imported, torch.compiler.precompile)
+
+    def test_torch_precompile_stub_matches_the_module(self):
+        # Type checkers resolve "import torch.precompile" through this stub,
+        # because no precompile.py exists; it has to keep up with the module.
+        stub = pathlib.Path(torch.__file__).with_name("precompile.pyi")
+        if IS_FBCODE and not stub.exists():
+            self.skipTest("this build does not package type stubs")
+        # Only re-exports and __all__: the stub declares nothing of its own.
+        *imports, exported = ast.parse(stub.read_text()).body
+        self.assertEqual({type(node) for node in imports}, {ast.ImportFrom})
+        # PrecompileError comes from torch.compiler, which exports it by name.
+        public = torch.compiler.precompile.__all__
+        expected = {(name, name, "torch.compiler.precompile") for name in public}
+        expected.add(("PrecompileError", "PrecompileError", "torch.compiler"))
+        found = {(a.name, a.asname, n.module) for n in imports for a in n.names}
+        self.assertEqual(found, expected)
+        # PrecompileError stays out of __all__, as it does at runtime.
+        self.assertEqual(ast.unparse(exported), f"__all__ = {public!r}")
 
     @parametrize("name", _PRECOMPILE_PUBLIC_MEMBERS)
     def test_precompile_public_members_resolve(self, name):
@@ -4532,6 +4556,12 @@ class TestPrecompileCapture(TestCase):
         kwargs.setdefault("tracer", MakeFxTracer())
         return capture(fn, artifact_path=self.artifact, cache_path=self.cache, **kwargs)
 
+    def test_a_make_fx_capture_has_no_summary(self):
+        with self._capture(backend="eager") as cap:
+            cap(self.model, self.x)
+            with self.assertRaisesRegex(PrecompileError, "only a DynamoTracer"):
+                cap.summary()
+
     @parametrize("backend", ["inductor", "eager"])
     def test_capture_and_load_round_trip(self, backend):
         # The call is served through the artifact, without the exec warning a load
@@ -5117,6 +5147,27 @@ print("backend events", mod.BACKEND_EVENTS)
 """
 
 
+# A second module whose functions inline breaking_helper from the golden module.
+_CROSS_MODULE_ENTRY = """
+from {} import breaking_helper
+
+
+def calls_helper(model, x):
+    return breaking_helper(model(x)) + 1
+
+
+def loops(model, x):
+    out = 0
+    for _ in range(2):
+        out = out + calls_helper(model, x)
+    return out
+
+
+def calls_loops(model, x):
+    return loops(model, x)
+"""
+
+
 class _NoOpPostGradPass(CustomGraphPass):
     def __call__(self, graph):
         pass
@@ -5458,6 +5509,29 @@ class TestPrecompileDynamoCapture(TestCase):
             self.assertIn('SERVING_MODE = "standalone"', f.read())
         calls = [((self.x2,), {}, y2), ((self.x3,), {}, y3)]
         self._serve_in_fresh_process(calls + calls[:1])
+
+    @skipIfCrossRef
+    @parametrize(
+        "fn_name,mode", [("calls_helper", "standalone"), ("calls_loops", "installed")]
+    )
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_break_in_a_helper_inlined_from_another_module_is_served(
+        self, fn_name, mode
+    ):
+        # calls_helper loads the continuation of the inlined helper from its own
+        # module, so a load has to bind the name there and not in the helper's.
+        # The loop keeps calls_helper from being inlined, so it is served installed.
+        name = "entry_" + self.module_name
+        with open(os.path.join(self.dir, name + ".py"), "w") as f:
+            f.write(_CROSS_MODULE_ENTRY.format(self.module_name))
+        self.addCleanup(sys.modules.pop, name, None)
+        # setUp imported from this directory, and its listing is cached.
+        importlib.invalidate_caches()
+        fn = getattr(importlib.import_module(name), fn_name)
+        with self._capture(fn, backend="eager") as cap:
+            y = cap(self.model, self.x2)
+        self.assertEqual(y, fn(self.model, self.x2))
+        self._serve_in_fresh_process([((self.x2,), {}, y)], mode=mode)
 
     @skipIfCrossRef
     @parametrize("backend", ["inductor", "eager"])
@@ -9676,6 +9750,7 @@ class TestPrecompileRuntimeCache(TestCase):
         self.assertEqual(owner.triton_kernels, {})
         self.assertIsNone(reference())
 
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
     def test_capture_ships_late_native_dependency(self):
         from pathlib import Path
 

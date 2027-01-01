@@ -1250,6 +1250,7 @@ void FakeTensorMode::set_constant(
   extra_meta->fake_constant_ = std::move(constant);
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 void FakeTensorMode::clear_constant(c10::TensorImpl* fake_impl) noexcept {
   c10::intrusive_ptr<c10::TensorImpl> old_constant;
   std::vector<c10::weak_intrusive_ptr<c10::TensorImpl>> old_aliases;
