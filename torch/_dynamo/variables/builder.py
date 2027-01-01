@@ -2002,53 +2002,7 @@ class VariableBuilder:
         if type(value) is int:
             # Check for user-provided spec from shapes_spec.
             if config._dynamic_shapes_spec is not None:
-                int_spec = lookup_spec_from_dynamo_source(
-                    self.source, config._dynamic_shapes_spec
-                )
-                if int_spec is None:
-                    # shapes_spec is set but this int has no spec → force static
-                    self.install_guards(
-                        GuardBuilder.CONSTANT_MATCH,
-                        recompile_hint=(
-                            f"Dynamo specialized the integer `{strip_local_scope(self.source.name)}` "
-                            f"to `{value!r}` because no dynamic shape was declared "
-                            "for it. Changing the value changes the traced "
-                            "computation. Declare varying integer inputs with an "
-                            "IntVar/SymInt in `dynamic_shapes`; for sources not "
-                            "reachable from an input, pass the value as an input "
-                            f"first.{_SCALAR_TENSOR_RECOMPILE_HINT}"
-                        ),
-                    )
-                    return ConstantVariable.create(value=value, source=self.source)
-                elif isinstance(int_spec, int):
-                    # Explicit static value — verify the actual matches.
-                    if value != int_spec:
-                        raise ValueError(
-                            f"shapes_spec declared {self.source.name} as static "
-                            f"with value {int_spec}, but got {value} at trace time"
-                        )
-                    self.install_guards(
-                        GuardBuilder.CONSTANT_MATCH,
-                        recompile_hint=(
-                            f"Dynamo specialized the integer `{strip_local_scope(self.source.name)}` "
-                            f"to the static value `{value!r}` declared by the "
-                            "shape spec. Passing a different value violates that "
-                            "spec and raises an error when Dynamo retraces. Use "
-                            "an IntVar/SymInt in the shape spec if this value "
-                            f"should vary.{_SCALAR_TENSOR_RECOMPILE_HINT}"
-                        ),
-                    )
-                    return ConstantVariable.create(value=value, source=self.source)
-                elif isinstance(int_spec, (IntVar, torch.SymInt)):
-                    result = self.wrap_symint(value, dynamism=DimDynamic.UNBACKED)
-                    sym_val = result.sym_num  # type: ignore[attr-defined]
-                    _wire_spec_slot(int_spec, sym_val)
-                    return result
-                else:
-                    raise ValueError(
-                        f"shapes_spec for {self.source.name}: unexpected value "
-                        f"{int_spec!r} (expected int, IntVar, or None)"
-                    )
+                return self._wrap_int_from_shapes_spec(value)
 
             # Precedence, highest first: static-sources, dynamic-sources,
             # unbacked-sources, dynamic-values.
@@ -2090,40 +2044,7 @@ class VariableBuilder:
                 # unspecializing int by default, but still
                 # specialize for the following conditions
                 if is_int_specialization_case(value, self.source):
-                    recompile_hint = None
-                    if (
-                        self.source.guard_source.is_unspecialized_builtin_nn_module()
-                        or self.source.guard_source.is_unspecialized_nn_module()
-                    ):
-                        # This means that it is an integer from a NN module.
-                        # Dynamo considers nn module int attributes to be static
-                        # (a good heuristic). But a user might want to mark the
-                        # int attribute to be a symint, so track this integer
-                        # for recompilation later.
-                        recompile_hint = (
-                            f"Dynamo specialized the nn.Module integer "
-                            f"`{strip_local_scope(self.source.name)}` to `{value!r}` as module "
-                            "configuration. Changing it invalidates the traced "
-                            "computation. Setting "
-                            "`torch._dynamo.config.allow_unspec_int_on_nn_module=True` "
-                            "with `torch._dynamo.config.specialize_int=False` "
-                            "removes module-specific specialization; other "
-                            "specialization rules and the usual dynamic-shape "
-                            f"policy still apply.{_SCALAR_TENSOR_RECOMPILE_HINT}"
-                        )
-
-                    process_automatic_dynamic(
-                        self.tx,
-                        self.source.name,
-                        FrameStateSizeEntry.make_scalar(value),
-                        is_unspecialized_nn_module=self.source.guard_source.is_unspecialized_nn_module(),
-                    )
-                    self.install_guards(
-                        functools.partial(
-                            GuardBuilder.EQUALS_MATCH, recompile_hint=recompile_hint
-                        )
-                    )
-                    return ConstantVariable.create(value=value, source=self.source)
+                    return self._wrap_specialized_int(value)
 
                 return self._wrap_lazy_constant(value, self._wrap_symint_for_lazy)
 
@@ -2152,6 +2073,89 @@ class VariableBuilder:
             if isinstance(value, (list, set)):
                 return self.tx.output.side_effects.track_mutable(value, result)
             return result
+
+    def _wrap_int_from_shapes_spec(self, value: int) -> VariableTracker:
+        int_spec = lookup_spec_from_dynamo_source(
+            self.source, config._dynamic_shapes_spec
+        )
+        if int_spec is None:
+            # shapes_spec is set but this int has no spec → force static
+            self.install_guards(
+                GuardBuilder.CONSTANT_MATCH,
+                recompile_hint=(
+                    f"Dynamo specialized the integer `{strip_local_scope(self.source.name)}` "
+                    f"to `{value!r}` because no dynamic shape was declared "
+                    "for it. Changing the value changes the traced "
+                    "computation. Declare varying integer inputs with an "
+                    "IntVar/SymInt in `dynamic_shapes`; for sources not "
+                    "reachable from an input, pass the value as an input "
+                    f"first.{_SCALAR_TENSOR_RECOMPILE_HINT}"
+                ),
+            )
+            return ConstantVariable.create(value=value, source=self.source)
+        elif isinstance(int_spec, int):
+            # Explicit static value — verify the actual matches.
+            if value != int_spec:
+                raise ValueError(
+                    f"shapes_spec declared {self.source.name} as static "
+                    f"with value {int_spec}, but got {value} at trace time"
+                )
+            self.install_guards(
+                GuardBuilder.CONSTANT_MATCH,
+                recompile_hint=(
+                    f"Dynamo specialized the integer `{strip_local_scope(self.source.name)}` "
+                    f"to the static value `{value!r}` declared by the "
+                    "shape spec. Passing a different value violates that "
+                    "spec and raises an error when Dynamo retraces. Use "
+                    "an IntVar/SymInt in the shape spec if this value "
+                    f"should vary.{_SCALAR_TENSOR_RECOMPILE_HINT}"
+                ),
+            )
+            return ConstantVariable.create(value=value, source=self.source)
+        elif isinstance(int_spec, (IntVar, torch.SymInt)):
+            result = self.wrap_symint(value, dynamism=DimDynamic.UNBACKED)
+            sym_val = result.sym_num  # type: ignore[attr-defined]
+            _wire_spec_slot(int_spec, sym_val)
+            return result
+        else:
+            raise ValueError(
+                f"shapes_spec for {self.source.name}: unexpected value "
+                f"{int_spec!r} (expected int, IntVar, or None)"
+            )
+
+    def _wrap_specialized_int(self, value: int) -> VariableTracker:
+        recompile_hint = None
+        if (
+            self.source.guard_source.is_unspecialized_builtin_nn_module()
+            or self.source.guard_source.is_unspecialized_nn_module()
+        ):
+            # This means that it is an integer from a NN module.
+            # Dynamo considers nn module int attributes to be static
+            # (a good heuristic). But a user might want to mark the
+            # int attribute to be a symint, so track this integer
+            # for recompilation later.
+            recompile_hint = (
+                f"Dynamo specialized the nn.Module integer "
+                f"`{strip_local_scope(self.source.name)}` to `{value!r}` as module "
+                "configuration. Changing it invalidates the traced "
+                "computation. Setting "
+                "`torch._dynamo.config.allow_unspec_int_on_nn_module=True` "
+                "with `torch._dynamo.config.specialize_int=False` "
+                "removes module-specific specialization; other "
+                "specialization rules and the usual dynamic-shape "
+                f"policy still apply.{_SCALAR_TENSOR_RECOMPILE_HINT}"
+            )
+
+        process_automatic_dynamic(
+            self.tx,
+            self.source.name,
+            FrameStateSizeEntry.make_scalar(value),
+            is_unspecialized_nn_module=self.source.guard_source.is_unspecialized_nn_module(),
+        )
+        self.install_guards(
+            functools.partial(GuardBuilder.EQUALS_MATCH, recompile_hint=recompile_hint)
+        )
+        return ConstantVariable.create(value=value, source=self.source)
 
     def _wrap_symint_for_lazy(self, value: int) -> VariableTracker:
         return self.wrap_symint(value)
