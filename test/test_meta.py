@@ -2587,6 +2587,8 @@ class TestMetaKernelRegistrations(TestCase):
             torch.linalg.cholesky_ex(A.to(device), out=(L, info))
             results.append((L.shape, L.stride(), info.shape, info.stride()))
         self.assertEqual(results[0], results[1])
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
     @parametrize("in_dtype", [torch.float32, torch.complex64, torch.complex128])
     @parametrize(
         "out_dtype",
