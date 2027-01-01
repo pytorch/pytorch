@@ -8,6 +8,7 @@ import os
 import pickle
 import tempfile
 import types
+import warnings
 import weakref
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, ExitStack, nullcontext
@@ -53,6 +54,23 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+_warned_deprecated = False
+
+
+def _warn_deprecated(api: str) -> None:
+    # Called by the public entry points; stacklevel=3 is their caller.
+    global _warned_deprecated
+    if not _warned_deprecated or torch.is_warn_always_enabled():
+        warnings.warn(
+            f"{api} is deprecated since 2.17 and will be removed in 2.19. Use torch.precompile "
+            'instead; see "Migrating from aot_compile" in the torch.precompile user guide. '
+            "Tracking issue: https://github.com/pytorch/pytorch/issues/212076",
+            FutureWarning,
+            stacklevel=3,
+        )
+        _warned_deprecated = True
+
 
 _EXTERNAL_DATA_HINT = (
     "Mark the value(s) as external data by using `external_data={'key': ...}`."

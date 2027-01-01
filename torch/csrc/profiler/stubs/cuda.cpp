@@ -19,7 +19,7 @@
 namespace torch::profiler::impl {
 namespace {
 
-static void cudaCheck(cudaError_t result, const char* file, int line) {
+void cudaCheck(cudaError_t result, const char* file, int line) {
   if (result != cudaSuccess) {
     std::stringstream ss;
     ss << file << ':' << line << ": ";
