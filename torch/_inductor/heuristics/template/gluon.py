@@ -1,6 +1,23 @@
+from __future__ import annotations
+
 import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from typing import Any, TYPE_CHECKING
+
+import torch
+
+from ... import config as inductor_config
+from ...kernel.mm_grouped import gluon_grouped_mm_template
+from ...kernel_inputs import GroupedMMKernelInputs, KernelInputs
+from ...utils import can_use_tma, get_num_sms, has_free_symbols
+from ...virtualized import V
+from .gemm import GemmMaxAutotuneTemplateConfigHeuristics
+from .registry import register_template_heuristic
+
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 
 @dataclass(frozen=True)
@@ -233,3 +250,75 @@ def prune_grouped_mm_configs(
         return not (many_waves and c.BLOCK_M * c.BLOCK_N < 128 * 128)
 
     return [c for c in configs if keep(c)] or configs
+
+
+@register_template_heuristic(
+    gluon_grouped_mm_template.uid,
+    "cuda",
+    register=torch.version.hip is None,
+)
+class GluonGroupedMMTemplateConfigHeuristic(GemmMaxAutotuneTemplateConfigHeuristics):
+    """Gluon grouped MM template heuristic for CUDA. Expects GroupedMMKernelInputs."""
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+    ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, GroupedMMKernelInputs):
+            raise AssertionError("Expect GroupedMMKernelInputs")
+        mat_a, mat_b = kernel_inputs.mat1mat2()
+        dtype_AB = kernel_inputs.dtype()
+        a_is_2d = len(mat_a.get_size()) == 2
+        b_is_2d = len(mat_b.get_size()) == 2
+        template_kwargs = {
+            "A_IS_2D": a_is_2d,
+            "B_IS_2D": b_is_2d,
+            "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
+            "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
+        }
+
+        # Both stores are autotuned, regardless of triton.enable_template_tma_store.
+        # When N varies, a TMA store needs 16-byte aligned group offsets. Eager needs
+        # them only for bf16, so don't add the requirement for other dtypes.
+        n_is_varying = b_is_2d and not a_is_2d
+        can_use_tma_store = (
+            not n_is_varying or dtype_AB == torch.bfloat16
+        ) and can_use_tma(output_layout=kernel_inputs.output_layout(), add_guards=True)
+        # Lazy compile launches without a cluster.
+        lazy_cpp_wrapper = (
+            V.graph.cpp_wrapper
+            and inductor_config.triton.autotune_at_compile_time is False
+        )
+
+        g = kernel_inputs.num_groups()
+        m, n, k = kernel_inputs.mnk_symbolic()
+        num_sms = get_num_sms()
+        configs = get_grouped_mm_configs(
+            dtype_AB=dtype_AB, k_is_varying=a_is_2d and b_is_2d
+        )
+        if not has_free_symbols((g, m, n, k)):
+            configs = prune_grouped_mm_configs(
+                configs, int(g), int(m), int(n), int(k), a_is_2d, b_is_2d, num_sms
+            )
+
+        for c in configs:
+            if c.USE_TMA_STORE and not can_use_tma_store:
+                continue
+            if c.USE_TWO_CTA and lazy_cpp_wrapper:
+                continue
+            num_ctas = 2 if c.USE_TWO_CTA else 1
+            epilogue_n, epilogue_stages = get_epilogue_subtile(
+                c.BLOCK_M, c.BLOCK_N, c.USE_TMA_STORE, c.USE_TWO_CTA
+            )
+            yield {
+                **template_kwargs,
+                **asdict(c),
+                "EPILOGUE_N": epilogue_n,
+                "EPILOGUE_STAGES": epilogue_stages,
+                "NUM_PROGRAMS": num_sms // num_ctas,
+                # Dummy value; NUM_LOAD_BUFFERS/NUM_ACC_BUFFERS drive pipelining instead.
+                "num_stages": 1,
+                "num_warps": c.NUM_STORE_WARPS,
+                "num_ctas": num_ctas,
+            }

@@ -234,8 +234,11 @@ def compile_rmsnorm(
             str(dout_dtype).removeprefix("torch.") if dout_dtype is not None else None
         ),
     )
+    # Quack sizes smem for the oversized per-block limit (334848 B on sm_107),
+    # which CuTeDSL <= 4.8.1 grants only to arch-specific "a" targets
+    # (gh-209594).
     return launch.compile_kernel(
         spec["fn"],
         *spec["fake_args"],
-        options=f"--gpu-arch=sm_{arch[0]}{arch[1]}",
+        options=f"--gpu-arch=sm_{arch[0]}{arch[1]}a",
     )

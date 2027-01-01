@@ -19,8 +19,7 @@ inline cudnnDataType_t getDataType(const at::Tensor& t) {
     return CUDNN_DATA_HALF;
   } else if (scalar_type == at::kDouble) {
     return CUDNN_DATA_DOUBLE;
-  }
-    else if (scalar_type == at::kBFloat16) {
+  } else if (scalar_type == at::kBFloat16) {
     return CUDNN_DATA_BFLOAT16;
   } else if (scalar_type == at::kQInt8) {
     return CUDNN_DATA_INT8;
@@ -125,7 +124,7 @@ void TensorDescriptor::print() { std::cout << *this; }
 void FilterDescriptor::set(const at::Tensor &t, const at::MemoryFormat memory_format, int64_t pad) {
   auto dim = t.ndimension();
   if (dim > CUDNN_DIM_MAX || pad > CUDNN_DIM_MAX)
-  TORCH_CHECK(false, "cuDNN supports only up to ", CUDNN_DIM_MAX, " dimensions");
+    TORCH_CHECK(false, "cuDNN supports only up to ", CUDNN_DIM_MAX, " dimensions");
   // NB: It is possible for this test to be insufficient, because the
   // Tensor passed in to set the filter descriptor may not be the actual
   // Tensor whose data pointer is passed to cuDNN.  Nevertheless,
