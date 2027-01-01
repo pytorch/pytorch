@@ -117,13 +117,14 @@ class WorkflowCheckState:
         self.jobs: JobNameToStateDict = {}
 
 
+# No bodyText: GitHub renders it per review, and on PRs with many long bot
+# reviews rendering 100 of them exceeds GraphQL's ~10s limit (HTTP 502/504).
 GH_PR_REVIEWS_FRAGMENT = """
 fragment PRReviews on PullRequestReviewConnection {
   nodes {
     author {
       login
     }
-    bodyText
     createdAt
     authorAssociation
     editor {
@@ -545,6 +546,17 @@ DOCKER_BUILDS_WORKFLOW_NAME = "docker-builds"
 # `name:` (for example after a run of the workflow file failed to start), which
 # prefixes its check names with the path.
 DOCKER_BUILDS_WORKFLOW_PATH = ".github/workflows/docker-builds.yml"
+# Workflows that merge gates look up by name. Mandatory checks match by
+# substring, so a path is only safe to map when its `name:` satisfies no other
+# workflow's check: "BC Lint" (lint-bc.yml) would pass for "Lint".
+WORKFLOW_PATH_TO_NAME = {
+    ".github/workflows/lint.yml": "Lint",
+    ".github/workflows/pull.yml": "pull",
+    ".github/workflows/inductor.yml": "inductor",
+    ".github/workflows/slow.yml": "slow",
+    ".github/workflows/greenlight-config-check.yml": "greenlight-config-check",
+    DOCKER_BUILDS_WORKFLOW_PATH: DOCKER_BUILDS_WORKFLOW_NAME,
+}
 
 
 def iter_issue_timeline_until_comment(
@@ -651,11 +663,15 @@ def gh_get_team_members(org: str, name: str) -> list[str]:
     return rc
 
 
+def normalize_workflow_name(name: str) -> str:
+    return WORKFLOW_PATH_TO_NAME.get(name, name)
+
+
 def get_check_run_name_prefix(workflow_run: Any) -> str:
     if workflow_run is None:
         return ""
     else:
-        return f"{workflow_run['workflow']['name']} / "
+        return f"{normalize_workflow_name(workflow_run['workflow']['name'])} / "
 
 
 def is_passing_status(status: str | None) -> bool:
@@ -711,7 +727,9 @@ def add_workflow_conclusions(
                 # This is the usual workflow run ID we see on GitHub
                 workflow_run_id = workflow_run["databaseId"]
                 # While this is the metadata name and ID of the workflow itself
-                workflow_name = workflow_run["workflow"]["name"]
+                workflow_name = normalize_workflow_name(
+                    workflow_run["workflow"]["name"]
+                )
                 workflow_id = workflow_run["workflow"]["databaseId"]
 
                 workflow_conclusion = node["conclusion"]
@@ -731,6 +749,8 @@ def add_workflow_conclusions(
                         url=workflow_run["url"],
                         run_id=workflow_run_id,
                     )
+                elif workflows[workflow_id].run_id > workflow_run_id:
+                    continue
                 workflow_obj = workflows[workflow_id]
 
             while checkruns is not None:
@@ -1029,6 +1049,19 @@ def get_native_stack_prs(
             raise NativeStackError(PR_UPDATED_ERROR.format(num))
         rc.append((stacked, entry, lower))
     return rc
+
+
+def check_native_stack_mergeability(
+    repo: GitRepo, pr: GitHubPR, stack: NativeStack
+) -> None:
+    """Build, without pushing them or touching the worktree, the commits that merging
+    `pr` would land from its GitHub-native `stack`; raises NativeStackError when the
+    stack cannot land."""
+    native_prs = get_native_stack_prs(repo, pr, stack)
+    base = repo.rev_parse(f"refs/remotes/{repo.remote}/{pr.default_branch()}")
+    landing = [(entry, lower) for _, entry, lower in native_prs]
+    commits = [(p.get_author(), p.get_title()) for p, _, _ in native_prs]
+    build_native_stack_commits(repo, base, landing, commits)
 
 
 def get_prs_to_merge(
@@ -1457,7 +1490,7 @@ class GitHubPR:
     def _comment_from_node(node: Any) -> GitHubComment:
         editor = node["editor"]
         return GitHubComment(
-            body_text=node["bodyText"],
+            body_text=node.get("bodyText"),
             created_at=node.get("createdAt", ""),
             author_login=node["author"]["login"],
             author_url=node["author"].get("url", None),
@@ -1508,7 +1541,7 @@ class GitHubPR:
         # (This is generally done to trigger the merge right when a comment is left)
         # Check those review comments to see if one of those was the comment in question.
         for node in self.info["reviews"]["nodes"]:
-            # These review comments contain all the fields regular comments need
+            # Review nodes select no bodyText or author url, so both stay None
             comment = self._comment_from_node(node)
             if comment.database_id == database_id:
                 return comment
@@ -4120,14 +4153,16 @@ def main() -> None:
     native_stack: NativeStack | None = None
     if not pr.is_ghstack_pr() and pr.base_ref() != pr.default_branch():
         refusal = f"PR targets {pr.base_ref()} rather than {pr.default_branch()}, refusing merge request"
-        # merge_changes_locally, which --check-mergeability runs, cannot land stacks;
-        # forks need it, since only it pins the head to the merge comment
-        if not args.check_mergeability and not pr.is_cross_repo():
+        # Forks need merge_changes_locally, since only it pins the head to the merge
+        # comment, and it cannot land stacks
+        if not pr.is_cross_repo():
             try:
                 native_stack = get_native_stack(org, project, pr.pr_num)
             except Exception as e:
                 print(f"Failed to read the stack of PR #{pr.pr_num}: {e}")
                 traceback.print_exc()
+                if args.check_mergeability:
+                    raise
                 refusal = f"Could not read the stack of PR #{pr.pr_num}, refusing merge request: {e}"
         if native_stack is None or native_stack.base_ref != pr.default_branch():
             if native_stack is not None:
@@ -4135,18 +4170,26 @@ def main() -> None:
                     f"PR #{pr.pr_num} is in a stack based on {native_stack.base_ref} "
                     f"rather than {pr.default_branch()}, refusing merge request"
                 )
+            # A check run also covers PRs into other branches that never go through
+            # the merge bot, so it must not comment on them
+            if args.check_mergeability:
+                print(f"Not checking mergeability: {refusal}")
+                return
             post_pr_comment(
                 org,
                 project,
                 args.pr_num,
                 refusal,
-                status=None if args.check_mergeability else MERGE_FAILURE,
+                status=MERGE_FAILURE,
                 comment_id=args.comment_id,
                 dry_run=args.dry_run,
             )
             return
 
     if args.check_mergeability:
+        if native_stack is not None:
+            check_native_stack_mergeability(repo, pr, native_stack)
+            return
         if pr.is_ghstack_pr():
             get_ghstack_prs(repo, pr)  # raises error if out of sync
         pr.merge_changes_locally(

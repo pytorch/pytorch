@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import itertools
 import time
+import weakref
 from contextlib import nullcontext
 from functools import wraps
 from typing import Any, cast, Literal, TYPE_CHECKING
@@ -28,12 +29,12 @@ from torch._dynamo.utils import (
 )
 from torch._guards import detect_fake_mode
 from torch._inductor.codecache import resolve_pre_grad_pass_timing
-
-# Runtime annotation consumers still resolve BoxedBool from module globals.
-from torch._subclasses import FakeTensorMode
-from torch._subclasses.fake_tensor import maybe_get_fake_mode
+from torch._logging import trace_structured
+from torch._logging._internal import trace_log
+from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
 from torch.export._tree_utils import reorder_kwargs
 from torch.fx.experimental.proxy_tensor import make_fx
+from torchgen.utils import dataclass_repr
 
 from . import config
 from ._aot_autograd import autograd_cache
@@ -146,7 +147,6 @@ from ._aot_autograd.to_standalone_python import (  # noqa: F401
     load_from_python,
 )
 from ._aot_autograd.utils import (  # noqa: F401
-    _get_autocast_states,
     call_func_at_runtime_with_args,
     create_tree_flattened_fn,
     KNOWN_TYPES,
@@ -164,18 +164,26 @@ from .partitioners import default_partition
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from torch._inductor.compile_fx import CompilerConfigExtra
     from torch._inductor.output_code import OutputCode
     from torch._inductor.utils import InputType
     from torch._ops import OperatorBase, OpOverload
+    from torch._subclasses.fake_tensor import CppFakeTensorMode
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 zip = strict_zip
+
+# The Dynamo backend id of each callable aot_module_simplified returned, so
+# precompile can tell that callable from a wrapper a backend returned around it.
+_backend_id_of_returned: weakref.WeakKeyDictionary[Callable[..., Any], str] = (
+    weakref.WeakKeyDictionary()
+)
 
 # This global counter increments every time we compile a graph with
 # AOTAutograd.  You can use this to correlate runtime error messages
@@ -477,13 +485,29 @@ AOT_COUNTER = itertools.count()
 aot_autograd_decompositions: dict[OpOverload, Callable[..., Any]] = {}
 
 
+def _log_export_error_fw_metadata(
+    artifact_name: str, fw_metadata: ViewAndMutationMeta
+) -> str:
+    # The aot_export validation errors fire before the regular structured
+    # metadata artifacts are logged, so emit it here instead of in the message.
+    trace_structured(
+        "artifact",
+        metadata_fn=lambda: {"name": artifact_name, "encoding": "string"},
+        payload_fn=lambda: dataclass_repr(fw_metadata),
+        expect_trace_id=False,
+    )
+    if trace_log.handlers:
+        return f"The full fw_metadata is logged to the structured trace as `{artifact_name}`; attach the tlparse output to your issue."
+    return f'To collect the full fw_metadata, rerun with TORCH_TRACE="/tmp/tracedir" and attach the tlparse output (artifact `{artifact_name}`) to your issue.'
+
+
 def create_aot_state(
     stack: contextlib.ExitStack,
     flat_fn: Callable[_P, _R],
     fake_flat_args: FakifiedFlatArgs,
     flat_args_descs: list[AOTInput],
     aot_config: AOTConfig,
-    fake_mode: FakeTensorMode,
+    fake_mode: FakeTensorMode | CppFakeTensorMode,
     shape_env: ShapeEnv | None,
 ) -> AOTState:
     """
@@ -514,10 +538,15 @@ def create_aot_state(
     # TODO: Chillee argues that dynamo itself should pass in fake tensors to
     # the list of arguments when compiling; at the moment we do not do this
 
-    decompositions = aot_config.decompositions or {}
-    decompositions = {
-        **aot_autograd_decompositions,
-        **decompositions,
+    decompositions: dict[Any, Any] = {
+        **cast(
+            "Mapping[OperatorBase, Callable[..., Any]]",
+            aot_autograd_decompositions,
+        ),
+        **cast(
+            "Mapping[OperatorBase, Callable[..., Any]]",
+            aot_config.decompositions or {},
+        ),
     }
 
     if config.functionalize_rng_ops:
@@ -529,7 +558,7 @@ def create_aot_state(
 
     aot_config = dataclasses.replace(
         aot_config,
-        decompositions=cast("dict[OpOverload, Callable[..., Any]]", decompositions),
+        decompositions=cast("dict[OperatorBase, Callable[..., Any]]", decompositions),
     )
 
     # Check flat_args to see if they're already fake.  If so, use that fake
@@ -656,35 +685,41 @@ issue""")
         # aot_export: ban input metadata mutations for now to keep shared code paths simpler.
         # Keeping .resize_() in the graph will require some work
         # Allowing it but keeping the graph functional will require some calling convention changes.
-        if len([x for x in fw_metadata.input_info if x.mutates_metadata]) != 0:
+        metadata_mutated = [
+            i for i, x in enumerate(fw_metadata.input_info) if x.mutates_metadata
+        ]
+        if metadata_mutated:
+            hint = _log_export_error_fw_metadata(
+                "aot_export_metadata_mutation_fw_metadata", fw_metadata
+            )
             raise RuntimeError(
                 f"""\
 Found an input that received a metadata mutation, through e.g. a call to `.resize_()` or `.transpose_()`.
 This is currently banned in the aot_export workflow. If you need this functionality, please file a github issue.
 
-fw_metadata={str(fw_metadata)}"""
+Inputs that received a metadata mutation (by flat input index): {metadata_mutated}
+{hint}"""
             )
         # In export, banning data mutations on inputs that require grad for now.
         # This should be rare, and is tricky to get right. When we trace the backward,
         # we currently trace with autograd.grad instead of .backward(), which makes it difficult
         # to ensure that we run autograd all the way through the input **before** it saw the mutation.
-        if (
-            len(
-                [
-                    x
-                    for x in fw_metadata.input_info
-                    if x.requires_grad and x.mutates_data
-                ]
+        grad_mutated = [
+            i
+            for i, x in enumerate(fw_metadata.input_info)
+            if x.requires_grad and x.mutates_data
+        ]
+        if grad_mutated and aot_config.export_trace_joint:
+            hint = _log_export_error_fw_metadata(
+                "aot_export_requires_grad_mutation_fw_metadata", fw_metadata
             )
-            != 0
-            and aot_config.export_trace_joint
-        ):
             raise RuntimeError(
                 f"""\
 Found a graph input that requires gradients, and received a mutation.
 This is currently banned in the aot_export workflow. If you need this functionality, please file a github issue.
 
-fw_metadata={str(fw_metadata)}"""
+Inputs that require gradients and received a mutation (by flat input index): {grad_mutated}
+{hint}"""
             )
         if req_subclass_dispatch:
             raise RuntimeError(
@@ -719,7 +754,7 @@ def aot_function(
     fw_compiler: AOTDispatchCompiler,
     bw_compiler: AOTDispatchCompiler | None = None,
     partition_fn: Callable[..., Any] = default_partition,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     num_params_buffers: int = 0,
     keep_inference_input_mutations: bool = False,
     inference_compiler: AOTDispatchCompiler | None = None,
@@ -949,7 +984,7 @@ def autograd_cache_key(
 def prepare_aot_config(
     mod: nn.Module,
     args: Iterable[Any],
-    decompositions: dict[OpOverload, Callable[..., Any]] | None,
+    decompositions: _DecompositionTable | None,
     keep_inference_input_mutations: bool,
     ignore_shape_env: bool,
     *,
@@ -1049,7 +1084,7 @@ def prepare_aot_module_simplified(
     mod: nn.Module,
     args: Iterable[Any],
     kwargs: dict[str, Any] | None,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None,
+    decompositions: _DecompositionTable | None,
     keep_inference_input_mutations: bool,
     ignore_shape_env: bool,
     flatten: bool,
@@ -1066,7 +1101,7 @@ def prepare_aot_module_simplified(
     FakifiedFlatArgs,
     list[Any],
     AOTConfig,
-    FakeTensorMode,
+    FakeTensorMode | CppFakeTensorMode,
     ShapeEnv | None,
     pytree.TreeSpec | None,
     PytreeThunk | None,
@@ -1150,7 +1185,7 @@ def aot_module_simplified(
     fw_compiler: AOTDispatchCompiler,
     bw_compiler: AOTDispatchCompiler | None = None,
     partition_fn: Callable[..., Any] = default_partition,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     keep_inference_input_mutations: bool = False,
     inference_compiler: AOTDispatchCompiler | None = None,
     # TODO: This doesn't seem to be used in any nontrivial way, check if it's
@@ -1304,6 +1339,8 @@ def aot_module_simplified(
             return None
 
     forward.serialize = grab_serialize_fn(forward)  # type: ignore[attr-defined]
+    if aot_config.precompile_backend_id is not None:
+        _backend_id_of_returned[forward] = aot_config.precompile_backend_id
     return forward
 
 
@@ -1324,7 +1361,7 @@ def aot_export_joint_with_descriptors(
     args: tuple[Any, ...],
     kwargs: dict[str, Any] | None = None,
     *,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     keep_inference_input_mutations: bool = False,
     ignore_shape_env: bool = False,
     disable_functionalization: bool = False,
@@ -1550,8 +1587,8 @@ def aot_compile_joint_with_descriptors(
 
 @contextlib.contextmanager
 def _aot_export_decomposition_context(
-    decompositions: dict[OpOverload, Callable[..., Any]] | None,
-) -> Iterator[dict[OpOverload, Callable[..., Any]] | None]:
+    decompositions: _DecompositionTable | None,
+) -> Iterator[_DecompositionTable | None]:
     if decompositions is None:
         yield decompositions
         return
@@ -1571,14 +1608,14 @@ def _aot_export_decomposition_context(
         decomp_table
     )
     with _override_composite_implicit_decomp(cia_to_decomp):
-        yield cast("dict[OpOverload, Callable[..., Any]]", python_decomp_table)
+        yield python_decomp_table
 
 
 def aot_export_module(
     mod: nn.Module,
     args: Iterable[Any],
     *,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     # If true, we'll return a joint forward-backward graph,
     # As well as metadata on the loss + gradients in the backward.
     trace_joint: bool,
@@ -1801,7 +1838,7 @@ def aot_export_joint_simple(
     # it will assume that params/buffers are static.
     # With the new inferred dynamic shapes API, maybe this doesn't matter?
     num_params_buffers: int = 0,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
 ) -> Callable[..., Any]:
     """
     A simplified version of export. Used by higher order operators.
@@ -1913,7 +1950,7 @@ def _aot_export_function(
     args: tuple[Any, ...],
     *,
     num_params_buffers: int = 0,
-    decompositions: dict[OpOverload, Callable[..., Any]] | None = None,
+    decompositions: _DecompositionTable | None = None,
     # If we're exporting a joint graph and we don't want any tangent inputs in the graph
     # (because we are backpropping through a scalar 1 loss),
     # we need to explicitly specify not to include tangents in the graph.

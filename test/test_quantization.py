@@ -32,11 +32,21 @@ except ImportError as e:
     log.warning(e)
 # 2. Quantized Functional/Workflow Ops
 from quantization.core.test_quantized_functional import TestQuantizedFunctionalOps  # noqa: F401
+from quantization.core import test_workflow_ops
 from quantization.core.test_workflow_ops import TestFakeQuantizeOps  # noqa: F401
-from quantization.core.test_workflow_ops import TestFusedObsFakeQuant  # noqa: F401
 # 3. Quantized Tensor
 from quantization.core.test_quantized_tensor import TestQuantizedTensor  # noqa: F401
+from quantization.core import test_quantized_tensor
+
+globals().update(
+    {
+        name: value
+        for name, value in vars(test_quantized_tensor).items()
+        if name.startswith("TestQuantizedTensorDevice")
+    }
+)
 # 4. Modules
+from quantization.core import test_workflow_module
 from quantization.core.test_workflow_module import TestFakeQuantize  # noqa: F401
 from quantization.core.test_workflow_module import TestObserver  # noqa: F401
 from quantization.core.test_quantized_module import TestStaticQuantizedModule  # noqa: F401
@@ -98,6 +108,18 @@ try:
     from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsModels  # noqa: F401
 except ImportError as e:
     log.warning(e)
+try:
+    from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsAcceleratorCUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsAcceleratorMPS  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.fx.test_numeric_suite_fx import TestFXNumericSuiteCoreAPIsAcceleratorXPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
 
 # Test the model report module
 try:
@@ -153,6 +175,25 @@ try:
     from quantization.core.experimental.test_floatx import TestFloat8DtypeCPUOnlyCPU  # noqa: F401
 except ImportError as e:
     log.warning(e)
+
+# Collect workflow test variants for every instantiated device type.
+globals().update(
+    {
+        name: cls
+        for name, cls in vars(test_workflow_module).items()
+        if name.startswith((
+            "TestObserverAccelerator",
+            "TestFakeQuantizeAccelerator",
+        ))
+    }
+)
+globals().update(
+    {
+        name: cls
+        for name, cls in vars(test_workflow_ops).items()
+        if name.startswith(("TestFusedObsFakeQuant", "TestFakeQuantizeOpsLearnablePerTensor"))
+    }
+)
 
 if __name__ == '__main__':
     run_tests()

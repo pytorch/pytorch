@@ -21,13 +21,11 @@ import types
 import typing
 import unittest
 import warnings
-import weakref
 from abc import ABC
 from collections import defaultdict, namedtuple
 from collections.abc import Iterator
 from copy import deepcopy
 from enum import Enum, IntEnum
-from functools import wraps
 from typing import Any, Literal, TypedDict
 from unittest import mock
 
@@ -59,7 +57,6 @@ from torch._inductor.utils import fresh_cache
 from torch.nn import functional as F
 from torch.nn.attention.flex_attention import (
     AuxRequest,
-    BlockMask,
     create_block_mask,
     flex_attention,
 )
@@ -99,28 +96,10 @@ lib.impl("foo", torch.sin, "CPU")
 
 _GLOBAL_CPU_TENSOR = torch.randn(3)
 
-HAS_MSGSPEC = importlib.util.find_spec("msgspec")
-if HAS_MSGSPEC:
-    import msgspec
-
 
 HAS_OMEGACONF = importlib.util.find_spec("omegaconf")
 if HAS_OMEGACONF:
     from omegaconf import OmegaConf
-
-
-def exists(val):
-    return val is not None
-
-
-def maybe(fn):
-    @wraps(fn)
-    def inner(x, *args, **kwargs):
-        if not exists(x):
-            return x
-        return fn(x, *args, **kwargs)
-
-    return inner
 
 
 def is_fx_tracing_test() -> bool:
@@ -139,75 +118,8 @@ def has_detectron2():
         return False
 
 
-def _do_paste_mask(masks, boxes, img_h: int, img_w: int, skip_empty: bool = True):
-    # from detectron2 mask_ops.py
-
-    device = masks.device
-
-    if skip_empty and not torch.jit.is_scripting():
-        x0_int, y0_int = torch.clamp(boxes.min(dim=0).values.floor()[:2] - 1, min=0).to(
-            dtype=torch.int32
-        )
-        x1_int = torch.clamp(boxes[:, 2].max().ceil() + 1, max=img_w).to(
-            dtype=torch.int32
-        )
-        y1_int = torch.clamp(boxes[:, 3].max().ceil() + 1, max=img_h).to(
-            dtype=torch.int32
-        )
-    else:
-        x0_int, y0_int = 0, 0
-        x1_int, y1_int = img_w, img_h
-    x0, y0, x1, y1 = torch.split(boxes, 1, dim=1)  # each is Nx1
-
-    N = masks.shape[0]
-
-    img_y = torch.arange(y0_int, y1_int, device=device, dtype=torch.float32) + 0.5
-    img_x = torch.arange(x0_int, x1_int, device=device, dtype=torch.float32) + 0.5
-    img_y = (img_y - y0) / (y1 - y0) * 2 - 1
-    img_x = (img_x - x0) / (x1 - x0) * 2 - 1
-    # img_x, img_y have shapes (N, w), (N, h)
-
-    gx = img_x[:, None, :].expand(N, img_y.size(1), img_x.size(1))
-    gy = img_y[:, :, None].expand(N, img_y.size(1), img_x.size(1))
-    grid = torch.stack([gx, gy], dim=3)
-
-    if not torch.jit.is_scripting():
-        if not masks.dtype.is_floating_point:
-            masks = masks.float()
-    img_masks = F.grid_sample(masks, grid.to(masks.dtype), align_corners=False)
-
-    if skip_empty and not torch.jit.is_scripting():
-        return img_masks[:, 0], (slice(y0_int, y1_int), slice(x0_int, x1_int))
-    else:
-        return img_masks[:, 0], ()
-
-
 def global_fn(x):
     return torch.sin(x)
-
-
-def cat(tensors, dim=0):
-    # from detectron2 wrappers.py
-    if not isinstance(tensors, (list, tuple)):
-        raise AssertionError(f"Expected list or tuple, got {type(tensors)}")
-    if len(tensors) == 1:
-        return tensors[0]
-    return torch.cat(tensors, dim)
-
-
-def shapes_to_tensor(x, device=None):
-    # from detectron2 wrappers.py
-    if torch.jit.is_scripting():
-        return torch.as_tensor(x, device=device)
-    if torch.jit.is_tracing():
-        if not all(isinstance(t, torch.Tensor) for t in x):
-            raise AssertionError("Shape should be tensor during tracing!")
-        # as_tensor should not be used in tracing because it records a constant
-        ret = torch.stack(x)
-        if ret.device != device:  # avoid recording a hard-coded device if not necessary
-            ret = ret.to(device=device)
-        return ret
-    return torch.as_tensor(x, device=device)
 
 
 fw_graph = [None]
@@ -234,183 +146,6 @@ def aot_graph_capture_backend(gm, args):
         partition_fn=min_cut_rematerialization_partition,
         keep_inference_input_mutations=True,
     )
-
-
-class Boxes:
-    # from detectron2 poolers.py
-    def __init__(self, tensor: torch.Tensor):
-        """
-        Args:
-            tensor (Tensor[float]): a Nx4 matrix.  Each row is (x1, y1, x2, y2).
-        """
-        device = (
-            tensor.device if isinstance(tensor, torch.Tensor) else torch.device("cpu")
-        )
-        tensor = torch.as_tensor(tensor, dtype=torch.float32, device=device)
-        if tensor.numel() == 0:
-            # Use reshape, so we don't end up creating a new tensor that does not depend on
-            # the inputs (and consequently confuses jit)
-            tensor = tensor.reshape((-1, 4)).to(dtype=torch.float32, device=device)
-        if not (tensor.dim() == 2 and tensor.size(-1) == 4):
-            raise AssertionError(
-                f"Expected 2D tensor with last dim 4, got {tensor.size()}"
-            )
-        self.tensor = tensor
-
-    def __len__(self) -> int:
-        return self.tensor.shape[0]
-
-    @property
-    def device(self):
-        return self.tensor.device
-
-
-def convert_boxes_to_pooler_format(box_lists):
-    # from detectron2 structures.py
-    boxes = torch.cat([x.tensor for x in box_lists], dim=0)
-    # __len__ returns Tensor in tracing.
-    sizes = shapes_to_tensor([x.__len__() for x in box_lists], device=boxes.device)
-    indices = torch.repeat_interleave(
-        torch.arange(len(box_lists), dtype=boxes.dtype, device=boxes.device), sizes
-    )
-    return cat([indices[:, None], boxes], dim=1)
-
-
-ReformerBackwardOutput = namedtuple(
-    "ReformerBackwardOutput",
-    ["attn_output", "hidden_states", "grad_attn_output", "grad_hidden_states"],
-)
-ReformerEncoderOutput = namedtuple(
-    "ReformerEncoderOutput",
-    ["hidden_states", "all_hidden_states", "all_attentions", "past_buckets_states"],
-)
-
-
-class _ReversibleFunction(torch.autograd.Function):
-    # taken from modeling_reformer.py in huggingface
-    @staticmethod
-    def forward(
-        ctx,
-        hidden_states,
-        layers,
-        attention_mask,
-        head_mask,
-        num_hashes,
-        all_hidden_states,
-        all_attentions,
-        past_buckets_states,
-        use_cache,
-        orig_sequence_length,
-        output_hidden_states,
-        output_attentions,
-    ):
-        all_buckets = ()
-
-        # split duplicated tensor
-        hidden_states, attn_output = torch.chunk(hidden_states, 2, dim=-1)
-
-        for layer in layers:
-            if output_hidden_states is True:
-                all_hidden_states.append(hidden_states)
-
-            attn_output = layer(attn_output)
-            all_buckets = all_buckets + (attn_output,)
-
-        # Add last layer
-        if output_hidden_states is True:
-            all_hidden_states.append(hidden_states)
-
-        # attach params to ctx for backward
-        ctx.save_for_backward(attn_output.detach(), hidden_states.detach())
-        ctx.layers = layers
-        ctx.all_buckets = all_buckets
-        ctx.head_mask = head_mask
-        ctx.attention_mask = attention_mask
-
-        # Concatenate 2 RevNet outputs
-        return torch.cat([attn_output, hidden_states], dim=-1)
-
-    @staticmethod
-    def backward(ctx, grad_hidden_states):
-        grad_attn_output, grad_hidden_states = torch.chunk(
-            grad_hidden_states, 2, dim=-1
-        )
-
-        # free memory
-        del grad_attn_output
-
-        # num of return vars has to match num of forward() args
-        # return gradient for hidden_states arg and None for other args
-        return (
-            grad_hidden_states,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-
-
-class ReformerEncoder(torch.nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.dropout = 0.5
-        self.layer_norm = torch.nn.LayerNorm(512, eps=1.0e-12)
-        self.layers = [torch.nn.Linear(256, 256)]
-
-    def forward(
-        self,
-        hidden_states,
-        attention_mask=None,
-        head_mask=[None] * 6,
-        num_hashes=None,
-        use_cache=False,
-        orig_sequence_length=64,
-        output_hidden_states=False,
-        output_attentions=False,
-    ):
-        # hidden_states and attention lists to be filled if wished
-        all_hidden_states = []
-        all_attentions = []
-        past_buckets_states = [((None), (None)) for i in range(len(self.layers))]
-
-        # concat same tensor for reversible ResNet
-        hidden_states = torch.cat([hidden_states, hidden_states], dim=-1)
-        hidden_states = _ReversibleFunction.apply(
-            hidden_states,
-            self.layers,
-            attention_mask,
-            head_mask,
-            num_hashes,
-            all_hidden_states,
-            all_attentions,
-            past_buckets_states,
-            use_cache,
-            orig_sequence_length,
-            output_hidden_states,
-            output_attentions,
-        )
-
-        # Apply layer norm to concatenated hidden states
-        hidden_states = self.layer_norm(hidden_states)
-
-        # Apply dropout
-        hidden_states = torch.nn.functional.dropout(
-            hidden_states, p=self.dropout, training=self.training
-        )
-
-        return ReformerEncoderOutput(
-            hidden_states=hidden_states,
-            all_hidden_states=all_hidden_states,
-            all_attentions=all_attentions,
-            past_buckets_states=past_buckets_states,
-        )
 
 
 class ListConfig:
@@ -463,405 +198,6 @@ class ListConfig:
         ]
 
 
-def longformer_chunk(hidden_states, window_overlap=256):
-    """convert into overlapping chunks. Chunk size = 2w, overlap size = w"""
-
-    # non-overlapping chunks of size = 2w
-    hidden_states = hidden_states.view(
-        hidden_states.size(0),
-        hidden_states.size(1) // (window_overlap * 2),
-        window_overlap * 2,
-        hidden_states.size(2),
-    )
-
-    # use `as_strided` to make the chunks overlap with an overlap size = window_overlap
-    chunk_size = list(hidden_states.size())
-    chunk_size[1] = chunk_size[1] * 2 - 1
-
-    chunk_stride = list(hidden_states.stride())
-    chunk_stride[1] = chunk_stride[1] // 2
-    return hidden_states.as_strided(size=chunk_size, stride=chunk_stride)
-
-
-class PartialT5(torch.nn.Module):
-    # Highly simplified T5Attention prefix
-    def __init__(self) -> None:
-        super().__init__()
-        self.q = torch.nn.Linear(512, 512)
-        self.k = torch.nn.Linear(512, 512)
-        self.v = torch.nn.Linear(512, 512)
-
-    def forward(
-        self,
-        hidden_states,
-        key_value_states=None,
-        past_key_value=None,
-        query_length=None,
-    ):
-        batch_size, seq_length = hidden_states.shape[:2]
-
-        real_seq_length = seq_length
-
-        if past_key_value is not None:
-            if len(past_key_value) != 2:
-                raise AssertionError(
-                    f"past_key_value should have 2 past states: keys and values. Got {len(past_key_value)} past states"
-                )
-            real_seq_length += (
-                past_key_value[0].shape[2] if query_length is None else query_length
-            )
-
-        def shape(states):
-            """projection"""
-            return states.view(batch_size, -1, 8, 64).transpose(1, 2)
-
-        def project(hidden_states, proj_layer, key_value_states, past_key_value):
-            """projects hidden states correctly to key/query states"""
-            if key_value_states is None:
-                # self-attn
-                # (batch_size, n_heads, seq_length, dim_per_head)
-                hidden_states = shape(proj_layer(hidden_states))
-            elif past_key_value is None:
-                # cross-attn
-                # (batch_size, n_heads, seq_length, dim_per_head)
-                hidden_states = shape(proj_layer(key_value_states))
-
-            if past_key_value is not None:
-                if key_value_states is None:
-                    # self-attn
-                    # (batch_size, n_heads, key_length, dim_per_head)
-                    hidden_states = torch.cat([past_key_value, hidden_states], dim=2)
-                else:
-                    # cross-attn
-                    hidden_states = past_key_value
-            return hidden_states
-
-        # get query states
-        query_states = shape(
-            self.q(hidden_states)
-        )  # (batch_size, n_heads, seq_length, dim_per_head)
-
-        # get key/value states
-        key_states = project(
-            hidden_states,
-            self.k,
-            key_value_states,
-            past_key_value[0] if past_key_value is not None else None,
-        )
-        value_states = project(
-            hidden_states,
-            self.v,
-            key_value_states,
-            past_key_value[1] if past_key_value is not None else None,
-        )
-
-        # compute scores
-        scores = torch.matmul(query_states, key_states.transpose(3, 2))
-
-        # (truncated here )
-        return scores, value_states
-
-
-class ChunkReformerFeedForward(torch.nn.Module):
-    # simplified from HF modeling_reformer.py
-    def __init__(self) -> None:
-        super().__init__()
-        self.layer_norm = torch.nn.LayerNorm(256, eps=1e-12)
-        self.dense = torch.nn.Linear(256, 256)
-        self.output = torch.nn.Linear(256, 256)
-
-    def forward(self, attention_output):
-        return apply_chunking_to_forward(
-            self.forward_chunk,
-            attention_output + 1,
-        )
-
-    def forward_chunk(self, hidden_states):
-        hidden_states = self.layer_norm(hidden_states)
-        hidden_states = self.dense(hidden_states)
-        return self.output(hidden_states)
-
-
-def apply_chunking_to_forward(forward_fn, *input_tensors):
-    # simplified from HF model_utils.py
-    if len(input_tensors) == 0:
-        raise AssertionError("Expected at least one input tensor")
-    tensor_shape = input_tensors[0].shape[1]
-    if not all(input_tensor.shape[1] == tensor_shape for input_tensor in input_tensors):
-        raise AssertionError("All input tensors must have the same shape[1]")
-    num_args_in_forward_chunk_fn = len(inspect.signature(forward_fn).parameters)
-    if num_args_in_forward_chunk_fn != len(input_tensors):
-        raise ValueError
-
-    return forward_fn(*input_tensors)
-
-
-def _validate_model_kwargs(fn, model_kwargs):
-    # simplified from transformers.generation.utils._validate_model_kwargs
-    unused_model_args = []
-    model_args = set(inspect.signature(fn).parameters)
-    for key, value in model_kwargs.items():
-        if value is not None and key not in model_args:
-            unused_model_args.append(key)
-    if unused_model_args:
-        raise ValueError(
-            f"The following `model_kwargs` are not used by the model: {unused_model_args} (note: typos in the"
-            " generate arguments will also show up in this list)"
-        )
-
-
-class FakeMamlInner(torch.nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.linear = torch.nn.Linear(784, 5)
-
-    def forward(self, x, ignored=None, bn_training=False):
-        return self.linear(x.view(x.shape[0], -1))
-
-
-class PartialMaml(torch.nn.Module):
-    # Highly simplified version of maml.meta.Meta.finetuning
-    def __init__(self) -> None:
-        super().__init__()
-        self.net = FakeMamlInner()
-        self.update_step_test = 10
-        self.update_lr = 0.4
-
-    def forward(self, x_spt, y_spt, x_qry, y_qry):
-        querysz = x_qry.size(0)
-
-        corrects = [0 for _ in range(self.update_step_test + 1)]
-
-        # in order to not ruin the state of running_mean/variance and bn_weight/bias
-        # we finetuning on the copied model instead of self.net
-        net = deepcopy(self.net)
-
-        # 1. run the i-th task and compute loss for k=0
-        logits = net(x_spt)
-        loss = F.cross_entropy(logits, y_spt)
-        grad = torch.autograd.grad(loss, net.parameters())
-        fast_weights = [
-            p[1] - self.update_lr * p[0] for p in zip(grad, net.parameters())
-        ]
-
-        # this is the loss and accuracy before first update
-        with torch.no_grad():
-            # [setsz, nway]
-            logits_q = net(x_qry, net.parameters(), bn_training=True)
-            # [setsz]
-            pred_q = F.softmax(logits_q, dim=1).argmax(dim=1)
-            # scalar
-            correct = torch.eq(pred_q, y_qry).sum().item()
-            corrects[0] = corrects[0] + correct
-
-        # this is the loss and accuracy after the first update
-        with torch.no_grad():
-            # [setsz, nway]
-            logits_q = net(x_qry, fast_weights, bn_training=True)
-            # [setsz]
-            pred_q = F.softmax(logits_q, dim=1).argmax(dim=1)
-            # scalar
-            correct = torch.eq(pred_q, y_qry).sum().item()
-            corrects[1] = corrects[1] + correct
-
-        del net
-
-        accs = torch.tensor(corrects) / querysz
-
-        return accs
-
-
-def softmax_backward_data(parent, grad_output, output, dim, self):
-    from torch import _softmax_backward_data
-
-    return _softmax_backward_data(grad_output, output, parent.dim, self.dtype)
-
-
-class XSoftmax(torch.autograd.Function):
-    # transformers.models.deberta.modeling_deberta.XSoftmax
-    @staticmethod
-    def forward(self, input, mask, dim):
-        self.dim = dim
-        rmask = ~(mask.to(torch.bool))
-        output = input.masked_fill(rmask, torch.tensor(torch.finfo(input.dtype).min))
-        output = torch.softmax(output, self.dim)
-        output.masked_fill_(rmask, 0)
-        self.save_for_backward(output, rmask)
-        return output
-
-    @staticmethod
-    def backward(self, grad_output):
-        output, _ = self.saved_tensors
-        inputGrad = softmax_backward_data(self, grad_output, output, self.dim, output)
-        return inputGrad, None, None
-
-
-class ModelOutput(collections.OrderedDict):
-    """based on file_utils.py in HuggingFace"""
-
-    def __getitem__(self, k):
-        if isinstance(k, str):
-            inner_dict = dict(self.items())
-            return inner_dict[k]
-        else:
-            return self.to_tuple()[k]
-
-    def __setattr__(self, name, value):
-        if name in self.keys() and value is not None:
-            # Don't call self.__setitem__ to avoid recursion errors
-            super().__setitem__(name, value)
-        super().__setattr__(name, value)
-
-    def __setitem__(self, key, value):
-        # Will raise a KeyException if needed
-        super().__setitem__(key, value)
-        # Don't call self.__setattr__ to avoid recursion errors
-        super().__setattr__(key, value)
-
-    def to_tuple(self):
-        return tuple(self[k] for k in self.keys())
-
-
-def create_rand_mask_from_inputs(
-    from_blocked_mask,
-    to_blocked_mask,
-    rand_attn,
-    num_attention_heads,
-    num_rand_blocks,
-    batch_size,
-    from_seq_length,
-    from_block_size,
-):
-    """taken from HF modeling_big_bird.py"""
-    num_windows = from_seq_length // from_block_size - 2
-    rand_mask = torch.stack(
-        [p1[i1.flatten()] for p1, i1 in zip(to_blocked_mask, rand_attn)]
-    )
-    rand_mask = rand_mask.view(
-        batch_size, num_attention_heads, num_windows, num_rand_blocks * from_block_size
-    )
-    rand_mask = torch.einsum("blq,bhlk->bhlqk", from_blocked_mask[:, 1:-1], rand_mask)
-    return rand_mask
-
-
-class SequentialAppendList(torch.nn.Sequential):
-    """from timm/models/vovnet.py"""
-
-    def forward(self, x: torch.Tensor, concat_list: list[torch.Tensor]) -> torch.Tensor:
-        for i, module in enumerate(self):
-            if i == 0:
-                concat_list.append(module(x))
-            else:
-                concat_list.append(module(concat_list[-1]))
-        x = torch.cat(concat_list, dim=1)
-        return x, concat_list
-
-
-class BatchNormAct2d(torch.nn.BatchNorm2d):
-    """Taken from timm"""
-
-    def __init__(
-        self,
-        num_features,
-        eps=1e-5,
-        momentum=0.1,
-        affine=True,
-        track_running_stats=True,
-        act_layer=torch.nn.ReLU,
-        inplace=True,
-    ):
-        super().__init__(
-            num_features,
-            eps=eps,
-            momentum=momentum,
-            affine=affine,
-            track_running_stats=track_running_stats,
-        )
-        self.act = act_layer(inplace=inplace)
-
-    @torch.jit.ignore
-    def _forward_python(self, x):
-        return super().forward(x)
-
-    def forward(self, x):
-        if torch.jit.is_scripting():
-            x = self._forward_jit(x)
-        else:
-            x = self._forward_python(x)
-        x = self.act(x)
-        return x
-
-
-def get_parameter_dtype(parameter):
-    """from huggingface model_utils.py"""
-    try:
-        return next(parameter.parameters()).dtype
-    except StopIteration:
-        # For nn.DataParallel compatibility in PyTorch 1.5
-
-        def find_tensor_attributes(module):
-            tuples = [(k, v) for k, v in module.__dict__.items() if torch.is_tensor(v)]
-            return tuples
-
-        gen = parameter._named_members(get_members_fn=find_tensor_attributes)
-        first_tuple = next(gen)
-        return first_tuple[1].dtype
-
-
-class DummyConfig:
-    attn_layers = ["local", "lsh", "local", "lsh", "local", "lsh"]
-    lsh_attn_chunk_length = 64
-    local_attn_chunk_length = 64
-
-
-def _get_min_chunk_len(config):
-    """from hf_Reformer"""
-    attn_types = config.attn_layers
-    attn_types_set = set(attn_types)
-    if len(attn_types_set) == 1 and attn_types[0] == "lsh":
-        return config.lsh_attn_chunk_length
-    elif len(attn_types_set) == 1 and attn_types[0] == "local":
-        return config.local_attn_chunk_length
-    elif len(attn_types_set) == 2 and attn_types_set == {"lsh", "local"}:
-        return min(config.lsh_attn_chunk_length, config.local_attn_chunk_length)
-    else:
-        raise NotImplementedError(
-            f"Only attn layer types 'lsh' and 'local' exist, but `config.attn_layers`: {config.attn_layers}. Select "
-            "attn layer types from ['lsh', 'local'] only."
-        )
-
-
-def _stable_argsort(vector, dim):
-    """from hf_Reformer"""
-    # this function scales the vector so that torch.argsort is stable.
-    # torch.argsort is not stable on its own
-    scale_offset = torch.arange(vector.shape[dim], device=vector.device).view(1, 1, -1)
-    scale_offset = scale_offset.expand(vector.shape)
-    scaled_vector = vector.shape[dim] * vector + (scale_offset % vector.shape[dim])
-    return torch.argsort(scaled_vector, dim=dim)
-
-
-def _get_sorted_bucket_idx_and_undo_sorted_bucket_idx(buckets):
-    """from hf_Reformer"""
-    # no gradients are needed
-    with torch.no_grad():
-        # hash-based sort
-        sorted_bucket_idx = _stable_argsort(buckets, dim=-1)
-
-        # create simple indices to scatter to, to have undo sort
-        indices = (
-            torch.arange(sorted_bucket_idx.shape[-1], device=buckets.device)
-            .view(1, 1, -1)
-            .expand(sorted_bucket_idx.shape)
-        )
-
-        # get undo sort
-        undo_sorted_bucket_idx = sorted_bucket_idx.new(*sorted_bucket_idx.size())
-        undo_sorted_bucket_idx.scatter_(-1, sorted_bucket_idx, indices)
-
-    return sorted_bucket_idx, undo_sorted_bucket_idx
-
-
 class CustomList1(list):
     def __call__(self, x):
         for processor in self:
@@ -897,61 +233,6 @@ def _merge_criteria_processor_list(default_list, custom_list):
     return default_list
 
 
-class FeedForwardLayer(nn.Module):
-    def __init__(self, d_model, dim_feedforward, activation, dropout) -> None:
-        super().__init__()
-        self.linear1 = nn.Linear(d_model, dim_feedforward)
-        self.activation = activation
-        self.dropout1 = nn.Dropout(dropout)
-        self.linear2 = nn.Linear(dim_feedforward, d_model)
-        self.dropout2 = nn.Dropout(dropout)
-
-    def forward(self, x):
-        return self.dropout2(
-            self.linear2(self.dropout1(self.activation(self.linear1(x))))
-        )
-
-
-class TransformerEncoderLayer(nn.Module):
-    def __init__(
-        self,
-        d_model,
-        nhead,
-        dim_feedforward=2048,
-        dropout=0.1,
-        activation=nn.ReLU(),
-        layer_norm_eps=1e-5,
-    ):
-        super().__init__()
-        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
-        self.norm1 = nn.LayerNorm(d_model, eps=layer_norm_eps)
-        self.norm2 = nn.LayerNorm(d_model, eps=layer_norm_eps)
-        self.dropout = nn.Dropout(dropout)
-        self.ff_block = FeedForwardLayer(d_model, dim_feedforward, activation, dropout)
-
-    def forward(self, src, src_mask=None, src_key_padding_mask=None):
-        x = src
-        x = self.norm1(x + self._sa_block(x, src_mask, src_key_padding_mask))
-        x = self.norm2(x + self._ff_block(x))
-        return x
-
-    # self-attention block
-    def _sa_block(self, x, attn_mask, key_padding_mask):
-        x = self.self_attn(
-            x,
-            x,
-            x,
-            attn_mask=attn_mask,
-            key_padding_mask=key_padding_mask,
-            need_weights=False,
-        )[0]
-        return self.dropout(x)
-
-    # feed forward block
-    def _ff_block(self, x):
-        return self.ff_block(x)
-
-
 class MockModule(torch.nn.Module):
     def inner_fn(self, left, right):
         return tuple(left) == tuple(right)
@@ -962,16 +243,6 @@ class MockModule(torch.nn.Module):
 
         torch.add(tensor, tensor)
         return self.inner_fn(tensor.shape, (1, 2, 3))
-
-
-class IncByOne:
-    def __init__(self, x):
-        self.x = x + 1
-
-
-class IncByTwo:
-    def __init__(self, x):
-        self.x = x + 2
 
 
 class LRUCacheWarningTests(LoggingTestCase):
@@ -1077,201 +348,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             ),
             fw_graph.code,
         )
-
-    def test_swap_tensors_subclass_not_blocked_by_metaconverter_refcycle(self):
-        """Checks that MetaConverter doesn't create refcycles of itself that blocks swap_tensor on subclass tensors"""
-        was_gc_enabled = gc.isenabled()
-        gc.disable()
-        try:
-            from torch._subclasses.meta_utils import MetaConverter
-            from torch.utils.weak import WeakIdRef
-
-            w_a = torch.randn(4, 4)
-            w_b = w_a.clone()
-            # For custom tensor parameters, `nn.Parameter` returns the same custom tensor type
-            # and sets `_is_param`, which is what Module._apply uses to decide swap_tensors.
-            w = nn.Parameter(TwoTensor(w_a, w_b).requires_grad_())
-
-            def weak_id_ref_count(t: torch.Tensor) -> int:
-                return sum(isinstance(r, WeakIdRef) for r in weakref.getweakrefs(t))
-
-            baseline_weak_id_refs = weak_id_ref_count(w)
-            converter = MetaConverter()
-            _ = converter(w)
-            after_convert_weak_id_refs = weak_id_ref_count(w)
-            self.assertGreater(after_convert_weak_id_refs, baseline_weak_id_refs)
-
-            # If MetaConverter is collectable by refcount, the weakrefs go away immediately.
-            # If it's kept alive only by a refcycle, this weakref will persist while gc is
-            # disabled.
-            del _
-            del converter
-            self.assertEqual(weak_id_ref_count(w), baseline_weak_id_refs)
-        finally:
-            if was_gc_enabled:
-                gc.enable()
-            gc.collect()
-
-    def test_do_paste_mask(self):
-        torch._dynamo.utils.counters.clear()
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt__do_paste_mask = torch.compile(_do_paste_mask, backend=cnt)
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 1,
-            427,
-            640,
-            True,
-        )
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 2,
-            427,
-            640,
-            True,
-        )
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 3,
-            612,
-            612,
-            True,
-        )
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 4,
-            612,
-            612,
-            True,
-        )
-        opt__do_paste_mask(
-            torch.randn(1, 1, 28, 28),
-            torch.tensor([[0.0, 1, 2, 4]]) * 2,
-            427,
-            640,
-            False,
-        )
-        # (dynamic shapes, static shapes)
-        self.assertIn(cnt.frame_count, (5, 7))
-        self.assertIn(cnt.op_count, (92, 106, 119))
-
-    def test_convert_boxes_to_pooler_format(self):
-        boxes1 = [
-            Boxes(torch.arange(0, 8).reshape((2, 4))),
-            Boxes(torch.arange(8, 16).reshape((2, 4))),
-        ]
-        boxes2 = [
-            Boxes(torch.arange(16, 20).reshape((1, 4))),
-            Boxes(torch.arange(20, 24).reshape((1, 4))),
-        ]
-        correct1 = convert_boxes_to_pooler_format(boxes1)
-        correct2 = convert_boxes_to_pooler_format(boxes2)
-        fn = convert_boxes_to_pooler_format
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt)
-        self.assertTrue(same(opt_fn(boxes1), correct1))
-        self.assertTrue(same(opt_fn(boxes2), correct2))
-
-        # repeat_interleave is a dynamic shape operator we do not execute/
-        # In the future, we could reduce the frame_count down to 1
-        # by guarding on the exact values of `Tensor repeats` arg
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnt.frame_count, """4""")
-            self.assertExpectedInline(cnt.op_count, """10""")
-        else:
-            self.assertExpectedInline(cnt.frame_count, """4""")
-            self.assertExpectedInline(cnt.op_count, """14""")
-
-    def test_boxes_len(self):
-        def fn(boxes):
-            return len(boxes) + boxes.__len__() + boxes.tensor
-
-        boxes1 = Boxes(torch.arange(0, 8).reshape((2, 4)))
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch._dynamo.optimize_assert(cnt)(fn)
-        self.assertTrue(same(opt_fn(boxes1), boxes1.tensor + 4.0))
-
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnt.frame_count, """1""")
-            self.assertExpectedInline(cnt.op_count, """1""")
-        else:
-            self.assertExpectedInline(cnt.frame_count, """1""")
-            self.assertExpectedInline(cnt.op_count, """2""")
-
-    def test_metaclass_descriptor(self):
-        class Meta(type):
-            def __neg__(cls):
-                return 999
-
-        class Base(metaclass=Meta):
-            # Alias int's unary __neg__ slot wrapper into this class's dict under a
-            # different name. __objclass__ == int, __name__ == '__neg__', but looked
-            # up on Base, whose metaclass separately defines __neg__.
-            sneaky = int.__neg__
-
-        def fn(x):
-            if Base.sneaky.__objclass__ is not int:
-                raise AssertionError("Base.sneaky.__objclass__ is not int")
-
-            n = x.size(0)  # symint under dynamic shapes -> NOT a compile-time constant
-            # CPython: Base.sneaky is the unbound int.__neg__ wrapper_descriptor,
-            # so this is int.__neg__(n) == -n.
-            r = Base.sneaky(n)
-            return x + r
-
-        x = torch.zeros(7)
-        opt = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
-        self.assertEqual(opt(x)[0].item(), -7)
-
-    def _reformer(self, nopython):
-        input = torch.randn([1, 64, 256])
-        model = ReformerEncoder()
-        torch.manual_seed(1337)
-        correct = copy.deepcopy(model)(input)
-        cnt = torch._dynamo.testing.CompileCounter()
-        torch.manual_seed(1337)
-        opt_model = torch.compile(model, backend=cnt, fullgraph=nopython)
-        self.assertTrue(same(opt_model(input), correct))
-        return cnt
-
-    # https://github.com/pytorch/pytorch/issues/113010
-    def test_out_overload_non_contiguous(self):
-        def f(x, y):
-            return torch.abs(x, out=y.T)
-
-        f_compiled = torch.compile(f, backend="aot_eager")
-
-        x_ref = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-        y_ref = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-        x_test = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-        y_test = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-
-        out_ref = f(x_ref, y_ref)
-        out_test = f_compiled(x_test, y_test)
-        self.assertEqual(out_ref, out_test)
-        self.assertEqual(y_ref, y_test)
-
-    # https://github.com/pytorch/pytorch/issues/164555
-    def test_out_overload_channels_last(self):
-        def fn():
-            x = torch.ones(2, 2, 2, 3, dtype=torch.bfloat16).to(
-                memory_format=torch.channels_last
-            )
-            out = torch.empty_like(x)
-
-            torch.add(x, x, out=out)
-            return out
-
-        eager_out = fn()
-        for backend in ("eager", "aot_eager"):
-            compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
-            compiled_out = compiled_fn()
-
-            self.assertEqual(eager_out, compiled_out)
-            self.assertEqual(eager_out.stride(), compiled_out.stride())
-            self.assertTrue(
-                compiled_out.is_contiguous(memory_format=torch.channels_last)
-            )
 
     # https://github.com/pytorch/pytorch/issues/168381
     def test_index_select_contiguous_with_compile(self):
@@ -1489,59 +565,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(out_ref, out_test)
 
-    def test_reformer_eval(self):
-        with torch.no_grad():
-            cnt = self._reformer(nopython=True)
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(cnt.op_count, 10)
-
-    def test_reformer_train(self):
-        with torch.enable_grad():
-            cnt = self._reformer(nopython=False)
-        self.assertExpectedInline(cnt.frame_count, """1""")
-        self.assertExpectedInline(cnt.op_count, """10""")
-
-    def test_longformer_chunk(self):
-        input1 = torch.randn([1, 4096, 1])
-        input2 = torch.randn([12, 4096, 64])
-        correct1 = longformer_chunk(input1)
-        correct2 = longformer_chunk(input2)
-        fn = longformer_chunk
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch._dynamo.optimize_assert(cnt)(fn)
-        self.assertTrue(same(opt_fn(input1), correct1))
-        self.assertTrue(same(opt_fn(input2), correct2))
-        self.assertTrue(same(opt_fn(input1), correct1))
-        self.assertTrue(same(opt_fn(input2), correct2))
-
-        if torch._dynamo.config.assume_static_by_default:
-            if torch._dynamo.config.automatic_dynamic_shapes:
-                self.assertExpectedInline(cnt.frame_count, """2""")
-                self.assertExpectedInline(cnt.op_count, """8""")
-            else:
-                self.assertExpectedInline(cnt.frame_count, """2""")
-                self.assertExpectedInline(cnt.op_count, """4""")
-        else:
-            self.assertExpectedInline(cnt.frame_count, """2""")
-            self.assertExpectedInline(cnt.op_count, """19""")
-
-    def test_hf_t5_forward(self):
-        # 512 is PartialT5's hidden size; the sequence length only has to be
-        # long enough to trace, the assertions below are graph/op counts.
-        input = torch.randn([1, 256, 512])
-        model = PartialT5()
-        correct = model(input)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch._dynamo.optimize_assert(cnt)(model)
-        self.assertTrue(same(opt_model(input), correct))
-
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnt.frame_count, """1""")
-            self.assertExpectedInline(cnt.op_count, """11""")
-        else:
-            self.assertExpectedInline(cnt.frame_count, """1""")
-            self.assertExpectedInline(cnt.op_count, """11""")
-
     def test_module_in_skipfiles(self):
         model = nn.Linear(10, 10)
         cnt = torch._dynamo.testing.CompileCounter()
@@ -1555,38 +578,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(cnt.frame_count, 1)
         self.assertEqual(cnt.op_count, 1)
 
-    def test_slicing_dynamic_shape(self):
-        def fn(y):
-            x = torch.ones(8)
-            idx = y[0]
-            out = x[idx:]
-            return (out + 3) * 5
-
-        counter = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=counter)
-        out = opt_fn(torch.ones(10, dtype=torch.long))
-        # idx should be 1 -> slicing off [1:] of 8 elem tensor
-        self.assertEqual(list(out.shape), [7])
-
-        self.assertEqual(counter.op_count, 2)
-        self.assertEqual(counter.frame_count, 1)
-
-        self.assertEqual(list(opt_fn(torch.tensor([4])).shape), [4])
-
-    def test_slicing_dynamic_shape_setitem(self):
-        def fn(input_lengths: torch.Tensor, new_ones_1):
-            getitem_13 = input_lengths[3]
-            new_ones_1[(3, slice(getitem_13, None, None))] = 0
-            setitem_13 = new_ones_1
-            return (setitem_13,)
-
-        x = torch.randn(10).to(dtype=torch.int64)
-        y = torch.randn(10, 204)
-        ref = fn(x, y)
-        opt_fn = torch.compile(fn, backend="aot_eager")
-        res = opt_fn(x, y)
-        self.assertTrue(same(ref, res))
-
     def test_integral_inplace_div_aot_eager_raises(self):
         def fn(x, y):
             x.div_(y)
@@ -1597,133 +588,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             RuntimeError, "can't be cast to the desired output type"
         ):
             opt_fn(torch.tensor([1]), torch.tensor([0]))
-
-    @torch._dynamo.config.patch(error_on_recompile=True)
-    @torch.fx.experimental._config.patch(use_duck_shape=False)
-    def test_dynamic_shape_disable_duck_size(self):
-        class TestModel(nn.Module):
-            def __init__(
-                self,
-            ):
-                super().__init__()
-
-            def forward(self, x: torch.Tensor, val: int) -> torch.Tensor:
-                return x + val
-
-        main_model = TestModel().to(memory_format=torch.channels_last)
-        opt_model = torch.compile(main_model, backend="eager", dynamic=True)
-
-        x1 = torch.rand(2, 5, 10, 10).to(memory_format=torch.channels_last)
-        x2 = torch.rand(2, 5, 4, 8).to(memory_format=torch.channels_last)
-
-        main_model(x1, 4)
-        opt_model(x1, 4)
-
-        main_model(x2, 20)
-        opt_model(x2, 20)
-
-    def test_chunk_reformer_ff(self):
-        input = torch.randn([1, 4096, 256])
-        model = ChunkReformerFeedForward()
-        correct = model(input)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch._dynamo.optimize_assert(cnt)(model)
-        self.assertTrue(same(opt_model(input), correct))
-
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertLessEqual(cnt.op_count, 10)
-
-    # see: https://github.com/pytorch/pytorch/issues/80067
-    # NB: When you remove the expectedFailure, don't forget to
-    # uncomment/adjust the assertEqual below
-    @unittest.expectedFailure
-    @torch._dynamo.config.patch(
-        fake_tensor_propagation=True, capture_scalar_outputs=True
-    )
-    def test_maml_item_capture(self):
-        a = torch.randn(5, 1, 28, 28)
-        b = torch.zeros(5, dtype=torch.int64)
-        c = torch.randn(75, 1, 28, 28)
-        d = torch.zeros(75, dtype=torch.int64)
-        model = PartialMaml()
-        correct = model(a, b, c, d)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch.compile(model, backend=cnt)
-        for _ in range(10):
-            self.assertTrue(same(opt_model(a, b, c, d), correct))
-
-        # if torch._dynamo.config.assume_static_by_default:
-        #     self.assertExpectedInline(cnt.frame_count, """2""")
-        # else:
-        #     self.assertExpectedInline(cnt.frame_count, """3""")
-        # TODO(jansel): figure out why op count depends on imports
-        self.assertIn(cnt.op_count, (36, 35, 34, 29, 28, 27))
-
-    # see: https://github.com/pytorch/pytorch/issues/80067
-    @torch._dynamo.config.patch(capture_scalar_outputs=False)
-    def test_maml_no_item_capture(self):
-        a = torch.randn(5, 1, 28, 28)
-        b = torch.zeros(5, dtype=torch.int64)
-        c = torch.randn(75, 1, 28, 28)
-        d = torch.zeros(75, dtype=torch.int64)
-        model = PartialMaml()
-        correct = model(a, b, c, d)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch.compile(model, backend=cnt)
-        for _ in range(10):
-            self.assertTrue(same(opt_model(a, b, c, d), correct))
-
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnt.frame_count, """2""")
-        else:
-            self.assertExpectedInline(cnt.frame_count, """3""")
-
-    def test_hf_model_output(self):
-        ex = ModelOutput(a=torch.randn(10), b=torch.randn(10), c=torch.randn(10))
-
-        def fn1(x):
-            return x["a"] + 1
-
-        def fn2(x):
-            return x.a + 1
-
-        def fn3(x):
-            return x.to_tuple()[0] + 1
-
-        def fn4(x):
-            return x[0] + 1
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        for fn in (fn1, fn2, fn3, fn4):
-            cnt.clear()
-            opt_fn = torch._dynamo.optimize_assert(cnt)(fn)
-            self.assertTrue(same(opt_fn(ex), ex.a + 1))
-            self.assertEqual(cnt.frame_count, 1)
-            self.assertEqual(cnt.op_count, 1)
-
-    def test_create_rand_mask_from_inputs(self):
-        args = [
-            torch.randn([1, 64, 64]),
-            torch.randn([1, 64, 64]),
-            torch.zeros([1, 12, 62, 3], dtype=torch.int64),
-            12,
-            3,
-            1,
-            4096,
-            64,
-        ]
-        correct = create_rand_mask_from_inputs(*args)
-        fn = create_rand_mask_from_inputs
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch._dynamo.optimize_assert(cnt)(fn)
-        self.assertTrue(same(opt_fn(*args), correct))
-        self.assertEqual(cnt.frame_count, 1)
-        # Op count may vary between 8-10 in static mode.
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertIn(cnt.op_count, range(8, 11))
-        else:
-            self.assertExpectedInline(cnt.op_count, """11""")
 
     def test_rng_state(self):
         def fn():
@@ -1803,60 +667,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         self.assertFalse(hasattr(foo, "old"))
         self.assertEqual(foo.new, expected_new)
         self.assertEqual(cnt.frame_count, 1)
-
-    def test_seq_append_list(self):
-        x = torch.randn(4, 10)
-        model = SequentialAppendList(
-            torch.nn.Linear(10, 10),
-            torch.nn.ReLU(),
-            torch.nn.Linear(10, 10),
-            torch.nn.ReLU(),
-        )
-        # this one is tricky because it mutates the list provided as an input
-        l1 = [x]
-        l2 = [x]
-        correct, _ = model(x, l1)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch._dynamo.optimize_assert(cnt)(model)
-        result, l3 = opt_model(x, l2)
-        self.assertTrue(same(result, correct))
-        self.assertTrue(same(l1, l2))
-        self.assertIs(l2, l3)
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(cnt.op_count, 5)
-
-    def test_batch_norm_act(self):
-        a = torch.randn(5, 1, 28, 28)
-        model = BatchNormAct2d(1).eval()
-        correct = model(a)
-        cnt = torch._dynamo.testing.CompileCounter()
-        if not torch._dynamo.config.specialize_int:
-            # _local_scalar_dense causes graph break w 0-dim tensor
-            opt_model = torch.compile(model, backend=cnt)
-            self.assertTrue(same(opt_model(a), correct))
-            return
-
-        opt_model = torch._dynamo.optimize_assert(cnt)(model)
-        self.assertTrue(same(opt_model(a), correct))
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(cnt.op_count, 2)
-
-    def test_get_parameter_dtype(self):
-        model = SequentialAppendList(
-            torch.nn.Linear(10, 10),
-            torch.nn.ReLU(),
-        )
-
-        def fn(model, x):
-            return x + torch.randn(
-                10, dtype=get_parameter_dtype(model), device=x.device
-            )
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch._dynamo.optimize_assert(cnt)(fn)
-        self.assertEqual(opt_fn(model, torch.randn(10)).dtype, torch.float32)
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(cnt.op_count, 2)
 
     def test_nn_parameter(self):
         def test_fn():
@@ -1949,41 +759,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             weights=[torch.ones(2, 2, device="cpu")],
         )
 
-    def test_reformer_min_chunk_len(self):
-        def fn(cfg):
-            t = torch.empty(10)
-            t.fill_(_get_min_chunk_len(cfg))
-            return t[0]
-
-        cfg = DummyConfig()
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch._dynamo.optimize_assert(cnt)(fn)
-        self.assertEqual(opt_fn(cfg), 64)
-        # With unspec int, maximum computation is preserved
-        self.assertExpectedInline(cnt.frame_count, """1""")
-        if torch._dynamo.config.automatic_dynamic_shapes:
-            if not torch._dynamo.config.assume_static_by_default:
-                self.assertExpectedInline(cnt.op_count, """4""")
-            else:
-                self.assertExpectedInline(cnt.op_count, """3""")
-        else:
-            self.assertExpectedInline(cnt.op_count, """3""")
-
-    def test_reformer_sorting(self):
-        x = torch.zeros([1, 12, 4096], dtype=torch.int64)
-        correct = _get_sorted_bucket_idx_and_undo_sorted_bucket_idx(x)
-        fn = _get_sorted_bucket_idx_and_undo_sorted_bucket_idx
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch._dynamo.optimize_assert(cnt)(fn)
-        self.assertTrue(same(opt_fn(x), correct))
-        if torch._dynamo.config.assume_static_by_default:
-            self.assertExpectedInline(cnt.frame_count, """1""")
-            self.assertExpectedInline(cnt.op_count, """14""")
-        else:
-            self.assertExpectedInline(cnt.frame_count, """1""")
-            self.assertExpectedInline(cnt.op_count, """16""")
-
     def test_recursive_map(self):
         # https://github.com/pytorch/torchdynamo/issues/132
         def _recursive_map(struct, batch_dim=0):
@@ -2038,18 +813,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
 
         x = torch.rand([111, 262], device=device)
         forward_aot(x, 2)  # previously failed
-
-    def test_issue175(self):
-        n_heads = 2
-        d_model = 64
-        model = TransformerEncoderLayer(d_model, n_heads)
-        inp = torch.randn(1, d_model)
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_model = torch.compile(model, backend=cnt, fullgraph=True)
-        opt_model(inp)
-        opt_model(inp)
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(12, cnt.op_count)
 
     def test_exec_import(self):
         def fn1():
@@ -2542,300 +1305,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
 
         fn(torch.randn(3))
 
-    def test_issue111522(self):
-        @torch.compile(backend="eager", fullgraph=True)
-        def f(x, y):
-            return x + y.a
-
-        class A:
-            a = 2
-
-        self.assertEqual(f(torch.zeros(2), A()), torch.full([2], 2.0))
-
-        del A.a
-
-        # graph break on missing attr
-        with self.assertRaises(torch._dynamo.exc.Unsupported):
-            f(torch.zeros(2), A())
-
-    def test_sort_out(self):
-        dtype = torch.float32
-        device = "cpu"
-
-        def fn():
-            tensor = torch.randn((3, 5), dtype=dtype, device=device)[:, 0]
-            values1 = torch.tensor(0, dtype=dtype, device=device)
-            indices1 = torch.tensor(0, dtype=torch.long, device=device)
-            torch.sort(tensor, out=(values1, indices1))
-            self.assertEqual(values1.stride(), (1,))
-            self.assertEqual(indices1.stride(), (1,))
-
-        fn()
-        opt_fn = torch.compile(fn, backend="eager")
-        opt_fn()
-
-    def test_sort_out2(self):
-        class MyModule(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.sorted = torch.nn.Buffer(torch.ones(4, 4))
-                self.indices = torch.nn.Buffer(torch.ones(4, 4, dtype=torch.long))
-
-            def forward(self, x):
-                torch.sort(x, out=(self.sorted, self.indices))
-                return (x + 1, self.sorted, self.indices)
-
-        x = torch.randn(4, 4)
-        m = MyModule()
-        ref = m(x)
-        opt_m = torch.compile(m, backend="eager")
-        res = opt_m(x)
-        self.assertTrue(same(ref, res))
-
-    def test_sigmoid_out(self):
-        dtype = torch.float32
-        device = "cpu"
-
-        def fn():
-            inp = torch.randn((3, 5), dtype=dtype, device=device)
-            out1 = torch.tensor(0, dtype=dtype, device=device)
-            torch.sigmoid(inp, out=out1)
-            self.assertEqual(out1.numel(), 15)
-
-        fn()
-        opt_fn = torch.compile(fn, backend="eager")
-        opt_fn()
-
-    def test_sigmoid_out2(self):
-        class MyModule(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.base = torch.nn.Buffer(torch.ones(4, 4))
-
-            def forward(self, x):
-                torch.sigmoid(x, out=self.base)
-                return x + self.base
-
-        x = torch.randn(4, 4)
-        m = MyModule()
-        ref = m(x)
-        opt_m = torch.compile(m, backend="eager")
-        res = opt_m(x)
-        self.assertTrue(same(ref, res))
-
-    def test_out_root_cell_shape_change(self):
-        @torch.compile(backend="eager")
-        def fn():
-            out = torch.empty(0)
-
-            def run():
-                x = torch.zeros(3, 5)
-                torch.sigmoid(x, out=out)
-                return out.size()
-
-            return run()
-
-        res = fn()
-        self.assertEqual((3, 5), res)
-
-    def test_out_nested_cell_shape_change(self):
-        @torch.compile(backend="eager")
-        def fn():
-            def run():
-                x = torch.zeros(3, 5)
-                out = torch.empty(0)
-
-                def capture():
-                    return out  # Force `out` to be a nested cell
-
-                torch.sigmoid(x, out=out)
-                return out.size()
-
-            return run()
-
-        res = fn()
-        self.assertEqual((3, 5), res)
-
-    def test_out_root_cell_tuple_shape_change(self):
-        @torch.compile(backend="eager")
-        def fn():
-            out1 = torch.empty(0)
-            out2 = torch.empty(0, dtype=torch.long)
-
-            def run():
-                x = torch.zeros(3, 5)
-                torch.sort(x, out=(out1, out2))
-                return out1.size(), out2.size()
-
-            return run()
-
-        res = fn()
-        self.assertEqual(((3, 5), (3, 5)), res)
-
-    def test_out_nested_cell_tuple_shape_change(self):
-        @torch.compile(backend="eager")
-        def fn():
-            def run():
-                x = torch.zeros(3, 5)
-                out1 = torch.empty(0)
-                out2 = torch.empty(0, dtype=torch.long)
-
-                def capture():
-                    # Force `out1` and `out2` to be nested cells
-                    return out1, out2
-
-                torch.sort(x, out=(out1, out2))
-                return out1.size(), out2.size()
-
-            return run()
-
-        res = fn()
-        self.assertEqual(((3, 5), (3, 5)), res)
-
-    def _check_named_out_args_shape_change_before_nested_graph_break(
-        self, explicit_overload, dynamic=False, changed_output=None
-    ):
-        op = torch.ops.aten.topk.values if explicit_overload else torch.ops.aten.topk
-
-        def inspect_shapes(*tensors):
-            shapes = tuple(tensor.shape for tensor in tensors)
-            torch._dynamo.graph_break()
-            return shapes
-
-        def fn(x):
-            values_shape = (3, 2) if changed_output == "indices" else (0,)
-            indices_shape = (3, 2) if changed_output == "values" else (0,)
-            values = torch.empty(values_shape)
-            indices = torch.empty(indices_shape, dtype=torch.int64)
-            op(x, 2, values=values, indices=indices)
-            return inspect_shapes(values, indices)
-
-        result = torch.compile(fn, backend="eager", dynamic=dynamic)(torch.randn(3, 4))
-        self.assertEqual(result, ((3, 2), (3, 2)))
-
-    def test_named_out_args_shape_change_before_nested_graph_break(self):
-        self._check_named_out_args_shape_change_before_nested_graph_break(False)
-
-    @parametrize("explicit_overload", [False, True])
-    @parametrize("dynamic", [False, True])
-    @parametrize("changed_output", ["values", "indices"])
-    def test_named_out_args_shape_change_variants(
-        self, explicit_overload, dynamic, changed_output
-    ):
-        self._check_named_out_args_shape_change_before_nested_graph_break(
-            explicit_overload, dynamic, changed_output
-        )
-
-    @parametrize("explicit_overload", [False, True])
-    def test_untagged_out_shape_change(self, explicit_overload):
-        namespace = "test_dynamo_untagged_out"
-        with torch.library._scoped_library(namespace, "FRAGMENT") as lib:
-            lib.define("fill_out(Tensor x, *, Tensor(a!) out) -> ()")
-
-            def fill_impl(x, *, out):
-                out.resize_(x.shape)
-                out.copy_(x * 2)
-
-            def fill_fake(x, *, out):
-                out.resize_(x.shape)
-
-            lib.impl("fill_out", fill_impl, "CompositeExplicitAutograd")
-            torch.library.register_fake(f"{namespace}::fill_out", fill_fake, lib=lib)
-            packet = getattr(torch.ops, namespace).fill_out
-            op = packet.default if explicit_overload else packet
-            self.assertNotIn(torch.Tag.out, packet.default.tags)
-
-            def fn(x, out):
-                op(x, out=out)
-                return out + 1
-
-            counter = CompileCounter()
-            compiled = torch.compile(fn, backend=counter)
-            frame_count = 0
-            for n in (3, 5, 7, 4, 9):
-                x = torch.arange(n)
-                expected_out = torch.empty(0)
-                expected = fn(x, expected_out)
-                out = torch.empty(0)
-                self.assertEqual(compiled(x, out), expected)
-                self.assertEqual(out, expected_out)
-                if n == 5:
-                    frame_count = counter.frame_count
-            self.assertEqual(counter.frame_count, frame_count)
-
-            torch._dynamo.reset()
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.Unsupported,
-                "Shape mismatch when calling .* with `out=`",
-            ):
-                torch.compile(fn, backend="eager", fullgraph=True)(
-                    torch.arange(3), torch.empty(0)
-                )
-
-    def test_packet_overload_mutating_kwarg_resolution(self):
-        namespace = "test_dynamo_mutating_kwarg_resolution"
-        with torch.library._scoped_library(namespace, "FRAGMENT") as lib:
-            torch.library.define(
-                f"{namespace}::foo.write",
-                "(Tensor x, *, Tensor(a!) dst) -> Tensor(a!)",
-                lib=lib,
-            )
-            torch.library.define(
-                f"{namespace}::foo.read",
-                "(int n, *, Tensor dst) -> Tensor",
-                lib=lib,
-            )
-            torch.library.impl(
-                f"{namespace}::foo.read",
-                "CompositeImplicitAutograd",
-                lambda n, *, dst: dst + n,
-                lib=lib,
-            )
-            packet = getattr(torch.ops, namespace).foo
-
-            def fn(dst):
-                return packet(1, dst=dst)
-
-            dst = torch.arange(12).reshape(3, 4)[:, ::2]
-            self.assertFalse(dst.is_contiguous())
-            expected = fn(dst)
-            actual = torch.compile(fn, backend="eager", fullgraph=True)(dst)
-            self.assertEqual(actual, expected)
-
-    def test_non_out_mutating_kwarg_non_contiguous(self):
-        namespace = "test_dynamo_non_out_mutating_kwarg"
-        with torch.library._scoped_library(namespace, "FRAGMENT") as lib:
-            torch.library.define(
-                f"{namespace}::fill_",
-                "(Tensor x, *, Tensor(a!) buf) -> ()",
-                lib=lib,
-            )
-
-            def fill_impl(x, *, buf):
-                buf.add_(x.sum())
-
-            torch.library.impl(
-                f"{namespace}::fill_",
-                "CompositeExplicitAutograd",
-                fill_impl,
-                lib=lib,
-            )
-            torch.library.register_fake(
-                f"{namespace}::fill_", lambda x, *, buf: None, lib=lib
-            )
-            op = getattr(torch.ops, namespace).fill_
-
-            def fn(x, buf):
-                op(x, buf=buf)
-                return buf + 1
-
-            buf = torch.zeros(4, 4)[:, ::2]
-            result = torch.compile(fn, backend="eager", fullgraph=True)(
-                torch.ones(3), buf
-            )
-            self.assertEqual(buf, torch.full_like(buf, 3))
-            self.assertEqual(result, torch.full_like(buf, 4))
-
     def test_slice_into_list_mutable(self):
         class Mod(torch.nn.Module):
             def forward(self, listy):
@@ -2853,29 +1322,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         opt_m.forward(listy)
 
         self.assertEqual(cnt.frame_count, 1)
-
-    @torch._dynamo.config.patch(capture_scalar_outputs=True)
-    def test_issue111918(self):
-        cnt = CompileCounter()
-
-        @torch.compile(backend=cnt, dynamic=True)
-        def fn(x):
-            x = x + 1
-            y = x.item()
-            if y > 2:
-                return x * 2
-            else:
-                return x * 3
-
-        x = torch.tensor([3.0])
-        fn(x)
-        self.assertEqual(cnt.frame_count, 2)
-        self.assertEqual(cnt.op_count, 4)
-
-        torch._dynamo.reset()
-        fn = torch.compile(fn, fullgraph=True, backend="eager")
-        with self.assertRaises(torch._dynamo.exc.UserError):
-            fn(x)
 
     def test_vdd_duplicate_error(self):
         def fn(a, dt):
@@ -2911,14 +1357,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             return x.stride()
 
         self.assertEqual(f(), torch.compile(f, backend="eager")())
-
-    def test_out_none(self):
-        # https://github.com/pytorch/pytorch/issues/92814
-        def fn(input):
-            return torch.nn.functional.normalize(input, dim=0, out=None)
-
-        x = torch.rand([1])
-        self.assertEqual(fn(x), torch.compile(fn, backend="eager")(x))
 
     def test_multi_import(self):
         if not has_detectron2():
@@ -3348,24 +1786,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(f(x, x), opt_f(x, x))
             self.assertEqual(f(x, y), opt_f(x, y))
 
-    def test_validate_model_kwargs(self):
-        cnt = CompileCounter()
-
-        def f1(a, b):
-            return torch.sin(a) + torch.cos(b)
-
-        @torch.compile(backend=cnt, fullgraph=True)
-        def f2(**kwargs):
-            _validate_model_kwargs(f1, kwargs)
-            return f1(**kwargs)
-
-        x = torch.randn(10)
-        y = torch.randn(10)
-
-        self.assertEqual(f2(a=x, b=y), f1(x, y))
-        self.assertEqual(cnt.frame_count, 1)
-        self.assertEqual(cnt.op_count, 3)
-
     def test_swin_base_tensor_attr(self):
         class Foo(torch.nn.Module):
             def __init__(self) -> None:
@@ -3394,27 +1814,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         fn(torch.randn(4))
         self.assertEqual(cnt.frame_count, 1)
         self.assertEqual(cnt.op_count, 3)
-
-    def test_output_aliases_intermediate(self):
-        def f(x):
-            intermediate = x.mul(2)
-            return intermediate.view(-1), intermediate
-
-        opt_f = torch.compile(f, backend="aot_eager")
-
-        for b in [True, False]:
-            x = torch.randn(4, requires_grad=b)
-            out = f(x)
-            out_test = opt_f(x)
-            self.assertEqual(out[0], out_test[0])
-            self.assertEqual(out[1], out_test[1])
-            self.assertEqual(out[0].requires_grad, out_test[0].requires_grad)
-            self.assertEqual(out[1].requires_grad, out_test[1].requires_grad)
-            # test that the aliasing relationship of outputs is preserved
-            out[0].mul_(2)
-            out_test[0].mul_(2)
-            self.assertEqual(out[0], out_test[0])
-            self.assertEqual(out[1], out_test[1])
 
     def test_while_loop_graph_break(self):
         # Repro of tacotron2 cache_size_recompilation
@@ -3813,73 +2212,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         y = torch.randn(10)
         self.assertTrue(same(f(y), ReLUSquaredActivation()(y + 0.2) + 1))
 
-    @parametrize("alias", ["contiguous", "to_dtype", "to_device", "type", "mul_"])
-    @parametrize("call", ["method", "function"])
-    def test_inplace_view_on_noop_alias_of_input(self, alias, call):
-        # Each alias is x itself, so the in-place view must graph break like x.unsqueeze_(0).
-        make_alias = {
-            "contiguous": lambda x: x.contiguous(),
-            "to_dtype": lambda x: x.to(x.dtype),
-            "to_device": lambda x: x.to(x.device),
-            "type": lambda x: x.type(x.dtype),
-            "mul_": lambda x: x.mul_(1),
-        }[alias]
-
-        def fn(x):
-            v = make_alias(x)
-            if call == "method":
-                v.unsqueeze_(0)
-            else:
-                torch.Tensor.unsqueeze_(v, 0)
-            return x
-
-        x = torch.arange(24).reshape(4, 6)
-        # fullgraph first: a failed compile caches nothing, so the next call traces again.
-        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "inplace view"):
-            torch.compile(fn, backend="eager", fullgraph=True)(x.clone())
-        ref_x, opt_x = x.clone(), x.clone()
-        self.assertEqual(torch.compile(fn, backend="eager")(opt_x), fn(ref_x))
-        self.assertEqual(opt_x.shape, ref_x.shape)
-
-    def test_inplace_view_on_copy_of_input(self):
-        def fn(x):
-            v = x.clone()
-            v.unsqueeze_(0)
-            return v
-
-        x = torch.arange(24).reshape(4, 6)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    def test_inplace_view_on_subclass_alias_of_input(self):
-        class Subclass(torch.Tensor):
-            pass
-
-        def fn(x):
-            v = x.contiguous().as_subclass(Subclass)
-            v.unsqueeze_(0)
-            return x, v
-
-        ref_x, ref_v = fn(torch.ones(2, 3))
-        x, v = torch.compile(fn, backend="eager")(torch.ones(2, 3))
-        self.assertEqual(x.shape, ref_x.shape)
-        self.assertEqual(v.shape, ref_v.shape)
-        self.assertIsInstance(v, Subclass)
-
-    def test_inplace_unsqueeze_input(self):
-        def backend(gm, example_inputs):
-            tensor_inputs = [x for x in example_inputs if isinstance(x, torch.Tensor)]
-            self.assertEqual(tensor_inputs[-1].size(), torch.Size([1, 3, 4]))
-            return gm
-
-        @torch.compile(backend=backend)
-        def fn(x):
-            x.unsqueeze_(0)
-            return x + 1
-
-        inputs = [torch.randn(3, 4)]
-        self.assertEqual(fn(*inputs).size(), torch.Size([1, 3, 4]))
-        self.assertEqual(inputs[0].size(), torch.Size([1, 3, 4]))
-
     def test_batchnorm_e2e(self):
         class Repro(torch.nn.Module):
             def __init__(self) -> None:
@@ -3935,43 +2267,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             for buffer_ref, buffer_test in zip(m_ref.buffers(), m_test.buffers()):
                 self.assertTrue(same(buffer_ref, buffer_test))
 
-    @torch._dynamo.config.patch("assume_static_by_default", False)
-    def test_dynamic_shapes_right_side(self):
-        def f(x):
-            return torch.ones(5 * x.shape[0])
-
-        inp = torch.randn(6, 5)
-
-        gm, _ = torch._dynamo.export(f, aten_graph=True)(torch.randn(4, 5))
-        self.assertEqual(gm(inp).shape, f(inp).shape)
-
-    @torch._dynamo.config.patch("specialize_int", False)
-    def test_maybe_multiply_symint(self):
-        # https://github.com/pytorch/pytorch/issues/97346
-        from torch._functorch.aot_autograd import aot_module_simplified
-
-        def my_aot_compiler(gm, example_inputs):
-            def my_compiler(gm, example_inputs):
-                return gm.forward
-
-            # Invoke AOTAutograd
-            return aot_module_simplified(gm, example_inputs, fw_compiler=my_compiler)
-
-        def my_example(t1, t2, d):
-            out = torch.add(t1, t2, alpha=d)
-            return out
-
-        compiled_fn = torch.compile(backend=my_aot_compiler, dynamic=True)(my_example)
-
-        t1 = torch.arange(3, dtype=torch.float32).requires_grad_(True)
-        t2 = torch.arange(3, dtype=torch.float32).requires_grad_(True)
-
-        ra = compiled_fn(t1, t2, 5)
-        self.assertEqual(ra, torch.tensor([0.0, 6.0, 12.0]))
-
-        ra = compiled_fn(t1, t2, 6)
-        self.assertEqual(ra, torch.tensor([0.0, 7.0, 14.0]))
-
     def test_build_map_unpack_with_call(self):
         def forward_with_cond_scale(x, t, cond_scale, self_cond, other1, other2):
             return x.sin() + t + cond_scale + self_cond + other1 + other2
@@ -3997,83 +2292,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(counter.op_count, 2)
         self.assertEqual(counter.frame_count, 2)
-
-    def test_delattr(self):
-        class MyObj:
-            def __init__(self, a, b):
-                self.a = a
-                self.b = b
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(x, obj):
-            del obj.a
-            obj.c = x + 1
-            del obj.c
-            tmp = MyObj(x + 2, x + 3)
-            del tmp.b
-            if hasattr(obj, "a"):
-                return x + 1
-            return tmp
-
-        x = torch.zeros([])
-        obj1 = MyObj(x, x)
-        obj2 = fn(x, obj1)
-        self.assertFalse(hasattr(obj1, "a"))
-        self.assertFalse(hasattr(obj1, "c"))
-        self.assertFalse(hasattr(obj2, "b"))
-        self.assertEqual(obj1.b.item(), 0)
-        self.assertEqual(obj2.a.item(), 2)
-
-    def test_delattr_return(self):
-        class MyObject:
-            def __init__(self, val):
-                self.val = val
-                self.deletion_attempted = False
-
-            def __delattr__(self, attr):
-                if attr == "val":
-                    self.deletion_attempted = True
-                else:
-                    super().__delattr__(attr)
-
-        @torch.compile(fullgraph=True, backend="eager")
-        def test_delattr(input_tensor):
-            instance_a = MyObject(1)
-            instance_b = MyObject(2)
-            del instance_a.val
-            del instance_b.val
-            exists_a = hasattr(instance_a, "val")
-            exists_b = hasattr(instance_b, "val")
-            deletion_attempted_a = instance_a.deletion_attempted
-            deletion_attempted_b = instance_b.deletion_attempted
-            return (
-                input_tensor + 1,
-                exists_a,
-                exists_b,
-                deletion_attempted_a,
-                deletion_attempted_b,
-            )
-
-        result = test_delattr(torch.ones(1))
-        self.assertEqual(result[0], torch.tensor([2.0]))
-        self.assertEqual(result[1:], (True, True, True, True))
-
-    def test_delattr_raises(self):
-        class MyObj:
-            def __init__(self, a, b):
-                self.a = a
-                self.b = b
-
-        @torch.compile(backend="eager")
-        def fn(x, obj):
-            del obj.a
-            x = x + 1
-            obj.a  # will raise
-            return x
-
-        x = torch.zeros([])
-        obj1 = MyObj(x, x)
-        self.assertRaises(AttributeError, lambda: fn(x, obj1))
 
     def test_delsubscr(self):
         @torch.compile(backend="eager")
@@ -4111,30 +2329,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         mod.is_compiled = True
         self.assertTrue("is_compiled" in dir(mod))
 
-    @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
-    def test_dynamic_shapes_implicit_guard(self):
-        def f(x):
-            y = x * x.size(x.shape[0])
-            torch.sum(y, [y.shape[0]])
-            return y
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(f, backend=cnt, fullgraph=True)
-        opt_fn(torch.randn(3, 1, 1, 1, 1))
-        self.assertEqual(cnt.frame_count, 1)
-
-    def test_dalle2_maybe(self):
-        def normalize(x):
-            return x.cos()
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(x, normalize_img):
-            lowres_cond_img = x.sin()
-            lowres_cond_img = maybe(normalize_img)(lowres_cond_img)
-            return lowres_cond_img
-
-        self.assertEqual(fn(torch.ones([]), normalize), torch.ones([]).sin().cos())
-
     def test_functools_wraps(self):
         def cool_name(x):
             return x.sin()
@@ -4152,37 +2346,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         result = fn(torch.ones([]))
         self.assertEqual(result.__name__, "cool_name")
         self.assertEqual(result(), torch.ones([]).cos().sin())
-
-    def test_dynamic_shapes_float_guard(self):
-        def f(x):
-            return torch.nn.functional.dropout(x, x.shape[0] / 6)
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(f, backend=cnt, fullgraph=True)
-        opt_fn(torch.randn(3))
-        self.assertEqual(cnt.frame_count, 1)
-
-    @torch._dynamo.config.patch(capture_scalar_outputs=True)
-    def test_tensor_item(self):
-        def f(x, y):
-            val = y.item()
-            return x.sum() + val
-
-        gm, _ = torch._dynamo.export(
-            f,
-            aten_graph=True,
-        )(
-            torch.zeros(6, 4),
-            torch.tensor(1),
-        )
-        self.assertEqual(
-            f(torch.zeros(6, 4), torch.tensor(1)),
-            gm(torch.zeros(6, 4), torch.tensor(1)),
-        )
-        self.assertEqual(
-            f(torch.zeros(6, 4), torch.tensor(2)),
-            gm(torch.zeros(6, 4), torch.tensor(2)),
-        )
 
     def test_dataclass_init_with_default_factory_with_inputs(self):
         @dataclasses.dataclass
@@ -4263,61 +2426,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             ):
                 torch.compile(f, backend="eager", fullgraph=True)(torch.zeros(1))
 
-    def test_hf_xsoftmax_inference(self):
-        def fn(input, mask):
-            return XSoftmax.apply(input + 1, mask, 1) + 2
-
-        fn_opt = torch.compile(fn, backend="eager", fullgraph=True)
-
-        inputs = [
-            torch.randn(4, 10),
-            torch.randn(4, 10) < 0,
-        ]
-        expected = fn(*inputs)
-        actual = fn_opt(*inputs)
-        self.assertTrue(same(actual, expected))
-
-    @mock.patch("torch._dynamo.config.guard_nn_modules", True)
-    def test_hf_xsoftmax_training(self):
-        from torch._dynamo.utils import counters
-
-        counters.clear()
-
-        def fn(input, mask):
-            return XSoftmax.apply(input, mask, 1)
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        fn_opt = torch.compile(fn, backend=cnt, fullgraph=False)
-
-        torch.manual_seed(1234)
-        inputs1 = [
-            torch.randn(4, 10, requires_grad=True),
-            torch.randn(4, 10) < 0,
-        ]
-        torch.manual_seed(1234)
-        inputs2 = [
-            torch.randn(4, 10, requires_grad=True),
-            torch.randn(4, 10) < 0,
-        ]
-
-        expected = fn(*inputs1)
-        actual = fn_opt(*inputs2)
-        self.assertTrue(same(actual, expected))
-        self.assertEqual(cnt.op_count, 2)
-        self.assertEqual(cnt.frame_count, 1)
-        cnt.clear()
-        counters.clear()
-
-        expected.sum().backward()
-        actual.sum().backward()
-        self.assertTrue(same(inputs1[0].grad, inputs2[0].grad))
-
-        # currently we don't capture the backwards frame
-        self.assertEqual(cnt.frame_count, 0)
-        self.assertEqual(cnt.op_count, 0)
-        self.assertEqual(dict(counters["frames"]), {})
-        self.assertEqual(dict(counters["graph_break"]), {})
-
     def test_autograd_function_graph_break(self):
         class MySin(torch.autograd.Function):
             @staticmethod
@@ -4342,73 +2450,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
 
         (gx,) = torch.autograd.grad(y, x)
         self.assertEqual(gx, x.cos())
-
-    @torch._dynamo.config.patch("assume_static_by_default", False)
-    def test_tensor_split(self):
-        def f(x):
-            return torch.split(x, x.shape[0] // 2, dim=0)[0]
-
-        gm, _ = torch._dynamo.export(
-            f,
-            aten_graph=True,
-        )(
-            torch.zeros(6, 4),
-        )
-
-        self.assertEqual(f(torch.ones(8, 4)), gm(torch.ones(8, 4)))
-
-    @skipIfWindows(
-        msg="TODO: (xuhancn) fix, AssertionError: tensor([[0.1000, 0.1000, 0.1000,  ..., 0.1000, 0.1000, 0.1000],"
-    )
-    def test_optim_state_references_cleared(self):
-        model = torch.nn.Linear(2048, 2048, bias=False)
-        x = torch.ones(2048)
-        state_ref = 0
-
-        optimizer = torch.optim.Adadelta(model.parameters(), lr=0.01)
-
-        def opt_step():
-            optimizer.step()
-
-        compiled_opt_step = torch.compile(opt_step, backend="eager")
-
-        def compiled_model_step(x):
-            optimizer.zero_grad()
-            y = model(x)
-            torch.sum(y).backward()
-            compiled_opt_step()
-
-        compiled_model_step(x)
-
-        # Picked "square_avg" arbitrarily to check that
-        # optimizer state tensors are deallocated
-        state_ref = weakref.ref(
-            optimizer.state[optimizer.param_groups[0]["params"][0]]["square_avg"]
-        )
-        optimizer = None
-
-        self.assertIsNone(state_ref())
-
-    def test_grad_references_cleared(self):
-        model = torch.nn.Linear(2048, 2048, bias=False)
-        x = torch.ones(2048)
-        optimizer = torch.optim.Adadelta(model.parameters(), lr=0.01)
-
-        def opt_step():
-            optimizer.step()
-
-        compiled_opt_step = torch.compile(opt_step, backend="eager")
-
-        def compiled_model_step(x):
-            optimizer.zero_grad(True)
-            y = model(x)
-            torch.sum(y).backward()
-            compiled_opt_step()
-
-        compiled_model_step(x)
-        param_grad_ref = weakref.ref(next(iter(model.parameters())).grad)
-        optimizer.zero_grad(True)
-        self.assertIsNone(param_grad_ref())
 
     def test_batch_encoding_clone_inputs(self):
         class BatchEncoding(dict):
@@ -4461,18 +2502,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             return _GLOBAL_CPU_TENSOR + _GLOBAL_CPU_TENSOR
 
         self.assertEqual(f(), _GLOBAL_CPU_TENSOR + _GLOBAL_CPU_TENSOR)
-
-    def test_randint_out_dynamic(self):
-        def randint_fn(high, size, out):
-            return torch.randint(high, size, out=out)
-
-        opt_model = torch.compile(randint_fn, backend="eager")
-
-        out1 = torch.empty(10, dtype=torch.int32)
-        opt_model(17, (10,), out1)
-
-        out2 = torch.empty(12, dtype=torch.int32)
-        opt_model(17, (12,), out2)
 
     def test_list_self_reference(self):
         # Issue - https://github.com/pytorch/pytorch/issues/100150
@@ -4529,62 +2558,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         ref = check_type(torch.randn(4), [torch.Tensor])
         res = opt_check_type(torch.randn(4), [torch.Tensor])
         self.assertEqual(ref, res)
-
-    # Test for https://github.com/pytorch/pytorch/issues/103132
-    @torch._dynamo.config.patch("assume_static_by_default", False)
-    def test_inference_mode_dynamic_shapes(self):
-        class Repro(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-
-            def forward(self, param):
-                z = torch.matmul(param, param)
-                return z
-
-        model = Repro()
-        # Need a 3d tensor to actually cause the error:
-        # we go down a path of the C++ matmul decomp that calls sizes().
-        inp = torch.randn(4, 4, 4, requires_grad=True)
-        model = torch.compile(model, backend="aot_eager", dynamic=True)
-        with torch.inference_mode():
-            model(inp)
-
-    def test_kwargs_out_list_variable(self):
-        class Repro(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-
-            def forward(self, param):
-                z = torch.frexp(**param)
-                return z
-
-        model = Repro()
-        params = {"input": torch.tensor([[0.0, 1, 2, 4]])}
-        params["out"] = [
-            torch.empty(0, dtype=torch.float32),  # mantissa
-            torch.empty(0, dtype=torch.int32),  # exponent
-        ]
-
-        model = torch.compile(model, backend="eager")
-        mantissa, exponent = model(params)
-        ref_mantissa = torch.tensor([[0.0000, 0.5000, 0.5000, 0.5000]])
-        ref_exponent = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32)
-        self.assertEqual(ref_mantissa, mantissa)
-        self.assertEqual(ref_exponent, exponent)
-
-    @torch._dynamo.config.patch(capture_scalar_outputs=True)
-    def test_split_with_sizes_aot_autograd(self):
-        def fn(result, split_sizes):
-            rs = torch.ops.aten.split_with_sizes(result, split_sizes.tolist())
-            return rs
-
-        example_inputs = (
-            torch.randn(32, requires_grad=True),
-            torch.tensor((7, 16, 9)),
-        )
-        actual = torch.compile(fn, fullgraph=True, backend="aot_eager")(*example_inputs)
-        expected = fn(*example_inputs)
-        self.assertEqual(actual, expected)
 
     def test_unspecialized_nn_module_with_torch_variable_attribute(self):
         """
@@ -4683,64 +2656,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         x = torch.rand(4)
         self.assertTrue(same(fn(x), opt_fn(x)))
 
-    def test_add_sub_alpha_out(self):
-        test_cases = (
-            (torch.randn(2, 3, 4), 1, 2, torch.zeros(2, 3, 4)),
-            (2, 1.1, 0.4, torch.tensor(0.0)),
-        )
-        for op in [torch.add, torch.sub]:
-            for inp, other, alpha, out in test_cases:
-                compiled_fn = torch.compile(op, dynamic=True, backend="eager")
-                eager_out = out.clone()
-                compiled_out = out.clone()
-                op(inp, other, alpha=alpha, out=eager_out)
-                compiled_fn(inp, other, alpha=alpha, out=compiled_out)
-                self.assertTrue(same(eager_out, compiled_out))
-
-    def test_negative_shape_guard(self):
-        def fn(x):
-            if x.size() != (5, 1, 2, 3):
-                return x.cos()
-            return x.sin()
-
-        counter = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=counter, dynamic=True)
-
-        x = torch.ones(5, 1, 3, 4)
-        x2 = torch.ones(5, 1, 2, 3)
-        self.assertEqual(fn(x), opt_fn(x))
-        self.assertEqual(fn(x2), opt_fn(x2))
-        self.assertEqual(counter.frame_count, 2)
-
-    @torch._dynamo.config.patch(capture_scalar_outputs=True)
-    def test_deferred_runtime_asserts(self):
-        @torch.compile(fullgraph=True, backend="eager")
-        def f(x):
-            y = x.item()
-            torch._check(y >= 0)
-            if y >= 0:
-                return x * 2
-            else:
-                return x * 3
-
-        f(torch.tensor([3]))
-        self.assertRaises(RuntimeError, lambda: f(torch.tensor([-2])))
-
-    def test_addr_alpha_beta_out(self):
-        inp = torch.randn(2, 3)
-        vec1 = torch.randn(2)
-        vec2 = torch.randn(3)
-        alpha = 2
-        beta = 5
-
-        out = torch.zeros(2, 3)
-        compile_out = torch.zeros(2, 3)
-
-        torch.addr(inp, vec1, vec2, alpha=alpha, beta=beta, out=out)
-        compiled_fn = torch.compile(torch.addr, dynamic=True, backend="eager")
-        compiled_fn(inp, vec1, vec2, alpha=alpha, beta=beta, out=compile_out)
-        self.assertTrue(same(out, compile_out))
-
     def test_setattr_requires_grad_graph_breaks(self):
         def fn(x):
             z = x + 4
@@ -4799,63 +2714,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         opt = torch.compile(later, backend="eager", fullgraph=True)
         self.assertIsNone(opt(torch.nn.Linear(4, 3), x)[1])
 
-    def test_dynamic_shapes_double_not_equal(self):
-        # https://github.com/pytorch/pytorch/issues/113393
-        def fn(x):
-            if x.size() != (5, 1, 2, 3):
-                return x.cos()
-            return x.sin()
-
-        opt_fn = torch.compile(fn, backend="eager")
-
-        x = torch.ones(5, 1, 2, 3)
-        x2 = torch.ones(5, 1, 3, 4)
-        self.assertEqual(fn(x), opt_fn(x))
-        self.assertEqual(fn(x2), opt_fn(x2))
-
-    def test_user_defined_object_callable(self):
-        # https://github.com/pytorch/pytorch/issues/114019
-        class MyCallable:
-            def __call__(self, x):
-                return x + 1
-
-        def fn(x):
-            # Create in graph - will not have source
-            return MyCallable()(x)
-
-        fn_opt = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(fn_opt(torch.zeros(1)), fn(torch.zeros(1)))
-
-    @torch._dynamo.config.patch(log_compilation_metrics=True)
-    def test_many_views_with_mutation(self):
-        # When symbolic storage offsets were added in #113734, tensors_definitely_do_not_overlap
-        # began adding shape guards - a quadratic amount relative to the number of inputs.
-        # Test this configuration, and test that a reasonable number of guards are added.
-        # Note, when dynamic shapes are turned on, this test fails and we still get quadratic guards.
-        def fn(x):
-            x[0].relu_()
-            return torch.cat(x).sum()
-
-        AMT = 32
-        src = torch.rand(16 * (AMT + 1))
-
-        x = [src.as_strided((4, 4), (4, 1), 3 + 16 * i) for i in range(AMT)]
-
-        torch._dynamo.reset()
-        torch._dynamo.utils.clear_compilation_metrics()
-
-        torch.compile(fn, backend="aot_eager")(x)
-
-        all_metrics = torch._dynamo.utils.get_compilation_metrics()
-
-        total_guards = sum(metric.guard_count for metric in all_metrics)
-        self.assertLess(total_guards, AMT * 8)
-
-        total_shape_env_guards = sum(
-            metric.shape_env_guard_count for metric in all_metrics
-        )
-        self.assertLess(total_shape_env_guards, AMT * 8)
-
     # https://github.com/pytorch/pytorch/issues/118799
     def test_subclass_graph_output_repro(self):
         @torch._dynamo.allow_in_graph
@@ -4910,93 +2768,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(opt_fn("10"), fn("10"))
         self.assertEqual(cnt.frame_count, 4)
 
-    @parametrize(
-        "backend",
-        ["eager", "aot_eager", "inductor"],
-    )
-    @parametrize(
-        "func_name",
-        ["func1", "func2", "func3"],
-    )
-    def test_tensor_set_data(self, backend, func_name):
-        # https://github.com/pytorch/pytorch/issues/113030
-        def func1(x, y):
-            x.data = y
-            x.add_(1)
-            return x
-
-        def func2(x, y):
-            x.data = y
-            y.data = torch.zeros([0])
-            return x
-
-        def func3(x, y):
-            z = x
-            x.data = y
-            y.data = torch.zeros([0])
-            return torch.tensor(x is z)
-
-        funcs = {"func1": func1, "func2": func2, "func3": func3}
-        func = funcs[func_name]
-
-        if backend != "eager" and func is func1:
-            # add_ not working w/ aot_autograd?
-            return
-
-        torch._dynamo.reset()
-        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
-
-        requires_grad = func is not func1
-        compiled_fn = torch.compile(func, backend=cnt, fullgraph=not requires_grad)
-        for _ in range(5):
-            # Inputs
-            eager_a = torch.ones([6], requires_grad=requires_grad)
-            compiled_a = torch.ones([6], requires_grad=requires_grad)
-
-            eager_b = torch.ones([6], requires_grad=requires_grad)
-            compiled_b = torch.ones([6], requires_grad=requires_grad)
-
-            # Eager
-            out_eager = func(eager_a, eager_b)
-            # Compiled
-            out_compiled = compiled_fn(compiled_a, compiled_b)
-            self.assertEqual(eager_a, compiled_a)
-            self.assertEqual(eager_b, compiled_b)
-            self.assertTrue(torch.equal(out_eager, out_compiled))
-
-            # func1 hits a leaf Variable that requires grad is being used in an in-place operation
-            if requires_grad:
-                bwd_inp_eager = torch.randn([6])
-                bwd_inp_compiled = torch.clone(bwd_inp_eager)
-                eager_a.backward(bwd_inp_eager)
-                compiled_a.backward(bwd_inp_compiled)
-                self.assertEqual(eager_a.grad, compiled_a.grad)
-
-        # Prove guarding works - we run the compiled_fn 5 times
-        # frame_count should remain stable after the first run.
-        self.assertEqual(cnt.frame_count, 2 if func is func3 else 1)
-        if requires_grad:
-            graph_break_reasons = "\n".join(
-                torch._dynamo.utils.counters["graph_break"].keys()
-            )
-            self.assertIn(
-                "setattr() on Tensor.data with different shape", graph_break_reasons
-            )
-
-    def test_tensor_set_data_mismatched_dtype(self):
-        def func(x, y):
-            x.data = y.to(dtype=torch.bfloat16)
-
-        x1 = torch.tensor([], dtype=torch.float32)
-        x2 = torch.tensor([], dtype=torch.float32)
-        y1 = torch.tensor([1, 2, 3], dtype=torch.float32)
-        y2 = torch.tensor([1, 2, 3], dtype=torch.float32)
-        func(x1, y1)
-        torch.compile(func, backend="eager")(x2, y2)
-        self.assertEqual(x1, x2)
-        self.assertEqual(x1.data, x2.data)
-        self.assertEqual(y1, y2)
-
     def test_user_ctor_ctx_manager(self):
         class UserCtxManager:
             def __enter__(self):
@@ -5014,54 +2785,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         x = torch.rand([2, 2])
         opt_fn(x, x)
         self.assertExpectedInline(cnt.frame_count, """1""")
-
-    @torch._dynamo.config.patch(capture_scalar_outputs=True)
-    def test_unbacked_arange_in_bounds(self):
-        # see https://github.com/pytorch/pytorch/issues/113002
-        class PaddingNet(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-
-            def forward(self, lengths):
-                max_seq_len = lengths.max().item()
-                row_vector = torch.arange(0, max_seq_len, 1)
-                matrix = torch.unsqueeze(lengths, dim=-1)
-                mask = row_vector < matrix
-                mask = mask.type(torch.float32)
-                mask_3d_btd = mask[:, :, None]
-                return mask_3d_btd
-
-        model = PaddingNet()
-        lengths = torch.tensor([5, 4, 4, 4], dtype=torch.int32)
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(model, backend=cnt, fullgraph=True)
-        opt_fn(lengths)
-        self.assertEqual(cnt.frame_count, 1)
-
-    def test_overlapping_inputs_with_dynamic_shapes_error(self):
-        @torch.compile(backend="aot_eager")
-        def fn(a, b, c, d, e, f):
-            a.mul_(2)
-            b.mul_(2)
-            c.mul_(2)
-            d.mul_(2)
-            e.mul_(2)
-            f.mul_(2)
-
-            base = torch.ones(2, 20)
-            a = base[:, 0:2]
-            b = base[:, 2:4]
-            c = base[:, 4:6]
-            d = base[:, 6:8]
-            e = base[:, 8:10]
-            f = base[:, 10:12]
-            f2 = base[:, 10:14]
-            fn(a, b, c, d, e, f)
-            with self.assertRaisesRegex(
-                AssertionError, "is being compiled with dynamic shapes"
-            ):
-                fn(a, b, c, d, e, f2)
 
     def test_user_ctor_ctx_manager_custom_init(self):
         class UserCtxManager:
@@ -5114,49 +2837,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             self.assertExpectedInline(cnt.frame_count, """2""")
         else:
             self.assertExpectedInline(cnt.frame_count, """1""")
-
-    def test_many_overlapping_inputs_does_not_explode_guards(self):
-        from torch._dynamo.backends.common import aot_autograd
-
-        # Before, this was (9702, 0)
-        num_shape_guards = None
-        num_aot_guards = None
-        num_compiles = 0
-
-        def guard_count_backend(gm, *args):
-            nonlocal num_shape_guards
-            nonlocal num_aot_guards
-            nonlocal num_compiles
-            num_shape_guards = len(
-                torch._guards.TracingContext.try_get().fake_mode.shape_env.guards
-            )
-            num_aot_guards = len(
-                torch._guards.TracingContext.try_get().guards_context.aotautograd_guards
-            )
-            num_compiles += 1
-            return gm
-
-        aot_guard_counter = aot_autograd(fw_compiler=guard_count_backend)
-
-        @torch.compile(backend=aot_guard_counter, dynamic=True)
-        def f(*args):
-            for a in args:
-                a.add_(1)
-
-        x = torch.ones(1000, requires_grad=True)
-        args = x.split(10)
-
-        with torch.no_grad():
-            f(*args)
-        # In this example, there were 4950 guards (roughly (# tensors) ^ 2 // 2),
-        # because every pair of aliased inputs needs a guard.
-        self.assertTrue(num_aot_guards < 5000)
-        # But there are no dynamic shape guards.
-        self.assertEqual(num_shape_guards, 0)
-        # don't recompile
-        with torch.no_grad():
-            f(*args)
-        self.assertEqual(num_compiles, 1)
 
     def test_issue134451(self):
         class BoundingBox2DIndex(IntEnum):
@@ -5252,21 +2932,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         else:
             self.fail("expected exception")
 
-    def test_udf_classes_reconstruction(self):
-        def fn(x):
-            o = T(5)
-            return o.x + x
-
-        opt_fn = torch.compile(fn, backend="eager")
-        T = IncByOne
-
-        x = torch.randn(4)
-        self.assertEqual(fn(x), opt_fn(x))
-
-        # This should recompile
-        T = IncByTwo
-        self.assertEqual(fn(x), opt_fn(x))
-
     def test_contains_range_constprop(self):
         def fn(x):
             # dynamo should const prop to False
@@ -5278,99 +2943,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager")
         x = torch.zeros(4)
         self.assertEqual(fn(x), opt_fn(x))
-
-    # https://github.com/pytorch/pytorch/issues/104505
-    def test_as_strided_on_base_with_mutation_works(self):
-        def foo(a):
-            f = a.as_strided((2,), (1,), 0)
-            f.add_(1.0)
-            return a
-
-        a = torch.randn(2, 4)
-        a_ref = a.clone()
-        out_ref = foo(a_ref)
-        f_compiled = torch.compile(foo, backend="aot_eager")
-        out = f_compiled(a)
-        self.assertEqual(out_ref, out)
-        self.assertEqual(a_ref, a)
-
-    # https://github.com/pytorch/pytorch/issues/104505
-    def test_as_strided_on_existing_view_banned(self):
-        def foo(a):
-            e = a.diagonal()
-            f = e.as_strided((2,), (1,), 0)
-            f.add_(1.0)
-            return a
-
-        a = torch.randn(2, 4)
-        a_ref = a.clone()
-        foo(a_ref)
-        f_compiled = torch.compile(foo, backend="aot_eager")
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "encountered a mutation on a view chain of length 2, where view 1 was an as_strided",
-        ):
-            f_compiled(a)
-        # See https://github.com/pytorch/pytorch/issues/161010
-
-    # https://github.com/pytorch/pytorch/issues/185888
-    @parametrize("backend", ["eager", "inductor"])
-    def test_as_strided_inplace_internal_tensor_metadata(self, backend):
-        def fn():
-            x = torch.arange(4.0)
-            y = x.as_strided_((2, 2), (2, 1))
-            observer = torch.max(y)
-            return (
-                y,
-                x.size(),
-                x.shape,
-                x.dim(),
-                y.size(),
-                x.stride(),
-                y.stride(),
-                observer,
-            )
-
-        eager = fn()
-        compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=True)
-        actual = compiled()
-
-        self.assertEqual(actual[0], eager[0])
-        self.assertEqual(tuple(actual[1]), tuple(eager[1]))
-        self.assertEqual(tuple(actual[2]), tuple(eager[2]))
-        self.assertEqual(actual[3], eager[3])
-        self.assertEqual(tuple(actual[4]), tuple(eager[4]))
-        self.assertEqual(tuple(actual[5]), tuple(eager[5]))
-        self.assertEqual(tuple(actual[6]), tuple(eager[6]))
-        self.assertEqual(actual[7], eager[7])
-
-    # https://github.com/pytorch/pytorch/issues/185888
-    @parametrize("backend", ["eager", "inductor"])
-    def test_as_strided_inplace_internal_tensor_symbolic_metadata(self, backend):
-        def fn(inp):
-            x = torch.arange(16.0)
-            n = inp.size(0)
-            y = x.as_strided_((n,), (2,))
-            return (
-                x.size(),
-                y.size(),
-                x.stride(),
-                y.stride(),
-                x.is_contiguous(),
-                y.is_contiguous(),
-            )
-
-        inp = torch.empty(5)
-        eager = fn(inp)
-        compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=True)
-        actual = compiled(inp)
-
-        self.assertEqual(tuple(actual[0]), tuple(eager[0]))
-        self.assertEqual(tuple(actual[1]), tuple(eager[1]))
-        self.assertEqual(tuple(actual[2]), tuple(eager[2]))
-        self.assertEqual(tuple(actual[3]), tuple(eager[3]))
-        self.assertEqual(actual[4], eager[4])
-        self.assertEqual(actual[5], eager[5])
 
     # Extension of https://github.com/pytorch/pytorch/issues/161010
     # in the non memory dense case
@@ -5425,55 +2997,6 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         result2 = compiled_fn(t)
         self.assertEqual(counter, 1)
         self.assertEqual(result1, result2)
-
-    def test_dont_aggressively_write_assert(self):
-        record_graph = torch._dynamo.testing.EagerAndRecordGraphs()
-
-        @torch.compile(dynamic=True, backend=record_graph)
-        def f(x):
-            assert x.shape[0] > 3  # noqa: S101
-            assert x[0].sum() > 0  # noqa: S101
-            assert 1 % (x.shape[0] // 2) != 0  # noqa: S101
-            assert 32 * (x.shape[0] // 2) ** 2 - 16 * (x.shape[0] // 2) != 0  # noqa: S101
-            return x.cos()
-
-        f(torch.ones(6, 4))
-        graph = record_graph.graphs[0]
-        # It is bit annoying that we generate useless statements for
-        # shape guards, but DCE should be able to remove them since t
-        # there is no backed assert on them. The reason this is ok is
-        # because dynamo will only skip the assert statement, but not
-        # the instructions before it.
-
-        # The code generation can non-deterministically use either form
-        generated_code = str(graph.code).strip().replace(".gt(0)", " > 0")
-        self.assertExpectedInline(
-            generated_code,
-            """\
-def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
-    l_x_ = L_x_
-    getitem = l_x_[0]
-    sum_1 = getitem.sum();  getitem = None
-    gt = sum_1 > 0;  sum_1 = None
-    _assert_async = torch._assert_async(gt, 'assertion error');  gt = _assert_async = None
-    cos = l_x_.cos();  l_x_ = None
-    return (cos,)""",
-        )
-        for node in graph.graph.nodes:
-            if "example_value" in node.meta and isinstance(
-                node.meta["example_value"], torch._subclasses.fake_tensor.FakeTensor
-            ):
-                shape_env = node.meta["example_value"].fake_mode.shape_env
-                lower_ranges = [val.lower for val in shape_env.var_to_range.values()]
-                self.assertTrue(lower_ranges == [4, 2])
-
-        @torch.compile(dynamic=True, backend=record_graph)
-        def f_fail(x):
-            assert x.shape[0] < 3  # noqa: S101
-
-        # We graph-break here, so the failure should be eager
-        with self.assertRaisesRegex(AssertionError, ""):
-            f_fail(torch.ones(6, 4))
 
     def test_detectron2_instances_cat(self):
         class Instances:
@@ -5562,175 +3085,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         self.assertEqual(type(actual), type(expected))
         self.assertEqual(actual.__dict__, expected.__dict__)
 
-    def test_weakref_construction(self):
-        def fn(x, y):
-            x_weak = weakref.ref(x)
-            return x_weak() * y
-
-        x = torch.randn(4)
-        y = torch.randn(4)
-
-        ref = fn(x, y)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        res = opt_fn(x, y)
-        self.assertEqual(ref, res)
-
-    def test_weakref(self):
-        def fn(x_weak, weight, y):
-            if x_weak is not None and x_weak() is not weight:
-                return torch.sin(y)
-            return torch.cos(y)
-
-        weight = torch.randn(4)
-        y = torch.randn(4)
-        x_weak = weakref.ref(weight)
-
-        ref = fn(x_weak, weight, y)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        res = opt_fn(x_weak, weight, y)
-        self.assertEqual(ref, res)
-
-    # https://github.com/pytorch/pytorch/issues/159258
-    def test_weakref_proxy(self):
-        class DummyTrainer:
-            def __init__(self, x):
-                self.foo = x
-
-        class DummyModel(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.trainer = None
-
-            def foo(self):
-                return self.trainer.foo
-
-        x = torch.randn(4)
-        model = DummyModel()
-        trainer = DummyTrainer(x)
-        model.trainer = weakref.proxy(trainer)
-        compiled_foo = torch.compile(model.foo, backend="eager", fullgraph=True)
-        self.assertEqual(compiled_foo(), x)
-
-    def test_weakref_reconstruct(self):
-        def fn(x_weak, weight, y):
-            y = torch.sin(y)
-            referent = x_weak()
-            torch._dynamo.graph_break()
-            if referent is not weight:
-                return torch.sin(y)
-            return torch.cos(y)
-
-        weight = torch.randn(4)
-        y = torch.randn(4)
-        x_weak = weakref.ref(weight)
-
-        ref = fn(x_weak, weight, y)
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt)
-        res = opt_fn(x_weak, weight, y)
-        self.assertEqual(ref, res)
-        self.assertEqual(cnt.frame_count, 2)
-
-    def test_return_weakref(self):
-        def f(t):
-            t = t * 2
-            wr = weakref.ref(t)
-            return wr, t
-
-        ref_t = torch.randn(2, 2, requires_grad=True)
-        ref_y = f(ref_t)
-
-        t = ref_t.detach().clone().requires_grad_()
-        y = torch.compile(f, backend="eager", fullgraph=True)(t)
-        self.assertEqual(ref_y[0](), y[0]())
-
-    def test_weakref_del(self):
-        def fn(x_weak, y):
-            x = x_weak()
-            if x is not None:
-                return torch.sin(y)
-            return torch.cos(y)
-
-        weight = torch.randn(4)
-        x_weak = weakref.ref(weight)
-        y = torch.randn(4)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        ref = fn(x_weak, y)
-        res = opt_fn(x_weak, y)
-        self.assertEqual(ref, res)
-
-        del weight
-        gc.collect()
-        ref = fn(x_weak, y)
-        res = opt_fn(x_weak, y)
-        self.assertEqual(ref, res)
-
-    # The programming model around (weak)references is that we DO NOT guarantee
-    # any behavior that depends on deallocation order. We do guarantee "eventual consistency",
-    # that is, after the torch.compile'd function is finished running (including any graph breaks),
-    # refcount semantics will match eager's.
-    @skipIfWindows(msg="TODO: (xuhancn) fix, AssertionError: False is not true")
-    def test_weakref_callback(self):
-        called1 = False
-
-        def callback1(ref):
-            nonlocal called1
-            called1 = True
-            if not torch.compiler.is_compiling():
-                raise RuntimeError("callback1 expected to be compiled")
-
-        # weakref callbacks that should be called in the compiled region will be compiled.
-        # But the exact place in the compiled code that the callback is made is undefined.
-        @torch.compile(backend="eager")
-        def fn(x):
-            y = x + 1
-            ref = weakref.ref(y, callback1)
-            torch._dynamo.graph_break()
-            return ref
-
-        fn(torch.ones(3))
-        self.assertTrue(called1)
-
-        called2 = False
-
-        def callback2(ref):
-            nonlocal called2
-            called2 = True
-            if torch.compiler.is_compiling():
-                raise RuntimeError("callback2 expected to not be compiled")
-
-        # weakref callbacks that fire outside the compiled region work
-        @torch.compile(backend="eager")
-        def gn(x):
-            y = x + 1
-            ref = weakref.ref(y, callback2)
-            torch._dynamo.graph_break()
-            return y, ref
-
-        y, _ = gn(torch.ones(3))
-        del y
-        self.assertTrue(called2)
-
-        def callback3(ref):
-            raise RuntimeError("callback3 should not be called")
-
-        # The callback will NOT be called if both the weakref and the referrent are
-        # deleted in the same compiled region (graph breaks act like a "memory sync"
-        # and thus make things tricky - the callback is actually expected to be called).
-        # This test does NOT mean that this behavior is part of the (weak)ref programming
-        # model, but rather reminds us that this is an intentionally allowed weakref-Dynamo behavior.
-        @torch.compile(backend="eager")
-        def hn(x):
-            y = x + 1
-            _ = weakref.ref(y, callback3)
-
-        hn(torch.ones(3))
-
     #     @torch._functorch.config.patch(
     #         recompute_views=True,
     #     )
@@ -5795,189 +3149,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
     #     return [mm, getitem]""",
     #         )
     #         self.assertEqual(out_ref, out_test)
-
-    def test_super_in_staticmethod(self):
-        class A:
-            @staticmethod
-            def foo():
-                return super().__init__()
-
-        def fn(obj):
-            return obj.foo()
-
-        obj = A()
-
-        with self.assertRaisesRegex(RuntimeError, r"super\(\)"):
-            fn(obj)
-
-        with self.assertRaisesRegex(RuntimeError, r"super\(\)"):
-            torch.compile(backend="eager")(fn)(obj)
-
-    def test_super_staticmethod(self):
-        class Parent:
-            @staticmethod
-            def greet():
-                return 5
-
-        class Child(Parent):
-            @staticmethod
-            def greet(x):
-                return x * super(Child, Child).greet()
-
-        child = Child()
-
-        def fn(x):
-            return child.greet(x)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.ones(4)
-        ref = fn(x)
-        res = opt_fn(x)
-        self.assertEqual(ref, res)
-
-    def test_super_classmethod(self):
-        class Parent:
-            @classmethod
-            def greet(cls):
-                if cls == Parent:
-                    return 4
-                if cls == Child:
-                    return 3
-                if cls == GrandChild:
-                    return 5
-                return 2
-
-        class Child(Parent):
-            def greet(self, x):
-                return x * super().greet()
-
-        class GrandChild(Child):
-            pass
-
-        grand_child = GrandChild()
-
-        def fn(x):
-            return grand_child.greet(x)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.ones(4)
-        ref = fn(x)
-        res = opt_fn(x)
-        self.assertEqual(ref, res)
-
-    def test_super_classmethod_inheritance(self):
-        class GrandParent:
-            @classmethod
-            def greet(cls, x):
-                return cls.A * x
-
-        class Parent(GrandParent):
-            @classmethod
-            def greet(cls, x):
-                return super().greet(x)
-
-        class Child(Parent):
-            A = 5
-
-            @classmethod
-            def greet(cls, x):
-                return super().greet(x)
-
-        child = Child()
-
-        def fn(x):
-            return child.greet(x)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.ones(4)
-        ref = fn(x)
-        res = opt_fn(x)
-        self.assertEqual(ref, res)
-
-    def test_super_classmethod_plain_function(self):
-        class Parent:
-            def greet(*args):
-                return len(args)
-
-        class Child(Parent):
-            @classmethod
-            def greet(cls, x):
-                return x + super().greet()
-
-        def fn(x):
-            return Child.greet(x)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.ones(4)
-        ref = fn(x)
-        res = opt_fn(x)
-        self.assertEqual(ref, res)
-
-    def test_super_metaclass_method(self):
-        class MetaBase(type):
-            def plain(*args):
-                return len(args)
-
-            @staticmethod
-            def static(*args):
-                return len(args)
-
-        class Meta(MetaBase):
-            def plain(cls):
-                return super().plain()
-
-            def static(cls):
-                return super().static()
-
-        class A(metaclass=Meta):
-            pass
-
-        def fn(x):
-            return x + A.plain() * 10 + A.static()
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.ones(4)
-        ref = fn(x)
-        res = opt_fn(x)
-        self.assertEqual(ref, res)
-
-    def test_super_diamond(self):
-        class A:
-            def __init__(self):
-                super().__init__()
-                self.a = 5
-
-        class Nothing:
-            pass
-
-        class B(Nothing, A):
-            def __init__(self):
-                super().__init__()
-                self.b = 10
-
-            def run(self, x):
-                return self.a * self.b * x
-
-        def fn(x):
-            b = B()
-            return b.run(x)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.randn(4)
-        ref = fn(x)
-        res = opt_fn(x)
-        self.assertEqual(ref, res)
-
-    def test_vc_bumped_in_inference_graph(self):
-        @torch.compile(backend="eager")
-        def f(x):
-            return x.mul_(2)
-
-        x = torch.randn(4)
-        vc_before = x._version
-        f(x)
-        vc_after = x._version
-        self.assertTrue(vc_after > vc_before)
 
     def test_nn_module_callable(self):
         class M(nn.Module):
@@ -6058,28 +3229,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         self.assertEqual(v.foo, 200)
         self.assertEqual(v.data.shape, (10, 20))
         self.assertEqual(type(v), Matrix)
-
-    def test_classmethod_with_slots(self):
-        class Mock:
-            __slots__ = ("_a",)
-
-            def __init__(self):
-                self._a = 2
-
-            @classmethod
-            def _m(cls):
-                return 3
-
-            def run(self, x):
-                return torch.sin(x) * self._a * self._m()
-
-        def fn(x):
-            mock = Mock()
-            return mock.run(x)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.randn(4)
-        self.assertEqual(fn(x), opt_fn(x))
 
     def test_nn_parametrize(self):
         class Module(nn.Module):
@@ -6292,21 +3441,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), opt_fn(x))
 
-    def test_hasattr_builtin(self):
-        class MyClass:
-            foo: int = 1
-
-        def func(x, m):
-            if getattr(type(m), "foo", 0):
-                return x + MyClass.foo
-            return x
-
-        opt_func = torch.compile(func, backend="eager", fullgraph=True)
-        m = MyClass()
-        x = torch.zeros(())
-        self.assertEqual(func(x, m), opt_func(x, m))
-        self.assertEqual(func(x, 0), opt_func(x, 0))
-
     def test_grad(self):
         # Write to `grad` or `_grad` should reflective in reading from the other,
         # and should be codegen-ed.
@@ -6431,26 +3565,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
             self.assertEqual(compiled, eager)
             self.assertEqual(len(compile_nodes), 0)
 
-    def test_negative_floor_div_solve(self):
-        class CompiledClass(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.nums = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
-                self.t = 5
-
-            def forward(self):
-                self.num = self.nums[self.t // 12]
-                self.t += 1
-                return self.num
-
-        m = CompiledClass()
-        m = torch.compile(m, backend="eager")
-
-        # the first call works
-        m()
-        # the second call causes a failure
-        m()
-
     # https://github.com/pytorch/pytorch/issues/121621
     def test_tensor_random(self):
         def random_op(tensor, args, kwargs):
@@ -6475,23 +3589,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         uniform_op(tensor, [-10], {"to": 10})
         uniform_op(tensor, [-10, 10], {})
 
-    def test_data_attr_mutation_after_saved_for_bw(self):
-        def f(x):
-            out = x.sin()
-            x.data.mul_(2)
-            return out
-
-        x = torch.randn(4, requires_grad=True)
-        x_test = x.detach().clone().requires_grad_(True)
-
-        out = f(x)
-        out_test = torch.compile(f, backend="aot_eager")(x_test)
-        self.assertEqual(out, out_test)
-
-        out.sum().backward()
-        out_test.sum().backward()
-        self.assertEqual(x.grad, x_test.grad)
-
     # https://github.com/pytorch/pytorch/issues/128072
     def test_map_with_multiple_args(self):
         def f(a, b):
@@ -6514,28 +3611,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         inps = gen_inps(3, 5)
         self.assertEqual(type(g(*inps)), type(opt_g(*inps)))
         self.assertEqual(tuple(g(*inps)), tuple(opt_g(*inps)))
-
-    def test_staticmethod_allow_in_graph(self):
-        class MyClass:
-            i = 3
-
-            @staticmethod
-            def foo_inner(x):
-                return torch.mul(x, MyClass.i)
-
-            # if dynamo inlines with fullgraph, will error
-            # verify that dynamo doesn't inline
-            @staticmethod
-            @torch._dynamo.allow_in_graph
-            def foo1(x):
-                torch._dynamo.graph_break()
-                return MyClass.foo_inner(x)
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def f_bad(x):
-            return MyClass.foo1(x)
-
-        f_bad(torch.ones(2, 2))
 
     def test_guard_with_tuple_mutation(self):
         class Foo:
@@ -6597,65 +3672,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
 
         self.assertTrue(out.dtype == torch.complex64)
         self.assertEqual(out, expected_complex)
-
-    # https://github.com/pytorch/pytorch/issues/132200
-    def test_partitioner_cse_respects_mutation_boundaries(self):
-        set_available = hasattr(torch.ops, "fsdp") and hasattr(torch.ops.fsdp, "set_")
-        if not set_available:
-            return
-
-        @torch.compile(backend="aot_eager_decomp_partition")
-        def f(x, l):
-            # z0 and z1 can be CSEd
-            z0 = x.sin()
-            z1 = x.sin()
-            y = x + 1
-            torch.ops.fsdp.copy_.default(x, y)
-            # z3 and z3 can be CSEd with each other,
-            # but *not* with z0/z1 (they cross a mutation boundary)
-            z2 = x.sin()
-            z3 = x.sin()
-            return z0, z1, z2, z3, l**2
-
-        x = torch.randn(3)
-        x_clone = x.clone()
-        l = torch.randn(3, requires_grad=True)
-        z0, z1, z2, z3, _ = f(x, l)
-
-        # the partitioner runs CSE. We expect that of the 4 sin() ops above:
-        # - the first 2 are CSE'd
-        # - the last 2 are CSE'd
-        # - the set_() op in the middle is a mutation barrier, preventing CSE
-        self.assertEqual(z0, (x_clone).sin())
-        self.assertEqual(z1, (x_clone).sin())
-        self.assertEqual(z2, (x_clone + 1).sin())
-        self.assertEqual(z3, (x_clone + 1).sin())
-
-    # https://github.com/pytorch/pytorch/issues/132197
-    def test_fsdp_set_input_mutation_applied_when_input_gets_no_gradients(self):
-        set_available = hasattr(torch.ops, "fsdp") and hasattr(torch.ops.fsdp, "set_")
-        if not set_available:
-            return
-
-        @torch.compile(backend="aot_eager_decomp_partition")
-        def f(x, l):
-            z = x.sin()  # noqa: F841
-            y = x + 1
-            # graph input has its storage mutated
-            torch.ops.fsdp.copy_.default(x, y)
-            z2 = x.sin()
-            return z2, l**2
-
-        x = torch.randn(3)
-        x_test = x.clone()
-        l = torch.randn(3, requires_grad=True)
-        result, _ = f(x, l)
-        result_test, _ = torch.compile(f, backend="aot_eager_decomp_partition")(
-            x_test, l
-        )
-
-        self.assertEqual(result, result_test)
-        self.assertEqual(x, x_test)
 
     # https://github.com/pytorch/pytorch/issues/167009
     def test_inbuilt_nn_module_forward_after_hook_graph_break(self):
@@ -6792,24 +3808,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
 
         self.assertTrue(cnt.frame_count <= 2)
 
-    def test_unsqueeze_mul_strides(self):
-        # This is a case where we had an input that was marked unbacked:
-        # size=[2, u0], stride=[1, 1] which is bad. We want it to actually
-        # be size=[2, u0], stride=[u0, 1]. See more in the issue below:
-        # https://github.com/pytorch/pytorch/issues/142024
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(aot6_sub_58, aot6_mul_170):
-            aot6_unsqueeze_14 = torch.ops.aten.unsqueeze.default(aot6_mul_170, 1)
-            return torch.ops.aten.mul.Tensor(aot6_sub_58, aot6_unsqueeze_14)
-
-        aot6_sub_58 = torch.randn(2, 1)
-        torch._dynamo.decorators.mark_unbacked(aot6_sub_58, 1)
-        aot6_mul_170 = torch.randn(2)
-
-        # No assert necessary since this used to crash.
-        fn(aot6_sub_58, aot6_mul_170)
-
     def test_optimized_module_training(self):
         mod = torch.nn.Linear(3, 3)
         mod.eval()
@@ -6857,142 +3855,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         res = opt_mod(x)
 
         self.assertEqual(ref, res)
-
-    @parametrize(
-        "tensor_kind",
-        ["tensor", "parameter", "parameter_subclass", "tensor_subclass"],
-    )
-    @parametrize("dynamic", [False, True])
-    def test_tensor_data_different_shape_graph_breaks(self, tensor_kind, dynamic):
-        class ParameterSubclass(torch.nn.Parameter):
-            pass
-
-        class TensorSubclass(torch.Tensor):
-            @staticmethod
-            def __new__(cls, data):
-                return torch.Tensor._make_subclass(cls, data, data.requires_grad)
-
-        class Model(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                if tensor_kind == "tensor":
-                    self.tensor = torch.randn(3, requires_grad=True)
-                elif tensor_kind == "parameter_subclass":
-                    self.tensor = ParameterSubclass(torch.randn(3))
-                elif tensor_kind == "tensor_subclass":
-                    self.tensor = torch.nn.Parameter(TensorSubclass(torch.randn(3)))
-                else:
-                    self.tensor = torch.nn.Parameter(torch.randn(3))
-
-            def forward(self, x):
-                self.tensor.data = x
-                return (self.tensor * x).sum()
-
-        x = torch.randn(5)
-
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported,
-            "Tensor.data with different shape",
-        ):
-            torch.compile(
-                Model(), backend="aot_eager", dynamic=dynamic, fullgraph=True
-            )(x)
-
-        model = Model()
-        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
-        actual = torch.compile(model, backend=counter, dynamic=dynamic)(x)
-
-        self.assertEqual(actual, (x * x).sum())
-        actual.backward()
-        self.assertEqual(model.tensor.grad, x)
-        self.assertGreater(counter.op_count, 0)
-
-    def test_parameter_data_unproven_same_shape_graph_breaks(self):
-        class Model(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.param = torch.nn.Parameter(torch.randn(3))
-
-            def forward(self, x):
-                self.param.data = x
-                return self.param.sin()
-
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported,
-            "Tensor.data with different shape",
-        ):
-            torch.compile(Model(), backend="aot_eager", dynamic=True, fullgraph=True)(
-                torch.randn(3)
-            )
-
-    @torch._dynamo.config.patch(force_parameter_static_shapes=False)
-    def test_parameter_data_same_shape_dynamic_fullgraph(self):
-        class Model(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.param = torch.nn.Parameter(torch.randn(3))
-
-            def forward(self):
-                self.param.data = self.param.data.clone()
-                return self.param.sin().sum()
-
-        model = Model()
-        torch._dynamo.mark_dynamic(model.param, 0)
-        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
-        compiled = torch.compile(model, backend=counter, dynamic=True, fullgraph=True)
-
-        expected = model.param.sin().sum()
-        self.assertEqual(compiled(), expected)
-        self.assertEqual(counter.frame_count, 1)
-
-        model.param.data = torch.randn(5)
-        expected = model.param.sin().sum()
-        self.assertEqual(compiled(), expected)
-        self.assertEqual(counter.frame_count, 1)
-        self.assertGreater(counter.op_count, 0)
-
-    @torch._dynamo.config.patch(capture_scalar_outputs=True)
-    def test_parameter_data_unbacked_shape_graph_breaks(self):
-        class Model(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.param = torch.nn.Parameter(torch.randn(3))
-
-            def forward(self, x, length):
-                self.param.data = x[: length.item()]
-                return self.param.sum()
-
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported,
-            "Tensor.data with different shape",
-        ):
-            torch.compile(Model(), backend="aot_eager", fullgraph=True)(
-                torch.randn(5), torch.tensor(4)
-            )
-
-    def test_parameter_data_different_shape_local_no_grad_graph_breaks(self):
-        class Model(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.param = torch.nn.Parameter(torch.randn(3))
-
-            def forward(self, x):
-                with torch.no_grad():
-                    self.param.data = x
-                return (self.param * x).sum()
-
-        x = torch.randn(5)
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported,
-            "Tensor.data with different shape",
-        ):
-            torch.compile(Model(), backend="aot_eager", fullgraph=True)(x)
-
-        model = Model()
-        actual = torch.compile(model, backend="aot_eager")(x)
-        self.assertEqual(actual, (x * x).sum())
-        actual.backward()
-        self.assertEqual(model.param.grad, x)
 
     def test_deepspeed_zero3_partitioned_parameter_hooks(self):
         class FakeZeRO:
@@ -7086,62 +3948,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         self.assertEqual(enc_explicit, _io.text_encoding("utf-8"))
         self.assertEqual(enc_default, _io.text_encoding(None))
 
-    # https://github.com/pytorch/pytorch/issues/88813
-    def test_return_value_duplication_tensor(self) -> None:
-        def fn(val: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            return val * 2, val * 2
-
-        x = torch.randn(2, requires_grad=True)
-
-        expect = fn(x)
-        self.assertNotEqual(
-            expect[0].untyped_storage().data_ptr(),
-            expect[1].untyped_storage().data_ptr(),
-        )
-
-        actual = torch.compile(fn, backend="aot_eager")(x)
-        self.assertNotEqual(
-            actual[0].untyped_storage().data_ptr(),
-            actual[1].untyped_storage().data_ptr(),
-        )
-
-    # https://github.com/pytorch/pytorch/issues/114344
-    def test_return_value_duplication_mixed_grad(self) -> None:
-        def fn(val: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            with torch.no_grad():
-                out0 = val + 1
-            out1 = val + 1
-            return out0, out1
-
-        x = torch.randn(2, requires_grad=True)
-
-        with torch.enable_grad():
-            expect = fn(x)
-            actual = torch.compile(fn, backend="aot_eager")(x)
-
-            self.assertEqual(expect[0].requires_grad, actual[0].requires_grad)
-            self.assertEqual(expect[1].requires_grad, actual[1].requires_grad)
-
-    # https://github.com/pytorch/pytorch/pull/134726#discussion_r1738774371
-    def test_return_value_duplication_scalar(self) -> None:
-        def fn(val: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            x, y = val * 2, val * 2
-            return x[0], y[0]
-
-        x = torch.randn(2, requires_grad=True)
-
-        expect = fn(x)
-        self.assertNotEqual(
-            expect[0].untyped_storage().data_ptr(),
-            expect[1].untyped_storage().data_ptr(),
-        )
-
-        actual = torch.compile(fn, backend="aot_eager")(x)
-        self.assertNotEqual(
-            actual[0].untyped_storage().data_ptr(),
-            actual[1].untyped_storage().data_ptr(),
-        )
-
     def test_torch_compile_in_compile_frame(self):
         def gn(x, c=None):
             if c is None:
@@ -7156,22 +3962,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         ref = outer_func(x)
         res = compile_outer(x)
         self.assertEqual(ref, res)
-
-    @unittest.skipIf(not HAS_MSGSPEC, "missing msgspec package")
-    def test_c_defined_metaclass(self):
-        class User(msgspec.Struct):
-            """A new type describing a User"""
-
-            name: str
-            value: int
-
-        def fn(x):
-            u = User("alice", 10)
-            return x * u.value
-
-        x = torch.randn(4)
-        opt_fn = torch.compile(fn, backend="eager")
-        self.assertEqual(fn(x), opt_fn(x))
 
     @unittest.skipIf(not HAS_OMEGACONF, "missing omegaconf package")
     def test_omegaconf_dictconfig(self):
@@ -7345,16 +4135,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         for _ in range(2):
             make_dist_and_execute(torch.randn(10), SubCateg)
 
-    def test_bitwise_print_precedence(self):
-        import math
-
-        @torch.compile(fullgraph=True, dynamic=True, backend="eager")
-        def f(x):
-            torch._check(math.floor((x.size(0) | 3) * 4) == 12)
-            return x.sin()
-
-        f(torch.randn(2))
-
     def test_tensor_split_within_device_cm(self):
         @torch.compile(fullgraph=True, backend="eager")
         def split(x):
@@ -7398,18 +4178,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         res = opt_mod(x)
         self.assertEqual(ref, res)
 
-    def test_symnode_is_op(self):
-        @torch.compile(backend="eager", fullgraph=True, dynamic=True)
-        def f(x, xs):
-            if x.size(0) is xs:
-                return x + 1
-            else:
-                return x * 2
-
-        t = torch.randn(2)
-        res = f(t, [1, 2])
-        self.assertEqual(t * 2, res)
-
     def test_compile_copy__int_overload(self):
         @torch.compile(backend="aot_eager", fullgraph=True)
         def f(x):
@@ -7418,82 +4186,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         t = torch.zeros(2)
         res = f(t)
         self.assertEqual(torch.ones_like(t), res)
-
-    def test_symnode_is_not_op(self):
-        @torch.compile(backend="eager", fullgraph=True, dynamic=True)
-        def f(x, xs):
-            if x.size(0) is not xs:
-                return x + 1
-            else:
-                return x * 2
-
-        t = torch.randn(2)
-        res = f(t, [1, 2])
-        self.assertEqual(t + 1, res)
-
-    def test_symint_bitwise(self):
-        def fn(x):
-            z = x.shape[0]
-            z |= z >> 1
-            z |= z << 1
-            z &= z | (z > 1)
-            y = (z > 1) | (z <= 1)
-            # test composition with non-bitwise ops
-            z = (z | z) % 6
-            return y, z
-
-        opt_fn = torch.compile(fn, backend="eager", dynamic=True, fullgraph=True)
-        inp = torch.randn(3, 3)
-        self.assertEqual(fn(inp), opt_fn(inp))
-
-    def test_bitwise_op_guard(self):
-        # attempt evaluating a guard with BitwiseFn_bitwise_[and/or]
-        def fn(x):
-            if x.shape[0] | x.shape[1] > 4:
-                x = x + 1
-            if x.shape[0] & x.shape[1] > 2:
-                return x + 1
-            return x - 1
-
-        opt_fn = torch.compile(fn, backend="eager", dynamic=True, fullgraph=True)
-        inp = torch.randn(3, 3)
-        self.assertEqual(fn(inp), opt_fn(inp))
-
-    def test_ones_out_dynamic(self):
-        def ones_fn(size, out):
-            return torch.ones(size, out=out)
-
-        opt_model = torch.compile(ones_fn, backend="eager")
-
-        out1 = torch.empty(2, 3)
-        opt_model((2, 3), out1)
-
-        out2 = torch.empty(3, 4)
-        opt_model((3, 4), out2)
-
-    def test_zeros_out_dynamic(self):
-        def zeros_fn(size, out):
-            return torch.zeros(size, out=out)
-
-        opt_model = torch.compile(zeros_fn, backend="eager")
-
-        out1 = torch.empty(2, 3)
-        opt_model((2, 3), out1)
-
-        out2 = torch.empty(3, 4)
-        opt_model((3, 4), out2)
-
-    def test_empty_out_dynamic(self):
-        def empty_fn(size, out):
-            return torch.empty(size, out=out)
-
-        opt_model = torch.compile(empty_fn, backend="eager")
-
-        out1 = torch.empty(2, 3)
-        opt_model((2, 3), out1)
-
-        out2 = torch.empty(3, 4)
-        opt_model((3, 4), out2)
 
     def test_dataclass_in_module(self):
         @dataclasses.dataclass
@@ -7759,35 +4451,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         with self.assertRaises(torch._dynamo.exc.Unsupported):
             fn(torch.ones(3))
 
-    def test_nanmean_out(self):
-        def f(x, out):
-            torch.nanmean(x, out=out)
-
-        x = torch.randn(4)
-        out_ref = torch.tensor(0.0)
-        out_res = torch.tensor(0.0)
-
-        f(x, out_ref)
-        torch.compile(f, backend="eager", fullgraph=True)(x, out_res)
-        self.assertEqual(out_ref, out_res)
-
-    def test_gather_out_dynamic_shapes(self):
-        def f(x, index, out):
-            torch.gather(x, 1, index, sparse_grad=False, out=out)
-            return out
-
-        opt_f = torch.compile(f, backend="eager", fullgraph=True, dynamic=True)
-        for width in (2, 3):
-            x = torch.randn(1, width)
-            index = torch.randint(width, (1, 1))
-            out_ref = torch.empty(1, 1)
-            out_res = torch.empty(1, 1)
-
-            f(x, index, out_ref)
-            res = opt_f(x, index, out_res)
-            self.assertEqual(out_ref, out_res)
-            self.assertEqual(out_ref, res)
-
     @skipIfNotPy312
     def test_sys_monitoring(self):
         found_dynamo = False
@@ -7873,18 +4536,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
 
         with self.assertRaises(AssertionError):
             fn(torch.ones(3))
-
-    def test_unbind_copy_out(self):
-        def f(eye, out):
-            torch.unbind_copy(eye, out=out)
-
-        eye = torch.eye(3)
-        out_ref = (torch.zeros(3), torch.zeros(3), torch.zeros(3))
-        out_res = (torch.zeros(3), torch.zeros(3), torch.zeros(3))
-
-        f(eye, out_ref)
-        torch.compile(f, backend="eager", fullgraph=True)(eye, out_res)
-        self.assertEqual(out_ref, out_res)
 
     def test_setitem_tensor_prop(self):
         # Using the composite implicit of the forward would be incorrect
@@ -8001,35 +4652,6 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         # One graph, so no graph breaks
         self.assertEqual(backend_counter.frame_count, 1)
         self.assertEqual(len(backend_counter.graphs), 1)
-
-    def test_flex_attention_non_strict_unbacked_sequence_length(self):
-        from torch._subclasses.fake_tensor import FakeTensorMode
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        shape_env = ShapeEnv()
-        seq = shape_env.create_unbacked_symint()
-        shape_env._set_unbacked_var_to_hint_override(seq, 128)
-
-        with FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True):
-            q = torch.empty((1, 1, seq, 8), device="cpu")
-            k = torch.empty((1, 1, seq, 8), device="cpu")
-            v = torch.empty((1, 1, seq, 8), device="cpu")
-            kv_num_blocks = torch.ones((1, 1, 1), dtype=torch.int32)
-            kv_indices = torch.zeros((1, 1, 1, 1), dtype=torch.int32)
-            block_mask = BlockMask.from_kv_blocks(
-                kv_num_blocks,
-                kv_indices,
-                BLOCK_SIZE=128,
-                seq_lengths=(seq, seq),
-            )
-
-            with (
-                torch.compiler._non_strict_tracing_context(),
-                torch._dynamo.config.patch(force_compile_during_fx_trace=True),
-            ):
-                out = flex_attention(q, k, v, block_mask=block_mask)
-
-        self.assertEqual(out.shape, (1, 1, seq, 8))
 
     # https://github.com/pytorch/pytorch/issues/164990
     def test_guard_same_frame_fail_message(self):
@@ -8560,60 +5182,6 @@ SavedForBackwardsNoVcCheckAOTOutput(idx=4)
 SavedForBackwardsAOTOutput(idx=5)""",
             )
 
-    def test_move_tensor_subclass_parameter_after_compile(self):
-        aten = torch.ops.aten
-
-        class Subclass(torch.Tensor):
-            def __new__(cls, data):
-                return torch.Tensor._make_wrapper_subclass(
-                    cls, data.shape, dtype=data.dtype, device=data.device
-                )
-
-            def __init__(self, data):
-                self._data = data
-
-            def __repr__(self):
-                return f"{self.__class__.__name__}(data={self._data})"
-
-            def __tensor_flatten__(self):
-                return ["_data"], []
-
-            @classmethod
-            def __tensor_unflatten__(cls, inner_tensors, ctx, outer_size, outer_stride):
-                return cls(inner_tensors["_data"])
-
-            def __torch_function__(self, func, types, args, kwargs=None):
-                if func == torch.nn.functional.linear:
-                    return func(args[0], args[1]._data, *args[2:])
-
-                with torch._C.DisableTorchFunctionSubclass():
-                    return func(*args, **(kwargs or dict()))
-
-            def __torch_dispatch__(self, func, types, args, kwargs):
-                if func in (aten._to_copy.default, aten.detach.default):
-                    args = [x._data if isinstance(x, Subclass) else x for x in args]
-                    out = func(*args, **kwargs)
-                    return Subclass(out)
-
-                raise NotImplementedError(f"{func=}")
-
-        # Compile on CPU
-        linear = torch.nn.Linear(2, 2)
-        linear.weight = torch.nn.Parameter(Subclass(linear.weight.detach()))
-        linear.compile()
-        linear(torch.randn(1, 2))
-
-        # Check that weakrefs are cleared after compile
-        t1 = linear.weight
-        self.assertEqual(len(weakref.getweakrefs(t1)), 0)
-
-        # Already on CPU, so should just clear weakrefs
-        linear.cpu()
-
-        # Check that there is no recompile
-        with torch._dynamo.config.patch(error_on_recompile=True):
-            linear(torch.randn(1, 2, device="cpu"))
-
     def test_nested_compile_in_tensor_subclass_handling(self):
         def dequantize_impl(int4_data, scales):
             int8_data = torch.stack([int4_data << 4 >> 4, int4_data >> 4], dim=-1)
@@ -8714,43 +5282,6 @@ SavedForBackwardsAOTOutput(idx=5)""",
 
         self.assertEqual(len(inner_backend.graphs), 1)
 
-    def test_property_setter_with_dict_get_176608(self):
-        """
-        Test that property setters work correctly with __dict__.get() in compiled functions.
-        Regression test for https://github.com/pytorch/pytorch/issues/176608
-        """
-        from torch.compiler import disable
-
-        class Container:
-            def __init__(self):
-                self._len_value = 0
-
-            @property
-            def _len(self):
-                # Using __dict__.get instead of self._len_value triggers the bug
-                return self.__dict__.get("_len_value", 0)
-
-            @_len.setter
-            def _len(self, value):
-                self._len_value = value
-
-            def add(self, n):
-                self._len = self._len + n
-
-            @disable()
-            def __len__(self):
-                return self._len
-
-        c = Container()
-
-        @torch.compile(backend="eager")
-        def f(x):
-            c.add(x.shape[0])  # mutates c._len_value via property setter
-            return len(c)  # reads c._len via property getter -> __dict__.get
-
-        result = f(torch.randn(5))
-        self.assertEqual(result, 5)
-
     def test_one_hot_bounds_check_compiled(self):
         # https://github.com/pytorch/pytorch/issues/144211
         # torch.compile(one_hot) should raise on out-of-bounds indices,
@@ -8832,22 +5363,6 @@ SavedForBackwardsAOTOutput(idx=5)""",
         # Both shapes share a single graph: the symbolic clamp installs no guard
         # that would force a recompile when the length/signal relationship flips.
         self.assertEqual(cnt.frame_count, 1)
-
-    @unittest.expectedFailure
-    def test_method_dunder_dict_setitem(self):
-        # Reproducer for: getattr(obj, method_name).__dict__['key'] = value
-        # method.__dict__ is handled specially by CPython at C level (no
-        # tp_dictoffset, no Python-visible descriptor), which caused
-        # object.__getattribute__(method, "__dict__") to raise AttributeError.
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def fn(x):
-            getattr(self, self._testMethodName).__dict__["slow_test"] = True
-            return x.sin()
-
-        x = torch.randn(2)
-        _ = fn(x)
-        self.assertTrue(getattr(self, self._testMethodName).__dict__.get("slow_test"))
 
     # https://github.com/pytorch/pytorch/issues/190171
     @parametrize(
@@ -9012,46 +5527,6 @@ SavedForBackwardsAOTOutput(idx=5)""",
         x = torch.randn(3)
         self.assertEqual(opt_fn(x), fn(x))
 
-    def test_empty_out_shape_mismatch_dynamic(self):
-        def f(size, out):
-            return torch.empty(size, out=out, dtype=torch.float32)
-
-        size = [2, 3]
-
-        # Mismatched out shape should be resized to match requested size
-        out_wrong = torch.empty([1])
-        with warnings.catch_warnings(record=True):
-            warnings.simplefilter("always")
-            eager_result = f(size, out_wrong.clone())
-
-        cf = torch.compile(f, dynamic=True)  # noqa: UNSPECIFIED_BACKEND
-        with warnings.catch_warnings(record=True):
-            warnings.simplefilter("always")
-            compiled_result = cf(size, out_wrong.clone())
-
-        self.assertEqual(compiled_result.shape, eager_result.shape)
-
-        # Compatible out should pass through unchanged
-        compiled_ok = cf(size, torch.empty([2, 3]))
-        self.assertEqual(compiled_ok.shape, torch.Size([2, 3]))
-
-        # Zero-element out should be resized
-        compiled_zero = cf(size, torch.empty([0]))
-        self.assertEqual(compiled_zero.shape, torch.Size([2, 3]))
-
-    def test_udf_class_source(self):
-        class Foo:
-            pass
-
-        def fn(x):
-            foo = Foo()
-            bar = type(foo)()  # noqa: F841
-            return torch.cos(x)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.randn(4)
-        self.assertEqual(fn(x), opt_fn(x))
-
     def test_tensor_size_hasattr(self):
         def fn(x):
             if hasattr(x, "size"):
@@ -9088,126 +5563,6 @@ SavedForBackwardsAOTOutput(idx=5)""",
                 torch._dynamo.exc.Unsupported, "dual tensor input"
             ):
                 torch.compile(fn, backend="eager", fullgraph=True)(dual)
-
-    def test_swap_tensors_after_discarded_attempt(self):
-        # Issue #186796: a discarded restart/skip attempt fakifies the real
-        # params and builds guards on them, leaving weakrefs on the real params
-        # (guard TensorWeakRef, tensor_to_context WeakIdRef, fake-mode describer
-        # WeakIdRef) that block torch.utils.swap_tensors after compile.
-        # _cleanup_output_graph must drop those weakrefs.
-        def assert_swappable(param):
-            # Raises "Cannot swap ... has weakref" if any observational weakref
-            # is left on the real param.
-            torch.utils.swap_tensors(param, nn.Parameter(torch.zeros_like(param.data)))
-
-        # Axis 1: SpeculationRestartAnalysis - a graph break after the param is
-        # fakified discards the first attempt.
-        torch._dynamo.reset()
-
-        class RestartMod(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.weight = nn.Parameter(torch.randn(4, 4))
-
-            def forward(self, x):
-                y = x @ self.weight
-                torch._dynamo.graph_break()
-                return y + 1
-
-        m1 = RestartMod()
-        torch.compile(m1, backend="eager")(torch.randn(2, 4))
-        assert_swappable(m1.weight)
-
-        # Axis 2: SkipFrame - reading the param but tracing no ops skips the
-        # frame after the param is fakified.
-        torch._dynamo.reset()
-
-        class SkipMod(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.weight = nn.Parameter(torch.randn(4, 4))
-
-            def forward(self, x):
-                return self.weight.shape[0]
-
-        m2 = SkipMod()
-        torch.compile(m2, backend="eager")(torch.randn(2, 4))
-        assert_swappable(m2.weight)
-
-        # Axis 3: TensorifyScalarRestartAnalysis (backend-raised restart). By
-        # the time cleanup runs, tracing_context.fake_mode has been swapped to a
-        # fresh backend fake_mode and the tracing describer holding the real
-        # params lives on _old_fake_mode, so cleanup must clear BOTH. We assert
-        # both describers are emptied on the discarded attempt: without clearing
-        # _old_fake_mode its describer still pins the real-param WeakIdRefs
-        # (whether they still block swap depends on non-deterministic GC).
-        import math
-
-        from torch._dynamo.output_graph import DynamoTracerOutput
-
-        records = []
-        orig_cleanup = DynamoTracerOutput._cleanup_output_graph
-
-        def recording_cleanup(tracer_self):
-            orig_cleanup(tracer_self)
-            og = tracer_self.output_graph_for_cleanup
-            if og is None:
-                return
-
-            def describer_len(fake_mode):
-                if fake_mode is None:
-                    return None
-                d = fake_mode.fake_tensor_converter.meta_converter.describer
-                return len(d.lookup_tensor) + len(d.lookup_storage)
-
-            old_fake_mode = getattr(og, "_old_fake_mode", None)
-            records.append(
-                (
-                    describer_len(og.tracing_context.fake_mode),
-                    describer_len(old_fake_mode),
-                )
-            )
-
-        class TensorifyMod(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.weight = nn.Parameter(torch.randn(8, 8))
-
-            def forward(self, x, y):
-                return math.floor(y**2) * (x @ self.weight)
-
-        torch._dynamo.reset()
-        m3 = TensorifyMod()
-        x = torch.randn(4, 8)
-        # specialize_float=False is required for the scalar-tensorify restart to
-        # fire: the dynamic-shapes test variant sets specialize_float=True, which
-        # constant-folds the float so no symfloat (and no tensorify restart) is
-        # produced. Pin it here so axis 3 deterministically triggers the restart
-        # under both the default config and the dynamic-shapes variant.
-        with (
-            torch._dynamo.config.patch(specialize_float=False),
-            mock.patch.object(
-                DynamoTracerOutput, "_cleanup_output_graph", recording_cleanup
-            ),
-        ):
-            cm3 = torch.compile(m3, backend="aot_eager")
-            cm3(x, 2.0)
-            cm3(x, 3.0)  # automatic dynamic -> symfloat -> tensorify restart
-            cm3(x, 4.0)
-
-        # At least one discarded attempt must have had _old_fake_mode set (the
-        # tensorify restart raised after the backend fake_mode swap).
-        self.assertTrue(
-            any(old is not None for _, old in records),
-            "expected a discarded attempt with _old_fake_mode set",
-        )
-        # Cleanup must empty BOTH describers on every discarded attempt.
-        for cur, old in records:
-            if cur is not None:
-                self.assertEqual(cur, 0)
-            if old is not None:
-                self.assertEqual(old, 0)
-        assert_swappable(m3.weight)
 
     def test_grid_sampler_2d_cpu_fallback_captured(self):
         # torch._grid_sampler_2d_cpu_fallback used to have no meta kernel, so

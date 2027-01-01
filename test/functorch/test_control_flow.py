@@ -1,6 +1,8 @@
 # Owner(s): ["module: functorch"]
 import contextlib
 import functools
+import subprocess
+import sys
 import unittest
 
 import torch
@@ -13,7 +15,6 @@ from torch._dynamo.testing import (
     normalize_gm,
 )
 from torch._higher_order_ops.associative_scan import (
-    _fake_associative_scan,
     associative_scan,
     associative_scan_op,
 )
@@ -23,28 +24,25 @@ from torch._higher_order_ops.cudagraph_conditional_nodes import (
 )
 from torch._higher_order_ops.map import _fake_map
 from torch._higher_order_ops.scan import _fake_scan, scan
-from torch._higher_order_ops.schema import HopSchemaGenerator
 from torch._higher_order_ops.switch import switch
 from torch._higher_order_ops.while_loop import while_loop
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
 from torch._subclasses.functional_tensor import (
     CppFunctionalizeAPI,
-    FunctionalTensor,
     FunctionalTensorMode,
     PythonFunctionalizeAPI,
 )
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.testing._internal.common_cuda import SM70OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_TRITON
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
+    preserves_device_selection,
     skipCUDAIf,
-    skipXPUIf,
 )
 from torch.testing._internal.common_quantization import skipIfNoDynamoSupport
 from torch.testing._internal.common_utils import (
     decorateIf,
-    expectedIfCppFakeTensor,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_WINDOWS,
@@ -52,11 +50,16 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfCrossRef,
     skipIfTorchDynamo,
+    TEST_CUDA,
     TEST_CUDA_GRAPH_CONDITIONAL_NODES,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
 )
+from torch.utils._triton import has_triton
+
+
+_WINDOWS_WITHOUT_TRITON = IS_WINDOWS and not has_triton()
 
 
 @contextlib.contextmanager
@@ -137,23 +140,6 @@ def _check_compile_any_backend_with_cudagraph(test_case, fn, args, backend):
 
 
 # TODO: pull these helpers from AOTAutograd later
-def to_fun(t):
-    if isinstance(t, torch.Tensor):
-        return FunctionalTensor.to_functional(t)
-    return t
-
-
-def from_fun(t):
-    if not isinstance(t, FunctionalTensor):
-        # quick sanity assert
-        if isinstance(t, torch.Tensor):
-            if torch._is_functional_tensor(t):
-                raise AssertionError("Expected tensor to not be a functional tensor")
-        return t
-    torch._sync(t)
-    return torch._from_functional_tensor(t.elem)
-
-
 def to_fun_old(t):
     if isinstance(t, torch.Tensor) and not torch._is_functional_tensor(t):
         out = torch._to_functional_tensor(t)
@@ -219,15 +205,6 @@ def get_scan_combine_fn(name, associative=True, parameters=None):
         A_j, Bu_j = y
         return A_j * A_i, A_j * Bu_i + Bu_j
 
-    def different_input_size_operator(x: torch.Tensor, y: torch.Tensor):
-        x_o, dA_o, dB_o, C_o, y_o = x
-        x_n, dA_n, dB_n, C_n, y_n = y
-
-        x_new = x_n + x_o
-        y_new = torch.einsum("bdn,bn->bd", x_new, C_n)
-
-        return x_new, dA_n + 0.0, dB_n + 0.0, C_n + 0.0, y_new
-
     def tuple_fct(x, y):
         return (x[0] + y[0], x[1] * y[1])
 
@@ -266,8 +243,6 @@ def get_scan_combine_fn(name, associative=True, parameters=None):
         fct = div
     elif name == "s5_operator":
         fct = s5_operator
-    elif name == "different_input_size_operator":
-        fct = different_input_size_operator
     elif name == "tuple_fct":
         fct = tuple_fct
     elif name == "complex_pointwise":
@@ -557,7 +532,6 @@ class _TestControlFlowBase(TestCase):
         self.assertEqual(grads, expected_grads, atol=6e-05, rtol=6e-06)
 
 
-@unittest.skipIf(IS_WINDOWS, "Windows not supported for this test")
 @skipIfNoDynamoSupport
 class TestControlFlow(_TestControlFlowBase):
     hw_classification = HardwareClassification.GENERIC
@@ -929,16 +903,14 @@ def forward(self, x_1):
             """\
 def forward(self, pred_1, a_1, b_1, c_1):
     sym_size_int = torch.ops.aten.sym_size.int(a_1, 0)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(b_1, 0)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(c_1, 0)
     true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
-    cond = torch.ops.higher_order.cond(pred_1, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, c_1, sym_size_int_2));  true_graph_0 = false_graph_0 = None
+    cond = torch.ops.higher_order.cond(pred_1, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int, c_1, sym_size_int));  true_graph_0 = false_graph_0 = None
     getitem = cond[0];  cond = None
     ones_like = torch.ops.aten.ones_like.default(getitem, pin_memory = False);  getitem = None
     true_graph_1 = self.true_graph_1
     false_graph_1 = self.false_graph_1
-    cond_1 = torch.ops.higher_order.cond(pred_1, true_graph_1, false_graph_1, (a_1, b_1, sym_size_int, sym_size_int_1, c_1, sym_size_int_2, ones_like));  pred_1 = true_graph_1 = false_graph_1 = a_1 = b_1 = sym_size_int = sym_size_int_1 = c_1 = sym_size_int_2 = ones_like = None
+    cond_1 = torch.ops.higher_order.cond(pred_1, true_graph_1, false_graph_1, (a_1, b_1, sym_size_int, sym_size_int, c_1, sym_size_int, ones_like));  pred_1 = true_graph_1 = false_graph_1 = a_1 = b_1 = sym_size_int = c_1 = ones_like = None
     getitem_1 = cond_1[0]
     getitem_2 = cond_1[1]
     getitem_3 = cond_1[2];  cond_1 = getitem_3 = None
@@ -2826,6 +2798,67 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(outs[2].target, torch.ops.aten.clone.default)  # transitive
         self.assertEqual(outs[2].args, (view,))
 
+    def test_scan_clone_forward_output_saved_for_backward(self):
+        # Focused test for ScanAutogradImpl._optimize_forward_intermediates.
+        # tanh saves its output for backward, so the same node can be both a
+        # forward output and a saved intermediate.  A view of the output can
+        # be saved instead.  The pass must clone both so they do not alias,
+        # and must leave a computed intermediate alone.
+        from torch._higher_order_ops.scan import (
+            ScanAutogradImpl,
+            ScanForwardIntermediatesHandlingPolicy,
+        )
+
+        graph = torch.fx.Graph()
+        ph_init = graph.placeholder("init")
+        ph_init.meta["val"] = torch.empty(4)
+        ph_xs = graph.placeholder("xs")
+        ph_xs.meta["val"] = torch.empty(4)
+        tanh = graph.call_function(torch.ops.aten.tanh.default, args=(ph_xs,))
+        tanh.meta["val"] = torch.empty(4)
+        view = graph.call_function(torch.ops.aten.view.default, args=(tanh, [2, 2]))
+        view.meta["val"] = tanh.meta["val"].view(2, 2)
+        # Non-aliasing computed intermediate.
+        other = graph.call_function(torch.ops.aten.mul.Tensor, args=(ph_xs, 2.0))
+        other.meta["val"] = ph_xs.meta["val"] * 2.0
+        # (carry; saved intermediates): the exact output node, a view of it and
+        # an unrelated intermediate.
+        graph.output((tanh, tanh, view, other))
+        fw_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        init, xs, additional_inputs = (torch.empty(4),), (torch.empty(4),), ()
+        # Stub instance: only fw_gm, n_fw_outputs, fw_spec and the output
+        # policy lists are read by the pass.
+        impl = ScanAutogradImpl.__new__(ScanAutogradImpl)
+        impl.hop_partitioned_graph = type(
+            "_S", (), {"fw_gm": fw_gm, "n_fw_outputs": 1}
+        )()
+        impl.init = init
+        impl.xs = xs
+        impl.additional_inputs = additional_inputs
+        impl.fw_spec = pytree.tree_flatten((init, xs, additional_inputs))[1]
+        impl.forward_intermediates_handling_policies = []
+        impl.saved_fw_xs = []
+        impl.saved_fw_additional_inputs = []
+
+        impl._optimize_forward_intermediates()
+
+        self.assertEqual(
+            impl.forward_intermediates_handling_policies,
+            [
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.CLONE,
+                ScanForwardIntermediatesHandlingPolicy.KEEP,
+            ],
+        )
+        outs = next(iter(fw_gm.graph.find_nodes(op="output"))).args[0]
+        self.assertIs(outs[0], tanh)
+        self.assertEqual(outs[1].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[1].args, (tanh,))
+        self.assertEqual(outs[2].target, torch.ops.aten.clone.default)
+        self.assertEqual(outs[2].args, (view,))
+        self.assertIs(outs[3], other)
+
     @skipIfTorchDynamo("not a dynamo test")
     @parametrize("layers", [1, 2, 3])
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
@@ -2920,13 +2953,11 @@ class GraphModule(torch.nn.Module):
             gm.code.strip(),
             """\
 def forward(self, fct_1, init_1, xs_1):
-    flip = torch.ops.aten.flip.default(xs_1, [0])
+    flip = torch.ops.aten.flip.default(xs_1, [0]);  xs_1 = None
     sym_size_int = torch.ops.aten.sym_size.int(init_1, 1)
     sym_size_int_1 = torch.ops.aten.sym_size.int(init_1, 2)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(xs_1, 1)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(xs_1, 2);  xs_1 = None
     scan_combine_graph_0 = self.scan_combine_graph_0
-    scan = torch.ops.higher_order.scan(scan_combine_graph_0, [init_1], [flip], (sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  scan_combine_graph_0 = init_1 = flip = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    scan = torch.ops.higher_order.scan(scan_combine_graph_0, [init_1], [flip], (sym_size_int, sym_size_int_1, sym_size_int, sym_size_int_1));  scan_combine_graph_0 = init_1 = flip = sym_size_int = sym_size_int_1 = None
     getitem = scan[0]
     getitem_1 = scan[1];  scan = None
     flip_1 = torch.ops.aten.flip.default(getitem_1, [0]);  getitem_1 = None
@@ -3052,25 +3083,31 @@ def forward(self, L_init_ : torch.Tensor, L_xs_ : torch.Tensor):
         self.assertEqual(result, result_exp)
 
     @parametrize("output", ["tensor", "none"])
-    def test_scan_xs_none_length_zero(self, output):
+    @parametrize("tracing_mode", [None, "fake", "symbolic"])
+    def test_scan_xs_none_length_zero(self, output, tracing_mode):
         if output == "tensor":
 
             def body(c, x):
                 return c, (c * 2).clone()
 
             init = torch.tensor([1.0, 2.0, 3.0])
-            carry, ys = scan(body, init, None, length=0)
-            self.assertEqual(carry, init)
-            self.assertEqual(ys.shape, torch.Size([0, 3]))
-            self.assertEqual(ys.dtype, init.dtype)
         else:
 
             def body(c, x):  # noqa: E306
                 return c + 1.0, None
 
             init = torch.tensor(0.0)
-            carry, ys = scan(body, init, None, length=0)
-            self.assertEqual(carry, init)
+
+        def fn(init):
+            return scan(body, init, None, length=0)
+
+        traced = make_fx(fn, tracing_mode=tracing_mode)(init) if tracing_mode else fn
+        carry, ys = traced(init)
+        self.assertEqual(carry, init)
+        if output == "tensor":
+            self.assertEqual(ys.shape, torch.Size([0, 3]))
+            self.assertEqual(ys.dtype, init.dtype)
+        else:
             self.assertIsNone(ys)
         expected = _fake_scan(body, init, None, length=0)
         self.assertEqual((carry, ys), expected)
@@ -3138,10 +3175,11 @@ def forward(self, L_init_ : torch.Tensor, L_xs_ : torch.Tensor):
         self.assertEqual(cc.frame_count, 1)
 
 
-@unittest.skipIf(IS_WINDOWS, "Windows not supported for this test")
+@unittest.skipIf(_WINDOWS_WITHOUT_TRITON, "requires Triton on Windows")
 @skipIfNoDynamoSupport
 class TestControlFlowDevice(_TestControlFlowBase):
     hw_classification = HardwareClassification.ACCELERATOR
+    setUp = preserves_device_selection(_TestControlFlowBase.setUp)
 
     @onlyAccelerator
     def test_cond_gpu(self, device):
@@ -3244,7 +3282,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
 
     @skipIfTorchDynamo("don't test compile on compile")
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["compile_dynamic_shape"])
     @parametrize("scalar", [False])
     def test_cond_autograd_zeros_unused_branch_complex_compile_fail(
@@ -3534,7 +3572,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         )
 
     @skipIfTorchDynamo("don't test compile on compile")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -3574,7 +3612,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
                 if autograd:
                     self.check_autograd(result, result_exp, (init, x))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -3634,7 +3672,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             )
             self.assertEqual(grads, expected_grads)
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -3721,7 +3759,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
     # TODO: Does not work because of the usage of vmap within associative_scan
     # The paT206899919 rameterization is commented out for the moment and the test is marked with expected fail
     # Fails with: AssertionError: scan is not an OpOverload
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_scan_associative_scan(self, device):
         combine_mode = "generic"
         compile_mode_scan = "compile"
@@ -3847,7 +3885,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result, expected_result, (init, init2, inp))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4146,7 +4184,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
                 reverse=reverse,
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4282,7 +4320,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             self.check_autograd(result, expected_result, (*init_flat, *inp_flat))
 
     @skipIfTorchDynamo("don't test compile on compile")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize(
@@ -4370,7 +4408,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
                 )
 
     @skipIfTorchDynamo("not a dynamo test")
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("layers", [1, 2, 3])
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_scan_multiple_layers_gradient(self, device, layers):
@@ -4524,7 +4562,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
                 compiled_loss,
             )
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4562,7 +4600,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             res_exp_req_grad_flat = pytree.tree_leaves(result_exp)[1:]
             self.check_autograd(res_req_grad_flat, res_exp_req_grad_flat, (x, h2))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4600,7 +4638,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             res_exp_req_grad_flat = pytree.tree_leaves(result_exp)[1:]
             self.check_autograd(res_req_grad_flat, res_exp_req_grad_flat, (x, h2))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4627,7 +4665,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result[0], result_exp[0], (x, h1, h2))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4660,7 +4698,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result[1], result_exp[1], (h, x, W_ih, b_ih))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4695,7 +4733,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result[1], result_exp[1], (h, x))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4730,7 +4768,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result[1], result_exp[1], (h, x))
 
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("reverse", [False, True])
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -4900,7 +4938,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             scan(fct_input_output_alias, init, inp, dim=0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_scan_carry_carry_alias(self, device):
         def fct_carry_carry_alias(x, y):
             c = x[0] + y[1]
@@ -4921,7 +4959,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             scan(fct_carry_carry_alias, init, inp, dim=0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     def test_scan_carry_output_alias(self, device):
         def fct_carry_output_alias(x, y):
             c = x[0] + y[1]
@@ -4942,7 +4980,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             scan(fct_carry_output_alias, init, inp, dim=0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("alias_kind", ["disjoint", "overlap", "same_view"])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("autograd", [False, True])
@@ -4965,8 +5003,13 @@ class TestControlFlowDevice(_TestControlFlowBase):
         if autograd:
             self.check_autograd(result, result_exp, (init, xs, kv))
 
+    @decorateIf(
+        unittest.skip("init aliasing requires an AOT backend"),
+        lambda params: params["alias_site"] == "init"
+        and params["compile_mode"] in ("none", "eager"),
+    )
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("alias_site", ["init", "nested"])
     @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
     @parametrize("autograd", [False, True])
@@ -5033,7 +5076,7 @@ class TestControlFlowDevice(_TestControlFlowBase):
             scan(fct_aliased_mutation, init, xs, dim=0)
 
     @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_TRITON, "triton")
     @parametrize("compile_mode", ["none", "eager", "compile"])
     def test_scan_unaliased_additional_input_mutation(self, device, compile_mode):
         scan_fct = compile_mode_helper(scan, compile_mode)
@@ -5058,2444 +5101,6 @@ class TestControlFlowDevice(_TestControlFlowBase):
         self.assertEqual(buf, torch.full_like(buf, xs.size(0)))
 
 
-class AssociativeScanModels:
-    @staticmethod
-    def get_scan_fct(compile_mode, combine_mode):
-        # Compile the associative_scan according to the provided compile_mode
-        if compile_mode != "fake":
-            assoc_scan_comp = compile_mode_helper(associative_scan, compile_mode)
-
-            def scan_fct(combine_fn, xs, dim, reverse):
-                return assoc_scan_comp(combine_fn, xs, dim, reverse, combine_mode)
-
-        else:
-            scan_fct = _fake_associative_scan
-        return scan_fct
-
-    class CombineFn(torch.nn.Module):
-        def __init__(self, combine_fn, dim, reverse, combine_mode, compile_mode):
-            super().__init__()
-
-            self.scan_fct = AssociativeScanModels.get_scan_fct(
-                compile_mode, combine_mode
-            )
-            self.combine_fn = combine_fn
-            self.dim = dim
-            self.reverse = reverse
-
-        def forward(self, inputs):
-            results = self.scan_fct(self.combine_fn, inputs, self.dim, self.reverse)
-            return results
-
-    class Simple(torch.nn.Module):
-        def __init__(self, dim, reverse, combine_mode, compile_mode):
-            super().__init__()
-
-            kwargs = {
-                "dim": dim,
-                "reverse": reverse,
-                "combine_mode": combine_mode,
-                "compile_mode": compile_mode,
-            }
-            self.combine_fns = [
-                AssociativeScanModels.CombineFn(
-                    get_scan_combine_fn("add", True), **kwargs
-                ),
-                AssociativeScanModels.CombineFn(
-                    get_scan_combine_fn("mul", True), **kwargs
-                ),
-            ]
-
-        def forward(self, inputs):
-            results = []
-            for combine_fn in self.combine_fns:
-                results.append(combine_fn(inputs))
-            return results
-
-    class ChainFn(torch.nn.Module):
-        def __init__(self, combine_fn, dim, reverse, combine_mode, compile_mode):
-            super().__init__()
-
-            chain_len = len(combine_fn)
-            kwargs = {
-                "combine_fn": combine_fn,
-                "dim": dim,
-                "reverse": reverse,
-                "combine_mode": combine_mode,
-            }
-
-            # Prepare the kwargs as a list.
-            self.nested_tuple = []
-            for ind in range(chain_len):
-                kwargs_el = {}
-                for key, val in kwargs.items():
-                    # Check if val is a list and if it has the same length as combine_fn
-                    # If so, then use the individual elements.
-                    # If not, duplicate the first element.
-                    if type(val) is list and len(val) == chain_len:
-                        kwargs_el[key] = val[ind]
-                    else:
-                        kwargs_el[key] = val
-
-                scan_fct = AssociativeScanModels.get_scan_fct(
-                    compile_mode, kwargs_el["combine_mode"]
-                )
-                combine_fn = kwargs_el["combine_fn"]
-                del kwargs_el["combine_fn"]
-                del kwargs_el["combine_mode"]
-                self.nested_tuple.append((combine_fn, scan_fct, kwargs_el))
-
-        def forward(self, inputs):
-            results = inputs
-            for combine_fn, scan_fct, kwargs in self.nested_tuple:
-                results = combine_fn(scan_fct, results, **kwargs)
-            return results
-
-    class NestedFn(torch.nn.Module):
-        def forward(self, scan_fct, inputs, **kwargs):
-            combine_fn = kwargs["combine_fn"]
-
-            # Remove combine_fn from kwargs
-            del kwargs["combine_fn"]
-
-            results = scan_fct(combine_fn, inputs, **kwargs)
-
-            return results
-
-
-@unittest.skipIf(IS_WINDOWS, "Windows not supported for this test")
-@skipIfNoDynamoSupport
-class AssociativeScanTests(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
-    def setUp(self):
-        torch._dynamo.reset()
-        super().setUp()
-
-    def test_associative_scan_pointwise_cpu_lowering_error(self):
-        def combine_fn(x, y):
-            return x + y
-
-        class M(torch.nn.Module):
-            def forward(self, xs):
-                return associative_scan(combine_fn, xs, dim=0, combine_mode="pointwise")
-
-        from torch._inductor.exc import InductorError
-
-        xs = torch.randn(8, 4)
-        with self.assertRaisesRegex(InductorError, "is not supported on cpu"):
-            torch.compile(M(), fullgraph=True)(xs)
-
-    @skipIfTorchDynamo("don't test compile on compile")
-    @skipIfNoDynamoSupport
-    @skipIfCrossRef  # Arg order changes with crossref
-    def test_associative_scan_pytree_output(self):
-        x = (
-            (
-                torch.randn(3, 10, 2, device=torch.device("cpu")),
-                (torch.randn(3, 10, 2, device=torch.device("cpu")),),
-            ),
-            torch.randn(3, 10, 2, device=torch.device("cpu")),
-        )
-
-        def f(fct, xs):
-            return associative_scan(
-                fct, xs, dim=0, reverse=True, combine_mode="generic"
-            )
-
-        def combine_fn(x: torch.Tensor, y: torch.Tensor):
-            a, b = (x[0][0] + y[1], x[0][1][0] - y[1])
-            return (a, (b,)), a - b
-
-        # Check graph
-        backend = EagerAndRecordGraphs()
-        torch.compile(f, backend=backend)(combine_fn, x)
-        gm = backend.graphs[0]
-
-        self.assertExpectedInline(
-            normalize_gm(gm.print_readable(print_output=False)),
-            """\
-class GraphModule(torch.nn.Module):
-    def forward(self, L_xs_0_0_: "f32[3, 10, 2]", L_xs_0_1_0_: "f32[3, 10, 2]", L_xs_1_: "f32[3, 10, 2]"):
-        l_xs_0_0_ = L_xs_0_0_
-        l_xs_0_1_0_ = L_xs_0_1_0_
-        l_xs_1_ = L_xs_1_
-
-        elem: "f32[3, 10, 2]" = torch.movedim(l_xs_0_0_, 0, 0);  l_xs_0_0_ = None
-        elem_1: "f32[3, 10, 2]" = torch.movedim(l_xs_0_1_0_, 0, 0);  l_xs_0_1_0_ = None
-        elem_2: "f32[3, 10, 2]" = torch.movedim(l_xs_1_, 0, 0);  l_xs_1_ = None
-        elem_3: "f32[3, 10, 2]" = torch.flip(elem, [0]);  elem = None
-        elem_4: "f32[3, 10, 2]" = torch.flip(elem_1, [0]);  elem_1 = None
-        elem_5: "f32[3, 10, 2]" = torch.flip(elem_2, [0]);  elem_2 = None
-        child: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_3, 0, 0, -1, 2)
-        child_1: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_4, 0, 0, -1, 2)
-        child_2: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_5, 0, 0, -1, 2)
-        child_3: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_3, 0, 1, None, 2)
-        child_4: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_4, 0, 1, None, 2)
-        child_5: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_5, 0, 1, None, 2)
-
-        lazy_load_decompositions = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions = None
-
-        _vmap_increment_nesting = torch._functorch.predispatch._vmap_increment_nesting(1, 'error');  _vmap_increment_nesting = None
-
-        _add_batch_dim: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child, 0, 1);  child = None
-        _add_batch_dim_1: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_1, 0, 1);  child_1 = None
-        _add_batch_dim_2: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_2, 0, 1);  child_2 = _add_batch_dim_2 = None
-        _add_batch_dim_3: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_3, 0, 1);  child_3 = _add_batch_dim_3 = None
-        _add_batch_dim_4: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_4, 0, 1);  child_4 = _add_batch_dim_4 = None
-        _add_batch_dim_5: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_5, 0, 1);  child_5 = None
-
-        a: "f32[10, 2]" = _add_batch_dim + _add_batch_dim_5;  _add_batch_dim = None
-        b: "f32[10, 2]" = _add_batch_dim_1 - _add_batch_dim_5;  _add_batch_dim_1 = _add_batch_dim_5 = None
-
-        child_6: "f32[10, 2]" = a - b
-
-        child_7: "f32[1, 10, 2]" = torch._functorch.predispatch._remove_batch_dim(a, 1, 1, 0);  a = None
-        child_8: "f32[1, 10, 2]" = torch._functorch.predispatch._remove_batch_dim(b, 1, 1, 0);  b = None
-        child_9: "f32[1, 10, 2]" = torch._functorch.predispatch._remove_batch_dim(child_6, 1, 1, 0);  child_6 = None
-
-        _vmap_decrement_nesting = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting = None
-
-        child_10: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_3, 0, 2, None, 2)
-        child_11: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_4, 0, 2, None, 2)
-        child_12: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_5, 0, 2, None, 2)
-
-        lazy_load_decompositions_1 = torch._functorch.predispatch.lazy_load_decompositions();  lazy_load_decompositions_1 = None
-
-        _vmap_increment_nesting_1 = torch._functorch.predispatch._vmap_increment_nesting(1, 'error');  _vmap_increment_nesting_1 = None
-
-        _add_batch_dim_6: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_7, 0, 1)
-        _add_batch_dim_7: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_8, 0, 1)
-        _add_batch_dim_8: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_9, 0, 1);  _add_batch_dim_8 = None
-        _add_batch_dim_9: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_10, 0, 1);  child_10 = _add_batch_dim_9 = None
-        _add_batch_dim_10: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_11, 0, 1);  child_11 = _add_batch_dim_10 = None
-        _add_batch_dim_11: "f32[10, 2]" = torch._functorch.predispatch._add_batch_dim(child_12, 0, 1);  child_12 = None
-
-        a_1: "f32[10, 2]" = _add_batch_dim_6 + _add_batch_dim_11;  _add_batch_dim_6 = None
-        b_1: "f32[10, 2]" = _add_batch_dim_7 - _add_batch_dim_11;  _add_batch_dim_7 = _add_batch_dim_11 = None
-
-        child_13: "f32[10, 2]" = a_1 - b_1
-
-        child_14: "f32[1, 10, 2]" = torch._functorch.predispatch._remove_batch_dim(a_1, 1, 1, 0);  a_1 = None
-        child_15: "f32[1, 10, 2]" = torch._functorch.predispatch._remove_batch_dim(b_1, 1, 1, 0);  b_1 = None
-        child_16: "f32[1, 10, 2]" = torch._functorch.predispatch._remove_batch_dim(child_13, 1, 1, 0);  child_13 = None
-
-        _vmap_decrement_nesting_1 = torch._functorch.predispatch._vmap_decrement_nesting();  _vmap_decrement_nesting_1 = None
-
-        slice_10: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_3, 0, 0, 1);  elem_3 = None
-        cat: "f32[2, 10, 2]" = torch.cat([slice_10, child_14], dim = 0);  slice_10 = child_14 = None
-        slice_11: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_4, 0, 0, 1);  elem_4 = None
-        cat_1: "f32[2, 10, 2]" = torch.cat([slice_11, child_15], dim = 0);  slice_11 = child_15 = None
-        slice_12: "f32[1, 10, 2]" = torch.ops.aten.slice(elem_5, 0, 0, 1);  elem_5 = None
-        cat_2: "f32[2, 10, 2]" = torch.cat([slice_12, child_16], dim = 0);  slice_12 = child_16 = None
-
-        b_2: "f32[2, 10, 2]" = torch._C._nn.pad(child_7, [0, 0, 0, 0, 0, 1], 'constant', None);  child_7 = None
-
-        stacked: "f32[2, 2, 10, 2]" = torch.stack([cat, b_2], dim = 1);  cat = b_2 = None
-        interleaved: "f32[4, 10, 2]" = torch.flatten(stacked, start_dim = 0, end_dim = 1);  stacked = None
-        interleaved_1: "f32[3, 10, 2]" = torch.ops.aten.slice(interleaved, 0, 0, 3);  interleaved = None
-
-        b_3: "f32[2, 10, 2]" = torch._C._nn.pad(child_8, [0, 0, 0, 0, 0, 1], 'constant', None);  child_8 = None
-
-        stacked_1: "f32[2, 2, 10, 2]" = torch.stack([cat_1, b_3], dim = 1);  cat_1 = b_3 = None
-        interleaved_2: "f32[4, 10, 2]" = torch.flatten(stacked_1, start_dim = 0, end_dim = 1);  stacked_1 = None
-        interleaved_3: "f32[3, 10, 2]" = torch.ops.aten.slice(interleaved_2, 0, 0, 3);  interleaved_2 = None
-
-        b_4: "f32[2, 10, 2]" = torch._C._nn.pad(child_9, [0, 0, 0, 0, 0, 1], 'constant', None);  child_9 = None
-
-        stacked_2: "f32[2, 2, 10, 2]" = torch.stack([cat_2, b_4], dim = 1);  cat_2 = b_4 = None
-        interleaved_4: "f32[4, 10, 2]" = torch.flatten(stacked_2, start_dim = 0, end_dim = 1);  stacked_2 = None
-        interleaved_5: "f32[3, 10, 2]" = torch.ops.aten.slice(interleaved_4, 0, 0, 3);  interleaved_4 = None
-        flip_3: "f32[3, 10, 2]" = interleaved_1.flip([0]);  interleaved_1 = None
-        flip_4: "f32[3, 10, 2]" = interleaved_3.flip([0]);  interleaved_3 = None
-        flip_5: "f32[3, 10, 2]" = interleaved_5.flip([0]);  interleaved_5 = None
-        movedim_3: "f32[3, 10, 2]" = torch.movedim(flip_3, 0, 0);  flip_3 = None
-        movedim_4: "f32[3, 10, 2]" = torch.movedim(flip_4, 0, 0);  flip_4 = None
-        movedim_5: "f32[3, 10, 2]" = torch.movedim(flip_5, 0, 0);  flip_5 = None
-        return (movedim_3, movedim_4, movedim_5)
-""",
-        )
-
-    def test_associative_scan_sparse_tensor(self):
-        x = torch.tensor(
-            [[[0.0, 0], [1.0, 2.0]], [[0.0, 0], [3.0, 4.0]], [[0.0, 0], [5.0, 6.0]]]
-        ).to_sparse()
-
-        with self.assertRaisesRegex(
-            ValueError,
-            "xs leaves must dense Tensors.*",
-        ):
-            associative_scan(
-                get_scan_combine_fn("add", True), x, 0, combine_mode="generic"
-            )
-
-    def test_associative_scan_wrong_pytree(self):
-        def fct_wrong_pytree(x, y):
-            return {
-                "i": x["i"] * y["j"][0][0],
-                "k": torch.tensor(0.0),
-                "j": ([x["j"][1][0]["o"]], [{"o": torch.sin(x["i"])}]),
-            }
-
-        x = torch.randn(3, 2, 2)
-        y = torch.randn(3, 2, 2)
-        z = torch.randn(3, 2, 2)
-        inp = {"i": x, "j": ([y], [{"o": z}])}
-
-        with self.assertRaisesRegex(
-            AssertionError,
-            "Combine_fn received wrong number of arguments.*",
-        ):
-            associative_scan(fct_wrong_pytree, inp, 0, combine_mode="generic")
-
-    @skipIfTorchDynamo("not a dynamo test")
-    def test_associative_scan_in_vmap_unbatched_xs_error(self):
-        # Batched additional_inputs (hi) with unbatched xs: the combine_fn outputs
-        # become batched while xs is not, so the outputs' batch dims diverge from
-        # xs on later scan levels. This is not supported yet; the batch rule detects
-        # it up front and raises a clear error rather than a cryptic broadcast one.
-        # JAX broadcasts here instead of erroring; see
-        # https://github.com/pytorch/pytorch/pull/192654 for the same treatment.
-        xs = torch.randn(4, 2)
-        h = torch.randn(3, 2)
-
-        def vmap_fn(xs, h):
-            def inner_fn(hi):
-                def combine_fn(a, b):
-                    return a + b + hi
-
-                return associative_scan(combine_fn, xs, dim=0, combine_mode="pointwise")
-
-            return torch.vmap(inner_fn, in_dims=0)(h)
-
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "combine_fn outputs to keep the same batched arguments as its xs inputs",
-        ):
-            vmap_fn(xs, h)
-
-    @skipIfTorchDynamo("not a dynamo test")
-    def test_associative_scan_in_vmap_mixed_batched_pytree_error(self):
-        a = torch.randn(3, 5, 2)
-        b = torch.randn(5, 2)
-
-        def combine_fn(l, r):
-            return {"a": l["a"] + r["a"], "b": l["b"] * r["a"]}
-
-        def fn(a, b):
-            def inner_fn(ai):
-                return associative_scan(
-                    combine_fn, {"a": ai, "b": b}, dim=0, combine_mode="pointwise"
-                )
-
-            return torch.vmap(inner_fn, in_dims=0)(a)
-
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "combine_fn outputs to keep the same batched arguments as its xs inputs",
-        ):
-            fn(a, b)
-
-    @skipIfTorchDynamo("not a dynamo test")
-    def test_associative_scan_op_in_vmap_eager(self):
-        x = torch.randn(3, 4, 2)
-
-        # The raw HOP receives the flattened operator: 2 * num_leaves args
-        # (lhs leaves, then rhs leaves), returning a list of num_leaves outputs.
-        def flat_combine_fn(lhs, rhs):
-            return [lhs + rhs]
-
-        def inner_fn(xi):
-            return associative_scan_op(flat_combine_fn, [xi], ())[0]
-
-        out = torch.vmap(inner_fn, in_dims=0)(x)
-        exp = torch.stack(
-            [
-                _fake_associative_scan(lambda a, b: a + b, x[i], dim=0)
-                for i in range(x.shape[0])
-            ]
-        )
-        self.assertEqual(out, exp)
-
-
-@unittest.skipIf(IS_WINDOWS, "Windows not supported for this test")
-@skipIfNoDynamoSupport
-class AssociativeScanTestsDevice(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    def setUp(self):
-        torch._dynamo.reset()
-        super().setUp()
-
-    def _check_autograd(self, result, result_exp, autograd_param):
-        grad_param = [p for p in autograd_param if p.requires_grad]
-
-        result_flatten, _ = pytree.tree_flatten(result)
-        result_exp_flatten, _ = pytree.tree_flatten(result_exp)
-        result_flatten = [r for r in result_flatten if r.requires_grad]
-        result_exp_flatten = [r for r in result_exp_flatten if r.requires_grad]
-
-        # Check the result and parameter lists
-        if len(result_flatten) != len(result_exp_flatten):
-            raise AssertionError(
-                "The number of elements requiring gradients is different for the results and the expected results"
-            )
-
-        # All-ones upstream gradients can hide a backward that mixes up the leaves
-        gen = torch.Generator(device="cpu").manual_seed(1234)
-        grad_init = [
-            torch.rand(el.shape, generator=gen, dtype=el.dtype).to(el.device) + 0.5
-            for el in result_exp_flatten
-        ]
-        expected_grads = torch.autograd.grad(
-            result_exp_flatten, grad_param, [g.clone() for g in grad_init]
-        )
-        grads = torch.autograd.grad(
-            result_flatten, grad_param, [g.clone() for g in grad_init]
-        )
-
-        self.assertEqual(grads, expected_grads, atol=6e-05, rtol=6e-06)
-        return expected_grads
-
-    def _run_test(self, model, model_fake, inputs, autograd_param=None):
-        result = model(inputs)
-        result_exp = model_fake(inputs)
-        self.assertEqual(result, result_exp)
-
-        if autograd_param is not None and any(
-            par.requires_grad for par in autograd_param
-        ):
-            result_flat = pytree.tree_leaves(result)
-            result_exp_flat = pytree.tree_leaves(result_exp)
-            exp_grad_mask = [bool(r.requires_grad) for r in result_exp_flat]
-
-            self._check_autograd(
-                [r for r, m in zip(result_flat, exp_grad_mask) if m],
-                [r for r, m in zip(result_exp_flat, exp_grad_mask) if m],
-                autograd_param,
-            )
-
-        # Return the result of the functions under test for further investigations
-        return result
-
-    def _prepare_fake_kwargs(self, original_kwargs):
-        kwargs_fake = original_kwargs.copy()
-        kwargs_fake["compile_mode"] = "fake"
-        return kwargs_fake
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("reverse", [False, True])
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("autograd", [False, True])
-    @parametrize("dim", [0, 1])
-    # pointwise only supports CUDA and does not support compile_dynamic_shape
-    # (lifted arguments), so skip those combinations as in test_associative_scan_compile.
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-            )
-        ),
-    )
-    def test_associative_scan_zero_length(
-        self, device, combine_mode, reverse, compile_mode, autograd, dim
-    ):
-        shape = [2, 4, 3]
-        shape[dim] = 0
-        x = torch.randn(*shape, device=device, requires_grad=autograd)
-        kwargs = {
-            "dim": dim,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.Simple(**kwargs),
-            model_fake=AssociativeScanModels.Simple(**kwargs_fake),
-            inputs=x,
-            autograd_param=None if not autograd else (x,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("reverse", [False, True])
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-            )
-        ),
-    )
-    def test_associative_scan_compile(
-        self, device, combine_mode, reverse, compile_mode, autograd
-    ):
-        x = torch.randn(3, 10, 2, device=device, requires_grad=autograd)
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        results = self._run_test(
-            model=AssociativeScanModels.Simple(**kwargs),
-            model_fake=AssociativeScanModels.Simple(**kwargs_fake),
-            inputs=x,
-            autograd_param=None if not autograd else (x,),
-        )
-
-        if not reverse:
-            results_torch = []
-            for op_pt in [torch.cumsum, torch.cumprod]:
-                results_torch.append(op_pt(x, 0))
-            self.assertEqual(results, results_torch)
-
-        # Jax Examples
-        x = torch.arange(
-            0, 4, device=device, dtype=torch.float32, requires_grad=autograd
-        )
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": get_scan_combine_fn("add", True),
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        result = self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=x,
-            autograd_param=None if not autograd else (x,),
-        )
-
-        if not reverse:
-            results_torch = torch.tensor([0.0, 1.0, 3.0, 6.0], dtype=torch.float32)
-        else:
-            results_torch = torch.tensor([6.0, 6.0, 5.0, 3.0], dtype=torch.float32)
-
-        self.assertEqual(result, results_torch)
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("reverse", [False, True])
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-            )
-        ),
-    )
-    def test_associative_scan_dim(
-        self, device, combine_mode, compile_mode, reverse, autograd
-    ):
-        import random
-
-        random.seed(1234)
-
-        num_dims = [random.randint(2, 5) for _ in range(4)]
-        for num_dim in num_dims:
-            # To avoid triggering automatic dynamic shape
-            torch._dynamo.reset()
-            shapes = [random.randint(1, 9) for _ in range(num_dim)]
-            rnd_scan_dim = random.randint(0, num_dim - 1)
-            x = torch.randn(*shapes, device=device, requires_grad=autograd)
-
-            kwargs = {
-                "dim": rnd_scan_dim,
-                "reverse": reverse,
-                "compile_mode": compile_mode,
-                "combine_mode": combine_mode,
-            }
-            kwargs_fake = self._prepare_fake_kwargs(kwargs)
-            results = self._run_test(
-                model=AssociativeScanModels.Simple(**kwargs),
-                model_fake=AssociativeScanModels.Simple(**kwargs_fake),
-                inputs=x,
-                autograd_param=None if not autograd else (x,),
-            )
-
-            if not reverse:
-                results_torch = []
-                for op_pt in [torch.cumsum, torch.cumprod]:
-                    results_torch.append(op_pt(x, 0))
-                self.assertEqual(results, results_torch)
-
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @unittest.expectedFailure
-    def test_associative_scan_dim_shape_failure(
-        self, device, compile_mode, combine_mode
-    ):
-        num_dims = [2]
-        for num_dim in num_dims:
-            shapes = [9 for _ in range(num_dim)]
-            rnd_scan_dim = 0
-            x = torch.randn(*shapes, device=device)
-
-            kwargs = {
-                "dim": rnd_scan_dim,
-                "reverse": True,
-                "compile_mode": "compile",
-                "combine_mode": "generic",
-            }
-            kwargs_fake = self._prepare_fake_kwargs(kwargs)
-            self._run_test(
-                model=AssociativeScanModels.Simple(**kwargs),
-                model_fake=AssociativeScanModels.Simple(**kwargs_fake),
-                inputs=x,
-            )
-
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    def test_associative_scan_pointwise_mixed_device_lowering_error(self, device):
-        def combine_fn(x, y):
-            return (x[0] + y[0], x[1] + y[1])
-
-        class M(torch.nn.Module):
-            def forward(self, a, b):
-                return associative_scan(
-                    combine_fn, (a, b), dim=0, combine_mode="pointwise"
-                )
-
-        from torch._inductor.exc import InductorError
-
-        a = torch.randn(8, 4, device=device)
-        b = torch.randn(8, 4, device="cpu")
-        with self.assertRaisesRegex(InductorError, "is not supported on cpu"):
-            torch.compile(M(), fullgraph=True)(a, b)
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-            )
-        ),
-    )
-    def test_associative_scan_tuple(
-        self, device, compile_mode, combine_mode, reverse, autograd
-    ):
-        x = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-        y = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-        inp = (x, y)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": get_scan_combine_fn("tuple_fct", True),
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else inp,
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    def test_associative_scan_expand_in_combine_fn(
-        self, device, compile_mode, reverse, autograd
-    ):
-        x = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-
-        def combine_fn(x, y):
-            return x * torch.sum(y, -1).expand(x.shape)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": combine_fn,
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=x,
-            autograd_param=None if not autograd else (x,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    def test_associative_scan_non_contiguous_tensor(
-        self, device, compile_mode, reverse, autograd
-    ):
-        x = (
-            torch.arange(30, device=device, dtype=torch.float32, requires_grad=autograd)
-            .view(10, 3)
-            .t()
-        )
-        if x.is_contiguous():
-            raise AssertionError("Expected x to not be contiguous")
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": get_scan_combine_fn("add", True),
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=x,
-            autograd_param=None if not autograd else (x,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-            )
-        ),
-    )
-    def test_associative_scan_complex_pytree(
-        self, device, compile_mode, combine_mode, reverse, autograd
-    ):
-        x = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-        y = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-        z = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-        inp = {"i": x, "j": ([y], [{"o": z}])}
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": get_scan_combine_fn("complex_pointwise", True),
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (x, y, z),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-            )
-        ),
-    )
-    def test_associative_scan_downstream_scan_matmul(
-        self, device, combine_mode, compile_mode, reverse, autograd
-    ):
-        def first_chain_fct(scan_fct, inp, **kwargs):
-            o = scan_fct(get_scan_combine_fn("add", True), inp, **kwargs)
-            return o
-
-        def second_chain_fct(scan_fct, inp, **kwargs):
-            W = torch.ones(2, 5, device=device)
-            return inp @ W
-
-        inp = torch.randn(3, 10, 2, device=device, requires_grad=autograd)
-        kwargs = {
-            "dim": 1,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": [first_chain_fct, second_chain_fct],
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.ChainFn(**kwargs),
-            model_fake=AssociativeScanModels.ChainFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (inp,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-            )
-        ),
-    )
-    def test_associative_scan_downstream_scan_scan(
-        self, device, combine_mode, compile_mode, reverse, autograd
-    ):
-        def first_chain_fct(scan_fct, inp, **kwargs):
-            o1 = scan_fct(get_scan_combine_fn("add", True), inp, **kwargs)
-            return o1
-
-        def second_chain_fct(scan_fct, inp, **kwargs):
-            o2 = scan_fct(get_scan_combine_fn("add", True), inp, **kwargs)
-            return o2
-
-        inp = torch.randn(3, 10, 2, device=device, requires_grad=autograd)
-
-        kwargs = {
-            "dim": 1,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": [first_chain_fct, second_chain_fct],
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.ChainFn(**kwargs),
-            model_fake=AssociativeScanModels.ChainFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (inp,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse_first", [False, True])
-    @parametrize("same_direction", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-            )
-        ),
-    )
-    def test_associative_scan_downstream_scan_scan_different_dim(
-        self,
-        device,
-        combine_mode,
-        compile_mode,
-        reverse_first,
-        same_direction,
-        autograd,
-    ):
-        reverse_second = reverse_first if same_direction else not reverse_first
-
-        def first_chain_fct(scan_fct, inp, **kwargs):
-            o1 = scan_fct(get_scan_combine_fn("add", True), inp, **kwargs)
-            return o1
-
-        def second_chain_fct(scan_fct, inp, **kwargs):
-            o2 = scan_fct(get_scan_combine_fn("add", True), inp, **kwargs)
-            return o2
-
-        inp = torch.randn(3, 10, 2, device=device, requires_grad=autograd)
-
-        kwargs = {
-            "dim": [1, 0],
-            "reverse": [reverse_first, reverse_second],
-            "compile_mode": compile_mode,
-            "combine_fn": [first_chain_fct, second_chain_fct],
-            "combine_mode": [combine_mode, combine_mode],
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.ChainFn(**kwargs),
-            model_fake=AssociativeScanModels.ChainFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (inp,),
-        )
-
-    # TODO: NestedFn does not accept the kwargs passed here (dim, reverse, ...),
-    # so this fails at model construction. Fix NestedFn's signature to re-enable.
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @unittest.expectedFailure
-    def test_associative_scan_nested(self, device):
-        combine_mode = "pointwise"
-        compile_mode = "eager"
-        reverse_first = False
-        same_direction = False
-
-        reverse_second = reverse_first if same_direction else not reverse_first
-
-        def first_nested_fct(x, y):
-            y_new = associative_scan(
-                second_nested_fct,
-                y,
-                0,
-                reverse=reverse_second,
-                combine_mode=combine_mode,
-            )
-            return x + y_new
-
-        def first_nested_fct_fake(x, y):
-            y_new = _fake_associative_scan(
-                second_nested_fct, y, 0, reverse=reverse_second
-            )
-            return x + y_new
-
-        def second_nested_fct(x, y):
-            return x * y
-
-        inp = torch.randn(3, 10, 2, device=device)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse_first,
-            "compile_mode": compile_mode,
-            "combine_fn": first_nested_fct,
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        kwargs_fake["combine_fn"] = first_nested_fct_fake
-        self._run_test(
-            model=AssociativeScanModels.NestedFn(**kwargs),
-            model_fake=AssociativeScanModels.NestedFn(**kwargs_fake),
-            inputs=inp,
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("loop_type", ["for"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    def test_associative_scan_loop_in_combine_fn(
-        self, device, compile_mode, loop_type, reverse, autograd
-    ):
-        def combine_fn(x, y):
-            cnt = torch.zeros_like(y[0, :])
-            if loop_type == "while":
-
-                def cond_fn(ind, loop_val):
-                    return (loop_val < 5)[0]
-
-                def body_fn(ind, loop_val):
-                    return ind + 1, loop_val + torch.abs(ind)
-
-                new_ind, cnt = torch.while_loop(
-                    cond_fn=cond_fn,
-                    body_fn=body_fn,
-                    carried_inputs=(
-                        torch.zeros(1, dtype=torch.int32, device=cnt.device),
-                        cnt,
-                    ),
-                )
-            else:
-                for ind in range(10):
-                    cnt += torch.abs(y[ind])
-            return x * cnt
-
-        inp = torch.randn(3, 10, 1, device=device, requires_grad=autograd) * 2
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": combine_fn,
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (inp,),
-        )
-
-    # TODO: Does not work because of the usage of vmap within associative_scan
-    # TODO: Re-enable additional parameters again once this issues has been resolved
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @unittest.expectedFailure
-    def test_associative_scan_loop_in_combine_fn_failure(self, device):
-        compile_mode = "none"
-        loop_type = "while"
-        reverse = False
-
-        def combine_fn(x, y):
-            _cnt = torch.zeros_like(y[0, :])
-            if loop_type == "while":
-
-                def cond_fn(ind, loop_val):
-                    return (loop_val < 5)[0]
-
-                def body_fn(ind, loop_val):
-                    return ind + 1, loop_val + torch.abs(ind)
-
-        inp = torch.randn(3, 10, 1, device=device) * 2
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": combine_fn,
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["device"] == "cpu"
-            or params["compile_mode"] == "compile_dynamic_shape"
-        ),
-    )
-    def test_associative_scan_cond_in_combine_fn(
-        self, device, compile_mode, reverse, autograd
-    ):
-        def combine_fn(x, y):
-            val = cond(torch.sum(y) > 0.0, lambda y: y.clone(), lambda y: 1.0 - y, (y,))
-            return x * val
-
-        inp = torch.randn(3, 10, 1, device=device, requires_grad=autograd)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": combine_fn,
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (inp,),
-        )
-
-    # TODO: Does not work because of the usage of vmap within associative_scan
-    # TODO: Re-enable additional parameters again once this issues has been resolved
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @unittest.expectedFailure
-    def test_associative_scan_map_in_combine_fn(self, device):
-        compile_mode = "none"
-        reverse = False
-
-        def combine_fn(x, y):
-            def body(x, y):
-                return x + y
-
-            y_init = y[0]
-            y_new = control_flow.map(body, y, y_init)
-            return x * y_new
-
-        inp = torch.randn(3, 10, 1, device=device)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": combine_fn,
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    def test_associative_scan_vmap_in_combine_fn(
-        self, device, compile_mode, reverse, autograd
-    ):
-        def combine_fn(x, y):
-            def body(x):
-                return x**2
-
-            mapped_body = torch.vmap(body, 0, 0)
-            y_new = mapped_body(y)
-            return x + y_new
-
-        inp = torch.randn(3, 10, 2, device=device, requires_grad=autograd)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": combine_fn,
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (inp,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("reverse", [False, True])
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of associative_scan and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    @decorateIf(
-        unittest.skip,
-        lambda params: (params["device"] == "cpu"),
-    )
-    def test_associative_scan_non_pointwise_generic(
-        self, device, reverse, compile_mode, autograd
-    ):
-        x = torch.randn(3, 10, 2, device=device, requires_grad=autograd)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": get_scan_combine_fn("non_pointwise", True),
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=x,
-            autograd_param=None if not autograd else (x,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-            )
-        ),
-    )
-    def test_associative_scan_binary_operator(
-        self, device, compile_mode, combine_mode, reverse, autograd
-    ):
-        state_dim = 20
-        timesteps = 10
-        projected_inputs = torch.randn(
-            timesteps, state_dim, device=device, requires_grad=autograd
-        )
-        A = torch.randn(state_dim, device=device, requires_grad=autograd)
-        elements = (A.repeat((timesteps, 1)), projected_inputs)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": get_scan_combine_fn("s5_operator", True),
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=elements,
-            autograd_param=None if not autograd else elements,
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize("partial_grad", [False, True])
-    @parametrize("coupling", ["linear_recurrence", "quaternion"])
-    def test_associative_scan_coupled_grads(
-        self, device, compile_mode, reverse, partial_grad, coupling
-    ):
-        # The linear recurrence of https://github.com/pytorch/pytorch/issues/172568
-        def affine_compose(left, right):
-            a_l, b_l = left
-            a_r, b_r = right
-            return a_l * a_r, b_r + a_r * b_l
-
-        def quaternion_mul(left, right):
-            w1, x1, y1, z1 = left
-            w2, x2, y2, z2 = right
-            return (
-                w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-                w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-                w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-                w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-            )
-
-        combine_fn, num_leaves, used_outputs = {
-            "linear_recurrence": (affine_compose, 2, [1]),
-            "quaternion": (quaternion_mul, 4, [0, 1, 2, 3]),
-        }[coupling]
-
-        xs = tuple(
-            (torch.rand(7, 3, device=device, dtype=torch.double) + 0.5).requires_grad_(
-                ind < num_leaves - 1 or not partial_grad
-            )
-            for ind in range(num_leaves)
-        )
-
-        scan_fct = AssociativeScanModels.get_scan_fct(compile_mode, "pointwise")
-        ys = scan_fct(combine_fn, xs, 0, reverse)
-        ys_exp = _fake_associative_scan(combine_fn, xs, 0, reverse)
-        self.assertEqual(ys, ys_exp)
-
-        expected_grads = self._check_autograd(
-            [ys[ind] for ind in used_outputs],
-            [ys_exp[ind] for ind in used_outputs],
-            xs,
-        )
-        self.assertTrue(all(g.abs().max() > 1e-3 for g in expected_grads))
-
-        # gradcheck is slow, so it only runs for one variant
-        if compile_mode == "none" and not reverse and not TEST_WITH_TORCHDYNAMO:
-            self.assertTrue(
-                torch.autograd.gradcheck(
-                    lambda *leaves: scan_fct(combine_fn, leaves, 0, reverse),
-                    xs,
-                    fast_mode=True,
-                )
-            )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize(
-        "leaves",
-        [
-            "unequal",
-            "decay_input",
-            "decay_state",
-            "decay_no_grad",
-            "state_no_grad",
-            "dim",
-            "shared",
-            "nested",
-            "select",
-            "unflatten",
-            "slice",
-            "xs_slice",
-            "state_slice",
-            "dtype",
-            "real_complex",
-            "complex_states",
-        ],
-    )
-    def test_associative_scan_leaf_dependencies_grads(
-        self, device, compile_mode, reverse, leaves
-    ):
-        def uncoupled(left, right):
-            return left[0] * right[0], left[1] + right[1]
-
-        def affine_decay_input(left, right):
-            return left[0] * right[0], right[1] + right[0] * left[1]
-
-        def affine_decay_state(left, right):
-            return left[0] * right[0], left[0] * right[1] + left[1]
-
-        def shared_decay(left, right):
-            a, b, c = left
-            a2, b2, c2 = right
-            return a * a2, b2 + a2 * b, c2 + a2 * c
-
-        # Products of the matrices [[p, q, s], [0, r, w], [0, 0, z]]
-        def upper_triangular(left, right):
-            p, q, s, r, w, z = left
-            p2, q2, s2, r2, w2, z2 = right
-            return (
-                p * p2,
-                p * q2 + q * r2,
-                p * s2 + q * w2 + s * z2,
-                r * r2,
-                r * w2 + w * z2,
-                z * z2,
-            )
-
-        def select_decay_state(left, right):
-            return left[0] * right[0], left[0][..., 0, :] * right[1] + left[1]
-
-        def unflatten_decay_state(left, right):
-            a, b = left
-            a2, b2 = right
-            return a * a2, a.unflatten(-1, (4, 3)) * b2 + b
-
-        def slice_decay_state(left, right):
-            return left[0] * right[0], left[0][..., :1, :] * right[1] + left[1]
-
-        def xs_slice(left, right):
-            return (left[0] * right[0][..., :1, :],)
-
-        def state_slice(left, right):
-            return (left[0][..., :1, :] * right[0],)
-
-        def real(x):
-            return (x + x.conj_physical()) * 0.5
-
-        def complex_states(left, right):
-            a, u, w = left
-            a2, u2, w2 = right
-            return a * a2, real(u) * u2, real(w) * u2 + a * w2
-
-        one, row, mat = (1, 1), (1, 3), (4, 3)
-        combine_fn, shapes, no_grad = {
-            "unequal": (uncoupled, [(4,), (3,)], []),
-            "decay_input": (affine_decay_input, [row, mat], []),
-            "decay_state": (affine_decay_state, [row, mat], []),
-            "decay_no_grad": (affine_decay_state, [row, mat], [0]),
-            "state_no_grad": (affine_decay_state, [row, mat], [1]),
-            "dim": (affine_decay_state, [row, mat], []),
-            "shared": (shared_decay, [row, mat, (5, 3)], []),
-            "nested": (upper_triangular, [one, row, mat, one, row, one], []),
-            "select": (select_decay_state, [mat, (3,)], []),
-            "unflatten": (unflatten_decay_state, [(12,), mat], []),
-            "slice": (slice_decay_state, [mat, mat], []),
-            "xs_slice": (xs_slice, [mat], []),
-            "state_slice": (state_slice, [mat], []),
-            "dtype": (affine_decay_input, [mat, mat], []),
-            "real_complex": (uncoupled, [mat, mat], [1]),
-            "complex_states": (complex_states, [row, mat, mat], [1, 2]),
-        }[leaves]
-        dtypes = {
-            "dtype": [torch.float, torch.double],
-            "real_complex": [torch.double, torch.cdouble],
-            "complex_states": [torch.double, torch.cdouble, torch.cdouble],
-        }.get(leaves, [torch.double] * len(shapes))
-        dim = 1 if leaves == "dim" else 0
-
-        xs = tuple(
-            torch.rand(*shape[:dim], 6, *shape[dim:], device=device, dtype=dtype) + 0.5
-            for shape, dtype in zip(shapes, dtypes)
-        )
-        for ind, x in enumerate(xs):
-            x.requires_grad_(ind not in no_grad)
-
-        scan_fct = AssociativeScanModels.get_scan_fct(compile_mode, "pointwise")
-        ys = scan_fct(combine_fn, xs, dim, reverse)
-        ys_exp = _fake_associative_scan(combine_fn, xs, dim, reverse)
-        self.assertEqual(ys, ys_exp)
-
-        used = [ind for ind, y in enumerate(ys_exp) if y.requires_grad]
-        expected_grads = self._check_autograd(
-            [ys[ind] for ind in used], [ys_exp[ind] for ind in used], xs
-        )
-        self.assertTrue(all(g.abs().max() > 1e-3 for g in expected_grads))
-
-        if (
-            compile_mode == "none"
-            and not reverse
-            and not TEST_WITH_TORCHDYNAMO
-            and all(dtype == torch.double for dtype in dtypes)
-        ):
-            self.assertTrue(
-                torch.autograd.gradcheck(
-                    lambda *ls: scan_fct(combine_fn, ls, dim, reverse),
-                    xs,
-                    fast_mode=True,
-                )
-            )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    def test_associative_scan_pointwise_dependent_leaves_vmap_grads(self, device):
-        def affine(left, right):
-            (a_l, b_l), (a_r, b_r) = left, right
-            return a_l * a_r, b_r + a_r * b_l
-
-        def keep_y(a, b):
-            return associative_scan(affine, (a, b), 0, combine_mode="pointwise")[1]
-
-        a = torch.rand(2, 7, 3, device=device, dtype=torch.double) + 0.5
-        b = torch.rand(2, 7, 3, device=device, dtype=torch.double) + 0.5
-        xs = (a.requires_grad_(), b.requires_grad_())
-
-        y = torch.vmap(keep_y)(*xs)
-        y_exp = torch.stack(
-            [_fake_associative_scan(affine, (a[i], b[i]), 0)[1] for i in range(2)]
-        )
-        self.assertEqual(y, y_exp)
-        expected_grads = self._check_autograd(y, y_exp, xs)
-        self.assertTrue(all(g.abs().max() > 1e-3 for g in expected_grads))
-
-    # torch.func.grad does not support HOPs yet
-    @unittest.expectedFailure
-    @skipCUDAIf(not SM70OrLater, "triton")
-    def test_associative_scan_pointwise_func_grad(self, device):
-        def affine(left, right):
-            (a_l, b_l), (a_r, b_r) = left, right
-            return a_l * a_r, b_r + a_r * b_l
-
-        w = torch.rand(7, 3, device=device, dtype=torch.double) + 0.5
-
-        def loss(a, b):
-            y = associative_scan(affine, (a, b), 0, combine_mode="pointwise")[1]
-            return (y * w).sum()
-
-        def loss_exp(a, b):
-            return (_fake_associative_scan(affine, (a, b), 0)[1] * w).sum()
-
-        args = tuple(
-            torch.rand(7, 3, device=device, dtype=torch.double) + 0.5 for _ in range(2)
-        )
-        grads = torch.func.grad(loss, argnums=(0, 1))(*args)
-        self.assertEqual(grads, torch.func.grad(loss_exp, argnums=(0, 1))(*args))
-
-    @onlyAccelerator
-    def test_associative_scan_leaves_on_different_devices_grads(self, device):
-        def uncoupled(left, right):
-            return left[0] * right[0], left[1] + right[1]
-
-        xs = (
-            (torch.rand(6, 4, dtype=torch.double) + 0.5).requires_grad_(),
-            torch.rand(6, 4, device=device, dtype=torch.double).requires_grad_(),
-        )
-        ys = associative_scan(uncoupled, xs, 0, combine_mode="pointwise")
-        ys_exp = _fake_associative_scan(uncoupled, xs, 0)
-        self.assertEqual(ys, ys_exp)
-        self._check_autograd(list(ys), list(ys_exp), xs)
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    def test_associative_scan_different_input_size(self, device, compile_mode, reverse):
-        batch = 5
-        hidden_dim = 3
-        length = 10
-        dstate = 7
-
-        deltaA = torch.randn(
-            (batch, hidden_dim, length, dstate), requires_grad=True, device=device
-        )
-        deltaB_u = torch.randn(
-            (batch, hidden_dim, length, dstate), requires_grad=True, device=device
-        )
-        C = torch.randn((batch, dstate, length), requires_grad=True, device=device)
-        x = torch.randn(
-            (batch, hidden_dim, length, dstate), requires_grad=True, device=device
-        )
-        y = torch.randn((batch, hidden_dim, length), requires_grad=True, device=device)
-        elements = (x, deltaA, deltaB_u, C, y)
-
-        kwargs = {
-            "dim": 2,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": get_scan_combine_fn("different_input_size_operator", True),
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=elements,
-        )
-
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    def test_associative_scan_different_input_size_wrong_dim(self, device):
-        batch = 5
-        hidden_dim = 3
-        length = 10
-        dstate = 7
-
-        deltaA = torch.randn((batch, hidden_dim, length, dstate), device=device)
-        deltaB_u = torch.randn((batch, hidden_dim, length, dstate), device=device)
-        C = torch.randn((batch, dstate, length), device=device)
-        x = torch.randn((batch, hidden_dim, length, dstate), device=device)
-        y = torch.randn((batch, hidden_dim, length, dstate), device=device)
-        elements = (x, deltaA, deltaB_u, C, y)
-
-        with self.assertRaisesRegex(
-            ValueError,
-            "All xs leaves must have at least 'dim \\+ 1' dimensions",
-        ):
-            associative_scan(
-                get_scan_combine_fn("different_input_size_operator", True),
-                elements,
-                3,
-                combine_mode="pointwise",
-            )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combine_mode=pointwise
-    # as the current implementation of associative_scan lowering
-    # does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (params["combine_mode"] == "pointwise"),
-    )
-    def test_associative_scan_freevars_simple(
-        self, device, compile_mode, combine_mode, reverse, autograd
-    ):
-        H = torch.rand(2, device=device, requires_grad=autograd)
-
-        def fct_freevars1(x: torch.Tensor, y: torch.Tensor):
-            return x * H + y * 2
-
-        def fct_freevars2(x: torch.Tensor, y: torch.Tensor):
-            return x * H + y * H
-
-        H1 = torch.rand(1, device=device, requires_grad=autograd)
-        H2 = torch.rand(1, device=device, requires_grad=autograd)
-
-        def fct_freevars3(x: torch.Tensor, y: torch.Tensor):
-            return x * H1 + y * H2
-
-        inp = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-
-        for fct, param in [
-            (fct_freevars1, (H,)),
-            (fct_freevars2, (H,)),
-            (fct_freevars3, (H1, H2)),
-        ]:
-            kwargs = {
-                "dim": 0,
-                "reverse": reverse,
-                "compile_mode": compile_mode,
-                "combine_fn": fct,
-                "combine_mode": combine_mode,
-            }
-            kwargs_fake = self._prepare_fake_kwargs(kwargs)
-            self._run_test(
-                model=AssociativeScanModels.CombineFn(**kwargs),
-                model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-                inputs=inp,
-                autograd_param=None if not autograd else (inp, *param),
-            )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combine_mode=pointwise
-    # as the current implementation of associative_scan lowering
-    # does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (params["combine_mode"] == "pointwise"),
-    )
-    def test_associative_scan_freevars_nested(
-        self, device, compile_mode, combine_mode, reverse, autograd
-    ):
-        H1 = torch.rand(4, 5, device=device, requires_grad=autograd)
-        H2 = torch.rand(4, 1, device=device, requires_grad=autograd)
-
-        def fct_nested_outside(x: torch.Tensor, y: torch.Tensor):
-            def inner(xi):
-                return xi * H2
-
-            ret = inner(y)
-            return x + ret * H1
-
-        def fct_nested_outside_fake(x: torch.Tensor, y: torch.Tensor):
-            def inner(xi):
-                return xi * H2
-
-            ret = inner(y)
-            return x + ret * H1
-
-        # TODO: Using random tensors in the `combine_fn` triggers the vmap randomness error:
-        # RuntimeError: vmap: called random operation while in randomness error mode.
-        # Please either use the 'same' or 'different' randomness flags on vmap or perform the randomness operation out of vmap
-        def fct_nested_inside(x: torch.Tensor, y: torch.Tensor):
-            H2_i = torch.ones(4, 1, device=device) * 42
-
-            def inner(xi):
-                return xi * H2_i
-
-            ret = inner(y)
-            return x + ret * H1
-
-        def fct_nested_inside_fake(x: torch.Tensor, y: torch.Tensor):
-            H2_i = torch.ones(4, 1, device=device) * 42
-
-            def inner(xi):
-                return xi * H2_i
-
-            ret = inner(y)
-            return x + ret * H1
-
-        inp = torch.randn(3, 4, 5, device=device, requires_grad=autograd)
-
-        for fct, fct_fake, param in [
-            (fct_nested_outside, fct_nested_outside_fake, (H1, H2)),
-            (fct_nested_inside, fct_nested_inside_fake, ()),
-        ]:
-            kwargs = {
-                "dim": 0,
-                "reverse": reverse,
-                "compile_mode": compile_mode,
-                "combine_fn": fct,
-                "combine_mode": combine_mode,
-            }
-            kwargs_fake = self._prepare_fake_kwargs(kwargs)
-            kwargs_fake["combine_fn"] = fct_fake
-            self._run_test(
-                model=AssociativeScanModels.CombineFn(**kwargs),
-                model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-                inputs=inp,
-                autograd_param=None if not autograd else (inp, *param),
-            )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combine_mode=pointwise
-    # as the current implementation of associative_scan lowering
-    # does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (params["combine_mode"] == "pointwise"),
-    )
-    def test_associative_scan_freevars_fct(
-        self, device, compile_mode, combine_mode, reverse, autograd
-    ):
-        def additional_fct_no_add_inp(x, y):
-            return x * y
-
-        def fct_nested_outside(x: torch.Tensor, y: torch.Tensor):
-            ret = additional_fct_no_add_inp(y, y)
-            return x + ret
-
-        inp = torch.randn(3, 4, 5, device=device, requires_grad=autograd)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": fct_nested_outside,
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (inp,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    def test_associative_scan_freevars_fct_generic(
-        self, device, compile_mode, reverse, autograd
-    ):
-        def additional_fct_no_add_inp(x, y):
-            return x * y
-
-        def fct_nested_outside(x: torch.Tensor, y: torch.Tensor):
-            ret = associative_scan(
-                additional_fct_no_add_inp, y, 1, combine_mode="generic"
-            )
-            return x + ret
-
-        def fct_nested_outside_fake(x: torch.Tensor, y: torch.Tensor):
-            ret = _fake_associative_scan(additional_fct_no_add_inp, y, 1)
-            return x + ret
-
-        inp = torch.randn(3, 4, 5, device=device, requires_grad=autograd)
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": fct_nested_outside,
-            "combine_mode": "generic",
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        kwargs_fake["combine_fn"] = fct_nested_outside_fake
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (inp,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("reverse", [False, True])
-    @parametrize("autograd", [False, True])
-    # Skipping the combine_mode=pointwise
-    # as the current implementation of associative_scan lowering
-    # does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (params["combine_mode"] == "pointwise"),
-    )
-    def test_associative_scan_freevars_shape_check(
-        self, device, compile_mode, combine_mode, reverse, autograd
-    ):
-        H = torch.eye(2, device=device, requires_grad=True)
-
-        def fct_freevars(x: torch.Tensor, y: torch.Tensor):
-            return x @ H + y
-
-        inp = torch.randn(2, 2, 3, device=device, requires_grad=True)
-
-        kwargs = {
-            "dim": 2,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": fct_freevars,
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (inp,),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("autograd", [False, True])
-    # Skipping the combine_mode=pointwise
-    # as the current implementation of associative_scan lowering
-    # does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (params["combine_mode"] == "pointwise"),
-    )
-    def test_associative_scan_freevars_pytree(
-        self, device, compile_mode, combine_mode, reverse, autograd
-    ):
-        xf = torch.randn(2, 2, device=device, requires_grad=autograd)
-        yf = torch.randn(2, 2, device=device, requires_grad=autograd)
-        zf = torch.randn(2, 2, device=device, requires_grad=autograd)
-        inpf = {"i": xf, "j": ([yf], [{"o": zf}])}
-
-        def fct_pointwise(x, y):
-            return {
-                "i": (x["i"] * y["i"]) + inpf["i"],
-                "j": (
-                    [(x["j"][0][0] * y["j"][0][0]) + inpf["j"][0][0]],
-                    [
-                        {
-                            "o": (x["j"][1][0]["o"] + y["j"][1][0]["o"])
-                            + inpf["j"][1][0]["o"]
-                        }
-                    ],
-                ),
-            }
-
-        x = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-        y = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-        z = torch.randn(3, 2, 2, device=device, requires_grad=autograd)
-        inp = {"i": x, "j": ([y], [{"o": z}])}
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": fct_pointwise,
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=None if not autograd else (*pytree.tree_leaves(inp),),
-        )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-                or torch.version.hip
-            )
-        ),
-    )
-    def test_associative_scan_partial_grad(
-        self, device, combine_mode, compile_mode, reverse
-    ):
-        import random
-
-        n_params = 6
-        autograds = []
-        autograds.append([True, True, True, True, True, True])
-        autograds.append([False, False, False, False, False, False])
-        autograds.append([False, True, False, False, False, False])
-        for _ in range(5):
-            autograds.append([bool(random.randint(0, 1)) for _ in range(n_params)])
-
-        def mul2(x, y):
-            return (*[xv * yv for xv, yv in zip(x, y)],)
-
-        for a_grads in autograds:
-            inp = tuple(
-                [
-                    torch.randn(10, 3, 2, device=device, requires_grad=a_grads[n])
-                    for n in range(n_params)
-                ]
-            )
-
-            kwargs = {
-                "dim": 0,
-                "reverse": reverse,
-                "compile_mode": compile_mode,
-                "combine_fn": mul2,
-                "combine_mode": combine_mode,
-            }
-            kwargs_fake = self._prepare_fake_kwargs(kwargs)
-            self._run_test(
-                model=AssociativeScanModels.CombineFn(**kwargs),
-                model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-                inputs=inp,
-                autograd_param=inp,
-            )
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("combine_mode", ["pointwise", "generic"])
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("reverse", [False, True])
-    # Skipping the combination of combine_mode=pointwise and device=cpu
-    # as the current implementation of pointwise does only support CUDA device
-    # Skipping the combination of combine_mode=pointwise and compile_mode=compile_dynamic_shape
-    # as the current implementation does not support lifted arguments
-    @decorateIf(
-        unittest.skip,
-        lambda params: (
-            params["combine_mode"] == "pointwise"
-            and (
-                params["device"] == "cpu"
-                or params["compile_mode"] == "compile_dynamic_shape"
-                or torch.version.hip
-            )
-        ),
-    )
-    def test_associative_scan_partial_grad_no_grad(
-        self, device, combine_mode, compile_mode, reverse
-    ):
-        def mul_single_nograd(x, y):
-            xy1 = x[0] * y[0]
-            with torch.no_grad():
-                xy2 = x[1] * y[1]
-            return xy1, xy2
-
-        inp = tuple(
-            [torch.randn(10, 3, 2, device=device, requires_grad=True) for n in range(2)]
-        )
-
-        kwargs = {
-            "dim": 0,
-            "reverse": reverse,
-            "compile_mode": compile_mode,
-            "combine_fn": mul_single_nograd,
-            "combine_mode": combine_mode,
-        }
-        kwargs_fake = self._prepare_fake_kwargs(kwargs)
-        self._run_test(
-            model=AssociativeScanModels.CombineFn(**kwargs),
-            model_fake=AssociativeScanModels.CombineFn(**kwargs_fake),
-            inputs=inp,
-            autograd_param=inp[0:1],
-        )
-
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    def test_associative_scan_combine_fn_wrong_meta_in_combine_fn(self, device):
-        B, N, C, H, W = 3, 3, 2, 3, 3
-        x = torch.randn(B, N, C, H, W, device=device)
-
-        def fct_wrong_dtype(x, y):
-            return (x + y).to(torch.int64)
-
-        def fct_wrong_device(x, y):
-            return (x + y).to("cpu")
-
-        def fct_wrong_stride(x, y):
-            return (x + y).to(memory_format=torch.channels_last)
-
-        for fct in [fct_wrong_dtype, fct_wrong_device, fct_wrong_stride]:
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.UncapturedHigherOrderOpError,
-                "Expected initial_xs and combine_fn_output to have same metadata.*",
-            ):
-                associative_scan(fct, x, 0)
-
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    def test_associative_scan_non_pointwise(self, device):
-        x = torch.randn(3, 10, 2, device=device)
-        with self.assertRaisesRegex(
-            # Should be:
-            RuntimeError,
-            r"For combine_mode='pointwise', the combine_fn needs to be pointwise",
-        ):
-            associative_scan(
-                get_scan_combine_fn("non_pointwise", True),
-                x,
-                0,
-                combine_mode="pointwise",
-            )
-
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    def test_associative_scan_pointwise_multiple_additional_inputs_autograd(
-        self, device
-    ):
-        H1 = torch.rand(2, device=device, requires_grad=False)
-        H2 = torch.rand(2, device=device, requires_grad=False)
-
-        # Multiplicative body so bwys is non-unit: this is what exercises the
-        # bwys-alignment (torch.cat([bwys[1:], ones])) in the reversed backward scan.
-        # A purely additive body degenerates bwys to all-ones and hides alignment bugs.
-        # Multiplication by the constant freevars keeps combine_fn associative.
-        def combine_fn(x, y):
-            return x * y * H1 * H2
-
-        xs = torch.randn(4, 2, device=device, requires_grad=True)
-        result = associative_scan(combine_fn, xs, dim=0, combine_mode="pointwise")
-        result_ref = _fake_associative_scan(combine_fn, xs, dim=0)
-        self.assertEqual(result, result_ref)
-
-        grads = torch.autograd.grad(result.sum(), xs)
-        grads_ref = torch.autograd.grad(result_ref.sum(), xs)
-        self.assertEqual(grads, grads_ref)
-
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("compile_mode", ["none", "eager", "compile", "compile_dynamic_shape"])
-    @parametrize("xs_requires_grad", [False, True])
-    def test_associative_scan_pointwise_additional_input_requires_grad(
-        self, device, compile_mode, xs_requires_grad
-    ):
-        H = torch.rand(2, device=device, requires_grad=True)
-
-        def combine_fn(x, y):
-            return x + y + H
-
-        xs = torch.randn(4, 2, device=device, requires_grad=xs_requires_grad)
-        scan_fct = AssociativeScanModels.get_scan_fct(compile_mode, "pointwise")
-        result = scan_fct(combine_fn, xs, 0, False)
-        result_exp = _fake_associative_scan(combine_fn, xs, 0)
-        self.assertEqual(result, result_exp)
-        self._check_autograd(result, result_exp, (xs, H))
-
-    @onlyAccelerator
-    def test_associative_scan_input_mutation(self, device):
-        def fct_input_mutation(x, y):
-            x.add_(1)
-            return x + y
-
-        x = torch.randn(3, 2, 2, device=device)
-
-        with self.assertRaisesRegex(
-            # Should be
-            # torch._dynamo.exc.Unsupported,
-            # "Encountered aliasing during higher order op tracing for HOP.*"
-            torch._dynamo.exc.UncapturedHigherOrderOpError,
-            r"Higher Order Operator: torch\.ops\.higher_order\.associative_scan",
-        ):
-            associative_scan(fct_input_mutation, x, 0)
-
-    @onlyAccelerator
-    def test_associative_scan_input_output_alias(self, device):
-        def fct_input_output_alias(x, y):
-            return x[0], x[1] + y[1]
-
-        x = torch.randn(3, 2, 2, device=device)
-        y = torch.randn(3, 2, 2, device=device)
-        inp = (x, y)
-
-        with self.assertRaisesRegex(
-            # Should be
-            # torch._dynamo.exc.Unsupported,
-            # "Encountered aliasing during higher order op tracing for HOP.*"
-            torch._dynamo.exc.UncapturedHigherOrderOpError,
-            r"Higher Order Operator: torch\.ops\.higher_order\.associative_scan",
-        ):
-            associative_scan(fct_input_output_alias, inp, 0)
-
-    @onlyAccelerator
-    @skipCUDAIf(not SM70OrLater, "triton")
-    def test_associative_scan_output_output_alias(self, device):
-        def fct_output_output_alias(x, y):
-            c = x[0] + y[1]
-            return c, c
-
-        x = torch.randn(3, 2, 2, device=device)
-        y = torch.randn(3, 2, 2, device=device)
-        inp = (x, y)
-
-        with self.assertRaisesRegex(
-            # Should be
-            # torch._dynamo.exc.Unsupported,
-            # "Encountered aliasing during higher order op tracing for HOP.*"
-            torch._dynamo.exc.UncapturedHigherOrderOpError,
-            r"Higher Order Operator: torch\.ops\.higher_order\.associative_scan",
-        ):
-            associative_scan(fct_output_output_alias, inp, 0)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_simple(self, device, combine_mode):
-        x = torch.randn(3, 4, 2, device=device)
-
-        def combine_fn(a, b):
-            return a + b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(
-                    combine_fn, xi, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=0)(x)
-
-        out = fn(x)
-        exp = torch.stack(
-            [_fake_associative_scan(combine_fn, x[i], dim=0) for i in range(x.shape[0])]
-        )
-        self.assertEqual(out, exp)
-        # See Note [associative_scan vmap coverage].
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x), exp)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_autograd(self, device, combine_mode):
-        # The stack's motivation is an efficient backward, so exercise autograd
-        # through vmap(associative_scan(...)): compare grads against the fake
-        # reference and run a full gradcheck in double precision.
-        def combine_fn(a, b):
-            return a + b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(
-                    combine_fn, xi, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=0)(x)
-
-        x = torch.randn(3, 4, 2, device=device, requires_grad=True)
-        (grad,) = torch.autograd.grad(fn(x).sum(), x)
-        x_ref = x.detach().clone().requires_grad_(True)
-        exp = torch.stack(
-            [
-                _fake_associative_scan(combine_fn, x_ref[i], dim=0)
-                for i in range(x_ref.shape[0])
-            ]
-        )
-        (grad_exp,) = torch.autograd.grad(exp.sum(), x_ref)
-        self.assertEqual(grad, grad_exp)
-
-        xd = torch.randn(2, 3, 2, dtype=torch.double, device=device, requires_grad=True)
-        self.assertTrue(torch.autograd.gradcheck(fn, (xd,)))
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_pytree(self, device, combine_mode):
-        xs = {
-            "a": torch.randn(3, 5, 2, device=device),
-            "b": torch.randn(3, 5, 2, device=device),
-        }
-
-        def combine_fn(l, r):
-            return {"a": l["a"] + r["a"], "b": l["b"] * r["b"]}
-
-        def fn(a, b):
-            def inner_fn(a, b):
-                return associative_scan(
-                    combine_fn, {"a": a, "b": b}, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=(0, 0))(a, b)
-
-        out = fn(xs["a"], xs["b"])
-        exp = {
-            k: torch.stack(
-                [
-                    _fake_associative_scan(
-                        combine_fn,
-                        {"a": xs["a"][i], "b": xs["b"][i]},
-                        dim=0,
-                    )[k]
-                    for i in range(xs["a"].shape[0])
-                ]
-            )
-            for k in ("a", "b")
-        }
-        self.assertEqual(out, exp)
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(xs["a"], xs["b"]), exp)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_reverse(self, device, combine_mode):
-        x = torch.randn(3, 4, 2, device=device)
-
-        def combine_fn(a, b):
-            return a * b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(
-                    combine_fn, xi, dim=0, reverse=True, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=0)(x)
-
-        out = fn(x)
-        exp = torch.stack(
-            [
-                _fake_associative_scan(combine_fn, x[i], dim=0, reverse=True)
-                for i in range(x.shape[0])
-            ]
-        )
-        self.assertEqual(out, exp)
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x), exp)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_nested(self, device, combine_mode):
-        x = torch.randn(2, 3, 4, 2, device=device)
-
-        def combine_fn(a, b):
-            return a + b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(
-                    combine_fn, xi, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(torch.vmap(inner_fn, in_dims=0), in_dims=0)(x)
-
-        out = fn(x)
-        exp = torch.stack(
-            [
-                torch.stack(
-                    [
-                        _fake_associative_scan(combine_fn, x[i, j], dim=0)
-                        for j in range(x.shape[1])
-                    ]
-                )
-                for i in range(x.shape[0])
-            ]
-        )
-        self.assertEqual(out, exp)
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x), exp)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_additional_inputs(self, device, combine_mode):
-        x = torch.randn(3, 4, 2, device=device)
-        h = torch.randn(3, 2, device=device)
-
-        def fn(x, h):
-            def inner_fn(xi, hi):
-                def combine_fn(a, b):
-                    return a + b + hi
-
-                return associative_scan(
-                    combine_fn, xi, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=(0, 0))(x, h)
-
-        out = fn(x, h)
-        exp = torch.stack(
-            [
-                _fake_associative_scan(lambda a, b: a + b + h[i], x[i], dim=0)
-                for i in range(x.shape[0])
-            ]
-        )
-        self.assertEqual(out, exp)
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x, h), exp)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_scan_length_one(self, device, combine_mode):
-        x = torch.randn(3, 1, 2, device=device)
-
-        def combine_fn(a, b):
-            return a + b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(
-                    combine_fn, xi, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=0)(x)
-
-        out = fn(x)
-        self.assertEqual(out, x)
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x), x)
-
-    @onlyAccelerator
-    @skipIfTorchDynamo("don't test compile on compile")
-    def test_associative_scan_in_vmap_pointwise_compile_error(self, device):
-        from torch._inductor.exc import InductorError
-
-        x = torch.randn(3, 4, 2, device=device)
-
-        def combine_fn(a, b):
-            return a + b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(combine_fn, xi, dim=0, combine_mode="pointwise")
-
-            return torch.vmap(inner_fn, in_dims=0)(x)
-
-        with self.assertRaisesRegex(InductorError, "LoweringException"):
-            torch.compile(fn)(x)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_nonzero_in_dims(self, device, combine_mode):
-        x = torch.randn(4, 3, 2, device=device)
-
-        def combine_fn(a, b):
-            return a + b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(
-                    combine_fn, xi, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=1)(x)
-
-        out = fn(x)
-        exp = torch.stack(
-            [
-                _fake_associative_scan(combine_fn, x[:, i], dim=0)
-                for i in range(x.shape[1])
-            ]
-        )
-        self.assertEqual(out, exp)
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x), exp)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_nonzero_out_dims(self, device, combine_mode):
-        x = torch.randn(3, 4, 2, device=device)
-
-        def combine_fn(a, b):
-            return a + b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(
-                    combine_fn, xi, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=0, out_dims=1)(x)
-
-        out = fn(x)
-        exp = torch.stack(
-            [
-                _fake_associative_scan(combine_fn, x[i], dim=0)
-                for i in range(x.shape[0])
-            ],
-            dim=1,
-        )
-        self.assertEqual(out, exp)
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x), exp)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_unbatched_additional_inputs(
-        self, device, combine_mode
-    ):
-        x = torch.randn(3, 4, 2, device=device)
-        h = torch.randn(2, device=device)
-
-        def fn(x, h):
-            def inner_fn(xi, hi):
-                def combine_fn(a, b):
-                    return a + b + hi
-
-                return associative_scan(
-                    combine_fn, xi, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=(0, None))(x, h)
-
-        out = fn(x, h)
-        exp = torch.stack(
-            [
-                _fake_associative_scan(lambda a, b: a + b + h, x[i], dim=0)
-                for i in range(x.shape[0])
-            ]
-        )
-        self.assertEqual(out, exp)
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x, h), exp)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_nonzero_scan_dim(self, device, combine_mode):
-        # The frontend moves the scan dim to 0 (associative_scan.py movedim),
-        # while the batch rule parks the batch dim on the last axis; exercise the
-        # interaction with a scan dim that is neither 0 nor the batched axis.
-        x = torch.randn(3, 4, 5, device=device)
-
-        def combine_fn(a, b):
-            return a + b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(
-                    combine_fn, xi, dim=1, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=0)(x)
-
-        out = fn(x)
-        exp = torch.stack(
-            [_fake_associative_scan(combine_fn, x[i], dim=1) for i in range(x.shape[0])]
-        )
-        self.assertEqual(out, exp)
-        # See Note [associative_scan vmap coverage].
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x), exp)
-
-    @onlyAccelerator
-    @parametrize("combine_mode", ["generic", "pointwise"])
-    def test_associative_scan_in_vmap_zero_length_scan_dim(self, device, combine_mode):
-        # Size-0 scan dim under vmap: the frontend short-circuits (see the size-0
-        # note in associative_scan) and each batch element returns its input.
-        x = torch.randn(3, 0, 2, device=device)
-
-        def combine_fn(a, b):
-            return a + b
-
-        def fn(x):
-            def inner_fn(xi):
-                return associative_scan(
-                    combine_fn, xi, dim=0, combine_mode=combine_mode
-                )
-
-            return torch.vmap(inner_fn, in_dims=0)(x)
-
-        out = fn(x)
-        self.assertEqual(out, x)
-        # See Note [associative_scan vmap coverage].
-        if combine_mode == "generic":
-            self.assertEqual(torch.compile(fn)(x), x)
-
-
-@unittest.skipIf(IS_WINDOWS, "Windows not supported for this test")
 @skipIfNoDynamoSupport
 class TestControlFlowTraced(TestCase):
     def setUp(self):
@@ -7550,6 +5155,58 @@ class TestControlFlowTraced(TestCase):
 
         graph = make_fx(f, tracing_mode="symbolic")(x, torch.tensor(False))
         self.assertEqual(graph(x, torch.tensor(True)), f(x, torch.tensor(True)))
+
+    @parametrize(
+        "hop",
+        ["cond", "while_loop", "switch", "scan", "associative_scan", "flex_attention"],
+    )
+    def test_graph_module_pickle_roundtrip(self, hop):
+        # Unpickling a GraphModule re-traces it symbolically, replaying each
+        # HOP call with Proxy operands. scan, associative_scan and
+        # flex_attention check only the tensors they lift (w, keep).
+        import pickle
+
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+        def f_cond(x, pred):
+            return cond(pred, torch.sin, torch.cos, [x])
+
+        def f_while_loop(i, x):
+            return while_loop(lambda i, x: i < 3, lambda i, x: (i + 1, x.sin()), (i, x))
+
+        def f_switch(index, x):
+            return switch(index, (torch.sin, torch.cos), (x,))
+
+        def f_scan(xs, w):
+            return scan(lambda c, x: (c + x * w, c.clone()), torch.zeros(4), xs)
+
+        def f_associative_scan(xs, w):
+            # The raw HOP: the frontend's generic mode doesn't trace one.
+            return associative_scan_op(lambda a, b, w: [a + b * w], [xs], (w,))
+
+        def f_flex_attention(q, keep):
+            def mask_mod(b, h, q_idx, kv_idx):
+                return keep[kv_idx]
+
+            mask = create_block_mask(mask_mod, 1, 1, 16, 16, "cpu", BLOCK_SIZE=8)
+            return flex_attention(q, q, q, block_mask=mask)
+
+        x, w, xs = torch.randn(4), torch.randn(4), torch.randn(3, 4)
+        f, args = {
+            "cond": (f_cond, (x, torch.tensor(True))),
+            "while_loop": (f_while_loop, (torch.tensor(0), x)),
+            "switch": (f_switch, (torch.tensor(1), x)),
+            "scan": (f_scan, (xs, w)),
+            "associative_scan": (f_associative_scan, (xs, w)),
+            "flex_attention": (
+                f_flex_attention,
+                (torch.randn(1, 1, 16, 8), torch.arange(16) < 8),
+            ),
+        }[hop]
+        gm = pickle.loads(pickle.dumps(make_fx(f)(*args)))
+        target = getattr(torch.ops.higher_order, hop)
+        self.assertEqual(len(gm.graph.find_nodes(op="call_function", target=target)), 1)
+        self.assertEqual(gm(*args), f(*args))
 
     def test_switch_traced_mismatched_output_structure(self):
         from torch._higher_order_ops.switch import switch_op
@@ -8245,10 +5902,9 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
             self.assertEqual(x, torch.ones_like(x))
             self.assertEqual(iteration, torch.zeros_like(iteration))
 
-    @unittest.skipIf(
-        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
-        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
-    )
+    # The kwargs check runs before any graph capture, so this does not need
+    # conditional-node support.
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
     def test_while_loop_cudagraph_kwargs_error(self):
         def cond_fn(iteration):
             return iteration < 1
@@ -8298,6 +5954,121 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
                 CUDAGraphCaptureControlFlowOpDispatchMode(),
             ):
                 torch.ops.higher_order.while_loop(cond_fn, body_fn, (iteration,), ())
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
+        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
+    )
+    @parametrize("mode", ["cond", "while_loop"])
+    def test_conditional_cudagraph_capture_preserves_body_exception(self, mode):
+        # Run in a subprocess so capture-invalidation tests remain isolated.
+        script = """
+import logging
+import sys
+import torch
+from torch._higher_order_ops.cond import cond
+from torch._higher_order_ops.cudagraph_conditional_nodes import (
+    CUDAGraphCaptureControlFlowOpDispatchMode,
+)
+
+# import torch initializes the "torch" logger at WARNING with propagate=False,
+# so set DEBUG directly on the module logger.
+logging.getLogger("torch._higher_order_ops.cudagraph_conditional_nodes").setLevel(
+    logging.DEBUG
+)
+mode = sys.argv[1]
+x = torch.randn(64, device="cuda:0")
+pred = torch.ones((), dtype=torch.bool, device="cuda:0")
+i0 = torch.zeros((), dtype=torch.int64, device="cuda:0")
+g = torch.cuda.CUDAGraph()
+try:
+    with torch.cuda.graph(g):
+        with CUDAGraphCaptureControlFlowOpDispatchMode():
+            if mode == "cond":
+                cond(pred, lambda: (torch.cuda.synchronize(), x.sin())[1], lambda: x.cos(), ())
+            else:
+                torch.ops.higher_order.while_loop(
+                    lambda i, v: i < 1,
+                    lambda i, v: (i + 1, (torch.cuda.synchronize(), v.sin())[1]),
+                    (i0, x),
+                    (),
+                )
+    raise AssertionError("Expected AcceleratorError")
+except torch.AcceleratorError as e:
+    if "cudaErrorStreamCaptureUnsupported" not in str(e):
+        raise AssertionError(f"Unexpected error: {e}") from e
+    if e.__context__ is not None:
+        raise AssertionError(f"Unexpected __context__: {e.__context__!r}") from e
+
+# Note: calling cudaStreamEndCapture on the parent stream after a failed
+# conditional-node cudaStreamEndCapture can crash/hang in the CUDA driver, so
+# parent capture recovery is not asserted on the conditional-node error path.
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script, mode],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(
+            "end_capture_to_conditional_node() failed while unwinding",
+            proc.stderr,
+        )
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
+        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
+    )
+    def test_conditional_cudagraph_normal_exit_invalidation_no_crash(self):
+        # Cover the normal-exit path where the body catches an invalidation and
+        # returns without further CUDA work, then end_capture_to_conditional_node() fails.
+        # Run in a subprocess because parent EndCapture is skipped on this path.
+        script = """
+import logging
+import torch
+from torch._higher_order_ops.cudagraph_conditional_nodes import (
+    CUDAGraphCaptureControlFlowOpDispatchMode,
+)
+
+logging.getLogger("torch._higher_order_ops.cudagraph_conditional_nodes").setLevel(
+    logging.DEBUG
+)
+
+def caught_invalid(x):
+    try:
+        torch.cuda.synchronize()
+    except torch.AcceleratorError:
+        pass
+    return x
+
+x = torch.randn(64, device="cuda:0")
+pred = torch.ones((), dtype=torch.bool, device="cuda:0")
+g = torch.cuda.CUDAGraph()
+try:
+    with torch.cuda.graph(g):
+        with CUDAGraphCaptureControlFlowOpDispatchMode():
+            torch.ops.higher_order.cond(
+                pred, lambda u: caught_invalid(u), lambda u: u.cos(), (x,)
+            )
+    raise AssertionError("Expected AcceleratorError")
+except torch.AcceleratorError as e:
+    if "cudaErrorStreamCaptureInvalidated" not in str(e):
+        raise AssertionError(f"Unexpected error: {e}") from e
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(
+            "end_capture_to_conditional_node() failed while unwinding",
+            proc.stderr,
+        )
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
@@ -8693,13 +6464,10 @@ class GraphModule(torch.nn.Module):
             gm.code.strip("\n"),
             """\
 def forward(self, arg0_1, arg1_1, arg2_1, arg3_1):
-    sym_size_int = torch.ops.aten.sym_size.int(arg3_1, 1)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(arg2_1, 1)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(arg2_1, 0)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(arg3_1, 0)
+    sym_size_int = torch.ops.aten.sym_size.int(arg2_1, 0)
     while_loop_cond_graph_0 = self.while_loop_cond_graph_0
     while_loop_body_graph_0 = self.while_loop_body_graph_0
-    while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_0, while_loop_body_graph_0, (arg0_1, arg1_1, arg2_1, arg3_1), (sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  while_loop_cond_graph_0 = while_loop_body_graph_0 = arg0_1 = arg1_1 = arg2_1 = arg3_1 = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_0, while_loop_body_graph_0, (arg0_1, arg1_1, arg2_1, arg3_1), (sym_size_int, sym_size_int, sym_size_int, sym_size_int));  while_loop_cond_graph_0 = while_loop_body_graph_0 = arg0_1 = arg1_1 = arg2_1 = arg3_1 = sym_size_int = None
     getitem = while_loop[0]
     getitem_1 = while_loop[1]
     getitem_2 = while_loop[2]
@@ -8885,12 +6653,10 @@ def forward(self, a_1, b_1):
     sum_1 = torch.ops.aten.sum.default(a_1)
     gt = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
     sym_size_int = torch.ops.aten.sym_size.int(a_1, 1)
-    sym_size_int_1 = torch.ops.aten.sym_size.int(b_1, 0)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(b_1, 1)
-    sym_size_int_3 = torch.ops.aten.sym_size.int(a_1, 0)
+    sym_size_int_1 = torch.ops.aten.sym_size.int(a_1, 0)
     true_graph_0 = self.true_graph_0
     false_graph_0 = self.false_graph_0
-    cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, sym_size_int_2, sym_size_int_3));  gt = true_graph_0 = false_graph_0 = a_1 = b_1 = sym_size_int = sym_size_int_1 = sym_size_int_2 = sym_size_int_3 = None
+    cond = torch.ops.higher_order.cond(gt, true_graph_0, false_graph_0, (a_1, b_1, sym_size_int, sym_size_int_1, sym_size_int, sym_size_int_1));  gt = true_graph_0 = false_graph_0 = a_1 = b_1 = sym_size_int = sym_size_int_1 = None
     getitem = cond[0];  cond = None
     return getitem""",
         )
@@ -10017,16 +7783,20 @@ class GraphModule(torch.nn.Module):
     class true_graph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[3, 4]", arg1_1: "f32[3, 4]", arg2_1: "f32[3, 4]"):
             add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, arg1_1);  arg0_1 = arg1_1 = None
+
             cos: "f32[3, 4]" = torch.ops.aten.cos.default(add);  add = None
             mul: "f32[3, 4]" = torch.ops.aten.mul.Tensor(arg2_1, cos);  arg2_1 = cos = None
+
             clone: "f32[3, 4]" = torch.ops.aten.clone.default(mul)
             return [mul, clone]
 
     class false_graph_1(torch.nn.Module):
         def forward(self, arg0_1: "f32[3, 4]", arg1_1: "f32[3, 4]", arg2_1: "f32[3, 4]"):
             add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, arg1_1);  arg0_1 = arg1_1 = None
+
             cos: "f32[3, 4]" = torch.ops.aten.cos.default(add);  add = None
             mul: "f32[3, 4]" = torch.ops.aten.mul.Tensor(arg2_1, cos);  arg2_1 = cos = None
+
             clone: "f32[3, 4]" = torch.ops.aten.clone.default(mul)
             return [mul, clone]
 """,
@@ -10969,6 +8739,340 @@ def forward(self, s97 : torch.SymInt, L_a_ : torch.Tensor, L_b_ : torch.Tensor):
         ):
             functional_f(example_init, example_inputs)
 
+    @skipIfTorchDynamo("don't test compile on compile")
+    @parametrize("use_vmap", [False, True])
+    def test_scan_joint_graph_keeps_node_meta(self, use_vmap):
+        # Scan re-traces its body twice to build the joint graph that min-cut
+        # partitions. An annotate() region set in the body must survive both.
+        # Under vmap, scan's batch rule hands the joint-graph builder a wrapper
+        # around the body graph, not the graph itself.
+        from torch.fx.traceback import annotate
+
+        def body(carry, x):
+            with annotate({"region": "keep"}):
+                y = carry.sin()
+                z = x + 1
+            return y * z, y.new_zeros(())
+
+        if use_vmap:
+
+            def f(init, xs):
+                return torch.func.vmap(
+                    lambda i, x: scan(body, i, x)[0], in_dims=(1, 2)
+                )(init, xs)
+
+            init = torch.randn(4, 2, requires_grad=True)
+            xs = torch.randn(3, 4, 2, requires_grad=True)
+        else:
+
+            def f(init, xs):
+                return scan(body, init, xs)[0]
+
+            init = torch.randn(4, requires_grad=True)
+            xs = torch.randn(3, 4, requires_grad=True)
+
+        backend = AotEagerAndRecordGraphs()
+        out = torch.compile(f, backend=backend, fullgraph=True)(init, xs)
+        init_e = init.detach().clone().requires_grad_()
+        xs_e = xs.detach().clone().requires_grad_()
+        out_e = f(init_e, xs_e)
+        self.assertEqual(out, out_e)
+        out.sum().backward()
+        out_e.sum().backward()
+        self.assertEqual(init.grad, init_e.grad)
+        self.assertEqual(xs.grad, xs_e.grad)
+
+        # The forward and backward bodies are min-cut's output, and each holds
+        # an annotated node: min-cut recomputes the add in the backward body.
+        # Without vmap it recomputes the sin too; under vmap it saves the sin.
+        # Every copy must keep the region.
+        sin = torch.ops.aten.sin.default
+        for gm in (*backend.fw_graphs, *backend.bw_graphs):
+            (scan_node,) = gm.graph.find_nodes(
+                op="call_function", target=torch.ops.higher_order.scan
+            )
+            body_gm = getattr(gm, scan_node.args[0].target)
+            nodes = [
+                n
+                for n in body_gm.graph.nodes
+                if n.target in (sin, torch.ops.aten.add.Tensor)
+            ]
+            self.assertGreater(len(nodes), 0)
+            if not use_vmap:
+                self.assertTrue(any(n.target == sin for n in nodes))
+            for n in nodes:
+                self.assertEqual(n.meta.get("custom"), {"region": "keep"})
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    def test_associative_scan_keeps_node_meta_under_vmap(self):
+        # associative_scan's batch rule uses the same wrapper as scan's. An
+        # annotate() region in combine_fn must survive vmap + compile.
+        from torch.fx.traceback import annotate
+
+        def combine(a, b):
+            with annotate({"region": "keep"}):
+                s = a[0] + b[0]
+            return (s, a[1] + b[1])
+
+        def f(lhs, rhs):
+            return torch.func.vmap(
+                lambda l, r: associative_scan(combine, (l, r), dim=1)[0]
+            )(lhs, rhs)
+
+        lhs = torch.randn(8, 4, 5, requires_grad=True)
+        rhs = torch.randn(8, 4, 5, requires_grad=True)
+        backend = AotEagerAndRecordGraphs()
+        out = torch.compile(f, backend=backend, fullgraph=True)(lhs, rhs)
+        lhs_e = lhs.detach().clone().requires_grad_()
+        rhs_e = rhs.detach().clone().requires_grad_()
+        out_e = f(lhs_e, rhs_e)
+        self.assertEqual(out, out_e)
+        out.sum().backward()
+        out_e.sum().backward()
+        self.assertEqual(lhs.grad, lhs_e.grad)
+        self.assertEqual(rhs.grad, rhs_e.grad)
+
+        # The combine is inlined into the forward graph. Its only add is the
+        # annotated one (the unused second output is dropped), so every add
+        # there must keep the region. The backward graph's adds are gradient
+        # sums, not copies of the combine, so it is not checked.
+        (fw_gm,) = backend.fw_graphs
+        adds = fw_gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.add.Tensor
+        )
+        self.assertGreater(len(adds), 0)
+        for add in adds:
+            self.assertEqual(add.meta.get("custom"), {"region": "keep"})
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    def test_hop_joint_graph_keeps_node_meta_of_plain_fn(self):
+        # A plain-function body is re-run, not interpreted, by the first
+        # re-trace. Its annotate() region must still survive functionalization.
+        from torch._higher_order_ops.partitioner import create_hop_joint_graph
+        from torch.fx.traceback import annotate, preserve_node_meta
+
+        def body(carry, x):
+            with annotate({"region": "keep"}):
+                y = carry.sin()
+            return y * x, y.new_zeros(())
+
+        joint = {}
+
+        def f(carry, x):
+            joint["gm"] = create_hop_joint_graph(
+                body, (carry, x), functionalize=True
+            ).joint_gm
+            return carry.clone()
+
+        carry = torch.randn(4, requires_grad=True)
+        x = torch.randn(4, requires_grad=True)
+        with preserve_node_meta():
+            make_fx(f, tracing_mode="fake")(carry, x)
+        (sin,) = joint["gm"].graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sin.default
+        )
+        self.assertEqual(sin.meta.get("custom"), {"region": "keep"})
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    def test_scan_recompute_tag_steers_partition(self):
+        # A "recompute" tag on a node in the scan body decides whether min-cut
+        # saves it for the backward or recomputes it there.
+        from torch.utils.checkpoint import CheckpointPolicy
+
+        def body(carry, x):
+            y = carry.sin()
+            return y.cos() * x, y.new_zeros(())
+
+        def f(init, xs):
+            return scan(body, init, xs)[0]
+
+        def saved_by_forward_body(policy):
+            torch._dynamo.reset()
+            record = AotEagerAndRecordGraphs()
+
+            def backend(gm, example_inputs):
+                # Tag the sin in Dynamo's body graph, before AOTAutograd runs.
+                for mod in gm.modules():
+                    if mod is not gm and isinstance(mod, torch.fx.GraphModule):
+                        for node in mod.graph.nodes:
+                            if node.target in (torch.sin, "sin"):
+                                node.meta["recompute"] = policy
+                return record(gm, example_inputs)
+
+            init = torch.randn(4, requires_grad=True)
+            xs = torch.randn(3, 4, requires_grad=True)
+            torch.compile(f, backend=backend, fullgraph=True)(init, xs)
+            (fw_gm,) = record.fw_graphs
+            (scan_node,) = fw_gm.graph.find_nodes(
+                op="call_function", target=torch.ops.higher_order.scan
+            )
+            body_gm = getattr(fw_gm, scan_node.args[0].target)
+            return [n.target for n in body_gm.graph.output_node().args[0]]
+
+        sin = torch.ops.aten.sin.default
+        self.assertIn(sin, saved_by_forward_body(CheckpointPolicy.MUST_SAVE))
+        self.assertNotIn(sin, saved_by_forward_body(CheckpointPolicy.PREFER_RECOMPUTE))
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    def test_scan_recompute_tag_steers_partition_under_vmap(self):
+        # Same as test_scan_recompute_tag_steers_partition, under vmap. The
+        # batched forward body saves permuted copies, never the sin itself, so
+        # check the backward body: it recomputes the sin only when allowed.
+        from torch.utils.checkpoint import CheckpointPolicy
+
+        def body(carry, x):
+            y = carry.sin()
+            return y.cos() * x, y.new_zeros(())
+
+        def f(init, xs):
+            return torch.func.vmap(lambda i, x: scan(body, i, x)[0], in_dims=(1, 2))(
+                init, xs
+            )
+
+        def sins_in_backward_body(policy):
+            torch._dynamo.reset()
+            record = AotEagerAndRecordGraphs()
+
+            def backend(gm, example_inputs):
+                # Tag the sin in Dynamo's body graph, before AOTAutograd runs.
+                for mod in gm.modules():
+                    if mod is not gm and isinstance(mod, torch.fx.GraphModule):
+                        for node in mod.graph.nodes:
+                            if node.target in (torch.sin, "sin"):
+                                node.meta["recompute"] = policy
+                return record(gm, example_inputs)
+
+            init = torch.randn(4, 2, requires_grad=True)
+            xs = torch.randn(3, 4, 2, requires_grad=True)
+            torch.compile(f, backend=backend, fullgraph=True)(init, xs).sum().backward()
+            (bw_gm,) = record.bw_graphs
+            (scan_node,) = bw_gm.graph.find_nodes(
+                op="call_function", target=torch.ops.higher_order.scan
+            )
+            body_gm = getattr(bw_gm, scan_node.args[0].target)
+            return body_gm.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.sin.default
+            )
+
+        self.assertEqual(sins_in_backward_body(CheckpointPolicy.MUST_SAVE), [])
+        self.assertNotEqual(
+            sins_in_backward_body(CheckpointPolicy.PREFER_RECOMPUTE), []
+        )
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    def test_scan_recompute_tag_on_complex_symint(self):
+        # Under dynamic shapes, x.shape[0] * x.shape[1] is a complex SymInt
+        # node. Scan can't save it across the forward/backward boundary, so it
+        # overrides the body's tag with MUST_RECOMPUTE, and rejects MUST_SAVE.
+        from torch.utils.checkpoint import CheckpointPolicy
+
+        def body(carry, x):
+            y = carry.sin() * (x.shape[0] * x.shape[1])
+            return y.cos() * x, y.new_zeros(())
+
+        def f(init, xs):
+            return scan(body, init, xs)[0]
+
+        init = torch.randn(4, 5, requires_grad=True)
+        xs = torch.randn(3, 4, 5, requires_grad=True)
+        expected = torch.autograd.grad(f(init, xs).sum(), (init, xs))
+
+        def compile_with_tags(symint_policy, tensor_policy):
+            torch._dynamo.reset()
+            record = AotEagerAndRecordGraphs()
+
+            def backend(gm, example_inputs):
+                # Tag every node in the body, SymInt ops included.
+                for mod in gm.modules():
+                    if mod is not gm and isinstance(mod, torch.fx.GraphModule):
+                        for node in mod.graph.nodes:
+                            if node.op == "call_function":
+                                val = node.meta.get("example_value")
+                                node.meta["recompute"] = (
+                                    symint_policy
+                                    if isinstance(val, torch.SymInt)
+                                    else tensor_policy
+                                )
+                return record(gm, example_inputs)
+
+            out = torch.compile(f, backend=backend, fullgraph=True, dynamic=True)(
+                init, xs
+            )
+            self.assertEqual(torch.autograd.grad(out.sum(), (init, xs)), expected)
+            (fw_gm,) = record.fw_graphs
+            (scan_node,) = fw_gm.graph.find_nodes(
+                op="call_function", target=torch.ops.higher_order.scan
+            )
+            body_gm = getattr(fw_gm, scan_node.args[0].target)
+            return len(body_gm.graph.output_node().args[0])
+
+        for policy in (
+            CheckpointPolicy.PREFER_SAVE,
+            CheckpointPolicy.PREFER_RECOMPUTE,
+            CheckpointPolicy.MUST_RECOMPUTE,
+        ):
+            compile_with_tags(policy, policy)
+
+        # Tags still steer the tensor nodes: MUST_SAVE on them also saves y.
+        self.assertGreater(
+            compile_with_tags(
+                CheckpointPolicy.PREFER_RECOMPUTE, CheckpointPolicy.MUST_SAVE
+            ),
+            compile_with_tags(None, None),
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"Node mul\w* computes the SymInt expression .* is tagged "
+            r"CheckpointPolicy.MUST_SAVE\. .* can't be saved across the "
+            r"forward/backward boundary",
+        ):
+            compile_with_tags(CheckpointPolicy.MUST_SAVE, CheckpointPolicy.MUST_SAVE)
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    def test_scan_dropout_in_checkpointed_body(self):
+        # Checkpoint tags dropout for recompute. The backward must still use
+        # the forward's mask, not draw a new one.
+        from torch.utils.checkpoint import (
+            checkpoint,
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        def policy_fn(ctx, func, *args, **kwargs):
+            if func == torch.ops.aten.sin.default:
+                return CheckpointPolicy.MUST_SAVE
+            return CheckpointPolicy.MUST_RECOMPUTE
+
+        def region(c, w):
+            return torch.nn.functional.dropout(c @ w, 0.5).sin()
+
+        sac = functools.partial(create_selective_checkpoint_contexts, policy_fn)
+        cases = [(c, b) for c in (None, sac) for b in ("aot_eager", "inductor")]
+        for context_fn, backend in cases:
+            kwargs = {"context_fn": context_fn} if context_fn else {}
+
+            def body(c, w):
+                y = checkpoint(region, c, w, use_reentrant=False, **kwargs)
+                return y, y.clone()
+
+            with self.subTest(sac=context_fn is not None, backend=backend):
+                torch._dynamo.reset()
+                init = torch.randn(2, 4, requires_grad=True)
+                xs = torch.randn(3, 4, 4, requires_grad=True)
+                f = torch.compile(scan, backend=backend, fullgraph=True)
+                carry, ys = f(body, init, xs)
+                grads = torch.autograd.grad(carry.sum() + ys.sum(), (init, xs))
+
+                # Eager rerun with the masks read back from ys.
+                c, outs = init, []
+                for t in range(3):
+                    c = (c @ xs[t] * (ys[t] != 0) * 2).sin()
+                    outs.append(c)
+                out = c.sum() + torch.stack(outs).sum()
+                expected = torch.autograd.grad(out, (init, xs))
+                self.assertEqual(grads, expected, atol=6e-05, rtol=6e-06)
+
     def test_scan_functionalized_elem_alias(self):
         def add(x, y):
             return x, x
@@ -11850,116 +9954,75 @@ class GraphModule(torch.nn.Module):
                 """\
 class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[3, 3]", primals_2: "f32[3, 3]", primals_3: "f32[3]"):
+        zeros: "b8[]" = torch.ops.aten.zeros.default([], dtype = torch.bool, device = device(type='cpu'), pin_memory = False)
         while_loop_cond_graph_0 = self.while_loop_cond_graph_0
         while_loop_body_graph_0 = self.while_loop_body_graph_0
-        while_loop_stack_output = torch.ops.higher_order.while_loop_stack_output(while_loop_cond_graph_0, while_loop_body_graph_0, (primals_1,), (primals_3, primals_2));  while_loop_cond_graph_0 = while_loop_body_graph_0 = None
-        getitem: "f32[u2, 3, 3]" = while_loop_stack_output[0];  while_loop_stack_output = None
-        select: "f32[3, 3]" = torch.ops.aten.select.int(getitem, 0, -1)
+        while_loop_stack_output = torch.ops.higher_order.while_loop_stack_output(while_loop_cond_graph_0, while_loop_body_graph_0, (zeros, primals_1), (primals_3, primals_2));  while_loop_cond_graph_0 = while_loop_body_graph_0 = zeros = None
+        getitem: "b8[u2]" = while_loop_stack_output[0]
+        getitem_1: "f32[u2, 3, 3]" = while_loop_stack_output[1];  while_loop_stack_output = None
+        select: "b8[]" = torch.ops.aten.select.int(getitem, 0, -1);  getitem = None
+        select_1: "f32[3, 3]" = torch.ops.aten.select.int(getitem_1, 0, -1)
 
         unsqueeze: "f32[1, 3, 3]" = torch.ops.aten.unsqueeze.default(primals_1, 0);  primals_1 = None
-        slice_1: "f32[u2 - 1, 3, 3]" = torch.ops.aten.slice.Tensor(getitem, 0, 0, -1);  getitem = None
+        slice_1: "f32[u2 - 1, 3, 3]" = torch.ops.aten.slice.Tensor(getitem_1, 0, 0, -1);  getitem_1 = None
         cat: "f32[u2, 3, 3]" = torch.ops.aten.cat.default([unsqueeze, slice_1]);  unsqueeze = slice_1 = None
-        return (select, primals_2, primals_3, cat)
+        return (select_1, primals_2, primals_3, select, cat)
 
     class while_loop_cond_graph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 3]", arg1_1: "f32[3]", arg2_1: "f32[3, 3]"):
-            sum_1: "f32[]" = torch.ops.aten.sum.default(arg0_1);  arg0_1 = None
+        def forward(self, arg0_1: "b8[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]"):
+            sum_1: "f32[]" = torch.ops.aten.sum.default(arg1_1);  arg1_1 = None
             lt: "b8[]" = torch.ops.aten.lt.Scalar(sum_1, 2);  sum_1 = None
             return lt
 
     class while_loop_body_graph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 3]", arg1_1: "f32[3]", arg2_1: "f32[3, 3]"):
-            mul: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg0_1, arg0_1)
+        def forward(self, arg0_1: "b8[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]"):
+            ones_like: "b8[]" = torch.ops.aten.ones_like.default(arg0_1, pin_memory = False);  arg0_1 = None
+
+            mul: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, arg1_1)
             add: "f32[3, 3]" = torch.ops.aten.add.Tensor(mul, 1);  mul = None
-            t: "f32[3, 3]" = torch.ops.aten.t.default(arg2_1);  arg2_1 = None
-            addmm: "f32[3, 3]" = torch.ops.aten.addmm.default(arg1_1, arg0_1, t);  arg1_1 = arg0_1 = t = None
+            t: "f32[3, 3]" = torch.ops.aten.t.default(arg3_1);  arg3_1 = None
+            addmm: "f32[3, 3]" = torch.ops.aten.addmm.default(arg2_1, arg1_1, t);  arg2_1 = arg1_1 = t = None
             add_1: "f32[3, 3]" = torch.ops.aten.add.Tensor(add, addmm);  add = addmm = None
-            return (add_1,)
+            return (ones_like, add_1)
 """,
             )
 
             self.assertExpectedInline(
                 normalize_gm(backend.bw_graphs[0].print_readable(print_output=False)),
-                expectedIfCppFakeTensor(
-                    """\
+                """\
 class GraphModule(torch.nn.Module):
-    def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3]", cat: "f32[u2, 3, 3]", tangents_1: "f32[3, 3]"):
+    def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3]", select: "b8[]", cat: "f32[u2, 3, 3]", tangents_1: "f32[3, 3]"):
         clone: "f32[3, 3]" = torch.ops.aten.clone.default(tangents_1, memory_format = torch.contiguous_format);  tangents_1 = None
         zeros_like: "f32[3]" = torch.ops.aten.zeros_like.default(primals_3, pin_memory = False)
         zeros_like_1: "f32[3, 3]" = torch.ops.aten.zeros_like.default(primals_2, pin_memory = False)
         while_loop_cond_graph_1 = self.while_loop_cond_graph_1
         while_loop_body_graph_1 = self.while_loop_body_graph_1
-        zeros: "i64[]" = torch.ops.aten.zeros.default([], dtype = torch.int64, device = device(type='cpu'), pin_memory = False)
-        while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_1, while_loop_body_graph_1, (zeros, clone, zeros_like, zeros_like_1), (cat, primals_3, primals_2));  while_loop_cond_graph_1 = while_loop_body_graph_1 = zeros = clone = zeros_like = zeros_like_1 = cat = primals_3 = primals_2 = None
-        getitem_2: "f32[3, 3]" = while_loop[1]
-        getitem_3: "f32[3]" = while_loop[2]
-        getitem_4: "f32[3, 3]" = while_loop[3];  while_loop = None
-        return (getitem_2, getitem_4, getitem_3)
+        zeros_1: "i64[]" = torch.ops.aten.zeros.default([], dtype = torch.int64, device = device(type='cpu'), pin_memory = False)
+        while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_1, while_loop_body_graph_1, (zeros_1, clone, zeros_like, zeros_like_1), (cat, primals_3, primals_2, select));  while_loop_cond_graph_1 = while_loop_body_graph_1 = zeros_1 = clone = zeros_like = zeros_like_1 = cat = primals_3 = primals_2 = select = None
+        getitem_3: "f32[3, 3]" = while_loop[1]
+        getitem_4: "f32[3]" = while_loop[2]
+        getitem_5: "f32[3, 3]" = while_loop[3];  while_loop = None
+        return (getitem_3, getitem_5, getitem_4)
 
     class while_loop_cond_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
+        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]", arg7_1: "b8[]"):
             sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0);  arg4_1 = None
 
             lt: "b8[]" = torch.ops.aten.lt.Scalar(arg0_1, sym_size_int_1);  arg0_1 = sym_size_int_1 = None
-            return lt
+            bitwise_and: "b8[]" = torch.ops.aten.bitwise_and.Tensor(lt, arg7_1);  lt = arg7_1 = None
+            return bitwise_and
 
     class while_loop_body_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
+        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]", arg7_1: "b8[]"):
             sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0)
 
             rsub: "i64[]" = torch.ops.aten.rsub.Scalar(arg0_1, sym_size_int_1);  sym_size_int_1 = None
             sub: "i64[]" = torch.ops.aten.sub.Tensor(rsub, 1);  rsub = None
             _local_scalar_dense: "Sym(u7)" = torch.ops.aten._local_scalar_dense.default(sub);  sub = None
             select: "f32[3, 3]" = torch.ops.aten.select.int(arg4_1, 0, _local_scalar_dense);  arg4_1 = _local_scalar_dense = None
+
             t: "f32[3, 3]" = torch.ops.aten.t.default(arg6_1);  arg6_1 = None
-            t_1: "f32[3, 3]" = torch.ops.aten.t.default(t);  t = None
-            mm: "f32[3, 3]" = torch.ops.aten.mm.default(arg1_1, t_1);  t_1 = None
-            t_2: "f32[3, 3]" = torch.ops.aten.t.default(arg1_1)
-            mm_1: "f32[3, 3]" = torch.ops.aten.mm.default(t_2, select);  t_2 = None
-            t_3: "f32[3, 3]" = torch.ops.aten.t.default(mm_1);  mm_1 = None
-            sum_1: "f32[1, 3]" = torch.ops.aten.sum.dim_IntList(arg1_1, [0], True)
-            view: "f32[3]" = torch.ops.aten.view.default(sum_1, [3]);  sum_1 = None
-            t_4: "f32[3, 3]" = torch.ops.aten.t.default(t_3);  t_3 = None
-            mul_3: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, select)
-            mul_4: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, select);  arg1_1 = select = None
-            add_6: "f32[3, 3]" = torch.ops.aten.add.Tensor(mm, mul_4);  mm = mul_4 = None
-            add_7: "f32[3, 3]" = torch.ops.aten.add.Tensor(add_6, mul_3);  add_6 = mul_3 = None
-            add_8: "i64[]" = torch.ops.aten.add.Tensor(arg0_1, 1);  arg0_1 = None
-            add_9: "f32[3]" = torch.ops.aten.add.Tensor(view, arg2_1);  view = arg2_1 = None
-            add_10: "f32[3, 3]" = torch.ops.aten.add.Tensor(t_4, arg3_1);  t_4 = arg3_1 = None
-            return (add_8, add_7, add_9, add_10)
-""",
-                    """\
-class GraphModule(torch.nn.Module):
-    def forward(self, primals_2: "f32[3, 3]", primals_3: "f32[3]", cat: "f32[u2, 3, 3]", tangents_1: "f32[3, 3]"):
-        clone: "f32[3, 3]" = torch.ops.aten.clone.default(tangents_1, memory_format = torch.contiguous_format);  tangents_1 = None
-        zeros_like: "f32[3]" = torch.ops.aten.zeros_like.default(primals_3, pin_memory = False)
-        zeros_like_1: "f32[3, 3]" = torch.ops.aten.zeros_like.default(primals_2, pin_memory = False)
-        while_loop_cond_graph_1 = self.while_loop_cond_graph_1
-        while_loop_body_graph_1 = self.while_loop_body_graph_1
-        zeros: "i64[]" = torch.ops.aten.zeros.default([], dtype = torch.int64, device = device(type='cpu'), pin_memory = False)
-        while_loop = torch.ops.higher_order.while_loop(while_loop_cond_graph_1, while_loop_body_graph_1, (zeros, clone, zeros_like, zeros_like_1), (cat, primals_3, primals_2));  while_loop_cond_graph_1 = while_loop_body_graph_1 = zeros = clone = zeros_like = zeros_like_1 = cat = primals_3 = primals_2 = None
-        getitem_2: "f32[3, 3]" = while_loop[1]
-        getitem_3: "f32[3]" = while_loop[2]
-        getitem_4: "f32[3, 3]" = while_loop[3];  while_loop = None
-        return (getitem_2, getitem_4, getitem_3)
 
-    class while_loop_cond_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
-            sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0);  arg4_1 = None
-
-            lt: "b8[]" = torch.ops.aten.lt.Scalar(arg0_1, sym_size_int_1);  arg0_1 = sym_size_int_1 = None
-            return lt
-
-    class while_loop_body_graph_1(torch.nn.Module):
-        def forward(self, arg0_1: "i64[]", arg1_1: "f32[3, 3]", arg2_1: "f32[3]", arg3_1: "f32[3, 3]", arg4_1: "f32[u2, 3, 3]", arg5_1: "f32[3]", arg6_1: "f32[3, 3]"):
-            sym_size_int_1: "Sym(u2)" = torch.ops.aten.sym_size.int(arg4_1, 0)
-
-            rsub: "i64[]" = torch.ops.aten.rsub.Scalar(arg0_1, sym_size_int_1);  sym_size_int_1 = None
-            sub: "i64[]" = torch.ops.aten.sub.Tensor(rsub, 1);  rsub = None
-            _local_scalar_dense: "Sym(u7)" = torch.ops.aten._local_scalar_dense.default(sub);  sub = None
-            select: "f32[3, 3]" = torch.ops.aten.select.int(arg4_1, 0, _local_scalar_dense);  arg4_1 = _local_scalar_dense = None
-            t: "f32[3, 3]" = torch.ops.aten.t.default(arg6_1);  arg6_1 = None
             t_1: "f32[3, 3]" = torch.ops.aten.t.default(t);  t = None
             mm: "f32[3, 3]" = torch.ops.aten.mm.default(arg1_1, t_1);  t_1 = None
             t_2: "f32[3, 3]" = torch.ops.aten.t.default(arg1_1)
@@ -11972,12 +10035,12 @@ class GraphModule(torch.nn.Module):
             mul_2: "f32[3, 3]" = torch.ops.aten.mul.Tensor(arg1_1, select);  arg1_1 = select = None
             add_2: "f32[3, 3]" = torch.ops.aten.add.Tensor(mm, mul_2);  mm = mul_2 = None
             add_3: "f32[3, 3]" = torch.ops.aten.add.Tensor(add_2, mul_1);  add_2 = mul_1 = None
+
             add_4: "i64[]" = torch.ops.aten.add.Tensor(arg0_1, 1);  arg0_1 = None
             add_5: "f32[3]" = torch.ops.aten.add.Tensor(view, arg2_1);  view = arg2_1 = None
             add_6: "f32[3, 3]" = torch.ops.aten.add.Tensor(t_4, arg3_1);  t_4 = arg3_1 = None
             return (add_4, add_3, add_5, add_6)
 """,
-                ),
             )
 
     def test_input_output_alias(self):
@@ -12478,7 +10541,7 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(compiled(5, 7), g(5, 7))
 
 
-@unittest.skipIf(IS_WINDOWS, "Windows not supported for this test")
+@unittest.skipIf(_WINDOWS_WITHOUT_TRITON, "requires Triton on Windows")
 @skipIfNoDynamoSupport
 class TestControlFlowTracedDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -12486,6 +10549,34 @@ class TestControlFlowTracedDevice(TestCase):
     def setUp(self):
         torch._dynamo.reset()
         super().setUp()
+
+    @parametrize("backend", [None, "aot_eager", "inductor"])
+    def test_while_loop_autograd_iteration_count(self, device, backend):
+        def fn(x, weight, steps):
+            def cond_fn(i, value):
+                return i < steps
+
+            def body_fn(i, value):
+                return i + 1, value * weight
+
+            return torch.while_loop(cond_fn, body_fn, (torch.zeros_like(steps), x))[1]
+
+        run = (
+            fn
+            if backend is None
+            else torch.compile(fn, backend=backend, fullgraph=True)
+        )
+        for steps in range(3):
+            with self.subTest(steps=steps):
+                x = torch.ones(3, device=device, requires_grad=True)
+                weight = torch.tensor(2.0, device=device, requires_grad=True)
+                actual = run(x, weight, torch.tensor(steps, device=device))
+                expected = x * weight.pow(steps)
+                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    torch.autograd.grad(actual.sum(), (x, weight)),
+                    torch.autograd.grad(expected.sum(), (x, weight)),
+                )
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
     def test_cond_input_mutation(self, device):
@@ -12509,1794 +10600,25 @@ class TestControlFlowTracedDevice(TestCase):
             output = torch.compile(fn)(predicate_true, data)
             self.assertEqual(output, org_data + 1)
 
-
-class TestAutoFunctionalizeControlFlow(TestCase):
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_switch_auto_functionalize_input_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def forward(self, x, y):
-                def branch_mut(x):
-                    x.add_(1)
-                    return x.sin()
-
-                x = x.clone()
-                idx = (x.sum() > 0).long()
-                ret = switch(idx, (branch_mut, branch_mut), (x,))
-                return y + ret
-
-        x, y = (
-            torch.randn(3, 4, requires_grad=False),
-            torch.randn(3, 4, requires_grad=False),
-        )
-        fw_gm = self._check_eager_and_aot_eager_only(M, (x, y), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic:
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[3, 4]", arg1_1: "f32[3, 4]"):
-        clone: "f32[3, 4]" = torch.ops.aten.clone.default(arg0_1);  arg0_1 = None
-
-        sum_1: "f32[]" = torch.ops.aten.sum.default(clone)
-        gt: "b8[]" = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
-        _to_copy: "i64[]" = torch.ops.aten._to_copy.default(gt, dtype = torch.int64);  gt = None
-
-        clamp: "i64[]" = torch.ops.aten.clamp.default(_to_copy, 0, 1);  _to_copy = None
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.switch, index = clamp, branch0_fn = auto_functionalized_subgraph_0, branch1_fn = auto_functionalized_subgraph_1, _operand0_base_index = 0, _all_bases = [clone], _op_schema = _tree_spec_constant0);  clamp = auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = clone = _tree_spec_constant0 = None
-        getitem: "f32[3, 4]" = auto_functionalized_v2[0];  auto_functionalized_v2 = None
-
-        add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg1_1, getitem);  arg1_1 = getitem = None
-        return (add,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 4]"):
-            add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
-            copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
-            return (sin,)
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 4]"):
-            add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
-            copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
-            return (sin,)
-""",
-            )
-
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_switch_auto_functionalize_buffer_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer("buf", torch.ones(8, requires_grad=False))
-
-            def forward(self, p, x):
-                def branch_mut(x):
-                    x.add_(1)
-                    self.buf.add_(1)
-                    return x + self.buf
-
-                x = x.clone()
-                idx = p.long()
-                out = switch(idx, (branch_mut, branch_mut), (x,))
-                return x + self.buf + out
-
-        p, x = torch.tensor(True), torch.randn(1, requires_grad=False)
-        fw_gm = self._check_eager_and_aot_eager_only(M, (p, x), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic:
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[1]", arg1_1: "b8[]", arg2_1: "f32[8]"):
-        clone: "f32[1]" = torch.ops.aten.clone.default(arg0_1);  arg0_1 = None
-
-        _to_copy: "i64[]" = torch.ops.aten._to_copy.default(arg1_1, dtype = torch.int64);  arg1_1 = None
-
-        clamp: "i64[]" = torch.ops.aten.clamp.default(_to_copy, 0, 1);  _to_copy = None
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.switch, index = clamp, branch0_fn = auto_functionalized_subgraph_0, branch1_fn = auto_functionalized_subgraph_1, _operand0_base_index = 0, _operand1_base_index = 1, _all_bases = [arg2_1, clone], _op_schema = _tree_spec_constant0);  clamp = auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = clone = _tree_spec_constant0 = None
-        getitem: "f32[8]" = auto_functionalized_v2[0]
-        getitem_1: "f32[8]" = auto_functionalized_v2[1]
-        getitem_2: "f32[1]" = auto_functionalized_v2[2];  auto_functionalized_v2 = None
-
-        add: "f32[8]" = torch.ops.aten.add.Tensor(getitem_2, getitem_1);  getitem_2 = None
-        add_1: "f32[8]" = torch.ops.aten.add.Tensor(add, getitem);  add = getitem = None
-
-        copy_: "f32[8]" = torch.ops.aten.copy_.default(arg2_1, getitem_1);  arg2_1 = getitem_1 = copy_ = None
-        return (add_1,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[8]", arg1_1: "f32[1]"):
-            add: "f32[1]" = torch.ops.aten.add.Tensor(arg1_1, 1)
-            add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            add_2: "f32[8]" = torch.ops.aten.add.Tensor(add, add_1)
-            copy_: "f32[8]" = torch.ops.aten.copy_.default(arg0_1, add_1);  arg0_1 = add_1 = copy_ = None
-            copy__1: "f32[1]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy__1 = None
-            return (add_2,)
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[8]", arg1_1: "f32[1]"):
-            add: "f32[1]" = torch.ops.aten.add.Tensor(arg1_1, 1)
-            add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            add_2: "f32[8]" = torch.ops.aten.add.Tensor(add, add_1)
-            copy_: "f32[8]" = torch.ops.aten.copy_.default(arg0_1, add_1);  arg0_1 = add_1 = copy_ = None
-            copy__1: "f32[1]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy__1 = None
-            return (add_2,)
-""",
-            )
-
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_switch_auto_functionalize_union_input_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer("buf", torch.ones(4, 3, requires_grad=False))
-
-            def forward(self, x, y):
-                def branch0(x):
-                    x.add_(1)
-                    return x.sin() @ self.buf
-
-                def branch1(x):
-                    self.buf.add_(1)
-                    return x.sin() @ self.buf
-
-                x = x.clone()
-                idx = (x.sum() > 0).long()
-                ret = switch(idx, (branch0, branch1), (x,))
-                return y + ret + x.sum() + self.buf.sum()
-
-        x, y = (
-            torch.randn(3, 4, requires_grad=False),
-            torch.randn(1, requires_grad=False),
-        )
-        fw_gm = self._check_eager_and_aot_eager_only(M, (x, y), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic:
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[3, 4]", arg1_1: "f32[4, 3]", arg2_1: "f32[1]"):
-        clone: "f32[3, 4]" = torch.ops.aten.clone.default(arg0_1);  arg0_1 = None
-
-        sum_1: "f32[]" = torch.ops.aten.sum.default(clone)
-        gt: "b8[]" = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
-        _to_copy: "i64[]" = torch.ops.aten._to_copy.default(gt, dtype = torch.int64);  gt = None
-
-        clamp: "i64[]" = torch.ops.aten.clamp.default(_to_copy, 0, 1);  _to_copy = None
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.switch, index = clamp, branch0_fn = auto_functionalized_subgraph_0, branch1_fn = auto_functionalized_subgraph_1, _operand0_base_index = 0, _operand1_base_index = 1, _all_bases = [arg1_1, clone], _op_schema = _tree_spec_constant0);  clamp = auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = clone = _tree_spec_constant0 = None
-        getitem: "f32[3, 3]" = auto_functionalized_v2[0]
-        getitem_1: "f32[4, 3]" = auto_functionalized_v2[1]
-        getitem_2: "f32[3, 4]" = auto_functionalized_v2[2];  auto_functionalized_v2 = None
-
-        add: "f32[3, 3]" = torch.ops.aten.add.Tensor(arg2_1, getitem);  arg2_1 = getitem = None
-        sum_2: "f32[]" = torch.ops.aten.sum.default(getitem_2);  getitem_2 = None
-        add_1: "f32[3, 3]" = torch.ops.aten.add.Tensor(add, sum_2);  add = sum_2 = None
-        sum_3: "f32[]" = torch.ops.aten.sum.default(getitem_1)
-        add_2: "f32[3, 3]" = torch.ops.aten.add.Tensor(add_1, sum_3);  add_1 = sum_3 = None
-
-        copy_: "f32[4, 3]" = torch.ops.aten.copy_.default(arg1_1, getitem_1);  arg1_1 = getitem_1 = copy_ = None
-        return (add_2,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[4, 3]", arg1_1: "f32[3, 4]"):
-            add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg1_1, 1)
-            sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
-            mm: "f32[3, 3]" = torch.ops.aten.mm.default(sin, arg0_1);  sin = arg0_1 = None
-            copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
-            return (mm,)
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[4, 3]", arg1_1: "f32[3, 4]"):
-            add: "f32[4, 3]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            sin: "f32[3, 4]" = torch.ops.aten.sin.default(arg1_1);  arg1_1 = None
-            mm: "f32[3, 3]" = torch.ops.aten.mm.default(sin, add);  sin = None
-            copy_: "f32[4, 3]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
-            return (mm,)
-""",
-            )
-
-    def _check_eager_and_aot_eager_only(self, gen_fn, args, device, dynamic):
-        """Stripped-down version of self.check that runs eager + aot_eager
-        but NOT inductor.
-
-        Used by HOP input-mutation tests (scan, map, ...). These HOPs
-        currently only have Steps 1-3 (gen_schema, py_functionalize_impl,
-        Dynamo) wired for input mutation. Step 4 (Inductor MutationOutput
-        emission) is a follow-up; until then the Inductor arm of the full
-        check() helper trips on the un-tracked mutation. This helper
-        exercises everything that IS in place.
-        """
-        args = pytree.tree_map(lambda t: t.to(device=device), args)
-
-        def _clone(args):
-            return [
-                arg.clone() if isinstance(arg, torch.Tensor) else arg for arg in args
-            ]
-
-        def _new_fn():
-            mod_or_fn = gen_fn()
-            if isinstance(mod_or_fn, torch.nn.Module):
-                mod_or_fn.to(device)
-            return mod_or_fn
-
-        cloned_args = [_clone(args) for _ in range(2)]
-        with torch.no_grad():
-            mod0 = _new_fn()
-            exp = mod0(*cloned_args[0])
-        backend = AotEagerAndRecordGraphs()
-        torch._dynamo.reset()
-        with torch.no_grad():
-            mod1 = _new_fn()
-            eager_out = torch.compile(
-                mod1, backend=backend, fullgraph=True, dynamic=dynamic
-            )(*cloned_args[1])
-
-        self.assertEqual(exp, eager_out)
-        self.assertEqual(cloned_args[0], cloned_args[1])
-        for k in mod0._buffers:
-            self.assertTrue(k in mod1._buffers)
-            self.assertEqual(mod0._buffers[k], mod1._buffers[k])
-        return backend.fw_graphs[0]
-
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_scan_auto_functionalize_buffer_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer(
-                    "buf", torch.ones(4, requires_grad=False, device=device)
-                )
-
-            def forward(self, init, xs):
-                def combine_fn(carry, x):
-                    self.buf.add_(x)
-                    return carry + x, carry * x + self.buf.sum()
-
-                return scan(combine_fn, init, xs, dim=0)
-
-        init = torch.zeros(4, requires_grad=False)
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-        fw_gm = self._check_eager_and_aot_eager_only(M, (init, xs), device, dynamic)
-        graph_str = fw_gm.print_readable(print_output=False)
-        self.assertIn("auto_functionalized_v2", graph_str)
-        self.assertIn("torch.ops.higher_order.scan", graph_str)
-
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_scan_auto_functionalize_multiple_buffer_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer("buf1", torch.ones(4, device=device))
-                self.register_buffer("buf2", torch.zeros(4, device=device))
-
-            def forward(self, init, xs):
-                def combine_fn(carry, x):
-                    self.buf1.add_(x)
-                    self.buf2.add_(self.buf1)
-                    return carry + x, carry * x
-
-                return scan(combine_fn, init, xs, dim=0)
-
-        init = torch.zeros(4, requires_grad=False)
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-        fw_gm = self._check_eager_and_aot_eager_only(M, (init, xs), device, dynamic)
-        graph_str = fw_gm.print_readable(print_output=False)
-        self.assertIn("auto_functionalized_v2", graph_str)
-
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_scan_auto_functionalize_captured_tensor_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def forward(self, init, xs, y):
-                def combine_fn(carry, x):
-                    y.add_(-1)
-                    return carry + x, carry * x + y.sum()
-
-                out = scan(combine_fn, init, xs, dim=0)
-                return out[0] + y.sum(), out[1]
-
-        init = torch.zeros(4, requires_grad=False)
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-        y = torch.ones(4, requires_grad=False)
-        fw_gm = self._check_eager_and_aot_eager_only(M, (init, xs, y), device, dynamic)
-        graph_str = fw_gm.print_readable(print_output=False)
-        self.assertIn("auto_functionalized_v2", graph_str)
-
-    def test_scan_init_mutation_graph_breaks(self):
-        def combine_fn(carry, x):
-            carry.add_(1)  # mutating init is disallowed
-            return carry + x, carry * x
-
-        init = torch.zeros(4)
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-
-        def fn(init, xs):
-            return scan(combine_fn, init, xs, dim=0)
-
-        torch._dynamo.reset()
-        with torch.no_grad():
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.UncapturedHigherOrderOpError,
-                r"Higher Order Operator: torch\.ops\.higher_order\.scan",
-            ):
-                torch.compile(fn, backend="eager", fullgraph=True)(init, xs)
-
-    def test_scan_xs_mutation_graph_breaks(self):
-        def combine_fn(carry, x):
-            x.add_(1)  # mutating xs[t] is disallowed
-            return carry + x, carry * x
-
-        init = torch.zeros(4)
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-
-        def fn(init, xs):
-            return scan(combine_fn, init, xs, dim=0)
-
-        torch._dynamo.reset()
-        with torch.no_grad():
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.UncapturedHigherOrderOpError,
-                r"Higher Order Operator: torch\.ops\.higher_order\.scan",
-            ):
-                torch.compile(fn, backend="eager", fullgraph=True)(init, xs)
-
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_scan_auto_functionalize_partial_buffer_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer("buf0", torch.zeros(4, device=device))
-                self.register_buffer("buf1", torch.zeros(4, device=device))
-                self.register_buffer("buf2", torch.zeros(4, device=device))
-
-            def forward(self, init, xs):
-                def combine_fn(carry, x):
-                    # Skip buf1 to make non-contiguous mutation set.
-                    self.buf0.add_(x)
-                    self.buf2.add_(x)
-                    return carry + x, carry * x + self.buf1.sum()
-
-                return scan(combine_fn, init, xs, dim=0)
-
-        init = torch.zeros(4, requires_grad=False)
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-        fw_gm = self._check_eager_and_aot_eager_only(M, (init, xs), device, dynamic)
-        graph_str = fw_gm.print_readable(print_output=False)
-        self.assertIn("auto_functionalized_v2", graph_str)
-
-    def test_scan_eager_init_mutation_raises(self):
-        def combine_fn(carry, x):
-            carry.add_(1)
-            return carry + x, carry * x
-
-        init = torch.zeros(4)
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.UncapturedHigherOrderOpError,
-            r"Higher Order Operator: torch\.ops\.higher_order\.scan",
-        ):
-            scan(combine_fn, init, xs, dim=0)
-
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_map_auto_functionalize_xs_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def forward(self, xs):
-                def body_fn(x):
-                    x.add_(1)
-                    return x * 2 + x.sum()
-
-                return control_flow.map(body_fn, xs)
-
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-        fw_gm = self._check_eager_and_aot_eager_only(M, (xs,), device, dynamic)
-        graph_str = fw_gm.print_readable(print_output=False)
-        self.assertIn("auto_functionalized_v2", graph_str)
-        self.assertIn("torch.ops.higher_order.map_impl", graph_str)
-
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_map_auto_functionalize_multiple_xs_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def forward(self, xs1, xs2):
-                def body_fn(xs):
-                    x1, x2 = xs
-                    x1.add_(1)
-                    x2.sub_(1)
-                    return x1 + x2, x1 * x2
-
-                return control_flow.map(body_fn, (xs1, xs2))
-
-        xs1 = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-        xs2 = torch.arange(20, dtype=torch.float32).reshape(5, 4) + 100
-        fw_gm = self._check_eager_and_aot_eager_only(M, (xs1, xs2), device, dynamic)
-        graph_str = fw_gm.print_readable(print_output=False)
-        self.assertIn("auto_functionalized_v2", graph_str)
-
-    def test_map_pos_args_mutation_graph_breaks(self):
-        def body_fn(x, buf):
-            buf.add_(x)  # mutating pos_args is disallowed
-            return x * 2
-
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-        buf = torch.zeros(4)
-
-        def fn(xs, buf):
-            return control_flow.map(body_fn, xs, buf)
-
-        torch._dynamo.reset()
-        with torch.no_grad():
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.UncapturedHigherOrderOpError,
-                r"Higher Order Operator: torch\.ops\.higher_order\.map_impl",
-            ):
-                torch.compile(fn, backend="eager", fullgraph=True)(xs, buf)
-
-    def test_map_captured_tensor_mutation_graph_breaks(self):
-        y = torch.ones(4)
-
-        def body_fn(x):
-            y.add_(-1)  # mutating a captured (loop-invariant) tensor is disallowed
-            return x * 2 + y.sum()
-
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-
-        def fn(xs):
-            return control_flow.map(body_fn, xs)
-
-        torch._dynamo.reset()
-        with torch.no_grad():
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.UncapturedHigherOrderOpError,
-                r"Higher Order Operator: torch\.ops\.higher_order\.map_impl",
-            ):
-                torch.compile(fn, backend="eager", fullgraph=True)(xs)
-
-    @skipIfTorchDynamo()
-    @parametrize("dynamic", [True, False])
-    def test_map_auto_functionalize_partial_xs_mutation(self, dynamic):
-        device = "cpu"
-
-        class M(torch.nn.Module):
-            def forward(self, xs0, xs1, xs2):
-                def body_fn(xs):
-                    x0, x1, x2 = xs
-                    # Skip x1 to make a non-contiguous mutation set.
-                    x0.add_(1)
-                    x2.add_(1)
-                    return x0 * 2 + x1.sum() + x2.sum()
-
-                return control_flow.map(body_fn, (xs0, xs1, xs2))
-
-        xs0 = torch.zeros(5, 4)
-        xs1 = torch.zeros(5, 4)
-        xs2 = torch.zeros(5, 4)
-        fw_gm = self._check_eager_and_aot_eager_only(
-            M, (xs0, xs1, xs2), device, dynamic
-        )
-        graph_str = fw_gm.print_readable(print_output=False)
-        self.assertIn("auto_functionalized_v2", graph_str)
-
-    def test_map_eager_pos_args_mutation_raises(self):
-        def body_fn(x, buf):
-            buf.add_(x)
-            return x * 2
-
-        xs = torch.arange(20, dtype=torch.float32).reshape(5, 4)
-        buf = torch.zeros(4)
-
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.UncapturedHigherOrderOpError,
-            r"Higher Order Operator: torch\.ops\.higher_order\.map_impl",
-        ):
-            control_flow.map(body_fn, xs, buf)
-
-
-class TestAutoFunctionalizeControlFlowDevice(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    def check(self, gen_fn, args, device, dynamic) -> torch.fx.GraphModule:
-        args = pytree.tree_map(lambda t: t.to(device=device), args)
-
-        def _clone(args):
-            return [
-                arg.clone() if isinstance(arg, torch.Tensor) else arg for arg in args
-            ]
-
-        def _new_fn():
-            mod_or_fn = gen_fn()
-            if isinstance(mod_or_fn, torch.nn.Module):
-                mod_or_fn.to(device)
-            return mod_or_fn
-
-        # Only support input mutation in inference
-        cloned_args = [_clone(args) for _ in range(3)]
-        with torch.no_grad():
-            mod0 = _new_fn()
-            exp = mod0(*cloned_args[0])
-        backend = AotEagerAndRecordGraphs()
-        torch._dynamo.reset()
-        with torch.no_grad():
-            mod1 = _new_fn()
-            eager_out = torch.compile(
-                mod1, backend=backend, fullgraph=True, dynamic=dynamic
-            )(*cloned_args[1])
-        torch._dynamo.reset()
-        with torch.no_grad():
-            mod2 = _new_fn()
-            inductor_out = torch.compile(
-                mod2, backend="inductor", fullgraph=True, dynamic=dynamic
-            )(*cloned_args[2])
-
-        self.assertEqual(exp, eager_out)
-        self.assertEqual(exp, inductor_out)
-        self.assertEqual(cloned_args[0], cloned_args[1])
-        self.assertEqual(cloned_args[0], cloned_args[2])
-
-        for k in mod0._buffers:
-            self.assertTrue(k in mod1._buffers and k in mod2._buffers)
-            self.assertEqual(mod0._buffers[k], mod1._buffers[k])
-            self.assertEqual(mod0._buffers[k], mod2._buffers[k])
-        return backend.fw_graphs[0]
-
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_cond_auto_functionalize_input_mutation(self, device, dynamic):
-        class M(torch.nn.Module):
-            def forward(self, x, y):
-                def true_fn(x):
-                    x.add_(1)
-                    return x.sin()
+    def test_cond_out_kwarg_input_mutation(self, device):
+        def true_fn(x, out):
+            torch.mul(x, 2.0, out=out)
+            return x + 1
 
-                x = x.clone()
-                ret = torch.cond(x.sum() > 0, true_fn, true_fn, (x,))
-                return y + ret
+        def false_fn(x, out):
+            return x - 1
 
-        x, y = (
-            torch.randn(3, 4, requires_grad=True),
-            torch.randn(3, 4, requires_grad=True),
-        )
-        fw_gm = self.check(M, (x, y), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic and device != "cpu":
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[3, 4]", arg1_1: "f32[3, 4]"):
-        clone: "f32[3, 4]" = torch.ops.aten.clone.default(arg0_1);  arg0_1 = None
+        def fn(pred, x, out):
+            return torch.cond(pred, true_fn, false_fn, (x, out))
 
-        sum_1: "f32[]" = torch.ops.aten.sum.default(clone)
-        gt: "b8[]" = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.cond, pred = gt, true_fn = auto_functionalized_subgraph_0, false_fn = auto_functionalized_subgraph_1, _operand0_base_index = 0, _all_bases = [clone], _op_schema = _tree_spec_constant0);  gt = auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = clone = _tree_spec_constant0 = None
-        getitem: "f32[3, 4]" = auto_functionalized_v2[0];  auto_functionalized_v2 = None
-
-        add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg1_1, getitem);  arg1_1 = getitem = None
-        return (add,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 4]"):
-            add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
-            copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
-            return (sin,)
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[3, 4]"):
-            add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
-            copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
-            return (sin,)
-""",
-            )
-
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_cond_auto_functionalize_buffer_mutation(self, device, dynamic):
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer(
-                    "buf", torch.ones(8, requires_grad=False, device=device)
-                )
-
-            def forward(self, p, x):
-                def true_fn(x):
-                    x.add_(1)
-                    self.buf.add_(1)
-                    return x + self.buf
-
-                x = x.clone()
-                out = torch.cond(p, true_fn, true_fn, (x,))
-                return x + self.buf + out
-
-        p, x = torch.tensor(True), torch.randn(1, requires_grad=True)
-        fw_gm = self.check(M, (p, x), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic and device != "cpu":
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[1]", arg1_1: "b8[]", arg2_1: "f32[8]"):
-        clone: "f32[1]" = torch.ops.aten.clone.default(arg0_1);  arg0_1 = None
-
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.cond, pred = arg1_1, true_fn = auto_functionalized_subgraph_0, false_fn = auto_functionalized_subgraph_1, _operand0_base_index = 0, _operand1_base_index = 1, _all_bases = [arg2_1, clone], _op_schema = _tree_spec_constant0);  arg1_1 = auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = clone = _tree_spec_constant0 = None
-        getitem: "f32[8]" = auto_functionalized_v2[0]
-        getitem_1: "f32[8]" = auto_functionalized_v2[1]
-        getitem_2: "f32[1]" = auto_functionalized_v2[2];  auto_functionalized_v2 = None
-
-        add: "f32[8]" = torch.ops.aten.add.Tensor(getitem_2, getitem_1);  getitem_2 = None
-        add_1: "f32[8]" = torch.ops.aten.add.Tensor(add, getitem);  add = getitem = None
-
-        copy_: "f32[8]" = torch.ops.aten.copy_.default(arg2_1, getitem_1);  arg2_1 = getitem_1 = copy_ = None
-        return (add_1,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[8]", arg1_1: "f32[1]"):
-            add: "f32[1]" = torch.ops.aten.add.Tensor(arg1_1, 1)
-            add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            add_2: "f32[8]" = torch.ops.aten.add.Tensor(add, add_1)
-            copy_: "f32[8]" = torch.ops.aten.copy_.default(arg0_1, add_1);  arg0_1 = add_1 = copy_ = None
-            copy__1: "f32[1]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy__1 = None
-            return (add_2,)
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[8]", arg1_1: "f32[1]"):
-            add: "f32[1]" = torch.ops.aten.add.Tensor(arg1_1, 1)
-            add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            add_2: "f32[8]" = torch.ops.aten.add.Tensor(add, add_1)
-            copy_: "f32[8]" = torch.ops.aten.copy_.default(arg0_1, add_1);  arg0_1 = add_1 = copy_ = None
-            copy__1: "f32[1]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy__1 = None
-            return (add_2,)
-""",
-            )
-
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5193")
-    @parametrize("dynamic", [True, False])
-    def test_cond_auto_functionalize_union_input_mutation(self, device, dynamic):
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer("buf", torch.ones(4, 3, requires_grad=False))
-
-            def forward(self, x, y):
-                def true_fn(x):
-                    x.add_(1)
-                    return x.sin() @ self.buf
-
-                def false_fn(x):
-                    self.buf.add_(1)
-                    return x.sin() @ self.buf
-
-                x = x.clone()
-                ret = torch.cond(x.sum() > 0, true_fn, false_fn, (x,))
-                return y + ret + x.sum() + self.buf.sum()
-
-        x, y = (
-            torch.randn(3, 4, requires_grad=False),
-            torch.randn(1, requires_grad=False),
-        )
-        fw_gm = self.check(M, (x, y), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic and device != "cpu":
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[3, 4]", arg1_1: "f32[4, 3]", arg2_1: "f32[1]"):
-        clone: "f32[3, 4]" = torch.ops.aten.clone.default(arg0_1);  arg0_1 = None
-
-        sum_1: "f32[]" = torch.ops.aten.sum.default(clone)
-        gt: "b8[]" = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.cond, pred = gt, true_fn = auto_functionalized_subgraph_0, false_fn = auto_functionalized_subgraph_1, _operand0_base_index = 0, _operand1_base_index = 1, _all_bases = [arg1_1, clone], _op_schema = _tree_spec_constant0);  gt = auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = clone = _tree_spec_constant0 = None
-        getitem: "f32[3, 3]" = auto_functionalized_v2[0]
-        getitem_1: "f32[4, 3]" = auto_functionalized_v2[1]
-        getitem_2: "f32[3, 4]" = auto_functionalized_v2[2];  auto_functionalized_v2 = None
-
-        add: "f32[3, 3]" = torch.ops.aten.add.Tensor(arg2_1, getitem);  arg2_1 = getitem = None
-        sum_2: "f32[]" = torch.ops.aten.sum.default(getitem_2);  getitem_2 = None
-        add_1: "f32[3, 3]" = torch.ops.aten.add.Tensor(add, sum_2);  add = sum_2 = None
-        sum_3: "f32[]" = torch.ops.aten.sum.default(getitem_1)
-        add_2: "f32[3, 3]" = torch.ops.aten.add.Tensor(add_1, sum_3);  add_1 = sum_3 = None
-
-        copy_: "f32[4, 3]" = torch.ops.aten.copy_.default(arg1_1, getitem_1);  arg1_1 = getitem_1 = copy_ = None
-        return (add_2,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[4, 3]", arg1_1: "f32[3, 4]"):
-            add: "f32[3, 4]" = torch.ops.aten.add.Tensor(arg1_1, 1)
-            sin: "f32[3, 4]" = torch.ops.aten.sin.default(add)
-            mm: "f32[3, 3]" = torch.ops.aten.mm.default(sin, arg0_1);  sin = arg0_1 = None
-            copy_: "f32[3, 4]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
-            return (mm,)
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[4, 3]", arg1_1: "f32[3, 4]"):
-            add: "f32[4, 3]" = torch.ops.aten.add.Tensor(arg0_1, 1)
-            sin: "f32[3, 4]" = torch.ops.aten.sin.default(arg1_1);  arg1_1 = None
-            mm: "f32[3, 3]" = torch.ops.aten.mm.default(sin, add);  sin = None
-            copy_: "f32[4, 3]" = torch.ops.aten.copy_.default(arg0_1, add);  arg0_1 = add = copy_ = None
-            return (mm,)
-""",
-            )
-
-    # https://github.com/pytorch/pytorch/issues/201590
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_cond_auto_functionalize_output_alias_input_raises(self, device, dynamic):
-        # A branch that mutates an operand makes cond's schema mutable, which routes
-        # cond_func through auto-functionalization.  The branch-output aliasing check
-        # must still run on that path.  The exception type depends on which backend
-        # wrapper surfaces it, so match on the message.
-        def f(pred, x, y):
-            def true_fn(x, y):
-                y.copy_(x * 2.0)
-                return x.view(x.shape)
-
-            def false_fn(x, y):
-                y.copy_(x + 1.0)
-                return x.view(x.shape)
-
-            return torch.cond(pred, true_fn, false_fn, (x, y))
-
+        x = torch.randn(8, device=device)
         pred = torch.tensor(True, device=device)
-        x = torch.ones(5, 5, device=device)
-        y = torch.zeros(5, 5, device=device)
-        with (
-            torch.no_grad(),
-            self.assertRaisesRegex(
-                RuntimeError, "cond_true might be aliasing the input or the output"
-            ),
-        ):
-            torch.compile(f, backend="inductor", fullgraph=True, dynamic=dynamic)(
-                pred, x, y
-            )
-
-    # https://github.com/pytorch/pytorch/issues/201590
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_cond_auto_functionalize_output_alias_output_raises(self, device, dynamic):
-        # The same check also rejects output-output aliasing: a branch returning one
-        # tensor twice. Covered separately because the two kinds come from different
-        # maps in check_input_alias_and_mutation.
-        def f(pred, x, y):
-            def true_fn(x, y):
-                y.copy_(x * 2.0)
-                out = x + 1.0
-                return out, out
-
-            def false_fn(x, y):
-                y.copy_(x + 1.0)
-                out = x - 1.0
-                return out, out
-
-            return torch.cond(pred, true_fn, false_fn, (x, y))
-
-        pred = torch.tensor(True, device=device)
-        x = torch.ones(5, 5, device=device)
-        y = torch.zeros(5, 5, device=device)
-        with (
-            torch.no_grad(),
-            self.assertRaisesRegex(
-                RuntimeError, "cond_true might be aliasing the input or the output"
-            ),
-        ):
-            torch.compile(f, backend="inductor", fullgraph=True, dynamic=dynamic)(
-                pred, x, y
-            )
-
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_while_loop_auto_functionalize_buffer_mutation(self, device, dynamic):
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer(
-                    "buf", torch.ones(8, requires_grad=False, device=device)
-                )
-
-            def forward(self, x):
-                def cond_fn(x):
-                    return x.sum() > 0
-
-                def body_fn(x):
-                    x_new = x.add(-1)
-                    self.buf.add_(-1)
-                    return (x_new + self.buf.sum(),)
-
-                x = x.clone()
-                out = while_loop(cond_fn, body_fn, (x,))
-                return x + self.buf.sum() + out[0]
-
-        x = torch.tensor([2.0, 1.0], requires_grad=False)
-        fw_gm = self.check(M, (x,), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic and device != "cpu":
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[2]", arg1_1: "f32[8]"):
-        clone: "f32[2]" = torch.ops.aten.clone.default(arg0_1);  arg0_1 = None
-
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.while_loop, cond_fn = auto_functionalized_subgraph_0, body_fn = auto_functionalized_subgraph_1, carried_input0 = clone, _additional_input0_base_index = 0, _all_bases = [arg1_1], _op_schema = _tree_spec_constant0);  auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = _tree_spec_constant0 = None
-        getitem: "f32[2]" = auto_functionalized_v2[0]
-        getitem_1: "f32[8]" = auto_functionalized_v2[1];  auto_functionalized_v2 = None
-
-        sum_1: "f32[]" = torch.ops.aten.sum.default(getitem_1)
-        add: "f32[2]" = torch.ops.aten.add.Tensor(clone, sum_1);  clone = sum_1 = None
-        add_1: "f32[2]" = torch.ops.aten.add.Tensor(add, getitem);  add = getitem = None
-
-        copy_: "f32[8]" = torch.ops.aten.copy_.default(arg1_1, getitem_1);  arg1_1 = getitem_1 = copy_ = None
-        return (add_1,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[2]", arg1_1: "f32[8]"):
-            sum_1: "f32[]" = torch.ops.aten.sum.default(arg0_1);  arg0_1 = None
-            gt: "b8[]" = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
-            return gt
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[2]", arg1_1: "f32[8]"):
-            add: "f32[2]" = torch.ops.aten.add.Tensor(arg0_1, -1);  arg0_1 = None
-            add_1: "f32[8]" = torch.ops.aten.add.Tensor(arg1_1, -1)
-            sum_1: "f32[]" = torch.ops.aten.sum.default(add_1)
-            add_2: "f32[2]" = torch.ops.aten.add.Tensor(add, sum_1);  add = sum_1 = None
-            copy_: "f32[8]" = torch.ops.aten.copy_.default(arg1_1, add_1);  arg1_1 = add_1 = copy_ = None
-            return (add_2,)
-""",
-            )
-
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_while_loop_auto_functionalize_multiple_buffer_mutation(
-        self, device, dynamic
-    ):
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer("buf1", torch.ones(4, device=device))
-                self.register_buffer("buf2", torch.zeros(4, device=device))
-
-            def forward(self, x):
-                def cond_fn(x):
-                    return x.sum() > 0
-
-                def body_fn(x):
-                    self.buf1.add_(x)
-                    self.buf2.add_(self.buf1)
-                    return (x - 1,)
-
-                return while_loop(cond_fn, body_fn, (x,))
-
-        x = torch.tensor([3.0, 2.0, 1.0, 1.0], requires_grad=False)
-        fw_gm = self.check(M, (x,), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic and device != "cpu":
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[4]", arg1_1: "f32[4]", arg2_1: "f32[4]"):
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.while_loop, cond_fn = auto_functionalized_subgraph_0, body_fn = auto_functionalized_subgraph_1, carried_input0 = arg0_1, _additional_input0_base_index = 0, _additional_input1_base_index = 1, _all_bases = [arg1_1, arg2_1], _op_schema = _tree_spec_constant0);  auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = arg0_1 = _tree_spec_constant0 = None
-        getitem: "f32[4]" = auto_functionalized_v2[0]
-        getitem_1: "f32[4]" = auto_functionalized_v2[1]
-        getitem_2: "f32[4]" = auto_functionalized_v2[2];  auto_functionalized_v2 = None
-        copy_: "f32[4]" = torch.ops.aten.copy_.default(arg1_1, getitem_1);  arg1_1 = getitem_1 = copy_ = None
-        copy__1: "f32[4]" = torch.ops.aten.copy_.default(arg2_1, getitem_2);  arg2_1 = getitem_2 = copy__1 = None
-        return (getitem,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[4]", arg1_1: "f32[4]", arg2_1: "f32[4]"):
-            sum_1: "f32[]" = torch.ops.aten.sum.default(arg0_1);  arg0_1 = None
-            gt: "b8[]" = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
-            return gt
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[4]", arg1_1: "f32[4]", arg2_1: "f32[4]"):
-            add: "f32[4]" = torch.ops.aten.add.Tensor(arg1_1, arg0_1)
-            add_1: "f32[4]" = torch.ops.aten.add.Tensor(arg2_1, add)
-            sub: "f32[4]" = torch.ops.aten.sub.Tensor(arg0_1, 1);  arg0_1 = None
-            copy_: "f32[4]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
-            copy__1: "f32[4]" = torch.ops.aten.copy_.default(arg2_1, add_1);  arg2_1 = add_1 = copy__1 = None
-            return (sub,)
-""",
-            )
-
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_while_loop_auto_functionalize_buffer_in_cond(self, device, dynamic):
-        class M(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.register_buffer("counter", torch.tensor(0, device=device))
-
-            def forward(self, x):
-                def cond_fn(x):
-                    self.counter.add_(1)
-                    return self.counter < 3
-
-                def body_fn(x):
-                    return (x + 1,)
-
-                return while_loop(cond_fn, body_fn, (x,))
-
-        x = torch.tensor([0.0, 0.0], requires_grad=False)
-        fw_gm = self.check(M, (x,), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic and device != "cpu":
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[2]", arg1_1: "i64[]"):
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.while_loop, cond_fn = auto_functionalized_subgraph_0, body_fn = auto_functionalized_subgraph_1, carried_input0 = arg0_1, _additional_input0_base_index = 0, _all_bases = [arg1_1], _op_schema = _tree_spec_constant0);  auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = arg0_1 = _tree_spec_constant0 = None
-        getitem: "f32[2]" = auto_functionalized_v2[0]
-        getitem_1: "i64[]" = auto_functionalized_v2[1];  auto_functionalized_v2 = None
-        copy_: "i64[]" = torch.ops.aten.copy_.default(arg1_1, getitem_1);  arg1_1 = getitem_1 = copy_ = None
-        return (getitem,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[2]", arg1_1: "i64[]"):
-            add: "i64[]" = torch.ops.aten.add.Tensor(arg1_1, 1)
-            lt: "b8[]" = torch.ops.aten.lt.Scalar(add, 3)
-            copy_: "i64[]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
-            return lt
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[2]", arg1_1: "i64[]"):
-            add: "f32[2]" = torch.ops.aten.add.Tensor(arg0_1, 1);  arg0_1 = None
-            return (add,)
-""",
-            )
-
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_while_loop_auto_functionalize_captured_tensor_mutation(
-        self, device, dynamic
-    ):
-        class M(torch.nn.Module):
-            def forward(self, x, y):
-                def cond_fn(x):
-                    return x.sum() > 0
-
-                def body_fn(x):
-                    y.add_(-1)
-                    return (x + y.sum(),)
-
-                out = while_loop(cond_fn, body_fn, (x,))
-                return out[0] + y.sum()
-
-        x = torch.tensor([3.0, 2.0], requires_grad=False)
-        y = torch.ones(4, requires_grad=False)
-
-        fw_gm = self.check(M, (x, y), device, dynamic)
-        if not TEST_WITH_CROSSREF and not dynamic and device != "cpu":
-            print(normalize_gm(fw_gm.print_readable(print_output=False)))
-            self.assertExpectedInline(
-                normalize_gm(fw_gm.print_readable(print_output=False)),
-                """\
-class <lambda>(torch.nn.Module):
-    def forward(self, arg0_1: "f32[2]", arg1_1: "f32[4]"):
-        auto_functionalized_subgraph_0 = self.auto_functionalized_subgraph_0
-        auto_functionalized_subgraph_1 = self.auto_functionalized_subgraph_1
-        _tree_spec_constant0 = self._tree_spec_constant0
-        auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops.higher_order.while_loop, cond_fn = auto_functionalized_subgraph_0, body_fn = auto_functionalized_subgraph_1, carried_input0 = arg0_1, _additional_input0_base_index = 0, _all_bases = [arg1_1], _op_schema = _tree_spec_constant0);  auto_functionalized_subgraph_0 = auto_functionalized_subgraph_1 = arg0_1 = _tree_spec_constant0 = None
-        getitem: "f32[2]" = auto_functionalized_v2[0]
-        getitem_1: "f32[4]" = auto_functionalized_v2[1];  auto_functionalized_v2 = None
-
-        sum_1: "f32[]" = torch.ops.aten.sum.default(getitem_1)
-        add: "f32[2]" = torch.ops.aten.add.Tensor(getitem, sum_1);  getitem = sum_1 = None
-
-        copy_: "f32[4]" = torch.ops.aten.copy_.default(arg1_1, getitem_1);  arg1_1 = getitem_1 = copy_ = None
-        return (add,)
-
-    class auto_functionalized_subgraph_0(torch.nn.Module):
-        def forward(self, arg0_1: "f32[2]", arg1_1: "f32[4]"):
-            sum_1: "f32[]" = torch.ops.aten.sum.default(arg0_1);  arg0_1 = None
-            gt: "b8[]" = torch.ops.aten.gt.Scalar(sum_1, 0);  sum_1 = None
-            return gt
-
-    class auto_functionalized_subgraph_1(torch.nn.Module):
-        def forward(self, arg0_1: "f32[2]", arg1_1: "f32[4]"):
-            add: "f32[4]" = torch.ops.aten.add.Tensor(arg1_1, -1)
-            sum_1: "f32[]" = torch.ops.aten.sum.default(add)
-            add_1: "f32[2]" = torch.ops.aten.add.Tensor(arg0_1, sum_1);  arg0_1 = sum_1 = None
-            copy_: "f32[4]" = torch.ops.aten.copy_.default(arg1_1, add);  arg1_1 = add = copy_ = None
-            return (add_1,)
-""",
-            )
-
-    # https://github.com/pytorch/pytorch/issues/195327
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    @parametrize("mutate_in", ["cond", "body", "both"])
-    def test_while_loop_auto_functionalize_pre_mutated_tensor_mutation(
-        self, device, dynamic, mutate_in
-    ):
-        class M(torch.nn.Module):
-            def forward(self, y):
-                y.mul_(0.8)
-
-                def cond_fn(i, acc):
-                    if mutate_in in ("cond", "both"):
-                        y.mul_(0.5)
-                    return i < 2
-
-                def body_fn(i, acc):
-                    if mutate_in in ("body", "both"):
-                        y.add_(1.0)
-                    return i + 1, acc + y
-
-                i, acc = while_loop(
-                    cond_fn,
-                    body_fn,
-                    (
-                        torch.zeros((), dtype=torch.int64, device=y.device),
-                        torch.zeros_like(y),
-                    ),
-                )
-                return i, acc, y.clone()
-
-        y = torch.ones(4, requires_grad=False)
-        self.check(M, (y,), device, dynamic)
-
-    # https://github.com/pytorch/pytorch/issues/195327
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_while_loop_auto_functionalize_pre_mutated_tensor_in_cond_zero_iter(
-        self, device, dynamic
-    ):
-        class M(torch.nn.Module):
-            def forward(self, y):
-                y.mul_(0.8)
-
-                def cond_fn(i, acc):
-                    y.mul_(0.5)
-                    return i < 0
-
-                def body_fn(i, acc):
-                    return i + 1, acc + y
-
-                i, acc = while_loop(
-                    cond_fn,
-                    body_fn,
-                    (
-                        torch.zeros((), dtype=torch.int64, device=y.device),
-                        torch.zeros_like(y),
-                    ),
-                )
-                return i, acc, y.clone()
-
-        y = torch.ones(4, requires_grad=False)
-        self.check(M, (y,), device, dynamic)
-
-    # cond_fn mutating a carried input alone is rejected by
-    # functionalization (auto-functionalization does not kick in because
-    # no captured tensor is mutated).
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    def test_while_loop_cond_mutates_carry_raises(self, device):
-        def f(x):
-            def cond_fn(i, acc):
-                acc.mul_(0.99)
-                return i < 2
-
-            def body_fn(i, acc):
-                return i + 1, acc + 1.0
-
-            return while_loop(
-                cond_fn,
-                body_fn,
-                (torch.zeros((), dtype=torch.int64, device=x.device), x.clone()),
-            )
-
-        x = torch.ones(4, device=device)
-        with (
-            torch.no_grad(),
-            self.assertRaisesRegex(
-                RuntimeError, "cond_fn might be modifying the input"
-            ),
-        ):
-            torch.compile(f, backend="inductor", fullgraph=True)(x)
-
-    # cond_fn mutates both a carried input and a pre-mutated captured
-    # tensor: the captured-tensor mutation makes auto-functionalization
-    # kick in, so the carry mutation reaches Inductor's while_loop
-    # lowering instead of being rejected up front. The carry's final
-    # value must come from body_fn's output, not the pre-loop buffer.
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_while_loop_cond_mutates_carry_and_pre_mutated_tensor(
-        self, device, dynamic
-    ):
-        class M(torch.nn.Module):
-            def forward(self, y):
-                y.mul_(0.8)
-
-                def cond_fn(i, acc):
-                    acc.mul_(0.99)
-                    y.mul_(0.5)
-                    return i < 2
-
-                def body_fn(i, acc):
-                    return i + 1, acc + y
-
-                i, acc = while_loop(
-                    cond_fn,
-                    body_fn,
-                    (
-                        torch.zeros((), dtype=torch.int64, device=y.device),
-                        torch.zeros_like(y),
-                    ),
-                )
-                return i, acc, y.clone()
-
-        y = torch.ones(4, requires_grad=False)
-        self.check(M, (y,), device, dynamic)
-
-    # https://github.com/pytorch/pytorch/issues/195327
-    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
-    @skipCUDAIf(not SM70OrLater, "triton")
-    @parametrize("dynamic", [True, False])
-    def test_while_loop_pre_mutated_tensor_in_cond_repeated_calls(
-        self, device, dynamic
-    ):
-        def f(state):
-            state.mul_(0.8)
-
-            def cond_fn(i, acc):
-                state.mul_(0.5)
-                return i < 2
-
-            def body_fn(i, acc):
-                return i + 1, acc + state
-
-            i, acc = while_loop(
-                cond_fn,
-                body_fn,
-                (
-                    torch.zeros((), dtype=torch.int64, device=state.device),
-                    torch.zeros_like(state),
-                ),
-            )
-            return i, acc, state.clone()
-
-        compiled = torch.compile(f, backend="inductor", fullgraph=True, dynamic=dynamic)
-        state_eager = torch.ones(4, device=device)
-        state_compiled = state_eager.clone()
         with torch.no_grad():
-            for _ in range(3):
-                expected = f(state_eager)
-                actual = compiled(state_compiled)
-                self.assertEqual(expected, actual)
-                self.assertEqual(state_eager, state_compiled)
-
-
-_hop_schema_test_schema_types = [
-    "bool",
-    "int",
-    "float",
-    "str",
-    "Tensor",
-    "SymInt",
-    "SymBool",
-    "GraphModule",
-    "ScriptObj",
-]
-
-
-@skipIfTorchDynamo("We don't expect users to torch.compile hop schema generation.")
-class TestHopSchema(TestCase):
-    def _get_example_val(self, ty: str):
-        from torch.fx.experimental.sym_node import SymNode
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        def create_symtype(cls, pytype, shape_env, val):
-            from torch._dynamo.source import ConstantSource
-
-            symbol = shape_env.create_symbol(
-                val,
-                source=ConstantSource(
-                    f"__testing_hop_schema{len(shape_env.backed_var_to_val)}"
-                ),
-            )
-            return cls(SymNode(symbol, shape_env, pytype, hint=val))
-
-        if ty == "bool":
-            return True
-        elif ty == "int":
-            return 1
-        elif ty == "float":
-            return 1.0
-        elif ty == "str":
-            return "foo"
-        elif ty == "Tensor":
-            return torch.tensor(1)
-        elif ty == "SymInt":
-            shape_env = ShapeEnv()
-            return create_symtype(torch.SymInt, int, shape_env, 1)
-        elif ty == "SymBool":
-            shape_env = ShapeEnv()
-            return create_symtype(torch.SymBool, bool, shape_env, True)
-        elif ty == "GraphModule":
-
-            def f(x):
-                return x.sin()
-
-            return make_fx(f)(torch.ones(1))
-        elif ty == "ScriptObj":
-            from torch.testing._internal.torchbind_impls import (
-                init_torchbind_implementations,
-            )
-
-            init_torchbind_implementations()
-            foo = torch.classes._TorchScriptTesting._Foo(3, 4)
-            return foo
-        else:
-            raise NotImplementedError(ty)
-
-    @parametrize("schema_type", _hop_schema_test_schema_types)
-    def test_type_gen(self, schema_type):
-        from torchgen.gen_schema_utils import TypeGen
-
-        example_val = self._get_example_val(schema_type)
-        ty = TypeGen.from_example(example_val)
-        # Test the generated type can be parsed
-        self.assertEqual(ty.parse(str(ty)), ty)
-
-    @parametrize("schema_type", _hop_schema_test_schema_types)
-    def test_list_gen(self, schema_type):
-        from torchgen.gen_schema_utils import TypeGen
-
-        example_val = self._get_example_val(schema_type)
-        li1 = [example_val]
-        ty1 = TypeGen.from_example(li1)
-        ty2 = TypeGen.from_example(li1)
-        self.assertEqual(ty1.parse(str(ty1)), ty1)
-        self.assertEqual(ty2.parse(str(ty2)), ty2)
-
-    def test_function_schema_gen(self):
-        from torchgen.gen_schema_utils import FunctionSchemaGen
-
-        inps = [
-            (schema_type + "_v", self._get_example_val(schema_type))
-            for schema_type in _hop_schema_test_schema_types
-        ]
-        schema1 = FunctionSchemaGen.from_example("test_op1", inps, torch.ones(1))
-        schema2 = FunctionSchemaGen.from_example(
-            "test_op2",
-            inps,
-            [
-                torch.ones(1),
-            ],
-        )
-        schema3 = FunctionSchemaGen.from_example(
-            "test_op3", inps, [torch.ones(1), torch.ones(1)]
-        )
-        self.assertExpectedInline(
-            str(schema1),
-            """test_op1(bool bool_v, int int_v, float float_v, str str_v, Tensor Tensor_v, SymInt SymInt_v, SymBool SymBool_v, GraphModule GraphModule_v, __torch__.torch.classes._Foo ScriptObj_v) -> Tensor""",
-        )
-        self.assertExpectedInline(
-            str(schema2),
-            """test_op2(bool bool_v, int int_v, float float_v, str str_v, Tensor Tensor_v, SymInt SymInt_v, SymBool SymBool_v, GraphModule GraphModule_v, __torch__.torch.classes._Foo ScriptObj_v) -> Tensor""",
-        )
-        self.assertExpectedInline(
-            str(schema3),
-            """test_op3(bool bool_v, int int_v, float float_v, str str_v, Tensor Tensor_v, SymInt SymInt_v, SymBool SymBool_v, GraphModule GraphModule_v, __torch__.torch.classes._Foo ScriptObj_v) -> (Tensor, Tensor)""",
-        )
-        self.assertEqual(schema1.parse(str(schema1)), schema1)
-        self.assertEqual(schema2.parse(str(schema2)), schema2)
-        self.assertEqual(schema3.parse(str(schema3)), schema3)
-
-    def test_schema_tree_spec(self):
-        schema_gen = HopSchemaGenerator(torch.ops.higher_order.cond)
-        args = (torch.randn(3, 4), torch.randn(2, 3))
-        with self.assertRaisesRegex(
-            RuntimeError, "Please only add flattened inputs to the hop schema"
-        ):
-            schema_gen.add_arg("tuple_args", args)
-
-        for i, arg in enumerate(args):
-            schema_gen.add_arg(f"tuple_args{i}", arg)
-        schema_gen.add_schema_tree_spec(pytree.tree_flatten(args)[1])
-        flat_schema = schema_gen.gen_schema()
-        self.assertExpectedInline(
-            str(flat_schema), """cond(Tensor tuple_args0, Tensor tuple_args1) -> ()"""
-        )
-
-    def test_cond_gen_schema_tensor_inputs(self):
-        schema = torch.ops.higher_order.cond.gen_schema(
-            torch.tensor(True),
-            lambda x: x.sin(),
-            lambda x: x.cos(),
-            (torch.randn(3, 4),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """cond(Tensor pred, Any true_fn, Any false_fn, Tensor operand0) -> ((Tensor))""",
-        )
-
-    def test_cond_gen_schema_symbool_inputs(self):
-        from torch._subclasses.fake_tensor import FakeTensorMode
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
-        with fake_mode, fake_mode.shape_env.ignore_fresh_unbacked_symbols():
-            sym_bool = torch.randn(3, 4).nonzero().size(0) == 0
-
-        schema = torch.ops.higher_order.cond.gen_schema(
-            sym_bool,
-            lambda x: x.sin(),
-            lambda x: x.cos(),
-            (torch.randn(3, 4),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """cond(SymBool pred, Any true_fn, Any false_fn, Tensor operand0) -> ((Tensor))""",
-        )
-
-    def test_switch_gen_schema_tensor_inputs(self):
-        schema = torch.ops.higher_order.switch.gen_schema(
-            torch.tensor(0),
-            (lambda x: x.sin(), lambda x: x.cos(), lambda x: x.tan()),
-            (torch.randn(3, 4),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """switch(Tensor index, Any branch0_fn, Any branch1_fn, Any branch2_fn, Tensor operand0) -> ((Tensor))""",
-        )
-
-    def test_switch_gen_schema_symint_inputs(self):
-        from torch._subclasses.fake_tensor import FakeTensorMode
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
-        with fake_mode, fake_mode.shape_env.ignore_fresh_unbacked_symbols():
-            sym_int = torch.randn(3, 4).nonzero().size(0)
-
-        schema = torch.ops.higher_order.switch.gen_schema(
-            sym_int,
-            (lambda x: x.sin(), lambda x: x.cos()),
-            (torch.randn(3, 4),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """switch(SymInt index, Any branch0_fn, Any branch1_fn, Tensor operand0) -> ((Tensor))""",
-        )
-
-    def test_switch_gen_schema_multiple_operands(self):
-        schema = torch.ops.higher_order.switch.gen_schema(
-            torch.tensor(1),
-            (lambda x, y: (x + y, x * y), lambda x, y: (x - y, x / y)),
-            (torch.randn(3, 4), torch.randn(3, 4)),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """switch(Tensor index, Any branch0_fn, Any branch1_fn, Tensor operand0, Tensor operand1) -> (Tensor, Tensor)""",
-        )
-
-    def test_switch_gen_schema_with_input_mutation(self):
-        def branch0(x, y):
-            x.add_(1)
-            return x + y
-
-        def branch1(x, y):
-            return x - y
-
-        schema = torch.ops.higher_order.switch.gen_schema(
-            torch.tensor(0),
-            (branch0, branch1),
-            (torch.randn(3, 4), torch.randn(3, 4)),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """switch(Tensor index, Any branch0_fn, Any branch1_fn, Tensor(a3!) operand0, Tensor operand1) -> ((Tensor))""",
-        )
-
-    def test_switch_gen_schema_with_disjoint_branch_mutation(self):
-        def branch0(x, y):
-            x.add_(1)
-            return x + y
-
-        def branch1(x, y):
-            y.sub_(1)
-            return x - y
-
-        schema = torch.ops.higher_order.switch.gen_schema(
-            torch.tensor(0),
-            (branch0, branch1),
-            (torch.randn(3, 4), torch.randn(3, 4)),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """switch(Tensor index, Any branch0_fn, Any branch1_fn, Tensor(a3!) operand0, Tensor(a4!) operand1) -> ((Tensor))""",
-        )
-
-    def test_switch_gen_schema_int_index(self):
-        schema = torch.ops.higher_order.switch.gen_schema(
-            0,
-            (lambda x: x.sin(), lambda x: x.cos()),
-            (torch.randn(3, 4),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """switch(int index, Any branch0_fn, Any branch1_fn, Tensor operand0) -> ((Tensor))""",
-        )
-
-    def test_switch_gen_schema_differing_int_symint_outputs(self):
-        def branch0(x):
-            return x.sin(), 5
-
-        def branch1(x):
-            return x.cos(), 7
-
-        def branch2(x):
-            return x.tan(), 9
-
-        schema = torch.ops.higher_order.switch.gen_schema(
-            torch.tensor(0),
-            (branch0, branch1, branch2),
-            (torch.randn(3, 4),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """switch(Tensor index, Any branch0_fn, Any branch1_fn, Any branch2_fn, Tensor operand0) -> (Tensor, int)""",
-        )
-
-    def test_switch_gen_schema_matching_int_int_outputs(self):
-        def branch0(x):
-            return x.sin(), 5
-
-        def branch1(x):
-            return x.cos(), 5
-
-        schema = torch.ops.higher_order.switch.gen_schema(
-            torch.tensor(0),
-            (branch0, branch1),
-            (torch.randn(3, 4),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """switch(Tensor index, Any branch0_fn, Any branch1_fn, Tensor operand0) -> (Tensor, int)""",
-        )
-
-    def test_while_loop_gen_schema_tensor_inputs(self):
-        def cond_fn(x, y):
-            return x.sum() < 10
-
-        def body_fn(x, y):
-            return x + 1, y.sin()
-
-        schema = torch.ops.higher_order.while_loop.gen_schema(
-            cond_fn,
-            body_fn,
-            (torch.randn(3, 4), torch.randn(2, 3)),
-            (),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """while_loop(Any cond_fn, Any body_fn, Tensor carried_input0, Tensor carried_input1) -> (Tensor, Tensor)""",
-        )
-
-    def test_while_loop_gen_schema_with_additional_inputs(self):
-        def cond_fn(x, y, z):
-            return x.sum() < z
-
-        def body_fn(x, y, z):
-            return x + 1, y.sin()
-
-        schema = torch.ops.higher_order.while_loop.gen_schema(
-            cond_fn,
-            body_fn,
-            (torch.randn(3, 4), torch.randn(2, 3)),
-            (torch.tensor(10),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """while_loop(Any cond_fn, Any body_fn, Tensor carried_input0, Tensor carried_input1, Tensor additional_input0) -> (Tensor, Tensor)""",
-        )
-
-    def test_scan_gen_schema_tensor_inputs(self):
-        def combine_fn(carry, x):
-            return carry + x, carry * x
-
-        schema = torch.ops.higher_order.scan.gen_schema(
-            combine_fn,
-            (torch.randn(3, 4),),
-            (torch.randn(5, 3, 4),),
-            (),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """scan(Any combine_fn, Tensor init0, Tensor xs0) -> (Tensor, Tensor)""",
-        )
-
-    def test_scan_gen_schema_with_additional_inputs(self):
-        def combine_fn(carry, x, scale):
-            return carry + x * scale, carry * x
-
-        schema = torch.ops.higher_order.scan.gen_schema(
-            combine_fn,
-            (torch.randn(3, 4),),
-            (torch.randn(5, 3, 4),),
-            (torch.tensor(2.0),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """scan(Any combine_fn, Tensor init0, Tensor xs0, Tensor additional_input0) -> (Tensor, Tensor)""",
-        )
-
-    def test_scan_gen_schema_multiple_inputs(self):
-        def combine_fn(carry1, carry2, x1, x2):
-            return carry1 + x1, carry2 * x2, carry1 - x1, carry2 + x2
-
-        schema = torch.ops.higher_order.scan.gen_schema(
-            combine_fn,
-            (torch.randn(3, 4), torch.randn(2, 3)),
-            (torch.randn(5, 3, 4), torch.randn(5, 2, 3)),
-            (),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """scan(Any combine_fn, Tensor init0, Tensor init1, Tensor xs0, Tensor xs1) -> (Tensor, Tensor, Tensor, Tensor)""",
-        )
-
-    def test_scan_gen_schema_with_mutated_arg_indices_kwarg(self):
-        def combine_fn(carry, x, buf0, buf1):
-            return carry + x, carry * x
-
-        schema = torch.ops.higher_order.scan.gen_schema(
-            combine_fn,
-            (torch.randn(3, 4),),
-            (torch.randn(5, 3, 4),),
-            (torch.randn(3, 4), torch.randn(3, 4)),
-            "3",
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """scan(Any combine_fn, Tensor init0, Tensor xs0, Tensor additional_input0, Tensor(a4!) additional_input1) -> (Tensor, Tensor)""",
-        )
-
-    def test_scan_gen_schema_multiple_additional_mutation_via_kwarg(self):
-        def combine_fn(carry, x, b0, b1, b2):
-            b1.add_(x)
-            b2.add_(x)
-            return carry + x, carry * x
-
-        schema = torch.ops.higher_order.scan.gen_schema(
-            combine_fn,
-            (torch.randn(3, 4),),
-            (torch.randn(5, 3, 4),),
-            (torch.randn(3, 4), torch.randn(3, 4), torch.randn(3, 4)),
-            "3,4",
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """scan(Any combine_fn, Tensor init0, Tensor xs0, Tensor additional_input0, Tensor(a4!) additional_input1, Tensor(a5!) additional_input2) -> (Tensor, Tensor)""",
-        )
-
-    def test_associative_scan_gen_schema_tensor_inputs(self):
-        def combine_fn(x, y):
-            return x + y
-
-        schema = torch.ops.higher_order.associative_scan.gen_schema(
-            combine_fn,
-            (torch.randn(5, 3, 4),),
-            (),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """associative_scan(Any combine_fn, Tensor xs0) -> ((Tensor))""",
-        )
-
-    def test_associative_scan_gen_schema_with_additional_inputs(self):
-        def combine_fn(x, y, scale):
-            return x * y * scale
-
-        schema = torch.ops.higher_order.associative_scan.gen_schema(
-            combine_fn,
-            (torch.randn(5, 3, 4),),
-            (torch.tensor(2.0),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """associative_scan(Any combine_fn, Tensor xs0, Tensor additional_input0) -> ((Tensor))""",
-        )
-
-    def test_associative_scan_gen_schema_multiple_inputs(self):
-        def combine_fn(x1, x2, y1, y2):
-            return x1 + y1, x2 * y2
-
-        schema = torch.ops.higher_order.associative_scan.gen_schema(
-            combine_fn,
-            (torch.randn(5, 3, 4), torch.randn(5, 2, 3)),
-            (),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """associative_scan(Any combine_fn, Tensor xs0, Tensor xs1) -> (Tensor, Tensor)""",
-        )
-
-    def test_while_loop_gen_schema_with_int_carries(self):
-        def cond_fn(x, y, z, c):
-            return x < y
-
-        def body_fn(x, y, z, c):
-            return x + 1, y - 1, z.sin(), c + x
-
-        schema = torch.ops.higher_order.while_loop.gen_schema(
-            cond_fn,
-            body_fn,
-            (2, 10, torch.randn(2, 3)),
-            (torch.tensor(10),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """while_loop(Any cond_fn, Any body_fn, int carried_input0, int carried_input1, Tensor carried_input2, Tensor additional_input0) -> (int, int, Tensor, Tensor)""",
-        )
-
-    def test_while_loop_gen_schema_with_input_mutation(self):
-        def cond_fn(x, y, z, c):
-            return x < y
-
-        def body_fn(x, y, z, c):
-            x.add_(1)
-            y.sub_(1)
-            z.sin_()
-            c.add_(x)
-            return x, y, z
-
-        c = torch.randn(3, 3)
-
-        schema = torch.ops.higher_order.while_loop.gen_schema(
-            cond_fn,
-            body_fn,
-            (torch.randn(3, 3), torch.randn(3, 3), torch.randn(3, 3)),
-            (c,),
-            "0,1,2,3",
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """while_loop(Any cond_fn, Any body_fn, Tensor(a2!) carried_input0, Tensor(a3!) carried_input1, Tensor(a4!) carried_input2, Tensor(a5!) additional_input0) -> (Tensor, Tensor, Tensor)""",
-        )
-
-    def test_map_gen_schema_tensor_inputs(self):
-        def body_fn(x):
-            return x.sin()
-
-        schema = torch.ops.higher_order.map_impl.gen_schema(
-            body_fn,
-            (torch.randn(5, 3, 4),),
-            (),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """map_impl(Any f, Tensor xs0) -> ((Tensor))""",
-        )
-
-    def test_map_gen_schema_with_additional_inputs(self):
-        def body_fn(x, scale):
-            return x * scale
-
-        schema = torch.ops.higher_order.map_impl.gen_schema(
-            body_fn,
-            (torch.randn(5, 3, 4),),
-            (torch.tensor(2.0),),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """map_impl(Any f, Tensor xs0, Tensor additional_input0) -> ((Tensor))""",
-        )
-
-    def test_map_gen_schema_multiple_inputs(self):
-        def body_fn(x1, x2):
-            return x1 + x2, x1 * x2
-
-        schema = torch.ops.higher_order.map_impl.gen_schema(
-            body_fn,
-            (torch.randn(5, 3, 4), torch.randn(5, 3, 4)),
-            (),
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """map_impl(Any f, Tensor xs0, Tensor xs1) -> (Tensor, Tensor)""",
-        )
-
-    def test_map_gen_schema_with_mutated_arg_indices_kwarg(self):
-        def body_fn(x):
-            return x * 2
-
-        schema = torch.ops.higher_order.map_impl.gen_schema(
-            body_fn,
-            (torch.randn(5, 3, 4),),
-            (),
-            "0",
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """map_impl(Any f, Tensor(a1!) xs0) -> ((Tensor))""",
-        )
-
-    def test_map_gen_schema_multiple_xs_mutation_via_kwarg(self):
-        def body_fn(x0, x1, x2):
-            x0.add_(1)
-            x2.add_(1)
-            return x0 + x1 + x2
-
-        schema = torch.ops.higher_order.map_impl.gen_schema(
-            body_fn,
-            (torch.randn(5, 3, 4), torch.randn(5, 3, 4), torch.randn(5, 3, 4)),
-            (),
-            "0,2",
-        )
-        self.assertExpectedInline(
-            str(schema),
-            """map_impl(Any f, Tensor(a1!) xs0, Tensor xs1, Tensor(a3!) xs2) -> ((Tensor))""",
-        )
+            out = torch.zeros(8, device=device)
+            res = torch.compile(fn, backend="aot_eager", fullgraph=True)(pred, x, out)
+        self.assertEqual(res, x + 1)
+        self.assertEqual(out, x * 2)
 
 
 class DynamicCondModel(torch.nn.Module):
@@ -14404,25 +10726,66 @@ class TestControlFlowAndRNGCUDA(TestCase):
             self.assertEqual(out.shape, x.shape)
 
 
+class TestUniqueGraphName(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_unique_graph_name_with_root_and_collision(self):
+        from torch._higher_order_ops.utils import unique_graph_name_with_root
+
+        root = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+        for i in range(6):
+            expected = (i, f"scan_body_{i}")
+            self.assertEqual(unique_graph_name_with_root(root, "scan_body"), expected)
+            # Nothing is reserved until the name is registered.
+            self.assertEqual(unique_graph_name_with_root(root, "scan_body"), expected)
+            root.register_module(expected[1], torch.nn.Module())
+
+        for prefix, taken, free in (
+            ("a", (1,), 2),
+            ("b", (0, 1, 3), 2),
+            ("c", (0, 1, 2), 3),
+        ):
+            for i in taken:
+                root.register_module(f"{prefix}_{i}", torch.nn.Module())
+            self.assertEqual(
+                unique_graph_name_with_root(root, prefix), (free, f"{prefix}_{free}")
+            )
+
+    @torch._dynamo.disable
+    def test_make_fx_many_scan_ops(self):
+        from torch._higher_order_ops.scan import scan_op
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def combine(carry, x):
+            nxt = carry * 0.5 + x
+            return [nxt, nxt.sin()]
+
+        def f(init, xs):
+            c = init
+            for _ in range(25):
+                c, _ = scan_op(combine, [c], [xs], ())
+            return c
+
+        init = torch.randn(4)
+        xs = torch.randn(3, 4)
+        gm = make_fx(f, tracing_mode="fake")(init, xs)
+        self.assertEqual(gm(init, xs), f(init, xs))
+        submodules = {name for name, _ in gm.named_modules()}
+        self.assertTrue(
+            {f"scan_combine_graph_{i}" for i in range(25)}.issubset(submodules)
+        )
+
+
 only_for = ("cpu", "cuda", "xpu")
 
-instantiate_parametrized_tests(TestHopSchema)
 instantiate_parametrized_tests(TestControlFlowTraced)
 instantiate_device_type_tests(
     TestControlFlowTracedDevice, globals(), only_for=only_for, allow_xpu=True
-)
-instantiate_parametrized_tests(TestAutoFunctionalizeControlFlow)
-instantiate_device_type_tests(
-    TestAutoFunctionalizeControlFlowDevice, globals(), only_for=only_for, allow_xpu=True
 )
 
 instantiate_parametrized_tests(TestControlFlow)
 instantiate_device_type_tests(
     TestControlFlowDevice, globals(), only_for=only_for, allow_xpu=True
-)
-instantiate_parametrized_tests(AssociativeScanTests)
-instantiate_device_type_tests(
-    AssociativeScanTestsDevice, globals(), only_for=only_for, allow_xpu=True
 )
 
 instantiate_parametrized_tests(TestControlFlowAndRNGCUDA)

@@ -1,6 +1,14 @@
 #include <ATen/Config.h>
 
 #include <ATen/Context.h>
+#include <ATen/detail/CUDAHooksInterface.h>
+#include <ATen/detail/HIPHooksInterface.h>
+#include <ATen/detail/HPUHooksInterface.h>
+#include <ATen/detail/MPSHooksInterface.h>
+#include <ATen/detail/MTIAHooksInterface.h>
+#include <ATen/detail/PrivateUse1HooksInterface.h>
+#include <ATen/detail/XLAHooksInterface.h>
+#include <ATen/detail/XPUHooksInterface.h>
 
 #include <c10/core/CPUAllocator.h>
 
@@ -162,6 +170,141 @@ static constexpr const auto rocm_allow_group_gemm_ck_tile = "ROCM_ALLOW_GROUP_GE
 
 Context::Context() = default;
 
+const AcceleratorHooksInterface& Context::getAcceleratorHooksInterface(
+    std::optional<c10::DeviceType> opt_device_type) {
+  if (!opt_device_type.has_value()) {
+    opt_device_type = at::getAccelerator(true);
+  }
+  if (opt_device_type == at::kCUDA) {
+    return at::detail::getCUDAHooks();
+  } else if (opt_device_type == at::kXPU) {
+    return at::detail::getXPUHooks();
+  } else if (opt_device_type == at::kMPS) {
+    return at::detail::getMPSHooks();
+  } else if (opt_device_type == at::kPrivateUse1) {
+    return at::detail::getPrivateUse1Hooks();
+  } else if (opt_device_type == at::kMTIA) {
+    return at::detail::getMTIAHooks();
+  } else if (opt_device_type == at::kHIP) {
+    return at::detail::getHIPHooks();
+  } else if (opt_device_type == at::kHPU) {
+    return at::detail::getHPUHooks();
+  } else if (opt_device_type == at::kXLA) {
+    return at::detail::getXLAHooks();
+  } else {
+    TORCH_CHECK(
+        false,
+        opt_device_type.has_value()
+            ? c10::DeviceTypeName(opt_device_type.value())
+            : "None",
+        " device type not an accelerator.");
+  }
+}
+
+bool Context::hasMAGMA() {
+  return detail::getCUDAHooks().hasMAGMA();
+}
+
+bool Context::hasCUDA() {
+  return detail::getCUDAHooks().hasCUDA();
+}
+
+bool Context::hasMTIA() {
+  return detail::getMTIAHooks().hasMTIA();
+}
+
+bool Context::hasCUDART() {
+  return detail::getCUDAHooks().hasCUDART();
+}
+
+long Context::versionCUDART() {
+  return detail::getCUDAHooks().versionCUDART();
+}
+
+bool Context::hasCuDNN() {
+  return detail::getCUDAHooks().hasCuDNN();
+}
+
+long Context::versionCuDNN() {
+  return detail::getCUDAHooks().versionCuDNN();
+}
+
+long Context::versionRuntimeCuDNN() {
+  return detail::getCUDAHooks().versionRuntimeCuDNN();
+}
+
+long Context::versionCuDNNFrontend() {
+  return detail::getCUDAHooks().versionCuDNNFrontend();
+}
+
+bool Context::hasCuSOLVER() {
+  return detail::getCUDAHooks().hasCuSOLVER();
+}
+
+bool Context::hasCuBLASLt() {
+  return detail::getCUDAHooks().hasCuBLASLt();
+}
+
+bool Context::hasROCM() {
+  return detail::getCUDAHooks().hasROCM();
+}
+
+bool Context::hasCKSDPA() {
+  return detail::getCUDAHooks().hasCKSDPA();
+}
+
+bool Context::hasCKGEMM() {
+  return detail::getCUDAHooks().hasCKGEMM();
+}
+
+bool Context::hasHIP() {
+  return detail::getHIPHooks().hasHIP();
+}
+
+bool Context::hasMPS() {
+  return detail::getMPSHooks().hasMPS();
+}
+
+bool Context::hasXLA() {
+  return detail::getXLAHooks().hasXLA();
+}
+
+bool Context::hasXPU() {
+  return detail::getXPUHooks().hasXPU();
+}
+
+bool Context::hasHPU() {
+  return detail::getHPUHooks().hasHPU();
+}
+
+const at::cuda::NVRTC& Context::getNVRTC() {
+  return detail::getCUDAHooks().nvrtc();
+}
+
+const at::xpu::LevelZero& Context::getLevelZero() {
+  return detail::getXPUHooks().level_zero();
+}
+
+size_t getNumGPUs() {
+  // WARNING: DO NOT ADD LOGIC TO HANDLE OTHER DEVICE TYPES TO THIS
+  // FUNCTION.  If you are interested in interrogating the number of
+  // devices for a specific device type, add that function to the
+  // relevant library (e.g., similar to at::cuda::device_count())
+  if (hasCUDA() && hasHIP()) {
+    TORCH_CHECK(
+        false,
+        "Enabling both CUDA and HIP in ATen is not supported, as HIP masquerades "
+        "to be CUDA (e.g., when you say CUDA, on a HIP build of ATen, this actually "
+        "means HIP.  Rebuild PyTorch with one or the other disabled.");
+  } else if (hasCUDA()) {
+    return detail::getCUDAHooks().deviceCount();
+  } else if (hasHIP()) {
+    return detail::getHIPHooks().getNumGPUs();
+  } else {
+    return 0;
+  }
+}
+
 // TODO: This could be bad juju if someone calls globalContext() in the
 // destructor of an object with static lifetime.
 Context& globalContext() {
@@ -204,11 +347,40 @@ void Context::setDeterministicMkldnn(bool b) {
   deterministic_mkldnn = b;
 }
 
+namespace {
+thread_local std::optional<DeterministicAlgorithmsSetting>
+    deterministic_algorithms_override;
+} // namespace
+
+std::optional<DeterministicAlgorithmsSetting>
+getDeterministicAlgorithmsOverride() {
+  return deterministic_algorithms_override;
+}
+
+void setDeterministicAlgorithmsOverride(
+    std::optional<DeterministicAlgorithmsSetting> setting) {
+  deterministic_algorithms_override = setting;
+}
+
 bool Context::deterministicAlgorithms() const {
+  if (deterministic_algorithms_override) {
+    return deterministic_algorithms_override->enabled;
+  }
   return _deterministic_algorithms;
 }
 
 bool Context::deterministicAlgorithmsWarnOnly() const {
+  if (deterministic_algorithms_override) {
+    return deterministic_algorithms_override->warn_only;
+  }
+  return _deterministic_algorithms_warn_only;
+}
+
+bool Context::deterministicAlgorithmsDefault() const {
+  return _deterministic_algorithms;
+}
+
+bool Context::deterministicAlgorithmsWarnOnlyDefault() const {
   return _deterministic_algorithms_warn_only;
 }
 
@@ -316,9 +488,8 @@ bool Context::rocmAllowGroupGemmCk() const {
     const auto allow_group_gemm_ck = c10::utils::check_env(rocm_allow_group_gemm_ck) == true;
     return allow_group_gemm_ck;
 }
-bool Context::rocmAllowGroupGemmCkTile() const {
-    const auto allow_group_gemm_ck_tile = c10::utils::check_env(rocm_allow_group_gemm_ck_tile) == true;
-    return allow_group_gemm_ck_tile;
+std::optional<bool> Context::rocmAllowGroupGemmCkTile() const {
+    return c10::utils::check_env(rocm_allow_group_gemm_ck_tile);
 }
 #endif
 
@@ -497,6 +668,12 @@ Float32Precision Context::float32Precision(Float32Backend backend, Float32Op op)
   return precision;
 }
 
+Float32Precision Context::rawFloat32Precision(Float32Backend backend, Float32Op op) const {
+  auto it = fp32_precision.find(std::make_pair(backend, op));
+  TORCH_CHECK(it != fp32_precision.end(), "Invalid (backend, op) pair: (", backend, ", ", op, ")");
+  return it->second;
+}
+
 void Context::setFloat32MatmulPrecision(const std::string &s) {
   auto match = [this](const std::string & s_) {
     // TODO: consider if CuDNN field needs to also be set for potential future CuDNN ops like multi-headed attention
@@ -547,9 +724,13 @@ void Context::setFloat32Precision(Float32Backend backend, Float32Op op, Float32P
         cuda_hooks.hasCUDART() && cuda_hooks.versionCUDART() >= 12090,
         "bfx9 precision requires PyTorch to be built with CUDA 12.9 or later");
   }
+  // DEFAULT is the initial state of cuda conv/rnn. It is not a public value;
+  // it is accepted here so that a saved rawFloat32Precision can be restored.
   TORCH_CHECK(
-      p != Float32Precision::DEFAULT,
-      "DEFAULT precision is internal and cannot be set explicitly");
+      p != Float32Precision::DEFAULT ||
+          (backend == Float32Backend::CUDA &&
+           (op == Float32Op::CONV || op == Float32Op::RNN)),
+      "DEFAULT precision is only valid for backend 'cuda' and ops 'conv' and 'rnn'");
 
   it->second = p;
 }
@@ -571,11 +752,16 @@ at::LinalgBackend Context::linalgPreferredBackend() const {
 }
 
 void Context::setLinalgPreferredBackend(at::LinalgBackend b) {
-  linalg_preferred_backend = b;
   TORCH_CHECK((b != at::LinalgBackend::Cusolver) || hasCuSOLVER(),
       "Cannot set preferred backend to cuSOLVER if PyTorch has not been compiled with cuSOLVER.");
+#ifdef USE_ROCM
   TORCH_CHECK((b != at::LinalgBackend::Magma) || hasMAGMA(),
       "Cannot set preferred backend to MAGMA if PyTorch has not been compiled with MAGMA.");
+#endif
+  // CUDA builds don't link MAGMA: their linalg ops use cuSOLVER and custom kernels
+  // whatever the preferred backend, so MAGMA stays accepted (with the deprecation
+  // warning below) for code that still sets it.
+  linalg_preferred_backend = b;
   if (b != at::LinalgBackend::Default) {
     TORCH_WARN_ONCE(
       "torch.backends.cuda.preferred_linalg_library is an experimental feature. "

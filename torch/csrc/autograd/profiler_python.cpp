@@ -38,9 +38,9 @@ namespace py = pybind11;
 namespace torch::profiler::impl {
 namespace {
 enum CallType { PyCall = 0, PyModuleCall, PyCCall, PyOptimizerCall };
-static constexpr size_t CallTypeSize = 4;
+constexpr size_t CallTypeSize = 4;
 using no_ephemeral_t = std::tuple<>;
-static constexpr uint64_t NoTID = std::numeric_limits<uint64_t>::max();
+constexpr uint64_t NoTID = std::numeric_limits<uint64_t>::max();
 
 // ============================================================================
 // == Miscellaneous structs and utils =========================================
@@ -561,7 +561,7 @@ struct TraceContext {
 };
 
 // CPython boilerplate to define `TraceContext` as a proper python object.
-static PyTypeObject TraceContextType = {
+PyTypeObject TraceContextType = {
     PyVarObject_HEAD_INIT(nullptr, 0)
     "TraceContext", /* tp_name */
     sizeof(TraceContext), /* tp_basicsize */
@@ -678,7 +678,7 @@ struct ThreadLocalResults {
 #if IS_PYTHON_3_12
 // forward declarations
 struct _PyEventHandler;
-static PyObject* c_call_callback(
+PyObject* c_call_callback(
     _PyEventHandler* self,
     PyObject* const* args,
     size_t nargsf,
@@ -731,6 +731,10 @@ class PythonTracer final : public python_tracer::PythonTracerBase {
   std::atomic<bool> active_lock_{false};
   bool active_{false};
   bool gc_callback_registered_{false};
+  // Frames still open when tracing stops are closed at min(session end, this
+  // time). Only a single pause is supported: restart() clears it, and frames
+  // orphaned by an earlier pause are not handled.
+  std::optional<c10::approx_time_t> stop_time_;
 
   torch::profiler::impl::RecordQueue* queue_;
   PyInterpreterState* interpreter_{nullptr};
@@ -756,7 +760,7 @@ class PythonTracer final : public python_tracer::PythonTracerBase {
 #define PROFILER_ID 2
 #define PY_MONITORING_EVENT_CALL 4
 
-static bool should_compensate_c_call_events() {
+bool should_compensate_c_call_events() {
   static const bool result = []() {
     const char* version = Py_GetVersion();
     const char micro = version[5];
@@ -770,7 +774,7 @@ struct _PyEventHandler {
   vectorcallfunc vectorcall;
 };
 
-static PyTypeObject _PyEventHandler_Type = {
+PyTypeObject _PyEventHandler_Type = {
     PyVarObject_HEAD_INIT(&PyType_Type, 0) /* ob_base */
     "torch.profiler.python_tracer_event_handler", /* tp_name */
     sizeof(_PyEventHandler), /* tp_basicsize */
@@ -794,7 +798,7 @@ static PyTypeObject _PyEventHandler_Type = {
         Py_TPFLAGS_DISALLOW_INSTANTIATION, /* tp_flags */
 };
 
-static PyObject* c_call_callback(
+PyObject* c_call_callback(
     _PyEventHandler* self,
     PyObject* const* args,
     size_t nargsf,
@@ -841,7 +845,7 @@ static PyObject* c_call_callback(
   Py_RETURN_NONE;
 }
 
-static void registerMonitoringCallback() {
+void registerMonitoringCallback() {
   if (!should_compensate_c_call_events()) {
     return;
   }
@@ -899,7 +903,7 @@ static void registerMonitoringCallback() {
   }
 }
 
-static void unregisterMonitoringCallback() {
+void unregisterMonitoringCallback() {
   if (!should_compensate_c_call_events()) {
     return;
   }
@@ -995,7 +999,7 @@ void PythonTracer::setprofileAllThreads(Py_tracefunc func, PyObject* arg)
 
 // we are only registering on main thread while holding GIL so this should be
 // safe
-static PyObject* py_gc_callback = nullptr;
+PyObject* py_gc_callback = nullptr;
 // The C function to be called by Python's GC
 PyObject* PythonTracer::gc_event_callback(PyObject* self, PyObject* args) {
   const char* phase;
@@ -1184,6 +1188,7 @@ void PythonTracer::stop() {
         tls.profile_sem.release();
       }
     }
+    stop_time_ = c10::getApproximateTime();
 
 #if IS_PYTHON_3_12
     unregisterMonitoringCallback();
@@ -1204,6 +1209,7 @@ void PythonTracer::restart() {
         "Refusing to register profile functions.");
     return;
   }
+  stop_time_.reset();
   setprofileAllThreads(PythonTracer::pyProfileFn, (PyObject*)shared_ctx_);
 #if IS_PYTHON_3_12
   registerMonitoringCallback();
@@ -1429,8 +1435,14 @@ class PostProcess {
       const auto python_tid =
           std::get<ExtraFields<E>>((*it)->extra_fields_).python_tid_;
       if ((*it)->start_tid_ == NoTID && SOFT_ASSERT(E == EventType::PyCall)) {
+        // A thread with no events while profiling has no system TID. Give
+        // each such thread its own placeholder, so that the start frames of
+        // different idle threads don't end up in one tree.
         const auto& tid_info =
-            tid_map.insert({python_tid, {NoTID, kineto::DeviceAndResource()}})
+            tid_map
+                .insert(
+                    {python_tid,
+                     {NoTID - python_tid, kineto::DeviceAndResource()}})
                 .first->second;
         (*it)->start_tid_ = tid_info.first;
         (*it)->kineto_info_ = tid_info.second;
@@ -1485,6 +1497,12 @@ std::vector<std::shared_ptr<Result>> PythonTracer::getEvents(
   for (auto& tls : thread_local_results_) {
     tls.value_cache_.trimPrefixes();
   }
+  // Close frames still open when Python tracing is stopped at stop_time_.
+  // TorchOps keep recording after the stop, so they keep their own ends and may
+  // outlive their capped parent.
+  if (stop_time_.has_value()) {
+    end_time_ns = std::min(end_time_ns, time_converter(*stop_time_));
+  }
   PostProcess post_process(
       std::move(time_converter), thread_local_results_, end_time_ns);
   post_process.set_start_frames(start_frames_, enters);
@@ -1516,7 +1534,7 @@ class PythonMemoryTracer final : public python_tracer::PythonMemoryTracerBase {
   void export_memory_history(const std::string& path) override;
 };
 
-static void toggle_memory_tracing(bool enable) {
+void toggle_memory_tracing(bool enable) {
   pybind11::gil_scoped_acquire gil;
   THPObjectPtr torch_cuda_memory_module(
       PyImport_ImportModule("torch.cuda.memory"));

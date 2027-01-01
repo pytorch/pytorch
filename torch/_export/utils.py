@@ -15,7 +15,11 @@ from typing import Any, TYPE_CHECKING
 
 import torch
 from torch._guards import detect_fake_mode
-from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, is_fake_tensor
+from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
+    FakeTensorMode,
+    is_fake_tensor,
+)
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx._utils import first_call_function_nn_module_stack
 from torch.fx.experimental.proxy_tensor import PreDispatchTorchFunctionMode
@@ -840,10 +844,17 @@ def _is_free_attr_name(model: torch.nn.Module, name: str) -> bool:
     return not hasattr(owner, field)
 
 
-def node_inline_(call_mod_node: torch.fx.Node) -> torch.fx.GraphModule | None:
+def node_inline_(
+    call_mod_node: torch.fx.Node, *, recompile: bool = True
+) -> torch.fx.GraphModule | None:
     """
     Inline the submodule of the given node into the parent module.
     Note: we only support the case where submodule takes tensors inputs.
+    A caller that inlines many nodes of one module can pass ``recompile=False``
+    and recompile the module once at the end. Until then the module's code is
+    stale: it can call a submodule that is gone, or a reused name that now holds
+    a different object. So nothing may run the module or read its code before it
+    is recompiled.
     """
     if call_mod_node.op != "call_module":
         raise AssertionError(f"expected call_module op, got {call_mod_node.op}")
@@ -950,7 +961,8 @@ def node_inline_(call_mod_node: torch.fx.Node) -> torch.fx.GraphModule | None:
             call_mod_node.graph.erase_node(call_mod_node)
 
     gm.delete_all_unused_submodules()
-    gm.recompile()
+    if recompile:
+        gm.recompile()
     return gm
 
 
@@ -1282,7 +1294,7 @@ def remove_proxy_from_state_dict(
 
 def _detect_fake_mode_from_gm(
     gm: torch.fx.GraphModule,
-) -> torch._subclasses.fake_tensor.FakeTensorMode | None:
+) -> FakeTensorMode | CppFakeTensorMode | None:
     """
     For a given graph module, we look at the "val" of placeholder nodes to find the fake inputs.
     Additionally, if gm doesn't have placeholders, we further look at the "example_value" or "val" of other nodes.
@@ -1423,6 +1435,10 @@ def _collect_all_valid_cia_ops_for_namespace(
     _materialize_cpp_cia_ops()
 
     # Step 2: Query all ops from python dispatcher
+    return _query_valid_cia_ops(op_namespace)
+
+
+def _query_valid_cia_ops(op_namespace: torch._ops._OpNamespace) -> set["OperatorBase"]:
     cia_ops = set()
     for op in op_namespace:
         op_packet = getattr(op_namespace, op)
@@ -1447,6 +1463,7 @@ def _collect_all_valid_cia_ops() -> set["OperatorBase"]:
 
     Note that the output of this function should never be modified
     """
+    _materialize_cpp_cia_ops()
     cia_ops = set()
     for op_namespace_name in torch.ops._dir:
         # The reason we split here is because aten ops are safe to cache.
@@ -1457,7 +1474,7 @@ def _collect_all_valid_cia_ops() -> set["OperatorBase"]:
                 )
             op_namespace = getattr(torch.ops, op_namespace_name)
             if isinstance(op_namespace, torch._ops._OpNamespace):
-                cia_ops |= _collect_all_valid_cia_ops_for_namespace(op_namespace)
+                cia_ops |= _query_valid_cia_ops(op_namespace)
         else:
             cia_ops |= _collect_all_valid_cia_ops_for_aten_namespace()
     return cia_ops
@@ -1502,7 +1519,7 @@ def _compiling_state_context() -> AbstractContextManager[None]:
 
 
 def _fakify_params_buffers(
-    fake_mode: FakeTensorMode,
+    fake_mode: FakeTensorMode | CppFakeTensorMode,
     mod: torch.nn.Module,
 ) -> dict[str, torch.Tensor | torch.nn.Parameter]:
     params_buffers = {
@@ -1511,7 +1528,7 @@ def _fakify_params_buffers(
     }
 
     faked_params_buffers = {}
-    memo: dict[int, FakeTensor] = {}
+    memo: dict[int, torch.Tensor] = {}
     for key, value in params_buffers.items():
         if id(value) in memo:
             fake_tensor = memo[id(value)]

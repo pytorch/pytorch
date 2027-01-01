@@ -146,13 +146,16 @@ static PyObject* THPStream_get_native_handle(THPStream* self, void* unused) {
 static PyObject* THPStream_query(PyObject* _self, PyObject* noargs) {
   HANDLE_TH_ERRORS
   auto self = reinterpret_cast<THPStream*>(_self);
-
-  return PyBool_FromLong(c10::Stream::unpack3(
-                             self->stream_id,
-                             static_cast<c10::DeviceIndex>(self->device_index),
-                             static_cast<c10::DeviceType>(self->device_type))
-                             .query());
-
+  bool res = false;
+  {
+    pybind11::gil_scoped_release no_gil;
+    res = c10::Stream::unpack3(
+              self->stream_id,
+              static_cast<c10::DeviceIndex>(self->device_index),
+              static_cast<c10::DeviceType>(self->device_type))
+              .query();
+  }
+  return PyBool_FromLong(res);
   END_HANDLE_TH_ERRORS
 }
 
@@ -240,9 +243,8 @@ static PyObject* THPStream_record_event(
     TORCH_CHECK(false, "parse record_event arg fails");
   }
   if (!Py_IsNone(_event)) {
-    // We expect it to be an explicit torch.Event instance.
     TORCH_CHECK(
-        Py_TYPE(_event) == THPEventClass,
+        THPEvent_CheckBase(_event),
         "expected event to be a torch.Event object");
     // Increase the refcount of the event to avoid it being destroyed.
     Py_INCREF(_event);
@@ -363,7 +365,7 @@ static PyObject* THPStream_exit(PyObject* _self, PyObject* unused) {
     Py_RETURN_NONE;
   }
 
-  // Pop the top entry from the stack.
+  // Read the top entry from the stack.
   Py_ssize_t stack_size = PyList_Size(self->context);
   TORCH_INTERNAL_ASSERT(stack_size > 0, "Stream context stack is empty.");
   PyObject* top = PyList_GET_ITEM(self->context, stack_size - 1);
@@ -396,12 +398,12 @@ static PyObject* THPStream_exit(PyObject* _self, PyObject* unused) {
       prev_stream->stream_id,
       static_cast<c10::DeviceIndex>(prev_stream->device_index),
       static_cast<c10::DeviceType>(prev_stream->device_type)));
-  // Reset the current device to the previous device if they differ.
-  if (static_cast<c10::DeviceIndex>(self->device_index) != prev_device_index) {
-    at::accelerator::setDeviceIndex(prev_device_index);
-  }
   TORCH_CHECK_PYTHON(
       PyList_SetSlice(self->context, stack_size - 1, stack_size, nullptr) >= 0);
+  // Restore the previous device without initializing an unused context.
+  if (static_cast<c10::DeviceIndex>(self->device_index) != prev_device_index) {
+    at::accelerator::maybeExchangeDevice(prev_device_index);
+  }
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }

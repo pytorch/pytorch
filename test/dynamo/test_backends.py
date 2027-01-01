@@ -1,25 +1,36 @@
 # Owner(s): ["module: dynamo"]
+import functools
 import importlib.util
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import torch
 import torch._dynamo
 import torch._dynamo.backends
 import torch._dynamo.test_case
-from torch._dynamo.backends.debugging import ExplainWithBackend
+from torch._dynamo.backends.debugging import (
+    aot_eager_decomp_partition_with_mode,
+    ExplainWithBackend,
+)
 from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.backends.tvm import has_tvm
 from torch._dynamo.testing import same
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyHPU,
+    preserves_device_selection,
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     skipIfHpu,
+    subtest,
 )
 from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
@@ -50,6 +61,11 @@ class Conv_Bn_Relu(torch.nn.Module):
 
 
 class TestOptimizations(torch._dynamo.test_case.TestCase):
+    setUp = preserves_device_selection(torch._dynamo.test_case.TestCase.setUp)
+    setUpClass = classmethod(
+        preserves_device_selection(torch._dynamo.test_case.TestCase.setUpClass.__func__)
+    )
+
     def test_example_inputs(self):
         def fn(a, bc, d):
             b, c = bc
@@ -154,6 +170,32 @@ class TestOptimizations(torch._dynamo.test_case.TestCase):
 
     def test_aot_eager_decomp_partition(self, device):
         self._check_backend_works("aot_eager_decomp_partition", device)
+
+    @parametrize(
+        "backend",
+        [
+            "aot_eager",
+            "aot_eager_decomp_partition",
+            subtest(
+                functools.partial(
+                    aot_eager_decomp_partition_with_mode, mode=nullcontext()
+                ),
+                name="aot_eager_decomp_partition_with_mode",
+            ),
+        ],
+    )
+    def test_aot_eager_set_data_inference(self, device, backend):
+        def fn(x, y):
+            x.data = y
+            return x + 1
+
+        x = torch.randn(4, device=device)
+        y = torch.randn(4, device=device)
+        expected = y + 1
+        opt_fn = torch.compile(fn, backend=backend, fullgraph=True)
+        self.assertEqual(opt_fn(x, y), expected)
+        self.assertEqual(x, y)
+        self.assertTrue(torch._C._is_alias_of(x, y))
 
     @skipIfHpu
     def test_aot_ts(self, device):
@@ -866,6 +908,53 @@ class TestCustomBackendAPI(torch._dynamo.test_case.TestCase):
         self.assertTrue(backend_run)
 
 
+class TestAotAutogradDebugLog(torch._dynamo.test_case.TestCase):
+    def test_debug_log(self):
+        # The log file stays open, so Windows can't delete it
+        with (
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d,
+            torch._dynamo.config.patch(debug_dir_root=d),
+        ):
+            for debug in ("0", "1"):
+                torch._dynamo.reset()
+                with patch.dict(os.environ, {"TORCH_COMPILE_DEBUG": debug}):
+                    torch.compile(lambda x: x + 1, backend="aot_eager")(torch.ones(1))
+                self.assertEqual(len([*Path(d).rglob("aot_*_debug.log")]), int(debug))
+
+
+class TestImports(torch._dynamo.test_case.TestCase):
+    def test_aot_autograd_does_not_import_inductor_debug(self):
+        script = """
+import sys
+import torch
+torch.compile(lambda x: x + 1, backend="aot_eager")(torch.ones(1))
+print([m for m in ("torch._inductor.debug", "torch._inductor.ir") if m in sys.modules])
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertEqual(out.strip(), "[]")
+
+    def test_partitioner_does_not_import_inductor_lowerings(self):
+        script = """
+import sys
+import torch
+x = torch.ones(1, requires_grad=True)
+torch.compile(lambda x: x * 2, backend="aot_eager")(x).backward()
+print([m for m in ("torch._inductor.pattern_matcher", "torch._inductor.lowering") if m in sys.modules])
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertEqual(out.strip(), "[]")
+
+    def test_compile_does_not_import_dtensor_experimental(self):
+        script = """
+import sys
+import torch
+torch.compile(torch.nn.Linear(1, 1), backend="eager")(torch.ones(1))
+print("torch.distributed.tensor.experimental" in sys.modules)
+"""
+        out = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertEqual(out.strip(), "False")
+
+
 class TestDefaultBackend(torch._dynamo.test_case.TestCase):
     def test_set_default_backend(self):
         self.addCleanup(torch.compiler.set_default_backend, None)
@@ -906,7 +995,7 @@ class TestDefaultBackend(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(eager_and_record.graphs), 0)
 
 
-instantiate_device_type_tests(TestOptimizations, globals())
+instantiate_device_type_tests(TestOptimizations, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests

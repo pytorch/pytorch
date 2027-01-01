@@ -1,6 +1,8 @@
 #include <torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemoryTypes.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
 
+#include <ATen/EmptyTensor.h>
+#include <c10/util/accumulate.h>
 #include <torch/custom_class.h>
 
 #include <atomic>
@@ -15,15 +17,15 @@ using namespace c10d::symmetric_memory;
 // __torch__.torch.classes.c10d.SymmetricMemory. Note: SymmetricMemory is
 // abstract; instances are produced by backend rendezvous and may be of a
 // derived type stored behind an intrusive_ptr.
-static auto symm_mem_torchbind_class =
+auto symm_mem_torchbind_class =
     torch::class_<SymmetricMemory>("c10d", "SymmetricMemory");
 
-static bool is_finalizing_ = false;
+bool is_finalizing_ = false;
 
 // Signal pad size configuration - uses default if not explicitly set.
 // A value of 0 indicates "not set" (use default).
 // Using std::atomic for thread safety when accessed from C++ without GIL.
-static std::atomic<size_t> configured_signal_pad_size_{0};
+std::atomic<size_t> configured_signal_pad_size_{0};
 
 // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class AllocatorMap {
@@ -121,16 +123,16 @@ class AllocatorMap {
   bool in_use_ = false;
 };
 
-static std::mutex group_info_mutex;
-static std::unordered_map<std::string, GroupInfo> group_info_map{};
+std::mutex group_info_mutex;
+std::unordered_map<std::string, GroupInfo> group_info_map{};
 
 // Data structures for tracking persistent allocations
-static std::mutex persistent_alloc_mutex;
-static std::unordered_map<uint64_t, void*> alloc_id_to_dev_ptr{};
-static std::unordered_map<uint64_t, c10::weak_intrusive_ptr<c10::StorageImpl>>
+std::mutex persistent_alloc_mutex;
+std::unordered_map<uint64_t, void*> alloc_id_to_dev_ptr{};
+std::unordered_map<uint64_t, c10::weak_intrusive_ptr<c10::StorageImpl>>
     alloc_id_to_storage{};
 
-static at::Tensor empty_strided_p2p_persistent(
+at::Tensor empty_strided_p2p_persistent(
     c10::IntArrayRef size,
     c10::IntArrayRef stride,
     c10::ScalarType dtype,
@@ -151,14 +153,9 @@ static at::Tensor empty_strided_p2p_persistent(
         "is still active.");
   }
 
-  const size_t numel = std::accumulate(
-      size.begin(),
-      size.end(),
-      static_cast<size_t>(1),
-      // NOLINTNEXTLINE(modernize-use-transparent-functors)
-      std::multiplies<size_t>());
-  const size_t element_size = c10::elementSize(dtype);
-  const size_t alloc_size = numel * element_size;
+  at::detail::check_size_nonnegative(size);
+  const size_t alloc_size =
+      at::detail::computeStorageNbytes(size, stride, c10::elementSize(dtype));
 
   auto allocator = get_allocator(device.type());
   void* dev_ptr = nullptr;
@@ -267,14 +264,9 @@ at::Tensor empty_strided_p2p(
     return empty_strided_p2p_persistent(
         size, stride, dtype, device, group_name, *alloc_id);
   }
-  const size_t numel = std::accumulate(
-      size.begin(),
-      size.end(),
-      static_cast<size_t>(1),
-      // NOLINTNEXTLINE(modernize-use-transparent-functors)
-      std::multiplies<size_t>());
-  const size_t element_size = c10::elementSize(dtype);
-  const size_t alloc_size = numel * element_size;
+  at::detail::check_size_nonnegative(size);
+  const size_t alloc_size =
+      at::detail::computeStorageNbytes(size, stride, c10::elementSize(dtype));
 
   auto allocator = get_allocator(device.type());
   void* dev_ptr = allocator->alloc(alloc_size, device.index(), group_name);
@@ -371,8 +363,7 @@ TORCH_API std::shared_ptr<c10::Allocator> get_mempool_allocator(
 // Helper function:
 // Calculate the number of bytes of a tensor given its shape and dtype
 static inline size_t nbytes_of(c10::IntArrayRef sizes, c10::ScalarType dtype) {
-  const auto numel = std::accumulate(
-      sizes.begin(), sizes.end(), static_cast<size_t>(1), std::multiplies<>());
+  const auto numel = c10::multiply_integers(sizes);
   return numel * c10::elementSize(dtype);
 }
 

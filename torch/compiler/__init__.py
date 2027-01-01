@@ -12,7 +12,7 @@ from torch._higher_order_ops.invoke_subgraph import (
     NestedCompileRegionOptions,
 )
 
-# ``torch.compiler.precompile`` is the prototype ahead-of-time capture API: a submodule
+# ``torch.compiler.precompile`` is the ahead-of-time capture API: a submodule
 # (torch/compiler/precompile.py) that re-exports its public types from the private impl
 # modules and re-homes their ``__module__`` to itself. Distinct from
 # ``torch._dynamo.config.caching_precompile`` (a ``torch.compile`` guard-serialization
@@ -442,6 +442,7 @@ def set_stance(
               eager_then_compile, this improves handling of dynamic shapes by avoiding an
               initial static compile.
 
+            Any other value raises a RuntimeError.
 
         skip_guard_eval_unsafe: A flag to run only differentiating guards.
             CAUTION - This flag is unsafe and should only be used if your setup
@@ -593,12 +594,13 @@ _STASH_OBJ_IN_TLS = torch._C._stash_obj_in_tls
 _REMOVE_OBJ_FROM_TLS = torch._C._remove_obj_from_tls
 
 # Sessions entered and not yet exited, counted across all threads. The readers
-# below short-circuit on this count so the common case of no session running
-# costs a module global load instead of a TLS probe, which the runtime overhead
-# paths measured by pr_time_benchmarks are sensitive to. A stale inherited copy
-# (e.g. an autograd worker's mid-session snapshot) is therefore visible only
-# while some session is still running. The count is raised before stashing and
-# lowered after erasing, so it can err only in the direction of probing more.
+# below, and the disable wrapper in torch/_dynamo/eval_frame.py, short-circuit
+# on this count so the common case of no session running costs a module global
+# load instead of a TLS probe, which the runtime overhead paths measured by
+# pr_time_benchmarks are sensitive to. A stale inherited copy (e.g. an autograd
+# worker's mid-session snapshot) is therefore visible only while some session is
+# still running. The count is raised before stashing and lowered after erasing,
+# so it can err only in the direction of probing more.
 _SESSIONS_ACTIVE = 0
 _SESSIONS_ACTIVE_LOCK = threading.Lock()
 
@@ -980,8 +982,8 @@ def nested_compile_region(
 
     Note that ``nested_compile_region`` **does not** promise that a region will
     be compiled exactly once.  If the compiler detects that new input conditions
-    (shape, dtype, device, stride, globals etc.) make the cached version invalid
-    to reuse, it will transparently re-compile the region.  Using it is
+    (shape, dtype, device, stride, globals, autocast state etc.) make the cached
+    version invalid to reuse, it will transparently re-compile the region.  Using it is
     therefore *safe*: correctness is always preserved, and you pay the extra
     compilation cost only when required.
 
@@ -997,16 +999,17 @@ def nested_compile_region(
             Warning: this is an experimental feature under development and
             not ready for use yet.
         max_reuse_entries: Maximum number of reuse cache entries per function
-            before raising an error. If this limit is hit, guards keep failing
-            across invocations and hierarchical compilation is not effective.
+            and autocast state before raising an error. If this limit is hit,
+            guards keep failing across invocations and hierarchical compilation
+            is not effective.
         reuse_hash_fn: Optional callable that takes the same ``*args, **kwargs``
             as the wrapped function and returns an integer hash key. When
             provided, Dynamo traces this function to obtain a constant integer
             and uses it as the cache key for subgraph reuse, bypassing the
             automatic fingerprint/guard machinery. Two calls that produce the
-            same hash key reuse the same cached subgraph. The hash function
-            must be fully traceable (no graph breaks) and must return a
-            constant integer.
+            same hash key under the same autocast state reuse the same cached
+            subgraph. The hash function must be fully traceable (no graph
+            breaks) and must return a constant integer.
     """
 
     if options is not None:
@@ -1047,9 +1050,12 @@ def load_compiled_function(
     """
     Load an aot-compiled function from a file.
 
-    .. warning::
-
-        This API is currently experimental and subject to change.
+    .. deprecated:: 2.17
+        ``load_compiled_function`` and ``torch.compile(...).aot_compile()`` will be
+        removed in 2.19. Use :func:`torch.compiler.precompile.capture` and
+        :func:`torch.compiler.precompile.load` instead (``torch.precompile`` for
+        short); :ref:`torch.compiler_precompile_migrating` maps each call to its
+        replacement.
 
     When ``f_globals`` is passed and a global is itself the source of a kept
     guard, the returned callable re-reads that global from it before every call,
@@ -1111,8 +1117,9 @@ def load_compiled_function(
     Returns:
         A torch-compiled function with compilation preloaded from disk.
     """
-    from torch._dynamo.aot_compile import AOTCompiledFunction
+    from torch._dynamo.aot_compile import _warn_deprecated, AOTCompiledFunction
 
+    _warn_deprecated("torch.compiler.load_compiled_function()")
     data = file.read()
     return AOTCompiledFunction.deserialize(
         data, f_globals, external_data, guard_globals=f_globals

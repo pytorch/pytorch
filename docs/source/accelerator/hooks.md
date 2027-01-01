@@ -35,6 +35,7 @@ The tables below list the hooks accelerator vendors should implement when integr
 | `getCurrentDevice()`               | Returns the currently active device index                                    | Query which accelerator device is active in the current thread       |
 | `exchangeDevice(DeviceIndex)`      | Atomically exchanges the current device and returns the previous one         | Temporarily switch devices and restore the previous device afterward |
 | `maybeExchangeDevice(DeviceIndex)` | Conditionally exchanges device only if the index is valid                    | Safely attempt device switching with validation                      |
+| `getDLDeviceType()`                | Overrides the PrivateUse1 DLPack device type (defaults to `kDLExtDev`)       | DLPack import/export with unchanged device indices                   |
 
 ## Implementation
 
@@ -113,14 +114,15 @@ This function unpacks the device index from Python, creates a `PrivateUse1` devi
 
 ### Layer 4: PyTorch Core Context
 
-PyTorch’s `Context` class dispatches to the appropriate accelerator hooks ([`aten/src/ATen/Context.h`][Context.h]):
+PyTorch’s `Context` class dispatches to the appropriate accelerator hooks ([`aten/src/ATen/Context.cpp`][Context.cpp]):
 
 ```{eval-rst}
-.. literalinclude:: ../../../aten/src/ATen/Context.h
+.. literalinclude:: ../../../aten/src/ATen/Context.cpp
     :language: c++
-    :lines: 60-103
+    :start-at: const AcceleratorHooksInterface& Context::getAcceleratorHooksInterface(
+    :end-before: bool Context::hasMAGMA()
     :linenos:
-    :emphasize-lines: 8-9, 24-25
+    :emphasize-lines: 12-13
 ```
 
 This layered architecture keeps PyTorch device‑agnostic while delegating hardware‑specific operations to accelerator implementations. Hooks are registered once at module load time:
@@ -163,5 +165,5 @@ The device‑specific implementation manages per‑device generator instances:
 This function maintains a static vector of generators (one per device), initializes them on first access, validates the device index, and returns the appropriate generator instance.
 
 [random.py]: https://github.com/pytorch/pytorch/tree/main/test/cpp_extensions/open_registration_extension/torch_openreg/torch_openreg/openreg/random.py#L48-L53 "random.py"
-[Context.h]: https://github.com/pytorch/pytorch/tree/main/aten/src/ATen/Context.h#L61-L102 "Context.h"
-[PrivateUse1HooksInterface.h]: https://github.com/pytorch/pytorch/tree/main/aten/src/ATen/detail/PrivateUse1HooksInterface.h#L15-L72 "PrivateUse1HooksInterface.h"
+[Context.cpp]: https://github.com/pytorch/pytorch/tree/main/aten/src/ATen/Context.cpp "Context.cpp"
+[PrivateUse1HooksInterface.h]: https://github.com/pytorch/pytorch/tree/main/aten/src/ATen/detail/PrivateUse1HooksInterface.h "PrivateUse1HooksInterface.h"

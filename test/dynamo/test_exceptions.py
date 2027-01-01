@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import gc
 import operator
+import random
 import sys
 import unittest
 
@@ -79,6 +80,151 @@ def comparable(value):
 
 class ExceptionTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_for_iter_propagates_index_error(self):
+        class BadIter:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise IndexError("bad iterator")
+
+        def fn(x):
+            try:
+                for value in BadIter():
+                    x = x + value
+            except IndexError:
+                return x + 1
+            return x - 1
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_for_iter_getitem_index_error_ends_iteration(self):
+        class SequenceOnly:
+            def __getitem__(self, index):
+                if index == 2:
+                    raise IndexError
+                return index + 1
+
+        def fn(x):
+            for value in SequenceOnly():
+                x = x + value
+            return x
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), x + 3)
+
+    @parametrize(
+        "exc_type",
+        [BaseException, Exception, ValueError, RuntimeError, StopIteration, OSError],
+        name_fn=lambda exc_type: exc_type.__name__,
+    )
+    def test_builtin_exception_keyword_arguments(self, exc_type):
+        def fn():
+            empty = exc_type().args
+            positional = exc_type("hello", 42).args
+
+            try:
+                exc_type(a=1)
+            except TypeError as error:
+                keyword_error = str(error)
+
+            try:
+                exc_type("hello", a=1)
+            except TypeError as error:
+                mixed_error = str(error)
+
+            return empty, positional, keyword_error, mixed_error
+
+        expected = (
+            (),
+            ("hello", 42),
+            f"{exc_type.__name__}() takes no keyword arguments",
+            f"{exc_type.__name__}() takes no keyword arguments",
+        )
+        self.assertEqual(fn(), expected)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(), expected)
+
+    @parametrize(
+        "exc_type",
+        [BaseExceptionGroup, ExceptionGroup],
+        name_fn=lambda exc_type: exc_type.__name__,
+    )
+    def test_exception_group_keyword_validation_order(self, exc_type):
+        def fn(x):
+            try:
+                exc_type("message", [], a=1)
+            except ValueError:
+                return x + 1
+            except TypeError:
+                return x + 2
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        self.assertEqual(fn(x), x + 1)
+        self.assertEqual(compiled(x), x + 1)
+
+    def test_custom_exception_keywords_from_exit(self):
+        class MyError(Exception):
+            def __init__(self, message, code=0):
+                super().__init__(message)
+                self.code = code
+
+        class Context:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, typ, value, traceback):
+                raise typ("wrapped", code=1)
+
+        def fn(x):
+            try:
+                with Context():
+                    raise MyError("original")
+            except MyError as error:
+                return x + error.code
+            except TypeError:
+                return x + 2
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), x + 1)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), x + 1)
+
+    @parametrize(
+        "exc_type",
+        [ImportError, ModuleNotFoundError, UnboundLocalError],
+        name_fn=lambda exc_type: exc_type.__name__,
+    )
+    def test_exception_keyword_fallback(self, exc_type):
+        def fn(x):
+            try:
+                error = exc_type("missing", name="target")
+                return x + 1, error.name
+            except TypeError:
+                return x + 2, None
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x), (x + 1, "target"))
+        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+
+    def test_exception_supported_keyword_arguments(self):
+        def fn(x):
+            attribute_error = AttributeError("missing", name="field", obj=x)
+            name_error = NameError("missing", name="variable")
+            return (
+                x.sin(),
+                attribute_error.args,
+                attribute_error.name,
+                attribute_error.obj,
+                name_error.args,
+                name_error.name,
+            )
+
+        x = torch.randn(4)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
 
     def test_exception(self):
         def fn(x):
@@ -312,14 +458,14 @@ class ExceptionTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), opt_fn(x))
 
-    def test_except_tuple_with_bad_member_type_error(self):
-        # The raised exception deliberately does not match the tuple's valid
-        # member (ValueError), so the bad member (42) is reached regardless
-        # of match order.
+    @parametrize("exc_type", [RuntimeError, ValueError])
+    def test_except_tuple_with_bad_member_type_error(self, exc_type):
+        # CPython validates every tuple member before matching, so the bad
+        # member (42) raises TypeError even when ValueError matches first.
         def fn(x):
             try:
                 try:
-                    raise RuntimeError("v")
+                    raise exc_type("v")
                 except (ValueError, 42):  # noqa: B030
                     pass
             except TypeError as e:
@@ -342,6 +488,75 @@ class ExceptionTests(torch._dynamo.test_case.TestCase):
         x = torch.randn(4)
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), opt_fn(x))
+
+    def test_except_exception_instance_type_error(self):
+        def fn(x):
+            try:
+                try:
+                    raise CustomException("v")
+                except CustomException("target"):
+                    pass
+            except TypeError as e:
+                return x.sin(), str(e)
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_except_invalid_class_type_error(self):
+        class MyFunction(torch.autograd.Function):
+            pass
+
+        def fn(x, target):
+            try:
+                try:
+                    raise ValueError("v")
+                except target:
+                    pass
+            except TypeError as e:
+                return x.sin(), str(e)
+
+        x = torch.randn(4)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        for target in (len, random.Random, (ValueError, MyFunction)):
+            with self.subTest(target=target):
+                self.assertEqual(fn(x, target), opt_fn(x, target))
+
+    def test_except_allowed_in_graph(self):
+        @torch._dynamo.allow_in_graph
+        class AllowedError(Exception):
+            pass
+
+        class ChildError(AllowedError):
+            pass
+
+        def fn(x):
+            try:
+                raise ChildError
+            except AllowedError:
+                return x + 1
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_except_ignores_subclasscheck(self):
+        class Meta(type):
+            def __subclasscheck__(cls, subclass):
+                return True
+
+        class OtherError(Exception, metaclass=Meta):
+            pass
+
+        def fn(x):
+            try:
+                raise ValueError
+            except OtherError:
+                return x - 1
+            except ValueError:
+                return x + 1
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_except_string_type_error(self):
         def fn(x):
@@ -1361,25 +1576,25 @@ class ExceptionTests(torch._dynamo.test_case.TestCase):
 
     def test_set_cause_with_arg(self):
         @torch.compile(backend="eager", fullgraph=True)
-        def fn(t, err):
+        def fn(t):
+            err = TypeError("abcd")
             err.__cause__ = ValueError()
-            return t.sin()
+            return t.sin(), err
 
         t = torch.randn(2)
-        e = TypeError("abcd")
-        fn(t, e)
+        _, e = fn(t)
         self.assertIsInstance(e.__cause__, ValueError)
 
     def test_set_cause_with_arg_error(self):
         @torch.compile(backend="eager", fullgraph=True)
-        def fn(t, err):
+        def fn(t):
+            err = TypeError("abcd")
             err.__cause__ = 2
-            return t.sin()
+            return t.sin(), err
 
         t = torch.randn(2)
-        e = TypeError("abcd")
-        with self.assertRaisesRegex(TypeError, "exception cause must be"):
-            fn(t, e)
+        with self.assertRaisesRegex(Unsupported, "exception cause must be"):
+            fn(t)
 
     @parametrize(
         "ex",
@@ -1993,22 +2208,20 @@ class ExceptionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(e.bar, 7)
         self.assertEqual(y, x + 1)
 
-    def test_exception_setstate_non_string_key_diverges_from_eager(self):
-        # Eager's BaseException.__setattr__ requires string names, so
-        # __setstate__ with a non-string key raises TypeError. Dynamo currently
-        # stores non-string constant keys in the side-effect dict without error
-        # -- a known divergence from eager, to be fixed alongside tp_setattro.
+    def test_exception_setstate_non_string_key(self):
+        # BaseException.__setattr__ requires string names, so __setstate__
+        # with a non-string key raises TypeError.
         def fn(x):
             e = RuntimeError("boom")
-            e.__setstate__({1: 2})
-            return x + 1
+            try:
+                e.__setstate__({1: 2})
+            except TypeError as err:
+                return x + 1, str(err)
+            return x, ""
 
         x = torch.randn(4)
-        with self.assertRaisesRegex(TypeError, "attribute name must be string"):
-            fn(x)
-
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        opt_fn(x)  # diverges: Dynamo does not raise
+        self.assertEqual(opt_fn(x), fn(x))
 
     @parametrize("attr", WRITABLE_BASE_EXCEPTION_ATTRS)
     def test_exception_attr_read_after_write(self, attr):

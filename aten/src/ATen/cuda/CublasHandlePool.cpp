@@ -1,6 +1,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/nvrtc_stub/ATenNVRTC.h>
 #include <ATen/cuda/detail/DeviceThreadHandles.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 
 #include <c10/cuda/CUDACachingAllocator.h>
 
@@ -164,7 +165,7 @@ void destroyCublasLtHandle(cublasLtHandle_t handle) {
 using CuBlasLtPoolType = DeviceThreadHandlePool<cublasLtHandle_t, createCublasLtHandle, destroyCublasLtHandle>;
 
 // ugly hack until hipblasSetWorkspace exists
-static hipblasStatus_t rocBLASStatusToHIPStatus(rocblas_status error) {
+hipblasStatus_t rocBLASStatusToHIPStatus(rocblas_status error) {
     switch(error) {
     case rocblas_status_size_unchanged:
     case rocblas_status_size_increased:
@@ -186,7 +187,7 @@ static hipblasStatus_t rocBLASStatusToHIPStatus(rocblas_status error) {
     TORCH_CHECK(false, "HIPBLAS_STATUS_INVALID_ENUM");
 }
 
-static hipblasStatus_t hipblasSetWorkspace_replacement(hipblasHandle_t handle, void* addr, size_t size) {
+hipblasStatus_t hipblasSetWorkspace_replacement(hipblasHandle_t handle, void* addr, size_t size) {
     return rocBLASStatusToHIPStatus(rocblas_set_workspace((rocblas_handle)handle, addr, size));
 }
 
@@ -406,7 +407,7 @@ void clearCublasWorkspacesForStream(cudaStream_t stream) {
   }
 }
 
-size_t parseChosenWorkspaceSize() {
+static size_t parseChosenWorkspaceSize() {
   auto val = c10::utils::get_env("CUBLAS_WORKSPACE_CONFIG");
 #ifdef USE_ROCM
   if (!val) {
@@ -416,8 +417,9 @@ size_t parseChosenWorkspaceSize() {
     // for extra convenience
     val = c10::utils::get_env("ROCBLAS_WORKSPACE_CONFIG");
   }
-  /* 32MiB default, 128MiB for gfx942/gfx950/gfx1250 */
-  const bool gfx942_950_1250 = at::detail::getCUDAHooks().isGPUArch({"gfx942", "gfx950", "gfx1250"});
+  /* 32MiB default, 128MiB for gfx942/gfx950/gfx1250/gfx1250-strict */
+  const bool gfx942_950_1250 = at::detail::getCUDAHooks().isGPUArch(
+      {"gfx942", "gfx950", "gfx1250", "gfx1250-strict"});
   const size_t default_size = gfx942_950_1250 ? 1024 * 128 * 1024 : 1024 * 32 * 1024;
 #else
   /* :4096:2:16:8 default, 32MiB for Hopper and Blackwell */
@@ -462,7 +464,7 @@ bool isCUDABlasWorkspaceCachingEnabled() {
 }
 
 #ifndef USE_ROCM
-inline bool unified_cublas_and_lt_workspaces() {
+static bool unified_cublas_and_lt_workspaces() {
   if (!isCUDABlasWorkspaceCachingEnabled()) {
     return false;
   }
@@ -476,7 +478,7 @@ inline bool unified_cublas_and_lt_workspaces() {
 }
 #endif
 
-size_t parseCUDABlasLtWorkspaceSize() {
+static size_t parseCUDABlasLtWorkspaceSize() {
   auto val = c10::utils::get_env("CUBLASLT_WORKSPACE_SIZE");
 #ifdef USE_ROCM
   if (!val.has_value()) {
@@ -566,7 +568,7 @@ at::DataPtr allocateCUDABlasWorkspace(size_t size) {
   return c10::cuda::CUDACachingAllocator::get()->allocate(size);
 }
 
-void setWorkspaceForHandle(cublasHandle_t handle, c10::cuda::CUDAStream stream) {
+static void setWorkspaceForHandle(cublasHandle_t handle, c10::cuda::CUDAStream stream) {
   cudaStream_t _stream = stream;
   auto key = std::make_tuple(static_cast<void *>(handle), static_cast<void *>(_stream));
 

@@ -8,7 +8,7 @@
 // This list of headers was generated using a script that finds
 // high-impact headers and then manually tweaked to remove OS specific
 // or duplicate headers (e.g. <cassert> and <assert.h>) and to remove
-// "impl" headers (e.g BFloat16-inl.h or complex_math.h in c10).
+// "impl" headers (e.g BFloat16-inl.h or complex_math.h).
 
 // To generate the initial list:
 // 1. Build pytorch from scratch with all build caching disabled
@@ -131,7 +131,6 @@
 #include <c10/util/floating_point_utils.h>
 #include <c10/util/intrusive_ptr.h>
 #include <c10/util/irange.h>
-#include <c10/util/llvmMathExtras.h>
 #include <c10/util/python_stub.h>
 #include <c10/util/qint32.h>
 #include <c10/util/qint8.h>
@@ -140,7 +139,6 @@
 #include <c10/util/quint8.h>
 #include <c10/util/safe_numerics.h>
 #include <c10/util/string_utils.h>
-#include <c10/util/string_view.h>
 #include <c10/util/typeid.h>
 
 #include <ATen/StorageUtils.h>

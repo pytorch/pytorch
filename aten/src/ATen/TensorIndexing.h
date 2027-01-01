@@ -927,7 +927,6 @@ inline void set_item(
     valuesSliced = std::move(valueTensor);
   }
   dispatch_index_put_(sliced, std::move(tensorIndices), valuesSliced);
-  return;
 }
 
 } // namespace at::indexing

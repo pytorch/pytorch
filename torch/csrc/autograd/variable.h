@@ -9,6 +9,7 @@
 #include <torch/csrc/autograd/function_hook.h>
 #include <torch/csrc/autograd/node.h>
 
+#include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/core/VariableHooksInterface.h>
 #include <c10/util/Exception.h>
@@ -349,6 +350,7 @@ struct TORCH_API AutogradMeta : public c10::AutogradMetaInterface {
         "requires_grad should be false if grad_fn is set");
   }
 
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~AutogradMeta() override {
     // If AutogradMeta is being destroyed, it means that there is no other
     // reference to its corresponding Tensor. It implies that no other thread
@@ -741,6 +743,11 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
   //      - forward_info_.has_value() == false
   bool shared_view_info_;
 
+  // Cache the strongest original view override so grad_fn rebuilds need not
+  // walk the view chain. Keep mutations out of this field: their overrides
+  // apply to the current rebuild, not to later ones.
+  std::optional<at::DeterministicAlgorithmsSetting> view_chain_override_;
+
   /// The two following fields are extra information that we track to ensure
   /// that any operation on this backward view is valid.
 
@@ -756,6 +763,16 @@ struct TORCH_API DifferentiableViewMeta : public AutogradMeta {
   bool requires_grad() const override {
     return requires_grad_ || grad_fn_ ||
         (has_bw_view() && get_backward_view().base_.requires_grad());
+  }
+
+  auto view_chain_override() const {
+    return view_chain_override_;
+  }
+
+  // Called only while constructing a view of another view.
+  void inherit_view_chain_override(const DifferentiableViewMeta& parent) {
+    view_chain_override_ = at::stricterDeterministicOverride(
+        parent.view_chain_override_, view_chain_override_);
   }
 
   bool shared_view_info() const {
@@ -847,7 +864,8 @@ inline Variable make_variable_differentiable_view(
     std::optional<ViewInfo> forward_info,
     bool shared_view_info,
     CreationMeta creation_meta,
-    bool allow_tensor_metadata_change = true) {
+    bool allow_tensor_metadata_change = true,
+    const DifferentiableViewMeta* parent_view_meta = nullptr) {
   if (data.defined()) {
     TORCH_CHECK(
         data.getIntrusivePtr()->autograd_meta() == nullptr,
@@ -862,12 +880,16 @@ inline Variable make_variable_differentiable_view(
         "If this doesn't seem applicable, please file a bug to PyTorch.");
     at::TensorImpl* data_impl = data.unsafeGetTensorImpl();
     data_impl->set_allow_tensor_metadata_change(allow_tensor_metadata_change);
-    data_impl->set_autograd_meta(std::make_unique<DifferentiableViewMeta>(
+    auto meta = std::make_unique<DifferentiableViewMeta>(
         data_impl,
         std::move(backward_info),
         std::move(forward_info),
         shared_view_info,
-        creation_meta));
+        creation_meta);
+    if (parent_view_meta && meta->has_bw_view()) {
+      meta->inherit_view_chain_override(*parent_view_meta);
+    }
+    data_impl->set_autograd_meta(std::move(meta));
     return data;
   }
   return Variable();
