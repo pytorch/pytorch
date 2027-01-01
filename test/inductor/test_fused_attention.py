@@ -1398,6 +1398,49 @@ class TestSDPAPatternRewriterTemplate(TestCase):
 
         self._check_common(dot_prod_attention, check_train=False)
 
+    def _test_sdpa_rewriter_15_variants(self):
+        for use_logical_not in (False, True):
+            for use_unsqueeze in (False, True):
+                for use_broadcast in (False, True):
+                    if not (use_logical_not or use_unsqueeze or use_broadcast):
+                        continue
+
+                    def dot_prod_attention(
+                        query: torch.Tensor,
+                        key: torch.Tensor,
+                        value: torch.Tensor,
+                        use_logical_not: bool = use_logical_not,
+                        use_unsqueeze: bool = use_unsqueeze,
+                        use_broadcast: bool = use_broadcast,
+                    ) -> torch.Tensor:
+                        """Input tensors assumed to have shape (batch_size, seq_len, n_head, embed_dim)"""
+                        q = query.transpose(1, 2)
+                        k = key.transpose(1, 2)
+                        v = value.transpose(1, 2)
+                        bs = q.size(0)
+                        k_len = k.size(-2)
+                        attn_mask = torch.ones(
+                            bs, k_len, dtype=torch.bool, device=query.device
+                        ).tril(diagonal=0)
+                        scores = torch.matmul(q, k.transpose(-2, -1)) / 3.0
+                        attn_mask = (
+                            torch.logical_not(attn_mask)
+                            if use_logical_not
+                            else (attn_mask == 0)
+                        )
+                        attn_mask = (
+                            attn_mask.unsqueeze(1).unsqueeze(1)
+                            if use_unsqueeze
+                            else attn_mask.view((bs, 1, 1, k_len))
+                        )
+                        if not use_broadcast:
+                            attn_mask = attn_mask.expand_as(scores)
+                        scores = scores.masked_fill(attn_mask, -float("inf"))
+                        weights = torch.nn.functional.softmax(scores, dim=-1)
+                        return torch.matmul(weights, v)
+
+                    self._check_common(dot_prod_attention, check_train=False)
+
     def _test_sdpa_rewriter_16(
         self,
         check_train=True,
@@ -1757,6 +1800,59 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             return torch.matmul(weights, v)
 
         self._check_common(dot_prod_attention, check_train=False, has_dropout=True)
+
+    def _test_sdpa_rewriter_20_variants(self):
+        for use_logical_not in (False, True):
+            for use_unsqueeze in (False, True):
+                for use_broadcast in (False, True):
+                    if not (use_logical_not or use_unsqueeze or use_broadcast):
+                        continue
+
+                    def dot_prod_attention(
+                        query: torch.Tensor,
+                        key: torch.Tensor,
+                        value: torch.Tensor,
+                        training,
+                        use_logical_not: bool = use_logical_not,
+                        use_unsqueeze: bool = use_unsqueeze,
+                        use_broadcast: bool = use_broadcast,
+                    ) -> torch.Tensor:
+                        """Input tensors assumed to have shape (batch_size, seq_len, n_head, embed_dim)"""
+                        q = query.transpose(1, 2)
+                        k = key.transpose(1, 2)
+                        v = value.transpose(1, 2)
+                        bs = q.size(0)
+                        k_len = k.size(-2)
+                        q = q / math.sqrt(q.size(-1))
+                        scores = torch.matmul(q, k.transpose(-2, -1))
+                        attn_mask = torch.ones(
+                            bs, k_len, dtype=torch.bool, device=query.device
+                        ).tril(diagonal=0)
+                        attn_mask = (
+                            torch.logical_not(attn_mask)
+                            if use_logical_not
+                            else (attn_mask == 0)
+                        )
+                        attn_mask = (
+                            attn_mask.unsqueeze(1).unsqueeze(1)
+                            if use_unsqueeze
+                            else attn_mask.view((bs, 1, 1, k_len))
+                        )
+                        if not use_broadcast:
+                            attn_mask = attn_mask.expand_as(scores)
+                        scores = scores.masked_fill(attn_mask, -float("inf"))
+                        weights = torch.nn.functional.softmax(scores, dim=-1)
+                        weights = torch.nn.functional.dropout(
+                            weights,
+                            p=0.4,
+                            training=training,
+                            inplace=False,
+                        )
+                        return torch.matmul(weights, v)
+
+                    self._check_common(
+                        dot_prod_attention, check_train=False, has_dropout=True
+                    )
 
     def _test_sdpa_rewriter_21(self):
         def dot_prod_attention(
@@ -2642,6 +2738,9 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
         test_sdpa_rewriter_15_gpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_15
         )
+        test_sdpa_rewriter_15_variants_gpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_15_variants
+        )
         if TEST_WITH_ROCM:
             test_sdpa_rewriter_16_gpu = functools.partialmethod(
                 TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_16
@@ -2666,6 +2765,9 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
         )
         test_sdpa_rewriter_20_gpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20
+        )
+        test_sdpa_rewriter_20_variants_gpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20_variants
         )
         test_sdpa_rewriter_21_gpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_21
@@ -2822,6 +2924,9 @@ if RUN_CPU:
         test_sdpa_rewriter_15_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_15
         )
+        test_sdpa_rewriter_15_variants_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_15_variants
+        )
         test_sdpa_rewriter_16_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_16
         )
@@ -2839,6 +2944,9 @@ if RUN_CPU:
         )
         test_sdpa_rewriter_20_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20
+        )
+        test_sdpa_rewriter_20_variants_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20_variants
         )
         test_sdpa_rewriter_21_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_21
