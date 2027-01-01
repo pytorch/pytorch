@@ -26,6 +26,7 @@ from torch._custom_class_base import CustomClassBase
 from torch._decomp.decompositions_for_rng import PhiloxStateTracker
 from torch._guards import detect_fake_mode
 from torch._prims_common import CUDARngStateHelper
+from torch._subclasses.functional_tensor import FunctionalTensorMode
 from torch.fx.experimental.proxy_tensor import (
     _proxy_tensor_disable_update_tensor_tracker,
     get_proxy_mode,
@@ -102,6 +103,22 @@ from .utils import (
 )
 
 
+def _mutated_inputs_to_return(
+    args: list[FxValue] | tuple[FxValue, ...],
+    args_descs: list[AOTInput],
+    meta: ViewAndMutationMeta,
+) -> tuple[tuple[FxValue, ...], tuple[AOTOutput, ...]]:
+    mutated_input_pairs = [
+        (x, InputMutationAOTOutput(src))
+        for (i, (x, src)) in enumerate(zip(args, args_descs))
+        if i in meta.mutated_inp_runtime_indices
+    ]
+    if not mutated_input_pairs:
+        return (), ()
+    mutated_inputs_to_return, mutated_inputs_to_return_descs = zip(*mutated_input_pairs)
+    return mutated_inputs_to_return, mutated_inputs_to_return_descs
+
+
 # This function returns a new function that returns mutated inputs as outputs.
 # if keep_data_input_mutations is set, then we assume that data-only mutations
 # will be left in the graph, and we only return metadata-mutated inputs as outputs.
@@ -121,17 +138,9 @@ def fn_input_mutations_to_outputs(
         # The compiled fw will return mutated input tensors, *including* metadata-only mutation.
         # However, if keep_data_input_mutations is set, the compiled fw only needs to return metadata-mutated inputs.
         # (because data-only input mutations are handled directly in the compiled graph)
-        mutated_input_pairs = [
-            (x, InputMutationAOTOutput(src))
-            for (i, (x, src)) in enumerate(zip(args, args_descs))
-            if i in meta.mutated_inp_runtime_indices
-        ]
-        if mutated_input_pairs:
-            mutated_inputs_to_return, mutated_inputs_to_return_descs = zip(
-                *mutated_input_pairs
-            )
-        else:
-            mutated_inputs_to_return, mutated_inputs_to_return_descs = (), ()
+        mutated_inputs_to_return, mutated_inputs_to_return_descs = (
+            _mutated_inputs_to_return(args, args_descs, meta)
+        )
         return (
             (*mutated_inputs_to_return, *outs),
             (*mutated_inputs_to_return_descs, *outs_descs),
@@ -148,6 +157,63 @@ def disable_autocast() -> Generator[None, None, None]:
             if hasattr(torch, device_type):
                 stack.enter_context(torch.amp.autocast(device_type, enabled=False))
         yield
+
+
+def _intermediate_bases_to_return(
+    outs: list[FxValue],
+    outs_descs: list[AOTOutput],
+    meta: ViewAndMutationMeta,
+) -> tuple[list[Tensor | None], list[IntermediateBaseAOTOutput]]:
+    intermediate_bases = []
+    intermediate_bases_descs = []
+    for o, info, o_desc in zip(outs, meta.output_info, outs_descs):
+        if info.output_type == OutputType.alias_of_intermediate_save_as_output:
+            if not isinstance(o, torch.Tensor):
+                raise AssertionError(
+                    f"Expected tensor for intermediate base, got {type(o)}"
+                )
+            intermediate_bases.append(o._base)
+            intermediate_bases_descs.append(IntermediateBaseAOTOutput(o_desc))
+
+    if meta.num_intermediate_bases != len(intermediate_bases):
+        raise AssertionError(
+            f"num_intermediate_bases ({meta.num_intermediate_bases}) != len(intermediate_bases) ({len(intermediate_bases)})"
+        )
+    return intermediate_bases, intermediate_bases_descs
+
+
+def _out_grad_mask(
+    mutated_inputs_to_return: tuple[FxValue, ...],
+    outs: list[FxValue],
+    intermediate_bases: list[Tensor | None],
+    meta: ViewAndMutationMeta,
+) -> list[bool]:
+    mutated_inputs_grad_mask = [
+        meta.input_info[meta.mutated_inp_runtime_indices[i]].mutates_data
+        and meta.input_info[meta.mutated_inp_runtime_indices[i]].requires_grad
+        for (i, x) in enumerate(mutated_inputs_to_return)
+    ]
+
+    # Pass any (non-aliased) outputs in as tangents, since they'll be returned as outputs in the fw
+    # For outputs that are aliases of intermediates, we will have returned the output's _base as an output in the graph instead,
+    # which we *should* send to grad()
+    output_grad_mask = [
+        meta.output_info[i].output_type
+        in [
+            OutputType.non_alias,
+            OutputType.unsafe_view_alias,
+            OutputType.custom_function_view,
+        ]
+        # Also, only tensor outputs should participate in the backward
+        # (in particular, Symint outputs in the forward graph shouldn't get tangents)
+        and issubclass(meta.output_info[i].raw_type, Tensor)
+        and meta.output_info[i].requires_grad_for_backward
+        for (i, x) in enumerate(outs)
+    ]
+
+    intermediate_base_grad_mask = [True for _ in range(len(intermediate_bases))]
+
+    return mutated_inputs_grad_mask + output_grad_mask + intermediate_base_grad_mask
 
 
 # This function takes in a fn with external aliasing and mutation,
@@ -187,33 +253,12 @@ def fn_prepped_for_autograd(
                 f"output_info length ({len(meta.output_info)}) != outs length ({len(outs)})"
             )
 
-        mutated_input_pairs = [
-            (x, InputMutationAOTOutput(src))
-            for (i, (x, src)) in enumerate(zip(args_maybe_cloned, args_descs))
-            if i in meta.mutated_inp_runtime_indices
-        ]
-        if mutated_input_pairs:
-            mutated_inputs_to_return, mutated_inputs_to_return_descs = zip(
-                *mutated_input_pairs
-            )
-        else:
-            mutated_inputs_to_return, mutated_inputs_to_return_descs = (), ()
-
-        intermediate_bases = []
-        intermediate_bases_descs = []
-        for o, info, o_desc in zip(outs, meta.output_info, outs_descs):
-            if info.output_type == OutputType.alias_of_intermediate_save_as_output:
-                if not isinstance(o, torch.Tensor):
-                    raise AssertionError(
-                        f"Expected tensor for intermediate base, got {type(o)}"
-                    )
-                intermediate_bases.append(o._base)
-                intermediate_bases_descs.append(IntermediateBaseAOTOutput(o_desc))
-
-        if meta.num_intermediate_bases != len(intermediate_bases):
-            raise AssertionError(
-                f"num_intermediate_bases ({meta.num_intermediate_bases}) != len(intermediate_bases) ({len(intermediate_bases)})"
-            )
+        mutated_inputs_to_return, mutated_inputs_to_return_descs = (
+            _mutated_inputs_to_return(args_maybe_cloned, args_descs, meta)
+        )
+        intermediate_bases, intermediate_bases_descs = _intermediate_bases_to_return(
+            outs, outs_descs, meta
+        )
 
         # the compiled forward should return (mutated_inputs, user_outs, intermediate_bases)
         fw_outs_to_return = *mutated_inputs_to_return, *outs, *intermediate_bases
@@ -224,33 +269,8 @@ def fn_prepped_for_autograd(
         )
 
         # Also return a boolean mask specifying which outputs to this function will be used as tangents
-        mutated_inputs_grad_mask = [
-            meta.input_info[meta.mutated_inp_runtime_indices[i]].mutates_data
-            and meta.input_info[meta.mutated_inp_runtime_indices[i]].requires_grad
-            for (i, x) in enumerate(mutated_inputs_to_return)
-        ]
-
-        # Pass any (non-aliased) outputs in as tangents, since they'll be returned as outputs in the fw
-        # For outputs that are aliases of intermediates, we will have returned the output's _base as an output in the graph instead,
-        # which we *should* send to grad()
-        output_grad_mask = [
-            meta.output_info[i].output_type
-            in [
-                OutputType.non_alias,
-                OutputType.unsafe_view_alias,
-                OutputType.custom_function_view,
-            ]
-            # Also, only tensor outputs should participate in the backward
-            # (in particular, Symint outputs in the forward graph shouldn't get tangents)
-            and issubclass(meta.output_info[i].raw_type, Tensor)
-            and meta.output_info[i].requires_grad_for_backward
-            for (i, x) in enumerate(outs)
-        ]
-
-        intermediate_base_grad_mask = [True for _ in range(len(intermediate_bases))]
-
-        out_grad_mask = (
-            mutated_inputs_grad_mask + output_grad_mask + intermediate_base_grad_mask
+        out_grad_mask = _out_grad_mask(
+            mutated_inputs_to_return, outs, intermediate_bases, meta
         )
         if len(out_grad_mask) != len(fw_outs_to_return):
             raise AssertionError(
@@ -1187,6 +1207,78 @@ def create_functionalized_fn(
     return helper, args, args_descs
 
 
+def _split_input_tokens(
+    args: Any, num_tokens: int, trace_joint: bool
+) -> tuple[Any, Any]:
+    # See Note [Side-Effectful Tokens in AOTAutograd]
+    if trace_joint:
+        if not (isinstance(args, tuple) and isinstance(args[0], (list, tuple))):
+            raise AssertionError(
+                f"expected args to be tuple with first element as list/tuple, got {type(args)}"
+            )
+        tokens = args[0][:num_tokens]
+        if not all(token.numel() == 0 for token in tokens):
+            raise AssertionError("all tokens must have numel() == 0")
+        args = (args[0][num_tokens:], *args[1:])
+    else:
+        tokens = args[:num_tokens]
+        if not all(token.numel() == 0 for token in tokens):
+            raise AssertionError("all tokens must have numel() == 0")
+        args = args[num_tokens:]
+    return tokens, args
+
+
+def _add_output_tokens(
+    outs: Any,
+    outs_descs: Any,
+    functional_tensor_mode: FunctionalTensorMode,
+    *,
+    meta: ViewAndMutationMeta,
+    trace_joint: bool,
+    num_tokens: int,
+) -> Any:
+    # Return both the tokens and the outputs
+    # See Note [Side-Effectful Tokens in AOTAutograd]
+    if trace_joint:
+        if len(outs) != 2:
+            raise AssertionError(
+                f"expected len(outs) == 2 for joint trace, got {len(outs)}"
+            )
+        if len(functional_tensor_mode._tokens_forward_output) != num_tokens:
+            raise AssertionError(
+                f"expected {num_tokens} forward output tokens, got {len(functional_tensor_mode._tokens_forward_output)}"
+            )
+        fwd_out_tokens = functional_tensor_mode._tokens_forward_output.values()
+
+        bwd_out_tokens = functional_tensor_mode._tokens.values()
+
+        f_fwd_out_tokens = [from_fun(t) for t in fwd_out_tokens]
+        f_bwd_out_tokens = [from_fun(t) for t in bwd_out_tokens]
+        f_fwd_out_tokens_descs = [
+            ForwardTokenAOTOutput(i) for i in range(len(fwd_out_tokens))
+        ]
+        f_bwd_out_tokens_descs = [
+            BackwardTokenAOTOutput(i) for i in range(len(bwd_out_tokens))
+        ]
+
+        meta.num_backward_tokens = len(bwd_out_tokens)
+        return (
+            ((*f_fwd_out_tokens, *outs[0]), (*outs[1], *f_bwd_out_tokens)),
+            (
+                (*f_fwd_out_tokens_descs, *outs_descs[0]),
+                (*outs_descs[1], *f_bwd_out_tokens_descs),
+            ),
+        )
+
+    out_tokens = [from_fun(t) for t in functional_tensor_mode._tokens.values()]
+    # TODO: can probably do a little more resolution here
+    out_tokens_descs = [
+        ForwardTokenAOTOutput(i)
+        for i in range(len(functional_tensor_mode._tokens.values()))
+    ]
+    return ((*out_tokens, *outs), (*out_tokens_descs, *outs_descs))
+
+
 def handle_effect_tokens_fn(
     fn: Callable[..., Any],
     args: Any,
@@ -1206,21 +1298,7 @@ def handle_effect_tokens_fn(
         )
 
         with disable_above:
-            # See Note [Side-Effectful Tokens in AOTAutograd]
-            if trace_joint:
-                if not (isinstance(args, tuple) and isinstance(args[0], (list, tuple))):
-                    raise AssertionError(
-                        f"expected args to be tuple with first element as list/tuple, got {type(args)}"
-                    )
-                tokens = args[0][:num_tokens]
-                if not all(token.numel() == 0 for token in tokens):
-                    raise AssertionError("all tokens must have numel() == 0")
-                args = (args[0][num_tokens:], *args[1:])
-            else:
-                tokens = args[:num_tokens]
-                if not all(token.numel() == 0 for token in tokens):
-                    raise AssertionError("all tokens must have numel() == 0")
-                args = args[num_tokens:]
+            tokens, args = _split_input_tokens(args, num_tokens, trace_joint)
 
             # Populate the current FunctionalTensorMode with the tokens per
             # operator. See Note [FunctionalTensorMode is Stateful]
@@ -1236,46 +1314,14 @@ def handle_effect_tokens_fn(
             # Run the joint
             outs, outs_descs = call_and_expect_output_descs(fn, args)
 
-        # Return both the tokens and the outputs
-        # See Note [Side-Effectful Tokens in AOTAutograd]
-        if trace_joint:
-            if len(outs) != 2:
-                raise AssertionError(
-                    f"expected len(outs) == 2 for joint trace, got {len(outs)}"
-                )
-            if len(functional_tensor_mode._tokens_forward_output) != num_tokens:
-                raise AssertionError(
-                    f"expected {num_tokens} forward output tokens, got {len(functional_tensor_mode._tokens_forward_output)}"
-                )
-            fwd_out_tokens = functional_tensor_mode._tokens_forward_output.values()
-
-            bwd_out_tokens = functional_tensor_mode._tokens.values()
-
-            f_fwd_out_tokens = [from_fun(t) for t in fwd_out_tokens]
-            f_bwd_out_tokens = [from_fun(t) for t in bwd_out_tokens]
-            f_fwd_out_tokens_descs = [
-                ForwardTokenAOTOutput(i) for i in range(len(fwd_out_tokens))
-            ]
-            f_bwd_out_tokens_descs = [
-                BackwardTokenAOTOutput(i) for i in range(len(bwd_out_tokens))
-            ]
-
-            meta.num_backward_tokens = len(bwd_out_tokens)
-            return (
-                ((*f_fwd_out_tokens, *outs[0]), (*outs[1], *f_bwd_out_tokens)),
-                (
-                    (*f_fwd_out_tokens_descs, *outs_descs[0]),
-                    (*outs_descs[1], *f_bwd_out_tokens_descs),
-                ),
-            )
-
-        out_tokens = [from_fun(t) for t in functional_tensor_mode._tokens.values()]
-        # TODO: can probably do a little more resolution here
-        out_tokens_descs = [
-            ForwardTokenAOTOutput(i)
-            for i in range(len(functional_tensor_mode._tokens.values()))
-        ]
-        return ((*out_tokens, *outs), (*out_tokens_descs, *outs_descs))
+        return _add_output_tokens(
+            outs,
+            outs_descs,
+            functional_tensor_mode,
+            meta=meta,
+            trace_joint=trace_joint,
+            num_tokens=num_tokens,
+        )
 
     # Additionally pass in tokens as inputs
     # See Note [Side-Effectful Tokens in AOTAutograd]
