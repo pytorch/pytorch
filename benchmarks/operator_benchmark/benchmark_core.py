@@ -237,6 +237,16 @@ class BenchmarkRunner:
             if self.args.operators:
                 print(f"# {self.args.operators}")
 
+    def _use_cuda_events(self, test_case):
+        return self.args.cuda_events and "cuda" in test_case.test_config.test_name
+
+    def _result_name(self, test_case, *, for_csv=False):
+        name = test_case.test_config.test_name
+        if for_csv and test_case.test_config.run_backward:
+            name += "_BACKWARD"
+        # Baseline comparisons key on the result name, not --benchmark-name.
+        return f"{name}_CUDA_EVENTS" if self._use_cuda_events(test_case) else name
+
     def _print_perf_result(self, results, test_case):
         if self.args.report_aibench:
             # Output for AIBench
@@ -257,6 +267,8 @@ class BenchmarkRunner:
                 )
         else:
             print(f"# Mode: {'Compile' if self.use_compile else 'Eager'}")
+            if self._use_cuda_events(test_case):
+                print("# Timer: CUDA events")
             print(
                 f"# Name: {test_case.test_config.test_name}\n# Input: {test_case.test_config.input_config}"
             )
@@ -288,7 +300,7 @@ class BenchmarkRunner:
             return {}
 
         out = {
-            "test_name": test_case.test_config.test_name,
+            "test_name": self._result_name(test_case),
             "input_config": test_case.test_config.input_config,
             "runtime": "Compile" if self.use_compile else "Eager",
             "run": "Backward" if test_case.test_config.run_backward else "Forward",
@@ -354,14 +366,42 @@ class BenchmarkRunner:
             or has_explicit_iteration_count
         ) and curr_test_total_time > self.args.min_time_per_test
 
-    def _launch_forward(self, test_case, iters, print_per_iter):
-        """Use Python's timeit module to measure execution time (unit: second)."""
+    def _get_launch_func(self, test_case):
+        if test_case.test_config.run_backward:
+            launch = self._launch_backward
+        else:
+            launch = self._launch_forward
+        if not self._use_cuda_events(test_case):
+            return launch
+
+        # First record initializes each event, so reuse the warmup pair.
+        events = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
+        return functools.partial(launch, events=events)
+
+    @staticmethod
+    def _launch_with_cuda_events(func, iters, events):
+        """Return elapsed stream time in seconds for the entire loop."""
+        start_event, end_event = events
+        torch.cuda.synchronize()
+        start_event.record()
+        func(iters, print_per_iter=False, gpu_sync=False)
+        end_event.record()
+        end_event.synchronize()
+        return start_event.elapsed_time(end_event) / 1e3
+
+    def _launch_forward(self, test_case, iters, print_per_iter, events=None):
+        """Return total forward time in seconds."""
         test_name = test_case.test_config.test_name
         gpu_sync = ("cuda" in test_name) or ("xpu" in test_name)
         func = test_case.run_forward
         if self.use_compile:
             func = test_case.run_compile_forward
 
+        if events is not None:
+            return self._launch_with_cuda_events(func, iters, events)
         if not gpu_sync:
             forward_time = timeit.timeit(
                 functools.partial(func, iters, print_per_iter, gpu_sync), number=1
@@ -379,15 +419,17 @@ class BenchmarkRunner:
         result = timer.adaptive_autorange(min_run_time=0.0001)
         return result.median * iters
 
-    def _launch_backward(self, test_case, iters, print_per_iter=False):
+    def _launch_backward(self, test_case, iters, print_per_iter=False, events=None):
         """This function runs forward path of an op to get an output. Then the backward path is executed
         and the execution time is reported
         """
         test_name = test_case.test_config.test_name
-        gpu_sync = ("cuda" in test_name) or ("xpu" in test_name)
+        gpu_sync = events is None and ("cuda" in test_name or "xpu" in test_name)
         test_case.run_forward(num_runs=1, print_per_iter=False, gpu_sync=gpu_sync)
         test_case._output_mean()
 
+        if events is not None:
+            return self._launch_with_cuda_events(test_case.run_backward, iters, events)
         timer = Timer(
             stmt="test_case.run_backward(iters, print_per_iter, gpu_sync)",
             globals={
@@ -423,7 +465,7 @@ class BenchmarkRunner:
                 if hasattr(device_module, "reset_peak_memory_stats"):
                     device_module.reset_peak_memory_stats(device)
             run_time_sec = launch_test(test_case, iters, print_per_iter)
-            if device_module is not None:
+            if device_module is not None and not self._use_cuda_events(test_case):
                 device_module.synchronize()
             # Memory measurement process
             if device_module is not None:
@@ -444,7 +486,7 @@ class BenchmarkRunner:
             if self.args.report_aibench:
                 mode = "Compile" if self.use_compile else "Eager"
                 test_name = "_".join(
-                    [test_case.framework, test_case.test_config.test_name, mode]
+                    [test_case.framework, self._result_name(test_case), mode]
                 )
                 print(
                     "PyTorchObserver "
@@ -702,7 +744,6 @@ class BenchmarkRunner:
         for test_metainfo in BENCHMARK_TESTER:
             for test in _build_test(*test_metainfo):
                 full_test_id, test_case = test
-                op_test_config = test_case.test_config
 
                 if self._print_test_case_info(test_case):
                     continue
@@ -721,12 +762,8 @@ class BenchmarkRunner:
                     f"# Benchmarking {test_case.framework}: {test_case.op_bench.module_name()}"
                 )
 
-                if op_test_config.run_backward:
-                    launch_func = self._launch_backward
-                else:
-                    launch_func = self._launch_forward
-
                 # Warmup
+                launch_func = self._get_launch_func(test_case)
                 launch_func(
                     test_case, self.args.warmup_iterations, print_per_iter=False
                 )
@@ -760,11 +797,7 @@ class BenchmarkRunner:
                     [
                         test_case.framework,
                         test_case.op_bench.module_name(),
-                        (
-                            test_case.test_config.test_name + "_BACKWARD"
-                            if test_case.test_config.run_backward is True
-                            else test_case.test_config.test_name
-                        ),
+                        self._result_name(test_case, for_csv=True),
                         test_case.test_config.tag,
                         test_case.test_config.run_backward,
                         result_dict["reported_run_time_us"][0],
