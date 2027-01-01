@@ -1102,6 +1102,96 @@ instantiate_device_type_tests(
 )
 
 
+@instantiate_parametrized_tests
+class TestAfterAotDeviceDecoupling(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_infer_repro_device_type_defaults_to_cpu(self):
+        self.assertEqual(after_aot._infer_repro_device_type([]), "cpu")
+        self.assertEqual(after_aot._infer_repro_device_type([torch.zeros(2)]), "cpu")
+        self.assertEqual(
+            after_aot._infer_repro_device_type([None, torch.zeros(2)]), "cpu"
+        )
+
+    def test_oot_backend_imports(self):
+        with patch.object(
+            torch._C,
+            "_get_privateuse1_backend_name",
+            return_value="npu",
+            create=True,
+        ):
+            self.assertIn("import torch_npu", after_aot._oot_backend_imports("npu"))
+            # built-in devices need no extra import
+            self.assertEqual(after_aot._oot_backend_imports("cpu"), "")
+            self.assertEqual(after_aot._oot_backend_imports("cuda"), "")
+            self.assertEqual(after_aot._oot_backend_imports("xpu"), "")
+        # no PrivateUse1 name registered -> no import lines
+        with patch.object(
+            torch._C,
+            "_get_privateuse1_backend_name",
+            side_effect=RuntimeError("unset"),
+            create=True,
+        ):
+            self.assertEqual(after_aot._oot_backend_imports("npu"), "")
+
+    def test_repro_string_injects_oot_import(self):
+        gm = torch.fx.symbolic_trace(torch.nn.ReLU())
+        args = [torch.zeros(2)]
+        # cpu args, no patches: no out-of-tree import is injected
+        repro = after_aot.generate_compiler_repro_string(gm, args)
+        self.assertNotIn("import torch_npu", repro)
+        with patch.object(after_aot, "_infer_repro_device_type", return_value="npu"):
+            with patch.object(
+                torch._C,
+                "_get_privateuse1_backend_name",
+                return_value="npu",
+                create=True,
+            ):
+                repro = after_aot.generate_compiler_repro_string(gm, args)
+        self.assertIn("try:", repro)
+        self.assertIn("import torch_npu", repro)
+        self.assertIn("except ImportError:", repro)
+
+    def test_minifier_env_variables_cuda_default_unchanged(self):
+        # historical behavior kept verbatim for cpu / cuda / unmapped types
+        with patch.object(torch.cuda, "device_count", return_value=3):
+            self.assertEqual(
+                after_aot._minifier_env_variables([torch.zeros(2)]),
+                {"CUDA_VISIBLE_DEVICES": "1"},
+            )
+        with patch.object(torch.cuda, "device_count", return_value=1):
+            self.assertEqual(
+                after_aot._minifier_env_variables([]),
+                {"CUDA_VISIBLE_DEVICES": "0"},
+            )
+
+    @parametrize(
+        "npu_mod,expected",
+        (
+            (SimpleNamespace(device_count=lambda: 8), "1"),
+            (SimpleNamespace(device_count=lambda: 1), "0"),
+            (None, "0"),
+        ),
+    )
+    def test_minifier_env_variables_npu_mapping(self, npu_mod, expected):
+        with patch.object(after_aot, "_infer_repro_device_type", return_value="npu"):
+            with patch.object(torch, "npu", npu_mod, create=True):
+                self.assertEqual(
+                    after_aot._minifier_env_variables([]),
+                    {"ASCEND_RT_VISIBLE_DEVICES": expected},
+                )
+
+    def test_minifier_env_variables_unmapped_falls_back(self):
+        # device types outside the mapping table (e.g. hpu) keep the
+        # historical CUDA_VISIBLE_DEVICES behavior verbatim, never raise
+        with patch.object(after_aot, "_infer_repro_device_type", return_value="hpu"):
+            with patch.object(torch.cuda, "device_count", return_value=1):
+                self.assertEqual(
+                    after_aot._minifier_env_variables([]),
+                    {"CUDA_VISIBLE_DEVICES": "0"},
+                )
+
+
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
 
