@@ -6662,6 +6662,99 @@ class TestControlFlowTracedDevice(TestCase):
                     torch.autograd.grad(expected.sum(), (x, weight)),
                 )
 
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @parametrize("backend", [None, "aot_eager", "inductor"])
+    def test_while_loop_in_vmap_autograd(self, device, backend):
+        def run_elem(loop_op, xi, w):
+            return loop_op(
+                lambda i, y: y.sum() < 5.0,
+                lambda i, y: (i + 1, y * w + 0.5),
+                (torch.zeros((), dtype=torch.int64, device=xi.device), xi),
+            )
+
+        def fn(x, weight):
+            return torch.vmap(lambda xi: run_elem(while_loop, xi, weight))(x)
+
+        run = (
+            fn
+            if backend is None
+            else torch.compile(fn, backend=backend, fullgraph=True)
+        )
+
+        x = torch.tensor(
+            [[0.0, 0.0], [1.0, 1.0], [4.0, 4.0]], device=device, requires_grad=True
+        )
+        weight = torch.tensor(1.5, device=device, requires_grad=True)
+        iters, out = run(x, weight)
+        gx, gw = torch.autograd.grad(out.sum(), (x, weight))
+
+        x_ref = x.detach().clone().requires_grad_(True)
+        w_ref = weight.detach().clone().requires_grad_(True)
+        refs = [run_elem(_fake_while_loop, x_ref[k], w_ref) for k in range(3)]
+        iters_ref, out_ref = (
+            torch.stack([r[0] for r in refs]),
+            torch.stack([r[1] for r in refs]),
+        )
+        gx_ref, gw_ref = torch.autograd.grad(out_ref.sum(), (x_ref, w_ref))
+
+        self.assertEqual(iters, iters_ref)
+        self.assertEqual(out, out_ref)
+        self.assertEqual(gx, gx_ref)
+        self.assertEqual(gw, gw_ref)
+
+        # Singularity on stopped lane (y.sqrt() when lane 0 freezes at y < 0):
+        # double-where input masking must keep gx and shared-weight gw finite and exact.
+        def run_sqrt(loop_op, xi, w):
+            return loop_op(lambda y: y > 0.0, lambda y: (w * y.sqrt() - 0.6,), (xi,))[0]
+
+        def fn_sqrt(x, w):
+            return torch.vmap(lambda xi: run_sqrt(while_loop, xi, w))(x)
+
+        run_s = (
+            fn_sqrt
+            if backend is None
+            else torch.compile(fn_sqrt, backend=backend, fullgraph=True)
+        )
+        xs = torch.tensor([1.0, 4.0], device=device, requires_grad=True)
+        ws = torch.tensor(1.0, device=device, requires_grad=True)
+        outs = run_s(xs, ws)
+        gxs, gws = torch.autograd.grad(outs.sum(), (xs, ws))
+
+        xs_ref = xs.detach().clone().requires_grad_(True)
+        ws_ref = ws.detach().clone().requires_grad_(True)
+        outs_ref = torch.stack(
+            [run_sqrt(_fake_while_loop, xs_ref[k], ws_ref) for k in range(2)]
+        )
+        gxs_ref, gws_ref = torch.autograd.grad(outs_ref.sum(), (xs_ref, ws_ref))
+
+        self.assertTrue(torch.isfinite(gxs).all() and torch.isfinite(gws).all())
+        self.assertEqual(outs, outs_ref)
+        self.assertEqual(gxs, gxs_ref)
+        self.assertEqual(gws, gws_ref)
+
+    @parametrize("backend", [None, "aot_eager"])
+    def test_while_loop_in_vmap_cross_device_carry(self, device, backend):
+        x = torch.tensor([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]], device=device)
+        limits = torch.tensor([0, 2, 4], dtype=torch.int64, device="cpu")
+
+        def fn(x, limits):
+            return torch.vmap(
+                lambda xi, lim: while_loop(
+                    lambda i, y: i < lim,
+                    lambda i, y: (i + 1, y + 1.0),
+                    (torch.zeros((), dtype=torch.int64, device="cpu"), xi),
+                )
+            )(x, limits)
+
+        run = (
+            fn
+            if backend is None
+            else torch.compile(fn, backend=backend, fullgraph=True)
+        )
+        iters, out = run(x, limits)
+        self.assertEqual(iters, limits)
+        self.assertEqual(out, x + limits.to(device=device, dtype=x.dtype).unsqueeze(-1))
+
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
     def test_cond_input_mutation(self, device):
         predicate_true = torch.tensor(True, device=device)
