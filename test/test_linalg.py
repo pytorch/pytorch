@@ -6381,6 +6381,30 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     def test_lobpcg_ortho(self, device, dtype):
         self._test_lobpcg_method(device, dtype, 'ortho')
 
+    @skipCPUIfNoLapack
+    @dtypes(torch.double)
+    def test_lobpcg_svqb_drop_keeps_column_scaling(self, device, dtype):
+        # With drop=True, SVQB scales the input columns by d**-0.5 and then
+        # drops eigen-directions. The scales belong to the input columns, so
+        # dropping directions must not trim them.
+        from types import SimpleNamespace
+        from torch._lobpcg import LOBPCG
+
+        worker = SimpleNamespace(B=None)
+        e = torch.eye(6, dtype=dtype, device=device)
+
+        # One repeated direction among five independent ones.
+        U = torch.stack([e[0], 2 * e[0], e[1], 3 * e[2], e[3], e[4]], dim=1)
+        Q = LOBPCG._get_svqb(worker, U, True, 1e-8)
+        self.assertEqual(Q.shape, (6, 5))
+        self.assertEqual(Q.mT @ Q, torch.eye(5, dtype=dtype, device=device))
+
+        # Only one direction left after dropping.
+        U = torch.stack([e[0], 3 * e[0]], dim=1)
+        Q = LOBPCG._get_svqb(worker, U, True, 1e-8)
+        self.assertEqual(Q.shape, (6, 1))
+        self.assertEqual(torch.linalg.vector_norm(Q), 1.0)
+
     def _test_lobpcg_method(self, device, dtype, method):
         from torch.testing._internal.common_utils import random_symmetric_pd_matrix, random_sparse_pd_matrix
         from torch._linalg_utils import matmul, qform

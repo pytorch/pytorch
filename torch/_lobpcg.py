@@ -1061,7 +1061,6 @@ class LOBPCG:
                 raise AssertionError(f"expected keep to have length 1, got {keep}")
             E = E[keep[0]]
             Z = Z[:, keep[0]]
-            d_col = d_col[keep[0]]
         else:
             E[(torch.where(E < t))[0]] = t
 
