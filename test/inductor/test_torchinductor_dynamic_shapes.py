@@ -49,6 +49,7 @@ from torch.testing._internal.common_utils import (
     serialTest,
     skipIfRocm,
     skipIfRocmArch,
+    subtest,
     TEST_CUDA_MEM_LEAK_CHECK,
     TEST_WITH_ASAN,
 )
@@ -3838,6 +3839,34 @@ else:
             return t.item() == 10
 
         self._check_comparison_sym_scalar(device, sym, dtype)
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @parametrize(
+        "sym",
+        [
+            subtest(lambda n: n / 3, name="symfloat"),
+            subtest(lambda n: n * 1000 + 1, name="symint"),
+        ],
+    )
+    def test_comparison_sym_scalar_rounds_to_tensor_dtype(self, device, sym, dtype):
+        def make_inputs(n):
+            return (torch.full((n, 3), sym(n), device=device, dtype=dtype),)
+
+        def operands(x):
+            return [(x, sym(x.shape[0]))]
+
+        self._check_comparison_ops("Scalar", operands, make_inputs)
+
+    @config.patch(fx_graph_cache=False)
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_remainder_sym_scalar_rounds_to_tensor_dtype(self, device, dtype):
+        def fn(x):
+            return torch.remainder(x, x.shape[0] / 3)
+
+        x = torch.full((4, 3), 4 / 3, device=device, dtype=dtype)
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        self.assertEqual(cfn(x), fn(x))
 
     def _check_comparison_tensor_tensor(self, device, dtypes, operands):
         def make_inputs(n):
