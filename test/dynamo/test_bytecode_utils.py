@@ -655,6 +655,13 @@ def fn():
         self.assertEqual(tab[0].end, 4)
         self.assertEqual(tab[0].target, 6)
 
+    def test_remove_dead_code_many_branches(self):
+        branches = [f"    if n == {i}:\n        x = x + {i}" for i in range(3000)]
+        namespace = {}
+        exec("\n".join(["def fn(x, n):", *branches, "    return x"]), namespace)
+        insts = bytecode_transformation.cleaned_instructions(namespace["fn"].__code__)
+        self.assertEqual(bytecode_analysis.remove_dead_code(insts), insts)
+
     def test_livevars_analysis_walks_instructions_once(self):
         class CountingList(list):
             reads = 0
