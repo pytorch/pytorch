@@ -943,13 +943,15 @@ class MetalKernel(SIMDKernel):
             # where it is correct and fp32 partials make the kernel up to 4x slower.
             # See https://github.com/pytorch/pytorch/pull/199132
             acc_dtype = torch.float32 if src_dtype == torch.bfloat16 else src_dtype
+            idx_dtype = self.get_index_dtype_and_disable_body_reuse()
             data_acc_buf = self._new_idxvar(acc_dtype, shmem_buf_size)
-            idx_acc_buf = self._new_idxvar(dtype, shmem_buf_size)
+            idx_acc_buf = self._new_idxvar(idx_dtype, shmem_buf_size)
             src_metal_type = DTYPE_TO_METAL[src_dtype]
             cast_value = f"static_cast<{src_metal_type}>({value})"
+            idx: str | CSEVariable
             if not self.multistage_reduction_entry:
                 val = cast_value  # type: ignore[assignment]
-                idx_val = f"static_cast<{DTYPE_TO_METAL[dtype]}>({logical_idx or reduction_idx})"
+                idx = f"static_cast<{self.index_dtype}>({logical_idx or reduction_idx})"
             else:
                 op_struct = "MaxOp" if reduction_type == "argmax" else "MinOp"
                 op = f"::c10::metal::{op_struct}"
@@ -957,27 +959,27 @@ class MetalKernel(SIMDKernel):
                 val = self._new_idxvar(
                     src_dtype, default_value=limit_val, is_threadgroup=False
                 )
-                idx_val = self._new_idxvar(dtype, default_value=0, is_threadgroup=False)  # type: ignore[assignment]
+                idx = self._new_idxvar(idx_dtype, default_value=0, is_threadgroup=False)
                 if logical_idx is not None:
                     # A thread can visit logical indices out of order.
-                    pos = f"static_cast<{DTYPE_TO_METAL[dtype]}>({logical_idx})"
-                    replace = f"c10::metal::arg_replace<{op}>({cast_value}, {pos}, {val}, {idx_val})"
+                    pos = f"static_cast<{self.index_dtype}>({logical_idx})"
+                    replace = f"c10::metal::arg_replace<{op}>({cast_value}, {pos}, {val}, {idx})"
                 else:
                     pos = f"{self.multistage_reduction_entry[0].root.prefix}_linear_idx"
                     replace = f"{op}<{src_metal_type}>::replace({cast_value}, {val})"
                 self.compute.splice(f"""
                 if ({replace}) {{
                     {val} = {cast_value};
-                    {idx_val} = {pos};
+                    {idx} = {pos};
                 }}
                 """)
+            if self.max_threadgroup_size > 1:
+                idx = (
+                    f"c10::metal::threadgroup_{reduction_type}({data_acc_buf}, {idx_acc_buf}, "
+                    f"static_cast<{DTYPE_TO_METAL[acc_dtype]}>({val}), {idx}, {reduction_idx}, {acc_buf_size_str})"
+                )
             return self.cse.generate(
-                self.stores,
-                f"c10::metal::threadgroup_{reduction_type}({data_acc_buf}, {idx_acc_buf}, "
-                f"static_cast<{DTYPE_TO_METAL[acc_dtype]}>({val}), {idx_val}, {reduction_idx}, {acc_buf_size_str})"
-                if self.max_threadgroup_size > 1
-                else str(idx_val),
-                dtype=dtype,
+                self.stores, f"static_cast<{DTYPE_TO_METAL[dtype]}>({idx})", dtype=dtype
             )
         if reduction_type == "welford_reduce":
             if not self.multistage_reduction_entry:
