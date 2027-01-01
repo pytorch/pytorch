@@ -21,8 +21,8 @@ namespace torch {
 // to_free_frames_mutex because ::gather is called outside of the device lock.
 
 namespace {
-static std::mutex to_free_frames_mutex;
-static std::vector<CapturedTraceback::PyFrame> to_free_frames;
+std::mutex to_free_frames_mutex;
+std::vector<CapturedTraceback::PyFrame> to_free_frames;
 struct PythonTraceback : public CapturedTraceback::Python {
   bool canGather() override {
     // Check if it's safe to gather Python frames from the current thread.

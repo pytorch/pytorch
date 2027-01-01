@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from torch._inductor.compile_fx import CompilerConfigExtra
-    from torch._ops import OpOverload
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
 
 
 log = logging.getLogger(__name__)
@@ -60,10 +60,7 @@ class AotAutogradKwargs(TypedDict, total=False):
     bw_compiler: Callable[..., Any] | None
     inference_compiler: Callable[..., Any] | None
     partition_fn: Callable[..., Any]
-    decompositions: (
-        dict[OpOverload, Callable[..., Any]]
-        | Callable[[], dict[OpOverload, Callable[..., Any]]]
-    )
+    decompositions: _DecompositionTable | Callable[[], _DecompositionTable]
     keep_inference_input_mutations: bool
     compiler_config_extra: CompilerConfigExtra | None
     ignore_shape_env: bool

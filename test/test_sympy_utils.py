@@ -1255,6 +1255,18 @@ class TestSympyFunctions(TestCase):
             with self.subTest(rounding=rounding):
                 self.assertIs(rounding(integer_symbol), integer_symbol)
 
+    def test_ceil_div_wide_sum(self):
+        width = sympy.Add(*sympy.symbols("s0:30", integer=True, positive=True))
+        with mock.patch.object(sympy, "gcd", side_effect=AssertionError):
+            result = CeilDiv(width, 16)
+        self.assertEqual(result, FloorDiv(width + 15, 16))
+        self.assertEqual(CeilDiv(width, width), 1)
+
+        # The visible factor of 2 doesn't make the first term even for odd s.
+        s = sympy.Symbol("s", integer=True, positive=True)
+        base = 2 * s * (s + sympy.S.Half) + 2 * width
+        self.assertEqual(CeilDiv(base, 2).subs(s, 1), width + 2)
+
     def test_ceil_div_piecewise(self):
         s = sympy.Symbol("s", integer=True, positive=True)
         base = sympy.Piecewise((s, s < 10), (s + 1, True))
