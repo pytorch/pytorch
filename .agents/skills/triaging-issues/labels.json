@@ -1139,6 +1139,10 @@
       "description": "Related to RPC, distributed autograd, RRef, and distributed optimizer"
     },
     {
+      "name": "module: rubin",
+      "description": "Issues specific to NVIDIA Rubin GPUs, such as correctness, performance, or compatibility problems."
+    },
+    {
       "name": "module: safe resize",
       "description": ""
     },

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import re
 import string
 import tempfile
 import types
@@ -2430,6 +2431,186 @@ class TestFlexAttention(InductorTestCase):
                 rtol=tolerance.rtol,
             )
 
+    @staticmethod
+    def _restrided_block_mask(device, mask_H, layout):
+        # No captured tensors: on MPS run_test evaluates this mask_mod on CPU.
+        # With per-head masks, depend on h so that reading another head's mask
+        # data is observable. A broadcast (mask_H=1) mask must not depend on h.
+        head_offset = 32 if mask_H > 1 else 0
+
+        def mask_mod(b, h, q_idx, kv_idx):
+            offset = b * 100 + h * head_offset
+            return (q_idx >= offset) == (kv_idx >= offset)
+
+        def pad(t, dim):
+            # Interleave 999999 sentinels along dim to catch bad offset math.
+            shape = list(t.shape)
+            shape[dim] *= 2
+            buf = torch.full(shape, 999999, dtype=t.dtype, device=t.device)
+            idx = [slice(None)] * t.dim()
+            idx[dim] = slice(None, None, 2)
+            buf[tuple(idx)] = t
+            return buf[tuple(idx)]
+
+        def head_stride_one_strided_last(t):
+            # Head stride 1 and last stride 2 * heads, e.g. (2M, 1, 2) for
+            # size (B, 1, M): require_stride1 and stride-order checks accept it.
+            buf = torch.full(
+                (*t.shape[:1], *t.shape[2:], 2, t.shape[1]),
+                999999,
+                dtype=t.dtype,
+                device=t.device,
+            )
+            out = buf.select(-2, 0).movedim(-1, 1)
+            out.copy_(t)
+            return out
+
+        def restride(t, kind):
+            if kind == "head_stride_one":
+                return t.movedim(1, -1).contiguous().movedim(-1, 1)
+            if kind == "transposed_bh":
+                return t.transpose(0, 1).contiguous().transpose(0, 1)
+            if kind == "head_sliced":
+                return pad(t, 1)
+            if kind == "padded_outer":
+                return pad(t, -2)
+            if kind == "strided_last":
+                return pad(t, -1)
+            if kind == "head_stride_one_strided_last":
+                return head_stride_one_strided_last(t)
+            return t
+
+        bm = create_block_mask(mask_mod, B, mask_H, S, S, device=device)
+        kv_kind = "padded_outer" if layout == "mismatched_full" else layout
+        full_kind = "transposed_bh" if layout == "mismatched_full" else layout
+        return BlockMask(
+            bm.seq_lengths,
+            restride(bm.kv_num_blocks, kv_kind),
+            restride(bm.kv_indices, kv_kind),
+            restride(bm.full_kv_num_blocks, full_kind),
+            restride(bm.full_kv_indices, full_kind),
+            restride(bm.q_num_blocks, kv_kind),
+            restride(bm.q_indices, kv_kind),
+            restride(bm.full_q_num_blocks, full_kind),
+            restride(bm.full_q_indices, full_kind),
+            bm.BLOCK_SIZE,
+            mask_mod,
+        )
+
+    @supported_platform
+    @common_utils.parametrize("mask_H", [1, H])
+    @common_utils.parametrize(
+        "layout",
+        [
+            "head_stride_one",
+            "transposed_bh",
+            "head_sliced",
+            "padded_outer",
+            "strided_last",
+            "head_stride_one_strided_last",
+            "mismatched_full",
+        ],
+    )
+    def test_block_mask_non_contiguous_strides(self, device, mask_H, layout):
+        bm = self._restrided_block_mask(device, mask_H, layout)
+        self.run_test(_identity, torch.float16, device, block_mask=bm)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps  # uses Triton max_autotune
+    @config.patch(max_autotune=True)
+    def test_block_mask_non_contiguous_strides_max_autotune(self, device):
+        # Autotuning benchmarks the templates, which compile in the block mask's
+        # real strides and offset, on fake block mask tensors. Out-of-bounds
+        # reads of a wrong fake need not fault, so check the fakes directly.
+        # A head-sliced mask, sliced again by batch inside the compiled region,
+        # covers both non-dense strides and a non-zero view offset.
+        from torch._inductor.kernel.flex import common
+        from torch._inductor.virtualized import V
+
+        bm = self._restrided_block_mask(device, H, "head_sliced")
+        views = []
+
+        create_indices_fake = common.create_indices_fake
+
+        def record_indices_fake(x):
+            fake = create_indices_fake(x)
+            views.append(
+                (V.graph.sizevars.optimization_hint(x.get_layout().offset), fake)
+            )
+            return fake
+
+        def f(q, k, v, bm):
+            sliced = bm[1:]
+            # Local batch b of the slice is batch b + 1 of bm.
+            sliced.mask_mod = lambda b, h, q_idx, kv_idx: bm.mask_mod(
+                b + 1, h, q_idx, kv_idx
+            )
+            return flex_attention(q, k, v, block_mask=sliced)
+
+        q, k, v = (
+            torch.randn(
+                B - 1, H, S, D, device=device, dtype=torch.float16, requires_grad=True
+            )
+            for _ in range(3)
+        )
+        ref = f(q, k, v, bm)
+        ref.sum().backward()
+        ref_grads = [t.grad for t in (q, k, v)]
+        q.grad = k.grad = v.grad = None
+        with mock.patch.object(
+            common, "create_indices_fake", side_effect=record_indices_fake
+        ):
+            out = torch.compile(f)(q, k, v, bm)
+            # Backward is lowered lazily, so run it under the patch too.
+            out.sum().backward()
+        self.assertEqual(out, ref, atol=2e-2, rtol=2e-2)
+        for grad, ref_grad in zip((q.grad, k.grad, v.grad), ref_grads):
+            self.assertEqual(grad, ref_grad, atol=2e-2, rtol=2e-2)
+
+        # Forward: kv and full_kv indices; backward adds q and full_q indices.
+        sliced = bm[1:]
+        real = [
+            sliced.kv_indices,
+            sliced.full_kv_indices,
+            sliced.q_indices,
+            sliced.full_q_indices,
+        ]
+        self.assertGreaterEqual(len(views), len(real))
+        self.assertTrue(any(offset > 0 for offset, _ in views))
+        for _, view in views:
+            self.assertIn(view.stride(), [t.stride() for t in real])
+            expected = torch.arange(view.size(-1), device=device, dtype=view.dtype)
+            self.assertEqual(view, expected.expand(view.shape))
+
+    @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize("mask_H", [None, 4])
+    @expected_not_implemented_on_mps  # checks gradients; backward NIE on MPS
+    def test_block_mask_from_conv_input(self, device, mask_H):
+        conv = nn.Conv2d(64, 128, 3, padding=1, device=device)
+        x = torch.randn(2, 64, 1, 512, device=device)
+        x[1, ..., 200:] = 0
+
+        def f(x, q, k, v):
+            valid = x[:, 0, 0] != 0
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                return valid[b, kv_idx] & (kv_idx <= q_idx + h * 64)
+
+            bm = create_block_mask(mask_mod, 2, mask_H, 512, 512, device=device)
+            return flex_attention(q, k, v, block_mask=bm) + conv(x).mean()
+
+        H_q = mask_H or 1
+        qkv_ref = torch.randn(3, 2, H_q, 512, 64, device=device, requires_grad=True)
+        qkv_cmp = qkv_ref.detach().clone().requires_grad_(True)
+        ref = f(x, *qkv_ref)
+        ref.sum().backward()
+        out = torch.compile(f)(x, *qkv_cmp)
+        out.sum().backward()
+        self.assertEqual(out, ref, atol=1e-2, rtol=1e-2)
+        self.assertEqual(qkv_cmp.grad, qkv_ref.grad, atol=2e-2, rtol=2e-2)
+
     @supported_platform
     def test_doc_mask_sparse(self, device):
         document_id = torch.zeros(S, dtype=torch.int, device=device)
@@ -2513,6 +2694,47 @@ class TestFlexAttention(InductorTestCase):
             return score
 
         self.run_test(all_bias, dtype, device=device)
+
+    @supported_platform
+    @common_utils.parametrize(
+        "capture",
+        [
+            "computed",
+            "computed_permuted",
+            "computed_expanded",
+            "computed_strided",
+            "input_strided",
+        ],
+    )
+    @temp_float32_matmul_precision("highest")
+    def test_captured_buffer_layouts(self, device, capture):
+        make_pad = {
+            "computed": lambda m, m2x: m.bool(),
+            "computed_permuted": lambda m, m2x: m.t().contiguous().bool().t(),
+            "computed_expanded": lambda m, m2x: m[-1:].bool().expand(B, S),
+            "computed_strided": lambda m, m2x: m.repeat_interleave(2, 1).bool()[:, ::2],
+            "input_strided": lambda m, m2x: m2x[:, ::2],
+        }[capture]
+
+        def fn(q, k, v, attn_mask, attn_mask_2x):
+            pad = make_pad(attn_mask, attn_mask_2x)
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return torch.where(pad[b, kv_idx], score, -float("inf"))
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                return pad[b, kv_idx] & (q_idx >= kv_idx)
+
+            block_mask = create_block_mask(mask_mod, B, None, S, S, device=device)
+            return flex_attention(q, k, v, score_mod=score_mod, block_mask=block_mask)
+
+        q, k, v = (torch.randn(B, H, S, D, device=device) for _ in range(3))
+        attn_mask = torch.ones(B, S, dtype=torch.long, device=device)
+        attn_mask[1, S // 2 + 7 :] = 0
+        attn_mask_2x = attn_mask.repeat_interleave(2, 1).bool()
+        inputs = (q, k, v, attn_mask, attn_mask_2x)
+        out = torch.compile(fn, fullgraph=True)(*inputs)
+        self.assertEqual(out, fn(*inputs), atol=2e-5, rtol=2e-5)
 
     @supported_platform
     @skip_on_cpu
@@ -4129,6 +4351,32 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
     @supported_platform
     @skip_on_cpu
+    @expected_not_implemented_on_mps  # no sym_min/sym_max/rshift in Metal codegen
+    def test_mask_mod_handles_symint_magic_methods(self, device):
+        def run(q, k, v):
+            ql, kl, frame = q.size(-2), k.size(-2), 32
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                limit = torch.sym_min(ql, kl) // frame * frame
+                lo = torch.sym_max(ql - kl, 0) >> 1
+                return (q_idx < limit) & (kv_idx >= lo)
+
+            block_mask = create_block_mask(
+                mask_mod, B=q.size(0), H=q.size(1), Q_LEN=ql, KV_LEN=kl, device=device
+            )
+            return flex_attention(q, k, v, block_mask=block_mask)
+
+        compiled_run = torch.compile(run, fullgraph=True, dynamic=True)
+        for ql, kl in ((192, 128), (160, 96)):
+            q = torch.randn(1, 2, ql, 32, device=device, dtype=torch.float16)
+            k = torch.randn(1, 2, kl, 32, device=device, dtype=torch.float16)
+            v = torch.randn(1, 2, kl, 32, device=device, dtype=torch.float16)
+            torch.testing.assert_close(
+                run(q, k, v), compiled_run(q, k, v), atol=1e-3, rtol=1e-3
+            )
+
+    @supported_platform
+    @skip_on_cpu
     def test_mask_mod_handles_derived_symint_closure(self, device):
         dtype = torch.float16
 
@@ -4921,6 +5169,25 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
                 func, (query, key, value, score_mod), raise_exception=True
             )
         )
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @patch("torch._dynamo.eval_frame._EXAMPLE_INPUTS", None)
+    def test_eager_then_compile_flex_attention_backward(self, device):
+        # Regression test for #205686: eager_then_compile must not intercept
+        # nested FlexAttention HOP-internal frames during the eager pass.
+        @torch.compile
+        def fn(q, k, v):
+            return flex_attention(q, k, v)
+
+        with torch.compiler.set_stance("eager_then_compile"):
+            for _ in range(3):
+                q, k, v = (
+                    torch.randn(1, 2, 64, 16, device=device, requires_grad=True)
+                    for _ in range(3)
+                )
+                fn(q, k, v).sum().backward()
 
     @supported_platform
     @skip_on_cpu
@@ -8065,6 +8332,28 @@ class GraphModule(torch.nn.Module):
             compiled_out = torch.compile(model)(x)
 
         torch.testing.assert_close(compiled_out, eager_out, rtol=1e-4, atol=1e-4)
+
+    @supported_platform
+    @skip_on_cuda
+    @skip_on_xpu
+    @skip_on_mps
+    def test_cpu_score_mod_captured_sizevar(self, device):
+        q = torch.randn(1, 1, 1, 16, device=device)
+        k = torch.randn(1, 1, 64, 16, device=device)
+        v = torch.randn(1, 1, 64, 16, device=device)
+        bias = torch.randn(7, device=device)
+        torch._dynamo.mark_dynamic(bias, 0)
+
+        def f(q, k, v, bias):
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return score + bias[kv_idx % bias.shape[0]]
+
+            return flex_attention(q, k, v, score_mod=score_mod)
+
+        out, code = run_and_get_code(torch.compile(f), q, k, v, bias)
+        self.assertEqual(out, f(q, k, v, bias))
+        FileCheck().check("cur_kvSplitSize").run(code[0])
+        self.assertIsNone(re.search(r"cur_(q|kv)SplitSize\w", code[0]))
 
     @supported_platform
     @skip_on_cuda

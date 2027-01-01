@@ -18,12 +18,14 @@ from torch._inductor.virtualized import V
 from torch._logging import warning_once
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 from torch.nn.attention.flex_attention import _Backend, _LARGE_SPARSE_BLOCK_SIZE
+from torch.utils._pytree import tree_map_only
 from torch.utils._sympy.functions import CeilDiv, Max
 
 from ...ir import (
     ComputedBuffer,
     ExternKernel,
     FixedLayout,
+    IRNode,
     is_dense_contiguous_storage_and_layout,
     TensorBox,
 )
@@ -46,10 +48,10 @@ from ...utils import _rocm_native_device_arch_name, can_use_tma, use_flex_tdm_de
 from .common import (
     _flex_kernel_options_example,
     _flex_kernel_tuning_options,
+    block_mask_input_gen_fns,
     build_subgraph_buffer,
     can_skip_boundary_checks,
-    create_indices_fake,
-    create_num_blocks_fake_generator,
+    contiguous_last_dim,
     create_placeholder,
     freeze_irnodes,
     get_fwd_subgraph_outputs,
@@ -467,6 +469,11 @@ def flex_attention(
             full_q_indices,
         ]
     )
+    kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices = tree_map_only(
+        IRNode,
+        contiguous_last_dim,
+        [kv_num_blocks, kv_indices, full_kv_num_blocks, full_kv_indices],
+    )
 
     if _use_flex_flash_attention(
         subgraph,
@@ -789,12 +796,7 @@ def flex_attention(
             SPARSE_KV_BLOCK_SIZE,
         )
 
-    input_gen_fns = {
-        5: create_num_blocks_fake_generator(kv_indices),
-        6: create_indices_fake,
-        7: create_num_blocks_fake_generator(full_kv_indices),
-        8: create_indices_fake,
-    }
+    input_gen_fns = block_mask_input_gen_fns(5, [kv_indices, full_kv_indices])
 
     out, _ = autotune_select_algorithm(
         "flex_attention",
@@ -1071,6 +1073,29 @@ def flex_attention_backward(
             dq_write_order_full,
             dq_kv_order,
         ]
+    )
+    (
+        kv_num_blocks,
+        kv_indices,
+        full_kv_num_blocks,
+        full_kv_indices,
+        q_num_blocks,
+        q_indices,
+        full_q_num_blocks,
+        full_q_indices,
+    ) = tree_map_only(
+        IRNode,
+        contiguous_last_dim,
+        [
+            kv_num_blocks,
+            kv_indices,
+            full_kv_num_blocks,
+            full_kv_indices,
+            q_num_blocks,
+            q_indices,
+            full_q_num_blocks,
+            full_q_indices,
+        ],
     )
 
     device = query.get_device()
@@ -1491,16 +1516,9 @@ def flex_attention_backward(
         + list(mask_mod_other_buffers)
         + joint_outputs.mutated_grads
     )
-    input_gen_fns = {
-        8: create_num_blocks_fake_generator(kv_indices),  # kv_num_blocks
-        9: create_indices_fake,
-        10: create_num_blocks_fake_generator(q_indices),  # q_num_blocks
-        11: create_indices_fake,
-        12: create_num_blocks_fake_generator(full_kv_indices),  # full_kv_num_blocks
-        13: create_indices_fake,
-        14: create_num_blocks_fake_generator(full_q_indices),  # full_q_num_blocks
-        15: create_indices_fake,
-    }
+    input_gen_fns = block_mask_input_gen_fns(
+        8, [kv_indices, q_indices, full_kv_indices, full_q_indices]
+    )
 
     broadcasted_grad_key, _ = autotune_select_algorithm(
         "flex_attention_backward",

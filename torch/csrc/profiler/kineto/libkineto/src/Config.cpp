@@ -59,6 +59,8 @@ constexpr std::string_view kRocprofPerThreadBufferEnabledKey =
     "ROCPROF_PER_THREAD_BUFFER_ENABLED";
 constexpr std::string_view kRocprofDispatchRecordWaitMsecsKey =
     "ROCPROF_DISPATCH_RECORD_WAIT_MSECS";
+constexpr std::string_view kCuptiAcquireWaitMsecsKey =
+    "CUPTI_ACQUIRE_WAIT_MSECS";
 constexpr std::string_view kDeviceTracingEnabledKey = "DEVICE_TRACING_ENABLED";
 constexpr char kPerformanceMetricsKey[] = "PERFORMANCE_METRICS";
 constexpr char kPerformanceMetricsDeviceIdKey[] =
@@ -357,52 +359,54 @@ void Config::setActivityTypes(
 }
 
 bool Config::handleOption(const std::string& name, std::string& val) {
-  if (!name.compare(kActivitiesDurationKey)) {
+  if (name == kActivitiesDurationKey) {
     activitiesDuration_ = duration_cast<milliseconds>(seconds(toInt32(val)));
     activitiesOnDemandTimestamp_ = timestamp();
-  } else if (!name.compare(kActivityTypesKey)) {
+  } else if (name == kActivityTypesKey) {
     vector<string> activity_types = splitAndTrim(toLower(val), ',');
     setActivityTypes(activity_types);
-  } else if (!name.compare(kActivitiesDurationMsecsKey)) {
+  } else if (name == kActivitiesDurationMsecsKey) {
     activitiesDuration_ = milliseconds(toInt32(val));
     activitiesOnDemandTimestamp_ = timestamp();
-  } else if (!name.compare(kActivitiesIterationsKey)) {
+  } else if (name == kActivitiesIterationsKey) {
     activitiesRunIterations_ = toInt32(val);
     activitiesOnDemandTimestamp_ = timestamp();
-  } else if (!name.compare(kLogVerboseLevelKey)) {
+  } else if (name == kLogVerboseLevelKey) {
     verboseLogLevel_ = toInt32(val);
-  } else if (!name.compare(kLogVerboseModulesKey)) {
+  } else if (name == kLogVerboseModulesKey) {
     verboseLogModules_ = splitAndTrim(val, ',');
-  } else if (!name.compare(kActivitiesEnabledKey)) {
+  } else if (name == kActivitiesEnabledKey) {
     activityProfilerEnabled_ = toBool(val);
-  } else if (!name.compare(kCuptiPerThreadBufferEnabledKey)) {
+  } else if (name == kCuptiPerThreadBufferEnabledKey) {
     perThreadBufferEnabled_ = toBool(val);
   } else if (name == kRocprofPerThreadBufferEnabledKey) {
     rocprofPerThreadBufferEnabled_ = toBool(val);
   } else if (name == kRocprofDispatchRecordWaitMsecsKey) {
     rocprofDispatchRecordWait_ = milliseconds(toInt32(val));
+  } else if (name == kCuptiAcquireWaitMsecsKey) {
+    cuptiAcquireWait_ = milliseconds(toInt32(val));
   } else if (name == kDeviceTracingEnabledKey) {
     deviceTracingEnabled_ = toBool(val);
-  } else if (!name.compare(kPerformanceMetricsKey)) {
+  } else if (name == kPerformanceMetricsKey) {
     performanceMetricNames_ = splitAndTrim(val, ',');
-  } else if (!name.compare(kPerformanceMetricsDeviceIdKey)) {
+  } else if (name == kPerformanceMetricsDeviceIdKey) {
     performanceMetricsDeviceId_ = toInt32(val);
-  } else if (!name.compare(kPerformanceMetricsSamplingIntervalMsecsKey)) {
+  } else if (name == kPerformanceMetricsSamplingIntervalMsecsKey) {
     if (const auto value = parseMilliseconds(val)) {
       performanceMetricsSamplingInterval_ = *value;
     }
-  } else if (!name.compare(kPerformanceMetricsLookbackWindowMsecsKey)) {
+  } else if (name == kPerformanceMetricsLookbackWindowMsecsKey) {
     if (const auto value = parseMilliseconds(val)) {
       performanceMetricsLookbackWindow_ = *value;
     }
-  } else if (!name.compare(kProfileMemory)) {
+  } else if (name == kProfileMemory) {
     memoryProfilerEnabled_ = toBool(val);
     if (memoryProfilerEnabled_) {
       activitiesLogFile_ = defaultMemoryTraceFileName();
     }
-  } else if (!name.compare(kProfileMemoryDuration)) {
+  } else if (name == kProfileMemoryDuration) {
     profileMemoryDuration_ = toInt32(val);
-  } else if (!name.compare(kActivitiesLogFileKey)) {
+  } else if (name == kActivitiesLogFileKey) {
     if (onDemand_ && !isAllowedOnDemandTraceFile(val)) {
       LOG(WARNING) << "Ignoring on-demand " << kActivitiesLogFileKey
                    << " outside allowed directory " << allowedOnDemandTraceDir()
@@ -423,54 +427,54 @@ bool Config::handleOption(const std::string& name, std::string& val) {
       }
     }
     activitiesOnDemandTimestamp_ = timestamp();
-  } else if (!name.compare(kActivitiesMaxGpuBufferSizeKey)) {
+  } else if (name == kActivitiesMaxGpuBufferSizeKey) {
     activitiesMaxGpuBufferSize_ =
         static_cast<int64_t>(toInt32(val)) * 1024 * 1024;
-  } else if (!name.compare(kActivitiesWarmupDurationSecsKey)) {
+  } else if (name == kActivitiesWarmupDurationSecsKey) {
     activitiesWarmupDuration_ = seconds(toInt32(val));
-  } else if (!name.compare(kActivitiesWarmupIterationsKey)) {
+  } else if (name == kActivitiesWarmupIterationsKey) {
     activitiesWarmupIterations_ = toInt32(val);
-  } else if (!name.compare(kActivitiesDisplayCudaSyncWaitEvents)) {
+  } else if (name == kActivitiesDisplayCudaSyncWaitEvents) {
     activitiesCudaSyncWaitEvents_ = toBool(val);
-  } else if (!name.compare(kRequestTraceID)) {
+  } else if (name == kRequestTraceID) {
     requestTraceID_ = val;
-  } else if (!name.compare(kRequestGroupTraceID)) {
+  } else if (name == kRequestGroupTraceID) {
     requestGroupTraceID_ = val;
-  } else if (!name.compare(kRoctracerSetMaxEvents)) {
+  } else if (name == kRoctracerSetMaxEvents) {
     maxEvents_ = toInt32(val);
   }
 
   // Profiler Config
   else if (
-      !name.compare(kProfileReportInputShapes) ||
+      name == kProfileReportInputShapes ||
       // TODO: Deprecate Client Interface
-      !name.compare(kClientInterfaceEnableOpInputsCollection)) {
+      name == kClientInterfaceEnableOpInputsCollection) {
     enableReportInputShapes_ = toBool(val);
-  } else if (!name.compare(kProfileProfileMemory)) {
+  } else if (name == kProfileProfileMemory) {
     enableProfileMemory_ = toBool(val);
   } else if (
-      !name.compare(kProfileWithStack) ||
+      name == kProfileWithStack ||
       // TODO: Deprecate Client Interface
-      !name.compare(kPythonStackTrace)) {
+      name == kPythonStackTrace) {
     enableWithStack_ = toBool(val);
-  } else if (!name.compare(kProfileWithFlops)) {
+  } else if (name == kProfileWithFlops) {
     enableWithFlops_ = toBool(val);
-  } else if (!name.compare(kProfileWithModules)) {
+  } else if (name == kProfileWithModules) {
     enableWithModules_ = toBool(val);
   }
 
   // Common
-  else if (!name.compare(kProfileStartTimeKey)) {
+  else if (name == kProfileStartTimeKey) {
     profileStartTime_ = handleProfileStartTime(toInt64(val));
-  } else if (!name.compare(kProfileStartIterationKey)) {
+  } else if (name == kProfileStartIterationKey) {
     profileStartIteration_ = toInt32(val);
-  } else if (!name.compare(kProfileStartIterationRoundUpKey)) {
+  } else if (name == kProfileStartIterationRoundUpKey) {
     profileStartIterationRoundUp_ = toInt32(val);
-  } else if (!name.compare(kEnableIpcFabricKey)) {
+  } else if (name == kEnableIpcFabricKey) {
     enableIpcFabric_ = toBool(val);
-  } else if (!name.compare(kOnDemandConfigUpdateIntervalSecsKey)) {
+  } else if (name == kOnDemandConfigUpdateIntervalSecsKey) {
     onDemandConfigUpdateIntervalSecs_ = seconds(toInt32(val));
-  } else if (!name.compare(kCustomConfigKey)) {
+  } else if (name == kCustomConfigKey) {
     customConfig_ = val;
   } else {
     return false;
