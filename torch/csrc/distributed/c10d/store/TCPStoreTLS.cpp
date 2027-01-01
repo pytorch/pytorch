@@ -571,6 +571,7 @@ bool TLSContext::verifyPeerCertificate(void* cert) const {
   return identity && *identity == peerCertValue_;
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 TLSContext::~TLSContext() {
   openssl().ASN1_OBJECT_free(peerCertOid_);
   openssl().SSL_CTX_free(ctx_);
@@ -597,6 +598,7 @@ TLSSession::TLSSession(std::shared_ptr<TLSContext> ctx) : ctx_{std::move(ctx)} {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 TLSSession::~TLSSession() {
   openssl().SSL_free(ssl_);
 }
