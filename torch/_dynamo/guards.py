@@ -655,6 +655,71 @@ class NNModuleAttrAccessorInfo:
     l2_key: str | None = None
 
 
+def _nn_module_attr_accessor_info(
+    module: torch.nn.Module, attr_name: str
+) -> NNModuleAttrAccessorInfo:
+    mod_dict = module.__dict__
+
+    all_class_attribute_names: set[str] = set()
+    for x in inspect.getmro(module.__class__):
+        all_class_attribute_names.update(x.__dict__.keys())
+
+    accessor_info = NNModuleAttrAccessorInfo(False, None, None)
+
+    if attr_name in mod_dict:
+        accessor_info = NNModuleAttrAccessorInfo(True, attr_name, None)
+    elif "_parameters" in mod_dict and attr_name in mod_dict["_parameters"]:
+        accessor_info = NNModuleAttrAccessorInfo(True, "_parameters", attr_name)
+    elif "_buffers" in mod_dict and attr_name in mod_dict["_buffers"]:
+        accessor_info = NNModuleAttrAccessorInfo(True, "_buffers", attr_name)
+    elif (
+        attr_name not in all_class_attribute_names
+        and "_modules" in mod_dict
+        and attr_name in mod_dict["_modules"]
+    ):
+        # Check test_attr_precedence test - instance attributes always take precedence unless its an nn.Module.
+        accessor_info = NNModuleAttrAccessorInfo(True, "_modules", attr_name)
+    return accessor_info
+
+
+def _nn_module_dict_getitem_manager(
+    mgr: GuardManager,
+    key: Any,
+    source_name: str,
+    base_example_value: Any,
+    example_value: Any,
+    guard_manager_enum: GuardManagerType,
+) -> GuardManager:
+    if isinstance(mgr, DictGuardManager):
+        # Case where the user code relies on key order, e.g.,
+        # named_parameters
+        index = get_key_index(base_example_value, key)
+
+        # Install the key manager and add equals match guard
+        key_source = f"list(dict.keys({source_name}))[{index!r}]"
+        mgr.get_key_manager(
+            index=index,
+            source=key_source,
+            example_value=key,
+            guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+        ).add_equals_match_guard(key, [f"{key_source} == {key!r}"], None)
+
+        # Install the value manager
+        return mgr.get_value_manager(
+            index=index,
+            source=source_name,
+            example_value=example_value,
+            guard_manager_enum=guard_manager_enum,
+        )
+    else:
+        return mgr.dict_getitem_manager(
+            key=key,
+            source=source_name,
+            example_value=example_value,
+            guard_manager_enum=guard_manager_enum,
+        )
+
+
 def getitem_on_dict_manager(
     source: DictGetItemSource | DictSubclassGetItemSource,
     base_guard_manager: DictGuardManager,
@@ -981,65 +1046,9 @@ class GuardBuilder(GuardBuilderBase):
         modules by going through the __dict__.
         """
 
-        def getitem_on_dict_mgr(
-            mgr: GuardManager,
-            key: Any,
-            source_name: str,
-            base_example_value: Any,
-            example_value: Any,
-            guard_manager_enum: GuardManagerType,
-        ) -> GuardManager:
-            if isinstance(mgr, DictGuardManager):
-                # Case where the user code relies on key order, e.g.,
-                # named_parameters
-                index = get_key_index(base_example_value, key)
-
-                # Install the key manager and add equals match guard
-                key_source = f"list(dict.keys({source_name}))[{index!r}]"
-                mgr.get_key_manager(
-                    index=index,
-                    source=key_source,
-                    example_value=key,
-                    guard_manager_enum=GuardManagerType.GUARD_MANAGER,
-                ).add_equals_match_guard(key, [f"{key_source} == {key!r}"], None)
-
-                # Install the value manager
-                return mgr.get_value_manager(
-                    index=index,
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
-                )
-            else:
-                return mgr.dict_getitem_manager(
-                    key=key,
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
-                )
-
         attr_name = source.member
         mod_dict = base_example_value.__dict__
-
-        all_class_attribute_names: set[str] = set()
-        for x in inspect.getmro(base_example_value.__class__):
-            all_class_attribute_names.update(x.__dict__.keys())
-
-        accessor_info = NNModuleAttrAccessorInfo(False, None, None)
-
-        if attr_name in mod_dict:
-            accessor_info = NNModuleAttrAccessorInfo(True, attr_name, None)
-        elif "_parameters" in mod_dict and attr_name in mod_dict["_parameters"]:
-            accessor_info = NNModuleAttrAccessorInfo(True, "_parameters", attr_name)
-        elif "_buffers" in mod_dict and attr_name in mod_dict["_buffers"]:
-            accessor_info = NNModuleAttrAccessorInfo(True, "_buffers", attr_name)
-        elif (
-            attr_name not in all_class_attribute_names
-            and "_modules" in mod_dict
-            and attr_name in mod_dict["_modules"]
-        ):
-            # Check test_attr_precedence test - instance attributes always take precedence unless its an nn.Module.
-            accessor_info = NNModuleAttrAccessorInfo(True, "_modules", attr_name)
+        accessor_info = _nn_module_attr_accessor_info(base_example_value, attr_name)
 
         if not accessor_info.present_in_generic_dict:
             # The attribute can be accessed by __getattribute__ call, so rely on
@@ -1050,68 +1059,64 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
+
+        if not accessor_info.l1_key:
+            raise AssertionError("accessor_info.l1_key must not be empty")
+        l1_key = accessor_info.l1_key
+        l2_key = accessor_info.l2_key
+
+        # Set source strings for debug info
+        mod_dict_source = f"{base_source_name}.__dict__"
+        l1_source_name = l2_source_name = None
+        l1_value = l2_value = None
+        l1_guard_manager_enum = l2_guard_manager_enum = None
+        if l2_key:
+            l1_source = AttrSource(source.base, l1_key)
+            l1_source_name = l1_source.name
+            l1_value = mod_dict[l1_key]
+            # do not guard on key order for _parameters etc unless the user code
+            # actually needs the key order (e.g. calling named_parameters)
+            l1_guard_manager_enum = self.get_guard_manager_type(l1_source, l1_value)
+
+            l2_source_name = source_name
+            l2_value = example_value
+            l2_guard_manager_enum = self.get_guard_manager_type(source, example_value)
         else:
-            if not accessor_info.l1_key:
-                raise AssertionError("accessor_info.l1_key must not be empty")
-            l1_key = accessor_info.l1_key
-            l2_key = accessor_info.l2_key
+            l1_source_name = source_name
+            l1_value = example_value
+            l1_guard_manager_enum = self.get_guard_manager_type(source, example_value)
 
-            # Set source strings for debug info
-            mod_dict_source = f"{base_source_name}.__dict__"
-            l1_source_name = l2_source_name = None
-            l1_value = l2_value = None
-            l1_guard_manager_enum = l2_guard_manager_enum = None
-            if l2_key:
-                l1_source = AttrSource(source.base, l1_key)
-                l1_source_name = l1_source.name
-                l1_value = mod_dict[l1_key]
-                # do not guard on key order for _parameters etc unless the user code
-                # actually needs the key order (e.g. calling named_parameters)
-                l1_guard_manager_enum = self.get_guard_manager_type(l1_source, l1_value)
+        # Get __dict__ accessor. No need to guard on dict key order, so use base
+        # Guard Manager
+        mod_generic_dict_manager = base_guard_manager.get_generic_dict_manager(
+            source=mod_dict_source,
+            example_value=self._get_generic_dict_manager_example_value(mod_dict),
+            guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+        )
 
-                l2_source_name = source_name
-                l2_value = example_value
-                l2_guard_manager_enum = self.get_guard_manager_type(
-                    source, example_value
+        l1_mgr = _nn_module_dict_getitem_manager(
+            mgr=mod_generic_dict_manager,
+            key=l1_key,
+            source_name=l1_source_name,
+            base_example_value=mod_dict,
+            example_value=l1_value,
+            guard_manager_enum=l1_guard_manager_enum,
+        )
+
+        if l2_key:
+            if l2_source_name is None or l2_guard_manager_enum is None:
+                raise AssertionError(
+                    "l2_source_name and l2_guard_manager_enum must not be None"
                 )
-            else:
-                l1_source_name = source_name
-                l1_value = example_value
-                l1_guard_manager_enum = self.get_guard_manager_type(
-                    source, example_value
-                )
-
-            # Get __dict__ accessor. No need to guard on dict key order, so use base
-            # Guard Manager
-            mod_generic_dict_manager = base_guard_manager.get_generic_dict_manager(
-                source=mod_dict_source,
-                example_value=self._get_generic_dict_manager_example_value(mod_dict),
-                guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+            return _nn_module_dict_getitem_manager(
+                mgr=l1_mgr,
+                key=l2_key,
+                source_name=l2_source_name,
+                base_example_value=l1_value,
+                example_value=l2_value,
+                guard_manager_enum=l2_guard_manager_enum,
             )
-
-            l1_mgr = getitem_on_dict_mgr(
-                mgr=mod_generic_dict_manager,
-                key=l1_key,
-                source_name=l1_source_name,
-                base_example_value=mod_dict,
-                example_value=l1_value,
-                guard_manager_enum=l1_guard_manager_enum,
-            )
-
-            if l2_key:
-                if l2_source_name is None or l2_guard_manager_enum is None:
-                    raise AssertionError(
-                        "l2_source_name and l2_guard_manager_enum must not be None"
-                    )
-                return getitem_on_dict_mgr(
-                    mgr=l1_mgr,
-                    key=l2_key,
-                    source_name=l2_source_name,
-                    base_example_value=l1_value,
-                    example_value=l2_value,
-                    guard_manager_enum=l2_guard_manager_enum,
-                )
-            return l1_mgr
+        return l1_mgr
 
     def requires_key_order_guarding(self, source: Source) -> bool:
         source_name = source.name
