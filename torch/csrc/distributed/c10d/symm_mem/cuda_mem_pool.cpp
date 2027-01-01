@@ -32,6 +32,6 @@ struct RegisterCUDAMemPoolAllocator {
   }
 };
 
-static RegisterCUDAMemPoolAllocator register_cuda_mempool_allocator_;
+RegisterCUDAMemPoolAllocator register_cuda_mempool_allocator_;
 
 } // namespace

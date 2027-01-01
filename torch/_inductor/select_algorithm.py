@@ -5910,19 +5910,29 @@ class AlgorithmSelectorCache(PersistentCache):
     ) -> AutotuneArgs:
         """
         Factory method to create AutotuneArgs from a list of ChoiceCallers.
+
+        input_gen_fns[i] returns the tensor that input_nodes[i] holds at runtime,
+        which layout-preserving choices take as is. Other choices take the
+        buffer under a view input, so that tensor is unwrapped for them when it
+        is a view over such a buffer (see benchmark_example_buffer).
         """
         if input_gen_fns is None:
             input_gen_fns = {}
 
         # de-duplicate args
-        unique_example_inputs = {
-            x.get_name(): input_gen_fns.get(
-                i,
-                lambda x: cls.benchmark_example_value(x, hint_override=hint_override),
+        unique_example_inputs: dict[str, torch.Tensor] = {}
+        unique_example_buffers: dict[str, torch.Tensor] = {}
+        for i, x in enumerate(input_nodes):
+            if i in input_gen_fns:
                 # pyrefly: ignore [bad-argument-type]
-            )(x)
-            for i, x in enumerate(input_nodes)
-        }
+                value = input_gen_fns[i](x)
+                buffer = cls.benchmark_example_buffer(x, value, hint_override)
+            else:
+                value = buffer = cls.benchmark_example_value(
+                    x, hint_override=hint_override
+                )
+            unique_example_inputs[x.get_name()] = value
+            unique_example_buffers[x.get_name()] = buffer
 
         def addmm_unique_example_inputs_extern():
             additional_example_inputs = {}
@@ -5970,7 +5980,7 @@ class AlgorithmSelectorCache(PersistentCache):
             if cls._is_extern(extern_choice) and extern_choice.name == "addmm":
                 unique_example_inputs_extern = addmm_unique_example_inputs_extern()
 
-        example_inputs = list(unique_example_inputs.values())
+        example_inputs = list(unique_example_buffers.values())
         example_inputs_extern = []
         for i, input_node in enumerate(extern_input_nodes):
             input_tensor = unique_example_inputs_extern[input_node.get_name()]
@@ -6106,13 +6116,17 @@ class AlgorithmSelectorCache(PersistentCache):
         """Return whether benchmark inputs must preserve their original layout.
 
         In-process template benchmarks use these tensors when generated kernels
-        consume runtime layout metadata. Subprocess reconstruction currently
+        consume runtime layout metadata: CuteDSL and FlyDSL kernels are called
+        with the view tensors themselves. Subprocess reconstruction currently
         preserves sizes and strides, but not nonzero storage offsets.
         """
+        from torch._inductor.codegen.cutedsl.cutedsl_template import (
+            CuteDSLTemplateCaller,
+        )
         from torch._inductor.codegen.flydsl.flydsl_template import FlyDSLTemplateCaller
 
         return AlgorithmSelectorCache._is_extern(choice) or isinstance(
-            choice, FlyDSLTemplateCaller
+            choice, (CuteDSLTemplateCaller, FlyDSLTemplateCaller)
         )
 
     @classmethod
@@ -7081,6 +7095,67 @@ class AlgorithmSelectorCache(PersistentCache):
         if result.dtype != original_dtype:
             result = result.view(original_dtype)
         return result
+
+    @staticmethod
+    def benchmark_example_view(
+        node: ir.IRNode, example: torch.Tensor, hint_override: int | None = None
+    ) -> torch.Tensor:
+        """Return node's logical view over example, its benchmark_example_value.
+
+        benchmark_example_value returns the buffer under node's views, which is
+        what Triton templates take: they add node's layout offset themselves.
+        Kernels that are called with the tensors as given need this view.
+        """
+        sizevars = V.graph.sizevars
+        return example.as_strided(
+            sizevars.optimization_hints_with_override(
+                node.get_size(), hint_override=hint_override
+            ),
+            sizevars.optimization_hints_with_override(
+                get_strides_with_layout_constraints(node), hint_override=hint_override
+            ),
+            example.storage_offset()
+            + sizevars.optimization_hint_with_override(
+                node.get_layout().offset, hint_override=hint_override
+            ),
+        )
+
+    @staticmethod
+    def benchmark_example_buffer(
+        node: ir.IRNode, value: torch.Tensor, hint_override: int | None = None
+    ) -> torch.Tensor:
+        """Return the buffer under view node in value's storage, given node's value.
+
+        Inverse of benchmark_example_view. Returns value itself when node is not
+        a view or value does not sit inside such a buffer (e.g. a freshly
+        allocated tensor), since its storage then holds nothing else.
+        """
+        if not isinstance(node, ir.BaseView) or value.is_mkldnn:
+            return value
+        sizevars = V.graph.sizevars
+        buffer = node.unwrap_view()
+        size = sizevars.optimization_hints_with_override(
+            buffer.get_size(), hint_override=hint_override
+        )
+        stride = sizevars.optimization_hints_with_override(
+            get_strides_with_layout_constraints(buffer), hint_override=hint_override
+        )
+        storage_offset = cast(int, value.storage_offset()) - (
+            sizevars.optimization_hint_with_override(
+                node.get_layout().offset, hint_override=hint_override
+            )
+        )
+        storage_size = value.untyped_storage().nbytes() // value.element_size()
+        if (
+            buffer.get_dtype() != value.dtype
+            or storage_offset < 0
+            or torch._prims_common.compute_required_storage_length(
+                size, stride, storage_offset
+            )
+            > storage_size
+        ):
+            return value
+        return value.as_strided(size, stride, storage_offset)
 
     @staticmethod
     def generate_example_value(
