@@ -1,13 +1,19 @@
 import os
+import sys
 from collections import OrderedDict
 from pathlib import Path
 
 import torch
 import torch._prims as prims
-from torchgen.gen import parse_native_yaml
 
 
 ROOT = Path(__file__).absolute().parents[3]
+
+# Use the torchgen in this checkout. An older torchgen installed with a torch
+# wheel can fail to parse this checkout's native_functions.yaml.
+sys.path.insert(0, str(ROOT))
+from torchgen.gen import parse_native_yaml
+
 NATIVE_FUNCTION_YAML_PATH = ROOT / "aten/src/ATen/native/native_functions.yaml"
 TAGS_YAML_PATH = ROOT / "aten/src/ATen/native/tags.yaml"
 
