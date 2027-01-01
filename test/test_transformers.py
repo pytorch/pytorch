@@ -43,7 +43,6 @@ from torch.testing._internal.common_utils import (
     NAVI4_ARCH,
     skipIfCppFakeTensor,
     skipIfRocm,
-    skipIfRocmArch,
     skipIfTorchDynamo,
     run_tests,
     decorateIf,
@@ -735,7 +734,9 @@ class TestTransformersAccelerator(NNTestCase):
             )
             x = torch.randn(8, 32, 96, device=device, dtype=torch.float16) * 238.15560380049612
             uses_fused_sdpa = True
-            if torch.device(device).type == "cuda":
+            if torch.device(device).type == "xpu":
+                uses_fused_sdpa = mha.head_dim % 8 == 0
+            elif torch.device(device).type == "cuda":
                 q = x.view(x.size(0), -1, mha.num_heads, mha.head_dim).transpose(1, 2)
                 fused = (SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION)
                 uses_fused_sdpa = torch._fused_sdp_choice(q, q, q) in [b.value for b in fused]
@@ -1631,7 +1632,6 @@ class TestTransformersAccelerator(NNTestCase):
 
 
     @unittest.skipIf(TEST_WITH_CROSSREF, 'Fastpath not available with crossref')
-    @skipIfXpu(msg="MHA fastpath is not available on XPU")
     @torch.no_grad()
     def test_disable_fastpath(self, device):
         def _test_te_fastpath_called(model, args, kwargs=None, return_value=None, is_called=True):
@@ -6051,7 +6051,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         lambda p: p["type"] == "nested",
     )
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Platform does not support fused SDPA")
-    @skipIfXpu(msg="XPU backend choice / NestedTensorXPU dispatch not aligned; tracked in torch-xpu-ops")
+    @skipIfXpu(msg="XPU SDPA choice differs: nested requires_grad stays on math and dense inputs land on overrideable")
     @parametrize("type", ["dense", "nested"])
     def test_fused_sdp_choice(self, device, type: str):
         batch_size, seq_len, num_heads, head_dim = 2, 128, 8, 64
@@ -6193,18 +6193,22 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                                           torch.nn.functional.scaled_dot_product_attention(query, key, value).sum().backward())
 
     @onlyCUDA
-    # AOTriton's fp32 forward is not run-to-run deterministic on gfx950.
-    @skipIfRocmArch(MI350_ARCH)
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Platform does not support fused SDPA")
+    @parametrize("sdpa_backend", ["aotriton", "ck"] if PLATFORM_SUPPORTS_CK_SDPA else ["aotriton"])
     @setSdpaBackendsToDefaultFinally
-    def test_mem_eff_backwards_determinism(self, device):
+    def test_mem_eff_backwards_determinism(self, device, sdpa_backend):
+        # CK mem-efficient attention is fp16/bf16 only, so the fp32 this test has
+        # always used would be rejected before reaching the CK backward.
+        dtype = torch.bfloat16 if sdpa_backend == "ck" else torch.float32
         if TEST_WITH_ROCM:
-            # CK's mem-efficient backward ignores deterministic mode; pin AOTriton.
-            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
+            # AOTriton's fp32 forward is not run-to-run deterministic on gfx950.
+            if dtype == torch.float32 and isRocmArchAnyOf(MI350_ARCH):
+                self.skipTest("AOTriton's fp32 forward is not deterministic on gfx950")
+            torch.backends.cuda.preferred_rocm_fa_library(sdpa_backend)
         # Without deterministic mode this shape uses num_splits_key > 1, whose grad_q accumulation order is racy
         shape = (1, 1, 4096, 64)
-        query, key, value = (torch.rand(shape, device=device, requires_grad=True) for _ in range(3))
-        upward_grad = torch.rand(shape, device=device)
+        query, key, value = (torch.rand(shape, device=device, dtype=dtype, requires_grad=True) for _ in range(3))
+        upward_grad = torch.rand(shape, device=device, dtype=dtype)
         with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]), use_deterministic_algorithims(True, warn_only=False):
             out = F.scaled_dot_product_attention(query, key, value)
             expected = torch.autograd.grad(out, (query, key, value), upward_grad)
@@ -6499,6 +6503,36 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                     self.assertTrue(torch.isfinite(actual).all())
                     self.assertTrue(torch.isfinite(expected).all())
                     self.assertEqual(actual.float(), expected, atol=atol, rtol=rtol)
+        finally:
+            torch.backends.cuda.preferred_rocm_fa_library(previous_library)
+
+    @onlyCUDA
+    @unittest.skipIf(not TEST_WITH_ROCM, "ROCm CK SDPA regression")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CK_SDPA, "CK SDPA is not available")
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("is_causal", [False, True])
+    def test_flash_attention_ck_backwards_determinism(self, device, dtype: torch.dtype, is_causal: bool):
+        previous_library = torch.backends.cuda.preferred_rocm_fa_library()
+        try:
+            torch.backends.cuda.preferred_rocm_fa_library("ck")
+            # Long enough for the non-deterministic backward to split dq accumulation across workgroups.
+            shape = (1, 1, 4096, 64)
+            q, k, v = (torch.randn(shape, device=device, dtype=dtype, requires_grad=True) for _ in range(3))
+            grad_out = torch.randn(shape, device=device, dtype=dtype)
+            with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]), use_deterministic_algorithims(True, warn_only=False):
+                out = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                grads = torch.autograd.grad(out, (q, k, v), grad_out)
+                for _ in range(20):
+                    rerun = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                    self.assertEqual(torch.autograd.grad(rerun, (q, k, v), grad_out), grads, atol=0, rtol=0)
+            refs = query_key_value_clones(q, k, v, dtype=torch.float32)
+            with sdpa_kernel(backends=[SDPBackend.MATH]), tf32_off():
+                out_ref = F.scaled_dot_product_attention(*refs, is_causal=is_causal)
+                grads_ref = torch.autograd.grad(out_ref, refs, grad_out.float())
+                out_lp_ref = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+                grads_lp_ref = torch.autograd.grad(out_lp_ref, (q, k, v), grad_out)
+            fudge_factors = {"out": 10.0, "grad_query": 32.0, "grad_key": 16.0}
+            check_out_and_grad((out_ref, out_lp_ref, out), *zip(grads_ref, grads_lp_ref, grads), fudge_factors=fudge_factors)
         finally:
             torch.backends.cuda.preferred_rocm_fa_library(previous_library)
 
@@ -7266,7 +7300,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("fused_kernel", [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION] if
                  PLATFORM_SUPPORTS_FLASH_ATTENTION else [SDPBackend.EFFICIENT_ATTENTION])
-    @skipIfXpu(msg="XPU SDPA dispatch rejects seq_len_1 nested inputs as non-contiguous; tracked in torch-xpu-ops")
     def test_fused_kernels_seq_len_1_inputs(self, device, fused_kernel):
         rand_nested_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.float16)
         batch, num_heads, head_dim = 32, 16, 64
@@ -7308,7 +7341,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @parametrize("expand_q_num_heads", [True, False])
     @parametrize("expand_k_num_heads", [True, False])
     @parametrize("expand_v_num_heads", [True, False])
-    @skipIfXpu(msg="XPU SDPA dispatch lacks nested broadcasting kernels; tracked in torch-xpu-ops")
     def test_fused_kernels_nested_broadcasting(
         self,
         device,
@@ -7390,7 +7422,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @skipIfCppFakeTensor("no nested tensor support")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @skipIfXpu(msg="XPU SDPA dispatch lacks nested broadcasting kernels; tracked in torch-xpu-ops")
     def test_fused_kernels_nested_broadcasting_query_dense(self, device):
         rand_nested_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.float32)
         batch, num_heads, head_dim, head_dim_v = 32, 16, 64, 96
@@ -7571,6 +7602,95 @@ class TestSDPAXpuOnly(NNTestCase):
             expected.value,
             f"expected {expected.name} backend",
         )
+
+    @skipIfTorchDynamo()
+    @parametrize("dropout", [0.0, 0.7])
+    @parametrize("is_causal", [False, True])
+    def test_fused_sdp_choice_nested_xpu(self, device, dropout: float, is_causal: bool):
+        # Strided nested inputs run on the XPU nested flash fallback only for
+        # forward-only, non-causal, dropout-free inputs; anything else must
+        # stay on math, as it did before the nested registrations existed.
+        make_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.half)
+        size = SdpaShape(2, 8, [64, 96], 64)
+        q = make_tensor(size).transpose(1, 2)
+        k = make_tensor(size).transpose(1, 2)
+        v = make_tensor(size).transpose(1, 2)
+        # The nested flash fallback is BMG-only
+        # (check_nested_flash_hardware_support), matching
+        # PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU.
+        if dropout == 0.0 and not is_causal and PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU:
+            expected = SDPBackend.FLASH_ATTENTION
+        else:
+            expected = SDPBackend.MATH
+        self.assertEqual(
+            torch._fused_sdp_choice(q, k, v, dropout_p=dropout, is_causal=is_causal),
+            expected.value,
+            f"expected {expected.name} backend",
+        )
+
+    @skipIfTorchDynamo()
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_nested_fused_sdpa_vs_math_xpu(self, device, dtype: torch.dtype):
+        # Exercises the XPU nested mem-efficient fallback on every XPU device
+        # (including PVC CI) and the nested flash fallback on BMG, covering
+        # ragged lengths and head broadcasting.
+        q = torch.nested.nested_tensor(
+            [torch.randn(s, 1, 64, device=device, dtype=dtype) for s in (1, 17, 64)]
+        ).transpose(1, 2)
+        k = torch.nested.nested_tensor(
+            [torch.randn(s, 4, 64, device=device, dtype=dtype) for s in (1, 19, 48)]
+        ).transpose(1, 2)
+        v = torch.nested.nested_tensor(
+            [torch.randn(s, 4, 64, device=device, dtype=dtype) for s in (1, 19, 48)]
+        ).transpose(1, 2)
+        refs = []
+        for qi, ki, vi in zip(q.transpose(1, 2).unbind(), k.transpose(1, 2).unbind(), v.transpose(1, 2).unbind()):
+            with sdpa_kernel(backends=[SDPBackend.MATH]):
+                ref = F.scaled_dot_product_attention(
+                    qi.transpose(0, 1).expand(4, -1, -1).unsqueeze(0).float(),
+                    ki.transpose(0, 1).unsqueeze(0).float(),
+                    vi.transpose(0, 1).unsqueeze(0).float(),
+                ).squeeze(0).to(dtype)
+            refs.append(ref)
+
+        backends = [SDPBackend.EFFICIENT_ATTENTION]
+        if PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU:
+            backends.append(SDPBackend.FLASH_ATTENTION)
+        atol, rtol = (1e-2, 1e-2) if dtype == torch.float16 else (2e-2, 2e-2)
+        for backend in backends:
+            with sdpa_kernel(backends=[backend]):
+                out = F.scaled_dot_product_attention(q, k, v)
+            for actual, ref in zip(out.unbind(), refs):
+                self.assertEqual(actual, ref, atol=atol, rtol=rtol)
+
+    @skipIfTorchDynamo()
+    def test_nested_fallback_rejects_causal_and_dropout_xpu(self, device):
+        # The XPU nested flash and mem-efficient fallbacks reject causal and
+        # dropout inputs: the gates must steer them to math, or raise when
+        # math is disabled, never into the per-constituent fallbacks.
+        make_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.half)
+        size = SdpaShape(2, 8, [64, 96], 64)
+        q = make_tensor(size).transpose(1, 2)
+        k = make_tensor(size).transpose(1, 2)
+        v = make_tensor(size).transpose(1, 2)
+        # Assert the rejection warning as well as the error so the test shows
+        # which gate fired: on BMG the causal/dropout gate itself, on PVC and
+        # other XPU architectures the nested flash hardware gate (or the PVC
+        # dropout / flash availability gate).
+        with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
+            with self.assertWarnsRegex(UserWarning, r"dropout|BMG G21/G31|flash attention"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
+            with self.assertWarnsRegex(UserWarning, r"is_causal|BMG G21/G31|flash attention"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
+        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
+            with self.assertWarnsRegex(UserWarning, r"dropout"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
+            with self.assertWarnsRegex(UserWarning, r"is_causal"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
 
     def test_fused_inputs_dim_3_xpu(self, device):
         size = (2, 3, 8)

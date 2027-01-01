@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import copyreg
 import dataclasses
+import enum
 import functools
 import hashlib
 import importlib
@@ -116,19 +117,25 @@ from torch._inductor.freezing_utils import has_frozen_params, is_frozen_param
 from torch._inductor.runtime.compile_tasks import _reload_python_module
 from torch._inductor.runtime.runtime_utils import cache_dir, default_cache_dir
 from torch._inductor.utils import (
+    _rocm_version_at_least,
     ALIGN_BYTES,
     clear_on_fresh_cache,
     determine_aoti_mmap_flags,
     fp32_matmul_precision_key,
     get_cpp_wrapper_header_device,
+    is_accelerator_initialized,
     is_linux,
     is_windows,
     parallel_num_threads,
     strict_constraint_symbols,
+    tensor_is_aligned,
     XPU_KERNEL_FORMAT,
 )
+from torch._library._out_variant import resolve_out_variant
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_opaque_symbolic_type
+from torch._library.simple_registry import singleton as _simple_registry
+from torch._library.utils import BUILTIN_NAMESPACES
 from torch._logging import trace_structured
 from torch._subclasses.fake_tensor import (
     extract_tensor_metadata,
@@ -738,13 +745,22 @@ def _get_stable_obj_key(obj: object) -> str | None:
     Used by FxGraphCachePickler.reducer_override as a fallback for objects
     whose types don't support default pickling (e.g. pybind11 enums).
 
-    The key is derived from the object's fully-qualified type name plus
-    values obtained via known accessor patterns (pybind11 enum, Python enum,
-    etc.).  Returns ``None`` if no accessor succeeds, letting the caller
-    decide how to handle the failure.
+    For symbolic opaque objects, use the values Dynamo reads at trace time
+    (see Note [Opaque Objects] in torch/_library/opaque_object.py). Return
+    `None` if we cannot capture all the state the graph may depend on.
     """
     t = type(obj)
     type_id = f"{t.__module__}.{t.__qualname__}"
+
+    # Enums are registered constants. Keep their name/value keys. For other
+    # registered types, never fall back to probing e.g. ProcessGroup.name,
+    # whose bound method repr includes the object's address.
+    if opaque_object.is_custom_class(t) and not isinstance(obj, enum.Enum):
+        members = opaque_object.get_opaque_obj_cache_key_members(obj)
+        if members is None:
+            return None
+        return f"{type_id}:{repr(members)}"
+
     parts = []
     for accessor in (
         lambda o: o.type.name,  # pybind11 enum pattern
@@ -758,6 +774,24 @@ def _get_stable_obj_key(obj: object) -> str | None:
     if parts:
         return f"{type_id}:{repr(parts)}"
     return None
+
+
+def _qualified_type_name(obj: object) -> str:
+    t = type(obj)
+    return f"{t.__module__}.{t.__qualname__}"
+
+
+class _TensorMetadataRef:
+    """Wrap a tensor so cache picklers hash only its metadata, never its data."""
+
+    __slots__ = ("tensor",)
+
+    def __init__(self, tensor: Tensor) -> None:
+        self.tensor = tensor
+
+    def __repr__(self) -> str:
+        meta = extract_tensor_metadata_for_cache_key(self.tensor)
+        return f"_TensorMetadataRef({_qualified_type_name(self.tensor)}, {meta})"
 
 
 class FxGraphCachePickler(pickle.Pickler):
@@ -798,7 +832,9 @@ class FxGraphCachePickler(pickle.Pickler):
                 FakeTensor: functools.partial(self._reduce_tensor),
                 torch.Tensor: functools.partial(self._reduce_tensor),
                 torch.nn.parameter.Parameter: functools.partial(self._reduce_tensor),
+                _TensorMetadataRef: functools.partial(self._reduce_tensor_metadata_ref),
                 torch.SymInt: functools.partial(self._reduce_symint),
+                torch.SymFloat: functools.partial(self._reduce_symfloat),
                 torch.SymBool: functools.partial(self._reduce_symbool),
                 torch.fx.experimental._backward_state.BackwardState: functools.partial(
                     self._reduce_unsupported
@@ -877,6 +913,14 @@ class FxGraphCachePickler(pickle.Pickler):
             )
         return (_ident, (metadata,))
 
+    def _reduce_tensor_metadata_ref(
+        self, ref: _TensorMetadataRef
+    ) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        """Reduce a tensor to metadata only, applying device_id_agnostic if enabled."""
+        tensor = ref.tensor
+        _, (metadata,) = self._reduce_fake_tensor(tensor)
+        return (_ident, ((_qualified_type_name(tensor), metadata),))
+
     def _reduce_tensor(
         self, t: Tensor
     ) -> tuple[Callable[[T], T], tuple[TensorMetadata | TensorMetadataAndValues]]:
@@ -928,9 +972,18 @@ class FxGraphCachePickler(pickle.Pickler):
         """
         Custom reducer to pickle SymInts.
         """
-        # For hashing purposes, we only care about the name of the symbol and not the
-        # backed value. We evaluate guards stored with a cached graph to ensure a cached
-        # entity with SymInt args is safe to reuse.
+        # Hash the symbolic expression without its concrete hint. FxGraphHashDetails
+        # records strict input ranges separately. Guards are checked on lookup.
+        return (_ident, (str(s),))
+
+    def _reduce_symfloat(
+        self, s: torch.SymFloat
+    ) -> tuple[Callable[[T], T], tuple[str]]:
+        """
+        Custom reducer to pickle SymFloats.
+        """
+        # Same approach as _reduce_symint: use the string representation for
+        # hashing.  Guards ensure correctness on cache reload.
         return (_ident, (str(s),))
 
     def _reduce_symbool(self, s: torch.SymBool) -> tuple[Callable[[T], T], tuple[str]]:
@@ -1430,6 +1483,37 @@ def _collect_nested_region_inductor_config_patches_for_hash(
     )
 
 
+# Note [Custom op registrations in cache keys]
+# Any custom op registration that Inductor or AOTAutograd reads at compile time
+# and bakes into the artifact must be included in `_custom_op_key_material`, or
+# a warm FX graph / AOTAutograd cache can reuse a stale artifact after the
+# registration changes. Kernel implementations are intentionally excluded
+# because the artifact calls them through the dispatcher at runtime.
+def _custom_op_key_material(op: torch._ops.OpOverload) -> tuple[Any, ...]:
+    """Operator-owned schema, tags, and registrations affecting compiled output."""
+    from torch._higher_order_ops.effects import _get_effect
+
+    effect = _get_effect(op)
+    holder = _simple_registry.get(op._name)
+    symm_mem_args = (
+        tuple(sorted(holder.symm_mem_args.get() or ())) if holder is not None else ()
+    )
+    try:
+        out_variant = resolve_out_variant(op)
+    except RuntimeError:
+        # Key a sentinel so unlowered ops with invalid Tag.out don't fail hashing.
+        out_variant_key: str | None = "<invalid>"
+    else:
+        out_variant_key = None if out_variant is None else str(out_variant._schema)
+    return (
+        str(op._schema),
+        tuple(sorted(tag.name for tag in op.tags)),
+        None if effect is None else effect.name,
+        symm_mem_args,
+        out_variant_key,
+    )
+
+
 class FxGraphHashDetails:
     """
     Object to capture all the details for a compiled FX graph relevant to computing
@@ -1458,6 +1542,20 @@ class FxGraphHashDetails:
         torch.ops.aten.randint_like,
         torch.ops.aten.randn_like,
         torch.ops.aten.zeros_like,
+    )
+
+    OUTPUT_METADATA_LEAF_TYPES: frozenset[type] = frozenset(
+        (
+            torch.SymInt,
+            torch.SymFloat,
+            torch.SymBool,
+            int,
+            float,
+            bool,
+            str,
+            type(None),
+            torch.dtype,
+        )
     )
 
     @classmethod
@@ -1511,6 +1609,92 @@ class FxGraphHashDetails:
         return tuple(
             node.meta[key] for key in cls.TENSOR_METADATA_KEYS if key in node.meta
         )
+
+    @classmethod
+    def _hashable_output_metadata(cls, node: torch.fx.Node) -> tuple[Any, ...]:
+        """Hashable leaves of the node's output metadata.
+
+        exact FakeTensor (Python or C++)          -> (leaf, aligned)
+        other tensor or subclass                  -> (_TensorMetadataRef(leaf), aligned)
+        torch.device                              -> device (rank index stripped under CooR)
+        exact type in OUTPUT_METADATA_LEAF_TYPES  -> leaf
+        anything else                             -> "module.QualName"
+        """
+        leaves: list[Any] = []
+        for leaf in torch.utils._pytree.tree_leaves(cls._tensor_metadata(node)):
+            if type(leaf) is FakeTensor or (
+                type(leaf) is torch.Tensor and is_fake(leaf)
+            ):
+                # Key on alignment too: extract_tensor_metadata_for_cache_key
+                # zeroes storage_offset for non-static intermediates, while
+                # FallbackKernel checks tensor_is_aligned for assert_alignment.
+                leaves.append((leaf, tensor_is_aligned(leaf)))
+            elif isinstance(leaf, torch.Tensor):
+                # Wrap non-fake tensors and tensor subclasses so picklers hash
+                # metadata only (no `.tolist()`), apply `device_id_agnostic`, and
+                # never fall through to subclass `__reduce_ex__`.
+                leaves.append((_TensorMetadataRef(leaf), tensor_is_aligned(leaf)))
+            elif isinstance(leaf, torch.device):
+                from torch.fx.experimental.proxy_tensor import (
+                    _coor_device_index_is_current,
+                )
+
+                # CooR: strip the compiling rank's device index, matching tensor metadata.
+                leaves.append(
+                    torch.device(leaf.type)
+                    if _coor_device_index_is_current(leaf)
+                    else leaf
+                )
+            elif type(leaf) in cls.OUTPUT_METADATA_LEAF_TYPES:
+                leaves.append(leaf)
+            else:
+                leaves.append(_qualified_type_name(leaf))
+        return tuple(leaves)
+
+    @classmethod
+    def _custom_op_output_metadata(
+        cls, node: torch.fx.Node
+    ) -> tuple[str, tuple[Any, ...], tuple[Any, ...]] | None:
+        """(op name, op key info, output metadata) for ops outside
+        `BUILTIN_NAMESPACES`, called directly or through a HOP such as
+        auto_functionalized_v2 or with_effects, which take the op as an argument.
+
+        Packets return `((overload, op key info), ...)`; overloads return the
+        op key info directly.
+        """
+        if node.op != "call_function":
+            return None
+
+        ops: tuple[object, ...] = (node.target,)
+        if isinstance(node.target, torch._ops.HigherOrderOperator):
+            # Any argument: auto_functionalized_v2(op, ...), with_effects(token, op, ...)
+            ops += tuple(node.args)
+
+        for op in ops:
+            if isinstance(op, torch._ops.OpOverloadPacket):
+                # A packet's overloads share its namespace; reading it here avoids
+                # building OpOverloads for skipped builtin packets.
+                namespace = op._qualified_op_name.split("::", 1)[0]
+            elif isinstance(op, torch._ops.OpOverload):
+                namespace = op.namespace
+            else:
+                continue
+
+            # Skip core builtin namespaces (`aten`, `prim`, `prims`); other
+            # namespaces (user custom ops and torch extensions) are keyed.
+            if namespace not in BUILTIN_NAMESPACES:
+                if isinstance(op, torch._ops.OpOverloadPacket):
+                    overloads = [
+                        (name, getattr(op, name)) for name in sorted(op.overloads())
+                    ]
+                    op_meta: tuple[Any, ...] = tuple(
+                        (name, _custom_op_key_material(ov)) for name, ov in overloads
+                    )
+                else:
+                    op_meta = _custom_op_key_material(op)
+
+                return str(op), op_meta, cls._hashable_output_metadata(node)
+        return None
 
     @classmethod
     def _factory_device_type(cls, node: torch.fx.Node) -> str | None:
@@ -1737,12 +1921,28 @@ class FxGraphHashDetails:
                             (node.name, tuple(v[0] for v in stack.values()))
                         )
 
-        no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
-        # This device index is usually already encoded by the device of the inputs
-        # but fx graphs don't necessarily have tensor inputs. If there aren't any,
-        # we need to guard on the device index in case we allocate cuda tensors
-        if no_tensor_inputs and torch.accelerator.is_available():
-            self.default_cuda_device_index = torch.accelerator.current_device_index()
+        # gm's reduce function hashes code, not node meta, but a custom op's
+        # fake, schema, and tags decide the sizes, strides, and mutations the
+        # rest of the graph compiles against, so key on them.
+        # TODO: AOTAutogradCache builds this from Dynamo's graph, which lacks ops that
+        # run only in a custom op's backward (register_autograd). A change to such an
+        # op's fake still hits because those ops first appear in the joint graph
+        # traced after lookup. Fix by keying ops reachable from register_autograd's
+        # backward or checking joint-graph custom ops.
+        custom_op_output_metadata: list[
+            tuple[str, tuple[Any, ...], tuple[Any, ...]]
+        ] = []
+        if gm is not None:
+            for module in gm.modules():
+                if not isinstance(module, torch.fx.GraphModule):
+                    continue
+                for node in module.graph.nodes:
+                    if (entry := self._custom_op_output_metadata(node)) is not None:
+                        custom_op_output_metadata.append(entry)
+
+        if custom_op_output_metadata:
+            # Unset when empty, so graphs without custom ops add nothing to the key.
+            self.custom_op_output_metadata = custom_op_output_metadata
 
         # 'Deterministic algorithms' can affect codegen via lowering to cuda kernels.
         self.deterministic_algorithms_settings = (
@@ -1796,7 +1996,7 @@ class FxGraphHashDetails:
             device_types, lambda iface: iface.conv_allow_tf32()
         )
         # mm_allow_tf32 adds no hint guard for dims under a strict user min/max,
-        # and neither the key nor the replayed guards record those constraints.
+        # so the key must distinguish strict dimensions from unconstrained ones.
         # Without this, an entry compiled with a plain mark_dynamic would replay
         # its guard onto a constrained dim and raise ConstraintViolationError.
         shape_env = FxGraphCache._get_shape_env()
@@ -1804,6 +2004,13 @@ class FxGraphHashDetails:
             strict_syms := strict_constraint_symbols(shape_env)
         ):
             self.strict_constraint_symbols = sorted(str(s) for s in strict_syms)
+            # Two strict ranges can cover the same example size. Replaying a
+            # guard from [3, 10] at size 5 would narrow a later [3, 20] range.
+            # Only strict symbols can trigger a constraint violation here.
+            if not config.unsafe_skip_cache_dynamic_shape_guards:
+                self.strict_constraint_ranges = sorted(
+                    (str(s), str(shape_env.bound_sympy(s))) for s in strict_syms
+                )
 
         # compile-on-one-rank changes wrapper and kernel codegen (runtime device
         # resolution, DeviceProperties(index=None)) even for graphs that contain no
@@ -1813,6 +2020,38 @@ class FxGraphHashDetails:
         from torch.fx.experimental.proxy_tensor import _coor_enabled
 
         self.compile_on_one_rank = _coor_enabled()
+
+        # Deliberately conservative: after fake-tensor propagation an
+        # unqualified accelerator device (e.g. "cuda") cannot be distinguished
+        # from an explicit indexed device (e.g. "cuda:0"), so any graph that
+        # touches the current accelerator keys on the current device index
+        # (including graphs with only explicit indexed accelerator tensors).
+        # The `gm is None` branch preserves #147405 behavior when no graph and
+        # no tensor inputs are present. Pure-CPU graphs are skipped to preserve
+        # cross-device CPU cache sharing, and compile_on_one_rank is skipped to
+        # preserve cross-rank cache reuse.
+        # An accelerator that is not initialized keys on index 0, which is what
+        # FakeTensor gives an unqualified device then. Asking for the current
+        # index would initialize it, and that raises in a forked child of a
+        # process that already did.
+        acc = torch.accelerator.current_accelerator()
+        if (
+            not self.compile_on_one_rank
+            and acc is not None
+            and (
+                acc.type in device_types
+                or (
+                    gm is None
+                    and not any(isinstance(x, torch.Tensor) for x in example_inputs)
+                )
+            )
+            and torch.accelerator.is_available()
+        ):
+            self.default_cuda_device_index = (
+                torch.accelerator.current_device_index()
+                if is_accelerator_initialized(acc)
+                else 0
+            )
 
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
@@ -1896,7 +2135,6 @@ class FxGraphHashDetails:
         # Include hint overrides in the cache key because _reduce_symint
         # only hashes symbol names, not hint values.
         self.var_to_hint_override: dict[str, int] = {}
-        shape_env = FxGraphCache._get_shape_env()
         if shape_env is not None and shape_env.var_to_hint_override:
             self.var_to_hint_override = {
                 str(sym): val
@@ -2832,6 +3070,9 @@ class CpuTritonKernelCache:
         launcher_bytes: bytes,
         kernel_symbol: str,
         signature: dict[str, Any],
+        def_args: list[str],
+        kernel_config: dict[str, Any],
+        inductor_meta: dict[str, Any],
         num_cpu_threads: int = 1,
     ) -> None:
         out_dir = split_aot_inductor_output_path(config.aot_inductor.output_path)[0]
@@ -2847,6 +3088,9 @@ class CpuTritonKernelCache:
             "kernel_symbol": kernel_symbol,
             "signature": signature,
             "num_cpu_threads": num_cpu_threads,
+            "def_args": def_args,
+            "config": kernel_config,
+            "inductor_meta": inductor_meta,
         }
 
     @classmethod
@@ -3118,12 +3362,12 @@ ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
                 const_cpp += (
                     f"unsigned char _binary_constants_bin_start[{consts_size}] = {{\t\n"
                 )
-                count_bytes = 0
-                for c in consts:
-                    const_cpp += f"{c}, "
-                    count_bytes = count_bytes + 1
-                    if count_bytes % 16 == 0:
-                        const_cpp += "\t\n"
+                const_cpp += "\t\n".join(
+                    ", ".join(map(str, consts[start : start + 16])) + ", "
+                    for start in range(0, consts_size, 16)
+                )
+                if consts_size and consts_size % 16 == 0:
+                    const_cpp += "\t\n"
                 const_cpp += "};\t\n"
                 const_cpp += f"alignas({align_bytes}) extern unsigned char * _binary_constants_bin_end;\t\n"
                 return const_cpp, "weights.cpp"
@@ -3672,6 +3916,7 @@ end
                                 llvm_ir_path=asm_file,
                                 output_bundle_path=cubin_file,
                                 target_archs=None,
+                                kernel_name=kernel_name,
                             )
 
                             if not success:
@@ -4517,7 +4762,7 @@ class CppPythonBindingsCodeCache(CppCodeCache):
         #include <cstdlib>
         #include <cerrno>
 
-        // This is defined in guards.cpp so we don't need to import PyTorch headers that are slooow.
+        // This is defined in inductor_runtime_helpers.cpp so we don't need to import PyTorch headers that are slooow.
         // We manually link it below to workaround issues with fbcode build.
         static void* (*_torchinductor_pyobject_tensor_data_ptr)(PyObject* obj);
 
@@ -5277,11 +5522,12 @@ class PyCodeCache:
         attrs: dict[str, Any] | None = None,
         *,
         set_sys_modules: bool | None = None,
-        kernel_sources: dict[str, tuple[str, str]] | None = None,
+        kernel_sources: dict[str, tuple[str, str, bool]] | None = None,
     ) -> ModuleType:
-        """kernel_sources maps each module-level Triton kernel def to the (name, source)
-        AsyncCompile compiles it from, so the module binds the kernels the worker pool
-        built (see compiled_kernels_for_load)."""
+        """kernel_sources maps each module-level Triton kernel def to the (name, source,
+        compile_on_first_launch) AsyncCompile builds it from, so the module binds the
+        kernels AsyncCompile.triton returns, which the worker pool compiled (see
+        compiled_kernels_for_load)."""
         if linemap is None:
             linemap = []
 
@@ -5370,26 +5616,34 @@ def _load_with_compiled_kernels(
     key: str,
     path: str,
     set_sys_modules: bool,
-    kernel_sources: dict[str, tuple[str, str]],
+    kernel_sources: dict[str, tuple[str, str, bool]],
 ) -> ModuleType:
     from torch._inductor.async_compile import AsyncCompile
     from torch._inductor.runtime.triton_heuristics import compiled_kernels_for_load
 
     async_compile = AsyncCompile()
 
-    def compile_kernel(subs_name: str, source: str) -> Any:
+    # An entry saved before compile_on_first_launch was added has only two fields,
+    # and its kernel compiles here, as it did then.
+    def compile_kernel(
+        subs_name: str, source: str, compile_on_first_launch: bool = False
+    ) -> Any:
         # Compiling serially loads the kernel's own module in this process, and its
         # decorator must build the kernel rather than ask for it again.
         token = compiled_kernels_for_load.set(None)
         try:
+            if compile_on_first_launch:
+                return async_compile.triton(
+                    subs_name, source, compile_on_first_launch=True
+                )
             return async_compile.triton(subs_name, source)
         finally:
             compiled_kernels_for_load.reset(token)
 
     token = compiled_kernels_for_load.set(
         {
-            name: functools.partial(compile_kernel, subs_name, source)
-            for name, (subs_name, source) in kernel_sources.items()
+            name: functools.partial(compile_kernel, *entry)
+            for name, entry in kernel_sources.items()
         }
     )
     try:
@@ -5463,6 +5717,12 @@ class DLLWrapper:
                 return
         except Exception:
             # import machinery may already be torn down
+            return
+        # Before ROCm 10.3, rocprofiler-sdk keeps a pointer to the last HIP fat
+        # binary it saw and rereads it on every later code object load, so
+        # unloading a HIP library leaves it dangling and the next load can
+        # segfault (ROCm/rocm-systems#13668).
+        if torch.version.hip and not _rocm_version_at_least(10, 3):
             return
         if is_linux():
             syms = CDLL(None)

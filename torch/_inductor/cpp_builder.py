@@ -984,6 +984,7 @@ def _get_os_related_cpp_cflags(cpp_compiler: str) -> list[str]:
             "wd4624",
             "wd4067",
             "wd4068",
+            "bigobj",
             "EHsc",
             # For Intel oneAPI, ref: https://learn.microsoft.com/en-us/cpp/build/reference/zc-cplusplus?view=msvc-170
             "Zc:__cplusplus",
@@ -1522,6 +1523,8 @@ def _get_torch_related_args(
 
     if _IS_WINDOWS:
         libraries.append("sleef")
+        if not config.aot_inductor.link_libtorch:
+            libraries_dirs.append(TORCH_LIB_PATH)
 
     return include_dirs, libraries_dirs, libraries
 
@@ -2691,7 +2694,14 @@ class CppBuilder:
             else:
                 self._cflags_args += f"-{cflag} "
 
-        for definition in BuildOption.get_definitions():
+        definitions = BuildOption.get_definitions()
+        if not _IS_WINDOWS and (
+            self._precompiling or BuildOption.precompiled_header or self._preprocessing
+        ):
+            # AOTInductor and JIT enable PCH independently. Mark actual PCH builds
+            # and consumers, rather than all builds with either config enabled.
+            definitions = [*definitions, "TORCH_INDUCTOR_USE_PCH"]
+        for definition in definitions:
             if _IS_WINDOWS:
                 self._definitions_args += f"/D {definition} "
             else:

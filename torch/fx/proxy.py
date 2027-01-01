@@ -10,6 +10,7 @@ import types
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import fields, is_dataclass
+from math import ceil as _ceil, floor as _floor
 from typing import Any, cast, Never, TypeVar
 
 import torch
@@ -168,11 +169,22 @@ _COPY_META_FIELDS = [
 ]
 
 
-# Set of (filename, co_name) pairs registered as user-code anchors. Frames
-# matching any entry are preserved by ``_filter_traceback_frames`` when
-# ``_record_forward_stack_traces_only`` is True. Populated via
-# ``_register_stack_trace_anchor`` (e.g. by ``annotate_fn``).
+# _is_forward_frame also matches functions not named forward when their
+# (filename, co_name) pair is registered as an anchor, e.g. by annotate_fn.
 _STACK_TRACE_ANCHORS: set[tuple[str, str]] = set()
+
+
+def _is_forward_frame(filename: str, name: str) -> bool:
+    if not (
+        name == "forward"
+        or normalize_path_separator(filename).endswith("torch/__init__.py")
+        or (filename, name) in _STACK_TRACE_ANCHORS
+    ):
+        return False
+
+    from torch.fx.experimental.symbolic_shapes import uninteresting_files
+
+    return filename not in uninteresting_files()
 
 
 def _register_stack_trace_anchor(fn: Callable[..., Any]) -> None:
@@ -283,11 +295,25 @@ class TracerBase:
             node.meta["nn_module_stack"] = copy.copy(self.module_stack)
 
         if self.record_stack_traces and not node.stack_trace:
-            user_stack_summary = CapturedTraceback.extract().summary()
-            if user_stack_summary:
-                user_stack_summary = self._filter_traceback_frames(user_stack_summary)
+            captured = CapturedTraceback.extract()
+            filter_frames = self._filter_traceback_frames
+            # Only bypass the original method bound to this tracer. It shares
+            # _is_forward_frame with this path; overrides need the full stack.
+            if (
+                self._record_forward_stack_traces_only
+                and isinstance(filter_frames, types.MethodType)
+                and filter_frames.__self__ is self
+                and filter_frames.__func__ is _DEFAULT_STACK_FILTER
+            ):
+                user_stack_summary = captured.summary(
+                    lookup_lines=False, frame_filter=_is_forward_frame
+                )
+            else:
+                user_stack_summary = captured.summary(lookup_lines=False)
                 if user_stack_summary:
-                    node.stack_trace = "".join(user_stack_summary.format()).strip()
+                    user_stack_summary = filter_frames(user_stack_summary)
+            if user_stack_summary:
+                node.stack_trace = "".join(user_stack_summary.format()).strip()
 
         log.debug("create_node %s", node)
         return node
@@ -295,43 +321,29 @@ class TracerBase:
     def _filter_traceback_frames(
         self, user_stack_summary: traceback.StackSummary
     ) -> traceback.StackSummary:
-        # This method can be overridden to customize the frame filtering logic
-        # for the recorded stack trace
-        user_frames: list[traceback.FrameSummary] = []
+        # Overrides receive the full stack. Reading frame.line here loads the
+        # source even for frames that the filter later discards.
         if self._record_forward_stack_traces_only:
-            user_frames = [
-                frame
-                for frame in user_stack_summary
-                if (
-                    frame.name == "forward"
-                    or normalize_path_separator(frame.filename).endswith(
-                        "torch/__init__.py"
-                    )
-                    or (frame.filename, frame.name) in _STACK_TRACE_ANCHORS
-                )
-            ]
-        else:
-            first_forward = -1
-            for i, frame in enumerate(user_stack_summary):
-                if frame.name == "forward":
-                    user_frames = user_stack_summary[i:]
-                    first_forward = i
-                    break
-
-            # Not having a "forward" call in the stacktrace implies the
-            # stacktrace will probably be irrelevant
-            if first_forward == -1:
-                user_frames: list[traceback.FrameSummary] = []
+            return traceback.StackSummary.from_list(
+                [
+                    frame
+                    for frame in user_stack_summary
+                    if _is_forward_frame(frame.filename, frame.name)
+                ]
+            )
 
         from torch.fx.experimental.symbolic_shapes import uninteresting_files
 
-        user_frames = [
-            frame
-            for frame in user_frames
-            if frame.filename not in uninteresting_files()
-        ]
-
-        return traceback.StackSummary.from_list(user_frames)
+        for i, frame in enumerate(user_stack_summary):
+            if frame.name == "forward":
+                return traceback.StackSummary.from_list(
+                    [
+                        f
+                        for f in user_stack_summary[i:]
+                        if f.filename not in uninteresting_files()
+                    ]
+                )
+        return traceback.StackSummary()
 
     @compatibility(is_backward_compatible=True)
     def proxy(self, node: Node) -> "Proxy":
@@ -522,6 +534,9 @@ class TracerBase:
         return Attribute(obj, "keys")()
 
 
+_DEFAULT_STACK_FILTER = TracerBase._filter_traceback_frames
+
+
 def _get_seq_nr(node_name: str = "") -> int | None:
     """
     Returns the seq_nr node meta for the current proxy node that we're creating.
@@ -703,6 +718,17 @@ class Proxy:
 
     def __abs__(self) -> "Proxy":
         return self.tracer.create_proxy("call_function", operator.abs, (self,), {})
+
+    def __round__(self, ndigits: Any = None) -> "Proxy":
+        args = (self,) if ndigits is None else (self, ndigits)
+        return self.tracer.create_proxy("call_function", round, args, {})
+
+    # Use the original math functions: temporary autowrap targets break pickling.
+    def __floor__(self) -> "Proxy":
+        return self.tracer.create_proxy("call_function", _floor, (self,), {})
+
+    def __ceil__(self) -> "Proxy":
+        return self.tracer.create_proxy("call_function", _ceil, (self,), {})
 
     def __bool__(self) -> bool:
         if self.tracer.trace_asserts:
@@ -979,3 +1005,11 @@ _create_arg_bypass[list] = lambda self, a: [self.create_arg(elem) for elem in a]
 _create_arg_bypass[dict] = _create_arg_dict
 _create_arg_bypass[immutable_list] = _create_arg_bypass[list]
 _create_arg_bypass[immutable_dict] = _create_arg_bypass[dict]
+
+# The types that no TracerBase.create_arg override in torch treats specially, so
+# the overrides can look these up before running their own, slower checks.
+_create_arg_common = {
+    t: handler
+    for t, handler in _create_arg_bypass.items()
+    if t not in (torch.Tensor, torch.SymInt, torch.SymFloat, torch.SymBool)
+}

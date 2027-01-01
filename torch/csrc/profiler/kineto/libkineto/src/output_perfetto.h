@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -72,7 +73,7 @@ struct DistributedIdentity {
 //
 // Thread safety: NOT internally synchronized per instance; the kineto
 // profiler serialises calls per logger instance.
-class PerfettoTraceLogger {
+class PerfettoTraceLogger : public ActivityLogger {
  public:
   // `packet_compression_enabled` controls whether flushed batches are wrapped
   // in `zstd_compressed_packets`.
@@ -86,24 +87,51 @@ class PerfettoTraceLogger {
   explicit PerfettoTraceLogger(
       bool packet_compression_enabled = true,
       size_t drain_every_n_events = kDefaultDrainEveryNEvents);
-  virtual ~PerfettoTraceLogger();
+  // Standalone ActivityLogger constructor: streams into `<traceFileName>.tmp`
+  // on `handleTraceStart` and atomically renames to `traceFileName` in
+  // `finalizeTrace(config, buffers, endTime)`.
+  explicit PerfettoTraceLogger(
+      const std::string& traceFileName,
+      bool packet_compression_enabled = true,
+      size_t drain_every_n_events = kDefaultDrainEveryNEvents);
+  // Explicit `const char*` overload so string literals bind to the path
+  // constructor rather than converting to `bool`.
+  explicit PerfettoTraceLogger(
+      const char* traceFileName,
+      bool packet_compression_enabled = true,
+      size_t drain_every_n_events = kDefaultDrainEveryNEvents);
+  ~PerfettoTraceLogger() override;
 
   PerfettoTraceLogger(const PerfettoTraceLogger&) = delete;
   PerfettoTraceLogger& operator=(const PerfettoTraceLogger&) = delete;
   PerfettoTraceLogger(PerfettoTraceLogger&&) = delete;
   PerfettoTraceLogger& operator=(PerfettoTraceLogger&&) = delete;
 
+  using ActivityLogger::handleTraceStart;
   void handleTraceStart(
       const std::unordered_map<std::string, std::string>& metadata,
-      const std::string& deviceProperties);
+      const std::string& deviceProperties) override;
 
-  void handleDeviceInfo(const libkineto::DeviceInfo& info);
-  void handleResourceInfo(const libkineto::ResourceInfo& info);
+  void handleDeviceInfo(const libkineto::DeviceInfo& info, int64_t time = 0)
+      override;
+  void handleResourceInfo(const libkineto::ResourceInfo& info, int64_t time = 0)
+      override;
   void handleOverheadInfo(
       const ActivityLogger::OverheadInfo& info,
-      int64_t time);
-  void handleTraceSpan(const TraceSpan& span);
-  void handleActivity(const ITraceActivity& activity);
+      int64_t time) override;
+  void handleTraceSpan(const TraceSpan& span) override;
+  void handleActivity(const ITraceActivity& activity) override;
+  void handleGenericActivity(
+      const libkineto::GenericTraceActivity& activity) override;
+  void finalizeMemoryTrace(const std::string& fileName, const Config& config)
+      override;
+  void finalizeTrace(
+      const Config& config,
+      std::unique_ptr<ActivityBuffers> buffers,
+      int64_t endTime) override;
+  std::error_code writeError() const override {
+    return writeError_;
+  }
 
   // Open the output file and write the initial trace preamble. Must be called
   // before any
@@ -124,8 +152,9 @@ class PerfettoTraceLogger {
     return outputFileName_;
   }
 
-  // Complete the trace — flush any pending data and finalize the
-  // output. Must be called once per trace, after the last
+  // Complete the trace — flush any pending data, close the output fd,
+  // and (for path-constructed loggers) atomically rename the `.tmp`
+  // file into place. Must be called once per trace, after the last
   // `handle*()` call.
   void finalizeTrace();
 
@@ -193,7 +222,8 @@ class PerfettoTraceLogger {
   // Emit a structured `GpuRenderStageEvent` packet for a GPU activity
   // (CONCURRENT_KERNEL, GPU_MEMCPY, GPU_MEMSET, or an unresolved fallback
   // GPU_USER_ANNOTATION).
-  // The event lands on a `gpu_track` keyed by `(gpu_id, hw_queue_iid)`.
+  // When a hardware track is emitted, its hw_queue_id matches the
+  // specification referenced by the event's sequence-local hw_queue_iid.
   // `stageIid` selects which `InternedGpuRenderStageSpecification` the
   // event references. When `hwQueueIidOverride` is set the event lands on that
   // fixed HW queue spec instead of the channel-derived per-channel
@@ -239,6 +269,7 @@ class PerfettoTraceLogger {
     uint64_t gpuUuid{0};
     uint64_t channelsUuid{0};
     uint64_t queueUuid{0};
+    uint64_t hwQueueId{0};
   };
   struct GenericGpuLogicalTrack {
     uint64_t apiUuid{0};
@@ -277,7 +308,8 @@ class PerfettoTraceLogger {
       int64_t rootDeviceId,
       int64_t queueDeviceId,
       uint64_t hwQueueIid,
-      const HwQueueKey& hwQueueKey);
+      const HwQueueKey& hwQueueKey,
+      std::string_view queueName);
   std::optional<GenericGpuLogicalTrack> getOrCreateGenericGpuLogicalTrack(
       int64_t deviceId,
       int64_t resourceId,
@@ -353,6 +385,8 @@ class PerfettoTraceLogger {
   void maybeFlush();
   // Serialize and flush `writer_->batch` to `outputFd_`.
   void drainToFile();
+  // Drain buffered packets and close `outputFd_` without renaming `.tmp`.
+  void flushAndCloseOutput();
   // Latched true on the first `finalizeTrace()` call. Lets the
   // destructor short-circuit a redundant second call.
   bool finalized_{false};
@@ -464,7 +498,6 @@ class PerfettoTraceLogger {
   std::unordered_map<uint64_t, std::string> genericGpuIdentityByUuid_;
   std::unordered_map<int64_t, uint64_t> genericGpuRootUuidByDevice_;
   std::unordered_map<int64_t, uint64_t> genericGpuChannelsUuidByDevice_;
-  std::unordered_map<std::string, uint64_t> genericGpuHwQueueUuidByKey_;
   std::unordered_map<std::string, uint64_t> genericGpuApiUuidByName_;
   std::unordered_map<std::string, uint64_t> genericGpuLogicalDeviceUuidByKey_;
   std::unordered_map<std::string, uint64_t> genericGpuLogicalQueueUuidByKey_;
@@ -500,12 +533,19 @@ class PerfettoTraceLogger {
   template <typename Fn>
   void trace(const Fn& fn) const;
 
+  // Target final filename when constructed as a standalone ActivityLogger
+  // via `PerfettoTraceLogger(traceFileName, ...)`. Empty when driven via
+  // explicit `initializeOutputStream` / `finalizeOutputFile`.
+  std::string traceFileName_;
   std::string outputFileName_;
   std::string openedOutputFileName_;
   int outputFd_{-1};
   // Set once any drain write to `outputFd_` fails; further drains are
   // skipped so a partial write can't produce a silently truncated trace.
   bool outputWriteFailed_{false};
+  // First open/write/rename failure encountered while writing the trace.
+  // Exposed via `writeError()` so `ActivityTrace::save` can throw.
+  std::error_code writeError_;
   std::unique_ptr<WriterState> writer_;
 
   // Process-stable kernel iid allocator for `InternedComputeKernel` /
@@ -539,10 +579,8 @@ class PerfettoTraceLogger {
   std::unordered_map<std::string, uint64_t> hwQueueIidByName_;
   uint64_t nextHwQueueIid_{kGpuOtherStageIid + 1};
 
-  // Remaps ROCm global hardware-queue handles (raw `hsa_queue` values) to
-  // a small per-device ordinal for display, so a lane renders as
-  // "Queue #1" instead of a giant handle. The lane is still keyed on the
-  // raw handle via `hwQueueIidByChannel_`; this only affects the name.
+  // Remap process-local ROCm `hsa_queue` IDs to small per-device ordinals
+  // for display ("Queue #1"). This affects only the name, not queue identity.
   std::unordered_map<int64_t, std::unordered_map<uint64_t, uint64_t>>
       hsaQueueDisplayIndex_;
   // Look up (or allocate) the per-device display ordinal for an

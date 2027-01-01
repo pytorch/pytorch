@@ -761,9 +761,11 @@ def _dynamo_graph_capture_for_export(
 
             constraints: list[Constraint] | None = _constraints
 
-            from . import reset  # type: ignore[attr-defined]
+            from . import _reset  # type: ignore[attr-defined]
 
-            reset()
+            # Programs exported or compiled earlier in this process still index
+            # into the kernel side tables.
+            _reset(reset_side_tables=False)
 
             dynamo_config_ctx = torch._dynamo.config.patch(
                 specialize_int=True,

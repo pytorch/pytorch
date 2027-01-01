@@ -1693,6 +1693,69 @@ class TestForeachDevice(TestCase):
             rtol=0,
         )
 
+    @skipXPU
+    @dtypes(*floating_types())
+    def test_addcmul_neg_one_fma_parity(self, device, dtype):
+        # value=-1 should use fma(-tensor1, tensor2, input), just as
+        # value=1 uses fma(tensor1, tensor2, input), rather than rounding
+        # tensor1 * tensor2 first.
+        inputs = [make_tensor((8192,), dtype=dtype, device=device)]
+        tensor1s = [make_tensor((8192,), dtype=dtype, device=device)]
+        tensor2s = [make_tensor((8192,), dtype=dtype, device=device)]
+        expected = [
+            torch.addcmul(inp, -t1, t2, value=1.0)
+            for inp, t1, t2 in zip(inputs, tensor1s, tensor2s)
+        ]
+
+        self.assertEqual(
+            [
+                torch.addcmul(inp, t1, t2, value=-1.0)
+                for inp, t1, t2 in zip(inputs, tensor1s, tensor2s)
+            ],
+            expected,
+            atol=0,
+            rtol=0,
+        )
+        self.assertEqual(
+            torch.foreach.addcmul(inputs, tensor1s, tensor2s, value=-1.0),
+            expected,
+            atol=0,
+            rtol=0,
+        )
+
+    @onlyAccelerator
+    @skipXPU
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_addcmul_cpu_cuda_parity(self, device, dtype):
+        # CPU and CUDA should round addcmul the same way for every value,
+        # not just for the single-FMA cases.
+        inputs = make_tensor((8192,), dtype=dtype, device="cpu")
+        tensor1 = make_tensor((8192,), dtype=dtype, device="cpu")
+        tensor2 = make_tensor((8192,), dtype=dtype, device="cpu")
+        # Transpose only one operand so TensorIterator cannot coalesce all
+        # three into a contiguous loop and must exercise the CPU scalar lambda.
+        cases = [
+            (inputs, tensor1, tensor2),
+            (
+                inputs.reshape(128, 64),
+                tensor1.reshape(64, 128).t(),
+                tensor2.reshape(128, 64),
+            ),
+        ]
+        for inputs, tensor1, tensor2 in cases:
+            for value in (1.0, -1.0, 2.5, 0.37):
+                self.assertEqual(
+                    torch.addcmul(inputs, tensor1, tensor2, value=value),
+                    torch.addcmul(
+                        inputs.to(device),
+                        tensor1.to(device),
+                        tensor2.to(device),
+                        value=value,
+                    ).cpu(),
+                    atol=0,
+                    rtol=0,
+                )
+
     @onlyAccelerator
     def test_0dim_tensor_overload_exception(self, device):
         # check exceptions of fast path

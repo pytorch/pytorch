@@ -361,6 +361,9 @@ def _cute_call(
     return op(*args, **kwargs)
 
 
+ALIASED_VIEW_OPS = ("view", "reshape", "squeeze")
+
+
 def lower_gemm_epilogue_fx_node(
     kernel: "GemmEpilogueCuteDSLKernel",
     env: dict[torch.fx.Node, Any],
@@ -369,7 +372,7 @@ def lower_gemm_epilogue_fx_node(
     context: str,
 ) -> Any:
     """Lower one ordinary FX expression through the shared CuTeDSL frontend."""
-    if _cute_op_name(node.target) in ("view", "reshape", "squeeze"):
+    if _cute_op_name(node.target) in ALIASED_VIEW_OPS:
         return _cute_arg(node.args[0], env, context)
     if node.target is operator.getitem:
         source = _cute_arg(node.args[0], env, context)

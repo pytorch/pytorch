@@ -2,8 +2,10 @@
 import contextlib
 import inspect
 import operator
+import re
 import sys
 import unittest
+import warnings
 from collections import defaultdict
 from contextlib import contextmanager
 from unittest import mock
@@ -13,6 +15,7 @@ import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch._dynamo.testing import (
     check_dynamic_shape_capture,
+    CompileCounter,
     EagerAndRecordGraphs,
     normalize_gm,
     same,
@@ -576,7 +579,7 @@ class CtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled.dtype, torch.float32)
 
     def test_autocast_ctor_signature_is_pinned(self):
-        # builder.py and ctx_manager.py each hard-code this parameter list, in
+        # wrap_autocast and ctx_manager.py each hard-code this parameter list, in
         # attribute-name and parameter-name form respectively; a new or reordered
         # constructor parameter has to be reflected in both.
         self.assertEqual(
@@ -2423,6 +2426,613 @@ class GraphModule(torch.nn.Module):
         ):
             ContextWrappingVariable(target_values={"key": "val"})
 
+    def test_catch_watchings1(self):
+        cnt = CompileCounter()
+
+        @torch.compile(backend=cnt, fullgraph=True)
+        def fn(x):
+            with warnings.catch_warnings(record=True):
+                return x.sin()
+
+        x = torch.randn(8)
+        self.assertEqual(fn(x), x.sin())
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_catch_watchings2(self):
+        cnt = CompileCounter()
+
+        @torch.compile(backend=cnt, fullgraph=True)
+        def fn(x):
+            return x.sin(), warnings.catch_warnings(record=True)
+
+        x = torch.randn(8)
+        _, a = fn(x)
+        _, b = fn(x)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertIsInstance(a, warnings.catch_warnings)
+        self.assertIsInstance(b, warnings.catch_warnings)
+        self.assertIsNot(a, b)
+
+    def test_catch_warnings_explicit_enter_exit(self):
+        cnt = CompileCounter()
+
+        @torch.compile(backend=cnt, fullgraph=True)
+        def fn(x):
+            cm = warnings.catch_warnings(record=True)
+            log = cm.__enter__()
+            y = x.sin()
+            cm.__exit__(None, None, None)
+            return y, log
+
+        x = torch.randn(8)
+        y, log = fn(x)
+        self.assertEqual(y, x.sin())
+        self.assertEqual(log, [])
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_inference_mode(self):
+        @torch.inference_mode()
+        def func(x, y):
+            return x.add(1.0) + y
+
+        x = torch.ones(4, requires_grad=True)
+        y = torch.ones(4, requires_grad=True)
+        ref = func(x, y)
+        opt_func = torch.compile(func, backend="eager")
+
+        x1 = torch.ones(4, requires_grad=True)
+        res = opt_func(x1, y)
+        self.assertTrue(same(ref, res))
+        self.assertTrue(same(x, x1))
+
+    def test_inference_mode_param(self):
+        def fn(x):
+            p = torch.nn.Parameter(x, requires_grad=False)
+            return x * p
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+
+        with torch.inference_mode():
+            x = torch.rand(4)
+            ref = fn(x)
+            res = opt_fn(x)
+            self.assertEqual(ref, res)
+
+    def _make_sourceless_cls_getter(self, cls):
+        # The tests below cover a method whose closure Dynamo reaches with no
+        # source. A plain A().method(x) no longer does that: an instance built
+        # inside the compiled function is sourced through its class, which has
+        # a source (_compile_local_instance_call covers that path). The getter
+        # returned here reaches cls.method with no source instead. If Dynamo
+        # learns to source a class dict behind a metaclass like _Meta (see
+        # gh-202448), these tests stop reaching the sourceless path: the
+        # *_graph_breaks tests then fail on their gb_type assertions, while
+        # test_sourceless_bound_method_in_closure, which makes none, would keep
+        # passing.
+        #
+        # _Meta shadows __dict__ with a property, so Dynamo cannot source the
+        # class dict of _Holder.
+        class _Meta(type):
+            __dict__ = property(lambda c: type.__dict__["__dict__"].__get__(c))
+
+        # _Holder keeps cls.method in that unsourceable class dict.
+        class _Holder(metaclass=_Meta):
+            target = cls.method
+
+        # type's own __dict__ descriptor reads _Holder's dict past the property
+        # and returns the raw function, with no source.
+        _get_dunder_dict = type.__dict__["__dict__"].__get__
+
+        # _Proxy keeps the get_A()().method(x) call shape and passes a fresh
+        # cls() as self, as A().method(x) does.
+        class _Proxy:
+            def method(self, x):
+                return _get_dunder_dict(_Holder)["target"](cls(), x)
+
+        return lambda: _Proxy
+
+    def _compile_local_instance_call(self, cls, x, fullgraph=True):
+        # The call _make_sourceless_cls_getter stands in for: cls().method(x) on
+        # an instance built inside the compiled function. cls has a source, so
+        # the method is sourced through its MRO and its closure cells are
+        # tracked, which avoids the graph break the sourceless path takes.
+        def fn(x):
+            return cls().method(x)
+
+        torch._dynamo.reset()
+        return torch.compile(fn, backend="eager", fullgraph=fullgraph)(x)
+
+    @parametrize("local_instance", [False, True])
+    @parametrize(
+        "grad_mode_decorator",
+        ["no_grad", "enable_grad", "dual_level"],
+    )
+    def test_sourceless_bound_method_in_closure(
+        self, grad_mode_decorator, local_instance
+    ):
+        # local_instance=True calls A().method(x) on an instance built inside the
+        # compiled function, which is sourced through A; False reaches A.method
+        # with no source (see _make_sourceless_cls_getter).
+        def getter(cls):
+            if local_instance:
+                return lambda: cls
+            return self._make_sourceless_cls_getter(cls)
+
+        # Each case makes the decorator's state change observable.
+        if grad_mode_decorator == "no_grad":
+
+            class A:
+                @torch.no_grad()
+                def method(self, x):
+                    return x + 1
+
+            get_A = getter(A)
+
+            def fn(x):
+                return get_A()().method(x)
+
+        elif grad_mode_decorator == "enable_grad":
+
+            class A:
+                @torch.enable_grad()
+                def method(self, x):
+                    return x + 1
+
+            get_A = getter(A)
+
+            def fn(x):
+                with torch.no_grad():
+                    return get_A()().method(x)
+
+        else:
+
+            class A:
+                @torch.autograd.forward_ad.dual_level()
+                def method(self, x):
+                    return x + torch.autograd.forward_ad._current_level
+
+            get_A = getter(A)
+
+            def fn(x):
+                return get_A()().method(x)
+
+        x = torch.tensor(1.0, requires_grad=True)
+        ref = fn(x)
+        torch._dynamo.reset()
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        res = opt_fn(x)
+        self.assertEqual(ref, res)
+        if grad_mode_decorator in ("no_grad", "enable_grad"):
+            self.assertEqual(ref.requires_grad, res.requires_grad)
+
+    def test_sourceless_bound_method_in_closure_set_grad_enabled_graph_breaks(self):
+        # set_grad_enabled.clone() is excluded because its constructor needs an arg.
+        class A:
+            @torch.set_grad_enabled(False)
+            def method(self, x):
+                return x + 1
+
+        get_A = self._make_sourceless_cls_getter(A)
+
+        def fn(x):
+            return get_A()().method(x)
+
+        x = torch.tensor(1.0, requires_grad=True)
+        ref = fn(x)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=False)
+        res = opt_fn(x)
+        self.assertEqual(ref, res)
+        self.assertEqual(ref.requires_grad, res.requires_grad)
+
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(
+            ctx.exception.gb_type,
+            "Sourceless _DecoratorContextManager method reconstruction unsupported",
+        )
+
+        res = self._compile_local_instance_call(A, x, fullgraph=False)
+        self.assertEqual(ref, res)
+        self.assertEqual(ref.requires_grad, res.requires_grad)
+        # Sourced, the decorator's ctx_factory still calls set_grad_enabled.clone,
+        # which lives in a module Dynamo skips.
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            self._compile_local_instance_call(A, x)
+        self.assertEqual(
+            ctx.exception.gb_type, "Attempted to call function marked as skipped"
+        )
+
+    @parametrize("mode", [True, False])
+    def test_sourceless_bound_method_in_closure_inference_mode_graph_breaks(self, mode):
+        # inference_mode.clone() needs a source to guard self.mode.
+        class A:
+            @torch.inference_mode(mode)
+            def method(self, x):
+                return x + 1
+
+        get_A = self._make_sourceless_cls_getter(A)
+
+        def fn(x):
+            return get_A()().method(x)
+
+        x = torch.tensor(1.0, requires_grad=True)
+        ref = fn(x)
+        torch._dynamo.reset()
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=False)
+        res = opt_fn(x)
+        self.assertEqual(ref, res)
+        self.assertEqual(torch.is_inference(ref), torch.is_inference(res))
+
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(
+            ctx.exception.gb_type,
+            "Sourceless _DecoratorContextManager method reconstruction unsupported",
+        )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual(ref, res)
+        self.assertEqual(torch.is_inference(ref), torch.is_inference(res))
+
+    def test_sourced_inference_mode_clone_guards_on_mode(self):
+        im = torch.inference_mode(True)
+
+        @im
+        def fn(x):
+            return x + 1
+
+        x = torch.tensor(1.0)
+
+        torch._dynamo.reset()
+        res1 = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(torch.is_inference(res1), True)
+
+        im.mode = False
+        # No reset: the guard on im.mode must trigger recompilation.
+        res2 = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(torch.is_inference(res2), False)
+
+    def test_sourceless_generic_ctx_manager_with_usage_graph_breaks(self):
+        class MyCM:
+            def __init__(self):
+                self.entered = 0
+                self.exited = 0
+
+            def __enter__(self):
+                self.entered += 1
+                return self
+
+            def __exit__(self, *a):
+                self.exited += 1
+                return False
+
+        def make_method(cm):
+            local_cm = cm
+
+            def method(self, x):
+                with local_cm:
+                    return x + 1
+
+            return method
+
+        class A:
+            method = make_method(MyCM())
+
+        get_A = self._make_sourceless_cls_getter(A)
+
+        def fn(x):
+            return get_A()().method(x)
+
+        x = torch.tensor(1.0)
+        ref = fn(x)
+        cm = A.method.__closure__[0].cell_contents
+        self.assertEqual((cm.entered, cm.exited), (1, 1))
+
+        torch._dynamo.reset()
+        res = torch.compile(fn, backend="eager", fullgraph=False)(x)
+        self.assertEqual(ref, res)
+        self.assertEqual((cm.entered, cm.exited), (2, 2))
+
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(
+            ctx.exception.gb_type,
+            "Sourceless context manager without mutation support",
+        )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual(ref, res)
+        self.assertEqual((cm.entered, cm.exited), (3, 3))
+
+    def test_sourceless_generic_ctx_manager_method_call_graph_breaks(self):
+        class Counter:
+            def __init__(self):
+                self.log = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def rec(self, v):
+                self.log.append(v)
+                return len(self.log)
+
+        def make_method(counter):
+            local_counter = counter
+
+            def method(self, x):
+                return x + local_counter.rec(1)
+
+            return method
+
+        class A:
+            method = make_method(Counter())
+
+        get_A = self._make_sourceless_cls_getter(A)
+
+        def fn(x):
+            return get_A()().method(x)
+
+        x = torch.tensor(1.0)
+        ref = fn(x)
+        counter = A.method.__closure__[0].cell_contents
+        self.assertEqual((ref.item(), counter.log), (2.0, [1]))
+
+        torch._dynamo.reset()
+        res = torch.compile(fn, backend="eager", fullgraph=False)(x)
+        self.assertEqual((res.item(), counter.log), (3.0, [1, 1]))
+
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(
+            ctx.exception.gb_type,
+            "Sourceless context manager without mutation support",
+        )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual((res.item(), counter.log), (4.0, [1, 1, 1]))
+
+    def test_sourceless_decorator_ctx_manager_other_method_graph_breaks(self):
+        class MyCM(torch.utils._contextlib._DecoratorContextManager):
+            def __init__(self):
+                self.log = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def rec(self, v):
+                self.log.append(v)
+                return len(self.log)
+
+        def make_method(bound):
+            local_bound = bound
+
+            def method(self, x):
+                return x + local_bound(1)
+
+            return method
+
+        class A:
+            method = make_method(MyCM().rec)
+
+        get_A = self._make_sourceless_cls_getter(A)
+
+        def fn(x):
+            return get_A()().method(x)
+
+        cm = A.method.__closure__[0].cell_contents.__self__
+        x = torch.tensor(1.0)
+        ref = fn(x)
+        self.assertEqual((ref.item(), cm.log), (2.0, [1]))
+
+        torch._dynamo.reset()
+        res = torch.compile(fn, backend="eager", fullgraph=False)(x)
+        self.assertEqual((res.item(), cm.log), (3.0, [1, 1]))
+
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(
+            ctx.exception.gb_type,
+            "Sourceless _DecoratorContextManager method reconstruction unsupported",
+        )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual((res.item(), cm.log), (4.0, [1, 1, 1]))
+
+    def test_sourceless_decorator_ctx_manager_inherited_clone_graph_breaks(self):
+        class MyCM(torch.utils._contextlib._DecoratorContextManager):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def make_method(bound):
+            local_bound = bound
+
+            def method(self, x):
+                local_bound()
+                return x + 1
+
+            return method
+
+        class A:
+            method = make_method(MyCM().clone)
+
+        get_A = self._make_sourceless_cls_getter(A)
+
+        def fn(x):
+            return get_A()().method(x)
+
+        x = torch.tensor(1.0)
+        ref = fn(x)
+        torch._dynamo.reset()
+        res = torch.compile(fn, backend="eager", fullgraph=False)(x)
+        self.assertEqual(ref, res)
+
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(
+            ctx.exception.gb_type,
+            "Sourceless _DecoratorContextManager method reconstruction unsupported",
+        )
+
+        self.assertEqual(self._compile_local_instance_call(A, x), ref)
+
+    def test_sourceless_decorator_ctx_manager_mutating_method_graph_breaks(self):
+        class MyCM(torch.utils._contextlib._DecoratorContextManager):
+            def __init__(self):
+                self.n = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def bump(self):
+                self.n = self.n + 1
+                return self.n
+
+        def make_method(bound):
+            local_bound = bound
+
+            def method(self, x):
+                return x + local_bound()
+
+            return method
+
+        class A:
+            method = make_method(MyCM().bump)
+
+        get_A = self._make_sourceless_cls_getter(A)
+
+        def fn(x):
+            return get_A()().method(x)
+
+        cm = A.method.__closure__[0].cell_contents.__self__
+        x = torch.tensor(1.0)
+        ref = fn(x)
+        self.assertEqual((ref.item(), cm.n), (2.0, 1))
+
+        torch._dynamo.reset()
+        res = torch.compile(fn, backend="eager", fullgraph=False)(x)
+        self.assertEqual((res.item(), cm.n), (3.0, 2))
+
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(
+            ctx.exception.gb_type,
+            "Sourceless _DecoratorContextManager method reconstruction unsupported",
+        )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual((res.item(), cm.n), (4.0, 3))
+
+    @parametrize("delete", [False, True])
+    def test_sourceless_bound_clone_self_mutation_graph_breaks(self, delete):
+        def make_method(bound):
+            def method(self, x):
+                if delete:
+                    del bound.__self__.foo
+                else:
+                    bound.__self__.foo = 1
+                return x + 1
+
+            return method
+
+        ctx_manager = torch.no_grad()
+        if delete:
+            ctx_manager.foo = 0
+
+        class A:
+            method = make_method(ctx_manager.clone)
+
+        get_A = self._make_sourceless_cls_getter(A)
+
+        def fn(x):
+            return get_A()().method(x)
+
+        x = torch.tensor(1.0)
+        ref = fn(x)
+        if delete:
+            ctx_manager.foo = 0
+        else:
+            del ctx_manager.foo
+
+        torch._dynamo.reset()
+        res = torch.compile(fn, backend="eager", fullgraph=False)(x)
+        self.assertEqual(ref, res)
+        if delete:
+            self.assertFalse(hasattr(ctx_manager, "foo"))
+            ctx_manager.foo = 0
+        else:
+            self.assertEqual(ctx_manager.foo, 1)
+
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(
+            ctx.exception.gb_type,
+            "Attribute mutation on an untracked user-defined object",
+        )
+
+        if not delete:
+            del ctx_manager.foo
+        self.assertEqual(self._compile_local_instance_call(A, x), ref)
+        if delete:
+            self.assertFalse(hasattr(ctx_manager, "foo"))
+        else:
+            self.assertEqual(ctx_manager.foo, 1)
+
+    def test_contextlib_closing(self):
+        import contextlib
+
+        class Closeable:
+            def __init__(self):
+                self.close_count = 0
+
+            def close(self):
+                self.close_count += 1
+
+        def fn(t, obj, raise_error):
+            caught = False
+            try:
+                with contextlib.closing(obj) as resource:
+                    same_object = resource is obj
+                    if raise_error:
+                        raise ValueError("test error")
+            except ValueError:
+                caught = True
+
+            return t + obj.close_count, same_object, caught
+
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        t = torch.tensor(0.0)
+
+        for raise_error in (False, True):
+            with self.subTest(raise_error=raise_error):
+                eager_obj = Closeable()
+                compiled_obj = Closeable()
+                expected = (t + 1, True, raise_error)
+
+                self.assertEqual(fn(t, eager_obj, raise_error), expected)
+                self.assertEqual(compiled_fn(t, compiled_obj, raise_error), expected)
+                self.assertEqual(eager_obj.close_count, 1)
+                self.assertEqual(compiled_obj.close_count, 1)
+
 
 class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
     def test_cuda_use_mem_pool_fx_cse_preserves_distinct_contexts(self):
@@ -2709,6 +3319,32 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
                 mempool_enter = source.index("with torch.cuda.use_mem_pool(")
                 stream_enter = source.index("with stream")
                 self.assertLess(mempool_enter, stream_enter)
+
+    @requires_cuda_and_triton
+    def test_cuda_use_mem_pool_block_not_reused_outside_pool_inductor(self):
+        torch.cuda.empty_cache()
+
+        def fn(pool, x, t):
+            with torch.cuda.use_mem_pool(pool):
+                u = t * 0.5
+            # The event sync wraps u in an ordering barrier that renames it.
+            e = torch.cuda.Event()
+            e.record()
+            return x * 2 + (u + 1).sum(dim=0, keepdim=True)
+
+        pool = torch.cuda.MemPool()
+        x, t = (torch.randn(64, 64, device="cuda") for _ in range(2))
+        expected = fn(pool, x, t)
+        res = torch.compile(fn, backend="inductor", fullgraph=True)(pool, x, t)
+        torch.cuda.synchronize()
+        self.assertEqual(res, expected)
+        # res is allocated outside the pool, so it must not take over u's block.
+        ptr = res.data_ptr()
+        in_pool = any(
+            seg["address"] <= ptr < seg["address"] + seg["total_size"]
+            for seg in torch.cuda.memory.memory_snapshot(pool.id)
+        )
+        self.assertFalse(in_pool)
 
     @requires_cuda_and_triton
     @unittest.skipIf(torch.cuda.device_count() < 2, "requires multiple cuda devices")
@@ -4880,7 +5516,12 @@ class GraphModule(torch.nn.Module):
         y = ctx.__enter__()
         self.assertEqual(y, x.cos() + 1)
 
-        with self.assertRaisesRegex(AttributeError, "args"):
+        # CPython gh-163064 changed the error for re-entering from AttributeError
+        # to RuntimeError, so take the expected error from eager.
+        with self.assertRaises((AttributeError, RuntimeError)) as eager:
+            fn(x, ctx)
+        err = eager.exception
+        with self.assertRaisesRegex(type(err), re.escape(str(err))):
             torch.compile(backend="eager", fullgraph=False)(fn)(x, ctx)
 
     def test_disable_ctx_manager(self):

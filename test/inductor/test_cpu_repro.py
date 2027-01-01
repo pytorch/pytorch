@@ -42,6 +42,7 @@ from torch._prims_common import is_float_dtype
 from torch.autograd.functional import vjp
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.nn import functional as F
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     get_gcc_major_version,
     HardwareClassification,
@@ -165,6 +166,126 @@ class CPUReproTests(TestCase):
     hw_classification = HardwareClassification.CPU
     common = check_model
 
+    @parametrize("size,simdlen", [(1, 1), (32, None), (65, None)])
+    @parametrize("dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16])
+    @parametrize(
+        "op,x_value,y_value",
+        [
+            ("minimum", -0.0, 0.0),
+            ("minimum", 0.0, -0.0),
+            ("maximum", -0.0, 0.0),
+            ("maximum", 0.0, -0.0),
+        ],
+    )
+    def test_minimum_maximum_signed_zero(
+        self, dtype, op, x_value, y_value, size, simdlen
+    ):
+        # Eager CPU keeps the first operand on zero ties in scalar and SIMD
+        # kernels. Check every lane, including the tail at size 65.
+        def fn(x, y):
+            return getattr(torch, op)(x, y)
+
+        x = torch.full((size,), x_value, dtype=dtype)
+        y = torch.full((size,), y_value, dtype=dtype)
+        expected = fn(x, y)
+        with config.patch({"cpp.simdlen": simdlen}):
+            metrics.reset()
+            actual, code = run_and_get_cpp_code(
+                torch.compile(fn, backend="inductor", fullgraph=True), x, y
+            )
+            prefix = "min" if op == "minimum" else "max"
+            if simdlen == 1:
+                self.assertIn(f"{prefix}_keep_first(", code)
+            else:
+                check_metrics_vec_kernel_count(1)
+                if _can_check_vec_metrics():
+                    self.assertIn(f"{prefix}_keep_first_vec(", code)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(torch.signbit(actual), torch.signbit(expected))
+
+    @parametrize("size,simdlen", [(1, 1), (65, None)])
+    @parametrize("dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("nan_position", ["first", "second"])
+    @parametrize("op", ["minimum", "maximum"])
+    def test_minimum_maximum_nan_propagation(
+        self, dtype, op, nan_position, size, simdlen
+    ):
+        nan = float("nan")
+
+        def fn(x, y):
+            return getattr(torch, op)(x, y)
+
+        x = torch.full((size,), nan if nan_position == "first" else 1.0, dtype=dtype)
+        y = torch.full((size,), 1.0 if nan_position == "first" else nan, dtype=dtype)
+        with config.patch({"cpp.simdlen": simdlen}):
+            metrics.reset()
+            actual, code = run_and_get_cpp_code(
+                torch.compile(fn, backend="inductor", fullgraph=True), x, y
+            )
+            prefix = "min" if op == "minimum" else "max"
+            if simdlen == 1:
+                self.assertIn(f"{prefix}_keep_first(", code)
+            else:
+                check_metrics_vec_kernel_count(1)
+                if _can_check_vec_metrics():
+                    self.assertIn(f"{prefix}_keep_first_vec(", code)
+
+        self.assertTrue(torch.isnan(actual).all())
+        self.assertEqual(actual, fn(x, y))
+
+    @parametrize("size,simdlen", [(3, 1), (65, None)])
+    @parametrize("dtype", [torch.bool, torch.int32, torch.int64])
+    @parametrize("op", ["minimum", "maximum"])
+    def test_minimum_maximum_integral(self, op, dtype, size, simdlen):
+        def fn(x, y):
+            return getattr(torch, op)(x, y)
+
+        if dtype is torch.bool:
+            x = torch.tensor([True, False, True])
+            y = torch.tensor([False, True, True])
+        else:
+            x = torch.tensor([1, 5, -3], dtype=dtype)
+            y = torch.tensor([2, 5, -7], dtype=dtype)
+        x = x.repeat(22)[:size]
+        y = y.repeat(22)[:size]
+        with config.patch({"cpp.simdlen": simdlen}):
+            actual = torch.compile(fn, backend="inductor", fullgraph=True)(x, y)
+
+        self.assertEqual(actual, fn(x, y))
+
+    @parametrize("size,simdlen", [(5, 1), (65, None)])
+    @parametrize("dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("op", ["clamp", "clamp_min", "clamp_max"])
+    @parametrize("bound", [-0.0, 0.0])
+    def test_clamp_signed_zero(self, op, bound, dtype, size, simdlen):
+        def fn(x):
+            if op == "clamp":
+                return torch.clamp(x, bound, bound)
+            return getattr(torch, op)(x, bound)
+
+        x = torch.tensor([-2.0, -0.0, 0.0, 0.5, 2.0], dtype=dtype).repeat(13)[:size]
+        expected = fn(x)
+        with config.patch({"cpp.simdlen": simdlen}):
+            actual = torch.compile(fn, backend="inductor", fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(torch.signbit(actual), torch.signbit(expected))
+
+    @parametrize("dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16])
+    @parametrize(
+        "lower,upper", [(1.0, -1.0), (float("nan"), 1.0), (-1.0, float("nan"))]
+    )
+    def test_clamp_tensor_bounds(self, dtype, lower, upper):
+        def fn(x, lo, hi):
+            return torch.clamp(x, lo, hi)
+
+        x = torch.tensor([-2.0, -0.0, 0.0, 0.5, 2.0], dtype=dtype).repeat(13)
+        lo = torch.full_like(x, lower)
+        hi = torch.full_like(x, upper)
+        expected = fn(x, lo, hi)
+        actual = torch.compile(fn, backend="inductor", fullgraph=True)(x, lo, hi)
+        self.assertEqual(actual, expected)
+
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_backed_symint_compile(self):
         def fn(x):
@@ -178,6 +299,16 @@ class CPUReproTests(TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "to be True"):
             compiled(torch.rand(101, 101))
+
+    def test_piecewise_loop_size(self):
+        def fn(x):
+            n = torch.sym_ite(x.shape[0] < 10, x.shape[0], x.shape[0] + 1)
+            return x.new_ones(n)
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        for n in (7, 12):
+            x = torch.randn(n, 5)
+            self.assertEqual(compiled(x), fn(x))
 
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_compound_backed_symint_compile(self):
@@ -708,6 +839,19 @@ class CPUReproTests(TestCase):
         compiled = torch.compile(torch.func.grad(fn), backend="inductor", dynamic=True)
         result = compiled(x)
         torch.testing.assert_close(result, expected)
+
+    def test_compile_dynamic_nested_roll(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209573
+        def fn(x, w):
+            y = F.conv2d(x, w, padding=1)
+            y = F.interpolate(y, scale_factor=0.5, mode="nearest")
+            y = torch.roll(y, shifts=(1, -1), dims=(2, 3))
+            return torch.roll(y, shifts=(1, -1), dims=(2, 3))
+
+        x = torch.randn(1, 128, 2, 4, dtype=torch.bfloat16)
+        w = torch.randn(1, 128, 2, 2, dtype=torch.bfloat16)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        torch.testing.assert_close(compiled(x, w), fn(x, w))
 
     @config.patch(freezing=True)
     @requires_mkl
@@ -1711,6 +1855,24 @@ class CPUReproTests(TestCase):
                 torch._dynamo.reset()
                 actual, code = run_and_get_cpp_code(torch.compile(fn), x)
             self.assertEqual(".exp_u20()" in code, enabled)
+            self.assertEqual(actual, fn(x), atol=1e-6, rtol=1e-5)
+
+    @requires_vectorization
+    def test_vec_exp_u20_sigmoid(self):
+        def fn(x):
+            return torch.sigmoid(x)
+
+        x = torch.randn(4, 24) * 10
+        # exp_u20 rounds to 0 below -104 and clamps above 88.7.
+        x[3, :11] = torch.tensor(
+            [-math.inf, -1e30, -200, -104.5, -88.8, 88.8, 104.5, 200, 1e30, math.inf]
+            + [math.nan]
+        )
+        for enabled in (False, True):
+            with config.patch({"cpp.vec_exp_u20": enabled}):
+                torch._dynamo.reset()
+                actual, code = run_and_get_cpp_code(torch.compile(fn), x)
+            self.assertEqual(".neg().exp_u20()" in code, enabled)
             self.assertEqual(actual, fn(x), atol=1e-6, rtol=1e-5)
 
     @requires_vectorization
@@ -2959,6 +3121,18 @@ class CPUReproTests(TestCase):
                     torch._dynamo.reset()
                     metrics.reset()
                     self.common(fn, (x, two))
+
+    @parametrize("dtype", (torch.int8, torch.int16, torch.int32, torch.int64))
+    def test_neg_abs_int_min_wraps(self, dtype):
+        # https://github.com/pytorch/pytorch/issues/198555
+        n = 67
+        x = torch.tensor([torch.iinfo(dtype).min, 1, -3, 7], dtype=dtype).repeat(17)[:n]
+        for fn in (lambda x: (-x).flip(0) < 0, lambda x: x.abs().flip(0) >= 0):
+            for simdlen in simd_lengths_to_test():
+                with config.patch({"cpp.simdlen": simdlen}):
+                    torch._dynamo.reset()
+                    metrics.reset()
+                    self.common(fn, (x,))
 
     def test_int_div(self):
         def fn(x, y):
@@ -4800,6 +4974,24 @@ class CPUReproTests(TestCase):
         x[4, 0] = -100
         x[1, 3] = 100
         self.common(argmin_argmax_fn, (x,))
+
+    def test_argmax_argmin_dynamic_shape_index(self):
+        # https://github.com/pytorch/pytorch/issues/209197
+        def fn(x):
+            y = F.interpolate(x, scale_factor=0.5, mode="nearest")
+            return torch.argmax(y), torch.argmin(y)
+
+        x = torch.randn(3, 2, 4, 5)
+        for simdlen in simd_lengths_to_test():
+            with config.patch({"cpp.simdlen": simdlen}):
+                torch._dynamo.reset()
+                metrics.reset()
+                compiled = torch.compile(
+                    fn, backend="inductor", fullgraph=True, dynamic=True
+                )
+                self.assertEqual(compiled(x), fn(x))
+                # Both reductions fuse into one vectorized kernel.
+                check_metrics_vec_kernel_count(1)
 
     @requires_vectorization
     def test_argmax_argmin_cpptile2d_2d_input(self):
@@ -8149,14 +8341,6 @@ class CPUReproTests(TestCase):
             self.assertTrue(cpu_pointwise.has_large_inner_fn())
         self.assertFalse(cpu_pointwise.has_large_inner_fn())
 
-        cuda_pointwise = Pointwise(
-            device=torch.device("cuda"),
-            dtype=torch.float32,
-            inner_fn=inner_opcount_fn,
-            ranges=[1],
-        )
-        self.assertTrue(cuda_pointwise.has_large_inner_fn())
-
         def inner_tanh_fn(index):
             return ops.tanh(ops.load("in0", index[0]))
 
@@ -8217,16 +8401,6 @@ class CPUReproTests(TestCase):
             self.assertTrue(cpu_storage.has_exceeded_max_reads())
         self.assertFalse(cpu_storage.has_exceeded_max_reads())
 
-        cuda_storage = StorageBox(
-            Pointwise(
-                device=torch.device("cuda"),
-                dtype=torch.float32,
-                inner_fn=inner_reads_fn,
-                ranges=[10],
-            )
-        )
-        self.assertTrue(cuda_storage.has_exceeded_max_reads())
-
     def test_masked_bool_vec(self):
         # Regression test for gh-198613
         def fn_cmp_slice(a):
@@ -8263,6 +8437,46 @@ class CPUReproTests(TestCase):
                 self.common(fn, (a,))
             self.common(fn_bitwise_bool, (a, b))
 
+
+class CPUReproTestsDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_device_realization_thresholds(self, device):
+        from torch._inductor.ir import Pointwise, StorageBox
+        from torch._inductor.virtualized import ops
+
+        def inner_opcount_fn(index):
+            value = ops.constant(0.0, torch.float32)
+            for _ in range(45):
+                value = ops.add(value, ops.constant(1.0, torch.float32))
+            return value
+
+        accel_pointwise = Pointwise(
+            device=torch.device(device),
+            dtype=torch.float32,
+            inner_fn=inner_opcount_fn,
+            ranges=[1],
+        )
+        self.assertTrue(accel_pointwise.has_large_inner_fn())
+
+        def inner_reads_fn(index):
+            value = ops.constant(0.0, torch.float32)
+            for i in range(10):
+                value = ops.add(value, ops.load(f"in{i}", index[0]))
+            return value
+
+        accel_storage = StorageBox(
+            Pointwise(
+                device=torch.device(device),
+                dtype=torch.float32,
+                inner_fn=inner_reads_fn,
+                ranges=[10],
+            )
+        )
+        self.assertTrue(accel_storage.has_exceeded_max_reads())
+
+
+instantiate_device_type_tests(CPUReproTestsDevice, globals(), except_for="cpu")
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
