@@ -1714,11 +1714,12 @@ if torch._has_frozendict:
                 tx.output.frozendict_members = set()
             for key, value in items.items():
                 value = value.unwrap()
+                # Register the source before is_tensor() can resolve a lazy alias.
+                for vt in (key.vt, value):
+                    tx.output.frozendict_members.add(vt.source or vt)
                 if not value.is_tensor():
                     self.unsupported("frozendict value")
                 self.check_tensor_alias(tx, value)
-                for vt in (key.vt, value):
-                    tx.output.frozendict_members.add(vt.source or vt)
             self.items = items
 
         @staticmethod
