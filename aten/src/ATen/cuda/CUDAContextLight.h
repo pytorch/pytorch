@@ -24,6 +24,10 @@
 #endif
 
 #include <c10/core/Allocator.h>
+#ifdef USE_ROCM
+#include <c10/core/Stream.h>
+#include <c10/util/ArrayRef.h>
+#endif
 #include <c10/cuda/CUDAFunctions.h>
 
 namespace c10 {
@@ -142,6 +146,10 @@ TORCH_CUDA_CPP_API cublasLtHandle_t getCurrentCUDABlasLtHandleIfAvailable();
 // while stream capture is active. Pre-stock the shared free list so other
 // threads (e.g. autograd workers) can reserve one mid-capture.
 TORCH_CUDA_CPP_API void ensureCublasLtHandlesAvailable(size_t n);
+// Prepare this thread's handles on the current and listed streams and stock
+// a spare per distinct stream for a backward worker.
+TORCH_CUDA_CPP_API void prepareCublasLtHandlesForCapture(
+    c10::ArrayRef<c10::Stream> side_streams);
 // With caching disabled, under capture getCurrentCUDABlasHandle() returns a
 // capture handle: one per (thread, device), with no rocBLAS arena, shared by
 // every stream the thread uses in the capture. Each request points it at the
