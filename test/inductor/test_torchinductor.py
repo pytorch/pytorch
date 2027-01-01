@@ -23256,6 +23256,82 @@ if RUN_GPU and GPU_TYPE == "cuda":
     class CudaScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
         hw_classification = HardwareClassification.CUDA
 
+        @config.patch(strict_pointwise=True)
+        @parametrize("foreach", (False, True))
+        def test_sub_alpha_fma(self, device, foreach):
+            # Rounding the product before subtraction changes the residual.
+            a = torch.full((8,), 1.5, device=device, dtype=torch.float32)
+            b = torch.full_like(a, 1 + 2**-23)
+
+            def fn(x, y):
+                if foreach:
+                    return torch._foreach_sub([x], [y], alpha=1.5)[0]
+                return torch.sub(x, y, alpha=1.5)
+
+            self.assertEqual(
+                torch.compile(fn, fullgraph=True)(a, b), fn(a, b), atol=0, rtol=0
+            )
+
+        @config.patch({"strict_pointwise": True, "triton.autotune_pointwise": False})
+        @dtypes(torch.float16, torch.float32)
+        def test_sub_alpha_half_overflow(self, device, dtype):
+            # The FP32 FMA rounds to 65520, which overflows when cast to FP16.
+            # A single round directly to FP16 would produce 65504 instead.
+            a = torch.full((8,), 65504.0, device=device, dtype=dtype)
+            b = torch.full_like(a, -25.0)
+
+            def fn(x, y):
+                if dtype == torch.float16:
+                    return torch._foreach_sub([x], [y], alpha=0.64)[0]
+                return torch.sub(x, y, alpha=0.64).half()
+
+            self.assertEqual(
+                torch.compile(fn, fullgraph=True)(a, b), fn(a, b), atol=0, rtol=0
+            )
+
+        @config.patch({"triton.cudagraphs": True, "graph_partition": True})
+        def test_sub_cpu_scalar(self, device):
+            def fn(x, y):
+                return torch.sub(x, y, alpha=1.5)
+
+            x = torch.full((8,), 1.5, device=device, dtype=torch.float32)
+            y = torch.tensor(1.0, device="cpu", dtype=torch.float32)
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, y)
+            self.assertEqual(out, fn(x, y), atol=0, rtol=0)
+            # CUDA graphs may copy y to the GPU, but it is still a CPU scalar
+            # for eager rounding. A GPU scalar input uses the tensor kernel.
+            self.assertIn("tl.load", "\n".join(codes))
+            self.assertNotIn("tl.fma", "\n".join(codes))
+            y_gpu = torch.tensor(1 + 2**-23, device=device, dtype=torch.float32)
+            actual = torch.compile(fn, fullgraph=True)(x, y_gpu)
+            self.assertEqual(actual, fn(x, y_gpu), atol=0, rtol=0)
+
+        @config.patch(always_keep_tensor_constants=False)
+        def test_sub_inlined_cpu_scalar(self, device):
+            x = torch.ones(8, device=device, dtype=torch.float32)
+            y = torch.tensor(0.5, device="cpu", dtype=torch.float32)
+            graph = make_fx(lambda a: (torch.sub(a, y, alpha=1.5),))(x)
+            compiled, codes = run_and_get_code(compile_fx_inner, graph, [x])
+            self.assertEqual(compiled([x])[0], torch.sub(x, y, alpha=1.5))
+            self.assertIn("tl.load", "\n".join(codes))
+            self.assertNotIn("tl.fma", "\n".join(codes))
+
+        @parametrize("dynamic", (False, True))
+        def test_sub_integer_alpha(self, device, dynamic):
+            x = torch.full((8,), -0.0, device=device, dtype=torch.float32)
+            y = torch.ones_like(x)
+
+            def fn(a, b, alpha):
+                return torch.sub(a, b, alpha=alpha)
+
+            compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+            # Just above an FP32 midpoint, INT64_MIN, and a signed zero.
+            for alpha in (2**62 + 2**38 + 1, -(2**63), 0):
+                expected = fn(x, y, alpha)
+                actual = compiled(x, y, alpha)
+                self.assertEqual(actual, expected, atol=0, rtol=0)
+                self.assertEqual(actual.signbit(), expected.signbit())
+
         @dtypes(torch.bfloat16, torch.float16)
         def test_add_alpha(self, device, dtype):
             x = torch.linspace(-0.1, 0.1, 1024, device=device).to(dtype)

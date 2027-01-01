@@ -1210,6 +1210,7 @@ for _pointwise_name in (
     "trunc",
     "fmod",
     "remainder",
+    "fma_rn_f32",
     "identity",
     "isnan",
     "isinf",
@@ -9207,13 +9208,53 @@ relu = register_pointwise(aten.relu)
 sigmoid = register_pointwise_numeric_ldf64(aten.sigmoid)
 sqrt = register_pointwise_numeric_ldf64(aten.sqrt)
 square = register_pointwise(aten.square)
-sub = register_pointwise(
+_sub = register_pointwise(
     aten.sub,
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
     symint_args=True,
 )
+
+
+@register_lowering(aten.sub.Tensor, type_promotion_kind=None, symint_args=True)
+def sub(a, b, *, alpha=1):
+    # Check before broadcasting. CPU scalars can be moved to the GPU for
+    # CUDA graphs, so only treat a 0-d tensor as a GPU operand if it came
+    # directly from a GPU input. Eager scalar kernels can round differently.
+    if (
+        alpha is None
+        or statically_known_true(alpha == 1)
+        or not all(
+            isinstance(t, TensorBox) and (t.get_size() or t.is_input_buffer())
+            for t in (a, b)
+        )
+        or a.get_device_or_error().type != "cuda"
+        or b.get_device() != a.get_device()
+        or not is_triton(a)
+        or get_promoted_dtype(
+            a, b, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+        )
+        != torch.float32
+    ):
+        return _sub(a, b, alpha=alpha)
+
+    # Like sub_out, convert alpha to float32 before negating. Avoid both
+    # integer overflow and double rounding through a Python float.
+    alpha = _sym_to_expr(alpha)
+    if isinstance(alpha, int):
+        alpha = torch.scalar_tensor(alpha, dtype=torch.float32, device="cpu").item()
+
+    def inner(x, y):
+        scale = (
+            ops.value_expr(alpha, torch.float32)
+            if isinstance(alpha, sympy.Basic)
+            else ops.constant(alpha, torch.float32)
+        )
+        return ops.fma_rn_f32(y, ops.neg(scale), x)
+
+    inputs = broadcast_tensors(to_dtype(a, torch.float32), to_dtype(b, torch.float32))
+    return make_pointwise(inner)(*inputs)
 
 
 def _with_positional_alpha(lowering, self, other, alpha=1):
