@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import sys
 import types
 from typing import Any, TYPE_CHECKING
 
@@ -101,8 +102,12 @@ class _Installation:
         module: types.ModuleType,
         code: types.CodeType,
         function_names: list[_FunctionId],
+        function_scopes: dict[_FunctionId, str],
     ) -> None:
+        # The functions run in `module`; each name is bound where it is loaded.
         for function_name in function_names:
+            scope_module = function_scopes.get(function_name)
+            scope = sys.modules[scope_module] if scope_module else module
             if code.co_freevars:
                 # Resume functions with freevars need a factory that takes a
                 # closure tuple, matching install_resume_function_global in
@@ -115,10 +120,10 @@ class _Installation:
                 ) -> types.FunctionType:
                     return types.FunctionType(_code, _globals, _name, None, closure)
 
-                self.bind(module, function_name, _make_fn)
+                self.bind(scope, function_name, _make_fn)
             else:
                 fn = types.FunctionType(code, module.__dict__, function_name)
-                self.bind(module, function_name, fn)
+                self.bind(scope, function_name, fn)
 
     def bind_backends(
         self,
