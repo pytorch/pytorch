@@ -1,12 +1,14 @@
 #include <ATen/ceil_div.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/driver_api.h>
 
 #include <torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemory-inl.cuh>
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/env.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/nvshmem_extension.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/nvshmem_nccl/NVSHMEMSymmetricMemory.hpp>
+#include <torch/csrc/distributed/c10d/symm_mem/nvshmem_nccl/ShmemDeviceState.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/nvshmem_nccl/nccl_shmem.cuh>
 #include <torch/custom_class.h>
 
@@ -510,11 +512,26 @@ ShmemOps shmem_ops() {
       static_cast<ShmemCompareOp>(3)};
 }
 
+// Points the module's torch_nvshmem_state global (_nvshmem_nccl_triton.ll) at
+// the current device's ShmemDeviceState.
 void nvshmemx_cumodule_init(uintptr_t module) {
-  TORCH_CHECK(
-      false,
-      "Triton NVSHMEM kernels are not supported yet by the NCCL-based "
-      "NVSHMEM backend");
+  CUdeviceptr global = 0;
+  size_t size = 0;
+  auto res = c10::cuda::DriverAPI::get()->cuModuleGetGlobal_(
+      &global, &size, reinterpret_cast<CUmodule>(module), "torch_nvshmem_state");
+  // The kernel does not use the state.
+  if (res == CUDA_ERROR_NOT_FOUND) {
+    return;
+  }
+  C10_CUDA_DRIVER_CHECK(res);
+  const uint64_t state =
+      ShmemDeviceContext::get(c10::cuda::current_device()).device_state();
+  TORCH_CHECK(size == sizeof(state), "unexpected torch_nvshmem_state size");
+  AT_CUDA_CHECK(cudaMemcpy(
+      reinterpret_cast<void*>(global),
+      &state,
+      sizeof(state),
+      cudaMemcpyHostToDevice));
 }
 
 // Comms are keyed by membership and outlive their groups, so there is nothing

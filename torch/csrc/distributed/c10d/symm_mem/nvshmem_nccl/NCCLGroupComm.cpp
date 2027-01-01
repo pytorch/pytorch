@@ -3,10 +3,12 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemoryUtils.hpp>
+#include <torch/csrc/distributed/c10d/symm_mem/nvshmem_nccl/ShmemDeviceState.hpp>
 
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <utility>
 
 namespace c10d::nvshmem_extension {
@@ -81,6 +83,12 @@ NCCLGroupComm& get_group_comm(
   NVSHMEM_NCCL_CHECK(
       ncclDevCommCreate(gc->comm, &reqs, &gc->devcomm),
       "ncclDevCommCreate failed for group " + group_name);
+  std::vector<int> world(resolve_process_group("0")->getSize());
+  std::iota(world.begin(), world.end(), 0);
+  gc->spans_world = global_ranks == world;
+  if (gc->spans_world) {
+    ShmemDeviceContext::get(device_idx).set_world_comm(*gc);
+  }
   entry = std::move(gc);
   return *entry;
 }
