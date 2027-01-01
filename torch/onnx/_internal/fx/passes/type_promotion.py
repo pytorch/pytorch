@@ -1039,6 +1039,13 @@ _GENERATED_ATEN_TYPE_PROMOTION_RULE_SET = {
 # Manually curated extra type promotion rules. Please see NOTE [Update type promotion rule]
 # before adding new rules.
 _EXTRA_TYPE_PROMOTION_RULE_SET = {
+    # torch._refs only defines the canonical cat op, so its aliases need explicit rules.
+    ElementwiseTypePromotionRule(
+        "aten", "concat", [0], [], ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
+    ),
+    ElementwiseTypePromotionRule(
+        "aten", "concatenate", [0], [], ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
+    ),
     # torch._refs skips type promotion decoration for `clamp_min` and `clamp_max` since
     # the call is routed to the decorated `aten.clamp` op.
     ElementwiseTypePromotionRule(
