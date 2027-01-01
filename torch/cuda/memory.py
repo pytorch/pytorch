@@ -10,6 +10,7 @@ import pickle
 import sys
 import threading
 import warnings
+import weakref
 from collections.abc import Callable
 from inspect import signature
 from typing import Any, Literal, TYPE_CHECKING
@@ -32,6 +33,7 @@ from .green_contexts import get_num_locality_domains, is_localization_supported
 
 
 if TYPE_CHECKING:
+    from torch._inductor.cudagraph_trees import CUDAGraphTreeManager
     from torch.types import Device
 
 
@@ -1837,6 +1839,49 @@ class LocalizedAllocator(_CUDAAllocator):
     def device_id(self) -> int:
         r"""Return the CUDA device index associated with this allocator."""
         return self._localized_allocator.device_id
+
+
+class _LocalizationMemPool(MemPool):
+    r"""Pool for the branch outputs of :func:`torch.cuda.localize` code.
+
+    Outside CUDA Graph Trees, each localization uses its own scratch pool.
+    During warmup and recording, all scratch pools in one locality domain
+    resolve to the same graph pool owned by the device's tree manager.
+    Replay uses the recorded addresses without allocating from either pool.
+    """
+
+    def __init__(self, domain: int | None = None) -> None:
+        self._device = torch.cuda.current_device()
+        self._domain = domain
+        self._domain_allocator = (
+            LocalizedAllocator(domain).allocator() if domain is not None else None
+        )
+        super().__init__(self._domain_allocator)
+        self.tree_manager: weakref.ReferenceType[CUDAGraphTreeManager] | None = None
+
+    def _bind_to_manager(self, manager: "CUDAGraphTreeManager") -> None:
+        owner = self.tree_manager() if self.tree_manager is not None else None
+        if owner is manager:
+            return
+        if owner is not None and owner.graph is not None:
+            raise RuntimeError(
+                "A localization MemPool is already used by the CUDA graphs of "
+                "another thread. torch.cuda.localize supports running a "
+                "localized model's CUDA graphs from a single thread only."
+            )
+        if manager.device_index != self._device:
+            raise RuntimeError("Localization pool and CUDA graph devices must match")
+        if self._domain not in manager.external_pools:
+            with torch.cuda.device(self._device):
+                manager.external_pools[self._domain] = MemPool(self._domain_allocator)
+        self.tree_manager = weakref.ref(manager)
+
+    @property
+    def cudagraph_pool(self) -> MemPool:
+        owner = self.tree_manager() if self.tree_manager is not None else None
+        if owner is None:
+            raise RuntimeError("No CUDA graph manager for localization pool")
+        return owner.external_pools[self._domain]
 
 
 class HostMemPool(_HostMemPool):
