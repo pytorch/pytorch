@@ -1687,7 +1687,7 @@ def reinplace_inplaceable_ops_core(
 
             if can_inplace(node, mutated_args, foreach_copybacks):
                 for copy_node in foreach_copybacks:
-                    replacements[copy_node] = copy_node.args[0]
+                    replacements[copy_node] = cast(torch.fx.Node, copy_node.args[0])
                 replacements.update(result_replacements)
 
                 node.target = inplaceable_op.inplace_op
