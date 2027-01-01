@@ -610,40 +610,73 @@ def _check_supported_callable_arg(
         )
 
 
+def _same_node_args(
+    a_nodes: Iterable[Any],
+    b_nodes: Iterable[Any],
+    node_map: dict[torch.fx.Node, torch.fx.Node],
+) -> bool:
+    for arg_a, arg_b in zip(a_nodes, b_nodes):
+        if isinstance(arg_a, torch.fx.Node):
+            if node_map[arg_a] != arg_b:
+                return False
+        elif isinstance(arg_a, slice):
+            if not isinstance(arg_b, slice):
+                return False
+            if not _same_node_args(
+                (arg_a.start, arg_a.stop, arg_a.step),
+                (arg_b.start, arg_b.stop, arg_b.step),
+                node_map,
+            ):
+                return False
+        elif not constants_identical(arg_a, arg_b):
+            # This is a catch-all for everything else. `slice` was a
+            # surprise but can there be other data structures that can
+            # contain fx.Nodes in them? Float constants are compared
+            # bitwise: two graphs differing only by 0.0 vs -0.0 must not
+            # be deduplicated, and identical nan constants should be.
+            return False
+    return True
+
+
+def _fake_tensor_cache_key(
+    value: torch.Tensor, fake_mode: "FakeTensorMode | CppFakeTensorMode"
+) -> list[Any]:
+    from torch._subclasses._fake_tensor_utils import _CacheKeyState
+    from torch._subclasses.fake_tensor import extract_tensor_metadata
+
+    result: list[Any] = []
+    state = _CacheKeyState(fake_mode.shape_env)
+    metadata = extract_tensor_metadata(value)
+    metadata._flatten_into(result, fake_mode, state)
+    return result
+
+
+def _same_placeholder_values(
+    a_value: Any, b_value: Any, fake_mode: "FakeTensorMode | CppFakeTensorMode"
+) -> bool:
+    if isinstance(a_value, torch.Tensor):
+        if not isinstance(b_value, torch.Tensor):
+            return False
+        a_key = _fake_tensor_cache_key(a_value, fake_mode)
+        if a_key != _fake_tensor_cache_key(b_value, fake_mode):
+            return False
+    elif isinstance(a_value, torch.SymInt):
+        if not isinstance(b_value, torch.SymInt):
+            return False
+        if a_value is not b_value:
+            return False
+    return True
+
+
 def are_same_graph_modules(
     fn_name: str,
     a_mod: GraphModule,
     b_mod: GraphModule,
     fake_mode: "FakeTensorMode | CppFakeTensorMode",
 ) -> bool:
-    from torch._subclasses._fake_tensor_utils import _CacheKeyState
-    from torch._subclasses.fake_tensor import extract_tensor_metadata
-
     # Maps the equivalent nodes from a to b
     # pyrefly: ignore [implicit-any]
     node_map = {}
-
-    def check_all_args(a_nodes: Iterable[Any], b_nodes: Iterable[Any]) -> bool:
-        for arg_a, arg_b in zip(a_nodes, b_nodes):
-            if isinstance(arg_a, torch.fx.Node):
-                if node_map[arg_a] != arg_b:
-                    return False
-            elif isinstance(arg_a, slice):
-                if not isinstance(arg_b, slice):
-                    return False
-                if not check_all_args(
-                    (arg_a.start, arg_a.stop, arg_a.step),
-                    (arg_b.start, arg_b.stop, arg_b.step),
-                ):
-                    return False
-            elif not constants_identical(arg_a, arg_b):
-                # This is a catch-all for everything else. `slice` was a
-                # surprise but can there be other data structures that can
-                # contain fx.Nodes in them? Float constants are compared
-                # bitwise: two graphs differing only by 0.0 vs -0.0 must not
-                # be deduplicated, and identical nan constants should be.
-                return False
-        return True
 
     for a_node, b_node in zip(a_mod.graph.nodes, b_mod.graph.nodes):
         if a_node.op != b_node.op:
@@ -652,34 +685,14 @@ def are_same_graph_modules(
         if a_node.op == "placeholder":
             a_value = a_node.meta["example_value"]
             b_value = b_node.meta["example_value"]
-
-            if isinstance(a_value, torch.Tensor):
-                if not isinstance(b_value, torch.Tensor):
-                    return False
-                # Extract fake tensor metadata for a and b and then compare
-                # pyrefly: ignore [implicit-any]
-                a_result = []
-                state = _CacheKeyState(fake_mode.shape_env)
-                a_metadata = extract_tensor_metadata(a_value)
-                a_metadata._flatten_into(a_result, fake_mode, state)
-
-                b_result = []
-                state = _CacheKeyState(fake_mode.shape_env)
-                b_metadata = extract_tensor_metadata(b_value)
-                b_metadata._flatten_into(b_result, fake_mode, state)
-                if a_result != b_result:
-                    return False
-            elif isinstance(a_value, torch.SymInt):
-                if not isinstance(b_value, torch.SymInt):
-                    return False
-                if a_value is not b_value:
-                    return False
+            if not _same_placeholder_values(a_value, b_value, fake_mode):
+                return False
         elif a_node.op == "call_function":
             if a_node.target is not b_node.target:
                 return False
             a_flat, _ = pytree.tree_flatten((a_node.args, a_node.kwargs))
             b_flat, _ = pytree.tree_flatten((b_node.args, b_node.kwargs))
-            if not check_all_args(a_flat, b_flat):
+            if not _same_node_args(a_flat, b_flat, node_map):
                 hc_log.debug(
                     "%s: Graph comparison failed at node (call_function): %s",
                     fn_name,
@@ -691,7 +704,7 @@ def are_same_graph_modules(
                 return False
             a_flat, _ = pytree.tree_flatten((a_node.args, a_node.kwargs))
             b_flat, _ = pytree.tree_flatten((b_node.args, b_node.kwargs))
-            if not check_all_args(a_flat, b_flat):
+            if not _same_node_args(a_flat, b_flat, node_map):
                 hc_log.debug(
                     "%s: Graph comparison failed at node (call_method) : %s",
                     fn_name,
@@ -701,7 +714,7 @@ def are_same_graph_modules(
         elif a_node.op == "output":
             a_flat, _ = pytree.tree_flatten((a_node.args, a_node.kwargs))
             b_flat, _ = pytree.tree_flatten((b_node.args, b_node.kwargs))
-            if not check_all_args(a_flat, b_flat):
+            if not _same_node_args(a_flat, b_flat, node_map):
                 hc_log.debug("%s: Graph comparison failed at the output node", fn_name)
                 return False
         elif a_node.op == "get_attr":
@@ -728,6 +741,104 @@ def are_same_graph_modules(
     return True
 
 
+def _forced_graph_input(
+    a: VariableTracker,
+    idx: int,
+    tracer: "SubgraphTracer",
+    tx: "InstructionTranslatorBase",
+    sub_args_names: Sequence[str] | None,
+    overridden_bwd_args_dtypes: Sequence[torch.dtype | None] | None,
+) -> VariableTracker:
+    from .builder import wrap_fx_proxy_cls
+
+    if isinstance(a, LazyVariableTracker):
+        a = a.realize()
+    if isinstance(a, variables.TensorVariable):
+        node = a.maybe_fx_node()
+        if node is None:
+            raise AssertionError("Expected TensorVariable to have an fx node")
+        example_value = node.meta["example_value"]
+        if (
+            overridden_bwd_args_dtypes is not None
+            and overridden_bwd_args_dtypes[idx] is not None
+        ):
+            example_value = example_value.to(overridden_bwd_args_dtypes[idx])
+        arg_name = (
+            a.as_proxy().node.name if sub_args_names is None else sub_args_names[idx]
+        )
+        new_proxy = tracer.create_graph_input(arg_name, a.python_type(), example_value)
+        a = wrap_fx_proxy_cls(
+            target_cls=type(a),
+            tx=tx,
+            proxy=new_proxy,
+            example_value=example_value,
+        )
+    return a
+
+
+def _manual_graph_input(
+    a: VariableTracker,
+    idx: int,
+    sub_args: list[VariableTracker],
+    tracer: "SubgraphTracer",
+    tx: "InstructionTranslatorBase",
+    description: str,
+    sub_args_names: Sequence[str] | None,
+) -> VariableTracker:
+    from . import AutogradFunctionContextVariable
+    from .builder import wrap_fx_proxy_cls
+
+    if a.is_python_constant():
+        # This arg is not used in the body of the higher order op.
+        # Currently, this new input is added to make the calls
+        # happy, which expect a fixed number of arguments. In
+        # future, we can clean this up.
+        arg_name = (
+            "const_unused"
+            if sub_args_names is None
+            else f"const_unused_{sub_args_names[idx]}"
+        )
+        tracer.create_graph_input(arg_name, a.python_type(), a.as_python_constant())
+        return a
+    # Weird special case, we probably want to delete it or fold it
+    # into the next case (of `a` being placeable into a graph)
+    elif isinstance(a, AutogradFunctionContextVariable):
+        example_value = a.as_proxy().node.meta["example_value"]
+        arg_name = (
+            a.as_proxy().node.name if sub_args_names is None else sub_args_names[idx]
+        )
+        tracer.create_graph_input(arg_name, a.python_type(), example_value)
+        return a
+    # If `a` can be put into a graph
+    elif a.maybe_fx_node() is not None:
+        node = a.maybe_fx_node()
+        if node is None:
+            raise AssertionError(
+                "Expected a non-None fx node after maybe_fx_node() check"
+            )
+        example_value = node.meta.get("example_value", None)
+        arg_name = node.name if sub_args_names is None else sub_args_names[idx]
+        new_proxy = tracer.create_graph_input(arg_name, a.python_type(), example_value)
+        return wrap_fx_proxy_cls(
+            target_cls=type(a),
+            tx=tx,
+            proxy=new_proxy,
+            example_value=example_value,
+        )
+    # If `a` cannot be put into a graph
+    else:
+        # HOPs work much better if they use speculate_subgraph(set_subgraph_inputs="automatic").
+        unimplemented(
+            gb_type="HOP body taking non-Tensor as input",
+            context=str(sub_args),
+            explanation=f"{description} with body that accepts non-Tensors as input. "
+            f"Got type {a.python_type()} at index {idx}.",
+            hints=[
+                *graph_break_hints.USER_ERROR,
+            ],
+        )
+
+
 def validate_args_and_maybe_create_graph_inputs(
     sub_args: list[VariableTracker],
     tracer: "SubgraphTracer",
@@ -741,8 +852,7 @@ def validate_args_and_maybe_create_graph_inputs(
     inputs: the gradients an autograd.Function declares via
     ``ctx.set_output_grad_dtype``.
     """
-    from . import AutogradFunctionContextVariable
-    from .builder import SourcelessBuilder, wrap_fx_proxy_cls
+    from .builder import SourcelessBuilder
 
     if tracer.parent is None:
         raise AssertionError("tracer.parent must not be None")
@@ -780,100 +890,20 @@ def validate_args_and_maybe_create_graph_inputs(
         for idx, a in enumerate(sub_args):
             if not isinstance(a, VariableTracker):
                 raise AssertionError("Expected each sub_arg to be a VariableTracker")
-            new_arg = None
             if set_subgraph_inputs == "automatic":
                 args.append(a)
-                continue
             elif set_subgraph_inputs == "automatic_with_forced_inputs":
-                if isinstance(a, LazyVariableTracker):
-                    a = a.realize()
-                if isinstance(a, variables.TensorVariable):
-                    node = a.maybe_fx_node()
-                    if node is None:
-                        raise AssertionError(
-                            "Expected TensorVariable to have an fx node"
-                        )
-                    example_value = node.meta["example_value"]
-                    if (
-                        overridden_bwd_args_dtypes is not None
-                        and overridden_bwd_args_dtypes[idx] is not None
-                    ):
-                        example_value = example_value.to(
-                            overridden_bwd_args_dtypes[idx]
-                        )
-                    arg_name = (
-                        a.as_proxy().node.name
-                        if sub_args_names is None
-                        else sub_args_names[idx]
+                args.append(
+                    _forced_graph_input(
+                        a, idx, tracer, tx, sub_args_names, overridden_bwd_args_dtypes
                     )
-                    new_proxy = tracer.create_graph_input(
-                        arg_name, a.python_type(), example_value
-                    )
-                    a = wrap_fx_proxy_cls(
-                        target_cls=type(a),
-                        tx=tx,
-                        proxy=new_proxy,
-                        example_value=example_value,
-                    )
-                args.append(a)
-                continue
-
-            if a.is_python_constant():
-                # This arg is not used in the body of the higher order op.
-                # Currently, this new input is added to make the calls
-                # happy, which expect a fixed number of arguments. In
-                # future, we can clean this up.
-                arg_name = (
-                    "const_unused"
-                    if sub_args_names is None
-                    else f"const_unused_{sub_args_names[idx]}"
                 )
-                tracer.create_graph_input(
-                    arg_name, a.python_type(), a.as_python_constant()
-                )
-                new_arg = a
-            # Weird special case, we probably want to delete it or fold it
-            # into the next case (of `a` being placeable into a graph)
-            elif isinstance(a, AutogradFunctionContextVariable):
-                example_value = a.as_proxy().node.meta["example_value"]
-                arg_name = (
-                    a.as_proxy().node.name
-                    if sub_args_names is None
-                    else sub_args_names[idx]
-                )
-                tracer.create_graph_input(arg_name, a.python_type(), example_value)
-                new_arg = a
-            # If `a` can be put into a graph
-            elif a.maybe_fx_node() is not None:
-                node = a.maybe_fx_node()
-                if node is None:
-                    raise AssertionError(
-                        "Expected a non-None fx node after maybe_fx_node() check"
-                    )
-                example_value = node.meta.get("example_value", None)
-                arg_name = node.name if sub_args_names is None else sub_args_names[idx]
-                new_proxy = tracer.create_graph_input(
-                    arg_name, a.python_type(), example_value
-                )
-                new_arg = wrap_fx_proxy_cls(
-                    target_cls=type(a),
-                    tx=tx,
-                    proxy=new_proxy,
-                    example_value=example_value,
-                )
-            # If `a` cannot be put into a graph
             else:
-                # HOPs work much better if they use speculate_subgraph(set_subgraph_inputs="automatic").
-                unimplemented(
-                    gb_type="HOP body taking non-Tensor as input",
-                    context=str(sub_args),
-                    explanation=f"{description} with body that accepts non-Tensors as input. "
-                    f"Got type {a.python_type()} at index {idx}.",
-                    hints=[
-                        *graph_break_hints.USER_ERROR,
-                    ],
+                args.append(
+                    _manual_graph_input(
+                        a, idx, sub_args, tracer, tx, description, sub_args_names
+                    )
                 )
-            args.append(new_arg)
         return args
 
 
@@ -1138,6 +1168,98 @@ def get_hop_args(
     return args
 
 
+def _collect_graph_output_vts(
+    tx: "InstructionTranslatorBase",
+    subtracer: "SubgraphTracer",
+    output: VariableTracker,
+    allow_side_effects: bool,
+    filter_aliased_intermediates: bool,
+) -> list[VariableTracker]:
+    # NOTE: [Separation of graph outputs and output VTs]
+    # In Dynamo (outside of speculate_subgraph), VTs and the graph are
+    # separate concepts:
+    # - VTs (VariableTrackers) can "run ahead" and continue Dynamo tracing
+    # - The graph is just a side data structure tracking computation seen so far
+    #
+    # This separation is crucial for HOPs with non-proxyable outputs (e.g.,
+    # custom user-defined objects containing tensors). The function may return
+    # complex Python objects for Dynamo to continue tracing, but only the
+    # tensor/symint VTs need to be registered as actual graph outputs.
+    #
+    # Example:
+    #   class Foo:
+    #       def __init__(self, a, b):
+    #           self.a = a  # tensor
+    #           self.b = b  # tensor
+    #
+    #   def gn(x):
+    #       return Foo(torch.sin(x), torch.cos(x))
+    #
+    # Here, `output` VT is a UserDefinedObjectVariable wrapping Foo, but
+    # `graph_output_vts` contains only the tensor VTs (a and b) that should
+    # be actual FX graph outputs.
+    # Collect only tensor and symint VTs that should be graph outputs.
+    # We walk the output structure and extract proxyable VTs.
+    graph_output_vts: list[VariableTracker] = []
+
+    def visit(vt: VariableTracker) -> None:
+        if vt.is_tensor() or isinstance(
+            vt, (SymNodeVariable, CustomClassObjectVariable)
+        ):
+            graph_output_vts.append(vt)
+
+    VariableTracker.visit(visit, output, side_effects=tx.output.side_effects)
+
+    # NOTE - [Return subgraph intermediates as subgraph outputs]
+    # This helps HOPs which allow side effects. Consider the
+    # following example
+    #
+    # def gn(x, z):
+    #     o = torch.matmul(x, x) @ x
+    #     out = x.sin()
+    #     z.append(out)
+    #     return torch.cos(torch.sin(o))
+
+    # def fn(x):
+    #     z = []
+    #     out1 = torch.utils.checkpoint.checkpoint(
+    #         gn,
+    #         x,
+    #         z,
+    #         use_reentrant=False,
+    #     )
+    #     return out1, z[0]
+    #
+    # In this example, list `z` is in outer scope and gets appended
+    # in the subgraph with `out`. But `out` is not an output of the
+    # subgraph. This can cause issue because later on when the outer
+    # graph returns `z[0]` it needs to have access to the graph node
+    # `out`. To solve this problem, we just return all intermediates
+    # from the subgraph.
+
+    # TODO - Today this is supported only for AC. AC HOP gets
+    # desugared in AOTDispatcher so even though subgraph has extra
+    # unused outputs in Dynamo, its ok even if we don't DCE them in
+    # Dynamo. As AOTDispatcher desugars/inlines the subgraph, the
+    # subgraph boundary disappears. And even for AC, today this only
+    # works when the skip_fwd_side_effects_in_bwd_under_checkpoint
+    # flag is True, i.e., only when we allow side-effects. But, we
+    # want this to be supported for other Hops as well, specifically
+    # nested_compile_region and autograd.Function. Today, its safe
+    # because we error out on seeing a side-effect.
+
+    traced_externally = (
+        tx.output.current_tracer.traced_with_externally_visible_side_effects
+    )
+    has_side_effects = subtracer.side_effect_stack is not None or traced_externally
+    if (allow_side_effects or traced_externally) and has_side_effects:
+        extra_outputs = collect_intermediate_outputs(
+            tx, subtracer, graph_output_vts, filter_aliased_intermediates
+        )
+        graph_output_vts = graph_output_vts + extra_outputs
+    return graph_output_vts
+
+
 # TODO - The eventual goal is to replace
 # speculate_subgraph_with_auto_output_flattening with speculate_subgraph or
 # merge them two into one. We are following a staged approach because of
@@ -1352,90 +1474,9 @@ def speculate_subgraph_with_auto_output_flattening(
                 sub_kwargs,
             )
 
-            # NOTE: [Separation of graph outputs and output VTs]
-            # In Dynamo (outside of speculate_subgraph), VTs and the graph are
-            # separate concepts:
-            # - VTs (VariableTrackers) can "run ahead" and continue Dynamo tracing
-            # - The graph is just a side data structure tracking computation seen so far
-            #
-            # This separation is crucial for HOPs with non-proxyable outputs (e.g.,
-            # custom user-defined objects containing tensors). The function may return
-            # complex Python objects for Dynamo to continue tracing, but only the
-            # tensor/symint VTs need to be registered as actual graph outputs.
-            #
-            # Example:
-            #   class Foo:
-            #       def __init__(self, a, b):
-            #           self.a = a  # tensor
-            #           self.b = b  # tensor
-            #
-            #   def gn(x):
-            #       return Foo(torch.sin(x), torch.cos(x))
-            #
-            # Here, `output` VT is a UserDefinedObjectVariable wrapping Foo, but
-            # `graph_output_vts` contains only the tensor VTs (a and b) that should
-            # be actual FX graph outputs.
-            # Collect only tensor and symint VTs that should be graph outputs.
-            # We walk the output structure and extract proxyable VTs.
-            graph_output_vts: list[VariableTracker] = []
-
-            def visit(vt: VariableTracker) -> None:
-                if vt.is_tensor() or isinstance(
-                    vt, (SymNodeVariable, CustomClassObjectVariable)
-                ):
-                    graph_output_vts.append(vt)
-
-            VariableTracker.visit(visit, output, side_effects=tx.output.side_effects)
-
-            # NOTE - [Return subgraph intermediates as subgraph outputs]
-            # This helps HOPs which allow side effects. Consider the
-            # following example
-            #
-            # def gn(x, z):
-            #     o = torch.matmul(x, x) @ x
-            #     out = x.sin()
-            #     z.append(out)
-            #     return torch.cos(torch.sin(o))
-
-            # def fn(x):
-            #     z = []
-            #     out1 = torch.utils.checkpoint.checkpoint(
-            #         gn,
-            #         x,
-            #         z,
-            #         use_reentrant=False,
-            #     )
-            #     return out1, z[0]
-            #
-            # In this example, list `z` is in outer scope and gets appended
-            # in the subgraph with `out`. But `out` is not an output of the
-            # subgraph. This can cause issue because later on when the outer
-            # graph returns `z[0]` it needs to have access to the graph node
-            # `out`. To solve this problem, we just return all intermediates
-            # from the subgraph.
-
-            # TODO - Today this is supported only for AC. AC HOP gets
-            # desugared in AOTDispatcher so even though subgraph has extra
-            # unused outputs in Dynamo, its ok even if we don't DCE them in
-            # Dynamo. As AOTDispatcher desugars/inlines the subgraph, the
-            # subgraph boundary disappears. And even for AC, today this only
-            # works when the skip_fwd_side_effects_in_bwd_under_checkpoint
-            # flag is True, i.e., only when we allow side-effects. But, we
-            # want this to be supported for other Hops as well, specifically
-            # nested_compile_region and autograd.Function. Today, its safe
-            # because we error out on seeing a side-effect.
-
-            traced_externally = (
-                tx.output.current_tracer.traced_with_externally_visible_side_effects
+            graph_output_vts = _collect_graph_output_vts(
+                tx, subtracer, output, allow_side_effects, filter_aliased_intermediates
             )
-            has_side_effects = (
-                subtracer.side_effect_stack is not None or traced_externally
-            )
-            if (allow_side_effects or traced_externally) and has_side_effects:
-                extra_outputs = collect_intermediate_outputs(
-                    tx, subtracer, graph_output_vts, filter_aliased_intermediates
-                )
-                graph_output_vts = graph_output_vts + extra_outputs
 
             tx.output.current_tracer.traced_with_externally_visible_side_effects = (
                 old_value
@@ -1516,6 +1557,49 @@ def speculate_subgraph_with_auto_output_flattening(
         raise ex
 
 
+def _flatten_subgraph_output(
+    tx: "InstructionTranslatorBase",
+    output: VariableTracker,
+    remove_consts_from_outputs: bool,
+) -> tuple[VariableTracker, VariableTracker, Any, Any]:
+    """Flatten the output of a subgraph into a tuple, optionally without its
+    constants; return it with its treespec, the constant mask and the constants."""
+    from torch._dynamo.external_utils import filter_out_const_values
+
+    from .builder import SourcelessBuilder
+
+    masks_to_filter_const_values = None
+    const_values = None
+
+    # Flatten the speculated subgraph output.
+    output, treespec = unpack_iterable(
+        tx, _make_inlined(tx, pytree.tree_flatten)(output)
+    )
+
+    # Actually, transform the list (returned by flatten) into a tuple
+    # for dynamo consistency.
+    output = SourcelessBuilder.create(tx, tuple).call_function(tx, [output], {})
+
+    if remove_consts_from_outputs:
+        # Filter out the constants and save them into a spec. Filtering
+        # out constants makes the graph simpler for the backends. We
+        # need to ensure that after unflattening the constants are
+        # inserted back at the right positions for the Dynamo tracing to
+        # continue. This is done by filter_const_spec
+        output_proxies = output.as_proxy()
+        masks_to_filter_const_values = pytree.tree_map(
+            lambda x: not isinstance(x, torch.fx.Proxy), output_proxies
+        )
+        const_values = pytree.tree_map(
+            lambda x: None if isinstance(x, torch.fx.Proxy) else x,
+            output_proxies,
+        )
+        output = _make_inlined(tx, filter_out_const_values)(
+            output, masks_to_filter_const_values
+        )
+    return output, treespec, masks_to_filter_const_values, const_values
+
+
 # See NOTE [HigherOrderOperator tracing design] for details of the design
 def speculate_subgraph(
     tx: "InstructionTranslatorBase",
@@ -1556,8 +1640,6 @@ def speculate_subgraph(
 ) -> tuple[tuple[VariableTracker, OutputSpec], torch.fx.Graph, dict[Proxy, Proxy]]:
     if sub_kwargs is None:
         sub_kwargs = {}
-
-    from .builder import SourcelessBuilder
 
     if set_subgraph_inputs not in get_args(SetSubgraphInputs):
         raise AssertionError(
@@ -1601,36 +1683,9 @@ def speculate_subgraph(
             masks_to_filter_const_values = None
             const_values = None
             if should_flatten_outputs:
-                from torch._dynamo.external_utils import filter_out_const_values
-
-                # Flatten the speculated subgraph output.
-                output, treespec = unpack_iterable(
-                    tx, _make_inlined(tx, pytree.tree_flatten)(output)
+                output, treespec, masks_to_filter_const_values, const_values = (
+                    _flatten_subgraph_output(tx, output, remove_consts_from_outputs)
                 )
-
-                # Actually, transform the list (returned by flatten) into a tuple
-                # for dynamo consistency.
-                output = SourcelessBuilder.create(tx, tuple).call_function(
-                    tx, [output], {}
-                )
-
-                if remove_consts_from_outputs:
-                    # Filter out the constants and save them into a spec. Filtering
-                    # out constants makes the graph simpler for the backends. We
-                    # need to ensure that after unflattening the constants are
-                    # inserted back at the right positions for the Dynamo tracing to
-                    # continue. This is done by filter_const_spec
-                    output_proxies = output.as_proxy()
-                    masks_to_filter_const_values = pytree.tree_map(
-                        lambda x: not isinstance(x, torch.fx.Proxy), output_proxies
-                    )
-                    const_values = pytree.tree_map(
-                        lambda x: None if isinstance(x, torch.fx.Proxy) else x,
-                        output_proxies,
-                    )
-                    output = _make_inlined(tx, filter_out_const_values)(
-                        output, masks_to_filter_const_values
-                    )
 
             # TODO - clean up num_intermediate_nodes_as_outputs - we do not need
             # after AC moved to auto_output_flattening
@@ -1642,19 +1697,8 @@ def speculate_subgraph(
             # like bwd.
             if always_restore:
                 # Nothing left to do here
-                return (
-                    (
-                        output,
-                        OutputSpec(
-                            treespec,  # type: ignore[arg-type]
-                            masks_to_filter_const_values,
-                            const_values,
-                            num_intermediate_nodes_as_outputs,
-                        ),
-                    ),
-                    tx.output.graph,
-                    subtracer.lifted_freevars,
-                )
+                graph = tx.output.graph
+                lifted_freevars = subtracer.lifted_freevars
             else:
                 validate_subgraph_output_types(output)
 
@@ -1691,19 +1735,19 @@ def speculate_subgraph(
                     mutation_info.mutated_input_indices
                 )
 
-                return (
-                    (
-                        output,
-                        OutputSpec(
-                            treespec,  # type: ignore[arg-type]
-                            masks_to_filter_const_values,
-                            const_values,
-                            num_intermediate_nodes_as_outputs,
-                        ),
+            return (
+                (
+                    output,
+                    OutputSpec(
+                        treespec,  # type: ignore[arg-type]
+                        masks_to_filter_const_values,
+                        const_values,
+                        num_intermediate_nodes_as_outputs,
                     ),
-                    graph,
-                    lifted_freevars,
-                )
+                ),
+                graph,
+                lifted_freevars,
+            )
 
     except Unsupported as ex:
         f_name = f"{type(f).__name__}"
@@ -3000,6 +3044,162 @@ class BaseHOPVariable(WrapHigherOrderVariable):
         )
 
 
+# None placements are used to pass non-Tensors into the local_map function.
+# Containers passed this way can not hold tensors. Thus, Dynamo would have inlined
+# into them, and we handle None placements by assuming they will be desugared away.
+# This will need to be adjusted for dynamic shapes support.
+def _check_none_last(placements: Sequence[Any | None]) -> int:
+    seen_none = 0
+    for p in placements:
+        if p is None:
+            seen_none += 1
+        else:
+            if seen_none != 0:
+                raise AssertionError(
+                    "Tracing local_map is only currently supported with None placements last."
+                )
+    return seen_none
+
+
+def _localize_local_map_inputs(
+    tx: "InstructionTranslatorBase",
+    in_placements: Sequence[Any],
+    user_args: list[VariableTracker],
+    mesh: Any,
+) -> dict[VariableTracker, Any]:
+    """Give the tensor inputs their local example values; return the global ones."""
+    from torch._higher_order_ops.local_map import redistribute_fw_inputs
+
+    priors = {}
+    for placements, vt in zip(in_placements, user_args):
+        if isinstance(vt, variables.lazy.LazyVariableTracker):
+            vt = variables.lazy.LazyVariableTracker.realize_all(vt)
+
+        if not vt.is_tensor():
+            if placements is not None:
+                raise AssertionError(
+                    "Expected placements to be None for non-tensor input"
+                )
+            continue
+
+        global_tensor = vt.as_proxy().node.meta["example_value"]
+        # NOTE: We don't support local_map region relying on exact grad_fn information
+        # This is okay since accessing grad_fn is a graph break.
+        local_tensor = redistribute_fw_inputs(
+            (global_tensor,),
+            (placements,),
+            mesh,
+        )
+        local_tensor = local_tensor[0]
+
+        priors[vt] = global_tensor
+        vt.as_proxy().node.meta["example_value"] = local_tensor
+        # pyrefly: ignore [missing-attribute]
+        vt.synchronize_attributes(tx)
+    return priors
+
+
+def _check_local_map_counts(
+    body_gmod: GraphModule, expected_num_inputs: int, expected_num_outputs: int
+) -> None:
+    actual_num_inputs = len(body_gmod.graph.find_nodes(op="placeholder"))
+    if len(body_gmod.graph.find_nodes(op="output")) != 1:
+        raise AssertionError("Expected exactly one output node in body graph")
+    actual_num_outputs = len(body_gmod.graph.find_nodes(op="output")[0].args[0])
+
+    template = (
+        "Expecting {expected} {inputs_or_outputs} to local_map function based on placements"
+        ", but found {actual}. If the count matches for eager, "
+        "Dynamo may have flattened {inputs_or_outputs} to the function or found additional "
+        "tensors used via closures. "
+        "Please adjust the input placements to match what the traced graph sees: \n{gm_str}."
+    )
+
+    def make_error_msg(*args: Any) -> str:
+        expected_num, actual_num, inputs_or_outputs = args
+        gm_str = body_gmod.print_readable(print_output=False)
+        return template.format(
+            expected=expected_num,
+            inputs_or_outputs=inputs_or_outputs,
+            actual=actual_num,
+            gm_str=gm_str,
+        )
+
+    if expected_num_inputs != actual_num_inputs:
+        raise AssertionError(
+            make_error_msg(expected_num_inputs, actual_num_inputs, "inputs")
+        )
+    if expected_num_outputs != actual_num_outputs:
+        raise AssertionError(
+            make_error_msg(expected_num_outputs, actual_num_outputs, "outputs")
+        )
+
+
+def _check_local_map_arg_order(
+    user_args: list[VariableTracker],
+    p_args: tuple[Proxy, ...],
+    p_kwargs: dict[str, VariableTracker],
+    inputs_none_placements: int,
+) -> None:
+    if inputs_none_placements > 0:
+        expected_input_nodes = [
+            arg.as_proxy().node for arg in user_args[:-inputs_none_placements]
+        ]
+    else:
+        expected_input_nodes = [arg.as_proxy().node for arg in user_args]
+    actual_input_nodes = [proxy.node for proxy in p_args]
+    if actual_input_nodes[0].op != "get_attr":
+        raise AssertionError("Expected first actual input node op to be 'get_attr'")
+    if "subgraph" not in actual_input_nodes[0].target:  # type: ignore[attr-defined]
+        raise AssertionError("Expected 'subgraph' in first actual input node target")
+    if expected_input_nodes != actual_input_nodes[1:]:
+        raise AssertionError(
+            "local_map: unexpected argument ordering. Outer HOP args did "
+            "not match user call-site order "
+            f"(expected={expected_input_nodes}, actual={actual_input_nodes[1:]}). "
+            "automatic_with_forced_inputs should have preserved order; "
+            "please file an issue at https://github.com/pytorch/pytorch/issues."
+        )
+    if len(p_kwargs) != 0:
+        raise AssertionError("Expected p_kwargs to be empty")
+
+
+def _globalize_local_map_outputs(
+    tx: "InstructionTranslatorBase",
+    out: VariableTracker | None,
+    out_placements: Sequence[Any],
+    mesh: Any,
+) -> None:
+    """Give the tensor outputs their global example values."""
+    from torch._higher_order_ops.local_map import redistribute_fw_outputs
+
+    outs = out.items if isinstance(out, TupleVariable) else [out]
+    if len(outs) != len(out_placements):
+        raise AssertionError("Number of outputs must match number of out_placements")
+    for placements, vt in zip(out_placements, outs):
+        if not vt.is_tensor():  # type: ignore[attr-defined]
+            if placements is not None:
+                raise AssertionError(
+                    "Expected placements to be None for non-tensor output"
+                )
+            continue
+
+        local_tensor = vt.as_proxy().node.meta["example_value"]  # type: ignore[attr-defined]
+
+        # NOTE: We don't support code after the local_map region relying on exact grad_fn information
+        # This is okay since accessing grad_fn is a graph break.
+        global_tensor = redistribute_fw_outputs(
+            (local_tensor,),
+            (placements,),
+            mesh,
+            num_activations=0,  # this is not the joint
+        )
+        global_tensor = global_tensor[0]
+
+        vt.as_proxy().node.meta["example_value"] = global_tensor  # type: ignore[attr-defined]
+        vt.synchronize_attributes(tx)  # type: ignore[attr-defined]
+
+
 class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
     _HOP_NAME = "torch.ops.higher_order.local_map_hop"
 
@@ -3075,24 +3275,8 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
         out_placements = out_placements.as_python_constant()
         in_grad_placements = in_grad_placements.as_python_constant()
 
-        # None placements are used to pass non-Tensors into the local_map function.
-        # Containers passed this way can not hold tensors. Thus, Dynamo would have inlined
-        # into them, and we handle None placements by assuming they will be desugared away.
-        # This will need to be adjusted for dynamic shapes support.
-        def check_none_last(placements: Sequence[Any | None]) -> int:
-            seen_none = 0
-            for p in placements:
-                if p is None:
-                    seen_none += 1
-                else:
-                    if seen_none != 0:
-                        raise AssertionError(
-                            "Tracing local_map is only currently supported with None placements last."
-                        )
-            return seen_none
-
-        inputs_none_placements = check_none_last(in_placements)
-        output_none_placements = check_none_last(out_placements)
+        inputs_none_placements = _check_none_last(in_placements)
+        output_none_placements = _check_none_last(out_placements)
 
         local_map_kwargs = {
             "out_placements": out_placements,
@@ -3125,38 +3309,8 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
                 )
             )
 
-        from torch._higher_order_ops.local_map import (
-            redistribute_fw_inputs,
-            redistribute_fw_outputs,
-        )
-
         # Step 2: Convert inputs to local shapes
-        priors = {}
-        for placements, vt in zip(in_placements, user_args):
-            if isinstance(vt, variables.lazy.LazyVariableTracker):
-                vt = variables.lazy.LazyVariableTracker.realize_all(vt)
-
-            if not vt.is_tensor():
-                if placements is not None:
-                    raise AssertionError(
-                        "Expected placements to be None for non-tensor input"
-                    )
-                continue
-
-            global_tensor = vt.as_proxy().node.meta["example_value"]
-            # NOTE: We don't support local_map region relying on exact grad_fn information
-            # This is okay since accessing grad_fn is a graph break.
-            local_tensor = redistribute_fw_inputs(
-                (global_tensor,),
-                (placements,),
-                mesh,
-            )
-            local_tensor = local_tensor[0]
-
-            priors[vt] = global_tensor
-            vt.as_proxy().node.meta["example_value"] = local_tensor
-            # pyrefly: ignore [missing-attribute]
-            vt.synchronize_attributes(tx)
+        priors = _localize_local_map_inputs(tx, in_placements, user_args, mesh)
 
         # Step 3: Trace local_map subgraph with local tensors
         #
@@ -3187,62 +3341,9 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
 
         # Step 4: Validate traced graph signature still matches placement information
         expected_num_inputs = len(in_placements) - inputs_none_placements
-        actual_num_inputs = len(body_gmod.graph.find_nodes(op="placeholder"))
         expected_num_outputs = len(out_placements) - output_none_placements
-        if len(body_gmod.graph.find_nodes(op="output")) != 1:
-            raise AssertionError("Expected exactly one output node in body graph")
-        actual_num_outputs = len(body_gmod.graph.find_nodes(op="output")[0].args[0])
-
-        template = (
-            "Expecting {expected} {inputs_or_outputs} to local_map function based on placements"
-            ", but found {actual}. If the count matches for eager, "
-            "Dynamo may have flattened {inputs_or_outputs} to the function or found additional "
-            "tensors used via closures. "
-            "Please adjust the input placements to match what the traced graph sees: \n{gm_str}."
-        )
-
-        def make_error_msg(*args: Any) -> str:
-            expected_num, actual_num, inputs_or_outputs = args
-            gm_str = body_gmod.print_readable(print_output=False)
-            return template.format(
-                expected=expected_num,
-                inputs_or_outputs=inputs_or_outputs,
-                actual=actual_num,
-                gm_str=gm_str,
-            )
-
-        if expected_num_inputs != actual_num_inputs:
-            raise AssertionError(
-                make_error_msg(expected_num_inputs, actual_num_inputs, "inputs")
-            )
-        if expected_num_outputs != actual_num_outputs:
-            raise AssertionError(
-                make_error_msg(expected_num_outputs, actual_num_outputs, "outputs")
-            )
-
-        if inputs_none_placements > 0:
-            expected_input_nodes = [
-                arg.as_proxy().node for arg in user_args[:-inputs_none_placements]
-            ]
-        else:
-            expected_input_nodes = [arg.as_proxy().node for arg in user_args]
-        actual_input_nodes = [proxy.node for proxy in p_args]
-        if actual_input_nodes[0].op != "get_attr":
-            raise AssertionError("Expected first actual input node op to be 'get_attr'")
-        if "subgraph" not in actual_input_nodes[0].target:  # type: ignore[attr-defined]
-            raise AssertionError(
-                "Expected 'subgraph' in first actual input node target"
-            )
-        if expected_input_nodes != actual_input_nodes[1:]:
-            raise AssertionError(
-                "local_map: unexpected argument ordering. Outer HOP args did "
-                "not match user call-site order "
-                f"(expected={expected_input_nodes}, actual={actual_input_nodes[1:]}). "
-                "automatic_with_forced_inputs should have preserved order; "
-                "please file an issue at https://github.com/pytorch/pytorch/issues."
-            )
-        if len(p_kwargs) != 0:
-            raise AssertionError("Expected p_kwargs to be empty")
+        _check_local_map_counts(body_gmod, expected_num_inputs, expected_num_outputs)
+        _check_local_map_arg_order(user_args, p_args, p_kwargs, inputs_none_placements)
 
         # Step 5: Install local_map subgraph
         p_kwargs = {key: value.as_proxy() for key, value in kwargs.items()}
@@ -3262,33 +3363,7 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
             # pyrefly: ignore [missing-attribute]
             vt.synchronize_attributes(tx)
 
-        outs = out.items if isinstance(out, TupleVariable) else [out]
-        if len(outs) != len(out_placements):
-            raise AssertionError(
-                "Number of outputs must match number of out_placements"
-            )
-        for placements, vt in zip(out_placements, outs):
-            if not vt.is_tensor():  # type: ignore[attr-defined]
-                if placements is not None:
-                    raise AssertionError(
-                        "Expected placements to be None for non-tensor output"
-                    )
-                continue
-
-            local_tensor = vt.as_proxy().node.meta["example_value"]  # type: ignore[attr-defined]
-
-            # NOTE: We don't support code after the local_map region relying on exact grad_fn information
-            # This is okay since accessing grad_fn is a graph break.
-            global_tensor = redistribute_fw_outputs(
-                (local_tensor,),
-                (placements,),
-                mesh,
-                num_activations=0,  # this is not the joint
-            )
-            global_tensor = global_tensor[0]
-
-            vt.as_proxy().node.meta["example_value"] = global_tensor  # type: ignore[attr-defined]
-            vt.synchronize_attributes(tx)  # type: ignore[attr-defined]
+        _globalize_local_map_outputs(tx, out, out_placements, mesh)
 
         # TODO: Figure out how to handle output order diverging from eager
 
