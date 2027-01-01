@@ -145,6 +145,9 @@ class _GuardedCodeCacheEntry:
 
     guards_state: bytes
     dynamo_code: SerializedCode
+    # OutputGraph.compile_on_one_rank of the trace. With it off the graph bakes
+    # in values of the rank that traced it.
+    compile_on_one_rank: bool = False
 
 
 class _GuardsStateUnpickler(pickle.Unpickler):
@@ -316,14 +319,18 @@ class _DynamoCodeCacheEntry:
     # refuses to trace: a callee generator is refused before it gets an entry,
     # or a backend that failed on the graph with an error Dynamo falls back on,
     # such as ``DynamicOutputShapeException``), or a ``SkipFrame``: a backend
-    # that declined the graph, or, outside a precompile capture (which allows
-    # empty graphs), a frame that traced no ops. A compile error
+    # that declined the graph, or a frame that traced no ops. A compile error
     # ``suppress_errors=True`` swallows also makes Dynamo skip the frame but is
     # not flagged, so that failure stays a coverage gap. A frame with no
     # variants is skipped at install like a trivial one; for a frame with
     # variants, an installed precompile artifact serves them and runs a call
     # they miss eagerly instead of refusing it.
     eager_fallback: bool = False
+    # The module a resume function name is bound in, for a name that is not
+    # bound in python_module. The frame whose bytecode loads the continuation
+    # of an inlined frame (config.nested_graph_breaks) is the root frame, and
+    # its module can be another one.
+    function_scopes: dict[_FunctionId, str] = dataclasses.field(default_factory=dict)
 
     def without_compiled_code(self) -> "_DynamoCodeCacheEntry":
         """Return a copy with no guarded codes or backend ids, and with
@@ -335,6 +342,7 @@ class _DynamoCodeCacheEntry:
             backend_ids=[],
             function_names=list(self.function_names),
             import_sources=dict(self.import_sources),
+            function_scopes=dict(self.function_scopes),
         )
 
 
@@ -864,12 +872,14 @@ class CompilePackage:
         self,
         guards_state: bytes,
         dynamo_code: types.CodeType,
+        compile_on_one_rank: bool = False,
     ) -> None:
         if self._current_entry is None:
             raise AssertionError("_current_entry is not set in add_guarded_code")
         guarded_code_entry = _GuardedCodeCacheEntry(
             guards_state=guards_state,
             dynamo_code=SerializedCode.from_code_object(dynamo_code),
+            compile_on_one_rank=compile_on_one_rank,
         )
         self._current_entry.guarded_codes.append(guarded_code_entry)
         self._current_entry.bypassed = False
@@ -943,6 +953,7 @@ class CompilePackage:
         python_code: types.CodeType,
         python_module: str,
         function_name: str,
+        scope_module: str,
     ) -> None:
         self._add_function(
             python_code,
@@ -950,6 +961,9 @@ class CompilePackage:
             function_name=_FunctionId(function_name),
             install_to_global=True,
         )
+        if scope_module != python_module:
+            scopes = self._codes[python_code].function_scopes
+            scopes[_FunctionId(function_name)] = scope_module
         self._resume_codes.add(python_code)
 
     def add_import_source(self, alias: str, module_name: str) -> None:
@@ -1060,7 +1074,7 @@ class CompilePackage:
             self._installation.bind_import_sources(module, entry.import_sources)
             if entry.install_to_global:
                 self._installation.bind_resume_functions(
-                    module, code, entry.function_names
+                    module, code, entry.function_names, entry.function_scopes
                 )
             target_code = _lookup_code(entry) if entry.code_source else code
 
@@ -1305,8 +1319,11 @@ class DiskDynamoCache(DiskDynamoStore):
     def load(self, fn: Callable[..., Any]) -> PrecompileCacheEntry | None:
         """
         Loads the cache entry saved under fn's source id, or returns None if there
-        is none or it fails to load
+        is none, it holds code traced under the other compile_on_one_rank setting,
+        or it fails to load
         """
+        from torch._dynamo.precompile_context import PrecompileContext
+
         key = CompilePackage.source_id_from_fn(fn)
         logger.info("Loading CompilePackage for %s", key)
         path = self._entry_dir(key)
@@ -1315,7 +1332,19 @@ class DiskDynamoCache(DiskDynamoStore):
             counters["dynamo_cache"]["dynamo_cache_miss"] += 1
             return None
         try:
-            result = self.load_cache_entry(key)
+            result = self.read(key)
+            # FxGraphCache and AOTAutogradCache key on compile_on_one_rank. This
+            # cache keys on the function alone, so a mismatch is a miss here.
+            # The setting is read when torch.compile wraps the function, which
+            # is when this runs; a later change to it is not seen.
+            current = torch.compiler.config.compile_on_one_rank
+            variants = [g for c in result.dynamo.codes for g in c.guarded_codes]
+            if any(g.compile_on_one_rank != current for g in variants):
+                msg = "Package for %s has code traced with compile_on_one_rank=%s"
+                logger.info(msg, key, not current)
+                counters["dynamo_cache"]["dynamo_cache_miss"] += 1
+                return None
+            PrecompileContext.record_artifacts(result.backends.values())
         except Exception:
             counters["dynamo_cache"]["dynamo_cache_error"] += 1
             logger.warning("Failed to load package from path %s", path, exc_info=True)

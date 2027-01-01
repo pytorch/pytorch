@@ -216,11 +216,11 @@ void cudnn_convolution_forward_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   checkAllSameType(c, {input, weight});
   checkAllSameGPU(c, {input, weight});
 
-  auto memory_format = output->suggest_memory_format();
   convolution_shape_check(
       c, input, weight, output, padding, stride, dilation, groups);
 
@@ -237,7 +237,8 @@ void cudnn_convolution_forward_out(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
 }
 
 Tensor cudnn_convolution(
@@ -273,7 +274,8 @@ Tensor cudnn_convolution(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
   return *output;
 }
 at::Tensor& cudnn_convolution_out(
@@ -289,10 +291,18 @@ at::Tensor& cudnn_convolution_out(
     Tensor& output_t) {
   TensorArg input{input_t, "input", 1}, weight{weight_t, "weight", 2};
   CheckedFrom c = "cudnn_convolution";
+  TensorArg output{output_t, "result", 0};
+  checkAllSameType(c, {input, weight, output});
+  convolution_shape_check(
+      c, input, weight, output, padding, stride, dilation, groups);
+  const auto expected_size = conv_output_size(
+      input_t.sizes(), weight_t.sizes(), padding, stride, dilation);
+  checkSize(c, output, expected_size);
   if (output_t.numel() == 0) {
     return output_t;
   }
-  TensorArg output{output_t, "result", 0};
+  // Respect the output's layout preference and cuDNN's dtype restrictions.
+  auto memory_format = cudnn_conv_suggest_memory_format(output_t, output_t);
   cudnn_convolution_forward_out(
       output,
       c,
@@ -304,7 +314,8 @@ at::Tensor& cudnn_convolution_out(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
   return output_t;
 }
 
@@ -343,7 +354,8 @@ Tensor cudnn_convolution_transpose_backward_input(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
   return *output;
 }
 
@@ -402,7 +414,8 @@ Tensor cudnn_convolution_backward_input(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
 
   return *grad_input;
 }
@@ -514,19 +527,19 @@ Tensor cudnn_convolution_backward_weight(
     bool benchmark,
     bool deterministic,
     bool allow_tf32) {
-  auto layout = cudnn_conv_suggest_memory_format(input_t, grad_output_t);
+  auto memory_format = cudnn_conv_suggest_memory_format(input_t, grad_output_t);
 
-  Tensor grad_output_contig_t = grad_output_t.contiguous(layout);
+  Tensor grad_output_contig_t = grad_output_t.contiguous(memory_format);
   TensorArg grad_output_contig{grad_output_contig_t, "grad_output", 1};
 
-  Tensor input_contig_t = input_t.contiguous(layout);
+  Tensor input_contig_t = input_t.contiguous(memory_format);
   TensorArg input{input_contig_t, "input", 2};
 
   checkAllSameType(c, {grad_output_contig, input});
   checkAllSameGPU(c, {grad_output_contig, input});
 
   auto grad_weight_t =
-      at::empty(weight_size, grad_output_contig->options(), layout);
+      at::empty(weight_size, grad_output_contig->options(), memory_format);
 
   // For uniformity with everything else, although it seems grad_weight
   // would be unambiguous too.
@@ -551,7 +564,8 @@ Tensor cudnn_convolution_backward_weight(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
 
   return grad_weight_t;
 }
@@ -715,6 +729,7 @@ Tensor cudnn_convolution_relu(
     IntArrayRef padding,
     IntArrayRef dilation,
     int64_t groups) {
+  checkDimRange("cudnn_convolution_relu", TensorArg{input_t, "input", 1}, 3, 6);
   auto memory_format = cudnn_conv_suggest_memory_format(input_t, weight_t);
   const Tensor input = input_t.contiguous(memory_format);
   const Tensor weight = weight_t.contiguous(memory_format);
@@ -753,8 +768,8 @@ Tensor cudnn_convolution_relu(
       groups,
       benchmark, // benchmark
       false, // deterministic
-      allow_tf32 // allow_tf32
-  );
+      allow_tf32, // allow_tf32
+      memory_format);
 
   return output_t;
 }
@@ -769,6 +784,8 @@ Tensor cudnn_convolution_add_relu(
     IntArrayRef padding,
     IntArrayRef dilation,
     int64_t groups) {
+  checkDimRange(
+      "cudnn_convolution_add_relu", TensorArg{input_t, "input", 1}, 3, 6);
   auto memory_format = cudnn_conv_suggest_memory_format(input_t, weight_t);
   const Tensor input = input_t.contiguous(memory_format);
   const Tensor weight = weight_t.contiguous(memory_format);
@@ -813,8 +830,8 @@ Tensor cudnn_convolution_add_relu(
       groups,
       benchmark,
       false, // deterministic
-      allow_tf32 // allow_tf32
-  );
+      allow_tf32, // allow_tf32
+      memory_format);
 
   return output_t;
 }

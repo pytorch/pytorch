@@ -2,9 +2,9 @@
 """Collect a pull request's title, description, labels and conversation for the review.
 
 Runs in the trusted `prepare` job, which holds GITHUB_TOKEN; the review job has
-neither the token nor network access to the API. The file is handed over as a
-`prepare` job output and rewritten in the review job from an environment
-variable, so it is one line of compact JSON capped at ``MAX_TOTAL_BYTES``.
+neither the token nor network access to the API. The file is handed over,
+encoded, as a `prepare` job output and rewritten in the review job from an
+environment variable, so it is compact JSON capped at ``MAX_TOTAL_BYTES``.
 
 ``labels`` are the names of the labels on the PR when the file was made, at most
 ``MAX_LABELS`` of them; ``labels_truncated`` is set when there were more.
@@ -79,8 +79,9 @@ MAX_LABELS = 50
 MAX_LABEL_BYTES = 120
 MAX_HUNK = 1500
 MAX_ITEMS = 200
-# Of the whole serialized file. One environment variable is limited to 128 KiB
-# (MAX_ARG_STRLEN) and a job output to 1 MB.
+# Of the whole serialized file. The workflow gzips and base64-encodes it, which
+# adds up to 20% when nothing compresses, and one environment variable is limited
+# to 128 KiB (MAX_ARG_STRLEN).
 MAX_TOTAL_BYTES = 100_000
 MAINTAINER_PERMISSIONS = ("triage", "push", "maintain", "admin")
 # Machine accounts registered as plain users, some with write access.
@@ -88,9 +89,10 @@ NON_HUMAN_LOGINS = frozenset(
     {"facebook-github-bot", "pytorch-bot", "pytorchbot", "pytorchmergebot"}
 )
 # How post_review.py marks this workflow's reviews: their author and the first
-# line of their body. Pinned to post_review.py's values by a test; the author
-# can be overridden by the same REVIEW_AUTHOR environment variable.
+# line of their body. Pinned to post_review.py's values by a test; the
+# REVIEW_AUTHOR environment variable adds a login, as it does there.
 REVIEW_AUTHOR = "github-actions[bot]"
+REVIEW_AUTHORS = (REVIEW_AUTHOR, "pytorch-pr-review[bot]")
 MARKER = "<!-- hardened-pr-review -->"
 # A line of post_review.py's too-large notice, which reviewed nothing, so the
 # verdict before it stays the latest. Model text cannot forge it (`<` escaped).
@@ -286,11 +288,11 @@ def collect(api: Api, repo: str, pr: int, head_sha: str = "") -> dict[str, Any]:
         "review": paginate(api, f"repos/{repo}/pulls/{pr}/reviews"),
         "review_comment": paginate(api, f"repos/{repo}/pulls/{pr}/comments"),
     }
-    bot = os.environ.get("REVIEW_AUTHOR", REVIEW_AUTHOR)
+    bots = {*REVIEW_AUTHORS, os.environ.get("REVIEW_AUTHOR", REVIEW_AUTHOR)}
     marked = [
         r
         for r in sources["review"]
-        if (r.get("user") or {}).get("login") == bot
+        if (r.get("user") or {}).get("login") in bots
         and (r.get("body") or "").startswith(MARKER)
     ]
     ours = {r.get("id") for r in marked}
@@ -332,14 +334,15 @@ def collect(api: Api, repo: str, pr: int, head_sha: str = "") -> dict[str, Any]:
     for kind, raw in sources.items():
         for obj in raw:
             limit = MAX_BODY
+            poster = (obj.get("user") or {}).get("login")
             if obj is latest:
-                login, role, limit = bot, AUTOMATED, MAX_REVIEW_BODY
+                login, role, limit = poster, AUTOMATED, MAX_REVIEW_BODY
             elif (
                 kind == "review_comment"
-                and (obj.get("user") or {}).get("login") == bot
+                and poster in bots
                 and obj.get("pull_request_review_id") in ours
             ):
-                login, role = bot, AUTOMATED
+                login, role = poster, AUTOMATED
             elif kind == "review" and obj.get("id") in ours:
                 continue  # an older verdict, superseded by the latest
             else:

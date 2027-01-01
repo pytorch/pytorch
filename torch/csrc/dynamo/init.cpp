@@ -4,6 +4,7 @@
 
 #include <pybind11/stl_bind.h>
 #include <torch/csrc/Exceptions.h>
+#include <torch/csrc/dynamo/bytecode_tracing_timed.h>
 #include <torch/csrc/dynamo/cache_entry.h>
 #include <torch/csrc/dynamo/cpython_defs.h>
 #include <torch/csrc/dynamo/eval_frame.h>
@@ -343,7 +344,7 @@ int64_t get_pynumber_slots(PyTypeObject* type) {
 }
 
 // Helper function to check if a type has a specific method defined in its MRO
-static bool type_has_method(PyTypeObject* type, const char* method_name) {
+bool type_has_method(PyTypeObject* type, const char* method_name) {
   // Check if the method is defined in the type or any of its base classes
   return PyObject_HasAttrString((PyObject*)type, method_name);
 }
@@ -484,6 +485,13 @@ void initDynamoBindings(PyObject* torch) {
   TORCH_CHECK_PYTHON(
       compiled_autograd != nullptr &&
       PyModule_AddObject(dynamo, "compiled_autograd", compiled_autograd) == 0);
+
+  PyObject* bytecode_tracing_timed =
+      torch_c_dynamo_bytecode_tracing_timed_init();
+  TORCH_CHECK_PYTHON(
+      bytecode_tracing_timed != nullptr &&
+      PyModule_AddObject(
+          dynamo, "bytecode_tracing_timed", bytecode_tracing_timed) == 0);
 
   auto m = py::handle(eval_frame).cast<py::module>();
 

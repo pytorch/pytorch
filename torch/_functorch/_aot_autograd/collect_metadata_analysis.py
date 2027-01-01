@@ -13,6 +13,7 @@ a functionalized version of the graph under compilation.
 import collections
 import contextlib
 import logging
+from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -71,7 +72,7 @@ from .utils import KNOWN_TYPES, simple_wraps, strict_zip
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
 zip = strict_zip
 
@@ -79,10 +80,33 @@ log = logging.getLogger(__name__)
 static_input_logger = getArtifactLogger("torch._dynamo", "cudagraph_static_inputs")
 
 
+def _is_result_of_custom_autograd_fn(o: Tensor, grad_fn: Any) -> bool:
+    # Need to check for both custom cpp (CppFunction) and python (BackwardCFunction)
+    # autograd fns
+    if type(grad_fn).__name__ == "CppFunction" or isinstance(
+        grad_fn, torch.autograd.function.BackwardCFunction
+    ):
+        return True
+    # A view of a single-output custom Function's output, e.g.
+    # `Fn.apply(x).unsqueeze(0)`, has an ordinary view grad_fn, but autograd tags it
+    # IN_CUSTOM_FUNCTION. Honor the custom backward instead of regenerating it from
+    # the input as a plain alias. Outputs of a multi-output Function are tagged
+    # MULTI_OUTPUT_NODE and are not covered.
+    return (
+        o._is_view()
+        and torch._C._autograd._get_creation_meta(o)
+        == torch._C._autograd.CreationMeta.IN_CUSTOM_FUNCTION
+    )
+
+
 # Note [Tangents memory format]
 # We assume tangents memory format to be similar to corresponding output's memory_format.
 # The idea is that we are technically making a guess about the strides of our tangents,
 # while we trace out the joint.
+# When guess_tangent_strides_as_outputs is True, dense static outputs keep their strides,
+# while other non-dense static outputs not caught by the expand check (e.g. split gaps or
+# unfold overlap) guess dense strides in the output's dim order (`MemoryFormatMeta.from_tensor`):
+# their own strides would copy every dense gradient, and with overlap lose values during coercion.
 # If runtime specified tangents will not have the same memory format as predicted traced tangents,
 # we coerce them at runtime to traced tangents memory format.
 
@@ -107,6 +131,12 @@ def coerce_tangent_and_suggest_memory_format(
         # pyrefly: ignore [bad-argument-type]
         out = out.contiguous(memory_format=memory_format.memory_format)
         updated = was is not out
+    # pyrefly: ignore [missing-attribute]
+    elif memory_format.stride != out.stride():
+        # from_tensor guessed strides the output does not have: trace the tangent with them.
+        # pyrefly: ignore [missing-attribute, bad-argument-type]
+        out = out.new_empty_strided(memory_format.size, memory_format.stride)
+        updated = True
 
     # For subclass we keep memory format of outer strides at the beginning of the list
     out_memory_format = [memory_format] if is_subclass else memory_format
@@ -204,77 +234,13 @@ def run_functionalized_fw_and_collect_metadata(
             raise AssertionError("all flat_args must be KNOWN_TYPES or opaque types")
 
         input_info: list[InputAliasInfo] = []
-        output_info: list[OutputAliasInfo] = []
 
         prior_grad_enabled = torch.is_grad_enabled()
 
-        # See Note [Disabling Functionalize TLS Above Python Functionalization]
-        disable_above = torch._C._ExcludeDispatchKeyGuard(
-            torch._C.DispatchKeySet(torch._C.DispatchKey.Functionalize)
+        mode, flat_f_args, flat_f_outs, flat_f_outs_descs = _run_functionalized_forward(
+            f, flat_args, _to_fun, keep_input_mutations
         )
-
-        # It doesn't matter if we run this under predispatch or not because it is
-        # only for figuring out metadata
-        mode = FunctionalTensorMode(
-            _allow_token_discovery=True,
-            _keep_input_mutations=keep_input_mutations,
-        )
-        suppress_pending = contextlib.nullcontext()
-        fake_mode = detect_fake_mode()
-        if fake_mode and (shape_env := fake_mode.shape_env):
-            suppress_pending = shape_env.ignore_fresh_unbacked_symbols()
-        # Autocast tracing-state contract for this metadata pass:
-        # - dtype / enabled: must balance across the traced region; mismatch
-        #   raises. Prefer `with torch.autocast(...)`. make_fx dtype safety
-        #   relies on the dtype check; _create_graph restores nesting only.
-        # - cache / nesting: cleaned up after tracing only (cache forced off by
-        #   disable_autocast_cache; Dynamo may emit unbalanced nesting). Cleanup
-        #   is not runtime support across graph breaks.
-        # Unmanaged _enter/_exit_autocast split by a graph break leaves enabled
-        # unbalanced in the first graph and is rejected here.
-        with (
-            disable_above,
-            _preserve_autocast_nesting(),
-            _preserve_autocast_dtypes() as prior_autocast_dtypes,
-            mode,
-            suppress_pending,
-            disable_autocast_cache(),
-        ):
-            # Snapshot enabled after ExcludeDispatchKeyGuard enters. Enabled is
-            # the Autocast* excluded-key bit; disable_above restores the full
-            # local excluded set on exit, so no separate enabled preserve.
-            prior_autocast_enabled = _get_autocast_enabled()
-            # precondition: The passed in function already handles unflattening inputs + flattening outputs
-            flat_f_args = pytree.tree_map(_to_fun, flat_args)
-            flat_f_args_descs = flat_args_descs
-            flat_f_outs = f(*flat_f_args)
-
-            # Assert that f does NOT have an AOTOutputs in it, easy mistake to
-            # make!  You need to drop the second output before calling this
-            # function
-            if pytree.tree_any(lambda x: isinstance(x, AOTOutput), flat_f_outs):
-                raise AssertionError(
-                    f"{f} returned AOTOutput when it shouldn't. Did you remember to wrap the "
-                    "function with without_output_descs before passing it here?"
-                )
-
-            # NB: this is just to setup the input descriptors, we will
-            # recreate these descriptors (with the same convention!) when we
-            # actually do the trace
-            flat_f_outs_descs = [PlainAOTOutput(i) for i in range(len(flat_f_outs))]
-
-            # We didn't do any tracing, so we don't need to process the
-            # unbacked symbols, they will just disappear into the ether.
-            # Also, prevent memoization from applying.
-            if fake_mode:
-                fake_mode.epoch += 1
-                fake_mode.reset_nt_tensor_id_counter()
-
-            # Check before context managers exit so ExcludeDispatchKeyGuard /
-            # preserve helpers have not yet restored TLS.
-            _check_autocast_dtype_enabled_balanced(
-                prior_autocast_dtypes, prior_autocast_enabled
-            )
+        flat_f_args_descs = flat_args_descs
 
         # Inspect the state of the input tensor functional wrapper to detect input mutation info
         # If inp[i] has a metadata-only mutation, then maybe_inputs_with_mutated_metadata[i] contains the updated version
@@ -315,12 +281,205 @@ def run_functionalized_fw_and_collect_metadata(
                 )
             )
 
+        output_aliases = _OutputAliasAnalysis.from_outputs(flat_f_args, flat_f_outs)
+        output_info = [
+            output_aliases.classify_output(o, desc, input_info, prior_grad_enabled)
+            for o, desc in zip(flat_f_outs, flat_f_outs_descs)
+        ]
+        intermediate_bases = output_aliases.intermediate_bases
+        intermediate_bases_descs = output_aliases.intermediate_bases_descs
+
+        traced_tangents, traced_tangents_descs = _build_traced_tangents(
+            flat_f_args,
+            flat_f_args_descs,
+            input_info,
+            flat_f_outs,
+            flat_f_outs_descs,
+            output_info,
+            intermediate_bases,
+            intermediate_bases_descs,
+        )
+
+        nonlocal static_input_indices
+        static_input_indices = static_input_indices or []
+        if torch._dynamo.compiled_autograd.in_compiled_autograd_region:
+            passed_indices = set(static_input_indices)
+            static_input_indices = [
+                i
+                for i, arg in enumerate(flat_args)
+                if (isinstance(arg, torch.nn.Parameter) or i in passed_indices)
+            ]
+
+        static_input_logger.debug(
+            "static input indices metadata analysis: %s", static_input_indices
+        )
+
+        f_mutated_inputs = [
+            inp
+            for inp, info in zip(flat_f_args, input_info)
+            if info.mutation_type == MutationType.MUTATED_OUT_GRAPH
+        ]
+        # Build the full list of forward graph outputs so the subclass wrapping
+        # code knows exactly which graph outputs to wrap back into subclasses.
+        # Including intermediate_bases unconditionally is safe: they are only
+        # populated when outputs require grad (see _output_type_and_base_idx), so they are naturally
+        # empty during pure inference.  In the "downgrade from training to
+        # inference" path, num_intermediate_bases > 0 is already gated behind
+        # `assert not req_subclass_dispatch` (aot_autograd.py), so the subclass
+        # wrapping code that consumes subclass_fw_graph_out_meta never sees them.
+        f_fw_graph_outs = [*f_mutated_inputs, *flat_f_outs, *intermediate_bases]
+        fw_graph_outs = pytree.tree_map(from_fun, f_fw_graph_outs)
+
+        grad_enabled_mutation = None
+        if torch.is_grad_enabled() != prior_grad_enabled:
+            grad_enabled_mutation = torch.is_grad_enabled()
+            torch.set_grad_enabled(
+                prior_grad_enabled
+            )  # Restore the prior state after tracing it
+            log.debug(
+                (
+                    "grad_mode mutation encountered in graph. "
+                    "Will emit mutation epilogue, to set grad_mode=%s"
+                ),
+                grad_enabled_mutation,
+            )
+
+        subclass_inp_meta = create_subclass_meta(flat_args)
+        subclass_fw_graph_out_meta = create_subclass_meta(fw_graph_outs)
+        subclass_tangent_meta = create_subclass_meta(
+            traced_tangents, count_symints=False, with_memory_format=True
+        )
+
+        metadata = ViewAndMutationMeta(
+            input_info=input_info,
+            output_info=output_info,
+            num_intermediate_bases=len(intermediate_bases),
+            keep_input_mutations=keep_input_mutations,
+            traced_tangents=traced_tangents,
+            traced_tangents_descs=traced_tangents_descs,
+            subclass_inp_meta=subclass_inp_meta,
+            subclass_fw_graph_out_meta=subclass_fw_graph_out_meta,
+            subclass_tangent_meta=subclass_tangent_meta,
+            grad_enabled_mutation=grad_enabled_mutation,
+            static_input_indices=static_input_indices,
+            tokens=mode._tokens,
+        )
+        return metadata
+
+    return inner
+
+
+def _run_functionalized_forward(
+    f: Callable[..., Any],
+    flat_args: tuple[Any, ...],
+    to_functional: Callable[[object], object],
+    keep_input_mutations: bool,
+) -> tuple[FunctionalTensorMode, Any, Any, list[PlainAOTOutput]]:
+    # See Note [Disabling Functionalize TLS Above Python Functionalization]
+    disable_above = torch._C._ExcludeDispatchKeyGuard(
+        torch._C.DispatchKeySet(torch._C.DispatchKey.Functionalize)
+    )
+
+    # It doesn't matter if we run this under predispatch or not because it is
+    # only for figuring out metadata
+    mode = FunctionalTensorMode(
+        _allow_token_discovery=True,
+        _keep_input_mutations=keep_input_mutations,
+    )
+    suppress_pending = contextlib.nullcontext()
+    fake_mode = detect_fake_mode()
+    if fake_mode and (shape_env := fake_mode.shape_env):
+        suppress_pending = shape_env.ignore_fresh_unbacked_symbols()
+    # Autocast tracing-state contract for this metadata pass:
+    # - dtype / enabled: must balance across the traced region; mismatch
+    #   raises. Prefer `with torch.autocast(...)`. make_fx dtype safety
+    #   relies on the dtype check; _create_graph restores nesting only.
+    # - cache / nesting: cleaned up after tracing only (cache forced off by
+    #   disable_autocast_cache; Dynamo may emit unbalanced nesting). Cleanup
+    #   is not runtime support across graph breaks.
+    # Unmanaged _enter/_exit_autocast split by a graph break leaves enabled
+    # unbalanced in the first graph and is rejected here.
+    with (
+        disable_above,
+        _preserve_autocast_nesting(),
+        _preserve_autocast_dtypes() as prior_autocast_dtypes,
+        mode,
+        suppress_pending,
+        disable_autocast_cache(),
+    ):
+        # Snapshot enabled after ExcludeDispatchKeyGuard enters. Enabled is
+        # the Autocast* excluded-key bit; disable_above restores the full
+        # local excluded set on exit, so no separate enabled preserve.
+        prior_autocast_enabled = _get_autocast_enabled()
+        # precondition: The passed in function already handles unflattening inputs + flattening outputs
+        flat_f_args = pytree.tree_map(to_functional, flat_args)
+        flat_f_outs = f(*flat_f_args)
+
+        # Assert that f does NOT have an AOTOutputs in it, easy mistake to
+        # make!  You need to drop the second output before calling this
+        # function
+        if pytree.tree_any(lambda x: isinstance(x, AOTOutput), flat_f_outs):
+            raise AssertionError(
+                f"{f} returned AOTOutput when it shouldn't. Did you remember to wrap the "
+                "function with without_output_descs before passing it here?"
+            )
+
+        # NB: this is just to setup the input descriptors, we will
+        # recreate these descriptors (with the same convention!) when we
+        # actually do the trace
+        flat_f_outs_descs = [PlainAOTOutput(i) for i in range(len(flat_f_outs))]
+
+        # We didn't do any tracing, so we don't need to process the
+        # unbacked symbols, they will just disappear into the ether.
+        # Also, prevent memoization from applying.
+        if fake_mode:
+            fake_mode.epoch += 1
+            fake_mode.reset_nt_tensor_id_counter()
+
+        # Check before context managers exit so ExcludeDispatchKeyGuard /
+        # preserve helpers have not yet restored TLS.
+        _check_autocast_dtype_enabled_balanced(
+            prior_autocast_dtypes, prior_autocast_enabled
+        )
+    return mode, flat_f_args, flat_f_outs, flat_f_outs_descs
+
+
+@dataclass
+class _OutputAliasAnalysis:
+    """
+    How the outputs of one functionalized forward alias the inputs, each other and
+    graph intermediates. Created once per metadata pass; classifying an output that
+    aliases an intermediate can add that intermediate as an extra forward output.
+    """
+
+    inp_storage_refs: dict[StorageWeakRef | None, int]
+    inp_tensor_ids: set[int]
+    out_tensor_ids: dict[int, int]
+    out_tensor_alias_counts: collections.defaultdict[StorageWeakRef | None, int]
+    num_aliased_tensors_that_are_multi_output_views: collections.defaultdict[
+        StorageWeakRef | None, int
+    ]
+    out_storage_to_metadata_key_to_tensors: collections.defaultdict[
+        StorageWeakRef | None,
+        collections.defaultdict[MetadataKey, set[torch.Tensor]],
+    ]
+    # maps the id of an intermediate base to its index in the output of the compiled forward
+    intermediate_base_tensor_id_to_output_idx: dict[int, int] = field(
+        default_factory=dict
+    )
+    intermediate_bases: list[torch.Tensor] = field(default_factory=list)
+    intermediate_bases_descs: list[AOTInput] = field(default_factory=list)
+
+    @classmethod
+    def from_outputs(
+        cls, flat_f_args: list[Any], flat_f_outs: Any
+    ) -> _OutputAliasAnalysis:
         # If a function involves creating a tensor, and returning a view of it, such that its _base is the intermediate,
         # We need to make sure our graph returns the _base as a graph output, and we manually recreate the view
         # to return to the user. Why? The backend compiler is free to (incorrectly) not set requires_grad
         # on the base tensor, but we are obligated to properly set requires-gradness on the real output.
 
-        inp_storage_refs = {
+        inp_storage_refs: dict[StorageWeakRef | None, int] = {
             StorageWeakRef(inpt.untyped_storage()): idx
             for idx, inpt in enumerate(flat_f_args)
             if isinstance(inpt, Tensor)
@@ -445,11 +604,22 @@ def run_functionalized_fw_and_collect_metadata(
                     out_storage_to_metadata_key_to_tensors[curr_storage][
                         MetadataKey.make(o)
                     ].add(o)
+        return cls(
+            inp_storage_refs=inp_storage_refs,
+            inp_tensor_ids=inp_tensor_ids,
+            out_tensor_ids=out_tensor_ids,
+            out_tensor_alias_counts=out_tensor_alias_counts,
+            num_aliased_tensors_that_are_multi_output_views=num_aliased_tensors_that_are_multi_output_views,
+            out_storage_to_metadata_key_to_tensors=out_storage_to_metadata_key_to_tensors,
+        )
 
-        # maps the id of an intermediate base to its index in the output of the compiled forward
-        intermediate_base_tensor_id_to_output_idx: dict[int, int] = {}
-        intermediate_bases: list[torch.Tensor] = []
-        intermediate_bases_descs: list[AOTInput] = []
+    def classify_output(
+        self,
+        o: Any,
+        desc: AOTOutput,
+        input_info: list[InputAliasInfo],
+        prior_grad_enabled: bool,
+    ) -> OutputAliasInfo:
         # Why Do We Care If Storage Changed?
         # It's important to understand the implications of storage changes in complex scenarios. Take this example:
         #
@@ -474,462 +644,430 @@ def run_functionalized_fw_and_collect_metadata(
         # the autograd engine mistakenly assumes that 'x' and 'out' are aliased, treating 'x' as 'out._base'.
         # This misinterpretation leads to an 'alias_of_input' flag, causing an unnecessary as_strided() call to be generated,
         # which could lead to issues later in the code.
-        for o, desc in zip(flat_f_outs, flat_f_outs_descs):
-            functional_tensor_storage_changed = isinstance(
-                o, FunctionalTensor
-            ) and torch._functionalize_was_storage_changed(  # type: ignore[attr-defined]
-                o.elem
-            )
-            curr_storage = (
-                None
-                if not isinstance(o, torch.Tensor)
-                else StorageWeakRef(o.untyped_storage())
-            )
-            outs_with_identical_metadata_that_require_grad: list[torch.Tensor] = (
-                []
-                if not isinstance(o, Tensor)
-                else [
-                    curr
-                    for curr in out_storage_to_metadata_key_to_tensors[curr_storage][
-                        MetadataKey.make(o)
-                    ]
-                    if o is not curr
+        functional_tensor_storage_changed = isinstance(
+            o, FunctionalTensor
+        ) and torch._functionalize_was_storage_changed(  # type: ignore[attr-defined]
+            o.elem
+        )
+        curr_storage = (
+            None
+            if not isinstance(o, torch.Tensor)
+            else StorageWeakRef(o.untyped_storage())
+        )
+        outs_with_identical_metadata_that_require_grad: list[torch.Tensor] = (
+            []
+            if not isinstance(o, Tensor)
+            else [
+                curr
+                for curr in self.out_storage_to_metadata_key_to_tensors[curr_storage][
+                    MetadataKey.make(o)
                 ]
+                if o is not curr
+            ]
+        )
+
+        # See Note [Accessing .grad_fn on FunctionalTensor]
+        # In-place operations on views will trigger a lazy rebase of the autograd graph;
+        # this runs during access to the .grad_fn. The rebase logic will invoke view ops
+        # on FunctionalTensors, so we must enable a FunctionalTensorMode here to ensure
+        # these op calls succeed.
+        grad_fn = None
+        if isinstance(o, Tensor):
+            with FunctionalTensorMode():
+                grad_fn = o.grad_fn
+
+        output_type, base_idx = self._output_type_and_base_idx(
+            o,
+            desc,
+            curr_storage,
+            grad_fn,
+            functional_tensor_storage_changed,
+            outs_with_identical_metadata_that_require_grad,
+        )
+
+        if isinstance(o, torch.Tensor):
+            dynamic_dims = {i for i, s in enumerate(o.shape) if not is_concrete_int(s)}
+        else:
+            dynamic_dims = None
+
+        # Save the current FunctionalTensor output.
+        #
+        # This will be used at runtime for reconstructing output views from
+        # their respective base tensors.
+        #
+        # The FunctionalTensor will be saved if one of the 2 conditions below
+        # is true:
+        view_meta_sequence = None
+        if (
+            # 1. If the output_type is either of:
+            #    (i) alias_of_intermediate;
+            #    (ii) alias_of_intermediate_save_as_output; or
+            #    (iii) alias_of_intermediate_base_is_user_output.
+            #
+            # No need to worry about in-place view operations here, since
+            # this functionalization step eliminates mutations.
+            #
+            # i.e. we have access to the actual base tensor, before the
+            # in-place operation was applied.
+            output_type
+            in (
+                OutputType.alias_of_intermediate,
+                OutputType.alias_of_intermediate_save_as_output,
+                OutputType.alias_of_intermediate_base_is_user_output,
             )
+        ) or (
+            # 2. If the output_type is alias_of_input, and no in-place view
+            #    operation was run on the input (base tensor).
+            #
+            # In this case, we need to check for metadata mutation because
+            # the runtime explicitly reconstructs the inputs, before actually
+            # reconstructing the outputs. Due to in-place view operations, the
+            # fully reconstructed input may not be this output base tensor
+            # anymore.
+            output_type == OutputType.alias_of_input
+            and base_idx is not None
+            and not input_info[base_idx].mutates_metadata
+        ):
+            if isinstance(o, FunctionalTensor):
+                view_meta_sequence = ViewMetaSequence(o)
 
-            # See Note [Accessing .grad_fn on FunctionalTensor]
-            # In-place operations on views will trigger a lazy rebase of the autograd graph;
-            # this runs during access to the .grad_fn. The rebase logic will invoke view ops
-            # on FunctionalTensors, so we must enable a FunctionalTensorMode here to ensure
-            # these op calls succeed.
-            grad_fn = None
-            if isinstance(o, Tensor):
-                with FunctionalTensorMode():
-                    grad_fn = o.grad_fn
-
-            is_result_of_custom_autograd_fn = False
-            # Need to check for both custom cpp (CppFunction) and python (BackwardCFunction)
-            # autograd fns
-            if type(grad_fn).__name__ == "CppFunction":
-                is_result_of_custom_autograd_fn = True
-            if isinstance(grad_fn, torch.autograd.function.BackwardCFunction):
-                is_result_of_custom_autograd_fn = True
-
-            if not isinstance(o, Tensor):
-                output_type = OutputType.non_alias
-                base_idx = None
-            elif (
-                curr_storage in inp_storage_refs
-                and grad_fn is not None
-                and is_result_of_custom_autograd_fn
-            ):
-                output_type = OutputType.custom_function_view
-                base_idx = None
-            elif (
-                curr_storage in inp_storage_refs
+        requires_grad = isinstance(o, torch.Tensor) and o.requires_grad
+        requires_grad_for_backward = requires_grad and (
+            o._base is None or grad_fn is not None
+        )
+        out_info = OutputAliasInfo(
+            output_type=output_type,
+            raw_type=type(o),
+            base_idx=base_idx,
+            dynamic_dims=dynamic_dims,
+            requires_grad=requires_grad,
+            # A view created under no_grad() inherits requires_grad from
+            # its base but has no grad_fn and does not participate in
+            # differentiation.
+            requires_grad_for_backward=requires_grad_for_backward,
+            # An in-place view on a fresh intermediate (e.g. t_()) is a
+            # non-view in eager. Functionalization turns it into a view.
+            # Only restore that metadata for a standalone output.
+            detach_in_forward=(
+                output_type is OutputType.non_alias
+                and isinstance(o, FunctionalTensor)
+                and o._base is None
                 and not functional_tensor_storage_changed
-            ):
-                # pyrefly: ignore [bad-index, index-error]
-                base_idx = inp_storage_refs[curr_storage]
-                is_input_tensor = id(o) in inp_tensor_ids
-                num_aliased_outs = out_tensor_alias_counts[curr_storage]
-                num_multi_output_view_outs = (
-                    num_aliased_tensors_that_are_multi_output_views[curr_storage]
-                )
-                num_aliased_outs_that_are_not_multi_output_views = (
-                    num_aliased_outs - num_multi_output_view_outs
-                )
-                if (
-                    grad_fn is not None
-                    and num_aliased_outs_that_are_not_multi_output_views == 0
-                ):
-                    # See Note: [AOTAutograd: differentiable outputs that alias each other from a multi-output view call]
-                    # In particular, given:
-                    # def f(x):
-                    #     return list(x.unbind(0))
-                    # The main reason we ordinarily try to regenerate these output aliases outside of the
-                    # compiled autograd.Function is because if any of the outputs are later mutated,
-                    # autograd needs to perform view-replay to regenerate them.
-                    # However, autograd does not allow users to mutate multi-output views
-                    # in any way that can change the autograd metadata of other aliases.
-                    # So we hide this aliasing from autograd here.
-                    log.debug(
-                        "Encountered AOTAutograd case: differentiable outputs that \
-alias each other from a multi-output view call"
-                    )
-                    output_type = OutputType.non_alias
-                elif is_input_tensor:
-                    output_type = OutputType.is_input
-                else:
-                    output_type = OutputType.alias_of_input
-            elif functional_tensor_storage_changed and id(o) in inp_tensor_ids:
-                # When there is a set_() on an input, we cannot rely on checking storages
-                # to detect if we are returning an input (since the inputs storage is different)
-                if curr_storage is None:
-                    raise AssertionError("curr_storage must not be None")
-                base_idx = inp_storage_refs[curr_storage]
-                output_type = OutputType.is_input
-
-            # We only need to handle the intermediate base case when both
-            # the intermediate base and the output require gradients.
-            # See Note [AOT Autograd: outputs aliasing inputs or intermediates!]
-            elif o._base is not None and o.requires_grad and o._base.requires_grad:
-                num_aliased_outs = out_tensor_alias_counts[curr_storage]
-                num_multi_output_view_outs = (
-                    num_aliased_tensors_that_are_multi_output_views[curr_storage]
-                )
-                num_aliased_outs_that_are_not_multi_output_views = (
-                    num_aliased_outs - num_multi_output_view_outs
-                )
-                # Note: [AOTAutograd: differentiable outputs that alias each other from a multi-output view call]
-                if (
-                    out_tensor_alias_counts[curr_storage] == 1
-                    or num_aliased_outs_that_are_not_multi_output_views <= 1
-                ):
-                    # Note [Intermediate Bases Optimization]
-                    # Normally if we have an output that aliases an intermediate,
-                    # we need to add the extra "intermediate base" logic further down
-                    # to prevent autograd from yelling at us if the user later tries to
-                    # mutate that output.
-                    # However, the common case here is if we have an output that aliases an intermediate,
-                    # but doesn't alias any other outputs.
-                    # In that case, autograd shouldn't have to worry about the aliasing at all
-                    # (if that output is mutated, there are no other live aliases for autograd to worry about).
-                    # The "intermediate bases" can hurt inductor perf by forcing more variables to become outputs.
-                    # So as an optimization, we won't do intermediate base handling in this case.
-                    # Instead, we'll hide the aliasing from autograd using aten._unsafe_view().
-                    if (
-                        out_tensor_alias_counts[curr_storage] != 1
-                        and num_aliased_outs_that_are_not_multi_output_views <= 1
-                    ):
-                        log.debug(
-                            "Encountered AOTAutograd case: differentiable outputs that alias each other \
-from a multi-output view call"
-                        )
-                    output_type = OutputType.unsafe_view_alias
-                    base_idx = None
-                else:
-                    # First, check if o's ._base is an existing output
-                    maybe_existing_out_idx = out_tensor_ids.get(id(o._base))
-                    if maybe_existing_out_idx is not None:
-                        # Special case where the output is an alias of a graph intermediate, but that intermediate
-                        # is itself also a user output.
-                        output_type = (
-                            OutputType.alias_of_intermediate_base_is_user_output
-                        )
-                        base_idx = maybe_existing_out_idx
-                    else:
-                        # Next, check if o's ._base is an intermediate base that we already returned
-                        maybe_existing_base_output_idx = (
-                            intermediate_base_tensor_id_to_output_idx.get(id(o._base))
-                        )
-                        if maybe_existing_base_output_idx is not None:
-                            output_type = OutputType.alias_of_intermediate
-                            base_idx = maybe_existing_base_output_idx
-                        else:
-                            # Otherwise, take o._base and explicitly return it as an output in the compiled graph
-                            new_out_idx = len(intermediate_bases)
-                            base_idx = new_out_idx
-                            # Indicate to the logic later on (when we trace the joint)
-                            # that this particular output should get it's ._base appended to the forward graph outputs
-                            output_type = (
-                                OutputType.alias_of_intermediate_save_as_output
-                            )
-                            intermediate_base_tensor_id_to_output_idx[id(o._base)] = (
-                                new_out_idx
-                            )
-                            intermediate_bases.append(o._base)
-                            # NB: The desc we picked here is guaranteed to be
-                            # synchronized with the one in
-                            # graph_capture_wrappers.py because we
-                            # SPECIFICALLY notated this output as
-                            # alias_of_intermediate_save_as_output
-                            intermediate_bases_descs.append(
-                                TangentAOTInput(IntermediateBaseAOTOutput(desc))
-                            )
-            elif (
-                # See https://github.com/pytorch/pytorch/issues/100348 for this case.
-                # This protects against the specific case where a user fn returns (output, output.detach())
-                out_tensor_alias_counts[curr_storage] > 1
-                and len(outs_with_identical_metadata_that_require_grad) > 0
-                and not o.requires_grad
-            ):
-                # In theory we could use any of these tensors to regenerate the aliased outputs from,
-                # since they all alias each other and have identical metadata
-                out_alias = outs_with_identical_metadata_that_require_grad[0]
-                existing_out_idx = out_tensor_ids[id(out_alias)]
-                output_type = OutputType.alias_of_intermediate_base_is_user_output
-                base_idx = existing_out_idx
-            elif (
-                o._base is not None
-                and not is_traceable_wrapper_subclass(o)
-                and has_same_metadata(o, o._base)
-                and id(o._base) in out_tensor_ids
-            ):
-                # o is a no-op view of another user output, but not
-                # differentiable, so none of the branches above fired. Left as
-                # non_alias, the backend is free to collapse the view and return
-                # one object for both outputs while eager returns two; an eager
-                # resize_() on the alias across a graph break then corrupts the
-                # base. Regenerate the view at runtime instead.
-                # See https://github.com/pytorch/pytorch/issues/191449
-                #
-                # Two shapes of this bug are knowingly still broken here and are
-                # tracked in #191449, which stays open for them: t.detach() leaves ._base as None so
-                # it never reaches this arm, and traceable wrapper subclasses
-                # are excluded because their view_meta_sequence is not captured
-                # and the as_strided fallback in gen_alias_from_base is not
-                # supported by e.g. DTensor. For both, the issue's own repro
-                # still returns a base of shape (12,) where eager gives (1,).
-                #
-                # o._base.requires_grad would imply o.requires_grad
-                # (DifferentiableViewMeta), which the branch above already
-                # handles, so o._base is never a saved intermediate base and
-                # this index is always in user-output space.
-                output_type = OutputType.alias_of_intermediate_base_is_user_output
-                base_idx = out_tensor_ids[id(o._base)]
-            else:
-                output_type = OutputType.non_alias
-                base_idx = None
-
-            if isinstance(o, torch.Tensor):
-                dynamic_dims = {
-                    i for i, s in enumerate(o.shape) if not is_concrete_int(s)
-                }
-            else:
-                dynamic_dims = None
-
-            # Save the current FunctionalTensor output.
-            #
-            # This will be used at runtime for reconstructing output views from
-            # their respective base tensors.
-            #
-            # The FunctionalTensor will be saved if one of the 2 conditions below
-            # is true:
-            view_meta_sequence = None
-            if (
-                # 1. If the output_type is either of:
-                #    (i) alias_of_intermediate;
-                #    (ii) alias_of_intermediate_save_as_output; or
-                #    (iii) alias_of_intermediate_base_is_user_output.
-                #
-                # No need to worry about in-place view operations here, since
-                # this functionalization step eliminates mutations.
-                #
-                # i.e. we have access to the actual base tensor, before the
-                # in-place operation was applied.
+                and self.out_tensor_alias_counts[curr_storage] == 1
+                and torch._functionalize_has_metadata_mutation(o.elem)
+            ),
+            replay_under_no_grad=(
                 output_type
                 in (
+                    OutputType.alias_of_input,
                     OutputType.alias_of_intermediate,
                     OutputType.alias_of_intermediate_save_as_output,
                     OutputType.alias_of_intermediate_base_is_user_output,
                 )
-            ) or (
-                # 2. If the output_type is alias_of_input, and no in-place view
-                #    operation was run on the input (base tensor).
-                #
-                # In this case, we need to check for metadata mutation because
-                # the runtime explicitly reconstructs the inputs, before actually
-                # reconstructing the outputs. Due to in-place view operations, the
-                # fully reconstructed input may not be this output base tensor
-                # anymore.
-                output_type == OutputType.alias_of_input
-                and base_idx is not None
-                and not input_info[base_idx].mutates_metadata
+                and prior_grad_enabled
+                and requires_grad
+                and not requires_grad_for_backward
+            ),
+            view_meta_sequence=view_meta_sequence,
+        )
+        return out_info
+
+    def _output_type_and_base_idx(
+        self,
+        o: Any,
+        desc: AOTOutput,
+        curr_storage: StorageWeakRef | None,
+        grad_fn: Any,
+        functional_tensor_storage_changed: bool,
+        outs_with_identical_metadata_that_require_grad: list[torch.Tensor],
+    ) -> tuple[OutputType, int | None]:
+        if not isinstance(o, Tensor):
+            output_type = OutputType.non_alias
+            base_idx = None
+        elif (
+            curr_storage in self.inp_storage_refs
+            and grad_fn is not None
+            and _is_result_of_custom_autograd_fn(o, grad_fn)
+        ):
+            output_type = OutputType.custom_function_view
+            base_idx = None
+        elif (
+            curr_storage in self.inp_storage_refs
+            and not functional_tensor_storage_changed
+        ):
+            base_idx = self.inp_storage_refs[curr_storage]
+            is_input_tensor = id(o) in self.inp_tensor_ids
+            num_aliased_outs = self.out_tensor_alias_counts[curr_storage]
+            num_multi_output_view_outs = (
+                self.num_aliased_tensors_that_are_multi_output_views[curr_storage]
+            )
+            num_aliased_outs_that_are_not_multi_output_views = (
+                num_aliased_outs - num_multi_output_view_outs
+            )
+            if (
+                grad_fn is not None
+                and num_aliased_outs_that_are_not_multi_output_views == 0
             ):
-                if isinstance(o, FunctionalTensor):
-                    view_meta_sequence = ViewMetaSequence(o)
-
-            requires_grad = isinstance(o, torch.Tensor) and o.requires_grad
-            out_info = OutputAliasInfo(
-                output_type=output_type,
-                raw_type=type(o),
-                base_idx=base_idx,
-                dynamic_dims=dynamic_dims,
-                requires_grad=requires_grad,
-                # A view created under no_grad() inherits requires_grad from
-                # its base but has no grad_fn and does not participate in
-                # differentiation.
-                requires_grad_for_backward=requires_grad
-                and (o._base is None or grad_fn is not None),
-                view_meta_sequence=view_meta_sequence,
-            )
-            output_info.append(out_info)
-
-        # See Note [AOT Autograd: Views to avoid tangents aliasing inputs]
-        def view_avoid_dupes_with_primals(t: object) -> object:
-            if isinstance(t, Tensor) and is_traceable_wrapper_subclass(t):
-                return transform_subclass(
-                    t, lambda _, inner_t: view_avoid_dupes_with_primals(inner_t)
+                # See Note: [AOTAutograd: differentiable outputs that alias each other from a multi-output view call]
+                # In particular, given:
+                # def f(x):
+                #     return list(x.unbind(0))
+                # The main reason we ordinarily try to regenerate these output aliases outside of the
+                # compiled autograd.Function is because if any of the outputs are later mutated,
+                # autograd needs to perform view-replay to regenerate them.
+                # However, autograd does not allow users to mutate multi-output views
+                # in any way that can change the autograd metadata of other aliases.
+                # So we hide this aliasing from autograd here.
+                log.debug(
+                    "Encountered AOTAutograd case: differentiable outputs that \
+alias each other from a multi-output view call"
                 )
-            if isinstance(t, Tensor):
-                return t.view(t.shape)
-            return t
+                output_type = OutputType.non_alias
+            elif is_input_tensor:
+                output_type = OutputType.is_input
+            else:
+                output_type = OutputType.alias_of_input
+        elif functional_tensor_storage_changed and id(o) in self.inp_tensor_ids:
+            # When there is a set_() on an input, we cannot rely on checking storages
+            # to detect if we are returning an input (since the inputs storage is different)
+            if curr_storage is None:
+                raise AssertionError("curr_storage must not be None")
+            base_idx = self.inp_storage_refs[curr_storage]
+            output_type = OutputType.is_input
 
-        # This analysis function returns *only* the outputs that are meant to be tangents to the backwards.
-        # Anything that aliases (inputs returned in the fw due to metadata mutations, or outputs that alias inputs/intermediates)
-        # are *regenerated* later, and not used directly in the autograd graph
-        def _plain_fake_tensor_like_subclass(x: Any) -> torch.Tensor:
-            # pyrefly: ignore [bad-context-manager]
-            with detect_fake_mode():
-                return torch.empty(
-                    x.shape, dtype=x.dtype, device=x.device, layout=x.layout
-                )
-
-        def _is_subclass_mutated_input_tangent_always_subclass(inp: object) -> bool:
-            return (
-                isinstance(inp, torch.nested._internal.nested_tensor.NestedTensor)
-                or torch._functorch.config.disable_guess_zero_tangent_for_mutated_input_subclass
+        # We only need to handle the intermediate base case when both
+        # the intermediate base and the output require gradients.
+        # See Note [AOT Autograd: outputs aliasing inputs or intermediates!]
+        elif o._base is not None and o.requires_grad and o._base.requires_grad:
+            num_aliased_outs = self.out_tensor_alias_counts[curr_storage]
+            num_multi_output_view_outs = (
+                self.num_aliased_tensors_that_are_multi_output_views[curr_storage]
             )
+            num_aliased_outs_that_are_not_multi_output_views = (
+                num_aliased_outs - num_multi_output_view_outs
+            )
+            # Note: [AOTAutograd: differentiable outputs that alias each other from a multi-output view call]
+            if (
+                self.out_tensor_alias_counts[curr_storage] == 1
+                or num_aliased_outs_that_are_not_multi_output_views <= 1
+            ):
+                # Note [Intermediate Bases Optimization]
+                # Normally if we have an output that aliases an intermediate,
+                # we need to add the extra "intermediate base" logic further down
+                # to prevent autograd from yelling at us if the user later tries to
+                # mutate that output.
+                # However, the common case here is if we have an output that aliases an intermediate,
+                # but doesn't alias any other outputs.
+                # In that case, autograd shouldn't have to worry about the aliasing at all
+                # (if that output is mutated, there are no other live aliases for autograd to worry about).
+                # The "intermediate bases" can hurt inductor perf by forcing more variables to become outputs.
+                # So as an optimization, we won't do intermediate base handling in this case.
+                # Instead, we'll hide the aliasing from autograd using aten._unsafe_view().
+                if (
+                    self.out_tensor_alias_counts[curr_storage] != 1
+                    and num_aliased_outs_that_are_not_multi_output_views <= 1
+                ):
+                    log.debug(
+                        "Encountered AOTAutograd case: differentiable outputs that alias each other \
+from a multi-output view call"
+                    )
+                output_type = OutputType.unsafe_view_alias
+                base_idx = None
+            else:
+                # First, check if o's ._base is an existing output
+                maybe_existing_out_idx = self.out_tensor_ids.get(id(o._base))
+                if maybe_existing_out_idx is not None:
+                    # Special case where the output is an alias of a graph intermediate, but that intermediate
+                    # is itself also a user output.
+                    output_type = OutputType.alias_of_intermediate_base_is_user_output
+                    base_idx = maybe_existing_out_idx
+                else:
+                    # Next, check if o's ._base is an intermediate base that we already returned
+                    maybe_existing_base_output_idx = (
+                        self.intermediate_base_tensor_id_to_output_idx.get(id(o._base))
+                    )
+                    if maybe_existing_base_output_idx is not None:
+                        output_type = OutputType.alias_of_intermediate
+                        base_idx = maybe_existing_base_output_idx
+                    else:
+                        # Otherwise, take o._base and explicitly return it as an output in the compiled graph
+                        new_out_idx = len(self.intermediate_bases)
+                        base_idx = new_out_idx
+                        # Indicate to the logic later on (when we trace the joint)
+                        # that this particular output should get it's ._base appended to the forward graph outputs
+                        output_type = OutputType.alias_of_intermediate_save_as_output
+                        self.intermediate_base_tensor_id_to_output_idx[id(o._base)] = (
+                            new_out_idx
+                        )
+                        self.intermediate_bases.append(o._base)
+                        # NB: The desc we picked here is guaranteed to be
+                        # synchronized with the one in
+                        # graph_capture_wrappers.py because we
+                        # SPECIFICALLY notated this output as
+                        # alias_of_intermediate_save_as_output
+                        self.intermediate_bases_descs.append(
+                            TangentAOTInput(IntermediateBaseAOTOutput(desc))
+                        )
+        elif (
+            # See https://github.com/pytorch/pytorch/issues/100348 for this case.
+            # This protects against the specific case where a user fn returns (output, output.detach())
+            self.out_tensor_alias_counts[curr_storage] > 1
+            and len(outs_with_identical_metadata_that_require_grad) > 0
+            and not o.requires_grad
+        ):
+            # In theory we could use any of these tensors to regenerate the aliased outputs from,
+            # since they all alias each other and have identical metadata
+            out_alias = outs_with_identical_metadata_that_require_grad[0]
+            existing_out_idx = self.out_tensor_ids[id(out_alias)]
+            output_type = OutputType.alias_of_intermediate_base_is_user_output
+            base_idx = existing_out_idx
+        elif (
+            o._base is not None
+            and not is_traceable_wrapper_subclass(o)
+            and has_same_metadata(o, o._base)
+            and id(o._base) in self.out_tensor_ids
+        ):
+            # o is a no-op view of another user output, but not
+            # differentiable, so none of the branches above fired. Left as
+            # non_alias, the backend is free to collapse the view and return
+            # one object for both outputs while eager returns two; an eager
+            # resize_() on the alias across a graph break then corrupts the
+            # base. Regenerate the view at runtime instead.
+            # See https://github.com/pytorch/pytorch/issues/191449
+            #
+            # Two shapes of this bug are knowingly still broken here and are
+            # tracked in #191449, which stays open for them: t.detach() leaves ._base as None so
+            # it never reaches this arm, and traceable wrapper subclasses
+            # are excluded because their view_meta_sequence is not captured
+            # and the as_strided fallback in gen_alias_from_base is not
+            # supported by e.g. DTensor. For both, the issue's own repro
+            # still returns a base of shape (12,) where eager gives (1,).
+            #
+            # o._base.requires_grad would imply o.requires_grad
+            # (DifferentiableViewMeta), which the branch above already
+            # handles, so o._base is never a saved intermediate base and
+            # this index is always in user-output space.
+            output_type = OutputType.alias_of_intermediate_base_is_user_output
+            base_idx = self.out_tensor_ids[id(o._base)]
+        else:
+            output_type = OutputType.non_alias
+            base_idx = None
+        return output_type, base_idx
 
-        f_input_tangents_pairs = [
-            # Note: [AOTAutograd Tangent Subclassness for mutated inputs]
-            # Generally when creating tangents to trace with, we assume that tangents will have
-            # the same subclass-ness as their forward outs
-            # however: for tangents that correspond to input mutations, in practice it is more likely
-            # that these tangents will be plain tensors of zeros at runtime, so we tweak our guess
-            # to assume that these tangents should always be plaint tensors.
-            # Example:
-            #  def f(x):
-            #      x.mul_(2)
-            #      return x + 1
-            #  out = f(x)
-            #  out.sum().backward()
-            # In the above code, we will have a tangent "x_updated_tangent",
-            # which will be a plain tensor of zeros, *unless* x is used in some compute after executing f
-            #
-            # However, there are exceptions to this logic. If a view is created from mutated input and is used in backward,
-            # The tangent for this subclass input will be a subclass tensor.
-            # Example:
-            #  def f(a, b):
-            #      a.mul_(2)
-            #      b.mul_(3)
-            #      return b.view(b.shape), a + b
-            # a_out, b_out = f(..., Subclass)
-            # (a * b).sum().backward()
-            #
-            # We can not deduce it easily now, so introducing a debug config to be able to turn off this for specific cases.
-            # NJT guarantees to have its tangent as NJT, because it has dedicated integration in Autograd
-            # See torch/csrc/autograd/python_function.cpp, use_zeros_like.
+
+def _build_traced_tangents(
+    flat_f_args: list[Any],
+    flat_f_args_descs: list[AOTInput],
+    input_info: list[InputAliasInfo],
+    flat_f_outs: Any,
+    flat_f_outs_descs: Sequence[AOTOutput],
+    output_info: list[OutputAliasInfo],
+    intermediate_bases: list[torch.Tensor],
+    intermediate_bases_descs: list[AOTInput],
+) -> tuple[list[Any], list[AOTInput]]:
+    # See Note [AOT Autograd: Views to avoid tangents aliasing inputs]
+    def view_avoid_dupes_with_primals(t: object) -> object:
+        if isinstance(t, Tensor) and is_traceable_wrapper_subclass(t):
+            return transform_subclass(
+                t, lambda _, inner_t: view_avoid_dupes_with_primals(inner_t)
+            )
+        if isinstance(t, Tensor):
+            return t.view(t.shape)
+        return t
+
+    # This analysis function returns *only* the outputs that are meant to be tangents to the backwards.
+    # Anything that aliases (inputs returned in the fw due to metadata mutations, or outputs that alias inputs/intermediates)
+    # are *regenerated* later, and not used directly in the autograd graph
+    def _plain_fake_tensor_like_subclass(x: Any) -> torch.Tensor:
+        # pyrefly: ignore [bad-context-manager]
+        with detect_fake_mode():
+            return torch.empty(x.shape, dtype=x.dtype, device=x.device, layout=x.layout)
+
+    def _is_subclass_mutated_input_tangent_always_subclass(inp: object) -> bool:
+        return (
+            isinstance(inp, torch.nested._internal.nested_tensor.NestedTensor)
+            or torch._functorch.config.disable_guess_zero_tangent_for_mutated_input_subclass
+        )
+
+    f_input_tangents_pairs = [
+        # Note: [AOTAutograd Tangent Subclassness for mutated inputs]
+        # Generally when creating tangents to trace with, we assume that tangents will have
+        # the same subclass-ness as their forward outs
+        # however: for tangents that correspond to input mutations, in practice it is more likely
+        # that these tangents will be plain tensors of zeros at runtime, so we tweak our guess
+        # to assume that these tangents should always be plaint tensors.
+        # Example:
+        #  def f(x):
+        #      x.mul_(2)
+        #      return x + 1
+        #  out = f(x)
+        #  out.sum().backward()
+        # In the above code, we will have a tangent "x_updated_tangent",
+        # which will be a plain tensor of zeros, *unless* x is used in some compute after executing f
+        #
+        # However, there are exceptions to this logic. If a view is created from mutated input and is used in backward,
+        # The tangent for this subclass input will be a subclass tensor.
+        # Example:
+        #  def f(a, b):
+        #      a.mul_(2)
+        #      b.mul_(3)
+        #      return b.view(b.shape), a + b
+        # a_out, b_out = f(..., Subclass)
+        # (a * b).sum().backward()
+        #
+        # We can not deduce it easily now, so introducing a debug config to be able to turn off this for specific cases.
+        # NJT guarantees to have its tangent as NJT, because it has dedicated integration in Autograd
+        # See torch/csrc/autograd/python_function.cpp, use_zeros_like.
+        (
             (
-                (
-                    _plain_fake_tensor_like_subclass(inp)
-                    if is_traceable_wrapper_subclass(inp)
-                    and not _is_subclass_mutated_input_tangent_always_subclass(inp)
-                    else inp
-                ),
-                TangentAOTInput(InputMutationAOTOutput(inp_desc)),
-            )
-            for inp, inp_desc, info in zip(flat_f_args, flat_f_args_descs, input_info)
-            if info.mutation_type == MutationType.MUTATED_OUT_GRAPH
-            and info.mutates_data
-            and info.requires_grad
+                _plain_fake_tensor_like_subclass(inp)
+                if is_traceable_wrapper_subclass(inp)
+                and not _is_subclass_mutated_input_tangent_always_subclass(inp)
+                else inp
+            ),
+            TangentAOTInput(InputMutationAOTOutput(inp_desc)),
+        )
+        for inp, inp_desc, info in zip(flat_f_args, flat_f_args_descs, input_info)
+        if info.mutation_type == MutationType.MUTATED_OUT_GRAPH
+        and info.mutates_data
+        and info.requires_grad
+    ]
+    f_input_tangents, f_input_tangents_descs = (
+        [x[0] for x in f_input_tangents_pairs],
+        [x[1] for x in f_input_tangents_pairs],
+    )
+
+    f_output_tangents_pairs = [
+        (o, TangentAOTInput(desc))
+        for o, info, desc in zip(flat_f_outs, output_info, flat_f_outs_descs)
+        if info.output_type
+        in [
+            OutputType.non_alias,
+            OutputType.unsafe_view_alias,
+            OutputType.custom_function_view,
         ]
-        f_input_tangents, f_input_tangents_descs = (
-            [x[0] for x in f_input_tangents_pairs],
-            [x[1] for x in f_input_tangents_pairs],
-        )
+        and issubclass(info.raw_type, torch.Tensor)
+        and info.requires_grad_for_backward
+    ]
+    f_output_tangents, f_output_tangents_descs = (
+        [x[0] for x in f_output_tangents_pairs],
+        [x[1] for x in f_output_tangents_pairs],
+    )
 
-        f_output_tangents_pairs = [
-            (o, TangentAOTInput(desc))
-            for o, info, desc in zip(flat_f_outs, output_info, flat_f_outs_descs)
-            if info.output_type
-            in [
-                OutputType.non_alias,
-                OutputType.unsafe_view_alias,
-                OutputType.custom_function_view,
-            ]
-            and issubclass(info.raw_type, torch.Tensor)
-            and info.requires_grad_for_backward
-        ]
-        f_output_tangents, f_output_tangents_descs = (
-            [x[0] for x in f_output_tangents_pairs],
-            [x[1] for x in f_output_tangents_pairs],
-        )
+    # intermediate bases are also included in the backward graph
+    f_tangents = f_input_tangents + f_output_tangents + intermediate_bases
+    f_tangents_descs = (
+        f_input_tangents_descs + f_output_tangents_descs + intermediate_bases_descs
+    )
 
-        # intermediate bases are also included in the backward graph
-        f_tangents = f_input_tangents + f_output_tangents + intermediate_bases
-        f_tangents_descs = (
-            f_input_tangents_descs + f_output_tangents_descs + intermediate_bases_descs
-        )
-
-        # TODO: I'm pretty sure you don't need a tree_map here
-        traced_tangents = pytree.tree_map(from_fun, f_tangents)
-        traced_tangents = pytree.tree_map(
-            view_avoid_dupes_with_primals, traced_tangents
-        )
-        traced_tangents = [
-            coerce_tangent_and_suggest_memory_format(tt)[0]
-            for i, tt in enumerate(traced_tangents)
-        ]
-        # NB: update this if the maps above ever change structure.
-        # Also, it might be helpful to add coercion information to the tangent desc!
-        traced_tangents_descs = f_tangents_descs
-
-        nonlocal static_input_indices
-        static_input_indices = static_input_indices or []
-        if torch._dynamo.compiled_autograd.in_compiled_autograd_region:
-            passed_indices = set(static_input_indices)
-            static_input_indices = [
-                i
-                for i, arg in enumerate(flat_args)
-                if (isinstance(arg, torch.nn.Parameter) or i in passed_indices)
-            ]
-
-        static_input_logger.debug(
-            "static input indices metadata analysis: %s", static_input_indices
-        )
-
-        f_mutated_inputs = [
-            inp
-            for inp, info in zip(flat_f_args, input_info)
-            if info.mutation_type == MutationType.MUTATED_OUT_GRAPH
-        ]
-        # Build the full list of forward graph outputs so the subclass wrapping
-        # code knows exactly which graph outputs to wrap back into subclasses.
-        # Including intermediate_bases unconditionally is safe: they are only
-        # populated when outputs require grad (line ~539), so they are naturally
-        # empty during pure inference.  In the "downgrade from training to
-        # inference" path, num_intermediate_bases > 0 is already gated behind
-        # `assert not req_subclass_dispatch` (aot_autograd.py), so the subclass
-        # wrapping code that consumes subclass_fw_graph_out_meta never sees them.
-        f_fw_graph_outs = [*f_mutated_inputs, *flat_f_outs, *intermediate_bases]
-        fw_graph_outs = pytree.tree_map(from_fun, f_fw_graph_outs)
-
-        grad_enabled_mutation = None
-        if torch.is_grad_enabled() != prior_grad_enabled:
-            grad_enabled_mutation = torch.is_grad_enabled()
-            torch.set_grad_enabled(
-                prior_grad_enabled
-            )  # Restore the prior state after tracing it
-            log.debug(
-                (
-                    "grad_mode mutation encountered in graph. "
-                    "Will emit mutation epilogue, to set grad_mode=%s"
-                ),
-                grad_enabled_mutation,
-            )
-
-        subclass_inp_meta = create_subclass_meta(flat_args)
-        subclass_fw_graph_out_meta = create_subclass_meta(fw_graph_outs)
-        subclass_tangent_meta = create_subclass_meta(
-            traced_tangents, count_symints=False, with_memory_format=True
-        )
-
-        metadata = ViewAndMutationMeta(
-            input_info=input_info,
-            output_info=output_info,
-            num_intermediate_bases=len(intermediate_bases),
-            keep_input_mutations=keep_input_mutations,
-            traced_tangents=traced_tangents,
-            traced_tangents_descs=traced_tangents_descs,
-            subclass_inp_meta=subclass_inp_meta,
-            subclass_fw_graph_out_meta=subclass_fw_graph_out_meta,
-            subclass_tangent_meta=subclass_tangent_meta,
-            grad_enabled_mutation=grad_enabled_mutation,
-            static_input_indices=static_input_indices,
-            tokens=mode._tokens,
-        )
-        return metadata
-
-    return inner
+    # TODO: I'm pretty sure you don't need a tree_map here
+    traced_tangents = pytree.tree_map(from_fun, f_tangents)
+    traced_tangents = pytree.tree_map(view_avoid_dupes_with_primals, traced_tangents)
+    traced_tangents = [
+        coerce_tangent_and_suggest_memory_format(tt)[0]
+        for i, tt in enumerate(traced_tangents)
+    ]
+    # NB: update this if the maps above ever change structure.
+    # Also, it might be helpful to add coercion information to the tangent desc!
+    traced_tangents_descs = f_tangents_descs
+    return traced_tangents, traced_tangents_descs

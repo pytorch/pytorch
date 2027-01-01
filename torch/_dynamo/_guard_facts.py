@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 # (SEQUENCE_LENGTH, TUPLE_ITERATOR_LEN, MAPPING_KEYS_CHECK) pin a container's
 # structure rather than a value and are deliberately not counted; the set keys
 # on guard type alone, so an EQUALS_MATCH installed on a container argument
-# itself (a dict_keys or a frozenset of torch ops, variables/builder.py) IS
+# itself (a frozenset of torch ops, variables/_builder_containers.py) IS
 # counted, its contents being the value the artifact then serves only for.
 _VALUE_EQUALITY_GUARD_TYPES = frozenset(
     {
@@ -261,6 +261,7 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "LIST_REVERSEITERATOR_LEN",
         "MAPPING_KEYS_CHECK",
         "NATIVE_METHOD_MATCH",
+        "NATIVE_SUBSCRIPT_MATCH",
         "NONE_MATCH",
         "NOT_NONE_MATCH",
         "NOT_PRESENT_IN_GENERIC_DICT",

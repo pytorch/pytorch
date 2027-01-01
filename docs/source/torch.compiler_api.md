@@ -50,12 +50,6 @@ For a quick overview of `torch.compiler`, see {ref}`torch.compiler_overview`.
 .. currentmodule:: torch.compiler
 ```
 
-```{warning}
-`torch.compiler.precompile` and everything reached through it is a prototype API.
-Signatures, error types and the artifact format may change between releases without a
-deprecation cycle.
-```
-
 `torch.compiler.precompile` captures a whole computation -- `fn(model, x)`, with the
 model(s) passed as arguments -- ahead of time from the caller's own calls, and lowers it to
 a self-contained Python source artifact plus an acceleration cache that a fresh process
@@ -72,6 +66,12 @@ with torch.compiler.precompile.capture(
 f = torch.compiler.precompile.load("m.py", "m.cache")  # in a fresh process
 y = f(model, x1)
 ```
+
+`torch.precompile` is the same module under a shorter name: `torch.precompile.capture` is
+`torch.compiler.precompile.capture`. Import it with `from torch import precompile`.
+`import torch.precompile` and `from torch.precompile import ...` work as well, but pyright
+warns on both (`reportMissingModuleSource`) because the module has only a type stub.
+{ref}`torch.compiler_precompile` is a guide with complete examples.
 
 The default `DynamoTracer` records every frame Dynamo compiles while your calls run and
 the artifact dispatches among them by their guards; `MakeFxTracer` is a single non-strict
@@ -95,7 +95,8 @@ guards, and a call no variant covers is a miss:
 - `load(..., allow_serve_time_compiles=True)` compiles a miss with the capture's backend
   and options, as `torch.compile` would. Only an *installed* artifact
   (`PrecompiledRunnable.installed`) has a compiler behind it; passing the flag for a
-  standalone artifact raises.
+  standalone artifact raises, as it does for a capture whose backend was given as a
+  callable or is not registered in the loading process.
 - The `"force_eager"` and `"eager_on_recompile"` stances of
   {func}`torch.compiler.set_stance` also change serving; see
   {func}`torch.compiler.precompile.load`.
@@ -131,7 +132,7 @@ one off, read the capture's `summary()`: `capture_errors`, `uncovered_frames` an
 .. autoclass:: torch.compiler.precompile.MakeFxTracer
 
 .. autoclass:: torch.compiler.precompile.Capture
-   :members: save
+   :members: save, summary
 
 .. autoclass:: torch.compiler.precompile.PrecompiledRunnable
    :members: unload

@@ -41,7 +41,7 @@ from torch._subclasses.functional_tensor import (
     PythonFunctionalizeAPI,
 )
 from torch.fx.graph import _BoxedCodeGen
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -1818,6 +1818,47 @@ class <lambda>(torch.nn.Module):
             """invoke_subgraph(Any subgraph, str identifier, Tensor(a2!) arg0, Tensor(a3!) arg1, Tensor arg2) -> ((Tensor))""",
         )
 
+    def test_out_kwarg_input_mutation(self):
+        @nested_compile_region
+        def gn(x, y, out):
+            torch.mul(x, y, out=out)
+            return x + y
+
+        def fn(x, y, out):
+            return gn(x, y, out) + gn(x, y, out)
+
+        x, y = torch.randn(8), torch.randn(8)
+        out = torch.zeros(8)
+        res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, y, out)
+        self.assertEqual(res, 2 * (x + y))
+        self.assertEqual(out, x * y)
+
+    def test_optional_kwarg_only_input_mutation(self):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("add_one(Tensor x, *, Tensor(a!)? scratch) -> Tensor")
+
+            def add_one(x, *, scratch):
+                if scratch is not None:
+                    scratch.copy_(x)
+                return x + 1
+
+            lib.impl("add_one", add_one, "CompositeExplicitAutograd")
+
+            @nested_compile_region
+            def gn(x, scratch):
+                return torch.ops.mylib.add_one(x, scratch=scratch)
+
+            def fn(x, scratch):
+                return gn(x, scratch) + gn(x, scratch)
+
+            x = torch.randn(8)
+            for scratch in (None, torch.zeros(8)):
+                torch._dynamo.reset()
+                res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x, scratch)
+                self.assertEqual(res, 2 * (x + 1))
+                if scratch is not None:
+                    self.assertEqual(scratch, x)
+
     def test_simple_module(self):
         mod = torch.nn.Linear(8, 8)
 
@@ -2447,6 +2488,42 @@ class GraphModule(torch.nn.Module):
 """,
             )
 
+    def test_bwd_partitioning_extra_fw(self):
+        # The output of the second call does not require grad, so autograd
+        # never runs its backward. Its forward has no bw HOP of its own, but
+        # must call the partitioned forward subgraph like the first call.
+        @nested_compile_region
+        def gn(x, y):
+            return torch.sin(x) * torch.cos(y)
+
+        def fn(x, y):
+            a = gn(x, y)
+            return a, gn(a, y).detach()
+
+        backend = AotEagerAndRecordGraphs()
+        x = torch.randn(8, 8, requires_grad=True)
+        y = torch.randn(8, 8, requires_grad=True)
+        x_clone = x.detach().clone().requires_grad_(True)
+        y_clone = y.detach().clone().requires_grad_(True)
+
+        ref = fn(x, y)
+        res = torch.compile(fn, backend=backend, fullgraph=True)(x_clone, y_clone)
+        ref[0].sum().backward()
+        res[0].sum().backward()
+
+        self.assertEqual(ref, res)
+        self.assertEqual(x.grad, x_clone.grad)
+        self.assertEqual(y.grad, y_clone.grad)
+
+        fw_graph = backend.fw_graphs[0].graph
+        hops = fw_graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.invoke_subgraph
+        )
+        self.assertEqual(
+            [hop.args[1] for hop in hops],
+            ["partitioned_fw_subgraph_0_0", "partitioned_fw_subgraph_0_0"],
+        )
+
     def test_const_tensor(self):
         @nested_compile_region
         def gn(x):
@@ -2772,11 +2849,11 @@ class GraphModule(torch.nn.Module):
                 return ((outs,), (l_x_,))
 
         class bwd_body_0(torch.nn.Module):
-            def forward(self, grad_out: "f32[8, 8]", l_x_: "f32[8, 8]"):
+            def forward(self, grad_outs: "f32[8, 8]", intermediate_l_x_: "f32[8, 8]"):
                 _set_grad_enabled = torch._C._set_grad_enabled(False);  _set_grad_enabled = None
 
-                cos: "f32[8, 8]" = torch.cos(grad_out);  grad_out = None
-                mul: "f32[8, 8]" = l_x_ * cos;  l_x_ = cos = None
+                cos: "f32[8, 8]" = torch.cos(grad_outs);  grad_outs = None
+                mul: "f32[8, 8]" = intermediate_l_x_ * cos;  intermediate_l_x_ = cos = None
 
                 _set_grad_enabled_1 = torch._C._set_grad_enabled(True);  _set_grad_enabled_1 = None
                 return (mul,)
@@ -3797,7 +3874,7 @@ class TestInvokeSubgraphCompileCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     @requires_cuda_and_triton
-    @unittest.skipIf(not SM80OrLater, "Requires sm80 or later.")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Requires sm80 or later.")
     def test_sdpa(self):
         @nested_compile_region
         def gn(q, k, v):

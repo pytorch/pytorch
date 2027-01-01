@@ -105,6 +105,7 @@
 #include <torch/csrc/utils/init.h>
 #include <torch/csrc/utils/pycfunction_helpers.h>
 #include <torch/csrc/utils/python_arg_parser.h>
+#include <torch/csrc/utils/python_arg_parser_fast.h>
 #include <torch/csrc/utils/python_dispatch.h>
 #include <torch/csrc/utils/python_raii.h>
 #include <torch/csrc/utils/python_strings.h>
@@ -145,6 +146,7 @@
 #ifdef USE_C10D
 #include <torch/csrc/distributed/autograd/python_autograd.h>
 #include <torch/csrc/distributed/c10d/c10d.h>
+#include <torch/csrc/distributed/ibverbs/python_ibverbs.h>
 #include <torch/csrc/distributed/rpc/rpc.h>
 #include <torch/csrc/distributed/rpc/testing/testing.h>
 #endif
@@ -2048,24 +2050,6 @@ static PyObject* THPModule_override_stale_capture_stream(
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* THCPModule_ensureCUDADeviceGuardSet(
-    PyObject* self,
-    PyObject* noargs) {
-  HANDLE_TH_ERRORS
-  c10::impl::ensureCUDADeviceGuardSet();
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* THPModule_ensureXPUDeviceGuardSet(
-    PyObject* self,
-    PyObject* noargs) {
-  HANDLE_TH_ERRORS
-  c10::impl::ensureXPUDeviceGuardSet();
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
 struct TorchModuleState {
   PyObject* log_api_usage_seen; // dict used by _log_api_usage_once
 };
@@ -2479,14 +2463,6 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
          reinterpret_cast<void (*)()>(THPModule_has_torch_function_variadic)),
      METH_FASTCALL,
      nullptr},
-    {"_ensureCUDADeviceGuardSet",
-     THCPModule_ensureCUDADeviceGuardSet,
-     METH_NOARGS,
-     nullptr},
-    {"_ensureXPUDeviceGuardSet",
-     THPModule_ensureXPUDeviceGuardSet,
-     METH_NOARGS,
-     nullptr},
     {nullptr, nullptr, 0, nullptr}
 
 };
@@ -2637,6 +2613,8 @@ PyObject* initModule() {
       methods, torch::distributed::autograd::python_functions());
   THPUtils_addPyMethodDefs(
       methods, torch::distributed::rpc::testing::python_functions());
+  THPUtils_addPyMethodDefs(
+      methods, torch::distributed::ibverbs::python_functions());
 #endif
 #endif
 
@@ -2836,6 +2814,26 @@ PyObject* initModule() {
       py::arg("overwrite") = true);
   py_module.def("_unsetenv", &c10::utils::unset_env);
 
+  if (auto v = c10::utils::check_env("TORCH_FAST_PARSE")) {
+    torch::fast_parse::g_fast_parse_enabled.store(
+        *v, std::memory_order_relaxed);
+  }
+  py_module.def("_set_fast_parse_enabled", [](bool enabled) {
+    torch::fast_parse::g_fast_parse_enabled.store(
+        enabled, std::memory_order_relaxed);
+  });
+  py_module.def("_is_fast_parse_enabled", []() {
+    return torch::fast_parse::g_fast_parse_enabled.load(
+        std::memory_order_relaxed);
+  });
+  py_module.def("_set_fast_parse_hit_counting", [](bool enabled) {
+    torch::fast_parse::g_fast_parse_hits.store(
+        enabled ? 0 : -1, std::memory_order_relaxed);
+  });
+  py_module.def("_get_fast_parse_hits", []() {
+    return torch::fast_parse::g_fast_parse_hits.load(std::memory_order_relaxed);
+  });
+
   {
     using at::impl::FakeDispatchCategory;
     auto add_for = [](FakeDispatchCategory category) {
@@ -2910,6 +2908,10 @@ PyObject* initModule() {
               c10::OperatorName(name, overload));
         });
   }
+  py_module.def("_ensureDeviceGuardSet", [](std::string& device_type) {
+    c10::impl::ensureDeviceGuardSet(c10::Device(device_type).type());
+  });
+
   py_module.def("_log_api_usage_metadata", &LogAPIUsageMetadataFromPython);
 
   py_module.def(
@@ -3292,8 +3294,8 @@ Call this whenever a new thread is created in order to propagate values from
       [](py::list& tensors, py::list& data_ptrs, py::list& indices) {
         for (auto index : indices) {
           auto t = tensors[index].cast<at::Tensor>();
-          auto data_ptr = data_ptrs[index].cast<int64_t>();
-          if (reinterpret_cast<int64_t>(t.data_ptr()) != data_ptr) {
+          auto data_ptr = data_ptrs[index].cast<uintptr_t>();
+          if (reinterpret_cast<uintptr_t>(t.data_ptr()) != data_ptr) {
             return false;
           }
         }
@@ -3705,7 +3707,7 @@ Call this whenever a new thread is created in order to propagate values from
 
   py_module.def(
       "_construct_storage_from_data_pointer",
-      [](int64_t data_ptr, c10::Device device, size_t size_bytes) {
+      [](uintptr_t data_ptr, c10::Device device, size_t size_bytes) {
         return c10::Storage(
             c10::Storage::use_byte_size_t(),
             size_bytes,
@@ -4116,6 +4118,18 @@ Example::
   return module;
   END_HANDLE_TH_ERRORS
 }
+
+namespace torch::fast_parse {
+std::atomic<bool> g_fast_parse_enabled{true};
+std::atomic<int64_t> g_fast_parse_hits{-1};
+void record_fast_parse_hit_slow() {
+  int64_t v = g_fast_parse_hits.load(std::memory_order_relaxed);
+  while (v >= 0 &&
+         !g_fast_parse_hits.compare_exchange_weak(
+             v, v + 1, std::memory_order_relaxed)) {
+  }
+}
+} // namespace torch::fast_parse
 
 // Checks that the _C shared library isn't initialized multiple times. This
 // can happen if the same csrc files are compiled into multiple shared

@@ -1503,35 +1503,36 @@ def export(model, example_inputs):
     return opt_export
 
 
+def _aot_precompile_forward(model, *args, **kwargs):
+    return model(*args, **kwargs)
+
+
 def aot_precompile(model, example_inputs):
     example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
 
-    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
-        save_path = f.name
-
-    with fresh_cache(), torch._dynamo.config.patch("enable_aot_compile", True):
-        compiled_fn = torch.compile(
-            model,
-            fullgraph=True,
-            options={"guard_filter_fn": lambda guards: [False for _ in guards]},
-        ).forward.aot_compile((example_args, example_kwargs))
-
-        compiled_fn.save_compiled_function(save_path)
+    # An earlier call in this process leaves its entries installed on the code
+    # objects of the model; a capture that hits them compiles nothing.
+    torch._dynamo.reset()
+    with tempfile.TemporaryDirectory() as save_dir, fresh_cache():
+        artifact_path = os.path.join(save_dir, "forward_compiled.py")
+        cache_path = os.path.join(save_dir, "forward_compiled.cache")
+        capture = torch.precompile.capture(
+            _aot_precompile_forward, artifact_path=artifact_path, cache_path=cache_path
+        )
+        with capture as cap:
+            cap(model, *example_args, **example_kwargs)
 
         torch._dynamo.reset()
-        with open(save_path, "rb") as f:
-            load_start_time = time.perf_counter()
-            loaded_fn = torch.compiler.load_compiled_function(f)
-            load_end_time = time.perf_counter()
-            print(
-                f"AOT Precompile loading time: {load_end_time - load_start_time} seconds"
-            )
+        load_start_time = time.perf_counter()
+        loaded_fn = torch.precompile.load(artifact_path, cache_path)
+        load_end_time = time.perf_counter()
+        print(f"AOT Precompile loading time: {load_end_time - load_start_time} seconds")
 
-            def opt_aot_precompile(_, example_inputs, collect_outputs=False):
-                example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
-                return loaded_fn(model, *example_args, **example_kwargs)
+    def opt_aot_precompile(_, example_inputs, collect_outputs=False):
+        example_args, example_kwargs = _normalize_bench_inputs(example_inputs)
+        return loaded_fn(model, *example_args, **example_kwargs)
 
-            return opt_aot_precompile
+    return opt_aot_precompile
 
 
 def export_nativert(model, example_inputs):
@@ -2918,6 +2919,18 @@ class BenchmarkRunner:
                     self.model_iter_fn, *self.maybe_cast(model, example_inputs)
                 )
 
+        uses_export_warmup = (
+            self.args.export_aot_inductor
+            or self.args.export_nativert
+            or self.args.aot_precompile
+        )
+        # Warm the same specialization that cache-only timing will reuse.
+        warmup_kwargs = (
+            {"collect_outputs": self.args.collect_outputs}
+            if experiment.func is speedup_experiment and not uses_export_warmup
+            else {}
+        )
+
         def warmup(
             fn, model, example_inputs, mode, measure_iters=5, stabilization_iters=0
         ):
@@ -2932,11 +2945,11 @@ class BenchmarkRunner:
                     torch.hpu.reset_peak_memory_stats()
                 t0 = time.perf_counter()
                 for _ in range(measure_iters):
-                    fn(model, example_inputs)
+                    fn(model, example_inputs, **warmup_kwargs)
                 t1 = time.perf_counter()
                 latency = t1 - t0
                 for _ in range(stabilization_iters):
-                    fn(model, example_inputs)
+                    fn(model, example_inputs, **warmup_kwargs)
                 if current_device == "cuda":
                     peak_mem = get_peak_memory()
                 elif current_device == "hpu":
@@ -3011,11 +3024,7 @@ class BenchmarkRunner:
                 model.name = name
             self.init_optimizer(name, current_device, model.parameters())
 
-            if (
-                self.args.export_aot_inductor
-                or self.args.export_nativert
-                or self.args.aot_precompile
-            ):
+            if uses_export_warmup:
                 optimized_model_iter_fn = optimize_ctx
             else:
                 if getattr(self, "hf_llm", False):
@@ -3830,7 +3839,7 @@ def parse_args(args=None):
     group.add_argument(
         "--aot-precompile",
         action="store_true",
-        help="Measure pass rate with AOT Precompile",
+        help="Measure pass rate with torch.precompile",
     )
     group.add_argument(
         "--export-nativert",
@@ -4222,6 +4231,7 @@ def setup_batch_invariant(args):
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
 
 
+@torch._dynamo.config.patch(nested_graph_breaks=True)
 def run(runner, args, original_dir=None):
     # Pass the parsed args object to benchmark runner object
     torch._dynamo.reset()
