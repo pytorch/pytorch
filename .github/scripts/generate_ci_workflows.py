@@ -68,9 +68,6 @@ class BinaryBuildWorkflow:
     libtorch_extraction_configs: list[dict[str, str]] = field(default_factory=list)
     # Owner labels emitted as the "# Owner(s):" header; see WORKFLOWOWNERS lint.
     owners: list[str] = field(default_factory=list)
-    # Build jobs attest their wheels on nightly and RC pushes, and the upload
-    # jobs verify them. Linux templates only.
-    attest_artifacts: bool = False
 
     def __post_init__(self) -> None:
         if self.build_environment == "":
@@ -148,7 +145,6 @@ LINUX_BINARY_BUILD_WORFKLOWS = [
             OperatingSystem.LINUX,
             _LINUX_WHEEL_CONFIGS,
         ),
-        attest_artifacts=True,
     ),
 ]
 
