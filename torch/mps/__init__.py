@@ -6,10 +6,14 @@ performance can be achieved, by running work on the metal GPU(s).
 See https://developer.apple.com/documentation/metalperformanceshaders for more details.
 """
 
+import contextlib
+
 import torch
 from torch import Tensor
 
 
+# MPS has no lazy initialization step. Avoid probing Metal at import time.
+_initialized = torch._C._has_mps
 _is_in_bad_fork = getattr(torch._C, "_mps_is_in_bad_fork", lambda: False)
 _default_mps_generator: torch._C.Generator = None  # type: ignore[assignment]
 
@@ -20,6 +24,40 @@ def _get_default_mps_generator() -> torch._C.Generator:
     if _default_mps_generator is None:
         _default_mps_generator = torch._C._mps_get_default_generator()
     return _default_mps_generator
+
+
+def is_initialized() -> bool:
+    r"""Return whether the MPS backend is initialized in this process.
+
+    MPS is initialized on import when built. Use :func:`is_available` to check
+    whether an MPS device is available.
+    """
+    return _initialized and not _is_in_bad_fork()
+
+
+class device(contextlib.nullcontext[None]):
+    r"""Context manager that selects the MPS device.
+
+    MPS supports only device 0, so this validates the device without switching it.
+    A negative integer or ``None`` is a no-op.
+    """
+
+    idx = 0
+
+    def __init__(self, device: torch.types.Device):
+        super().__init__()
+        # Currently all Apple M-series machines have only one GPU. So if
+        # `device` is given, just check it for errors but don't actually use it.
+        if device is not None:
+            if isinstance(device, int):
+                if device > 0:
+                    raise ValueError(f"mps device index is invalid: {device}")
+            else:
+                device = torch.device(device)
+                if device.type != "mps":
+                    raise ValueError(f"Expected an mps device, but got: {device.type}")
+                if device.index is not None and device.index != 0:
+                    raise ValueError(f"mps device index is invalid: {device.index}")
 
 
 def device_count() -> int:
@@ -261,6 +299,7 @@ from .streams import current_stream, default_stream, set_stream, Stream, stream
 __all__ = [
     "compile_shader",
     "load_metallib",
+    "device",
     "device_count",
     "get_rng_state",
     "manual_seed",
@@ -280,4 +319,5 @@ __all__ = [
     "profiler",
     "recommended_max_memory",
     "is_available",
+    "is_initialized",
 ]

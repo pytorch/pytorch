@@ -49,9 +49,8 @@ std::array<
     c10::cuda::max_compile_time_stream_priorities>
     streams;
 #ifdef USE_ROCM
-static c10::once_flag
-    stream_flags[c10::cuda::max_compile_time_stream_priorities]
-                [C10_COMPILE_TIME_MAX_GPUS][kStreamsPerPool];
+c10::once_flag stream_flags[c10::cuda::max_compile_time_stream_priorities]
+                           [C10_COMPILE_TIME_MAX_GPUS][kStreamsPerPool];
 #endif
 
 // Note [HIP Lazy Streams]
