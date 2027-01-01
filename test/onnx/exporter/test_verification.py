@@ -56,12 +56,8 @@ class VerificationInfoTest(common_utils.TestCase):
     @common_utils.parametrize(
         "dtype, expected_value, actual_value, expected_diff",
         [
-            common_utils.subtest(
-                (torch.int8, 127, -128, 255.0), name="int8_extremes"
-            ),
-            common_utils.subtest(
-                (torch.uint8, 0, 255, 255.0), name="uint8_extremes"
-            ),
+            common_utils.subtest((torch.int8, 127, -128, 255.0), name="int8_extremes"),
+            common_utils.subtest((torch.uint8, 0, 255, 255.0), name="uint8_extremes"),
             common_utils.subtest(
                 (torch.int16, 32767, -32768, 65535.0), name="int16_extremes"
             ),
@@ -108,9 +104,7 @@ class VerificationInfoTest(common_utils.TestCase):
         verification_info = _verification.VerificationInfo.from_tensors(
             "integer_overflow", expected, actual
         )
-        self.assertEqual(
-            verification_info.max_abs_diff, expected_diff, atol=0, rtol=0
-        )
+        self.assertEqual(verification_info.max_abs_diff, expected_diff, atol=0, rtol=0)
 
     def test_from_tensors_mixed_integer_dtypes(self):
         # Mixed signed/unsigned comparisons must not raise during the mismatch
@@ -119,11 +113,14 @@ class VerificationInfoTest(common_utils.TestCase):
             (torch.int64, torch.uint64, 1, 2, 1.0),
             (torch.uint8, torch.int8, 200, -1, 201.0),
             (torch.int32, torch.uint32, -1, 1, 2.0),
+            # These values collapse to the same float64 representation.
+            (torch.int64, torch.uint64, 2**53 + 1, 2**53, 1.0),
+            (torch.uint64, torch.int64, 2**53 + 1, 2**53, 1.0),
+            # Equal bit patterns with different signed interpretations differ.
+            (torch.int64, torch.uint64, -1, 2**64 - 1, float(2**64)),
         )
         for expected_dtype, actual_dtype, expected_value, actual_value, diff in cases:
-            with self.subTest(
-                expected_dtype=expected_dtype, actual_dtype=actual_dtype
-            ):
+            with self.subTest(expected_dtype=expected_dtype, actual_dtype=actual_dtype):
                 info = _verification.VerificationInfo.from_tensors(
                     "mixed_integer_dtypes",
                     torch.tensor([expected_value], dtype=expected_dtype),

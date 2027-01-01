@@ -142,15 +142,16 @@ def _compare_tensors(
         and not actual.is_floating_point()
         and not actual.is_complex()
     ):
-        # Compare before promotion so integer subtraction cannot overflow.
-        # This mask also preserves mismatches that float64 rounds to zero.
-        # PyTorch does not support direct equality for every mixed signed/
-        # unsigned integer dtype pair (for example, int64 and uint64).
-        # Keep the exact mismatch mask when the dtypes match; mixed-dtype
-        # comparisons use float64 promotion, as subtraction does below.
-        integer_mismatch = (
-            expected != actual if expected.dtype == actual.dtype else None
-        )
+        # Compare integer bit patterns before promotion so subtraction cannot
+        # overflow and mixed signed/unsigned comparisons remain well-defined.
+        expected_int64 = expected.to(torch.int64)
+        actual_int64 = actual.to(torch.int64)
+        integer_mismatch = expected_int64 != actual_int64
+        signed_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64)
+        if expected.dtype in signed_dtypes and actual.dtype not in signed_dtypes:
+            integer_mismatch |= expected < 0
+        elif actual.dtype in signed_dtypes and expected.dtype not in signed_dtypes:
+            integer_mismatch |= actual < 0
         expected = expected.to(torch.float64)
         actual = actual.to(torch.float64)
     if torch.is_complex(expected):
