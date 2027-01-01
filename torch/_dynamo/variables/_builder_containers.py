@@ -16,7 +16,7 @@ import torch
 from torch._dynamo.utils import get_display_name_no_user_code
 from torch.utils._ordered_set import OrderedSet
 
-from .. import graph_break_hints
+from .. import graph_break_hints, variables
 from ..exc import unimplemented
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
@@ -563,6 +563,8 @@ def wrap_dict_keys(builder: VariableBuilder, value: Any) -> VariableTracker:
         dict_source = MappingProxyMappingSource(builder.source)
         owner = gc.get_referents(value)[0]
         dict_vt = VariableBuilder(builder.tx, dict_source)(owner)
+        if torch._has_frozendict and isinstance(dict_vt, variables.FrozenDictVariable):
+            variables.FrozenDictVariable.unsupported("input frozendict keys view")
         if not isinstance(dict_vt, ConstDictVariable):
             raise AssertionError(f"Expected a dict, got {dict_vt}")
         # Same key guards as ConstDictVariable.dict_keys installs.

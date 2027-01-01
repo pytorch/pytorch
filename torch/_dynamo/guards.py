@@ -178,6 +178,7 @@ from .source import (
     DynamicScalarSource,
     FlattenScriptObjectSource,
     FloatTensorSource,
+    FrozenDictItemsSource,
     FSDPNNModuleSource,
     FunctoolsPartialStateSource,
     GenericAttrSource,
@@ -226,6 +227,7 @@ from .utils import (
     constants_identical,
     dataclass_fields,
     dict_keys,
+    frozendict_items,
     get_current_stream,
     get_torch_function_mode_stack,
     get_torch_function_mode_stack_at,
@@ -487,6 +489,7 @@ def _get_closure_vars() -> dict[str, object]:
             "utils_device": torch.utils._device,
             "device": torch.device,
             "___from_numpy": from_numpy,
+            "___frozendict_items": frozendict_items,
             "___unwrap_async_collective_tensor": unwrap_async_collective_tensor,
             "___as_tensor": torch._as_tensor_fullprec,
             "torch": torch,
@@ -741,6 +744,7 @@ def _native_subscript_matches(
 # Chained sources whose value is a plain Python function of the base value.
 # Their guard manager is a lambda_manager hung off the base's manager.
 _CHAINED_SOURCE_LAMBDAS: dict[type[Source], Callable[[Any], Any]] = {
+    FrozenDictItemsSource: frozendict_items,
     NumpyTensorSource: from_numpy,
     SubclassAttrListSource: lambda x: x.__tensor_flatten__()[0],
     UnwrapCollectiveTensorSource: unwrap_async_collective_tensor,

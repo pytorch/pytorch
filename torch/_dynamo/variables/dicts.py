@@ -1733,6 +1733,10 @@ if torch._has_frozendict:
             **kwargs: Any,
         ) -> None:
             super().__init__(**kwargs)
+            if self.source:
+                # Returning an immutable input reloads it directly. Walking its items
+                # during stack restoration would realize unrelated metadata.
+                self._nonvar_fields = self._nonvar_fields | {"items"}
             if tx.output.frozendict_members is None:
                 tx.output.frozendict_members = set()
             local_values: set[VariableTracker] = set()
@@ -1748,8 +1752,12 @@ if torch._has_frozendict:
                     if (
                         kind is torch.Tensor
                         or kind is torch.nn.Parameter
+                        or kind is torch._frozendict
                         or kind is type(None)
                     ):
+                        continue
+                    if self.source and self.can_defer_value(kind):
+                        # wrap_frozendict defers the refusal until the value is used.
                         continue
                 elif isinstance(
                     value, (variables.LazyConstantVariable, ConstantVariable)
@@ -1780,6 +1788,17 @@ if torch._has_frozendict:
                 self.unsupported("frozendict value")
             self.check_constants(tx, local_values)
             self.items = items
+
+        @staticmethod
+        def can_defer_value(kind: type) -> bool:
+            # Avoid invoking custom metaclass equality during input inspection.
+            return type(kind) is type and kind in (
+                list,
+                dict,
+                tuple,
+                torch.dtype,
+                torch.device,
+            )
 
         @staticmethod
         def has_member(
