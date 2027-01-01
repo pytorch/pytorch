@@ -4936,12 +4936,13 @@ def _full(fill_value, device, dtype, size):
         def inner_fn(index):
             return ops.constant(value, dtype)
 
-    elif isinstance(value, sympy.Basic):
+    elif isinstance(value, (sympy.Basic, *SymTypes)):
+        expr = _sym_to_expr(value)
 
         def inner_fn(index):
             if dtype in (torch.int32, torch.int64):
-                return ops.index_expr(value, dtype)
-            return ops.value_expr(value, dtype)
+                return ops.index_expr(expr, dtype)
+            return ops.value_expr(expr, dtype)
 
     else:
         if len(value.get_size()) != 0:
@@ -4979,12 +4980,7 @@ def tensor_constructor(fill_value):
         dtype = dtype or torch.get_default_dtype()
         if len(size) == 1 and isinstance(size[0], (list, tuple, torch.Size)):
             size = tuple(size[0])
-        # See https://github.com/pytorch/pytorch/issues/118102
-        # All sizes at lowering time should be sympy.Symbol, not SymInt!
-        for s in size:
-            if isinstance(s, torch.SymInt):
-                raise AssertionError("expected: not isinstance(s, torch.SymInt)")
-        size = [sympy.expand(s) for s in size]
+        size = [sympy.expand(_sym_to_expr(s)) for s in size]
         full_pointwise = _full(fill_value, decode_device(device), dtype, size)
 
         if pin_memory:
@@ -5138,7 +5134,7 @@ def copy_strided(x, stride):
     return ir.ExternKernel.require_stride_order(x, stride_order)
 
 
-@register_lowering([torch.full, aten.full])
+@register_lowering([torch.full, aten.full], symint_args=True)
 def full(size, fill_value, **kwargs):
     if kwargs.get("dtype") is None:
         raise AssertionError("dtype should be handled by decomposition")
@@ -8612,7 +8608,7 @@ def div(a, b):
     return div_prim(a, b)
 
 
-@register_lowering([aten.fmod, prims.fmod], broadcast=True)
+@register_lowering([aten.fmod, prims.fmod], broadcast=True, symint_args=True)
 def fmod(a, b):
     is_integral = is_boolean_type(a) or is_integer_type(a)
 
