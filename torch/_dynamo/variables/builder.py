@@ -51,7 +51,7 @@ from torch._dynamo.utils import (
     normalize_count_iter,
 )
 from torch._functorch._aot_autograd.utils import is_async_collective_tensor_type
-from torch._guards import TracingContext
+from torch._guards import Guard, TracingContext
 from torch._higher_order_ops.flat_apply import flat_apply
 from torch._higher_order_ops.torchbind import call_torchbind
 from torch._library.opaque_object import (
@@ -1610,46 +1610,11 @@ class VariableBuilder:
             # graph, and unpack it locally.
             # e.g. instead of `def forward(self, L_inputs_0_, L_inputs_1_, ...):`, we have
             # `def forward(self, L_inputs_):`
-            source = self.source
-            if not isinstance(value, list):
-                raise AssertionError(f"Expected list for steal_arg, got {type(value)}")
-            tensor_list_proxy = self.tx.output.root_tracer.create_graph_input(
-                re.sub(r"[^a-zA-Z0-9]+", "_", self.name),
-                type(value),
-                value,
-                source=source,
-            )
-            tensor_list_proxy.node.meta["steal_arg"] = True
-
-            list_variable = wrap_fx_proxy_cls(
-                target_cls=TensorVariable,
-                tx=self.tx,
-                proxy=tensor_list_proxy,
-                example_value=value,
-                subclass_type=None,
-                source=source,
-            )
-
-            # Apply relevant logic from `VariableTracker.build(value[i])`
-            # (except for the `create_graph_input` stuff).
-            guards = []
-            # type: ignore[attr-defined]
-            for i, tensor_variable in enumerate(list_variable.items):
-                source_i = GetItemSource(base=source, index=i, index_is_slice=False)
-                # access unpacked tensor from this list instead of from a lifted arg
-                self.tx.output.input_source_to_var[source_i] = tensor_variable
-                tensor_variable.proxy.node.meta["tensor_dict"] = _extract_tensor_dict(
-                    value[i]
-                )
-                guard = functools.partial(
-                    GuardBuilder.TENSOR_MATCH, value=TensorWeakRef(value[i])
-                )
-                guards.append(source_i.make_guard(guard))
-
+            tensor_list_proxy, guards = self._lift_stolen_tensor_list(value)
             install_guard(*guards, skip=1)
 
             grapharg = GraphArg(
-                source,
+                self.source,
                 value,
                 pass_arg_as_tensor=False,
                 fake_tensor=None,
@@ -1697,6 +1662,46 @@ class VariableBuilder:
         if istype(value, (list, collections.deque)):
             return self.tx.output.side_effects.track_mutable(value, result)
         return result
+
+    def _lift_stolen_tensor_list(
+        self, value: object
+    ) -> tuple[torch.fx.Proxy, list[Guard]]:
+        source = self.source
+        if not isinstance(value, list):
+            raise AssertionError(f"Expected list for steal_arg, got {type(value)}")
+        tensor_list_proxy = self.tx.output.root_tracer.create_graph_input(
+            re.sub(r"[^a-zA-Z0-9]+", "_", self.name),
+            type(value),
+            value,
+            source=source,
+        )
+        tensor_list_proxy.node.meta["steal_arg"] = True
+
+        list_variable = wrap_fx_proxy_cls(
+            target_cls=TensorVariable,
+            tx=self.tx,
+            proxy=tensor_list_proxy,
+            example_value=value,
+            subclass_type=None,
+            source=source,
+        )
+
+        # Apply relevant logic from `VariableTracker.build(value[i])`
+        # (except for the `create_graph_input` stuff).
+        guards = []
+        # type: ignore[attr-defined]
+        for i, tensor_variable in enumerate(list_variable.items):
+            source_i = GetItemSource(base=source, index=i, index_is_slice=False)
+            # access unpacked tensor from this list instead of from a lifted arg
+            self.tx.output.input_source_to_var[source_i] = tensor_variable
+            tensor_variable.proxy.node.meta["tensor_dict"] = _extract_tensor_dict(
+                value[i]
+            )
+            guard = functools.partial(
+                GuardBuilder.TENSOR_MATCH, value=TensorWeakRef(value[i])
+            )
+            guards.append(source_i.make_guard(guard))
+        return tensor_list_proxy, guards
 
     def wrap_tuple_iterator(self, value: tuple_iterator) -> VariableTracker:
         self.install_guards(GuardBuilder.TUPLE_ITERATOR_LEN)
