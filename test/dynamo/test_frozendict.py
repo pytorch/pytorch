@@ -771,15 +771,42 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(*args), fn(*args))
 
+    def test_inlined_literal_keywords(self):
+        def make(y):
+            return frozendict(a=y)
+
+        def fn(x):
+            return make(x + 1)["a"] + 1
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=counter, fullgraph=True)(x), fn(x))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_inlined_expanded_keywords(self):
+        def make(d):
+            return frozendict(**d)
+
+        def fn(x, d):
+            return x + 1, make(d)
+
+        x = torch.ones(1)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        for _ in range(2):
+            key = "".join(["runtime", "_key"])
+            value, result = compiled(x, {key: x})
+            self.assertEqual(value, x + 1)
+            self.assertIs(next(iter(result)), key)
+            self.assertIs(result[key], x)
+        self.assertEqual(counter.frame_count, 0)
+
     @parametrize_mapping_type
     def test_expanded_proxy_keyword_fallback(self, mapping_type):
         make = frozendict if mapping_type is dict else dict
 
         def fn(x, d):
-            try:
-                return make(a=x + 1, **d.keys().mapping)["a"]
-            except TypeError:
-                return x - 1
+            return make(a=x + 1, **d.keys().mapping)
 
         x = torch.ones(1)
         reason = (
@@ -787,7 +814,12 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             if make is dict
             else "keyword names without a runtime key source"
         )
-        self.assert_fallback(fn, x, mapping_type(a=x), reason=reason)
+        result = self.assert_fallback(fn, x, mapping_type(b=x), reason=reason)
+        self.assertIs(result["b"], x)
+        with self.assertRaisesRegex(
+            TypeError, "multiple values for keyword argument 'a'"
+        ):
+            torch.compile(fn, backend="eager")(x, mapping_type(a=x))
 
     def test_views(self):
         @torch.compile(backend="eager", fullgraph=True)

@@ -15084,6 +15084,9 @@ class TestConsistency(TestCaseMPS):
         # and CPU diverge by ~1e-5 like the rest of this list; complex64 outputs
         # of magnitude e^||A|| also need rtol rather than a tight atol.
         'matrix_exp',
+        # Jacobi rounding grows with n; the eigenvalue gradient at n = 97 is
+        # off by ~3e-5 on M4 Pro
+        'linalg.eigh', 'linalg.eigvalsh',
         'addbmm',
         # Accumulates sigmoid + log + weighted sum rounding; CPU and MPS
         # end up within ~3e-5 of fp64 but differ from each other by more
@@ -15554,10 +15557,6 @@ class TestConsistency(TestCaseMPS):
                 atol, rtol = 5e-3, 5e-3
             if op.name == "nn.functional.soft_margin_loss" and dtype == torch.float16:
                 atol, rtol = 5e-4, 2e-3
-            # MPS rounds mse backward's 2/numel and each product to half, CPU computes in float
-            # TODO: Remove once https://github.com/pytorch/pytorch/pull/206784 lands
-            if op.name == "nn.functional.mse_loss" and dtype == torch.float16:
-                atol, rtol = 1e-5, 2e-3
             if op.name in ("polygamma", "special.polygamma") and dtype == torch.float32:
                 atol, rtol = 1e-2, 5e-6
             if op.name in ("polygamma", "special.polygamma") and dtype == torch.float16:
