@@ -475,7 +475,11 @@ def pyexception_class_check(val: VariableTracker) -> TypeIs["ExceptionTypes"]:
     # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L60-L62
     if not issubclass(maybe_get_python_type(val), type):
         return False
-    return issubclass(val.as_python_constant(), BaseException)
+    try:
+        cls = val.as_python_constant()
+    except NotImplementedError:
+        return False
+    return issubclass(cls, BaseException)
 
 
 def pyexception_instance_check(val: VariableTracker) -> TypeIs["ExceptionVals"]:
@@ -2419,7 +2423,7 @@ def generic_issubclass(
 
     # Step 3: tuple of classes — abstract.c L2783-2799.  Check for
     # TupleVariable instead of tuple to make the type checker happy.
-    from .lists import TupleVariable
+    from .tuples import TupleVariable
 
     if isinstance(cls, TupleVariable):
         for item in cls.items:
@@ -2885,8 +2889,6 @@ def generic_getattr(
     to obj.tp_getattro_impl(tx, name).  On NotImplementedError, falls back
     to GetAttrVariable (deferred resolution).
     """
-    from .user_defined import is_data_descriptor
-
     # NOTE [Tensor "grad" and "_grad" attr]
     if obj.is_tensor() and name == "_grad":
         name = "grad"
@@ -2912,6 +2914,8 @@ def generic_getattr(
         if tx.output.side_effects.has_pending_mutation_of_attr(
             obj, name, AttrMutationKind.INSTANCE_DICT
         ):
+            from .user_defined import is_data_descriptor
+
             value = tx.output.side_effects.load_attr(obj, name, deleted_ok=True)
             type_attr = obj.lookup_class_mro_attr(name)
             if not isinstance(value, variables.DeletedVariable) and (
