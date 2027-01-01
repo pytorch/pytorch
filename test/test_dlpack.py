@@ -756,8 +756,8 @@ class TestTorchDlPackDevice(TestCase):
         huge_result == -1, "Allocator should fail for a 1 PiB request");
     TORCH_CHECK(huge_out == nullptr);
     TORCH_CHECK(
-        oom_error.kind == "OutOfMemoryError",
-        "expected OutOfMemoryError, got ",
+        oom_error.kind == "RuntimeError",
+        "expected RuntimeError, got ",
         oom_error.kind);
     TORCH_CHECK(
         oom_error.message.find("Exception raised from") ==

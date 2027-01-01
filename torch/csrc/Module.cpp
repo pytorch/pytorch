@@ -827,6 +827,9 @@ struct TorchDLPackExchangeAPI : public DLPackExchangeAPI {
     } catch (const c10::NotImplementedError& e) {
       SetError(error_ctx, "NotImplementedError", e.what_without_backtrace());
       return -1;
+    } catch (const c10::Error& e) {
+      SetError(error_ctx, "RuntimeError", e.what_without_backtrace());
+      return -1;
     } catch (const std::bad_alloc& e) {
       SetError(error_ctx, "MemoryError", e.what());
       return -1;
