@@ -1021,25 +1021,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             foo, (a, b), args=(inp,), exp_arg_num=3
         )
 
-    def test_cond_nested_with_closure_graph_module(self):
-        a = torch.ones(1, 1)
-        b = torch.ones(1, 1) + 1
-
-        def inner_true_fn(x):
-            return x + a
-
-        def inner_false_fn(x):
-            return x + b
-
-        def foo(x):
-            def true_fn(x):
-                return cond(x.shape[0] == 2, inner_true_fn, inner_false_fn, [x])
-
-            def false_fn(x):
-                return cond(x.shape[0] > 4, inner_true_fn, inner_false_fn, [x])
-
-            return cond(x.shape[0] == 4, true_fn, false_fn, [x])
-
     def _create_test_fns_for_cond(
         self, pred, inner_most_fn, operands, closure_list, nested_level
     ):
