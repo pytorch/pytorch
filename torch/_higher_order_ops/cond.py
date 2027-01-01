@@ -1,6 +1,5 @@
 # mypy: allow-untyped-decorators
 # mypy: allow-untyped-defs
-import contextlib
 import logging
 import warnings
 from collections.abc import Callable
@@ -19,6 +18,7 @@ from torch._C._functorch import (
 from torch._functorch.utils import exposed_in
 from torch._higher_order_ops.utils import (
     _fake_mode_handler,
+    _ignore_fresh_unbacked_symbols,
     _maybe_run_with_interpreter,
     check_input_alias_and_mutation_return_outputs,
     create_bw_fn,
@@ -392,15 +392,7 @@ def inner(mode, pred, true_fn, false_fn, operands):
 
 @cond_op.py_impl(FakeTensorMode)
 def cond_fake_tensor_mode(mode, pred, true_fn, false_fn, operands):
-    # Ignore here, because if you've gotten here but you're not manually
-    # tracing the inner graphs, that means that you intend to reuse the graph
-    # directly.  Which means the old unbacked symbol bindings are appropriate.
-    # This strategy will not work if unbacked symbols can escape.
-    ignore_fresh_unbacked = contextlib.nullcontext()
-    if mode.shape_env:
-        ignore_fresh_unbacked = mode.shape_env.ignore_fresh_unbacked_symbols()
-
-    with mode, ignore_fresh_unbacked:
+    with mode, _ignore_fresh_unbacked_symbols(mode):
         flat_true_outs, true_out_spec = pytree.tree_flatten(true_fn(*operands))
         flat_false_outs, false_out_spec = pytree.tree_flatten(false_fn(*operands))
         if true_out_spec != false_out_spec:

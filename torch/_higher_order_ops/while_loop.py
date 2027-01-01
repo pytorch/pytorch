@@ -15,6 +15,7 @@ from torch._higher_order_ops.utils import (
     _check_alias_and_mutation,
     _fake_mode_handler,
     _find_or_create_fake_mode,
+    _ignore_fresh_unbacked_symbols,
     _maybe_run_with_interpreter,
     autograd_not_implemented,
     check_meta_consistency,
@@ -548,7 +549,7 @@ def while_loop_fake_tensor_mode(
         #   body_fn(it, nz):
         #     return it+1. nz.sin() + 1,
         # There's no new unbacked symints allocated in subgraph, so we're safe.
-        with mode.shape_env.ignore_fresh_unbacked_symbols():
+        with _ignore_fresh_unbacked_symbols(mode):
             # body_fn return output with the same pytree and tensor meta data as carried_inputs
             # so we could just return the output after one iteration.
             body_outs = body_fn(*carried_inputs, *additional_inputs)
