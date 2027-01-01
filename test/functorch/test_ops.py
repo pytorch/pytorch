@@ -2677,6 +2677,8 @@ class TestOperatorsDevice(TestCase):
     )
     @skipOps(
         {
+            # ScaleGrad loses the derivative of the incoming tangent itself.
+            xfail("ScaleGradGenVmapAutogradFunction"),
             # Nested forward AD loses derivatives through saved tensors (#197867).
             xfail("CubeGenVmapAutogradFunction"),
             xfail("MulGenVmapAutogradFunction"),
@@ -2685,16 +2687,20 @@ class TestOperatorsDevice(TestCase):
             xfail("NumpyMulAutogradFunction"),
         }
     )
-    def test_jacfwd_jacfwd(self, device, dtype, op):
+    def test_jacfwdjacfwd(self, device, dtype, op):
         def check_sample(sample):
             fn, primals = normalize_op_input_output(op, sample)
 
-            # Shift all inputs together to include mixed partials of binary ops.
-            def shifted(t):
-                return fn(*(x + t for x in primals))
+            tangents = tree_map(torch.randn_like, primals)
 
-            # Some test Functions define a custom backward, so use finite
-            # differences of the first forward derivative as the reference.
+            # A curved path gives even linear Functions a nonzero second
+            # derivative. Keep the direction fixed across all evaluations.
+            def shifted(t):
+                scale = t + 0.5 * t.square()
+                return fn(*(x + scale * v for x, v in zip(primals, tangents)))
+
+            # Some jvp rules intentionally differ from the forward (e.g.
+            # ScaleGradGenVmap), so finite-difference the first jacfwd.
             first = torch.func.jacfwd(shifted)
             t = torch.zeros((), device=device, dtype=dtype)
             eps = 1e-5
