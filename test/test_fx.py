@@ -1410,6 +1410,60 @@ class TestFX(JitTestCase):
             "return a * b", 1, exactly=True
         ).run(stack_traces.strip())
 
+    def test_forward_trace_preserves_mapped_frames(self):
+        def generated(x):
+            return torch.relu(x)
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return generated(x)
+
+        def mapped_frames(filename, lineno):
+            if (filename, lineno) == (generated.__code__.co_filename, call_line):
+                return [
+                    {"filename": "inner.py", "line": 0, "name": "forward"},
+                    {"filename": "helper.py", "line": 3, "name": "mapped_helper"},
+                    {"filename": "outer.py", "line": 7, "name": "forward"},
+                ]
+            return None
+
+        seen = []
+
+        class DelegatingTracer(torch.fx.Tracer):
+            def _filter_traceback_frames(self, frames):
+                seen.extend(frame.name for frame in frames)
+                return super()._filter_traceback_frames(frames)
+
+        def trace(tracer):
+            tracer.record_stack_traces = True
+            tracer._record_forward_stack_traces_only = True
+            return [n.stack_trace for n in tracer.trace(M()).nodes]
+
+        call_line = generated.__code__.co_firstlineno + 1
+        with unittest.mock.patch(
+            "torch._inductor.codecache.PyCodeCache.stack_frames_for_code", mapped_frames
+        ):
+            with unittest.mock.patch.object(
+                torch.utils._traceback,
+                "_frame_summary",
+                wraps=torch.utils._traceback._frame_summary,
+            ) as summarize:
+                traces = trace(torch.fx.Tracer())
+            self.assertEqual(traces, trace(DelegatingTracer()))
+
+        self.assertIn("mapped_helper", seen)
+        constructed = [call.args[0]["name"] for call in summarize.call_args_list]
+        self.assertIn("forward", constructed)
+        self.assertNotIn("mapped_helper", constructed)
+        text = "".join(t for t in traces if t)
+        self.assertIn("return generated(x)", text)
+        self.assertNotIn("in generated", text)
+        self.assertNotIn("in mapped_helper", text)
+        self.assertLess(
+            text.index('File "outer.py", line 7, in forward'),
+            text.index('File "inner.py", line 0, in forward'),
+        )
+
     def test_stack_traces_with_transformer(self):
         class M(torch.nn.Module):
             def forward(self, a, b):
