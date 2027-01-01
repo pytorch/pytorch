@@ -3726,6 +3726,41 @@ def _install_aliasing_guards(builder: GuardBuilder) -> None:
         )
 
 
+def _check_guards_serializable(
+    builder: GuardBuilder, sorted_guards: list[Guard]
+) -> None:
+    for guard in sorted_guards:
+        guard_type = guard.create_fn_name()
+        derived_guard_types = tuple(guard.guard_types) if guard.guard_types else ()
+        # BUILTIN_MATCH calls TYPE_MATCH sometimes, so we need to check both for
+        # a chance that the guard is unserializable
+        if guard_type in ("TYPE_MATCH", "BUILTIN_MATCH"):
+            if guard._unserializable is not None:
+                raise_local_type_error(guard._unserializable)
+        elif guard_type in _PORTABLE_IDENTITY_GUARD_TYPES and (
+            is_portable_identity_guard(
+                guard_type, derived_guard_types, _guard_value(builder, guard)
+            )
+        ):
+            continue
+        elif guard_type in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES:
+            raise torch._dynamo.exc.PackageError(
+                f"{guard_type} guard cannot be serialized."
+            )
+        elif failed := next(
+            (
+                i
+                for i in derived_guard_types
+                if i in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
+            ),
+            None,
+        ):
+            # Just raise the first failed guard name
+            raise torch._dynamo.exc.PackageError(
+                f"{failed} guard cannot be serialized."
+            )
+
+
 # NB: Naively, you'd expect this to only be a function that produces
 # the callable that constitutes the guard.  However, there is some
 # delicate handling for invalidating this check function when the
@@ -4014,39 +4049,7 @@ class CheckFunctionManager:
         sorted_guards: list[Guard],
         output_graph: OutputGraphCommon,
     ) -> bytes:
-        # We check whether our list of guards are serializable here
-        for guard in sorted_guards:
-            guard_type = guard.create_fn_name()
-            derived_guard_types = tuple(guard.guard_types) if guard.guard_types else ()
-            # BUILTIN_MATCH calls TYPE_MATCH sometimes, so we need to check both for
-            # a chance that the guard is unserializable
-            if guard_type in ("TYPE_MATCH", "BUILTIN_MATCH"):
-                if guard._unserializable is not None:
-                    raise_local_type_error(guard._unserializable)
-            elif guard_type in _PORTABLE_IDENTITY_GUARD_TYPES and (
-                is_portable_identity_guard(
-                    guard_type, derived_guard_types, _guard_value(builder, guard)
-                )
-            ):
-                continue
-            elif (
-                guard_type in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
-            ):
-                raise torch._dynamo.exc.PackageError(
-                    f"{guard_type} guard cannot be serialized."
-                )
-            elif failed := next(
-                (
-                    i
-                    for i in derived_guard_types
-                    if i in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
-                ),
-                None,
-            ):
-                # Just raise the first failed guard name
-                raise torch._dynamo.exc.PackageError(
-                    f"{failed} guard cannot be serialized."
-                )
+        _check_guards_serializable(builder, sorted_guards)
 
         builtins_dict_name = output_graph.name_of_builtins_dict_key_in_fglobals or ""
         used_global_vars = set()
