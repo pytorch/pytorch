@@ -199,19 +199,41 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         self.assert_fallback(fn, torch.ones(1), reason="frozendict proxy method")
 
-    def test_member_global_alias(self):
+    @parametrize("two_locals", [False, True])
+    def test_member_global_alias(self, two_locals):
         global _frozen_tensor
         _frozen_tensor = torch.ones(1)
         self.addCleanup(globals().pop, "_frozen_tensor")
 
-        def fn(x):
+        def fn(x, y=None):
+            if two_locals:
+                # Realize x before the lazy member y resolves to the same tracker.
+                return x + 1, frozendict(a=y)["a"] is _frozen_tensor
             return x + (frozendict(a=x)["a"] is _frozen_tensor)
 
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
         for x in (_frozen_tensor, _frozen_tensor.clone()):
-            self.assertEqual(compiled(x), fn(x))
+            args = (x, x) if two_locals else (x,)
+            self.assertEqual(compiled(*args), fn(*args))
         self.assertEqual(counter.frame_count, 2)
+
+    @parametrize(
+        "mapping_type",
+        [dict, OrderedDict, defaultdict],
+        name_fn=lambda cls: cls.__name__,
+    )
+    @parametrize("method", ["__eq__", "__or__"], name_fn=lambda name: name.strip("_"))
+    def test_direct_dict_dunder(self, mapping_type, method):
+        def fn(x):
+            # Direct calls cannot fall back to the reflected operator.
+            return x + 1, getattr(mapping_type(), method)(frozendict(a=x))
+
+        x = torch.ones(1)
+        result = torch.compile(fn, backend="eager")(x)
+        expected = fn(x)
+        self.assertIs(type(result[1]), type(expected[1]))
+        self.assertEqual(result, expected)
 
     def test_construction_and_reads(self):
         def fn(x):
@@ -728,6 +750,19 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+
+    def test_returned_partial_keyword_identity(self):
+        def fn(x, kwargs):
+            return x + 1, partial(frozendict, **kwargs)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        for _ in range(2):
+            key = "".join(["runtime", "_key"])
+            value, make = compiled(x, {key: x})
+            self.assertEqual(value, x + 1)
+            self.assertIs(next(iter(make.keywords)), key)
+            self.assertIs(make.keywords[key], x)
 
     def test_partial_call_override(self):
         class Factory(partial):
