@@ -610,7 +610,9 @@ def _collect_aliased_input_storage_offsets(
 
 def _collect_aliased_input_base_metadata(
     example_inputs: Sequence[Any],
-) -> tuple[tuple[tuple[int, ...], tuple[int, ...], int], ...]:
+) -> tuple[
+    tuple[tuple[int, ...] | None, tuple[int, ...] | None, int], ...
+]:
     from torch.multiprocessing.reductions import StorageWeakRef
     from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
@@ -624,7 +626,9 @@ def _collect_aliased_input_base_metadata(
             continue
         storage_ref_to_idx[StorageWeakRef(inp.untyped_storage())].append(i)
 
-    base_metadata: list[tuple[tuple[int, ...], tuple[int, ...], int]] = []
+    base_metadata: list[
+        tuple[tuple[int, ...] | None, tuple[int, ...] | None, int]
+    ] = []
     for indices in storage_ref_to_idx.values():
         if len(indices) <= 1:
             continue
@@ -642,8 +646,11 @@ def _collect_aliased_input_base_metadata(
             size = tuple(base.size())
             stride = tuple(base.stride())
             offset = base.storage_offset()
-        if all(isinstance(v, int) for v in (*size, *stride, offset)):
-            base_metadata.append((size, stride, offset))
+        if not isinstance(offset, int):
+            continue
+        if not all(isinstance(v, int) for v in (*size, *stride)):
+            size, stride = None, None
+        base_metadata.append((size, stride, offset))
     return tuple(base_metadata)
 
 

@@ -1829,7 +1829,9 @@ def _synthetic_base_metadata_matches(tensors, size, stride, offset):
             tuple(base.stride()),
             base.storage_offset(),
         )
-    return metadata == (size, stride, offset)
+    if size is not None and metadata[:2] != (size, stride):
+        return False
+    return metadata[2] == offset
 
 
 def _install_synthetic_base_metadata_guard(
@@ -1865,7 +1867,12 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     # install Dynamo STORAGE_OFFSET guards.
     concrete_storage_offset_source_indices: list[int] = field(default_factory=list)
     synthetic_base_guard_groups: list[
-        tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], int]
+        tuple[
+            tuple[int, ...],
+            tuple[int, ...] | None,
+            tuple[int, ...] | None,
+            int,
+        ]
     ] = field(default_factory=list)
 
     def _install_synthetic_base_storage_offset_guards(
@@ -2080,8 +2087,10 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             else:
                 size, stride = tuple(base.size()), tuple(base.stride())
                 offset = base.storage_offset()
-            if not all(isinstance(v, int) for v in (*size, *stride, offset)):
+            if not isinstance(offset, int):
                 continue
+            if not all(isinstance(v, int) for v in (*size, *stride)):
+                size, stride = None, None
             self.synthetic_base_guard_groups.append(
                 (tuple(source_indices), size, stride, offset)
             )
