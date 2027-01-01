@@ -15662,6 +15662,12 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ],
         )
 
+        # After transposing, a thread can see a later tied index first.
+        x = torch.zeros(3, 1025)
+        x[0, 1:] = x[1, 0] = 1
+        x[1, 1:] = x[2, 0] = -1
+        self.common(fn, (x.T,))
+
     def test_argmax_argmin2(self):
         def fn(x):
             return (
@@ -15690,8 +15696,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         t1 = torch.randint(8, size=(32, 32))
         self.common(fn, (t1,))
 
-        # Non-persistent reduction
+        # With dynamic shapes on MPS, thread 0 sees index 1024 on its second pass.
         t1 = torch.randint(8, size=(1028, 1028))
+        t1[0, 1] = t1[0, 1024] = 8
         self.common(fn, (t1,))
 
     @skip_if_halide  # nan behavior
@@ -15719,7 +15726,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         # Non-persistent reduction
         t1 = torch.randn((1028, 1028))
         t1[:, 40] = float("nan")
-        t1[:, 100] = float("nan")
+        t1[:, 1024] = float("nan")
         self.common(fn, (t1,))
 
     def test_max_min_bool(self):

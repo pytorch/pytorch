@@ -1147,68 +1147,16 @@ REGISTER_REDUCTION("std_", float3, float3, WelfordOp<float3, true>);
 // reductions: identity and simd_reduce for the value side, replace for the
 // NaN-propagating per-thread scan and outer-kernel shared-memory tree reduce.
 
-// SIMD argmin/argmax with proper pair tie-break (the c10::metal::simd_argmax
-// helper ties on lowest LANE, which is wrong when a single lane has scanned
-// multiple positions and stored a non-minimal index for the winning value).
-// Two-step: simd-reduce the values, then simd_min the indices of lanes whose
-// value matched the winner (NaN lanes count as winners on float). Returns
-// (winner_value, min_winning_idx).
-template <
-    template <typename> class OpFn,
-    typename TA,
-    ::metal::enable_if_t<is_floating_point_v<TA>, bool> = true>
-inline c10::metal::pair<TA, uint32_t> simd_arg_reduce(TA val, uint32_t idx) {
-  using Op = OpFn<TA>;
-  const TA winner = Op::simd_reduce(val);
-  const bool is_winner = ::metal::isnan(val) || (val == winner);
-  const uint32_t eff_idx =
-      is_winner ? idx : ::metal::numeric_limits<uint32_t>::max();
-  return {winner, ::metal::simd_min(eff_idx)};
-}
-
-template <
-    template <typename> class OpFn,
-    typename TA,
-    ::metal::enable_if_t<!is_floating_point_v<TA>, bool> = true>
-inline c10::metal::pair<TA, uint32_t> simd_arg_reduce(TA val, uint32_t idx) {
-  using Op = OpFn<TA>;
-  const TA winner = Op::simd_reduce(val);
-  const uint32_t eff_idx =
-      (val == winner) ? idx : ::metal::numeric_limits<uint32_t>::max();
-  return {winner, ::metal::simd_min(eff_idx)};
-}
-
-// Pair tie-break for the shared-memory tree reduction in the outer-dim
-// kernel: cand replaces cur if strictly better OR (equal AND lower idx).
-// `Op::replace` already handles NaN propagation; equality here is the
-// !replace-either-way fallback, which subsumes both both-NaN and both-equal
-// cases.
 template <template <typename> class OpFn, typename TA>
-inline bool arg_replace(
-    TA cand_val,
-    uint32_t cand_idx,
-    TA cur_val,
-    uint32_t cur_idx) {
-  using Op = OpFn<TA>;
-  if (Op::replace(cand_val, cur_val)) {
-    return true;
-  }
-  if (Op::replace(cur_val, cand_val)) {
-    return false;
-  }
-  return cand_idx < cur_idx;
+inline c10::metal::pair<TA, uint32_t> simd_arg_reduce(TA val, uint32_t idx) {
+  const TA winner = OpFn<TA>::simd_reduce(val);
+  return {winner, simd_first_index(val, winner, idx)};
 }
 
 // Generic single-pass argmax/argmin. Each threadgroup computes one output
 // element; the per-thread loop scans the reduction with strict-improvement
 // updates (so on equal values the earlier index is kept), then a two-stage
 // SIMD reduction collapses the per-thread (value, index) pairs.
-//
-// Lane-to-source-index ordering: tid t processes reduction indices
-// {t, t+tptg, t+2*tptg, ...}, so within a simdgroup the lowest lane sees the
-// lowest index. Across simdgroups, simdgroup_id 0 contains the lowest tids.
-// Tie-break by lowest-lane in simd_argmax therefore matches PyTorch's
-// "first occurrence wins" convention.
 template <template <typename> class OpFn, typename TI>
 [[max_total_threads_per_threadgroup(MAX_THREADGROUP_SIZE)]]
 kernel void arg_reduction(
