@@ -849,7 +849,14 @@ class VariableBuilder:
             ):
                 for source in (self.source, result.source):
                     if not is_constant_source(source):
-                        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+                        install_guard(
+                            source.make_guard(GuardBuilder.ID_MATCH),
+                            recompile_hint=(
+                                "Two references pointed to the same optimizer container "
+                                "during tracing. Keep both references pointing to the "
+                                "original list or dictionary to avoid recompilation."
+                            ),
+                        )
             elif dup_guard is not None:
                 self.install_guards(
                     dup_guard,

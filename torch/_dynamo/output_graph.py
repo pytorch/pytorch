@@ -4320,8 +4320,8 @@ class OutputGraph(OutputGraphCommon):
     ) -> None:
         self.register_finalizer_fns.append(register_finalizer)
 
-    def may_mutate_tensor(self, tensor: torch.Tensor, *, allow_reads: bool) -> bool:
-        """Check for traced uses of a tensor or its aliases, optionally allowing proven reads."""
+    def has_unsafe_tensor_use(self, tensor: torch.Tensor, *, allow_reads: bool) -> bool:
+        """Check for prior uses of the tensor or its aliases, optionally allowing reads."""
         from torch._decomp import _should_decompose_because_unsafe_op
         from torch._library.utils import lookup_op
         from torch.fx.operator_schemas import get_signature_for_torch_op
@@ -4343,6 +4343,36 @@ class OutputGraph(OutputGraphCommon):
                         return True
                     pending.append(node)
 
+        if not pending:
+            return False
+
+        # Cache only schema facts for this walk. Later groups can add new users.
+        @functools.cache
+        def read_only_args(target: fx.node.Target) -> list[dict[int | str, bool]]:
+            """Map read-only arguments to whether they may alias a result, per overload."""
+            if isinstance(target, str):
+                schemas = torch._C._jit_get_schemas_for_operator(f"aten::{target}")
+            else:
+                _, schemas = get_signature_for_torch_op(target, return_schemas=True)
+            effects = []
+            for schema in schemas or ():
+                name = schema.name
+                if schema.overload_name:
+                    name += "." + schema.overload_name
+                try:
+                    if _should_decompose_because_unsafe_op(lookup_op(name)):
+                        return []
+                except AttributeError:
+                    return []
+                # SchemaInfo also knows about writes to running statistics.
+                info = torch._C._SchemaInfo(schema)
+                aliases: dict[int | str, bool] = {}
+                for i, arg in enumerate(schema.arguments):
+                    if not info.is_mutable(arg.name):
+                        aliases[i] = aliases[arg.name] = arg.alias_info is not None
+                effects.append(aliases)
+            return effects
+
         # Fake tensor versions miss some foreach writes. Follow possible views
         # and require every candidate schema to agree that the input is read-only.
         seen: set[fx.Node] = set()
@@ -4363,7 +4393,6 @@ class OutputGraph(OutputGraphCommon):
                         )
                     ):
                         return True
-                    schemas = torch._C._jit_get_schemas_for_operator(f"aten::{target}")
                 elif user.op != "call_function" or not callable(target):
                     return True
                 # Python arithmetic has no dispatcher schema. Unary plus can
@@ -4374,20 +4403,9 @@ class OutputGraph(OutputGraphCommon):
                     if target is operator.pos:
                         pending.append(user)
                     continue
-                else:
-                    _, schemas = get_signature_for_torch_op(target, return_schemas=True)
-                if not schemas:
+                effects = read_only_args(target)
+                if not effects:
                     return True
-                # Some operators can alias or mutate despite their schema.
-                for schema in schemas:
-                    name = schema.name
-                    if schema.overload_name:
-                        name += "." + schema.overload_name
-                    try:
-                        if _should_decompose_because_unsafe_op(lookup_op(name)):
-                            return True
-                    except AttributeError:
-                        return True
                 # Also follow aliases observed in fake execution, including
                 # views returned inside containers without alias annotations.
                 example = node.meta.get("example_value")
@@ -4401,21 +4419,10 @@ class OutputGraph(OutputGraphCommon):
                 ):
                     if not any(x is node for x in pytree.tree_leaves(value)):
                         continue
-                    for schema in schemas:
-                        args = schema.arguments
-                        if isinstance(key, int):
-                            if key >= len(args):
-                                return True
-                            arg = args[key]
-                        else:
-                            arg = next((a for a in args if a.name == key), None)
-                            if arg is None:
-                                return True
-                        # SchemaInfo also knows about writes not annotated in the
-                        # schema, such as updates to running statistics.
-                        if torch._C._SchemaInfo(schema).is_mutable(arg.name):
+                    for aliases in effects:
+                        if key not in aliases:
                             return True
-                        if arg.alias_info is not None:
+                        if aliases[key]:
                             pending.append(user)
         return False
 

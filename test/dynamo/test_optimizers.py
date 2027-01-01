@@ -444,27 +444,37 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
             compiled_step(opt)
         self.assertEqual(counter.frame_count, 1)
 
-    @parametrize("write_lr", (False, True))
-    def test_tensor_lr_kwarg(self, write_lr):
+    def _check_rprop_lr_use(self, use_lr, *, write_lr=True, lr_shape=()):
         p = Parameter(torch.ones(2))
         p.grad = torch.ones_like(p)
-        lr = torch.tensor(0.125)
-        other = torch.tensor(0.5)
+        lr = torch.full(lr_shape, 0.125)
         opt = torch.optim.Rprop([{"params": []}, {"params": [p]}], lr=lr, foreach=False)
         step = opt.step.__wrapped__.__wrapped__
+        counter = torch._dynamo.testing.CompileCounter()
 
-        @torch.compile(backend="eager", fullgraph=not write_lr)
+        @torch.compile(backend=counter, fullgraph=not write_lr)
         def fn():
+            # Exercise the between-group check, not the stricter first use check.
             opt._init_group(opt.param_groups[0], [], [], [], [], [])
-            if write_lr:
-                torch.ops.aten.mul.out(other, other, out=lr)
-            else:
-                torch.ops.aten.div_.Tensor(other, other=lr)
+            use_lr(lr)
             step(opt)
 
         with torch.no_grad():
             fn()
         self.assertEqual(p, torch.full_like(p, 0.75 if write_lr else 0.875))
+        self.assertEqual(counter.frame_count, 2 if write_lr else 1)
+
+    @parametrize("write_lr", (False, True))
+    def test_tensor_lr_kwarg(self, write_lr):
+        other = torch.tensor(0.5)
+
+        def use_lr(lr):
+            if write_lr:
+                torch.ops.aten.mul.out(other, other, out=lr)
+            else:
+                torch.ops.aten.div_.Tensor(other, other=lr)
+
+        self._check_rprop_lr_use(use_lr, write_lr=write_lr)
 
     def test_tensor_lr_storage_rebinding(self):
         p = Parameter(torch.ones(2))
@@ -485,37 +495,18 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("view", (False, True))
     def test_tensor_lr_method_write(self, view):
-        p = Parameter(torch.ones(2))
-        p.grad = torch.ones_like(p)
-        lr = torch.tensor(0.125)
-        opt = torch.optim.Rprop([{"params": []}, {"params": [p]}], lr=lr, foreach=False)
-        step = opt.step.__wrapped__.__wrapped__
-        counter = torch._dynamo.testing.CompileCounter()
-
-        @torch.compile(backend=counter)
-        def fn():
-            opt._init_group(opt.param_groups[0], [], [], [], [], [])
+        def use_lr(lr):
             if view:
                 lr.view(()).mul_(2.0)
             else:
                 lr.fill_(0.25)
-            step(opt)
 
-        with torch.no_grad():
-            fn()
-        self.assertEqual(p, torch.full_like(p, 0.75))
-        self.assertEqual(counter.frame_count, 2)
+        self._check_rprop_lr_use(use_lr)
 
     def test_tensor_lr_as_running_mean(self):
-        p = Parameter(torch.ones(2))
-        p.grad = torch.ones_like(p)
-        lr = torch.tensor([0.125])
-        opt = torch.optim.Rprop([{"params": []}, {"params": [p]}], lr=lr, foreach=False)
-        step = opt.step.__wrapped__.__wrapped__
+        x = torch.tensor([[[0.125, 0.375]]])
 
-        @torch.compile(backend="eager")
-        def fn(x):
-            opt._init_group(opt.param_groups[0], [], [], [], [], [])
+        def use_lr(lr):
             torch.ops.aten.instance_norm.default(
                 x,
                 None,
@@ -527,55 +518,29 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
                 eps=1e-5,
                 cudnn_enabled=False,
             )
-            step(opt)
 
-        with torch.no_grad():
-            fn(torch.tensor([[[0.125, 0.375]]]))
-        self.assertEqual(p, torch.full_like(p, 0.75))
+        self._check_rprop_lr_use(use_lr, lr_shape=(1,))
 
     def test_mutate_unannotated_lr_view(self):
-        p = Parameter(torch.ones(2))
-        p.grad = torch.ones_like(p)
-        lr = torch.tensor(0.125)
-        opt = torch.optim.Rprop([{"params": []}, {"params": [p]}], lr=lr, foreach=False)
-        step = opt.step.__wrapped__.__wrapped__
-        counter = torch._dynamo.testing.CompileCounter()
-
-        @torch.compile(backend=counter)
-        def fn():
-            opt._init_group(opt.param_groups[0], [], [], [], [], [])
+        def use_lr(lr):
             # The schema doesn't say that this result can alias lr.
             view = torch.ops.aten._unsafe_view.default(lr, [1])
             torch._foreach_mul_([view], 2.0)
-            step(opt)
 
-        with torch.no_grad():
-            fn()
-        self.assertEqual(p, torch.full_like(p, 0.75))
-        self.assertEqual(counter.frame_count, 2)
+        self._check_rprop_lr_use(use_lr)
 
     @parametrize("write_lr", (False, True))
     def test_foreach_tensor_lr_alias(self, write_lr):
-        p = Parameter(torch.ones(2))
-        p.grad = torch.ones_like(p)
-        lr = torch.tensor(0.125)
         other = torch.tensor(2.0)
-        opt = torch.optim.Rprop([{"params": []}, {"params": [p]}], lr=lr, foreach=False)
-        step = opt.step.__wrapped__.__wrapped__
 
-        @torch.compile(backend="eager", fullgraph=not write_lr)
-        def fn():
-            opt._init_group(opt.param_groups[0], [], [], [], [], [])
+        def use_lr(lr):
             alias = torch.detach(lr)
             if write_lr:
                 torch._foreach_mul_([alias], other)
             else:
                 torch._foreach_mul_([other], alias)
-            step(opt)
 
-        with torch.no_grad():
-            fn()
-        self.assertEqual(p, torch.full_like(p, 0.75 if write_lr else 0.875))
+        self._check_rprop_lr_use(use_lr, write_lr=write_lr)
 
     @parametrize("static", (False, True))
     @parametrize("opt_cls", (torch.optim.ASGD, torch.optim.Rprop))

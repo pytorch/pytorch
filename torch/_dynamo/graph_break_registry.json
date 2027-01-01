@@ -66,9 +66,9 @@
     {
       "Gb_type": "optimizer: cannot safely initialize parameter groups or state",
       "Context": "optimizer: {type(self.value).__name__}",
-      "Explanation": "Dynamo runs optimizer initialization before the traced operations execute. {reason}",
+      "Explanation": "Dynamo initializes optimizer state before traced operations run, so it can see stale parameter groups, state, or tensor options. {reason}",
       "Hints": [
-        "{hint}"
+        "Separate the conflicting operation from step(). {hint}"
       ]
     }
   ],

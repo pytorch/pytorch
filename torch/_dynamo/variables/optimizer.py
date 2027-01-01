@@ -108,7 +108,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
         self.grad_to_source = grad_to_source or {}
         self.tensor_to_source = tensor_to_source or {}
         self.static_tensor_names = static_tensor_names or set()
-        self._tracked_state_in_eager_init = False
+        self._has_called_init_group = False
 
     def _init_group(
         self,
@@ -139,12 +139,12 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 for group, orig in saved_capturables:
                     group["capturable"] = orig
             self.map_sources_and_install_guards(tx)
-            if not self._tracked_state_in_eager_init:
+            if not self._has_called_init_group:
                 # Guard once, after all groups and any later state reads.
                 tx.output.deferred_side_effect_guards.append(
                     self._guard_against_mutation_aliases
                 )
-                self._tracked_state_in_eager_init = True
+                self._has_called_init_group = True
             self.update_list_args(tx, args, kwargs, py_args, py_kwargs)
             # stash a weak_ptr to optimizer to invalidate code
             # if the optimizer object dies
@@ -198,23 +198,31 @@ class OptimizerVariable(UserDefinedObjectVariable):
         written = {
             var.python_type() for var in containers if side_effects.is_modified(var)
         }
+        hint = (
+            "Dynamo guards container identity because a write could affect optimizer "
+            "state or parameter groups. Reuse the same containers across calls when possible."
+        )
         for var in containers:
             if (
                 var.source is not None
                 and var.python_type() in written
                 and not is_constant_source(var.source)
             ):
-                install_guard(var.source.make_guard(GuardBuilder.ID_MATCH))
+                install_guard(
+                    var.source.make_guard(GuardBuilder.ID_MATCH), recompile_hint=hint
+                )
 
         # Eager initialization can add state entries without creating trackers.
         if self.source is not None and any(issubclass(t, dict) for t in written):
             state = AttrSource(self.source, "state")
             if is_constant_source(state):
                 return
-            install_guard(state.make_guard(GuardBuilder.ID_MATCH))
+            install_guard(state.make_guard(GuardBuilder.ID_MATCH), recompile_hint=hint)
             for i in range(len(self.value.state)):
                 entry = DictGetItemSource(state, ConstDictKeySource(state, i))
-                install_guard(entry.make_guard(GuardBuilder.ID_MATCH))
+                install_guard(
+                    entry.make_guard(GuardBuilder.ID_MATCH), recompile_hint=hint
+                )
 
     def graph_break_if_pending_mutation(
         self, tx: "InstructionTranslatorBase", args: tuple[Any, ...]
@@ -232,7 +240,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
         # Check all groups before allocating any state. On later calls, don't
         # mistake another group's momentum update for a write to this group.
         state_groups = groups
-        if self._tracked_state_in_eager_init:
+        if self._has_called_init_group:
             state_groups = [
                 arg for arg in args if isinstance(arg, dict) and "params" in arg
             ] or groups
@@ -241,8 +249,8 @@ class OptimizerVariable(UserDefinedObjectVariable):
             unimplemented(
                 gb_type="optimizer: cannot safely initialize parameter groups or state",
                 context=f"optimizer: {type(self.value).__name__}",
-                explanation=f"Dynamo runs optimizer initialization before the traced operations execute. {reason}",
-                hints=[f"{hint}"],
+                explanation=f"Dynamo initializes optimizer state before traced operations run, so it can see stale parameter groups, state, or tensor options. {reason}",
+                hints=[f"Separate the conflicting operation from step(). {hint}"],
             )
 
         if modified(groups) or any(
@@ -258,6 +266,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 "Update optimizer.state outside the compiled function and any step closure.",
             )
 
+        checked_options: set[int] = set()
         for group in state_groups:
             needs_init = False
             for p in group["params"]:
@@ -269,7 +278,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
                     )
                 if p.grad is not None and not entry:
                     if (entry is not None and entry in side_effects) or (
-                        not self._tracked_state_in_eager_init and state in side_effects
+                        not self._has_called_init_group and state in side_effects
                     ):
                         graph_break(
                             "Initialization could change optimizer state that the compiled code already read.",
@@ -282,15 +291,21 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 # or write through an incomplete schema. Later groups routinely
                 # share a tensor learning rate read by the preceding update.
                 for key, value in group.items():
-                    if isinstance(value, torch.Tensor) and tx.output.may_mutate_tensor(
-                        value, allow_reads=self._tracked_state_in_eager_init
+                    if (
+                        not isinstance(value, torch.Tensor)
+                        or id(value) in checked_options
+                    ):
+                        continue
+                    checked_options.add(id(value))
+                    if tx.output.has_unsafe_tensor_use(
+                        value, allow_reads=self._has_called_init_group
                     ):
                         option = (
                             f"tensor option '{key}'"
                             if type(key) is str
                             else "a tensor option"
                         )
-                        if self._tracked_state_in_eager_init:
+                        if self._has_called_init_group:
                             graph_break(
                                 f"Dynamo cannot rule out a write to {option} between parameter groups.",
                                 "Move updates outside the compiled function. If groups can be updated independently, give each its own tensor.",
