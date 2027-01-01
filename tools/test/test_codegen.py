@@ -147,10 +147,10 @@ class TestGenPyi(unittest.TestCase):
 
 class TestCreateDerivative(unittest.TestCase):
     def test_argument_shadows_gradient(self) -> None:
-        for name, formula in (
-            ("grad", "grad"),
-            ("grads", "grads[1]"),
-            ("grad_x", "grad_x"),
+        for name, formula, meaning in (
+            ("grad", "grad", "the output gradient"),
+            ("grads", "grads[1]", "the list of output gradients"),
+            ("grad_x", "grad_x", "the gradient of output x"),
         ):
             with self.subTest(name=name):
                 schema = FunctionSchema.parse(
@@ -159,7 +159,10 @@ class TestCreateDerivative(unittest.TestCase):
                 native_function = dataclasses.replace(
                     DEFAULT_NATIVE_FUNCTION, func=schema
                 )
-                with self.assertRaisesRegex(RuntimeError, f"argument named {name} "):
+                message = (
+                    f"formula for {name} of func .*argument named {name} .*{meaning}"
+                )
+                with self.assertRaisesRegex(RuntimeError, message):
                     load_derivatives.create_derivative(
                         native_function,
                         formula=formula,

@@ -198,23 +198,33 @@ def create_derivative(
     var_names: tuple[str, ...],
     available_named_gradients: Sequence[str],
 ) -> Derivative:
-    # A backward formula cannot distinguish an input from an output gradient
-    # with the same name. Existing schemas may have an unused input named grad.
-    gradient_names = {"grad", "grads", *available_named_gradients}
-    for arg in f.func.arguments.flat_all:
-        if arg.name in gradient_names and re.search(
-            IDENT_REGEX.format(arg.name), formula
-        ):
-            raise RuntimeError(
-                f"Schema for {f.func.name} has an argument named {arg.name} "
-                "that conflicts with an output gradient in derivatives.yaml. "
-                "Please use a different name in native_functions.yaml."
-            )
-
     original_formula = formula
     arguments: list[NamedCType] = [
         a.nctype.remove_const_ref() for a in cpp_arguments(f)
     ]
+
+    # An unused input with a gradient name is harmless.
+    gradient_names = {"grad", "grads", *available_named_gradients}
+    for arg in arguments:
+        name = arg.name
+        if not isinstance(name, str) or name not in gradient_names:
+            continue
+        if not re.search(IDENT_REGEX.format(name), formula):
+            continue
+        rename = "Rename the input"
+        if name == "grad":
+            meaning = "the output gradient (grads[0])"
+        elif name == "grads":
+            meaning = "the list of output gradients"
+        else:
+            output = name.removeprefix("grad_")
+            meaning = f"the gradient of output {output}"
+            rename += f" or output {output}"
+        raise RuntimeError(
+            f"The derivative formula for {', '.join(var_names)} of {f.func.name} "
+            f"references an input argument named {name} which also denotes {meaning}. "
+            f"{rename} in native_functions.yaml, taking care to preserve the public API."
+        )
 
     return_names = tuple(n if n != "self" else "result" for n in cpp.return_names(f))
     return_types = tuple(
