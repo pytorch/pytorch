@@ -86,7 +86,13 @@ class HalfCauchy(TransformedDistribution):
         return 2 * self.base_dist.cdf(value) - 1
 
     def icdf(self, prob):
-        return self.base_dist.icdf((prob + 1) / 2)
+        # tan(pi/2 * prob) is inaccurate near prob = 1; use cot(pi/2 * (1 - prob))
+        icdf = torch.where(
+            prob < 0.5,
+            torch.tan(math.pi / 2 * prob),
+            1 / torch.tan(math.pi / 2 * (1 - prob)),
+        )
+        return icdf * self.scale
 
     def entropy(self):
         return self.base_dist.entropy() - math.log(2)
