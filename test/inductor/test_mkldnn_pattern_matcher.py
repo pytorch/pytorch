@@ -770,9 +770,14 @@ class TestPatternMatcherGeneric(TestPatternMatcherBase):
     @skipIfNoDynamoSupport
     def test_woq_int8(self, device):
         class M(torch.nn.Module):
-            def __init__(self, is_permute):
+            def __init__(self, is_permute, scales_first):
                 super().__init__()
                 self.is_permute = is_permute
+                self.scales_first = scales_first
+
+            def mul(self, a, b):
+                # Both operand orders of the mul should match (#211078)
+                return b * a if self.scales_first else a * b
 
             def forward(self, x, weight, scales):
                 if self.is_permute:
@@ -781,12 +786,12 @@ class TestPatternMatcherGeneric(TestPatternMatcherBase):
                         x.reshape(-1, x.shape[-1]),
                         weight.to(x.dtype),
                     )
-                    y = m * scales.to(m.dtype)
+                    y = self.mul(m, scales.to(m.dtype))
                     y = y.reshape(*x.shape[:-1], y.shape[-1])
                     return y
                 else:
-                    return (
-                        torch.nn.functional.linear(x, weight.to(dtype=x.dtype)) * scales
+                    return self.mul(
+                        torch.nn.functional.linear(x, weight.to(dtype=x.dtype)), scales
                     )
 
         x_shape = (1, 1, 256)
@@ -796,8 +801,11 @@ class TestPatternMatcherGeneric(TestPatternMatcherBase):
             (256, 32, 1),  # linear dispatching to bmm
         ]
         is_permutes = [False, True]
-        for x_stride, is_permute in itertools.product(x_strides, is_permutes):
-            mod = M(is_permute=is_permute).eval()
+        scales_firsts = [False, True]
+        for x_stride, is_permute, scales_first in itertools.product(
+            x_strides, is_permutes, scales_firsts
+        ):
+            mod = M(is_permute=is_permute, scales_first=scales_first).eval()
             x = (
                 torch.randn(x_shape, dtype=torch.bfloat16)
                 .as_strided(x_shape, x_stride)
