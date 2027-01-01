@@ -6,11 +6,17 @@ from unittest.mock import MagicMock, patch
 import torch
 from torch._inductor import config as inductor_config
 from torch._inductor.fx_passes import fsdp as fsdp_pass
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 from torch.utils._ordered_set import OrderedSet
 
 
 class TestFSDPDeviceAgnostic(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _run_and_capture_nnodes(
         self,
         *,
