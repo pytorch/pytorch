@@ -851,6 +851,14 @@ def joint_graph_passes(
             ).apply_graph_pass(patterns.apply)
             count += maybe_count if maybe_count is not None else 0
 
+        if config.multi_stream_qkv:
+            from .multi_stream_qkv import fuse_multi_stream_qkv
+
+            maybe_count = GraphTransformObserver(
+                graph, "multi_stream_qkv"
+            ).apply_graph_pass(fuse_multi_stream_qkv)
+            count += maybe_count if maybe_count is not None else 0
+
     if not config.fallback_random:
         # not trying into the bisector because decomps may have already affected rng reproducibility
         # we'll instead explicitly turn off the config
