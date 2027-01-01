@@ -6,6 +6,9 @@ import typing
 from collections.abc import Callable
 from typing import Any, TYPE_CHECKING
 
+import torch
+
+from .. import variables
 from ..exc import raise_observed_exception
 from .base import VariableTracker
 from .constant import ConstantVariable
@@ -118,9 +121,28 @@ def _identity_comparison_handlers(op: Callable[..., Any]) -> _TypedHandlers:
     from .nn_module import NNModuleVariable
     from .torch import BaseTorchVariable
 
-    result: _TypedHandlers = [
-        ((ConstantVariable, ConstantVariable), _compare_by_value(op))
-    ]
+    compare_by_value = _compare_by_value(op)
+
+    def compare_identity(
+        tx: "InstructionTranslatorBase",
+        a: VariableTracker,
+        b: VariableTracker,
+    ) -> VariableTracker | None:
+        # Equality guards on frozen keys and values do not imply identity.
+        if (
+            a is not b
+            and torch._has_frozendict
+            and variables.FrozenDictVariable.has_member(tx, (a, b))
+            and a.python_type() is b.python_type()
+            and a.python_type() in (int, str, float, bytes, complex)
+        ):
+            variables.FrozenDictVariable.unsupported("scalar identity")
+        if isinstance(a, SymNodeVariable) or isinstance(b, SymNodeVariable):
+            return None
+        return compare_by_value(tx, a, b)
+
+    scalars = (ConstantVariable, SymNodeVariable)
+    result: _TypedHandlers = [((scalars, scalars), compare_identity)]
 
     # Tensor is None, List is not None, etc
     none_result = op(object(), None)

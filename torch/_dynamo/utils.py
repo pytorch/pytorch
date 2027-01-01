@@ -2991,6 +2991,10 @@ def to_subclass(t: Any, cls: type) -> Any:
 dict_getitem = dict.__getitem__
 
 
+def dict_key_list(d: dict[K, V]) -> list[K]:
+    return list(dict.keys(d))
+
+
 @torch.fx.wrap
 def dict_keys_getitem(d: dict[Any, Any], n: int) -> Any:
     # Use dict.keys() to match the iteration order of PyDict_Next used by

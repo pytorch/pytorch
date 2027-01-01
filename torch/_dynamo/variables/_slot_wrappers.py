@@ -7,7 +7,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .. import graph_break_hints
+import torch
+
+from .. import graph_break_hints, variables
 from ..exc import raise_type_error, unimplemented
 from ..utils import check_num_args, check_positional
 
@@ -277,6 +279,14 @@ def wrap_call(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
+    # Explicit type.__call__ bypasses frozendict's vectorcall identity shortcut.
+    if (
+        torch._has_frozendict
+        and type(self) is variables.FrozenDictBuiltinVariable
+        and args
+        and not kwargs
+    ):
+        variables.FrozenDictVariable.unsupported("frozendict.__call__")
     # tp_call via __call__: variadic (kwargs handled by the call_method branch).
     return func(self, tx, args, kwargs)
 

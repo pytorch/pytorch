@@ -62,7 +62,7 @@ from .variables.torch_function import TensorWithTFOverrideVariable
 if TYPE_CHECKING:
     from torch._dynamo.variables.builder import GraphArg
 
-    from .side_effects import SideEffects
+    from .output_graph import OutputGraph
     from .symbolic_convert import InstructionTranslatorBase
 
 
@@ -85,9 +85,10 @@ def _pregraph_marker_exit_template(cm, utils_module):
         utils_module.record_pregraph_bytecode_exit(cm)
 
 
-def _contains_unrealized_lazy_constant(
-    value: VariableTracker, side_effects: "SideEffects"
+def _needs_runtime_reconstruction(
+    value: VariableTracker, output: "OutputGraph"
 ) -> bool:
+    members = output.frozendict_members
     found = False
 
     def check(vt: VariableTracker) -> None:
@@ -97,8 +98,13 @@ def _contains_unrealized_lazy_constant(
             and not vt.is_realized()
         ):
             found = True
+        # Folding a tuple of frozen keys would capture the first call's objects.
+        elif members and vt.source is not None and vt.source in members:
+            found = True
+        elif output.frozendict_key_sources and vt in output.frozendict_key_sources:
+            found = True
 
-    VariableTracker.visit(check, value, side_effects=side_effects)
+    VariableTracker.visit(check, value, side_effects=output.side_effects)
     return found
 
 
@@ -377,8 +383,11 @@ class PyCodegen:
             )
 
         # Dynamo normally prefers codegen from source to account for aliasing.
+        source = value.source
+        if source is None and self.tx.output.frozendict_key_sources:
+            source = self.tx.output.frozendict_key_sources.get(value)
         if (
-            value.source is not None
+            source is not None
             and allow_cache
             and not (
                 value.is_realized() and isinstance(value, LocalGeneratorObjectVariable)
@@ -406,7 +415,7 @@ class PyCodegen:
                 # Unrealized lazy constants have no graph value for export to capture
                 or (isinstance(value, LazyConstantVariable) and not value.is_realized())
             ):
-                return self(value.source)
+                return self(source)
 
         if isinstance(value, ComputedLazyConstantVariable) and (
             not value.is_realized()
@@ -429,9 +438,7 @@ class PyCodegen:
             # is_python_constant() would realize (and value-guard) lazy constants
             # that can be reloaded or recomputed instead
             value is not self.eager_resume_args
-            and not _contains_unrealized_lazy_constant(
-                value, self.tx.output.side_effects
-            )
+            and not _needs_runtime_reconstruction(value, self.tx.output)
             and value.is_python_constant()
             and is_safe_constant(value.as_python_constant())
         ):
