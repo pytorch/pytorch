@@ -14,6 +14,7 @@ try:
         test_comprehensions,
         test_ctx_manager,
         test_ctx_manager_autocast,
+        test_ctx_manager_graph_breaks,
         test_dataclasses,
         test_decorators,
         test_dicts,
@@ -73,6 +74,7 @@ except ImportError:
     import test_comprehensions
     import test_ctx_manager
     import test_ctx_manager_autocast
+    import test_ctx_manager_graph_breaks
     import test_dataclasses
     import test_decorators
     import test_dicts
@@ -159,6 +161,7 @@ tests = [
     test_comprehensions.ComprehensionTests,
     test_ctx_manager.CtxManagerTests,
     test_ctx_manager_autocast.CtxManagerAutocastTests,
+    test_ctx_manager_graph_breaks.CtxManagerGraphBreakTests,
     test_dataclasses.DataclassTests,
     test_decorators.DecoratorTests,
     test_dicts.DictTests,
