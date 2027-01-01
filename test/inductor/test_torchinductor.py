@@ -4608,6 +4608,53 @@ class CommonTemplate:
             b_neg = torch.full_like(a, -divisor)
             self.common(fn, (a, b_neg))
 
+    def test_narrow_int_relu_floordiv(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/212070
+        # relu and floordiv must not promote narrow integer operands to int32.
+        def relu_neg(x):
+            return (-torch.relu(x)).to(torch.int64)
+
+        def floordiv_neg(a, b):
+            return (-(a // b)).to(torch.int64)
+
+        def relu_add_gt(x):
+            return (torch.relu(x) + torch.relu(x)) > 0
+
+        def floordiv_add(a, b):
+            return (a // b) + (a // b)
+
+        for dtype in [torch.uint8, torch.int8, torch.int16]:
+            info = torch.iinfo(dtype)
+            x = torch.tensor(
+                [info.max, info.max - 5, info.max // 2 + 3, 1, 0, info.min],
+                dtype=dtype,
+                device=self.device,
+            )
+            ones = torch.ones_like(x)
+            self.common(relu_neg, (x,))
+            self.common(floordiv_neg, (x, ones))
+            self.common(relu_add_gt, (x,))
+            self.common(floordiv_add, (x, ones))
+            if dtype.is_signed:
+                for divisor in [-3, -2, 2, 3, info.min]:
+                    self.common(floordiv_add, (x, torch.full_like(x, divisor)))
+
+    def test_narrow_int_relu_floordiv_reduction(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/212070
+        # A large rnumel forces a looped reduction, where an int32 relu or
+        # floordiv result conflicts with the uint8 loop-carried accumulator.
+        def relu_amax(x):
+            return torch.relu(x).amax(dim=-1)
+
+        def floordiv_amax(a, b):
+            return (a // b).amax(dim=-1)
+
+        for dtype in [torch.uint8, torch.int8]:
+            x = torch.randint(1, 100, (4, 4096), dtype=dtype, device=self.device)
+            b = torch.randint(1, 5, (4, 4096), dtype=dtype, device=self.device)
+            self.common(relu_amax, (x,))
+            self.common(floordiv_amax, (x, b))
+
     @skip_if_halide  # floordiv goes through floats, inexact for large values
     def test_floordiv_int_min_negative_divisor(self):
         # Regression test for https://github.com/pytorch/pytorch/issues/198545
