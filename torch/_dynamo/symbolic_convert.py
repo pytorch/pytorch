@@ -1150,6 +1150,43 @@ class BytecodeDispatchTableMeta(type):
         cls.dispatch_table = [dispatch_table.get(i) for i in range(2**8)]
 
 
+def _kwargs_callee_observes_order(
+    fn: VariableTracker, positional: VariableTracker, v: ConstDictVariable
+) -> bool:
+    """Whether the callee of `fn(*positional, **v)` can observe the order of the keys of `v`."""
+    nargs = 0
+    while isinstance(fn, FunctoolsPartialVariable):
+        nargs += len(fn.args)
+        fn = fn.func.realize()
+    observes_order = True
+    if isinstance(fn, BaseUserFunctionVariable) and istype(
+        positional, (ListVariable, TupleVariable)
+    ):
+        try:
+            code = fn.get_code()
+            observes_order = bool(code.co_flags & CO_VARKEYWORDS)
+            if not observes_order:
+                nargs += len(positional.items)
+                nargs += isinstance(fn, UserMethodVariable)
+                nargs = min(nargs, code.co_argcount)
+                names = code.co_varnames[
+                    max(code.co_posonlyargcount, nargs) : code.co_argcount
+                    + code.co_kwonlyargcount
+                ]
+                # Binding errors expose the order of unexpected keywords.
+                for key in v.items:
+                    if not key.vt.is_python_constant():
+                        observes_order = True
+                        break
+                    name = key.vt.as_python_constant()
+                    if type(name) is not str or name not in names:
+                        observes_order = True
+                        break
+        except NotImplementedError:
+            pass
+    return observes_order
+
+
 def _return_true() -> bool:
     return True
 
@@ -3386,111 +3423,85 @@ class InstructionTranslatorBase(
             if isinstance(v, ConstDictVariable):
                 # Match CALL_FUNCTION_EX's callable/NULL stack layout.
                 offset = 3 if sys.version_info >= (3, 13) else 2
-                callee = fn = self.stack[-inst.arg - offset].realize()
+                callee = self.stack[-inst.arg - offset].realize()
                 positional = self.stack[-inst.arg - 1].realize()
-                nargs = 0
-                while isinstance(fn, FunctoolsPartialVariable):
-                    nargs += len(fn.args)
-                    fn = fn.func.realize()
-                observes_order = True
-                if isinstance(fn, BaseUserFunctionVariable) and istype(
-                    positional, (ListVariable, TupleVariable)
-                ):
-                    try:
-                        code = fn.get_code()
-                        observes_order = bool(code.co_flags & CO_VARKEYWORDS)
-                        if not observes_order:
-                            nargs += len(positional.items)
-                            nargs += isinstance(fn, UserMethodVariable)
-                            nargs = min(nargs, code.co_argcount)
-                            names = code.co_varnames[
-                                max(code.co_posonlyargcount, nargs) : code.co_argcount
-                                + code.co_kwonlyargcount
-                            ]
-                            # Binding errors expose the order of unexpected keywords.
-                            for key in v.items:
-                                if not key.vt.is_python_constant():
-                                    observes_order = True
-                                    break
-                                name = key.vt.as_python_constant()
-                                if type(name) is not str or name not in names:
-                                    observes_order = True
-                                    break
-                    except NotImplementedError:
-                        pass
-                if observes_order:
-                    name = strip_local_scope(v.source.name) if v.source else "mapping"
-                    v.install_dict_order_guard(
-                        self,
-                        recompile_hint=(
-                            f"`{name}` was expanded into keyword arguments for a "
-                            "receiver that can observe **kwargs order or the order "
-                            "of argument errors. Reordering the same names changes "
-                            "that observed sequence, even though valid ordinary "
-                            "named parameters still bind by name. If possible, "
-                            "pass the arguments explicitly, such as "
-                            '`target(x, a=d["a"])` instead of expanding `**d`; '
-                            "otherwise preserve the mapping's key order."
-                        ),
-                    )
-                else:
-                    name = strip_local_scope(v.source.name) if v.source else "mapping"
-                    v.install_dict_keys_match_guard(
-                        recompile_hint=(
-                            f"`{name}` was expanded into keyword arguments for this "
-                            "call. An added or removed name can change argument "
-                            "binding or its errors, so the old call cannot be "
-                            "reused. This receiver binds ordinary named parameters "
-                            "by name and does not observe keyword order; if "
-                            "possible, pass the arguments explicitly, such as "
-                            '`target(x, a=d["a"])` instead of expanding `**d`.'
-                        )
-                    )
-                side_effects = self.output.side_effects
-                if any(
-                    cls in side_effects
-                    and side_effects.has_pending_mutation_of_attr(
-                        side_effects[cls], "__iter__"
-                    )
-                    for cls in get_type_mro_no_user_code(v.python_type())
-                ):
-                    unimplemented(
-                        gb_type="kwargs expansion after iteration slot mutation",
-                        context="DICT_MERGE",
-                        explanation="Dynamo cannot expand a mapping after changing its type's __iter__.",
-                        hints=["Expand the mapping outside the compiled function."],
-                        skip_frame=True,
-                    )
-                if v.source and not type_is_immutable(v.python_type()):
-                    iter_source = mro_attr_source(
-                        self, v.python_type(), TypeSource(v.source), "__iter__"
-                    )
-                    if iter_source:
-                        install_guard(iter_source.make_guard(GuardBuilder.ID_MATCH))
-                if type_is_immutable(v.python_type()) or (
-                    mro_lookup(v.python_type(), "__iter__") is dict.__iter__
-                ):
-                    for key in v.items:
-                        if key in obj.items:
-                            self._raise_duplicate_keyword(callee, key.vt)
-                    v = ConstDictVariable(v.items, mutation_type=ValueMutationNew())
-                else:
-                    # PyDict_Merge uses the mapping protocol for a different iteration slot.
-                    snapshot = ConstDictVariable(
-                        obj.items, mutation_type=ValueMutationNew()
-                    )
-                    keys = generic_getattr(self, v, "keys").call_function(self, [], {})
-                    for key in unpack_iterable(self, keys):
-                        if pysequence_contains(
-                            self, snapshot, key
-                        ).as_python_constant():
-                            self._raise_duplicate_keyword(callee, key)
-                        value = generic_getitem(self, v, key)
-                        generic_setitem(self, snapshot, key, value)
-                    v = snapshot
+                observes_order = _kwargs_callee_observes_order(callee, positional, v)
+                self._guard_kwargs_mapping(v, observes_order)
+                v = self._copy_kwargs_mapping(callee, obj, v)
         obj.call_method(self, "update", [v], {})  # type: ignore[arg-type]
 
     DICT_UPDATE = DICT_MERGE
+
+    def _guard_kwargs_mapping(self, v: ConstDictVariable, observes_order: bool) -> None:
+        """Guard on what a `**v` expansion into a call depends on."""
+        name = strip_local_scope(v.source.name) if v.source else "mapping"
+        if observes_order:
+            v.install_dict_order_guard(
+                self,
+                recompile_hint=(
+                    f"`{name}` was expanded into keyword arguments for a "
+                    "receiver that can observe **kwargs order or the order "
+                    "of argument errors. Reordering the same names changes "
+                    "that observed sequence, even though valid ordinary "
+                    "named parameters still bind by name. If possible, "
+                    "pass the arguments explicitly, such as "
+                    '`target(x, a=d["a"])` instead of expanding `**d`; '
+                    "otherwise preserve the mapping's key order."
+                ),
+            )
+        else:
+            v.install_dict_keys_match_guard(
+                recompile_hint=(
+                    f"`{name}` was expanded into keyword arguments for this "
+                    "call. An added or removed name can change argument "
+                    "binding or its errors, so the old call cannot be "
+                    "reused. This receiver binds ordinary named parameters "
+                    "by name and does not observe keyword order; if "
+                    "possible, pass the arguments explicitly, such as "
+                    '`target(x, a=d["a"])` instead of expanding `**d`.'
+                )
+            )
+        side_effects = self.output.side_effects
+        if any(
+            cls in side_effects
+            and side_effects.has_pending_mutation_of_attr(side_effects[cls], "__iter__")
+            for cls in get_type_mro_no_user_code(v.python_type())
+        ):
+            unimplemented(
+                gb_type="kwargs expansion after iteration slot mutation",
+                context="DICT_MERGE",
+                explanation="Dynamo cannot expand a mapping after changing its type's __iter__.",
+                hints=["Expand the mapping outside the compiled function."],
+                skip_frame=True,
+            )
+        if v.source and not type_is_immutable(v.python_type()):
+            iter_source = mro_attr_source(
+                self, v.python_type(), TypeSource(v.source), "__iter__"
+            )
+            if iter_source:
+                install_guard(iter_source.make_guard(GuardBuilder.ID_MATCH))
+
+    def _copy_kwargs_mapping(
+        self, callee: VariableTracker, obj: ConstDictVariable, v: ConstDictVariable
+    ) -> ConstDictVariable:
+        """Return a copy of `v` to merge into `obj`; raise on a keyword that `obj` already has."""
+        if type_is_immutable(v.python_type()) or (
+            mro_lookup(v.python_type(), "__iter__") is dict.__iter__
+        ):
+            for key in v.items:
+                if key in obj.items:
+                    self._raise_duplicate_keyword(callee, key.vt)
+            return ConstDictVariable(v.items, mutation_type=ValueMutationNew())
+        else:
+            # PyDict_Merge uses the mapping protocol for a different iteration slot.
+            snapshot = ConstDictVariable(obj.items, mutation_type=ValueMutationNew())
+            keys = generic_getattr(self, v, "keys").call_function(self, [], {})
+            for key in unpack_iterable(self, keys):
+                if pysequence_contains(self, snapshot, key).as_python_constant():
+                    self._raise_duplicate_keyword(callee, key)
+                value = generic_getitem(self, v, key)
+                generic_setitem(self, snapshot, key, value)
+            return snapshot
 
     def _raise_duplicate_keyword(
         self, fn: VariableTracker, key: VariableTracker
