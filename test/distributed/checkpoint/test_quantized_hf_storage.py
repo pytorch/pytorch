@@ -289,6 +289,23 @@ class TestQuantizedHfStorage(TestCase):
 
         torch.testing.assert_close(committed_tensor, expected_result)
 
+    def test_missing_fp8_block_scale_raises(self) -> None:
+        """An FP8 weight without weight_scale_inv must not load unscaled."""
+        files = {
+            "model.safetensors": {
+                "model.layers.0.weight": torch.ones(
+                    128, 128, dtype=torch.float8_e4m3fn
+                ),
+                "model.layers.0.bias": torch.ones(128),
+            }
+        }
+        save_hf_checkpoint(self.path, files)
+        reader = QuantizedHuggingFaceStorageReader(path=self.path)
+        with self.assertRaisesRegex(ValueError, "missing its block scale") as cm:
+            reader.read_metadata()
+        self.assertIn("model.layers.0.weight", str(cm.exception))
+        self.assertIn("model.layers.0.weight_scale_inv", str(cm.exception))
+
     def test_compressed_tensors_mxfp4_slice_read(self):
         """A planner read item that starts and ends mid-group gets that slice."""
         try:
