@@ -5,33 +5,6 @@
 
 using namespace metal;
 
-// Picks the threadgroup (staged) or device memory version of each workspace,
-// and the barrier that orders accesses to it.
-template <bool kStage>
-struct EighWorkspace;
-
-template <>
-struct EighWorkspace<true> {
-  template <typename U>
-  static threadgroup U* select(threadgroup U* tg, device U*) {
-    return tg;
-  }
-  static void barrier() {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-};
-
-template <>
-struct EighWorkspace<false> {
-  template <typename U>
-  static device U* select(threadgroup U*, device U* dev) {
-    return dev;
-  }
-  static void barrier() {
-    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-  }
-};
-
 // Slot that pair k occupies in the given round of the round-robin schedule
 // over ne slots. k - 1 + round < 2 (ne - 1), so a subtraction replaces %.
 inline uint32_t round_robin_slot(uint32_t k, uint32_t round, uint32_t ne) {
@@ -42,29 +15,49 @@ inline uint32_t round_robin_slot(uint32_t k, uint32_t round, uint32_t ne) {
   return (i >= ne - 1 ? i - (ne - 1) : i) + 1;
 }
 
-// If kStage, all workspaces are in threadgroup memory. Otherwise they are in
-// device memory: A_work and Q_work are n x n per matrix, S_work holds sbuf,
-// F_work holds cbuf then wv, and U_work holds pbuf, qbuf, then ord.
-template <typename T, bool kStage>
+// Rotation that zeroes a_pq of a Hermitian matrix, skipped if a_pq is
+// negligible relative to app, aqq and the largest entry gscale
+template <typename T>
+inline bool jacobi_rotation(
+    float app,
+    float aqq,
+    T apq,
+    float tol,
+    float gscale,
+    thread float& c,
+    thread T& s) {
+  c = 1.0f;
+  s = T(0);
+  const float apq_abs = precise::sqrt(svd_abs2(apq));
+  const float off = precise::sqrt(::metal::fabs(app * aqq));
+  // Written so that NaN never rotates
+  if (!(apq_abs > max(tol * off, tol * gscale) + 1e-30f)) {
+    return false;
+  }
+  const T phi = apq * (1.0f / apq_abs);
+  const float tau = (aqq - app) / (2.0f * apq_abs);
+  const float t =
+      (tau >= 0 ? 1.0f : -1.0f) / (fabs(tau) + precise::sqrt(1.0f + tau * tau));
+  c = 1.0f / precise::sqrt(1.0f + t * t);
+  s = svd_mul(phi, svd_from_real(T(0), c * t));
+  return true;
+}
+
+// Two-sided cyclic Jacobi with A and Q in threadgroup memory
+template <typename T>
 kernel void eigh_jacobi(
     device T* A [[buffer(0)]],
     device svd_real_t<T>* W [[buffer(1)]],
     device T* Q [[buffer(2)]],
     device int* info [[buffer(3)]],
-    device T* A_work [[buffer(4)]],
-    device T* Q_work [[buffer(5)]],
-    device T* S_work [[buffer(6)]],
-    device float* F_work [[buffer(7)]],
-    device uint32_t* U_work [[buffer(8)]],
-    constant EighParams& params [[buffer(9)]],
-    threadgroup T* Atg [[threadgroup(0)]],
-    threadgroup T* Qtg [[threadgroup(1)]],
+    constant EighParams& params [[buffer(4)]],
+    threadgroup T* Aw [[threadgroup(0)]],
+    threadgroup T* Qw [[threadgroup(1)]],
     uint3 thread_pos [[thread_position_in_threadgroup]],
     uint3 tpg [[threads_per_threadgroup]],
     uint3 tg_pos [[threadgroup_position_in_grid]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  using WS = EighWorkspace<kStage>;
   const uint32_t tid = thread_pos.x;
   const uint32_t group_size = tpg.x;
   const uint32_t n = params.n;
@@ -76,8 +69,6 @@ kernel void eigh_jacobi(
   const ulong mat = static_cast<ulong>(batch_idx) * n * n;
   device T* A_b = A + mat;
   device T* Q_b = Q + mat;
-  auto Aw = WS::select(Atg, A_work + mat);
-  auto Qw = WS::select(Qtg, Q_work + mat);
 
   // Copy A into Aw, symmetrizing from the selected UPLO triangle (input may be
   // non-Hermitian otherwise); two-sided Jacobi needs an exactly Hermitian
@@ -107,26 +98,15 @@ kernel void eigh_jacobi(
   const uint32_t ne = n + (n & 1u);
   const uint32_t n_pairs = ne / 2;
 
-  threadgroup float cbuf_tg[kEighMaxStagedN / 2];
-  threadgroup T sbuf_tg[kEighMaxStagedN / 2];
-  threadgroup uint32_t pbuf_tg[kEighMaxStagedN / 2],
-      qbuf_tg[kEighMaxStagedN / 2];
-  device float* F_b = F_work + static_cast<ulong>(batch_idx) * (n_pairs + n);
-  device uint32_t* U_b =
-      U_work + static_cast<ulong>(batch_idx) * (2 * n_pairs + n);
-  auto cbuf = WS::select(cbuf_tg, F_b);
-  auto sbuf =
-      WS::select(sbuf_tg, S_work + static_cast<ulong>(batch_idx) * n_pairs);
-  auto pbuf = WS::select(pbuf_tg, U_b);
-  auto qbuf = WS::select(qbuf_tg, U_b + n_pairs);
+  threadgroup float cbuf[kEighMaxStagedN / 2];
+  threadgroup T sbuf[kEighMaxStagedN / 2];
+  threadgroup uint32_t pbuf[kEighMaxStagedN / 2], qbuf[kEighMaxStagedN / 2];
   // Concurrent SIMD-groups flag "I rotated"; a plain flag races, so use an
   // atomic.
   threadgroup atomic_uint any_rotation;
 
-  constexpr uint32_t kMaxSimdGroups =
-      kStage ? kEighMaxSimdGroupsStaged : kEighMaxSimdGroupsDevice;
-  threadgroup float red_diag[kMaxSimdGroups];
-  threadgroup float red_off[kMaxSimdGroups];
+  threadgroup float red_diag[kEighMaxSimdGroups];
+  threadgroup float red_off[kEighMaxSimdGroups];
 
   uint32_t sweep = 0;
   for (; sweep < params.max_sweeps; ++sweep) {
@@ -181,26 +161,18 @@ kernel void eigh_jacobi(
           }
           continue;
         }
-        float app = svd_real_part(Aw[p * n + p]);
-        float aqq = svd_real_part(Aw[q * n + q]);
-        T apq = Aw[q * n + p];
-        float apq_abs = precise::sqrt(svd_abs2(apq));
-        float off = precise::sqrt(::metal::fabs(app * aqq));
-        float c = 1.0f;
-        T s = T(0);
-        float thresh = max(params.tol * off, params.tol * gscale);
-        bool rotate = apq_abs > thresh + 1e-30f;
-        if (rotate) {
-          if (simd_lane == 0) {
-            atomic_store_explicit(&any_rotation, 1u, memory_order_relaxed);
-          }
-          T phi = apq * (1.0f / apq_abs);
-          float tau = (aqq - app) / (2.0f * apq_abs);
-          float t = (tau >= 0 ? 1.0f : -1.0f) /
-              (fabs(tau) + precise::sqrt(1.0f + tau * tau));
-          c = 1.0f / precise::sqrt(1.0f + t * t);
-          float sreal = c * t;
-          s = svd_mul(phi, svd_from_real(T(0), sreal));
+        float c;
+        T s;
+        const bool rotate = jacobi_rotation(
+            svd_real_part(Aw[p * n + p]),
+            svd_real_part(Aw[q * n + q]),
+            Aw[q * n + p],
+            params.tol,
+            gscale,
+            c,
+            s);
+        if (rotate && simd_lane == 0) {
+          atomic_store_explicit(&any_rotation, 1u, memory_order_relaxed);
         }
         if (simd_lane == 0) {
           cbuf[k] = c;
@@ -229,42 +201,23 @@ kernel void eigh_jacobi(
           }
         }
       }
-      WS::barrier();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      if IF_CONSTEXPR (kStage) {
-        for (uint32_t k = simd_group; k < n_pairs; k += num_sg) {
-          uint32_t p = pbuf[k], q = qbuf[k];
-          if (p >= n) {
-            continue;
-          }
-          float c = cbuf[k];
-          T s = sbuf[k];
-          T cs = svd_conj(s);
-          for (uint32_t col = simd_lane; col < n; col += kSimd) {
-            T ap = Aw[col * n + p], aq = Aw[col * n + q];
-            Aw[col * n + p] = c * ap - svd_mul(s, aq);
-            Aw[col * n + q] = svd_mul(cs, ap) + c * aq;
-          }
+      for (uint32_t k = simd_group; k < n_pairs; k += num_sg) {
+        uint32_t p = pbuf[k], q = qbuf[k];
+        if (p >= n) {
+          continue;
         }
-      } else {
-        // Column j of J^H A depends only on column j of A, so a SIMD-group
-        // per column keeps device memory accesses within one column.
-        for (uint32_t j = simd_group; j < n; j += num_sg) {
-          auto col = Aw + j * n;
-          for (uint32_t k = simd_lane; k < n_pairs; k += kSimd) {
-            uint32_t p = pbuf[k], q = qbuf[k];
-            if (p >= n) {
-              continue;
-            }
-            float c = cbuf[k];
-            T s = sbuf[k];
-            T ap = col[p], aq = col[q];
-            col[p] = c * ap - svd_mul(s, aq);
-            col[q] = svd_mul(svd_conj(s), ap) + c * aq;
-          }
+        float c = cbuf[k];
+        T s = sbuf[k];
+        T cs = svd_conj(s);
+        for (uint32_t col = simd_lane; col < n; col += kSimd) {
+          T ap = Aw[col * n + p], aq = Aw[col * n + q];
+          Aw[col * n + p] = c * ap - svd_mul(s, aq);
+          Aw[col * n + q] = svd_mul(cs, ap) + c * aq;
         }
       }
-      WS::barrier();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (atomic_load_explicit(&any_rotation, memory_order_relaxed) == 0u) {
       break;
@@ -272,17 +225,15 @@ kernel void eigh_jacobi(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  threadgroup float wv_tg[kEighMaxStagedN];
-  threadgroup uint32_t ord_tg[kEighMaxStagedN];
-  auto wv = WS::select(wv_tg, F_b + n_pairs);
-  auto ord = WS::select(ord_tg, U_b + 2 * n_pairs);
+  threadgroup float wv[kEighMaxStagedN];
+  threadgroup uint32_t ord[kEighMaxStagedN];
   for (uint32_t j = simd_group; j < n; j += num_sg) {
     if (simd_lane == 0) {
       wv[j] = svd_real_part(Aw[j * n + j]);
       ord[j] = j;
     }
   }
-  WS::barrier();
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint32_t j = simd_group; j < n; j += num_sg) {
     float vj = wv[j];
     uint32_t cnt = 0;
@@ -295,7 +246,7 @@ kernel void eigh_jacobi(
       ord[cnt] = j;
     }
   }
-  WS::barrier();
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (uint32_t j = simd_group; j < n; j += num_sg) {
     uint32_t src = ord[j];
@@ -327,28 +278,480 @@ kernel void eigh_jacobi(
   }
 }
 
-#define REGISTER_EIGH_JACOBI(T, MODE, STAGE)               \
-  template [[host_name("eigh_jacobi_" #MODE "_" #T)]]      \
-  kernel void eigh_jacobi<T, STAGE>(                       \
+#define REGISTER_EIGH_JACOBI(T)                            \
+  template [[host_name("eigh_jacobi_" #T)]]                \
+  kernel void eigh_jacobi<T>(                              \
       device T * A [[buffer(0)]],                          \
       device svd_real_t<T> * W [[buffer(1)]],              \
       device T * Q [[buffer(2)]],                          \
       device int* info [[buffer(3)]],                      \
-      device T* A_work [[buffer(4)]],                      \
-      device T* Q_work [[buffer(5)]],                      \
-      device T* S_work [[buffer(6)]],                      \
-      device float* F_work [[buffer(7)]],                  \
-      device uint32_t* U_work [[buffer(8)]],               \
-      constant EighParams& params [[buffer(9)]],           \
-      threadgroup T* Atg [[threadgroup(0)]],               \
-      threadgroup T* Qtg [[threadgroup(1)]],               \
+      constant EighParams& params [[buffer(4)]],           \
+      threadgroup T* Aw [[threadgroup(0)]],                \
+      threadgroup T* Qw [[threadgroup(1)]],                \
       uint3 thread_pos [[thread_position_in_threadgroup]], \
       uint3 tpg [[threads_per_threadgroup]],               \
       uint3 tg_pos [[threadgroup_position_in_grid]],       \
       uint simd_lane [[thread_index_in_simdgroup]],        \
       uint simd_group [[simdgroup_index_in_threadgroup]]);
 
-REGISTER_EIGH_JACOBI(float, staged, true);
-REGISTER_EIGH_JACOBI(float, device, false);
-REGISTER_EIGH_JACOBI(float2, staged, true);
-REGISTER_EIGH_JACOBI(float2, device, false);
+REGISTER_EIGH_JACOBI(float);
+REGISTER_EIGH_JACOBI(float2);
+
+// Blocked two-sided Jacobi for matrices too large for eigh_jacobi's
+// threadgroup memory. The (zero padded) ld x ld matrix is split into nb blocks
+// of kEighBlock columns, paired round-robin. Each round, eigh_block_solve
+// diagonalizes the 2 * kEighBlock square of every block pair in threadgroup
+// memory, then eigh_block_update_a applies the rotations to the off-diagonal
+// tiles as small matrix products and eigh_block_update_q accumulates them into
+// Q. state is laid out as described at kEighBlockStateSize; the host sorts the
+// eigenvalues afterwards.
+
+constant constexpr uint32_t kEighPair = 2 * kEighBlock;
+
+// Global row of local row i of the tile of blocks p and q
+inline uint32_t block_row(uint32_t i, uint32_t p, uint32_t q) {
+  return i < kEighBlock ? p * kEighBlock + i : q * kEighBlock + i - kEighBlock;
+}
+
+template <typename T>
+kernel void eigh_block_init(
+    device T* A [[buffer(0)]],
+    device T* Aw [[buffer(1)]],
+    device T* Qw [[buffer(2)]],
+    device atomic_uint* state [[buffer(3)]],
+    constant EighBlockParams& params [[buffer(4)]],
+    uint2 pos [[thread_position_in_grid]]) {
+  const uint32_t n = params.n, ld = params.ld;
+  const uint32_t r = pos.x % ld, c = pos.x / ld;
+  device T* A_b = A + static_cast<ulong>(pos.y) * n * n;
+  T v = T(0);
+  if (r < n && c < n) {
+    if (r == c) {
+      v = svd_from_real(T(0), svd_real_part(A_b[c * n + r]));
+    } else if ((r < c) == params.upper) {
+      v = A_b[c * n + r];
+    } else {
+      v = svd_conj(A_b[r * n + c]);
+    }
+  }
+  const ulong off = static_cast<ulong>(pos.y) * ld * ld + pos.x;
+  Aw[off] = v;
+  if (params.compute_v) {
+    Qw[off] = r == c ? svd_one(T(0)) : T(0);
+  }
+  const float a2 = c10::metal::simd_max(svd_abs2(v));
+  if (simd_is_first()) {
+    atomic_fetch_max_explicit(
+        &state[kEighBlockStateSize * pos.y],
+        as_type<uint>(a2),
+        memory_order_relaxed);
+  }
+  if (pos.x == 0) {
+    // Keeps the first eigh_block_sweep from marking the matrix converged
+    atomic_store_explicit(
+        &state[kEighBlockStateSize * pos.y + 1], 1u, memory_order_relaxed);
+  }
+}
+
+// Called by one threadgroup before every sweep: a matrix whose previous sweep
+// made no rotation is converged and its solve threadgroups return early. Once
+// the whole batch converged, it zeroes the indirect dispatch arguments of the
+// solve and update kernels so the remaining sweeps launch nothing
+kernel void eigh_block_sweep(
+    device uint* state [[buffer(0)]],
+    device uint* args [[buffer(1)]],
+    constant EighBlockParams& params [[buffer(2)]],
+    constant uint& batch [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]) {
+  threadgroup atomic_uint active;
+  if (tid == 0) {
+    atomic_store_explicit(&active, 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint b = tid; b < batch; b += tpg) {
+    device uint* s = state + kEighBlockStateSize * b;
+    if (s[1] == 0) {
+      s[2] = 1;
+    }
+    s[1] = 0;
+    if (s[2] == 0) {
+      atomic_store_explicit(&active, 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    const bool any = atomic_load_explicit(&active, memory_order_relaxed) != 0;
+    const uint pairs = any ? params.nb / 2 : 0;
+    // MTLDispatchThreadgroupsIndirectArguments for solve, then the updates
+    args[0] = pairs;
+    args[1] = batch;
+    args[2] = 1;
+    args[3] = pairs;
+    args[4] = pairs;
+    args[5] = batch;
+  }
+}
+
+// One threadgroup of kEighBlock SIMD-groups per block pair; the lanes of a
+// SIMD-group cover the kEighPair rows of the tile
+template <typename T>
+kernel void eigh_block_solve(
+    device T* Aw [[buffer(0)]],
+    device T* Vb [[buffer(1)]],
+    device uint* rot [[buffer(2)]],
+    device atomic_uint* state [[buffer(3)]],
+    constant EighBlockParams& params [[buffer(4)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint32_t m = kEighPair;
+  constexpr uint32_t kThreads = kEighBlock * c10::metal::simdgroup_size;
+  const uint32_t ld = params.ld, nb = params.nb;
+  const uint32_t k = tg_pos.x, b = tg_pos.y;
+  const uint32_t p = round_robin_slot(k, params.round, nb);
+  const uint32_t q = round_robin_slot(nb - 1 - k, params.round, nb);
+  device T* A = Aw + static_cast<ulong>(b) * ld * ld;
+  device atomic_uint* state_b = state + kEighBlockStateSize * b;
+  if (atomic_load_explicit(&state_b[2], memory_order_relaxed) != 0u) {
+    if (tid == 0) {
+      rot[b * (nb / 2) + k] = 0u;
+    }
+    return;
+  }
+
+  threadgroup T As[m * m];
+  threadgroup T Vs[m * m];
+  threadgroup atomic_uint any_rotation;
+
+  // Read one triangle so the tile is exactly Hermitian
+  for (uint32_t idx = tid; idx < m * m; idx += kThreads) {
+    const uint32_t i = idx % m, j = idx / m;
+    const uint32_t gi = block_row(i, p, q), gj = block_row(j, p, q);
+    T v;
+    if (i == j) {
+      v = svd_from_real(T(0), svd_real_part(A[gj * ld + gi]));
+    } else if (i < j) {
+      v = A[gj * ld + gi];
+    } else {
+      v = svd_conj(A[gi * ld + gj]);
+    }
+    As[idx] = v;
+    Vs[idx] = i == j ? svd_one(T(0)) : T(0);
+  }
+  const float gscale = precise::sqrt(
+      as_type<float>(atomic_load_explicit(&state_b[0], memory_order_relaxed)));
+  const float tol = params.tol;
+
+  // One sweep per block pair: more sweeps were slower and no more accurate,
+  // since the outer sweeps revisit every pair anyway
+  if (tid == 0) {
+    atomic_store_explicit(&any_rotation, 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint32_t round = 0; round < m - 1; ++round) {
+    const uint32_t kk = simd_group;
+    uint32_t pp = round_robin_slot(kk, round, m);
+    uint32_t qq = round_robin_slot(m - 1 - kk, round, m);
+    if (pp > qq) {
+      const uint32_t t = pp;
+      pp = qq;
+      qq = t;
+    }
+    float c;
+    T s;
+    const bool rotate = jacobi_rotation(
+        svd_real_part(As[pp * m + pp]),
+        svd_real_part(As[qq * m + qq]),
+        As[qq * m + pp],
+        tol,
+        gscale,
+        c,
+        s);
+    if (rotate) {
+      const T cs = svd_conj(s);
+      const uint32_t i = simd_lane;
+      T ap = As[pp * m + i], aq = As[qq * m + i];
+      As[pp * m + i] = c * ap - svd_mul(cs, aq);
+      As[qq * m + i] = svd_mul(s, ap) + c * aq;
+      ap = Vs[pp * m + i];
+      aq = Vs[qq * m + i];
+      Vs[pp * m + i] = c * ap - svd_mul(cs, aq);
+      Vs[qq * m + i] = svd_mul(s, ap) + c * aq;
+    }
+    if (rotate && simd_lane == 0) {
+      atomic_store_explicit(&any_rotation, 1u, memory_order_relaxed);
+    }
+    // Columns may only be rotated once every SIMD-group has rotated its rows
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (rotate) {
+      const uint32_t col = simd_lane;
+      const T ap = As[col * m + pp], aq = As[col * m + qq];
+      As[col * m + pp] = c * ap - svd_mul(s, aq);
+      As[col * m + qq] = svd_mul(svd_conj(s), ap) + c * aq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const bool rotated =
+      atomic_load_explicit(&any_rotation, memory_order_relaxed) != 0u;
+
+  if (tid == 0) {
+    rot[b * (nb / 2) + k] = rotated ? 1u : 0u;
+    if (rotated) {
+      atomic_store_explicit(&state_b[1], 1u, memory_order_relaxed);
+    }
+  }
+  if (!rotated) {
+    return;
+  }
+  device T* V = Vb + (static_cast<ulong>(b) * (nb / 2) + k) * m * m;
+  for (uint32_t idx = tid; idx < m * m; idx += kThreads) {
+    const uint32_t i = idx % m, j = idx / m;
+    A[block_row(j, p, q) * ld + block_row(i, p, q)] = As[idx];
+    V[idx] = Vs[idx];
+  }
+}
+
+// Helpers for the update kernels: kEighPair-square column-major tiles in
+// threadgroup memory, 256 threads per threadgroup. A column-major tile is the
+// row-major view of its transpose, which is what simdgroup_load expects.
+static_assert(kEighPair == 32, "simdgroup tiling assumes 32 x 32 tiles");
+
+// C = op(A) op(B) for row-major 32 x 32 tiles
+inline void mm32(
+    threadgroup float* C,
+    const threadgroup float* A,
+    bool ta,
+    const threadgroup float* B,
+    bool tb,
+    uint simd_group) {
+  for (uint32_t blk = simd_group; blk < 16; blk += kEighUpdateThreads / 32) {
+    const uint32_t bi = blk / 4, bj = blk % 4;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint32_t k = 0; k < 4; ++k) {
+      simdgroup_float8x8 a, b;
+      simdgroup_load(
+          a, A, 32, ta ? ulong2(bi * 8, k * 8) : ulong2(k * 8, bi * 8), ta);
+      simdgroup_load(
+          b, B, 32, tb ? ulong2(k * 8, bj * 8) : ulong2(bj * 8, k * 8), tb);
+      simdgroup_multiply_accumulate(acc, a, b, acc);
+    }
+    simdgroup_store(acc, C, 32, ulong2(bj * 8, bi * 8));
+  }
+}
+
+// Elements idx = tid + t * kEighUpdateThreads of Q VP, into x[t]
+constant constexpr uint32_t kEighTileElems =
+    kEighPair * kEighPair / kEighUpdateThreads;
+
+inline void tile_right(
+    thread float* x,
+    threadgroup float* Q,
+    threadgroup float* VP,
+    threadgroup float* X,
+    uint tid,
+    uint simd_group) {
+  // In row-major views: X = (Q VP)^T = VP^T Q^T
+  mm32(X, VP, false, Q, false, simd_group);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint32_t t = 0; t < kEighTileElems; ++t) {
+    x[t] = X[tid + t * kEighUpdateThreads];
+  }
+}
+
+inline void tile_right(
+    thread float2* x,
+    threadgroup float2* Q,
+    threadgroup float2* VP,
+    threadgroup float2*,
+    uint tid,
+    uint) {
+  constexpr uint32_t m = kEighPair;
+  for (uint32_t t = 0; t < kEighTileElems; ++t) {
+    const uint32_t idx = tid + t * kEighUpdateThreads;
+    const uint32_t i = idx % m, j = idx / m;
+    float2 acc = 0;
+    for (uint32_t k = 0; k < m; ++k) {
+      acc += svd_mul(Q[k * m + i], VP[j * m + k]);
+    }
+    x[t] = acc;
+  }
+}
+
+// T = VP^H T VQ
+inline void tile_two_sided(
+    threadgroup float* T,
+    threadgroup float* VP,
+    threadgroup float* VQ,
+    threadgroup float* X,
+    uint,
+    uint simd_group) {
+  // In row-major views: X = (T VQ)^T = VQ^T T^T, then T = X VP = (VP^T T VQ)^T
+  mm32(X, VQ, false, T, false, simd_group);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mm32(T, X, false, VP, true, simd_group);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void tile_two_sided(
+    threadgroup float2* T,
+    threadgroup float2* VP,
+    threadgroup float2* VQ,
+    threadgroup float2* X,
+    uint tid,
+    uint simd_group) {
+  constexpr uint32_t m = kEighPair;
+  float2 x[kEighTileElems];
+  tile_right(x, T, VQ, X, tid, simd_group);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint32_t t = 0; t < kEighTileElems; ++t) {
+    T[tid + t * kEighUpdateThreads] = x[t];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint32_t t = 0; t < kEighTileElems; ++t) {
+    const uint32_t idx = tid + t * kEighUpdateThreads;
+    const uint32_t i = idx % m, j = idx / m;
+    float2 acc = 0;
+    for (uint32_t k = 0; k < m; ++k) {
+      acc += svd_conjmul(VP[i * m + k], T[j * m + k]);
+    }
+    x[t] = acc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint32_t t = 0; t < kEighTileElems; ++t) {
+    T[tid + t * kEighUpdateThreads] = x[t];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Tile (P, Q) of A, with rows from block pair P and columns from block pair Q,
+// becomes V_P^H A_PQ V_Q; the (Q, P) tile gets its conjugate transpose
+template <typename T>
+kernel void eigh_block_update_a(
+    device T* Aw [[buffer(0)]],
+    device T* Vb [[buffer(1)]],
+    device uint* rot [[buffer(2)]],
+    constant EighBlockParams& params [[buffer(3)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint32_t m = kEighPair;
+  const uint32_t P = tg_pos.x, Q = tg_pos.y, b = tg_pos.z;
+  const uint32_t ld = params.ld, nb = params.nb, n_pairs = nb / 2;
+  if (P >= Q) {
+    return;
+  }
+  const bool rp = rot[b * n_pairs + P] != 0, rq = rot[b * n_pairs + Q] != 0;
+  if (!rp && !rq) {
+    return;
+  }
+  const uint32_t pP = round_robin_slot(P, params.round, nb);
+  const uint32_t qP = round_robin_slot(nb - 1 - P, params.round, nb);
+  const uint32_t pQ = round_robin_slot(Q, params.round, nb);
+  const uint32_t qQ = round_robin_slot(nb - 1 - Q, params.round, nb);
+  device T* A = Aw + static_cast<ulong>(b) * ld * ld;
+  device T* VP = Vb + (static_cast<ulong>(b) * n_pairs + P) * m * m;
+  device T* VQ = Vb + (static_cast<ulong>(b) * n_pairs + Q) * m * m;
+
+  threadgroup T Ts[m * m];
+  threadgroup T VPs[m * m];
+  threadgroup T VQs[m * m];
+  threadgroup T Xs[sizeof(T) == sizeof(float) ? m * m : 1];
+  for (uint32_t idx = tid; idx < m * m; idx += kEighUpdateThreads) {
+    const uint32_t i = idx % m, j = idx / m;
+    const T eye = i == j ? svd_one(T(0)) : T(0);
+    Ts[idx] = A[block_row(j, pQ, qQ) * ld + block_row(i, pP, qP)];
+    VPs[idx] = rp ? VP[idx] : eye;
+    VQs[idx] = rq ? VQ[idx] : eye;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  tile_two_sided(Ts, VPs, VQs, Xs, tid, simd_group);
+  for (uint32_t idx = tid; idx < m * m; idx += kEighUpdateThreads) {
+    const uint32_t i = idx % m, j = idx / m;
+    const uint32_t gi = block_row(i, pP, qP), gj = block_row(j, pQ, qQ);
+    A[gj * ld + gi] = Ts[idx];
+    A[gi * ld + gj] = svd_conj(Ts[idx]);
+  }
+}
+
+// Rows [R * kEighPair, (R + 1) * kEighPair) of Q[:, pair P] become Q V_P
+template <typename T>
+kernel void eigh_block_update_q(
+    device T* Qw [[buffer(0)]],
+    device T* Vb [[buffer(1)]],
+    device uint* rot [[buffer(2)]],
+    constant EighBlockParams& params [[buffer(3)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint32_t m = kEighPair;
+  const uint32_t R = tg_pos.x, P = tg_pos.y, b = tg_pos.z;
+  const uint32_t ld = params.ld, nb = params.nb, n_pairs = nb / 2;
+  if (rot[b * n_pairs + P] == 0) {
+    return;
+  }
+  const uint32_t pP = round_robin_slot(P, params.round, nb);
+  const uint32_t qP = round_robin_slot(nb - 1 - P, params.round, nb);
+  device T* Q = Qw + static_cast<ulong>(b) * ld * ld;
+  device T* VP = Vb + (static_cast<ulong>(b) * n_pairs + P) * m * m;
+
+  threadgroup T Qs[m * m];
+  threadgroup T VPs[m * m];
+  threadgroup T Xs[sizeof(T) == sizeof(float) ? m * m : 1];
+  for (uint32_t idx = tid; idx < m * m; idx += kEighUpdateThreads) {
+    const uint32_t i = idx % m, j = idx / m;
+    Qs[idx] = Q[block_row(j, pP, qP) * ld + R * m + i];
+    VPs[idx] = VP[idx];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  T x[kEighTileElems];
+  tile_right(x, Qs, VPs, Xs, tid, simd_group);
+  for (uint32_t t = 0; t < kEighTileElems; ++t) {
+    const uint32_t idx = tid + t * kEighUpdateThreads;
+    const uint32_t i = idx % m, j = idx / m;
+    Q[block_row(j, pP, qP) * ld + R * m + i] = x[t];
+  }
+}
+
+#define REGISTER_EIGH_BLOCK(T)                                  \
+  template [[host_name("eigh_block_init_" #T)]] kernel void     \
+  eigh_block_init<T>(                                           \
+      device T * A [[buffer(0)]],                               \
+      device T * Aw [[buffer(1)]],                              \
+      device T * Qw [[buffer(2)]],                              \
+      device atomic_uint * state [[buffer(3)]],                 \
+      constant EighBlockParams & params [[buffer(4)]],          \
+      uint2 pos [[thread_position_in_grid]]);                   \
+  template [[host_name("eigh_block_solve_" #T)]] kernel void    \
+  eigh_block_solve<T>(                                          \
+      device T * Aw [[buffer(0)]],                              \
+      device T * Vb [[buffer(1)]],                              \
+      device uint * rot [[buffer(2)]],                          \
+      device atomic_uint * state [[buffer(3)]],                 \
+      constant EighBlockParams & params [[buffer(4)]],          \
+      uint2 tg_pos [[threadgroup_position_in_grid]],            \
+      uint tid [[thread_index_in_threadgroup]],                 \
+      uint simd_lane [[thread_index_in_simdgroup]],             \
+      uint simd_group [[simdgroup_index_in_threadgroup]]);      \
+  template [[host_name("eigh_block_update_a_" #T)]] kernel void \
+  eigh_block_update_a<T>(                                       \
+      device T * Aw [[buffer(0)]],                              \
+      device T * Vb [[buffer(1)]],                              \
+      device uint * rot [[buffer(2)]],                          \
+      constant EighBlockParams & params [[buffer(3)]],          \
+      uint3 tg_pos [[threadgroup_position_in_grid]],            \
+      uint tid [[thread_index_in_threadgroup]],                 \
+      uint simd_group [[simdgroup_index_in_threadgroup]]);      \
+  template [[host_name("eigh_block_update_q_" #T)]] kernel void \
+  eigh_block_update_q<T>(                                       \
+      device T * Qw [[buffer(0)]],                              \
+      device T * Vb [[buffer(1)]],                              \
+      device uint * rot [[buffer(2)]],                          \
+      constant EighBlockParams & params [[buffer(3)]],          \
+      uint3 tg_pos [[threadgroup_position_in_grid]],            \
+      uint tid [[thread_index_in_threadgroup]],                 \
+      uint simd_group [[simdgroup_index_in_threadgroup]]);
+
+REGISTER_EIGH_BLOCK(float);
+REGISTER_EIGH_BLOCK(float2);
