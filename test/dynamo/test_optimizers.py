@@ -338,11 +338,31 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
             fn(opt.state[p])
         self.assertEqual(opt.state[p]["exp_avg"], torch.full_like(p, -0.8))
 
-    def test_read_aliased_empty_state(self):
+    def test_replace_state_entry_before_step(self):
+        p = Parameter(torch.ones(2))
+        p.grad = torch.ones_like(p)
+        opt = torch.optim.SGD([p], lr=0.25, momentum=0.5, foreach=False)
+        opt.state[p] = {"momentum_buffer": torch.ones_like(p)}
+        replacement = torch.full_like(p, 2.0)
+        step = opt.step.__wrapped__.__wrapped__
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
+        def fn():
+            opt.state[p] = {"momentum_buffer": replacement}
+            step(opt)
+
+        with torch.no_grad():
+            fn()
+        self.assertEqual(p, torch.full_like(p, 0.5))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("per_param", (False, True))
+    def test_read_aliased_empty_state(self, per_param):
         p = Parameter(torch.ones(2))
         p.grad = torch.ones_like(p)
         opt = torch.optim.Adam([p], foreach=False)
-        entry = opt.state[p]
+        entry = opt.state[p] if per_param else opt.state
         step = opt.step.__wrapped__.__wrapped__
 
         counter = torch._dynamo.testing.CompileCounter()
@@ -354,7 +374,7 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
             return before, len(entry)
 
         with torch.no_grad():
-            self.assertEqual(fn(), (0, 3))
+            self.assertEqual(fn(), (0, 3 if per_param else 1))
         self.assertEqual(counter.frame_count, 1)
 
     def test_read_state_alias_on_cache_hit(self):
