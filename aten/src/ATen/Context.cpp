@@ -1,6 +1,14 @@
 #include <ATen/Config.h>
 
 #include <ATen/Context.h>
+#include <ATen/detail/CUDAHooksInterface.h>
+#include <ATen/detail/HIPHooksInterface.h>
+#include <ATen/detail/HPUHooksInterface.h>
+#include <ATen/detail/MPSHooksInterface.h>
+#include <ATen/detail/MTIAHooksInterface.h>
+#include <ATen/detail/PrivateUse1HooksInterface.h>
+#include <ATen/detail/XLAHooksInterface.h>
+#include <ATen/detail/XPUHooksInterface.h>
 
 #include <c10/core/CPUAllocator.h>
 
@@ -161,6 +169,141 @@ static constexpr const auto rocm_allow_group_gemm_ck_tile = "ROCM_ALLOW_GROUP_GE
 #endif
 
 Context::Context() = default;
+
+const AcceleratorHooksInterface& Context::getAcceleratorHooksInterface(
+    std::optional<c10::DeviceType> opt_device_type) {
+  if (!opt_device_type.has_value()) {
+    opt_device_type = at::getAccelerator(true);
+  }
+  if (opt_device_type == at::kCUDA) {
+    return at::detail::getCUDAHooks();
+  } else if (opt_device_type == at::kXPU) {
+    return at::detail::getXPUHooks();
+  } else if (opt_device_type == at::kMPS) {
+    return at::detail::getMPSHooks();
+  } else if (opt_device_type == at::kPrivateUse1) {
+    return at::detail::getPrivateUse1Hooks();
+  } else if (opt_device_type == at::kMTIA) {
+    return at::detail::getMTIAHooks();
+  } else if (opt_device_type == at::kHIP) {
+    return at::detail::getHIPHooks();
+  } else if (opt_device_type == at::kHPU) {
+    return at::detail::getHPUHooks();
+  } else if (opt_device_type == at::kXLA) {
+    return at::detail::getXLAHooks();
+  } else {
+    TORCH_CHECK(
+        false,
+        opt_device_type.has_value()
+            ? c10::DeviceTypeName(opt_device_type.value())
+            : "None",
+        " device type not an accelerator.");
+  }
+}
+
+bool Context::hasMAGMA() {
+  return detail::getCUDAHooks().hasMAGMA();
+}
+
+bool Context::hasCUDA() {
+  return detail::getCUDAHooks().hasCUDA();
+}
+
+bool Context::hasMTIA() {
+  return detail::getMTIAHooks().hasMTIA();
+}
+
+bool Context::hasCUDART() {
+  return detail::getCUDAHooks().hasCUDART();
+}
+
+long Context::versionCUDART() {
+  return detail::getCUDAHooks().versionCUDART();
+}
+
+bool Context::hasCuDNN() {
+  return detail::getCUDAHooks().hasCuDNN();
+}
+
+long Context::versionCuDNN() {
+  return detail::getCUDAHooks().versionCuDNN();
+}
+
+long Context::versionRuntimeCuDNN() {
+  return detail::getCUDAHooks().versionRuntimeCuDNN();
+}
+
+long Context::versionCuDNNFrontend() {
+  return detail::getCUDAHooks().versionCuDNNFrontend();
+}
+
+bool Context::hasCuSOLVER() {
+  return detail::getCUDAHooks().hasCuSOLVER();
+}
+
+bool Context::hasCuBLASLt() {
+  return detail::getCUDAHooks().hasCuBLASLt();
+}
+
+bool Context::hasROCM() {
+  return detail::getCUDAHooks().hasROCM();
+}
+
+bool Context::hasCKSDPA() {
+  return detail::getCUDAHooks().hasCKSDPA();
+}
+
+bool Context::hasCKGEMM() {
+  return detail::getCUDAHooks().hasCKGEMM();
+}
+
+bool Context::hasHIP() {
+  return detail::getHIPHooks().hasHIP();
+}
+
+bool Context::hasMPS() {
+  return detail::getMPSHooks().hasMPS();
+}
+
+bool Context::hasXLA() {
+  return detail::getXLAHooks().hasXLA();
+}
+
+bool Context::hasXPU() {
+  return detail::getXPUHooks().hasXPU();
+}
+
+bool Context::hasHPU() {
+  return detail::getHPUHooks().hasHPU();
+}
+
+const at::cuda::NVRTC& Context::getNVRTC() {
+  return detail::getCUDAHooks().nvrtc();
+}
+
+const at::xpu::LevelZero& Context::getLevelZero() {
+  return detail::getXPUHooks().level_zero();
+}
+
+size_t getNumGPUs() {
+  // WARNING: DO NOT ADD LOGIC TO HANDLE OTHER DEVICE TYPES TO THIS
+  // FUNCTION.  If you are interested in interrogating the number of
+  // devices for a specific device type, add that function to the
+  // relevant library (e.g., similar to at::cuda::device_count())
+  if (hasCUDA() && hasHIP()) {
+    TORCH_CHECK(
+        false,
+        "Enabling both CUDA and HIP in ATen is not supported, as HIP masquerades "
+        "to be CUDA (e.g., when you say CUDA, on a HIP build of ATen, this actually "
+        "means HIP.  Rebuild PyTorch with one or the other disabled.");
+  } else if (hasCUDA()) {
+    return detail::getCUDAHooks().deviceCount();
+  } else if (hasHIP()) {
+    return detail::getHIPHooks().getNumGPUs();
+  } else {
+    return 0;
+  }
+}
 
 // TODO: This could be bad juju if someone calls globalContext() in the
 // destructor of an object with static lifetime.

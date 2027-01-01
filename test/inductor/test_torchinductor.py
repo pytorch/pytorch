@@ -1250,6 +1250,28 @@ def assertGeneratedKernelCountGreater(self: TestCase, expected: int):
     self.assertGreater(torch._inductor.metrics.generated_kernel_count, expected)
 
 
+def check_randperm_write(self: TestCase, write, bases, view=None, **compile_kwargs):
+    # Eager and compiled draw different permutations, so rebuild the
+    # expected result from the indices the compiled call returns.
+    def fn(x):
+        n = x.shape[0]
+        idx = torch.randperm(n, device=x.device)[: n - 1]
+        idx2 = torch.randperm(n, device=x.device)[: n - 1]
+        write(x, idx, idx2)
+        return idx, idx2
+
+    view = view or (lambda t: t)
+    torch._dynamo.reset()
+    torch._inductor.metrics.generated_kernel_count = 0
+    compiled = torch.compile(fn, **compile_kwargs)
+    for base in bases:
+        actual = base.clone()
+        idx, idx2 = compiled(view(actual))
+        expected = base.clone()
+        write(view(expected), idx, idx2)
+        self.assertEqual(actual, expected)
+
+
 class SweepInputs2:
     input_gen_types1 = [
         "dense",
@@ -13210,6 +13232,117 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 return x
 
             self.common(bf16_fn, (torch.zeros(1, dtype=torch.bfloat16),))
+
+    @skip_if_halide
+    @skip_if_pallas
+    @parametrize("op", ["index_put_", "setitem", "accumulate", "index_add_"])
+    def test_index_put_randperm_values_read_self(self, op):
+        # https://github.com/pytorch/pytorch/issues/210782
+        # This slice of a randperm has no duplicates, so values that read self may skip
+        # realization, but only if every read is at the element being written.
+        def write_fn(values_fn):
+            def write(x, idx, idx2):
+                values = values_fn(x, idx)
+                if op == "index_put_":
+                    x.index_put_((idx,), values)
+                elif op == "setitem":
+                    x[idx] = values
+                elif op == "accumulate":
+                    x.index_put_((idx,), values, accumulate=True)
+                else:
+                    x.index_add_(0, idx, values)
+
+            return write
+
+        x0 = torch.rand(16, 8, device=self.device)
+        for values_fn, realized in [
+            (lambda x, idx: x[1:] * 2, True),
+            (lambda x, idx: (x[idx][:, :1] * 2).expand(-1, x.shape[1]), True),
+            (lambda x, idx: x[idx] + x[1:], True),
+            (lambda x, idx: x[idx] * 2, False),
+            (lambda x, idx: x[idx] * x[idx] + 1, False),
+        ]:
+            check_randperm_write(self, write_fn(values_fn), [x0])
+            assertGeneratedKernelCountEqual(self, 2 if realized else 1)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_indices(self):
+        def same_pair(x, i, j):
+            x.index_put_((i, j), x[i, j] * 2)
+
+        def flipped_pair(x, i, j):
+            # reads elements that other (i, j) pairs write
+            x.index_put_((i, j), x[i.flip(0), j.flip(0)] * 2)
+
+        def same_grid(x, i, j):
+            x.index_put_((i[:, None], j), x[i[:, None], j] * 2)
+
+        def flipped_grid(x, i, j):
+            # reads the row that another i writes, at the same column
+            x.index_put_((i[:, None], j), x[i.flip(0)[:, None], j] * 2)
+
+        x0 = torch.rand(12, 12, device=self.device)
+        for write, kernels in [
+            (same_pair, 1),
+            (flipped_pair, 2),
+            (same_grid, 1),
+            (flipped_grid, 2),
+        ]:
+            check_randperm_write(self, write, [x0])
+            assertGeneratedKernelCountEqual(self, kernels)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_and_reduction(self):
+        # The reduction is a realized buffer whose layout is still flexible when
+        # the reads of self are checked. It must not force values to be realized.
+        def write(x, i, j):
+            x.index_put_((i,), x[i] * x.sum(1, keepdim=True)[i])
+
+        check_randperm_write(self, write, [torch.rand(16, 8, device=self.device)])
+        assertGeneratedKernelCountEqual(self, 2)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_shapes(self):
+        if is_dynamic_shape_enabled():
+            raise unittest.SkipTest("compiles with dynamic=True itself")
+
+        def shifted(x, idx, idx2):
+            x.index_put_((idx,), x[1:] * 2)
+
+        def broadcast(x, idx, idx2):
+            x.index_put_((idx,), x[idx][:, :1] * 2)
+
+        def same(x, idx, idx2):
+            x.index_put_((idx,), x[idx] * 2)
+
+        # one compiled function sees dims change between 1 and larger sizes
+        shapes = [(16, 8), (16, 1), (9, 1), (9, 5), (16, 8)]
+        bases = [torch.rand(shape, device=self.device) for shape in shapes]
+        for write in [shifted, broadcast, same]:
+            check_randperm_write(self, write, bases, dynamic=True)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_views(self):
+        def shifted(x, idx, idx2):
+            x.index_put_((idx,), x[1:] * 2)
+
+        def same(x, idx, idx2):
+            x.index_put_((idx,), x[idx] * 2)
+
+        base = torch.rand(20, 12, device=self.device)
+        for view in [
+            lambda t: t[2:18, 1:9],
+            lambda t: t.t(),
+            lambda t: t[1:, 2::3],
+            lambda t: t[1::2, 1:],
+        ]:
+            for write, kernels in [(shifted, 2), (same, 1)]:
+                check_randperm_write(self, write, [base], view=view)
+                assertGeneratedKernelCountEqual(self, kernels)
 
     @skipCPUIf(True, "requires Triton atomic_or on tl.int1")
     @skip_if_pallas
@@ -25736,6 +25869,32 @@ if RUN_GPU:
             result, code = run_and_get_code(torch.compile(fn), y, x)
             self.assertEqual(result, fn(y, x), atol=1e-4, rtol=1e-4)
             self.assertIn("reduction_hint=ReductionHint.OUTER", " ".join(code))
+
+        @unittest.skipIf(
+            not TEST_WITH_ROCM, "the split scan Triton version check is ROCm-only"
+        )
+        @parametrize(
+            "version,split", [("3.2.0", False), ("3.3.0", True), ("3.10.0", True)]
+        )
+        @config.patch(fx_graph_cache=False, compile_threads=1)
+        def test_split_scan_triton_version(self, version, split):
+            # On ROCm, split scan needs Triton >= 3.3. As strings, "3.10.0" < "3.3.0".
+            import triton
+
+            from torch._inductor.utils import get_code
+            from torch.utils._triton import get_triton_version
+
+            def fn(x):
+                return x.cumsum(1)
+
+            x = torch.randn(4, 1 << 18, device=GPU_TYPE)
+            get_triton_version.cache_clear()
+            self.addCleanup(get_triton_version.cache_clear)
+            # Only generate the code: no kernel is compiled or launched while
+            # the Triton version is patched.
+            with patch.object(triton, "__version__", version):
+                code = "\n".join(get_code(torch.compile(fn), x))
+            self.assertEqual("exclusive_scan_decoupled_lookback" in code, split)
 
         @unittest.skipIf(
             GPU_TYPE != "cuda" or torch.version.hip is not None,
