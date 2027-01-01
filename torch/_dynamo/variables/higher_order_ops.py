@@ -1168,6 +1168,87 @@ def get_hop_args(
     return args
 
 
+def _check_speculate_subgraph_args(
+    set_subgraph_inputs: SetSubgraphInputs, sub_kwargs: dict[str, VariableTracker]
+) -> None:
+    if set_subgraph_inputs not in get_args(SetSubgraphInputs):
+        raise AssertionError(
+            "Please use one of the supported set_subgraph_inputs options."
+        )
+
+    # See NOTE [Temporary argument `set_subgraph_inputs`]
+    if sub_kwargs and set_subgraph_inputs != "automatic":
+        unimplemented(
+            gb_type="invalid set_subgraph_inputs and sub_kwargs settings",
+            context=f"set_subgraph_inputs: {set_subgraph_inputs}, sub_kwargs: {sub_kwargs}",
+            explanation="`sub_kwargs` cannot be used when `set_subgraph_inputs` is not set to 'automatic'.",
+            hints=[
+                "Use `set_subgraph_inputs='automatic'` when passing `sub_kwargs`.",
+                *graph_break_hints.USER_ERROR,
+            ],
+        )
+
+
+def _install_subgraph_output(
+    tx: "InstructionTranslatorBase",
+    subtracer: "SubgraphTracer",
+    output_proxies: Any,
+    *,
+    supports_input_mutation: bool,
+    supports_aliasing: bool,
+    supports_input_input_aliasing: bool,
+    source_target: HigherOrderOperator | None,
+) -> tuple[torch.fx.Graph, dict[Proxy, Proxy]]:
+    """Add the output node to the subgraph, move its lifted inputs last and
+    check it for input mutation and aliasing."""
+    # The output proxies might not belong to this SubgraphTracer
+    # (if they are free variables that were never lifted)
+    # so lift them here.
+    output_proxies = pytree.tree_map(
+        subtracer.maybe_lift_tracked_freevar_to_input, output_proxies
+    )
+
+    tx.output.create_node(
+        "output",
+        "output",
+        (subtracer.create_arg((output_proxies,))),
+        {},
+    )
+    graph = tx.output.graph
+    graph.lint()
+    lifted_freevars = subtracer.lifted_freevars
+
+    if len(lifted_freevars) > 0:
+        move_lifted_freevars_phs_to_end(graph, lifted_freevars)
+
+    check_aliasing_and_input_mutation(
+        subtracer,
+        graph,
+        supports_input_mutation=supports_input_mutation,
+        supports_aliasing=supports_aliasing,
+        supports_input_input_aliasing=supports_input_input_aliasing,
+        source_target=source_target,
+    )
+    return graph, lifted_freevars
+
+
+def _log_speculate_subgraph_failure(
+    f: VariableTracker, description: str, ex: Unsupported
+) -> None:
+    f_name = f"{type(f).__name__}"
+    # functions and methods both reach this path
+    if isinstance(f, (UserFunctionVariable, UserMethodVariable)):
+        f_name = f.get_name()
+    msg = (
+        f"speculate_subgraph: while introspecting {description}, we were unable "
+        f"to trace function `{f_name}` into a single graph. This means "
+        f"that Dynamo was unable to prove safety for this API and will "
+        f"fall back to eager-mode PyTorch, which could lead to a slowdown."
+    )
+    log.info(msg)
+    log.info(ex)
+
+
 def _collect_graph_output_vts(
     tx: "InstructionTranslatorBase",
     subtracer: "SubgraphTracer",
@@ -1421,22 +1502,7 @@ def speculate_subgraph_with_auto_output_flattening(
     if sub_kwargs is None:
         sub_kwargs = {}
 
-    if set_subgraph_inputs not in get_args(SetSubgraphInputs):
-        raise AssertionError(
-            "Please use one of the supported set_subgraph_inputs options."
-        )
-
-    # See NOTE [Temporary argument `set_subgraph_inputs`]
-    if sub_kwargs and set_subgraph_inputs != "automatic":
-        unimplemented(
-            gb_type="invalid set_subgraph_inputs and sub_kwargs settings",
-            context=f"set_subgraph_inputs: {set_subgraph_inputs}, sub_kwargs: {sub_kwargs}",
-            explanation="`sub_kwargs` cannot be used when `set_subgraph_inputs` is not set to 'automatic'.",
-            hints=[
-                "Use `set_subgraph_inputs='automatic'` when passing `sub_kwargs`.",
-                *graph_break_hints.USER_ERROR,
-            ],
-        )
+    _check_speculate_subgraph_args(set_subgraph_inputs, sub_kwargs)
 
     try:
         with tx.output.subtracer(source_target, tracer, description) as subtracer:
@@ -1484,38 +1550,11 @@ def speculate_subgraph_with_auto_output_flattening(
 
             validate_subgraph_output_types(graph_output_vts)
 
-            # The output proxies might not belong to this SubgraphTracer
-            # (if they are free variables that were never lifted)
-            # so lift them here.
-            # output_proxies = output.as_proxy()
-            if isinstance(graph_output_vts, list):
-                output_proxies = [a.as_proxy() for a in graph_output_vts]  # type: ignore[attr-defined]
-                output_proxies = pytree.tree_map(
-                    subtracer.maybe_lift_tracked_freevar_to_input, output_proxies
-                )
-                output_proxies = tuple(output_proxies)
-            else:
-                output_proxies = output.as_proxy()
-                output_proxies = pytree.tree_map(
-                    subtracer.maybe_lift_tracked_freevar_to_input, output_proxies
-                )
-
-            tx.output.create_node(
-                "output",
-                "output",
-                (subtracer.create_arg((output_proxies,))),
-                {},
-            )
-            graph = tx.output.graph
-            graph.lint()
-            lifted_freevars = subtracer.lifted_freevars
-
-            if len(lifted_freevars) > 0:
-                move_lifted_freevars_phs_to_end(graph, lifted_freevars)
-
-            check_aliasing_and_input_mutation(
+            output_proxies = [a.as_proxy() for a in graph_output_vts]  # type: ignore[attr-defined]
+            graph, lifted_freevars = _install_subgraph_output(
+                tx,
                 subtracer,
-                graph,
+                tuple(output_proxies),
                 supports_input_mutation=supports_input_mutation,
                 supports_aliasing=supports_aliasing,
                 supports_input_input_aliasing=supports_input_input_aliasing,
@@ -1542,18 +1581,7 @@ def speculate_subgraph_with_auto_output_flattening(
                 tracing_info,
             )
     except Unsupported as ex:
-        f_name = f"{type(f).__name__}"
-        # functions and methods both reach this path
-        if isinstance(f, (UserFunctionVariable, UserMethodVariable)):
-            f_name = f.get_name()
-        msg = (
-            f"speculate_subgraph: while introspecting {description}, we were unable "
-            f"to trace function `{f_name}` into a single graph. This means "
-            f"that Dynamo was unable to prove safety for this API and will "
-            f"fall back to eager-mode PyTorch, which could lead to a slowdown."
-        )
-        log.info(msg)
-        log.info(ex)
+        _log_speculate_subgraph_failure(f, description, ex)
         raise ex
 
 
@@ -1641,22 +1669,7 @@ def speculate_subgraph(
     if sub_kwargs is None:
         sub_kwargs = {}
 
-    if set_subgraph_inputs not in get_args(SetSubgraphInputs):
-        raise AssertionError(
-            "Please use one of the supported set_subgraph_inputs options."
-        )
-
-    # See NOTE [Temporary argument `set_subgraph_inputs`]
-    if sub_kwargs and set_subgraph_inputs != "automatic":
-        unimplemented(
-            gb_type="invalid set_subgraph_inputs and sub_kwargs settings",
-            context=f"set_subgraph_inputs: {set_subgraph_inputs}, sub_kwargs: {sub_kwargs}",
-            explanation="`sub_kwargs` cannot be used when `set_subgraph_inputs` is not set to 'automatic'.",
-            hints=[
-                "Use `set_subgraph_inputs='automatic'` when passing `sub_kwargs`.",
-                *graph_break_hints.USER_ERROR,
-            ],
-        )
+    _check_speculate_subgraph_args(set_subgraph_inputs, sub_kwargs)
 
     try:
         # ensure guards on args get installed in parent subgraph
@@ -1701,30 +1714,10 @@ def speculate_subgraph(
                 lifted_freevars = subtracer.lifted_freevars
             else:
                 validate_subgraph_output_types(output)
-
-                # The output proxies might not belong to this SubgraphTracer
-                # (if they are free variables that were never lifted)
-                # so lift them here.
-                output_proxies = output.as_proxy()
-                output_proxies = pytree.tree_map(
-                    subtracer.maybe_lift_tracked_freevar_to_input, output_proxies
-                )
-
-                tx.output.create_node(
-                    "output",
-                    "output",
-                    (subtracer.create_arg((output_proxies,))),
-                    {},
-                )
-                graph = tx.output.graph
-                graph.lint()
-                lifted_freevars = subtracer.lifted_freevars
-
-                if len(lifted_freevars) > 0:
-                    move_lifted_freevars_phs_to_end(graph, lifted_freevars)
-                check_aliasing_and_input_mutation(
+                graph, lifted_freevars = _install_subgraph_output(
+                    tx,
                     subtracer,
-                    graph,
+                    output.as_proxy(),
                     supports_input_mutation=supports_input_mutation,
                     supports_aliasing=supports_aliasing,
                     supports_input_input_aliasing=supports_input_input_aliasing,
@@ -1750,18 +1743,7 @@ def speculate_subgraph(
             )
 
     except Unsupported as ex:
-        f_name = f"{type(f).__name__}"
-        # functions and methods both reach this path
-        if isinstance(f, (UserFunctionVariable, UserMethodVariable)):
-            f_name = f.get_name()
-        msg = (
-            f"speculate_subgraph: while introspecting {description}, we were unable "
-            f"to trace function `{f_name}` into a single graph. This means "
-            f"that Dynamo was unable to prove safety for this API and will "
-            f"fall back to eager-mode PyTorch, which could lead to a slowdown."
-        )
-        log.info(msg)
-        log.info(ex)
+        _log_speculate_subgraph_failure(f, description, ex)
         raise ex
 
 
