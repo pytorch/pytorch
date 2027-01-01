@@ -4482,11 +4482,16 @@ class TestHistogramDevice(TestCase):
         self.assertEqual(actual_nd, torch.diag(actual))
 
     def test_histogram_error_handling(self, device):
-        with self.assertRaisesRegex(RuntimeError, 'not implemented for'):
+        if self.device_type == "mps":
+            dtype_error = "histogram is only supported for float32"
+            inconsistent_dtype = torch.float16
+        else:
+            dtype_error = "not implemented for"
+            inconsistent_dtype = torch.float64
+
+        with self.assertRaisesRegex(RuntimeError, dtype_error):
             values = make_tensor((), dtype=torch.int32, device=device)
             torch.histogram(values, 1)
-
-        inconsistent_dtype = torch.float64
 
         with self.assertRaisesRegex(RuntimeError, 'input tensor and bins tensors should have the same dtype'):
             values = make_tensor((), dtype=torch.float32, device=device)
@@ -4607,7 +4612,8 @@ class TestHistogramKernels(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     @dtypes(torch.float32, torch.float64)
-    @parametrize("dimensions, weighted", [(1, False), (3, True)])
+    @parametrize("dimensions", [1, 3])
+    @parametrize("weighted", [False, True])
     def test_histogram_rounded_linear_bins(self, device, dtype, dimensions, weighted):
         eps = torch.finfo(dtype).eps
         # Repeated edges can make a local linear estimate miss the correct bin.
@@ -4615,20 +4621,24 @@ class TestHistogramKernels(TestCase):
         if dtype == torch.float64:
             ranges += [(-1e300, 1e300), (0., 1e-300), (1e100, 1e100 + 1e85),
                        (-1e-300, 1e-300), (-1e-308, 1e-308)]
-        count = 257
-        for limits in ranges:
+        if dimensions == 1:
+            op, numpy_op = torch.histogram, np.histogram
+            bin_counts = [17, 257]
+        else:
+            op, numpy_op = torch.histogramdd, np.histogramdd
+            # Keep the multidimensional output small for long runs of repeated edges.
+            bin_counts = [[17] * 3, [17, 3, 3], [257, 3, 3]]
+
+        for counts, limits in product(bin_counts, ranges):
+            count = counts if dimensions == 1 else counts[0]
             edges = torch.linspace(*limits, count + 1, device=device, dtype=dtype)
             below = torch.nextafter(edges, torch.full_like(edges, -float("inf")))
             above = torch.nextafter(edges, torch.full_like(edges, float("inf")))
             values = torch.cat([edges, below, above])
             values = values if dimensions == 1 else torch.stack([values.roll(dim) for dim in range(dimensions)], dim=1)
             weights = torch.arange(values.size(0), device=device, dtype=dtype).remainder(7).sub(3).div(8) if weighted else None
-            op = torch.histogram if dimensions == 1 else torch.histogramdd
-            # Keep the multidimensional output small even for long runs of repeated edges.
-            counts = count if dimensions == 1 else [count, 3, 3]
             actual, returned_edges = op(values, counts, range=limits * dimensions, weight=weights)
             numpy_edges = returned_edges.cpu().numpy() if dimensions == 1 else [edge.cpu().numpy() for edge in returned_edges]
-            numpy_op = np.histogram if dimensions == 1 else np.histogramdd
             expected, _ = numpy_op(values.cpu().numpy(), numpy_edges, weights=None if weights is None else weights.cpu().numpy())
             self.assertEqual(actual, torch.from_numpy(expected).to(device=device, dtype=dtype))
 
@@ -5002,7 +5012,7 @@ class TestHistogramKernels(TestCase):
         actual, _ = torch.histogram(input, 2, range=(-2., 2.), weight=values)
         self.assertEqual(actual, values)
 
-instantiate_device_type_tests(TestHistogramDevice, globals())
+instantiate_device_type_tests(TestHistogramDevice, globals(), allow_xpu=True, allow_mps=True)
 instantiate_device_type_tests(TestHistogramKernels, globals(), only_for="cuda")
 instantiate_device_type_tests(TestReductionsDevice, globals(), allow_xpu=True, allow_mps=True)
 instantiate_device_type_tests(TestReductionsCudaOnly, globals(), only_for="cuda")
