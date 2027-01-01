@@ -9734,7 +9734,6 @@ class TestNNDeviceType(NNTestCase):
             else:
                 self.assertTrue(out.is_contiguous())
 
-    @skipMPS
     @onlyAccelerator
     @skipIfRocm
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6318
@@ -9783,25 +9782,24 @@ class TestNNDeviceType(NNTestCase):
             and not antialias
             and not TEST_WITH_ROCM
         )
+        dtype = torch.float32 if deterministic and self.device_type == "mps" else torch.double
+        guard = DeterministicGuard(True) if deterministic else contextlib.nullcontext()
         # test float scale factor up & downsampling
         for scale_factor in [0.5, 1.5, 2]:
             in_t = torch.ones(
                 2, num_channels, 8, 8, device=device,
-                dtype=torch.double).contiguous(memory_format=memory_format).requires_grad_()
+                dtype=dtype).contiguous(memory_format=memory_format).requires_grad_()
             out_size = int(math.floor(in_t.shape[-1] * scale_factor))
-            with warnings.catch_warnings(record=True) as w:
+            with warnings.catch_warnings(record=True), guard:
                 out_t = F.interpolate(in_t, scale_factor=scale_factor, **kwargs)
             expected_out = torch.ones(
-                2, num_channels, out_size, out_size, device=device, dtype=torch.double
+                2, num_channels, out_size, out_size, device=device, dtype=dtype
             )
             self.assertEqual(expected_out, out_t)
             # Assert that memory format is carried through to the output
             self.assertTrue(out_t.is_contiguous(memory_format=memory_format))
             grad_out = torch.randn_like(out_t).contiguous(memory_format=memory_format)
-            if deterministic:
-                with DeterministicGuard(True):
-                    out_t.backward(grad_out)
-            else:
+            with guard:
                 out_t.backward(grad_out)
             self.assertTrue(in_t.grad.is_contiguous(memory_format=memory_format))
 
@@ -9809,7 +9807,8 @@ class TestNNDeviceType(NNTestCase):
                 input_ref = in_t.detach().cpu().requires_grad_()
                 output_ref = F.interpolate(input_ref, scale_factor=scale_factor, **kwargs)
                 output_ref.backward(grad_out.cpu())
-                self.assertEqual(in_t.grad.cpu(), input_ref.grad, atol=1e-10, rtol=1e-10)
+                tol = 1e-5 if dtype == torch.float32 else 1e-10
+                self.assertEqual(in_t.grad.cpu(), input_ref.grad, atol=tol, rtol=tol)
 
             input_device = "cpu" if deterministic else device
             input = torch.randn(
@@ -9839,7 +9838,7 @@ class TestNNDeviceType(NNTestCase):
                     check_fwd_over_rev=check_forward_ad, nondet_tol=nondet_tol
                 )
 
-            if deterministic and not TEST_WITH_ROCM:
+            if deterministic and not TEST_WITH_ROCM and dtype == torch.double:
                 input_cuda = torch.randn(
                     2, num_channels, 8, 8, device=device, dtype=torch.double
                 ).contiguous(memory_format=memory_format).requires_grad_()
