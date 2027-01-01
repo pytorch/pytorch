@@ -3746,12 +3746,13 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(actual, expected)
 
     @xfailIfNoFP8
-    @parametrize("rows", [1, 2, 3, 4])
+    @parametrize("rows", [1, 2, 3, 4, 130])
     @parametrize("out_dtype", [torch.float16, torch.bfloat16, torch.float32])
-    def test_scaled_mm_few_rows(self, device, rows, out_dtype):
-        k, n = 1040, 48
-        x = torch.randn(rows, k, device=device).to(e4m3_type)
-        y = torch.randn(n, k, device=device).to(e4m3_type).t()
+    def test_scaled_mm_k_contiguous(self, device, rows, out_dtype):
+        # Leaves partial tiles and a partial last K step; the padding makes the leading stride differ from K
+        k, n, pad = 1040, 48, 32
+        x = torch.randn(rows, k + pad, device=device).to(e4m3_type)[:, :k]
+        y = torch.randn(n, k + pad, device=device).to(e4m3_type)[:, :k].t()
         x_scale = torch.tensor(2.0, device=device)
         y_scale = torch.tensor(4.0, device=device)
         bias = None if out_dtype == torch.float32 else torch.randn(n, device=device, dtype=out_dtype)
@@ -3759,19 +3760,22 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         out_emulated = mm_float8_emulated(x, x_scale, y, y_scale, out_dtype, bias)
         accum_tol = k * torch.finfo(torch.float32).eps
         atol, rtol = accum_tol, max(accum_tol, torch.finfo(out_dtype).eps)
-        if "cuda" in device and not torch.version.hip:
-            # Allow for cuBLAS FP8 accumulation error near cancellation.
+        if "cuda" in device:
+            # Allow for cuBLAS and hipBLASLt FP8 accumulation error near cancellation.
             atol = 3e-3
         self.assertEqual(out, out_emulated, atol=atol, rtol=rtol)
 
     @xfailIfNoFP8
-    def test_scaled_mm_few_rows_fp8_values(self, device):
+    @parametrize("rows", [4, 8])
+    @parametrize("k", [16, 80])
+    def test_scaled_mm_k_contiguous_fp8_values(self, device, rows, k):
         values = torch.arange(256, dtype=torch.uint8).view(e4m3_type)
-        x = torch.tensor([-1, 1, 2**-9, float("nan")], dtype=e4m3_type).view(4, 1).repeat(1, 16)
-        y = values[:, None].repeat(1, 16).t()
+        x_values = torch.tensor([-1, 1, 2**-9, float("nan"), 0.5, 2, -2**-9, 448], dtype=e4m3_type)
+        x = x_values[:rows].view(rows, 1).repeat(1, k)
+        y = values[:, None].repeat(1, k).t()
         scale = torch.ones((), device=device)
         out = scaled_mm_wrap(x.to(device), y.to(device), scale, scale, out_dtype=torch.float32)
-        expected = x[:, :1].float() * values.float() * 16
+        expected = x[:, :1].float() * values.float() * k
         self.assertEqual(out.cpu(), expected, atol=0, rtol=0, equal_nan=True)
 
 

@@ -172,7 +172,12 @@ class CapturedTraceback:
     def cleanup(self) -> None:
         self.tb = None
 
-    def summary(self):
+    def summary(self, *, lookup_lines=True):
+        """Return a StackSummary, looking up source lines eagerly by default.
+
+        With lookup_lines=False, each frame reads its source line on first
+        access to frame.line, including when the frame is formatted.
+        """
         import torch._C._profiler
 
         if self.tb is None:
@@ -180,7 +185,9 @@ class CapturedTraceback:
             return traceback.StackSummary()
 
         return _extract_symbolized_tb(
-            torch._C._profiler.symbolize_tracebacks([self.tb])[0], self.skip
+            torch._C._profiler.symbolize_tracebacks([self.tb])[0],
+            self.skip,
+            lookup_lines=lookup_lines,
         )
 
     def __getstate__(self):
@@ -260,16 +267,18 @@ class CapturedTraceback:
         return rs
 
 
-def _extract_symbolized_tb(tb, skip):
+def _extract_symbolized_tb(tb, skip, *, lookup_lines=True):
     """
     Given a symbolized traceback from symbolize_tracebacks, return a StackSummary object of
     pre-processed stack trace entries.
     """
     stack = traceback.StackSummary()
     for f in reversed(tb[skip:]):
-        stack.append(_frame_summary(f))
+        stack.append(_frame_summary(f, lookup_line=lookup_lines))
     return stack
 
 
-def _frame_summary(frame):
-    return traceback.FrameSummary(frame["filename"], frame["line"], frame["name"])
+def _frame_summary(frame, *, lookup_line=True):
+    return traceback.FrameSummary(
+        frame["filename"], frame["line"], frame["name"], lookup_line=lookup_line
+    )
