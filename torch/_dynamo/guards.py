@@ -838,6 +838,77 @@ _CHAINED_SOURCE_ACCESSORS: dict[type[Source], Callable[..., GuardManager]] = {
 }
 
 
+# EQUALS_MATCH accepts these mutable types and compares a deep copy of them.
+_EQUALS_MATCH_MUTABLE_TYPES = (list, set, bytearray)
+
+
+def _check_equals_match_type(val: object) -> None:
+    if np:
+        np_types: tuple[type[Any], ...] = (
+            np.int8,
+            np.int16,
+            np.int32,
+            np.int64,
+            np.uint8,
+            np.uint16,
+            np.uint32,
+            np.uint64,
+            np.float16,
+            np.float32,
+            np.float64,
+        )
+    else:
+        np_types = ()
+
+    ok_types = tuple(
+        common_constant_types
+        | {
+            type,
+            tuple,
+            frozenset,
+            slice,
+            range,
+            dict_keys,
+            torch.Size,
+            torch.Stream,
+            torch.cuda.streams.Stream,
+            *np_types,
+            *_EQUALS_MATCH_MUTABLE_TYPES,
+        }
+    )
+
+    if torch.distributed.is_available():
+        from torch.distributed.device_mesh import _MeshLayout, DeviceMesh
+        from torch.distributed.tensor.placement_types import (
+            _StridedShard,
+            Partial,
+            Replicate,
+            Shard,
+        )
+
+        ok_types = ok_types + (
+            Shard,
+            Replicate,
+            Partial,
+            DeviceMesh,
+            _StridedShard,
+            _MeshLayout,
+        )
+
+    from torch.export.dynamic_shapes import _IntWrapper
+
+    ok_types = ok_types + (_IntWrapper,)
+
+    import torch.utils._pytree as pytree
+
+    if not (
+        isinstance(val, ok_types)
+        or pytree.is_constant_class(type(val))
+        or is_opaque_constant_type(type(val))
+    ):
+        raise AssertionError(f"Unexpected type {type(val)}")
+
+
 class GuardBuilder(GuardBuilderBase):
     def __init__(
         self,
@@ -2252,72 +2323,7 @@ class GuardBuilder(GuardBuilderBase):
         # carried verbatim by the serializer.
         if self.save_guards and type(val) is tuple:
             self.value_guarded_containers[id(val)] = val
-        if np:
-            np_types: tuple[type[Any], ...] = (
-                np.int8,
-                np.int16,
-                np.int32,
-                np.int64,
-                np.uint8,
-                np.uint16,
-                np.uint32,
-                np.uint64,
-                np.float16,
-                np.float32,
-                np.float64,
-            )
-        else:
-            np_types = ()
-
-        ok_mutable_types = (list, set, bytearray)
-
-        ok_types = tuple(
-            common_constant_types
-            | {
-                type,
-                tuple,
-                frozenset,
-                slice,
-                range,
-                dict_keys,
-                torch.Size,
-                torch.Stream,
-                torch.cuda.streams.Stream,
-                *np_types,
-                *ok_mutable_types,
-            }
-        )
-
-        if torch.distributed.is_available():
-            from torch.distributed.device_mesh import _MeshLayout, DeviceMesh
-            from torch.distributed.tensor.placement_types import (
-                _StridedShard,
-                Partial,
-                Replicate,
-                Shard,
-            )
-
-            ok_types = ok_types + (
-                Shard,
-                Replicate,
-                Partial,
-                DeviceMesh,
-                _StridedShard,
-                _MeshLayout,
-            )
-
-        from torch.export.dynamic_shapes import _IntWrapper
-
-        ok_types = ok_types + (_IntWrapper,)
-
-        import torch.utils._pytree as pytree
-
-        if not (
-            isinstance(val, ok_types)
-            or pytree.is_constant_class(type(val))
-            or is_opaque_constant_type(type(val))
-        ):
-            raise AssertionError(f"Unexpected type {type(val)}")
+        _check_equals_match_type(val)
 
         # Special case for nan because float("nan") == float("nan") evaluates to False
         if istype(val, float) and math.isnan(val):
@@ -2346,7 +2352,7 @@ class GuardBuilder(GuardBuilderBase):
 
         # Construct a debug string to put into the c++ equals match guard.
         code = [f"{ref} == {val!r}"]
-        if istype(val, ok_mutable_types):
+        if istype(val, _EQUALS_MATCH_MUTABLE_TYPES):
             # C++ guards perform a pointer equality check to speedup guards, but the assumption is that the object
             # is immutable. For a few corner cases like sets and lists, we make a deepcopy to purposefully fail the
             # pointer equality check.
