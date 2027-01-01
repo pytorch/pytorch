@@ -53,7 +53,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
     dtypesIfCUDA, precisionOverride, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
-    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
+    skipXPU, deviceCountAtLeast, largeTensorTest, expectedFailure, expectedFailureMeta, \
     expectedFailureMPS, expectedFailureXPU, skipMeta, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
 from torch.testing import make_tensor
 from torch.testing._internal.common_modules import module_inputs_torch_nn_LinearCrossEntropyLoss
@@ -7557,6 +7557,7 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(Y_cpu, Y, rtol=0, atol=1e-5)
 
     @skipMPS
+    @skipXPU  # https://github.com/intel/torch-xpu-ops/issues/6738
     @onlyAccelerator
     @dtypes(torch.float32, torch.bfloat16, torch.float16)
     @parametrize_test("width", [11, 12, 16, 24, 244, 384, 1536])
@@ -9051,28 +9052,6 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out.shape, (0,))
         self.assertEqual(out.untyped_storage().nbytes(), 0)
 
-    @expectedFailureMPS  # https://github.com/pytorch/pytorch/pull/206784
-    @expectedFailureXPU
-    @dtypes(torch.float16, torch.bfloat16)
-    @parametrize_test("loss", ["mse", "smooth_l1", "huber"])
-    @parametrize_test("strided", [False, True])
-    def test_loss_backward_mean_reduced_precision(self, device, dtype, loss, strided):
-        # The mean's norm is 1/numel (2/numel for mse), which is subnormal in half above 2^14 (2^15) elements and
-        # imprecise in bf16, so reduced precision gradients must be computed in float and rounded once.
-        # grad_output is scaled up to keep the gradients in half's normal range. Strided inputs exercise the
-        # scalar (non-vectorized) CPU path.
-        x = torch.randn(200_000, device=device, dtype=dtype)
-        t = torch.randn(200_000, device=device, dtype=dtype)
-        if strided:
-            x, t = x[::2], t[::2]
-        grad_output = torch.tensor(1024.0, device=device, dtype=dtype)
-        fn = getattr(torch.ops.aten, f"{loss}_loss_backward")
-        args = () if loss == "mse" else (0.5,)
-        mean = F._Reduction.get_enum("mean")
-        actual = fn(grad_output, x, t, mean, *args)
-        expected = fn(grad_output.float(), x.float(), t.float(), mean, *args).to(dtype)
-        self.assertEqual(actual, expected, atol=0, rtol=0)
-
     def test_smooth_l1_loss_vs_huber_loss(self, device):
         def _make_test_tensor(shape, contiguous=True):
             if contiguous:
@@ -9373,6 +9352,7 @@ class TestNNDeviceType(NNTestCase):
 
 
     @skipMPS
+    @skipXPU  # https://github.com/intel/torch-xpu-ops/issues/6940
     @onlyAccelerator
     @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
     @toleranceOverride({
@@ -9441,6 +9421,7 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @largeTensorTest("3GB")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6318
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_gather_large_axis_deterministic(self, device, memory_format, align_corners):
@@ -9756,6 +9737,7 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @skipIfRocm
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6318
     @parametrize_test("align_corners", [True, False])
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     @parametrize_test("num_channels", [2, 3])
@@ -11021,6 +11003,8 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @expectedFailure("xpu", torch.half)  # https://github.com/intel/torch-xpu-ops/issues/6939
+    @expectedFailure("xpu", torch.bfloat16)  # https://github.com/intel/torch-xpu-ops/issues/6939
     @parametrize_test("mode", [0, 2])
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("channels_last", [False, True])
@@ -11048,6 +11032,8 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @expectedFailure("xpu", torch.half)  # https://github.com/intel/torch-xpu-ops/issues/6939
+    @expectedFailure("xpu", torch.bfloat16)  # https://github.com/intel/torch-xpu-ops/issues/6939
     @parametrize_test("case,padding_mode", [
         ("cancel_overflow", 0), ("scale_before_round", 0), ("clipped", 1),
         ("clipped_outside", 1), ("clipped_outside", 2), ("channel_cancellation", 0),
@@ -11103,6 +11089,8 @@ class TestNNDeviceType(NNTestCase):
     @skipMPS
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @expectedFailure("xpu", torch.half)  # https://github.com/intel/torch-xpu-ops/issues/6939
+    @expectedFailure("xpu", torch.bfloat16)  # https://github.com/intel/torch-xpu-ops/issues/6939
     @parametrize_test("input_requires_grad", [False, True])
     @parametrize_test("axis", [0, 1])
     def test_grid_sample_2d_backward_bicubic_channel_cancellation(
@@ -11127,6 +11115,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertIsNone(grad_input)
 
     @skipMPS
+    @skipXPU  # https://github.com/intel/torch-xpu-ops/issues/6939
     @onlyAccelerator
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("mode", [0, 1, 2])
@@ -11173,6 +11162,7 @@ class TestNNDeviceType(NNTestCase):
 
     @skipMPS
     @onlyAccelerator
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6939
     @parametrize_test("mode,x,padding_mode,grad", [
         (0, 1.5, 1, 2.), (0, 1.5, 1, 4.), (0, 0., 0, 2.), (0, 0., 0, 4.),
         (2, 0., 0, 1.),

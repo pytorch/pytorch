@@ -53,23 +53,25 @@ class TestUploadStats(unittest.TestCase):
         get_s3_resource.cache_clear()
         global_metrics.clear()
 
-        mock.patch.dict(
-            "os.environ",
-            {
-                "CI": "true",
-                "BUILD_ENVIRONMENT": BUILD_ENV,
-                "TEST_CONFIG": TEST_CONFIG,
-                "GITHUB_REPOSITORY": REPO,
-                "GITHUB_WORKFLOW": WORKFLOW,
-                "GITHUB_JOB": JOB,
-                "GITHUB_RUN_ID": str(RUN_ID),
-                "GITHUB_RUN_NUMBER": str(RUN_NUMBER),
-                "GITHUB_RUN_ATTEMPT": str(RUN_ATTEMPT),
-                "JOB_ID": str(JOB_ID),
-                "JOB_NAME": str(JOB_NAME),
-            },
-            clear=True,  # Don't read any preset env vars
-        ).start()
+        self.enterContext(
+            mock.patch.dict(
+                "os.environ",
+                {
+                    "CI": "true",
+                    "BUILD_ENVIRONMENT": BUILD_ENV,
+                    "TEST_CONFIG": TEST_CONFIG,
+                    "GITHUB_REPOSITORY": REPO,
+                    "GITHUB_WORKFLOW": WORKFLOW,
+                    "GITHUB_JOB": JOB,
+                    "GITHUB_RUN_ID": str(RUN_ID),
+                    "GITHUB_RUN_NUMBER": str(RUN_NUMBER),
+                    "GITHUB_RUN_ATTEMPT": str(RUN_ATTEMPT),
+                    "JOB_ID": str(JOB_ID),
+                    "JOB_NAME": str(JOB_NAME),
+                },
+                clear=True,  # Don't read any preset env vars
+            )
+        )
 
     def test_emits_default_and_given_metrics(self, mock_resource: Any) -> None:
         metric = {
@@ -175,12 +177,14 @@ class TestUploadStats(unittest.TestCase):
             "pr_number": PR_NUMBER,
         }
 
-        mock.patch.dict(
-            "os.environ",
-            {
-                "PR_NUMBER": str(PR_NUMBER),
-            },
-        ).start()
+        self.enterContext(
+            mock.patch.dict(
+                "os.environ",
+                {
+                    "PR_NUMBER": str(PR_NUMBER),
+                },
+            )
+        )
 
         mock_resource.return_value.Object.return_value.put = self.mock_put_item
 
@@ -200,12 +204,14 @@ class TestUploadStats(unittest.TestCase):
 
         # Github Actions defaults some env vars to an empty string
         default_val = ""
-        mock.patch.dict(
-            "os.environ",
-            {
-                "PR_NUMBER": default_val,
-            },
-        ).start()
+        self.enterContext(
+            mock.patch.dict(
+                "os.environ",
+                {
+                    "PR_NUMBER": default_val,
+                },
+            )
+        )
 
         mock_resource.return_value.Object.return_value.put = self.mock_put_item
 
@@ -226,14 +232,16 @@ class TestUploadStats(unittest.TestCase):
     ) -> None:
         metric = {"some_number": 123}
 
-        mock.patch.dict(
-            "os.environ",
-            {
-                "CI": "true",
-                "BUILD_ENVIRONMENT": BUILD_ENV,
-            },
-            clear=True,
-        ).start()
+        self.enterContext(
+            mock.patch.dict(
+                "os.environ",
+                {
+                    "CI": "true",
+                    "BUILD_ENVIRONMENT": BUILD_ENV,
+                },
+                clear=True,
+            )
+        )
 
         mock_resource.return_value.Object.return_value.put = self.mock_put_item
 
@@ -246,12 +254,14 @@ class TestUploadStats(unittest.TestCase):
     ) -> None:
         metric = {"some_number": 123}
 
-        mock.patch.dict(
-            "os.environ",
-            {
-                "GITHUB_JOB": "",
-            },
-        ).start()
+        self.enterContext(
+            mock.patch.dict(
+                "os.environ",
+                {
+                    "GITHUB_JOB": "",
+                },
+            )
+        )
 
         mock_resource.return_value.Object.return_value.put = self.mock_put_item
 

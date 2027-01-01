@@ -319,7 +319,21 @@ class Vectorized<float> {
     // erf(x) = sign(x) * (1 - r * t * exp(- x * x))
     auto tmp6 = _mm512_mul_ps(tmp5, t);
     auto tmp7 = _mm512_fmadd_ps(tmp6, r, one_vec);
-    return _mm512_xor_ps(sign_mask, tmp7);
+    auto erf_vec = _mm512_xor_ps(sign_mask, tmp7);
+    // 1 - r * t * exp(-x * x) cancels to 0 for small |x|; use the Taylor
+    // series x * (c0 + c1 * x^2 + c2 * x^4) there instead, with
+    // c0 = 2 / sqrt(pi) split into c0_hi + c0_lo to stay within 1 ulp.
+    const auto small_threshold = _mm512_set1_ps(0.1f);
+    const auto c0_hi = _mm512_set1_ps(1.12837923f);
+    const auto c0_lo = _mm512_set1_ps(-5.86353828e-08f);
+    const auto c1 = _mm512_set1_ps(-0.376126379f);
+    const auto c2 = _mm512_set1_ps(0.112837918f);
+    auto poly = _mm512_fmadd_ps(_mm512_fmadd_ps(pow_2, c2, c1), pow_2, c0_lo);
+    auto small_abs =
+        _mm512_fmadd_ps(abs_vec, c0_hi, _mm512_mul_ps(abs_vec, poly));
+    auto small_vec = _mm512_xor_ps(sign_mask, small_abs);
+    auto is_small = _mm512_cmp_ps_mask(abs_vec, small_threshold, _CMP_LT_OQ);
+    return _mm512_mask_blend_ps(is_small, erf_vec, small_vec);
   }
 #endif
 #ifdef AT_VEC_CUSTOM_MATH
