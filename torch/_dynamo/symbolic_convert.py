@@ -1614,71 +1614,84 @@ class InstructionTranslatorBase(
         except (ReturnValueOp, YieldValueOp):
             return False
         except (Unsupported, UserError, StepUnsupported) as e:
-            # More restrictive condition than should_compile_partial_graph:
-            # if this condition is true, then we SHOULD NOT attempt to find
-            # a previous checkpoint to resume from and try to resume - we should
-            # immediately error out.
-            # The condition is more restrictive because, it may be possible to resume significantly earlier
-            # in the code (the most recent speculation point). This happens, for example, in the case
-            # of a graph break in a try block.
-            if (
-                self.one_graph
-                or self.error_on_graph_break
-                or self.is_tracing_resume_prologue
-                or getattr(e, "skip_frame", False)
-            ):
-                if isinstance(e, StepUnsupported):
-                    unimplemented(
-                        gb_type="cannot resume from torch._dynamo.step_unsupported()",
-                        context="",
-                        explanation="traced torch._dynamo.step_unsupported(), but Dynamo is instructed "
-                        "to error on graph break. This graph break is used for debugging only.",
-                        hints=[
-                            "Remove the torch._dynamo.step_unsupported() call.",
-                            "Make sure fullgraph=False and error_on_graph_break=False.",
-                            *graph_break_hints.DYNAMO_BUG,
-                        ],
-                    )
+            speculation = self._speculation_to_restart_from(e)
+            if speculation is None:
                 raise
-            if self.current_speculation is None:
-                log.debug("empty checkpoint - cannot resume from graph break")
-                if isinstance(e, StepUnsupported):
-                    unimplemented(
-                        gb_type="torch._dynamo.step_unsupported() with empty checkpoint",
-                        context="",
-                        explanation="traced torch._dynamo.step_unsupported(), but there is no checkpoint "
-                        "to step_graph_break from. This graph break is used for debugging only.",
-                        hints=[
-                            "Remove the torch._dynamo.step_unsupported() call.",
-                            "Include at least one checkpoint: (1) include at least 2 ops and (2) make sure there is some "
-                            "line of code that is not in a try/with block, and has an empty Python stack.",
-                            *graph_break_hints.DYNAMO_BUG,
-                        ],
-                        skip_frame=True,
-                    )
-                e.skip_frame = True
-                raise
-            # Nested fallback would retain a caller resume on each loop iteration.
-            if self.parent is not None and self.parent.maybe_has_backedge():
-                self.raise_loop_graph_break(self.f_code, e)
-            if self.output.should_reject_reconstruction_checkpoint(
-                self, self.current_speculation, e
-            ):
-                raise
-            reason = (
-                "Encountered graph break that we cannot resume from. "
-                "Compiling up to the previous resumable state, "
-                "then skipping the rest of the function. "
-                f"Graph break encountered:\n\n{str(e)}"
-            )
-            self.log_graph_break(
-                self.code_options,
-                reason=reason,
-                exc=e,
-            )
 
-        self.current_speculation.fail_and_restart_analysis(self)
+        speculation.fail_and_restart_analysis(self)
         return False
+
+    def _speculation_to_restart_from(
+        self, e: Unsupported | UserError | StepUnsupported
+    ) -> SpeculationEntry | None:
+        """
+        Called when the current instruction raised the graph break `e`. Return None
+        if `e` must propagate; otherwise log the graph break and return the checkpoint
+        that step() restarts from.
+        """
+        # More restrictive condition than should_compile_partial_graph:
+        # if this condition is true, then we SHOULD NOT attempt to find
+        # a previous checkpoint to resume from and try to resume - we should
+        # immediately error out.
+        # The condition is more restrictive because, it may be possible to resume significantly earlier
+        # in the code (the most recent speculation point). This happens, for example, in the case
+        # of a graph break in a try block.
+        if (
+            self.one_graph
+            or self.error_on_graph_break
+            or self.is_tracing_resume_prologue
+            or getattr(e, "skip_frame", False)
+        ):
+            if isinstance(e, StepUnsupported):
+                unimplemented(
+                    gb_type="cannot resume from torch._dynamo.step_unsupported()",
+                    context="",
+                    explanation="traced torch._dynamo.step_unsupported(), but Dynamo is instructed "
+                    "to error on graph break. This graph break is used for debugging only.",
+                    hints=[
+                        "Remove the torch._dynamo.step_unsupported() call.",
+                        "Make sure fullgraph=False and error_on_graph_break=False.",
+                        *graph_break_hints.DYNAMO_BUG,
+                    ],
+                )
+            return None
+        if self.current_speculation is None:
+            log.debug("empty checkpoint - cannot resume from graph break")
+            if isinstance(e, StepUnsupported):
+                unimplemented(
+                    gb_type="torch._dynamo.step_unsupported() with empty checkpoint",
+                    context="",
+                    explanation="traced torch._dynamo.step_unsupported(), but there is no checkpoint "
+                    "to step_graph_break from. This graph break is used for debugging only.",
+                    hints=[
+                        "Remove the torch._dynamo.step_unsupported() call.",
+                        "Include at least one checkpoint: (1) include at least 2 ops and (2) make sure there is some "
+                        "line of code that is not in a try/with block, and has an empty Python stack.",
+                        *graph_break_hints.DYNAMO_BUG,
+                    ],
+                    skip_frame=True,
+                )
+            e.skip_frame = True
+            return None
+        # Nested fallback would retain a caller resume on each loop iteration.
+        if self.parent is not None and self.parent.maybe_has_backedge():
+            self.raise_loop_graph_break(self.f_code, e)
+        if self.output.should_reject_reconstruction_checkpoint(
+            self, self.current_speculation, e
+        ):
+            return None
+        reason = (
+            "Encountered graph break that we cannot resume from. "
+            "Compiling up to the previous resumable state, "
+            "then skipping the rest of the function. "
+            f"Graph break encountered:\n\n{str(e)}"
+        )
+        self.log_graph_break(
+            self.code_options,
+            reason=reason,
+            exc=e,
+        )
+        return self.current_speculation
 
     def update_block_stack(self, inst: Instruction) -> None:
         # 3.11+ no longer uses a block stack, but we still keep track of one
