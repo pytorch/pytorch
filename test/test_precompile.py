@@ -7837,9 +7837,19 @@ class TestTritonRuntimeCacheTransport(TestCase):
 
     @parametrize("consumer_exists", (False, True))
     def test_roundtrip_hydrates_a_fresh_cache(self, consumer_exists):
+        self._check_roundtrip(consumer_exists=consumer_exists, group_format="native")
+
+    @parametrize("group_format", ("filenames", "legacy"))
+    def test_roundtrip_preserves_group_format(self, group_format):
+        self._check_roundtrip(consumer_exists=False, group_format=group_format)
+
+    def _check_roundtrip(self, *, consumer_exists, group_format):
         from triton.runtime.cache import get_cache_manager
 
-        from torch.compiler._triton_runtime_cache import import_runtime_cache
+        from torch.compiler._triton_runtime_cache import (
+            export_runtime_cache,
+            import_runtime_cache,
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             producer = pathlib.Path(tmp, "producer")
@@ -7854,9 +7864,27 @@ class TestTritonRuntimeCacheTransport(TestCase):
                 mode = stat.S_IMODE(probe.stat().st_mode)
             # Triton writes group paths with the directory as spelled.
             spelled = f"{tmp}//producer"
-            bundle, key, native = self._bundle(spelled)
+            members = ["kernel.json", "kernel.cubin"]  # Intentionally unsorted.
+            group = "__grp__kernel.json"
             with _triton_cache_namespace(spelled):
+                key, native = _write_triton_runtime_entries()
+                manifest = producer / key / group
+                entry = producer / ".." / producer.name / key
+                paths = {name: str(entry / name) for name in members}
+                if group_format != "native":
+                    children = members if group_format == "filenames" else paths
+                    manifest.write_text(json.dumps({"child_paths": children}))
+                original = manifest.read_bytes()
+                bundle = export_runtime_cache(context=self.CONTEXT)
                 import_runtime_cache(bundle, context=self.CONTEXT)
+            if group_format == "legacy":
+
+                def omit_format(header):
+                    next(r for r in header["records"] if r["kind"] == "kernel").pop(
+                        "group_format"
+                    )
+
+                bundle = _replace_bundle_header(bundle, omit_format)
             inode = consumer.stat().st_ino if consumer_exists else None
             with _triton_cache_namespace(consumer):
                 import_runtime_cache(bundle, context=self.CONTEXT)
@@ -7869,13 +7897,27 @@ class TestTritonRuntimeCacheTransport(TestCase):
                         (consumer / key / name).read_bytes(),
                         (producer / key / name).read_bytes(),
                     )
-                self.assertEqual(
-                    get_cache_manager("ab" * 32).get_group("kernel.json"),
-                    {
-                        name: str(consumer / key / name)
-                        for name in ("kernel.json", "kernel.cubin")
-                    },
-                )
+                restored = consumer / key / group
+                if isinstance(json.loads(original)["child_paths"], list):
+                    self.assertEqual(restored.read_bytes(), original)
+                else:
+                    self.assertEqual(
+                        json.loads(restored.read_text())["child_paths"],
+                        {name: str(consumer / key / name) for name in members},
+                    )
+                # Only ask Triton to read the format it wrote itself.
+                if group_format == "native":
+                    files = get_cache_manager("ab" * 32).get_group("kernel.json")
+                    self.assertEqual(set(files), set(members))
+                    for name, path in files.items():
+                        self.assertTrue(os.path.samefile(path, consumer / key / name))
+                else:
+                    changed = members[::-1] if group_format == "filenames" else paths
+                    restored.write_text(json.dumps({"child_paths": changed}))
+                    with self.assertRaisesRegex(
+                        RuntimeError, "Incomplete or incompatible"
+                    ):
+                        import_runtime_cache(bundle, context=self.CONTEXT)
 
     def test_export_leaves_out_excluded_keys(self):
         from triton.runtime.cache import get_cache_manager
@@ -7923,6 +7965,8 @@ class TestTritonRuntimeCacheTransport(TestCase):
             "duplicate_record",
             "member_path",
             "group_member",
+            "group_format",
+            "group_members_mapping",
             "native_suffix",
             "no_binary",
             "incomplete_group",
@@ -7941,6 +7985,8 @@ class TestTritonRuntimeCacheTransport(TestCase):
             "duplicate_record": "Duplicate Triton runtime-cache record",
             "member_path": "Invalid Triton runtime-cache member name",
             "group_member": "Invalid Triton runtime-cache member name",
+            "group_format": "Invalid Triton runtime-cache group format",
+            "group_members_mapping": "Incomplete Triton runtime-cache kernel group",
             "native_suffix": "Invalid Triton runtime-cache native member",
             "no_binary": "has no binary",
             "incomplete_group": "Incomplete or unreferenced",
@@ -7974,6 +8020,11 @@ class TestTritonRuntimeCacheTransport(TestCase):
                 "member_path": lambda h: h["files"][0].update(name="../escape"),
                 "group_member": lambda h: rename(
                     h, "kernel.autotune.json", "__grp__kernel.autotune.json"
+                ),
+                "group_format": lambda h: kernel(h).update(group_format="unknown"),
+                "group_members_mapping": lambda h: kernel(h).update(
+                    group_format="filenames",
+                    members=dict.fromkeys(kernel(h)["members"]),
                 ),
                 "native_suffix": lambda h: rename(h, native, "launcher.txt"),
                 "no_binary": lambda h: kernel(h)["members"].remove("kernel.cubin"),
@@ -8247,6 +8298,9 @@ class TestTritonRuntimeCacheTransport(TestCase):
             "foreign_group",
             "group_outside_entry",
             "group_without_binary",
+            "group_missing_metadata",
+            "group_duplicate_member",
+            "group_invalid_member",
             "unrecognized_file",
             "foreign_native",
             "invalid_key",
@@ -8280,13 +8334,27 @@ class TestTritonRuntimeCacheTransport(TestCase):
                 group.write_text("[]")
                 error = "Incomplete Triton runtime-cache group"
             elif damage == "group_outside_entry":
-                children["kernel.cubin"] = str(pathlib.Path(tmp, "kernel.cubin"))
-                group.write_text(json.dumps({"child_paths": children}))
+                paths = {name: str(entry / name) for name in children}
+                paths["kernel.cubin"] = str(pathlib.Path(tmp, "kernel.cubin"))
+                group.write_text(json.dumps({"child_paths": paths}))
                 error = "points outside its entry"
             elif damage == "group_without_binary":
-                del children["kernel.cubin"]
+                if isinstance(children, list):
+                    children.remove("kernel.cubin")
+                else:
+                    del children["kernel.cubin"]
                 group.write_text(json.dumps({"child_paths": children}))
                 error = "no compiled binary"
+            elif damage == "group_missing_metadata":
+                group.write_text(json.dumps({"child_paths": ["kernel.cubin"]}))
+                error = "Incomplete Triton runtime-cache group"
+            elif damage == "group_duplicate_member":
+                members = list(children)
+                group.write_text(json.dumps({"child_paths": [*members, members[0]]}))
+                error = "Incomplete Triton runtime-cache group"
+            elif damage == "group_invalid_member":
+                group.write_text(json.dumps({"child_paths": [[], *children]}))
+                error = "Invalid Triton runtime-cache member name"
             elif damage == "unrecognized_file":
                 (entry / "kernel.new_format").write_bytes(b"")
                 error = "Unrecognized Triton runtime-cache files"

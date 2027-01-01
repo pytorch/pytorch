@@ -203,29 +203,40 @@ def export_runtime_cache(*, context: Any = None, exclude: Iterable[str] = ()) ->
                 group = _member_name(name.removeprefix("__grp__"))
                 entry = _read_json(path, path.read_bytes())
                 children = entry.get("child_paths") if isinstance(entry, dict) else None
-                if not isinstance(children, dict) or group not in children:
+                if not isinstance(children, (dict, list)) or group not in children:
                     raise RuntimeError(f"Incomplete Triton runtime-cache group: {path}")
-                members = list(children)
+                members = [_member_name(member) for member in children]
+                if len(members) != len(set(members)):
+                    raise RuntimeError(f"Incomplete Triton runtime-cache group: {path}")
                 if not any(member.endswith(_BINARY_SUFFIXES) for member in members):
                     raise RuntimeError(
                         f"Triton runtime-cache group has no compiled binary: {path}"
                     )
-                for member, original in children.items():
-                    member = _member_name(member)
-                    # Triton records paths under knobs.cache.dir, which may
-                    # spell the same directory differently.
-                    if not isinstance(original, str) or not _same_path(
-                        original, directory / member
-                    ):
-                        raise RuntimeError(
-                            f"Triton runtime-cache group points outside its entry: "
-                            f"{path}"
-                        )
+                for member in members:
+                    # Older Triton records paths under knobs.cache.dir, which
+                    # may spell the same directory differently.
+                    if isinstance(children, dict):
+                        original = children[member]
+                        if not isinstance(original, str) or not _same_path(
+                            original, directory / member
+                        ):
+                            raise RuntimeError(
+                                f"Triton runtime-cache group points outside its entry: "
+                                f"{path}"
+                            )
                     add_file(key, member)
                 consumed.update(members)
                 consumed.add(name)
                 records.append(
-                    {"kind": "kernel", "key": key, "group": group, "members": members}
+                    {
+                        "kind": "kernel",
+                        "key": key,
+                        "group": group,
+                        "members": members,
+                        "group_format": (
+                            "filenames" if isinstance(children, list) else "paths"
+                        ),
+                    }
                 )
             elif name.endswith(suffix):
                 add_file(key, name)
@@ -349,7 +360,13 @@ def _decode(
         if kind == "kernel":
             group = _member_name(record["group"])
             members = record["members"]
-            if group not in members or len(members) != len(set(members)):
+            if record.setdefault("group_format", "paths") not in ("paths", "filenames"):
+                raise RuntimeError("Invalid Triton runtime-cache group format")
+            if (
+                not isinstance(members, list)
+                or group not in members
+                or len(members) != len(set(members))
+            ):
                 raise RuntimeError("Incomplete Triton runtime-cache kernel group")
             if not any(name.endswith(_BINARY_SUFFIXES) for name in members):
                 raise RuntimeError("Triton runtime-cache kernel group has no binary")
@@ -382,6 +399,8 @@ def _group_matches(path: Path, root: Path, record: dict[str, Any]) -> bool:
         return False
     group = _read_json(path, path.read_bytes())
     children = group.get("child_paths") if isinstance(group, dict) else None
+    if record["group_format"] == "filenames":
+        return children == record["members"]
     expected = {name: root / record["key"] / name for name in record["members"]}
     # Triton records paths under knobs.cache.dir, which may spell the same
     # directory differently.
@@ -396,7 +415,10 @@ def _group_matches(path: Path, root: Path, record: dict[str, Any]) -> bool:
 
 
 def _group_contents(root: Path, record: dict[str, Any]) -> str:
-    # The layout FileCacheManager.put_group writes; get_group checks each path.
+    # Match FileCacheManager.put_group in the producer's format so Inductor's
+    # strict bundle reload sees the same __grp__ bytes Triton writes.
+    if record["group_format"] == "filenames":
+        return json.dumps({"child_paths": record["members"]})
     key = record["key"]
     return json.dumps(
         {"child_paths": {name: str(root / key / name) for name in record["members"]}}
