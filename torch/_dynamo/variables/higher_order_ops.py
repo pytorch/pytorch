@@ -1557,6 +1557,49 @@ def speculate_subgraph_with_auto_output_flattening(
         raise ex
 
 
+def _flatten_subgraph_output(
+    tx: "InstructionTranslatorBase",
+    output: VariableTracker,
+    remove_consts_from_outputs: bool,
+) -> tuple[VariableTracker, VariableTracker, Any, Any]:
+    """Flatten the output of a subgraph into a tuple, optionally without its
+    constants; return it with its treespec, the constant mask and the constants."""
+    from torch._dynamo.external_utils import filter_out_const_values
+
+    from .builder import SourcelessBuilder
+
+    masks_to_filter_const_values = None
+    const_values = None
+
+    # Flatten the speculated subgraph output.
+    output, treespec = unpack_iterable(
+        tx, _make_inlined(tx, pytree.tree_flatten)(output)
+    )
+
+    # Actually, transform the list (returned by flatten) into a tuple
+    # for dynamo consistency.
+    output = SourcelessBuilder.create(tx, tuple).call_function(tx, [output], {})
+
+    if remove_consts_from_outputs:
+        # Filter out the constants and save them into a spec. Filtering
+        # out constants makes the graph simpler for the backends. We
+        # need to ensure that after unflattening the constants are
+        # inserted back at the right positions for the Dynamo tracing to
+        # continue. This is done by filter_const_spec
+        output_proxies = output.as_proxy()
+        masks_to_filter_const_values = pytree.tree_map(
+            lambda x: not isinstance(x, torch.fx.Proxy), output_proxies
+        )
+        const_values = pytree.tree_map(
+            lambda x: None if isinstance(x, torch.fx.Proxy) else x,
+            output_proxies,
+        )
+        output = _make_inlined(tx, filter_out_const_values)(
+            output, masks_to_filter_const_values
+        )
+    return output, treespec, masks_to_filter_const_values, const_values
+
+
 # See NOTE [HigherOrderOperator tracing design] for details of the design
 def speculate_subgraph(
     tx: "InstructionTranslatorBase",
@@ -1597,8 +1640,6 @@ def speculate_subgraph(
 ) -> tuple[tuple[VariableTracker, OutputSpec], torch.fx.Graph, dict[Proxy, Proxy]]:
     if sub_kwargs is None:
         sub_kwargs = {}
-
-    from .builder import SourcelessBuilder
 
     if set_subgraph_inputs not in get_args(SetSubgraphInputs):
         raise AssertionError(
@@ -1642,36 +1683,9 @@ def speculate_subgraph(
             masks_to_filter_const_values = None
             const_values = None
             if should_flatten_outputs:
-                from torch._dynamo.external_utils import filter_out_const_values
-
-                # Flatten the speculated subgraph output.
-                output, treespec = unpack_iterable(
-                    tx, _make_inlined(tx, pytree.tree_flatten)(output)
+                output, treespec, masks_to_filter_const_values, const_values = (
+                    _flatten_subgraph_output(tx, output, remove_consts_from_outputs)
                 )
-
-                # Actually, transform the list (returned by flatten) into a tuple
-                # for dynamo consistency.
-                output = SourcelessBuilder.create(tx, tuple).call_function(
-                    tx, [output], {}
-                )
-
-                if remove_consts_from_outputs:
-                    # Filter out the constants and save them into a spec. Filtering
-                    # out constants makes the graph simpler for the backends. We
-                    # need to ensure that after unflattening the constants are
-                    # inserted back at the right positions for the Dynamo tracing to
-                    # continue. This is done by filter_const_spec
-                    output_proxies = output.as_proxy()
-                    masks_to_filter_const_values = pytree.tree_map(
-                        lambda x: not isinstance(x, torch.fx.Proxy), output_proxies
-                    )
-                    const_values = pytree.tree_map(
-                        lambda x: None if isinstance(x, torch.fx.Proxy) else x,
-                        output_proxies,
-                    )
-                    output = _make_inlined(tx, filter_out_const_values)(
-                        output, masks_to_filter_const_values
-                    )
 
             # TODO - clean up num_intermediate_nodes_as_outputs - we do not need
             # after AC moved to auto_output_flattening
@@ -1683,19 +1697,8 @@ def speculate_subgraph(
             # like bwd.
             if always_restore:
                 # Nothing left to do here
-                return (
-                    (
-                        output,
-                        OutputSpec(
-                            treespec,  # type: ignore[arg-type]
-                            masks_to_filter_const_values,
-                            const_values,
-                            num_intermediate_nodes_as_outputs,
-                        ),
-                    ),
-                    tx.output.graph,
-                    subtracer.lifted_freevars,
-                )
+                graph = tx.output.graph
+                lifted_freevars = subtracer.lifted_freevars
             else:
                 validate_subgraph_output_types(output)
 
@@ -1732,19 +1735,19 @@ def speculate_subgraph(
                     mutation_info.mutated_input_indices
                 )
 
-                return (
-                    (
-                        output,
-                        OutputSpec(
-                            treespec,  # type: ignore[arg-type]
-                            masks_to_filter_const_values,
-                            const_values,
-                            num_intermediate_nodes_as_outputs,
-                        ),
+            return (
+                (
+                    output,
+                    OutputSpec(
+                        treespec,  # type: ignore[arg-type]
+                        masks_to_filter_const_values,
+                        const_values,
+                        num_intermediate_nodes_as_outputs,
                     ),
-                    graph,
-                    lifted_freevars,
-                )
+                ),
+                graph,
+                lifted_freevars,
+            )
 
     except Unsupported as ex:
         f_name = f"{type(f).__name__}"
