@@ -728,10 +728,12 @@ class TestTensorBoardPytorchGraph(BaseTestCase):
 
     def test_wrong_input_size(self):
         model = torch.nn.Sequential(torch.nn.Dropout().eval(), torch.nn.Linear(3, 5))
-        with self.assertRaises(RuntimeError):
-            dummy_input = torch.rand(1, 9)
-            with self.createSummaryWriter() as w:
-                w.add_graph(model, dummy_input)  # error
+        dummy_input = torch.rand(1, 9)
+        with self.createSummaryWriter() as w:
+            with self.assertRaisesRegex(
+                RuntimeError, "mat1 and mat2 shapes cannot be multiplied"
+            ):
+                w.add_graph(model, dummy_input)
         self.assertTrue(model.training)
         self.assertFalse(model[0].training)
 
