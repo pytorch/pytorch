@@ -592,7 +592,9 @@ def init():
 
 @contextmanager
 def _on_init(callback: Callable[[], None]) -> Iterator[None]:
-    """Run after queued seeds, only if CUDA is initialized in this scope."""
+    """Run immediately if CUDA is initialized, otherwise after queued seeds
+    if this thread initializes CUDA within the scope.
+    """
     if is_initialized():
         callback()
         yield

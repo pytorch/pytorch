@@ -106,14 +106,22 @@ def vmap(
             random functions will error. Default: 'error'. WARNING: this flag
             only applies to random PyTorch operations and does not apply to
             Python's random module or numpy randomness.
+            With ``'same'`` and a non-None :attr:`chunk_size`, each chunk starts
+            from the same default CPU and CUDA RNG states. This does not replay
+            user-created generators, other backends' generators, or cuDNN's
+            private RNN dropout state. CUDA replay is skipped during graph
+            capture and can be missed if another thread initializes CUDA.
         chunk_size (None or int): If None (default), apply a single vmap over inputs.
             If not None, then compute the vmap :attr:`chunk_size` samples at a time.
             Note that :attr:`chunk_size=1` is equivalent to computing the vmap with a for-loop.
             If you run into memory issues computing the vmap, please try a non-None chunk_size.
-            When ``chunk_size`` is not ``None`` and ``randomness="same"``, other threads
-            must not use the default CUDA generators or temporarily swap their
-            states during the call, even for CPU inputs. Restoring RNG state
-            between chunks can cause random draws to be repeated or lost.
+
+    .. warning::
+        Outside graph capture, chunked ``randomness="same"`` snapshots all
+        default CUDA generators if CUDA is already initialized or this thread
+        initializes it during the call, even if :attr:`func` only uses the CPU.
+        Other threads must not use or swap these generators during the call.
+        Restoring their states can repeat or lose random draws.
 
     Returns:
         Returns a new "batched" function. It takes the same inputs as
@@ -297,6 +305,8 @@ def chunk_vmap(
             random functions will error. Default: 'error'. WARNING: this flag
             only applies to random PyTorch operations and does not apply to
             Python's random module or numpy randomness.
+            For multiple chunks, the same RNG limitations as :func:`vmap`
+            with ``chunk_size`` apply.
         chunks (int): Number of chunks to use to split the input data. Default is 2.
             If equals to 1 then :func:`vmap` is called.
 

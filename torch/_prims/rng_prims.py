@@ -317,14 +317,22 @@ run_with_rng_state = register_run_with_rng_state_op()
 # A borrowed state can have the same seed and offset as the original. Serialize
 # only the handoff with chunked vmap's snapshots and rewinds, never the user op.
 _graphsafe_rng_lock = threading.RLock()
-_graphsafe_rng_owners: dict[torch.Generator, dict[object, int]] = {}
+_graphsafe_rng_owners: dict[
+    torch.Generator, dict[object, tuple[int, torch.Generator]]
+] = {}
 
 
 @contextmanager
 def _graphsafe_rng_access(generator):
+    """Yield whether the state is unborrowed or held by this thread.
+
+    The lock spans the entire context. Do not run user code inside it.
+    Only swaps through _impl_graphsafe_rng are tracked, not direct calls to
+    graphsafe_set_state. Overlapping calls still share the active generator.
+    """
     with _graphsafe_rng_lock:
         owners = _graphsafe_rng_owners.get(generator)
-        yield not owners or next(reversed(owners.values())) == threading.get_ident()
+        yield not owners or next(reversed(owners.values()))[0] == threading.get_ident()
 
 
 def _impl_graphsafe_rng(op, *args, rng_state=None, **kwargs):
@@ -343,15 +351,23 @@ def _impl_graphsafe_rng(op, *args, rng_state=None, **kwargs):
         current_state = generator.graphsafe_get_state()
         generator.graphsafe_set_state(rng_state)
         owners = _graphsafe_rng_owners.setdefault(generator, {})
-        owners[token] = threading.get_ident()
+        owners[token] = (threading.get_ident(), current_state)
     try:
         return op(*args, **kwargs)
     finally:
         with _graphsafe_rng_lock:
+            _, previous = owners[token]
+            if len(owners) == 1 or next(reversed(owners)) is token:
+                generator.graphsafe_set_state(previous)
+            else:
+                # A later borrow is still active. Pass our saved state to the
+                # immediate successor instead of replacing the active state.
+                tokens = list(owners)
+                successor = tokens[tokens.index(token) + 1]
+                owners[successor] = (owners[successor][0], previous)
             del owners[token]
             if not owners:
                 del _graphsafe_rng_owners[generator]
-            generator.graphsafe_set_state(current_state)
 
 
 def register_graphsafe_run_with_rng_state_op():

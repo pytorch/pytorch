@@ -9,7 +9,9 @@ from __future__ import annotations
 import contextlib
 import functools
 import itertools
+import warnings
 from collections.abc import Callable  # noqa: TC003
+from enum import auto, Enum
 from functools import partial
 from typing import Any, cast, NoReturn, TYPE_CHECKING
 from typing_extensions import ParamSpec, TypeVar
@@ -421,14 +423,19 @@ def _save_cuda_states(states: dict[torch.Generator, torch.Generator]) -> None:
                     states[gen] = gen.clone_state()
 
 
+class _CudaRngSkip(Enum):
+    UNCHANGED = auto()
+    BORROWED = auto()
+
+
 def _restore_cuda_state(
     gen: torch.Generator, target: torch.Generator
-) -> torch.Generator | None:
+) -> torch.Generator | _CudaRngSkip:
     from torch._prims.rng_prims import _graphsafe_rng_access
 
     with _graphsafe_rng_access(gen) as available:
         if not available:
-            return None
+            return _CudaRngSkip.BORROWED
         current = gen.clone_state()
         if current.initial_seed() != target.initial_seed():
             gen.set_state(target.get_state())
@@ -438,7 +445,7 @@ def _restore_cuda_state(
             # capture, Philox advances modulo 2**64 in multiples of four.
             gen.philox_state((target.get_offset() - current.get_offset()) % 2**64)
         else:
-            return None
+            return _CudaRngSkip.UNCHANGED
         return current
 
 
@@ -484,11 +491,20 @@ def _chunked_vmap(
                     for gen, start in list(cuda_states.items()):
                         end = _restore_cuda_state(gen, start)
                         if len(chunks_output) == 1:
-                            # Only the first chunk may draw a cuDNN dropout
-                            # seed. Preserve its progress, including on error.
-                            if end is None:
+                            if end is _CudaRngSkip.UNCHANGED:
                                 del cuda_states[gen]
+                            elif end is _CudaRngSkip.BORROWED:
+                                # A later snapshot may include draws from other chunks.
+                                del cuda_states[gen]
+                                warnings.warn(
+                                    f"vmap skipped RNG replay on {gen.device} because "
+                                    "another thread borrowed its default generator. "
+                                    "To keep draws consistent across chunks, avoid sharing "
+                                    "this generator with other threads during vmap.",
+                                    stacklevel=4,
+                                )
                             else:
+                                # Only the first chunk may draw a cuDNN dropout seed.
                                 stack.callback(_restore_cuda_state, gen, end)
             chunks_output.append(
                 _flat_vmap(

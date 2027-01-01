@@ -64,6 +64,8 @@ from torch.testing._internal.common_device_type import (
     onlyCUDA,
     OpDTypes,
     ops,
+    skipCUDAIfNoCudnn,
+    skipCUDAIfRocm,
     skipOps,
     tol,
     toleranceOverride,
@@ -5793,16 +5795,53 @@ class TestRandomnessDevice(TestCase):
         def negate(row):
             start.set()
             self.assertTrue(entered.wait(30))
+            # A rewind can be undone on exit, so check inside each chunk.
+            self.assertEqual(private.get_state(), expected)
             return -row
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(worker)
+            # Wake the caller even if the worker fails before entering borrow.
+            future.add_done_callback(lambda _: entered.set())
             try:
-                torch.vmap(negate, randomness="same", chunk_size=2)(torch.ones(5))
+                with self.assertWarnsRegex(UserWarning, "another thread borrowed"):
+                    torch.vmap(negate, randomness="same", chunk_size=2)(torch.ones(5))
             finally:
                 release.set()
-            self.assertEqual(future.result(), expected)
+                observed = future.result()
+            self.assertEqual(observed, expected)
         self.assertEqual(private.get_state(), expected)
+        self.assertEqual(torch.cuda.get_rng_state(device), original)
+
+    @onlyCUDA
+    def test_chunked_same_cuda_out_of_order_borrows(self, device):
+        from torch._prims.rng_prims import graphsafe_run_with_rng_state
+
+        x = torch.ones(1, device=device)
+        original = torch.cuda.get_rng_state(device)
+        first = torch.Generator(device=device).manual_seed(11)
+        second = torch.Generator(device=device).manual_seed(22)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold(_):
+            entered.set()
+            self.assertTrue(release.wait(30))
+
+        def finish_first(_):
+            release.set()
+            future.result()
+            self.assertEqual(torch.cuda.get_rng_state(device), second.get_state())
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(graphsafe_run_with_rng_state, hold, x, rng_state=first)
+            future.add_done_callback(lambda _: entered.set())
+            try:
+                self.assertTrue(entered.wait(30))
+                graphsafe_run_with_rng_state(finish_first, x, rng_state=second)
+            finally:
+                release.set()
+                future.result()
         self.assertEqual(torch.cuda.get_rng_state(device), original)
 
     @onlyCUDA
@@ -5837,15 +5876,11 @@ torch.testing.assert_close(actual, run(None), atol=0, rtol=0)
         )
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
+    @onlyCUDA
+    @skipCUDAIfRocm
+    @skipCUDAIfNoCudnn
     @parametrize("cuda_dropout", [False, True])
     def test_chunked_same_preserves_cudnn_rnn_dropout(self, device, cuda_dropout):
-        if (
-            torch.device(device).type != "cuda"
-            or TEST_WITH_ROCM
-            or not TEST_CUDNN_VERSION
-        ):
-            self.skipTest("Requires cuDNN RNN dropout")
-
         model = torch.nn.LSTM(8, 16, num_layers=2, dropout=0.5, device=device)
         x = torch.ones(6, 4, 8, device=device)
         if cuda_dropout:
@@ -5865,15 +5900,16 @@ torch.testing.assert_close(actual, run(None), atol=0, rtol=0)
         self.assertEqual(torch.cuda.get_rng_state(device), state)
 
     @onlyCUDA
+    @skipCUDAIfRocm
+    @skipCUDAIfNoCudnn
     def test_chunked_same_cudnn_rnn_seed(self, device):
-        if TEST_WITH_ROCM or not TEST_CUDNN_VERSION:
-            self.skipTest("Requires cuDNN RNN dropout")
-
         model = torch.nn.LSTM(8, 16, num_layers=2, dropout=0.5, device=device)
         x = torch.ones(6, 8, device=device)
 
         def run(size):
             torch.manual_seed(27)
+            # Check the default generator's seed draw. cuDNN's private dropout
+            # state is not replayed, so later chunks can use different masks.
             torch.vmap(lambda _: model(x)[0], randomness="same", chunk_size=size)(
                 torch.ones(5)
             )
