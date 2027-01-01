@@ -41,7 +41,7 @@ from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     IS_FILESYSTEM_UTF8_ENCODING,
     skipIfCppFakeTensor,
     IS_SANDCASTLE, IS_FBCODE, IS_REMOTE_GPU, skipIfRocmArch, skipIfTorchInductor, load_tests, slowTest, slowTestIf,
-    skipIfCrossRef, TEST_WITH_CROSSREF, skipIfTorchDynamo, set_default_dtype,
+    skipIfCrossRef, TEST_WITH_CROSSREF, TEST_NUMPY, skipIfTorchDynamo, set_default_dtype,
     skipCUDAMemoryLeakCheckIf, BytesIOContext,
     skipIfRocm, skipIfNoSciPy, TemporaryFileName, TemporaryDirectoryName,
     wrapDeterministicFlagAPITest, DeterministicGuard, CudaSyncGuard,
@@ -9683,6 +9683,14 @@ class TestTorch(TestCase):
         with self.assertRaisesRegex(TypeError, "ClearAndRaise"):
             torch.Tensor._make_wrapper_subclass(torch.Tensor, lst_fail0)
 
+        # Single-signature fastcall binding must still raise TypeError (never
+        # dispatch on a mutated second pass) when element 0 clears the list and fails.
+        lst_fail0_fc = []
+        lst_fail0_fc.append(ClearAndRaise(lst_fail0_fc))
+        lst_fail0_fc.append(3)
+        with self.assertRaisesRegex(TypeError, "permute"):
+            m.permute(lst_fail0_fc)
+
         # Returning a non-int drops __index__'s frame before CPython raises TypeError,
         # exercising owned_item pinning in symintlist and intlistWithDefault directly.
         cls1 = make_clear_and_return_non_int()
@@ -9827,6 +9835,265 @@ class TestTorch(TestCase):
             torch.add(a, b, alpha=1 << 64)
         with self.assertRaisesRegex(OverflowError, "int too large to convert to float"):
             a.clone().uniform_(0, 1 << 1050)
+
+    def test_fastcall_arg_parsing_and_dunders(self):
+        # Verify generated and dunder C bindings actually use METH_FASTCALL (0x80).
+        meth_fastcall = 0x0080
+        get_flags = torch._C._dynamo.eval_frame.get_method_ml_flags
+        for fn in (
+            torch.add,
+            torch.Tensor.add,
+            torch.Tensor.__add__,
+            torch._C._nn.linear,
+            torch._C._linalg.linalg_norm,
+        ):
+            flags = get_flags(fn)
+            self.assertIsNotNone(flags)
+            self.assertTrue(flags & meth_fastcall, f"{fn} missing METH_FASTCALL: {flags:#x}")
+
+        a = torch.arange(6, dtype=torch.float32)
+        b = torch.ones(6, dtype=torch.float32)
+        out = torch.empty(6, dtype=torch.float32)
+
+        # Interned, non-interned, str-subclass, and NumPy alias kwargs.
+        self.assertEqual(torch.add(a, b, alpha=2), a + 2 * b)
+        non_interned_out = "".join(["o", "u", "t"])
+        self.assertIs(torch.add(a, b, **{non_interned_out: out}), out)
+        self.assertEqual(out, a + b)
+
+        class KwStr(str):
+            __slots__ = ()
+
+        self.assertEqual(torch.add(a, b, **{KwStr("alpha"): 3}), a + 3 * b)
+
+        class ExplodingKey(str):
+            __slots__ = ()
+
+            def __eq__(self, other):
+                raise ValueError("boom key")
+
+            def __hash__(self):
+                return super().__hash__()
+
+        with self.assertRaisesRegex(ValueError, "boom key"):
+            torch.add(a, b, **{ExplodingKey("alpha"): 2})
+
+        m = a.view(2, 3)
+        self.assertEqual(torch.sum(m, axis=0), torch.sum(m, dim=0))
+        with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'axis'"):
+            torch.sum(m, dim=0, axis=0)
+
+        # Varargs IntArrayRef / SymIntArrayRef vs tuple, list, Size, 0-d tensor.
+        self.assertEqual(a.view(2, 3).shape, (2, 3))
+        self.assertEqual(a.view((2, 3)).shape, (2, 3))
+        self.assertEqual(a.view([2, 3]).shape, (2, 3))
+        self.assertEqual(a.view(torch.Size([2, 3])).shape, (2, 3))
+        self.assertEqual(torch.ones(1).view(()).shape, ())
+        self.assertEqual(a.view(torch.tensor(6)).shape, (6,))
+        e1 = torch.empty(2, 3, dtype=torch.float64)
+        self.assertEqual((e1.shape, e1.dtype), ((2, 3), torch.float64))
+
+        # Single-signature error fallback must still raise TypeError even if a
+        # stateful keyword __eq__ flips to True on the second pass.
+        calls = [0]
+
+        class FlipStr(str):
+            __slots__ = ()
+
+            def __eq__(self, other):
+                calls[0] += 1
+                return calls[0] > 1 and super().__eq__(other)
+
+            def __hash__(self):
+                return super().__hash__()
+
+        with self.assertRaisesRegex(TypeError, "permute"):
+            torch.ones(()).permute(**{FlipStr("dims"): ()})
+        calls[0] = 0
+        with self.assertRaisesRegex(TypeError, "concat"):
+            torch.concat(dim=0, **{FlipStr("tensors"): ()})
+
+        # Error formatting paths (missing, extra, duplicate, invalid element).
+        with self.assertRaisesRegex(TypeError, "missing 1 required positional"):
+            torch.empty()
+        with self.assertRaisesRegex(TypeError, "received an invalid combination"):
+            a.view()
+        with self.assertRaisesRegex(TypeError, "failed to unpack.*pos 2"):
+            a.view(2, "bad")
+        with self.assertRaisesRegex(TypeError, "got multiple values for argument"):
+            torch.add(a, b, input=a)
+        with self.assertRaisesRegex(TypeError, "unexpected keyword argument"):
+            torch.add(a, b, bogus=1)
+
+        # Dunder TypeError -> NotImplemented + __eq__ fastcall (including NumPy array).
+        self.assertIs(a.__add__("bad"), NotImplemented)
+        self.assertIs(a.__eq__("bad"), NotImplemented)
+        self.assertEqual(a.__eq__(np.zeros(6, dtype=np.float32)), a == 0)
+        self.assertEqual(1 + a, a + 1)
+        t = a.clone()
+        t += b
+        self.assertEqual(t, a + b)
+
+    def test_template_fast_path_edge_cases(self):
+        a, b = torch.arange(6, dtype=torch.float32), torch.ones(6, dtype=torch.float32)
+        t2, ones10, shape10 = [torch.ones(2, 2) for _ in range(10)], torch.ones(1), (1,) * 10
+
+        def run_cases():
+            out = torch.empty(6, dtype=torch.float32)
+            r_add, r_out = torch.add(a, b, out=None), torch.add(a, b, out=out)
+            self.assertIs(r_out, out)
+            self.assertEqual((r_add, out), (a + b, a + b))
+            r_alpha = torch.add(a, b, alpha=2, out=out)
+            r_cat0, r_cat1, r_catk = torch.cat(t2), torch.cat(t2, 1), torch.cat(t2, dim=1)
+            self.assertEqual((r_alpha, r_cat0.shape, r_cat1.shape, r_catk.shape), (a + 2 * b, (20, 2), (2, 20), (2, 20)))
+            with self.assertRaisesRegex(TypeError, "got multiple values for argument"):
+                torch.cat(t2, 1, dim=1)
+            sz, r_vdtype = torch.Size([2, 3]), a.view(torch.int32)
+            self.assertEqual((r_vdtype.dtype, a.view(sz).shape, torch.empty(sz).shape), (torch.int32, (2, 3), (2, 3)))
+            self.assertEqual((ones10.view(*shape10).shape, ones10.view(shape10).shape), (shape10, shape10))
+            e = torch.empty(
+                2, 3, 2, 2, dtype=torch.float64, requires_grad=True, pin_memory=False, memory_format=torch.channels_last
+            )
+            self.assertEqual((e.shape, e.dtype, e.requires_grad), ((2, 3, 2, 2), torch.float64, True))
+            self.assertTrue(e.is_contiguous(memory_format=torch.channels_last))
+            self.assertFalse(torch.empty(2, 3, requires_grad=None, pin_memory=None).requires_grad)
+            e_buf = torch.empty(2, 3, dtype=torch.float32)
+            self.assertIs(torch.empty(2, 3, out=e_buf), e_buf)
+            with self.assertRaisesRegex(RuntimeError, "does not match dtype"):
+                torch.empty(2, 3, out=e_buf, dtype=torch.float64)
+            dm, dc, em = torch.device("meta"), torch.device("cpu"), torch.empty(2, 3, device="meta")
+            devs = (em, torch.empty(2, 3, device=dm), torch.empty(2, 3, device="cpu"), torch.empty(2, 3, device=dc),
+                    torch.empty(2, 3, device=None), torch.empty_like(a, device=dm), torch.zeros_like(em, device="cpu"))
+            self.assertEqual([t.device.type for t in devs], ["meta", "meta", "cpu", "cpu", "cpu", "meta", "cpu"])
+            with self.assertRaisesRegex(RuntimeError, "Expected one of"):
+                torch.empty(2, 3, device="bogus")
+            with torch.device("meta"):
+                self.assertEqual(torch.zeros(2, 3).device.type, "meta")
+            with set_default_dtype(torch.float64):
+                r_z64 = torch.zeros(2, 3)
+            self.assertEqual((r_z64.dtype, a.view(torch.tensor(2), torch.tensor(3)).shape), (torch.float64, (2, 3)))
+            self.assertEqual(torch.add(a, b, alpha=torch.tensor(2)), a + 2 * b)
+            return (r_add, r_alpha, r_cat0, r_catk, r_vdtype, r_z64)
+
+        prev = torch._C._is_fast_parse_enabled()
+        try:
+            torch._C._set_fast_parse_enabled(True)
+            res_on = run_cases()
+            torch._C._set_fast_parse_enabled(False)
+            self.assertFalse(torch._C._is_fast_parse_enabled())
+            res_off = run_cases()
+        finally:
+            torch._C._set_fast_parse_enabled(prev)
+        self.assertEqual(res_on, res_off)
+        from torch._dynamo.source import ConstantSource
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+        se = ShapeEnv()
+        s0 = se.create_symintnode(se.create_symbol(2, source=ConstantSource("s0")), hint=2)
+        self.assertEqual(torch.empty(s0, 3, device="meta").view(s0, 3).shape, (2, 3))
+
+    def test_scalar_fast_path_edge_cases(self):
+        a = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+        hi = (1 << 63) + 7
+        u = torch.tensor([hi, 0], dtype=torch.uint64)
+
+        class MyInt(int):
+            pass
+
+        def run_cases():
+            cond, b = a > 1, a * 2
+            pairs = [
+                (a + 1, [2.0, 3.0, 4.0]), (a + 1.5, [2.5, 3.5, 4.5]), (a * 2.0, [2.0, 4.0, 6.0]),
+                (a - 1, [0.0, 1.0, 2.0]), (a / 2.0, [0.5, 1.0, 1.5]),
+                (a.div(2, rounding_mode="trunc"), [0.0, 1.0, 1.0]), (a.add(1, alpha=2), [3.0, 4.0, 5.0]),
+                (torch.rsub(a, 5, 2), [3.0, 1.0, -1.0]), (torch.rsub(a, 5, alpha=2), [3.0, 1.0, -1.0]),
+                (torch.add(1, 2), 3), (torch.pow(a, 2), [1.0, 4.0, 9.0]), (torch.pow(2, a), [2.0, 4.0, 8.0]),
+                (torch.remainder(a, 2), [1.0, 0.0, 1.0]), (torch.where(cond, a, b), [2.0, 2.0, 3.0]),
+                (torch.where(cond, a, 0), [0.0, 2.0, 3.0]), (torch.where(cond, 0, a), [1.0, 0.0, 0.0]),
+                (torch.where(cond, 1, 0), [0, 1, 1]), (torch.linspace(0, 1, 5), [0.0, 0.25, 0.5, 0.75, 1.0]),
+                (cond, [False, True, True]), (a == 2, [False, True, False]), (a == 2.0, [False, True, False]),
+                (a == True, [True, False, False]),  # noqa: E712
+                (a == np.array([1.0, 0.0, 3.0], dtype=np.float32), [True, False, True]),
+                (u == hi, [True, False]), (u.clone().fill_(hi), torch.tensor([hi, hi], dtype=torch.uint64)),
+                (a + float("nan"), torch.full_like(a, float("nan"))),
+                (a + MyInt(2), [3.0, 4.0, 5.0]), (a == MyInt(2), [False, True, False]),
+            ]
+            for actual, expected in pairs:
+                self.assertEqual(actual, expected if isinstance(expected, torch.Tensor) else torch.tensor(expected))
+            c_res = a + 1j
+            self.assertEqual(c_res.dtype, torch.complex64)
+            results = [p[0] for p in pairs] + [c_res]
+            with self.assertRaisesRegex(OverflowError, "int too big to convert"):
+                _ = a + (1 << 100)
+            with set_default_dtype(torch.float64):
+                r0d = torch.tensor(1.0, dtype=torch.float32) + 1.5
+                self.assertEqual((r0d.dtype, (a + 1.5).dtype), (torch.float32, torch.float32))
+                results.append(r0d)
+            with torch.inference_mode():
+                inf_r = a + 1
+                self.assertTrue(inf_r.is_inference())
+                self.assertEqual(inf_r, torch.tensor([2.0, 3.0, 4.0]))
+            from torch._subclasses.fake_tensor import FakeTensorMode
+            with FakeTensorMode():
+                fa = torch.empty(3, dtype=torch.float32)
+                self.assertEqual(((fa + 1).shape, (fa == 1).dtype, torch.add(1, 2).shape), ((3,), torch.bool, ()))
+            t = a.clone()
+            t.add_(1)
+            self.assertEqual(t, torch.tensor([2.0, 3.0, 4.0]))
+            t.fill_(0)
+            self.assertEqual(t, torch.zeros(3))
+            out = torch.empty(3, dtype=torch.int64)
+            self.assertIs(torch.arange(1, 4, out=out), out)
+            self.assertEqual(out, torch.tensor([1, 2, 3]))
+            results.extend([t, out])
+            return [(r, r.dtype, r.shape) for r in results]
+
+        prev = torch._C._is_fast_parse_enabled()
+        check_hits = not TEST_WITH_TORCHDYNAMO and not torch._C._is_torch_function_mode_enabled()
+        try:
+            if check_hits:
+                torch._C._set_fast_parse_hit_counting(True)
+            torch._C._set_fast_parse_enabled(True)
+            res_on = run_cases()
+            hits_on = torch._C._get_fast_parse_hits()
+            if check_hits:
+                torch._C._set_fast_parse_hit_counting(True)
+            torch._C._set_fast_parse_enabled(False)
+            self.assertFalse(torch._C._is_fast_parse_enabled())
+            res_off = run_cases()
+            hits_off = torch._C._get_fast_parse_hits()
+            if check_hits:
+                self.assertGreater(hits_on, 0)
+                self.assertEqual(hits_off, 0)
+                torch._C._set_fast_parse_enabled(True)
+                cond, b, out = a > 1, a * 2, torch.empty(3)
+
+                def count(fn):
+                    torch._C._set_fast_parse_hit_counting(True)
+                    fn()
+                    return torch._C._get_fast_parse_hits()
+
+                for fn in (
+                    lambda: a + 1, lambda: torch.add(1, 2), lambda: torch.pow(a, 2),
+                    lambda: torch.pow(2, a), lambda: torch.pow(a, 2, out=out),
+                    lambda: torch.where(cond, a, b), lambda: torch.where(cond, a, 0),
+                    lambda: torch.where(cond, 0, a), lambda: torch.where(cond, 1, 0),
+                    lambda: a.eq(1), lambda: torch.arange(1, 4),
+                    lambda: torch.empty(2, 3, device="cpu"), lambda: torch.empty(2, 3, device="meta"),
+                    lambda: torch.empty(2, 3, device=torch.device("cpu")),
+                ):
+                    self.assertEqual(count(fn), 1)
+                # Under USE_NUMPY, __eq__ takes its shortcut (1) then THPVariable_eq's fast path (1).
+                eq_exp = 2 if TEST_NUMPY else 1
+                self.assertEqual((count(lambda: a == 1), count(lambda: a == b)), (eq_exp, eq_exp))
+                for fn in (
+                    lambda: a + MyInt(2), lambda: a + 1j, lambda: torch.add(1, MyInt(2)),
+                    lambda: torch.arange(1, 4, out=out), lambda: torch.empty(2, 3, device="cpu:0"),
+                ):
+                    self.assertEqual(count(fn), 0)
+        finally:
+            torch._C._set_fast_parse_hit_counting(False)
+            torch._C._set_fast_parse_enabled(prev)
+        self.assertEqual(res_on, res_off)
 
     def test_from_buffer(self):
         a = bytearray([1, 2, 3, 4])
