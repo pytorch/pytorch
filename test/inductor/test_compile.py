@@ -23,7 +23,9 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import gen_gm_and_inputs, run_and_get_code
 from torch.fx import symbolic_trace
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_CPU
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.inductor_utils import HAS_CPU
 
 
 _IS_MACOS = sys.platform.startswith("darwin")
@@ -75,6 +77,8 @@ class TestStandaloneInductor(TestCase):
     going through TorchDynamo.
     """
 
+    hw_classification = HardwareClassification.GENERIC
+
     def _clear_cpp_builder_compiler_caches(self):
         for func in (
             cpp_builder._compiler_version_string,
@@ -101,21 +105,6 @@ class TestStandaloneInductor(TestCase):
         mod_opt = inductor.compile(symbolic_trace(mod), [inp])
         actual = mod_opt(inp)
         self.assertEqual(actual, correct)
-
-    @unittest.skipUnless(
-        torch.cuda.is_available() or torch.xpu.is_available(), "requires cuda or xpu"
-    )
-    @config.patch(cpp_wrapper=True)
-    def test_compiled_conv_rejects_mixed_input_weight_devices(self):
-        mod = torch.nn.Conv2d(3, 3, kernel_size=3, padding=1).eval()
-        inp = torch.randn(1, 3, 8, 8)
-        mod_opt = torch.compile(mod, backend="inductor")
-
-        mod.to(GPU_TYPE)
-        with self.assertRaisesRegex(
-            RuntimeError, "Expected all tensors to be on the same device"
-        ):
-            mod_opt(inp)
 
     def test_inductor_via_fx_dict_input(self):
         mod = MyModule2().eval()
@@ -219,35 +208,6 @@ class TestStandaloneInductor(TestCase):
         else:
             check_linux_debug_section(binary_path)
 
-    def test_cpp_prefix_vectorized_bool_mask_cast(self):
-        vec_isa = cpu_vec_isa.pick_vec_isa()
-        if not vec_isa:
-            self.skipTest("requires CPU vectorization")
-
-        cpp_code = """
-        #include <torch/csrc/inductor/cpp_prefix.h>
-        int main() {
-        #if INDUCTOR_USE_VECTOR_TYPES()
-          __at_align__ bool in[at::vec::Vectorized<bool>::size()] = {};
-          __at_align__ bool out[at::vec::Vectorized<bool>::size()] = {};
-          auto mask = at::vec::Vectorized<bool>::loadu(
-              in, at::vec::Vectorized<bool>::size());
-          auto casted = inductor_vec_mask_cast<float, 1>(mask);
-          casted.store(out, at::vec::Vectorized<bool>::size());
-        #endif
-          return 0;
-        }
-        """
-
-        _, source_path = write(cpp_code, "cpp")
-        cpp_builder = CppBuilder(
-            name="test_vectorized_bool_mask_cast",
-            sources=source_path,
-            output_dir=os.path.dirname(source_path),
-            BuildOption=CppTorchOptions(vec_isa=vec_isa),
-        )
-        cpp_builder.build()
-
     @unittest.skipIf(_IS_WINDOWS or _IS_MACOS, "fbcode linker script is Linux-only")
     def test_fbcode_local_build_uses_absolute_linker_script(self):
         fake_build_paths = types.SimpleNamespace(
@@ -288,20 +248,6 @@ class TestStandaloneInductor(TestCase):
 
         self.assertIn(f"Wl,--script={cpp_builder._LINKER_SCRIPT}", local_ldflags)
         self.assertIn("Wl,--script=script.ld", relative_ldflags)
-
-    def test_cpp_codegen_bool_where_uses_mask_cast_helper(self):
-        if not cpu_vec_isa.pick_vec_isa():
-            self.skipTest("requires CPU vectorization")
-
-        def fn(a):
-            b = a > 0
-            c = a < 1
-            return torch.where(b, c, ~c)
-
-        x = torch.randn(128)
-        result, code = run_and_get_code(torch.compile(fn), x)
-        self.assertEqual(result, fn(x))
-        self.assertIn("inductor_vec_mask_cast<float,1>", "".join(code).replace(" ", ""))
 
     @mock.patch.dict(os.environ, {"TORCHINDUCTOR_DEBUG_SYMBOL": "1"})
     def test_inductor_generate_debug_symbol(self):
@@ -363,6 +309,9 @@ class TestStandaloneInductor(TestCase):
         ]
 
     @unittest.skipIf(config.is_fbcode(), "fbcode does not emit CPU architecture flags")
+    @unittest.skipIf(
+        _IS_WINDOWS, "cpp.march maps to -march/-mcpu, which MSVC-style compilers lack"
+    )
     def test_aot_cpp_march_config(self):
         with (
             config.patch({"cpp.march": "x86-64"}),
@@ -375,6 +324,9 @@ class TestStandaloneInductor(TestCase):
         self.assertEqual(arch_flags, ["march=x86-64"])
 
     @unittest.skipIf(config.is_fbcode(), "fbcode does not emit CPU architecture flags")
+    @unittest.skipIf(
+        _IS_WINDOWS, "cpp.march maps to -march/-mcpu, which MSVC-style compilers lack"
+    )
     def test_aot_cpp_march_config_ppc64le(self):
         with (
             config.patch({"cpp.march": "power9"}),
@@ -392,11 +344,198 @@ class TestStandaloneInductor(TestCase):
             arch_flags = self._aot_cpp_arch_flags()
         self.assertEqual(arch_flags, [])
 
+    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
+    def test_cpp_compiler_search_splits_compiler_command(self):
+        cpp_builder.cpp_compiler_search.cache_clear()
+
+        def fake_check_output(cmd, *args, **kwargs):
+            self.assertEqual(cmd, ["zig", "c++", "--version"])
+            return b"clang version fake-zig"
+
+        try:
+            with mock.patch("subprocess.check_output", side_effect=fake_check_output):
+                self.assertEqual(
+                    cpp_builder.cpp_compiler_search(("zig c++",)), "zig c++"
+                )
+        finally:
+            cpp_builder.cpp_compiler_search.cache_clear()
+
+    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
+    def test_compiler_version_info_splits_compiler_command(self):
+        self._clear_cpp_builder_compiler_caches()
+
+        try:
+            with mock.patch(
+                "subprocess.check_output",
+                return_value=b"clang version fake-zig\nTarget: fake\n",
+            ) as check_output_mock:
+                self.assertEqual(
+                    cpp_builder.get_compiler_version_info("zig c++"),
+                    "clang version fake-zig_Target: fake_",
+                )
+            self.assertEqual(
+                check_output_mock.call_args[0][0],
+                ["zig", "c++", "-v"],
+            )
+        finally:
+            self._clear_cpp_builder_compiler_caches()
+
+    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
+    def test_is_clang_uses_version_output_for_multiword_compiler(self):
+        self._clear_cpp_builder_compiler_caches()
+
+        def fake_check_output(cmd, *args, **kwargs):
+            self.assertEqual(cmd, ["zig", "c++", "--version"])
+            return b"clang version fake-zig\nTarget: fake\n"
+
+        try:
+            with mock.patch("subprocess.check_output", side_effect=fake_check_output):
+                self.assertTrue(cpp_builder._is_clang("zig c++"))
+                self.assertFalse(cpp_builder._is_gcc("zig c++"))
+        finally:
+            self._clear_cpp_builder_compiler_caches()
+
+    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
+    def test_is_clang_preserves_apple_clang_detection(self):
+        self._clear_cpp_builder_compiler_caches()
+
+        try:
+            with (
+                mock.patch("torch._inductor.cpp_builder.sys.platform", "darwin"),
+                mock.patch(
+                    "subprocess.check_output",
+                    return_value=b"Apple LLVM version 10.0.0 (clang-1000.0.42)\n",
+                ),
+            ):
+                self.assertTrue(cpp_builder._is_apple_clang("gcc"))
+                self.assertTrue(cpp_builder._is_clang("gcc"))
+                self.assertFalse(cpp_builder._is_gcc("gcc"))
+        finally:
+            self._clear_cpp_builder_compiler_caches()
+
+    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
+    def test_cpp_options_use_clang_identity_for_multiword_compiler(self):
+        self._clear_cpp_builder_compiler_caches()
+
+        def fake_check_output(cmd, *args, **kwargs):
+            self.assertEqual(cmd, ["zig", "c++", "--version"])
+            return b"clang version fake-zig\nTarget: fake\n"
+
+        try:
+            with (
+                config.patch({"cpp.march": ""}),
+                mock.patch("subprocess.check_output", side_effect=fake_check_output),
+                mock.patch(
+                    "torch._inductor.cpp_builder.platform.system",
+                    return_value="Darwin",
+                ),
+                mock.patch("torch._inductor.cpp_builder.sys.platform", "darwin"),
+                mock.patch("torch._inductor.cpp_builder.is_gcc", return_value=False),
+            ):
+                cflags = cpp_builder.get_cpp_options(
+                    "zig c++", do_link=True, warning_all=False
+                )[2]
+
+            self.assertTrue(
+                any(flag.endswith("ignored-optimization-argument") for flag in cflags)
+            )
+            self.assertIn("undefined dynamic_lookup", cflags)
+        finally:
+            self._clear_cpp_builder_compiler_caches()
+
+    def test_is_msvc_cl_handles_invalid_help_bytes(self):
+        help_output = (
+            b"Compilateur d'optimisation Microsoft (R) C/C++ version"
+            b"\xff19.35.32216.1\r\n"
+        )
+        completed_process = subprocess.CompletedProcess(
+            ["cl", "/help"], 0, stdout=help_output
+        )
+
+        cpp_builder._is_msvc_cl.cache_clear()
+        try:
+            # Keep decode settings strict; this probe should not decode /help output.
+            with (
+                mock.patch("torch._inductor.cpp_builder._IS_WINDOWS", True),
+                mock.patch(
+                    "torch._inductor.cpp_builder.SUBPROCESS_DECODE_ARGS", ("utf-8",)
+                ),
+                mock.patch(
+                    "torch._inductor.cpp_builder.subprocess.run",
+                    return_value=completed_process,
+                ),
+            ):
+                self.assertTrue(cpp_builder._is_msvc_cl("cl"))
+        finally:
+            cpp_builder._is_msvc_cl.cache_clear()
+
+
+class TestStandaloneInductorCpu(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @unittest.skipIf(not cpu_vec_isa.pick_vec_isa(), "requires CPU vectorization")
+    def test_cpp_prefix_vectorized_bool_mask_cast(self, device):
+        cpp_code = """
+        #include <torch/csrc/inductor/cpp_prefix.h>
+        int main() {
+        #if INDUCTOR_USE_VECTOR_TYPES()
+          __at_align__ bool in[at::vec::Vectorized<bool>::size()] = {};
+          __at_align__ bool out[at::vec::Vectorized<bool>::size()] = {};
+          auto mask = at::vec::Vectorized<bool>::loadu(
+              in, at::vec::Vectorized<bool>::size());
+          auto casted = inductor_vec_mask_cast<float, 1>(mask);
+          casted.store(out, at::vec::Vectorized<bool>::size());
+        #endif
+          return 0;
+        }
+        """
+
+        _, source_path = write(cpp_code, "cpp")
+        cpp_builder = CppBuilder(
+            name="test_vectorized_bool_mask_cast",
+            sources=source_path,
+            output_dir=os.path.dirname(source_path),
+            BuildOption=CppTorchOptions(vec_isa=cpu_vec_isa.pick_vec_isa()),
+        )
+        cpp_builder.build()
+
+    @unittest.skipIf(not cpu_vec_isa.pick_vec_isa(), "requires CPU vectorization")
+    def test_cpp_codegen_bool_where_uses_mask_cast_helper(self, device):
+        def fn(a):
+            b = a > 0
+            c = a < 1
+            return torch.where(b, c, ~c)
+
+        x = torch.randn(128)
+        result, code = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(result, fn(x))
+        self.assertIn("inductor_vec_mask_cast<float,1>", "".join(code).replace(" ", ""))
+
+
+class TestStandaloneInductorDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @config.patch(cpp_wrapper=True)
+    def test_compiled_conv_rejects_mixed_input_weight_devices(self, device):
+        mod = torch.nn.Conv2d(3, 3, kernel_size=3, padding=1).eval()
+        inp = torch.randn(1, 3, 8, 8)
+        mod_opt = torch.compile(mod, backend="inductor")
+
+        mod.to(device)
+        with self.assertRaisesRegex(
+            RuntimeError, "Expected all tensors to be on the same device"
+        ):
+            mod_opt(inp)
+
+
+class TestStandaloneInductorCuda(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     @mock.patch.dict(
         os.environ,
         {"TORCH_CUDA_ARCH_LIST": "7.0;8.0;8.6;9.0+PTX"},
     )
-    def test_aoti_cuda_multi_arch_gencode_options(self):
+    def test_aoti_multi_arch_gencode_options(self):
         from torch._inductor.codegen.cuda import compile_utils
 
         with self.assertLogs(
@@ -417,7 +556,7 @@ class TestStandaloneInductor(TestCase):
         os.environ,
         {"TORCH_CUDA_ARCH_LIST": "9.0;9.0a;10.0"},
     )
-    def test_aoti_cuda_multi_arch_gencode_options_suffix_arch(self):
+    def test_aoti_multi_arch_gencode_options_suffix_arch(self):
         from torch._inductor.codegen.cuda import compile_utils
 
         self.assertEqual(
@@ -432,7 +571,7 @@ class TestStandaloneInductor(TestCase):
         "torch._inductor.codegen.cuda.compile_utils._nvcc_arch_as_compile_option",
         return_value="100a",
     )
-    def test_aoti_cuda_target_arch_preserves_suffix(self, _):
+    def test_aoti_target_arch_preserves_suffix(self, _):
         from torch._inductor.codegen.cuda import compile_utils
 
         self.assertEqual(compile_utils._aoti_cuda_target_arch(), "100a")
@@ -475,7 +614,7 @@ class TestStandaloneInductor(TestCase):
         "torch._inductor.codegen.cuda.compile_utils._nvcc_arch_as_compile_option",
         return_value="100a",
     )
-    def test_aoti_cuda_fatbin_command_uses_nvcc_for_extra_archs(self, _):
+    def test_aoti_fatbin_command_uses_nvcc_for_extra_archs(self, _):
         with tempfile.TemporaryDirectory() as tmp_dir:
             raw_cubin = os.path.join(tmp_dir, "kernel.cubin")
             with open(raw_cubin, "wb"):
@@ -496,6 +635,119 @@ class TestStandaloneInductor(TestCase):
         self.assertIn("arch=compute_86,code=sm_86", cmd)
         self.assertNotIn("arch=compute_100a,code=sm_100a", cmd)
 
+    def test_rocm_multiarch_code_object_uses_O3(self):
+        from torch._inductor import rocm_multiarch_utils
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_compiler", return_value="clang"
+            ),
+            mock.patch.object(rocm_multiarch_utils.subprocess, "run") as run,
+        ):
+            llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+            with open(llvm_ir_path, "w"):
+                pass
+            rocm_multiarch_utils.compile_llvm_ir_to_code_object(
+                llvm_ir_path, os.path.join(tmp_dir, "kernel.hsaco"), "gfx90a"
+            )
+
+        run.assert_called_once()
+        # clang defaults to -O0; match the level Triton uses for single-arch kernels.
+        self.assertIn("-O3", run.call_args.args[0])
+
+    def _bundle_for_gfx90a_and_gfx942(
+        self, failing_archs, kernels=("kernel",), bundler_fails=False
+    ):
+        # The compiler, the bundler and subprocess.run are mocked; clang fails for
+        # failing_archs with output that, like the IR verifier's, alternates a
+        # repeated message with the node it is about, and the bundler fails if
+        # bundler_fails.
+        from torch._inductor import rocm_multiarch_utils
+
+        def run(cmd, **kwargs):
+            if bundler_fails and cmd[0] == "bundler":
+                raise subprocess.CalledProcessError(1, cmd, stderr="bundler failed\n")
+            if any(f"-mcpu={arch}" in cmd for arch in failing_archs):
+                stderr = (
+                    "bad operand\n!1 = !{}\n" * 3 + "fatal error: Broken module found\n"
+                )
+                raise subprocess.CalledProcessError(1, cmd, stderr=stderr)
+            # clang ends with the output path, the bundler with --output=<path>
+            with open(cmd[-1].removeprefix("--output="), "w"):
+                pass
+
+        torch._logging.warning_once.cache_clear()
+        self.addCleanup(torch._logging.warning_once.cache_clear)
+        bundled = []
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_compiler", return_value="clang"
+            ),
+            mock.patch.object(
+                rocm_multiarch_utils, "get_rocm_bundler", return_value="bundler"
+            ),
+            mock.patch.object(rocm_multiarch_utils.subprocess, "run", side_effect=run),
+            self.assertLogs(rocm_multiarch_utils.log, "DEBUG") as logs,
+        ):
+            for kernel in kernels:
+                llvm_ir_path = os.path.join(tmp_dir, f"{kernel}.ll")
+                with open(llvm_ir_path, "w"):
+                    pass
+                bundled.append(
+                    rocm_multiarch_utils.compile_multiarch_bundle_from_llvm_ir(
+                        llvm_ir_path,
+                        os.path.join(tmp_dir, f"{kernel}.hsaco"),
+                        ["gfx90a", "gfx942"],
+                        kernel_name=f"triton_{kernel}",
+                    )
+                )
+        return bundled, logs.output
+
+    def test_rocm_multiarch_warns_once_for_archs_left_out(self):
+        bundled, logs = self._bundle_for_gfx90a_and_gfx942(["gfx942"], ("k1", "k2"))
+
+        self.assertEqual(bundled, [True, True])
+        (warning,) = [out for out in logs if out.startswith("WARNING:")]
+        self.assertIn("could not be compiled for gfx942", warning)
+        self.assertNotIn("gfx90a", warning)
+        self.assertIn("aot_inductor.multi_arch_kernel_targets", warning)
+        self.assertIn(
+            "DEBUG:torch._inductor.rocm_multiarch_utils:"
+            "Kernel triton_k1 was not compiled for gfx942",
+            logs,
+        )
+        clang_outputs = [out for out in logs if "-mcpu=gfx942" in out]
+        self.assertEqual(len(clang_outputs), 2)
+        for clang_output in clang_outputs:
+            self.assertTrue(clang_output.startswith("DEBUG:"))
+            self.assertEqual(clang_output.count("bad operand"), 1)
+
+    def test_rocm_multiarch_raises_clang_error_if_no_arch_compiles(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "Kernel triton_kernel could not be compiled for any target"
+        ) as cm:
+            self._bundle_for_gfx90a_and_gfx942(["gfx90a", "gfx942"])
+
+        error = str(cm.exception)
+        self.assertIn("-mcpu=gfx90a", error)
+        self.assertEqual(error.count("bad operand"), 1)
+        self.assertIn("fatal error: Broken module found", error)
+        self.assertIsInstance(cm.exception.__cause__, subprocess.CalledProcessError)
+        self.assertIn("-mcpu=gfx90a", cm.exception.__cause__.cmd)
+
+    def test_rocm_multiarch_no_warning_if_bundling_fails(self):
+        bundled, logs = self._bundle_for_gfx90a_and_gfx942(
+            ["gfx942"], bundler_fails=True
+        )
+
+        self.assertEqual(bundled, [False])
+        self.assertFalse([out for out in logs if out.startswith("WARNING:")])
+        (bundler_output,) = [out for out in logs if "bundler failed" in out]
+        self.assertTrue(bundler_output.startswith("DEBUG:"))
+        self.assertIn("--output=", bundler_output)
+
     @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx900,gfx90a,gfx942"})
     # Keeps get_rocm_target_archs() from appending the live GPU arch.
     @mock.patch("torch.cuda.is_available", return_value=False)
@@ -504,7 +756,7 @@ class TestStandaloneInductor(TestCase):
         "torch._inductor.codegen.cuda.compile_utils._nvcc_arch_as_compile_option",
         return_value="100a",
     )
-    def test_aoti_cuda_cmake_uses_multi_arch_gencode_flags(
+    def test_aoti_cmake_uses_multi_arch_gencode_flags(
         self, _nvcc_arch, _cuda_available
     ):
         build_option = BuildOptionsBase(compiler="c++")
@@ -537,7 +789,18 @@ class TestStandaloneInductor(TestCase):
             self.assertIn("-gencode arch=compute_86,code=sm_86", cmake_contents)
             self.assertIn("-gencode arch=compute_90,code=sm_90", cmake_contents)
 
-    def test_aoti_cuda_save_kernel_recompiles_for_target_arch(self):
+    @mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": "gfx90a"})
+    @mock.patch("torch.cuda.get_arch_list", return_value=["gfx_default"])
+    def test_rocm_target_archs_from_config(self, _get_arch_list):
+        from torch._inductor.rocm_multiarch_utils import get_rocm_target_archs
+
+        archs = ["gfx942", "gfx950"]
+        with config.patch({"aot_inductor.multi_arch_kernel_targets": archs}):
+            self.assertEqual(get_rocm_target_archs(), archs)
+        with mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": ""}):
+            self.assertEqual(get_rocm_target_archs(), ["gfx_default"])
+
+    def test_aoti_save_kernel_recompiles_for_target_arch(self):
         from torch._inductor.runtime.triton_heuristics import (
             CachingAutotuner,
             TritonCompileResult,
@@ -668,16 +931,39 @@ class TestStandaloneInductor(TestCase):
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
         shared = 135040
-        for device_type, asm, version, expected in [
-            ("hip", {"hsaco": b"hsaco", "amdgcn": "amdgcn"}, (3, 10), 0),
-            ("hip", {"hsaco": b"hsaco", "amdgcn": "amdgcn"}, (3, 9), shared),
-            ("cuda", {"cubin": b"cubin", "ptx": "ptx"}, (3, 10), shared),
+
+        def hip_asm(static_lds):
+            amdgcn = f".amdhsa_group_segment_fixed_size {static_lds}\n"
+            return {"hsaco": b"hsaco", "amdgcn": amdgcn}
+
+        cuda_asm = {"cubin": b"cubin", "ptx": "ptx"}
+        for device_type, asm, version, is_fbtriton, expected in [
+            ("hip", hip_asm(shared), (3, 10), False, 0),
+            ("hip", hip_asm(shared), (3, 9), False, shared),
+            # fbTriton 3.9 backports static LDS.
+            ("hip", hip_asm(shared), (3, 9), True, 0),
+            # A gated build whose kernels still use dynamic LDS.
+            ("hip", hip_asm(0), (3, 9), True, shared),
+            # No listing and no readable code object: the version gate decides.
+            ("hip", {"hsaco": b"hsaco"}, (3, 10), False, 0),
+            ("hip", hip_asm(shared), (3, 8), True, shared),
+            ("cuda", cuda_asm, (3, 10), False, shared),
+            ("cuda", cuda_asm, (3, 9), True, shared),
         ]:
             with (
-                self.subTest(device_type=device_type, version=version),
+                self.subTest(
+                    device_type=device_type,
+                    asm=asm,
+                    version=version,
+                    is_fbtriton=is_fbtriton,
+                ),
                 mock.patch(
-                    "torch._inductor.runtime.triton_heuristics.get_triton_version",
+                    "torch._inductor.runtime.static_triton_launcher.get_triton_version",
                     return_value=version,
+                ),
+                mock.patch(
+                    "torch._inductor.runtime.static_triton_launcher.has_fbtriton",
+                    return_value=is_fbtriton,
                 ),
                 mock.patch(
                     "torch._inductor.codecache.CudaKernelParamCache.set"
@@ -693,7 +979,7 @@ class TestStandaloneInductor(TestCase):
                     metadata=types.SimpleNamespace(
                         name="kernel", num_warps=1, shared=shared
                     ),
-                    asm=asm,
+                    asm=dict(asm),
                 )
                 launcher = types.SimpleNamespace(
                     bin=binary,
@@ -707,131 +993,63 @@ class TestStandaloneInductor(TestCase):
                 _, params, _, _, _, _ = cache_set.call_args.args
                 self.assertEqual(params["shared_mem"], expected)
 
-    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
-    def test_cpp_compiler_search_splits_compiler_command(self):
-        cpp_builder.cpp_compiler_search.cache_clear()
+    def test_rocm_multiarch_sanitizes_alias_scope_domain(self):
+        from torch._inductor import rocm_multiarch_utils
 
-        def fake_check_output(cmd, *args, **kwargs):
-            self.assertEqual(cmd, ["zig", "c++", "--version"])
-            return b"clang version fake-zig"
-
-        try:
-            with mock.patch("subprocess.check_output", side_effect=fake_check_output):
-                self.assertEqual(
-                    cpp_builder.cpp_compiler_search(("zig c++",)), "zig c++"
+        domain = '!1 = !{!"amdg.AsyncOps", i1 false, !"Domain of the async ops"}\n'
+        without_flag = '!1 = !{!"amdg.AsyncOps", !"Domain of the async ops"}\n'
+        # Not domains that can be rewritten: a scope, a loop property, a
+        # domain whose scopes are disjoint and a node whose first operand is
+        # a number.
+        rest = (
+            '!2 = !{!"amdg.AsyncCopies", !1, !"Scope of the async copies"}\n'
+            '!3 = !{!"llvm.loop.vectorize.enable", i1 false}\n'
+            '!4 = distinct !{!4, i1 true, !"Disjoint scopes"}\n'
+            '!5 = !{i32 1, i1 false, !"Not a domain"}\n'
+        )
+        for reads_flag, expected in [
+            (False, without_flag + rest),
+            (True, domain + rest),
+        ]:
+            with (
+                self.subTest(reads_flag=reads_flag),
+                tempfile.TemporaryDirectory() as tmp_dir,
+                mock.patch.object(
+                    rocm_multiarch_utils,
+                    "_rocm_clang_reads_disjoint_flag",
+                    return_value=reads_flag,
+                ),
+            ):
+                llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+                with open(llvm_ir_path, "w") as f:
+                    f.write(domain + rest)
+                sanitized = rocm_multiarch_utils._sanitize_llvm_ir_for_rocm(
+                    llvm_ir_path
                 )
-        finally:
-            cpp_builder.cpp_compiler_search.cache_clear()
+                with open(sanitized) as f:
+                    self.assertEqual(f.read(), expected)
 
-    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
-    def test_compiler_version_info_splits_compiler_command(self):
-        self._clear_cpp_builder_compiler_caches()
-
-        try:
-            with mock.patch(
-                "subprocess.check_output",
-                return_value=b"clang version fake-zig\nTarget: fake\n",
-            ) as check_output_mock:
-                self.assertEqual(
-                    cpp_builder.get_compiler_version_info("zig c++"),
-                    "clang version fake-zig_Target: fake_",
-                )
+        # IR as the pinned Triton emits it is left alone, without running clang.
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch.object(
+                rocm_multiarch_utils, "_rocm_clang_reads_disjoint_flag"
+            ) as reads_flag,
+        ):
+            llvm_ir_path = os.path.join(tmp_dir, "kernel.ll")
+            with open(llvm_ir_path, "w") as f:
+                f.write(without_flag + rest)
             self.assertEqual(
-                check_output_mock.call_args[0][0],
-                ["zig", "c++", "-v"],
+                rocm_multiarch_utils._sanitize_llvm_ir_for_rocm(llvm_ir_path),
+                llvm_ir_path,
             )
-        finally:
-            self._clear_cpp_builder_compiler_caches()
+            reads_flag.assert_not_called()
 
-    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
-    def test_is_clang_uses_version_output_for_multiword_compiler(self):
-        self._clear_cpp_builder_compiler_caches()
 
-        def fake_check_output(cmd, *args, **kwargs):
-            self.assertEqual(cmd, ["zig", "c++", "--version"])
-            return b"clang version fake-zig\nTarget: fake\n"
-
-        try:
-            with mock.patch("subprocess.check_output", side_effect=fake_check_output):
-                self.assertTrue(cpp_builder._is_clang("zig c++"))
-                self.assertFalse(cpp_builder._is_gcc("zig c++"))
-        finally:
-            self._clear_cpp_builder_compiler_caches()
-
-    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
-    def test_is_clang_preserves_apple_clang_detection(self):
-        self._clear_cpp_builder_compiler_caches()
-
-        try:
-            with (
-                mock.patch("torch._inductor.cpp_builder.sys.platform", "darwin"),
-                mock.patch(
-                    "subprocess.check_output",
-                    return_value=b"Apple LLVM version 10.0.0 (clang-1000.0.42)\n",
-                ),
-            ):
-                self.assertTrue(cpp_builder._is_apple_clang("gcc"))
-                self.assertTrue(cpp_builder._is_clang("gcc"))
-                self.assertFalse(cpp_builder._is_gcc("gcc"))
-        finally:
-            self._clear_cpp_builder_compiler_caches()
-
-    @unittest.skipIf(_IS_WINDOWS, "compiler command splitting is for POSIX shells")
-    def test_cpp_options_use_clang_identity_for_multiword_compiler(self):
-        self._clear_cpp_builder_compiler_caches()
-
-        def fake_check_output(cmd, *args, **kwargs):
-            self.assertEqual(cmd, ["zig", "c++", "--version"])
-            return b"clang version fake-zig\nTarget: fake\n"
-
-        try:
-            with (
-                config.patch({"cpp.march": ""}),
-                mock.patch("subprocess.check_output", side_effect=fake_check_output),
-                mock.patch(
-                    "torch._inductor.cpp_builder.platform.system",
-                    return_value="Darwin",
-                ),
-                mock.patch("torch._inductor.cpp_builder.sys.platform", "darwin"),
-                mock.patch("torch._inductor.cpp_builder.is_gcc", return_value=False),
-            ):
-                cflags = cpp_builder.get_cpp_options(
-                    "zig c++", do_link=True, warning_all=False
-                )[2]
-
-            self.assertTrue(
-                any(flag.endswith("ignored-optimization-argument") for flag in cflags)
-            )
-            self.assertIn("undefined dynamic_lookup", cflags)
-        finally:
-            self._clear_cpp_builder_compiler_caches()
-
-    def test_is_msvc_cl_handles_invalid_help_bytes(self):
-        help_output = (
-            b"Compilateur d'optimisation Microsoft (R) C/C++ version"
-            b"\xff19.35.32216.1\r\n"
-        )
-        completed_process = subprocess.CompletedProcess(
-            ["cl", "/help"], 0, stdout=help_output
-        )
-
-        cpp_builder._is_msvc_cl.cache_clear()
-        try:
-            # Keep decode settings strict; this probe should not decode /help output.
-            with (
-                mock.patch("torch._inductor.cpp_builder._IS_WINDOWS", True),
-                mock.patch(
-                    "torch._inductor.cpp_builder.SUBPROCESS_DECODE_ARGS", ("utf-8",)
-                ),
-                mock.patch(
-                    "torch._inductor.cpp_builder.subprocess.run",
-                    return_value=completed_process,
-                ),
-            ):
-                self.assertTrue(cpp_builder._is_msvc_cl("cl"))
-        finally:
-            cpp_builder._is_msvc_cl.cache_clear()
-
+instantiate_device_type_tests(TestStandaloneInductorCpu, globals(), only_for="cpu")
+instantiate_device_type_tests(
+    TestStandaloneInductorDevice, globals(), allow_xpu=True, except_for="cpu"
+)
 
 if __name__ == "__main__":
     if HAS_CPU:

@@ -20,7 +20,11 @@ from torch._export.utils import _is_cia_op
 from torch._ops import DispatchKey
 from torch._subclasses import FakeTensorMode
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM70OrLater, TEST_CUDA, tf32_off
+from torch.testing._internal.common_cuda import (
+    PLATFORM_SUPPORTS_TRITON,
+    TEST_CUDA,
+    tf32_off,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -38,6 +42,7 @@ from torch.testing._internal.common_utils import (
     decorateIf,
     HardwareClassification,
     is_iterable_of_tensors,
+    IS_WINDOWS,
     parametrize,
     run_tests,
     skipIfCrossRef,
@@ -455,12 +460,27 @@ CROSS_REF_EXCLUDE_SET = {
     (None, None, "nn.functional.adaptive_max_pool1d"),
     (None, None, "nn.functional.adaptive_max_pool2d"),
     (None, None, "nn.functional.adaptive_max_pool3d"),
+    ("xpu", None, "max_pool2d_with_indices_backward"),
+    ("xpu", torch.int8, "__rmatmul__"),
+    ("xpu", torch.uint8, "__rmatmul__"),
+    ("xpu", torch.int8, "tensordot"),
+    ("xpu", torch.uint8, "tensordot"),
+    ("xpu", torch.int8, "baddbmm"),
+    ("xpu", torch.uint8, "baddbmm"),
+    ("xpu", torch.int8, "addmm"),
+    ("xpu", torch.uint8, "addmm"),
+    ("xpu", torch.int8, "addmv"),
+    ("xpu", torch.uint8, "addmv"),
+    ("xpu", torch.int8, "mv"),
+    ("xpu", torch.uint8, "mv"),
 }
 
 CROSS_REF_BACKWARD_EXCLUDE_SET = {
     # Decomposed backward formula is not as precise
     ("cpu", torch.bfloat16, "nn.functional.hardswish"),
     ("cuda", torch.float16, "nn.functional.cross_entropy"),
+    ("xpu", None, "nn.functional.max_pool1d"),
+    ("xpu", None, "nn.functional.max_pool2d"),
     (
         None,
         None,
@@ -780,9 +800,78 @@ class TestDecomp(TestCase):
             )
             return torch.randn_like(result), x, indices
 
-        graph = make_fx(fn, tracing_mode="symbolic")(*inputs((2, 4, 15, 16)))
+        graph = make_fx(fn, tracing_mode="symbolic")(*inputs((2, 4, 15, 18)))
         args = inputs((3, 4, 17, 19))
         self.assertEqual(graph(*args), fn(*args), exact_stride=True)
+
+    @parametrize(
+        "op",
+        [
+            subtest(torch.nn.functional.channel_shuffle, name="channel_shuffle"),
+            subtest(torch.native_channel_shuffle, name="native_channel_shuffle"),
+        ],
+    )
+    @parametrize(
+        "shape,memory_format",
+        [
+            subtest(((2, 6, 8, 8), torch.channels_last), name="channels_last"),
+            subtest(((2, 6, 4, 8, 8), torch.channels_last_3d), name="channels_last_3d"),
+            subtest(((2, 6, 8, 8), torch.contiguous_format), name="contiguous"),
+        ],
+    )
+    @parametrize("groups", [1, 2, 6])
+    def test_channel_shuffle_preserves_memory_format(
+        self, device, op, shape, memory_format, groups
+    ):
+        import torch._decomp.decompositions
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        inductor_decomps = torch._inductor.decomposition.select_decomp_table()
+        self.assertIs(
+            inductor_decomps[aten.native_channel_shuffle.default],
+            torch._decomp.decompositions.native_channel_shuffle,
+        )
+
+        x = torch.randn(shape, device=device).contiguous(memory_format=memory_format)
+        expected = op(x, groups)
+
+        def shares_input(out):
+            return out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
+
+        # Eager returns a view only on non-CPU devices (e.g. CUDA/XPU) for a
+        # contiguous input with groups == 1 or groups == C; a decomposition
+        # must alias exactly then.
+        def check(out):
+            self.assertEqual(out, expected, exact_stride=True)
+            self.assertEqual(shares_input(out), shares_input(expected))
+
+        check(torch._refs.nn.functional.channel_shuffle(x, groups))
+
+        with FakeTensorMode() as mode:
+            self.assertEqual(
+                op(mode.from_tensor(x), groups).stride(), expected.stride()
+            )
+
+        def fn(t):
+            return op(t, groups)
+
+        def fn_with_stride(t):
+            out = op(t, groups)
+            return out, out.stride()
+
+        torch._dynamo.reset()
+        compiled_out, compiled_stride = torch.compile(
+            fn_with_stride, backend="aot_eager_decomp_partition", fullgraph=True
+        )(x)
+        check(compiled_out)
+        self.assertEqual(compiled_stride, expected.stride())
+        check(make_fx(fn, decomposition_table=inductor_decomps)(x)(x))
+
+        class M(torch.nn.Module):
+            def forward(self, t):
+                return op(t, groups)
+
+        check(torch.export.export(M(), (x,)).run_decompositions().module()(x))
 
     def test_uniform(self, device):
         size = (2, 3, 4, 5)
@@ -1218,6 +1307,7 @@ def forward(self, scores_1, mask_1, value_1):
     def do_cross_ref(self, device, dtype, op, *, run_all):
         test_keys = [
             (torch.device(device).type, dtype, op.name),
+            (torch.device(device).type, None, op.name),
             (None, dtype, op.name),
             (None, None, op.name),
         ]
@@ -1353,6 +1443,49 @@ instantiate_device_type_tests(TestDecomp, globals(), allow_xpu=True)
 
 class DecompOneOffTests(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyNativeDeviceTypes
+    @parametrize("memory_format", [torch.contiguous_format, torch.channels_last_3d])
+    @parametrize("resize_out", [False, True])
+    @parametrize("align_corners", [False, True])
+    def test_upsample_trilinear3d_out_layout(
+        self, device, memory_format, resize_out, align_corners
+    ):
+        op = aten.upsample_trilinear3d.out
+        ref = decomposition_table[op]
+        x = torch.randn(2, 3, 2, 3, 4, device=device).contiguous(
+            memory_format=memory_format
+        )
+        output_size = [4, 6, 8]
+        shape = (0,) if resize_out else (2, 3, *output_size)
+        expected = x.new_empty(shape)
+        actual = x.new_empty(shape)
+        self.assertIs(op(x, output_size, align_corners, out=expected), expected)
+        self.assertIs(ref(x, output_size, align_corners, out=actual), actual)
+        self.assertEqual(actual, expected, exact_stride=True)
+
+    @onlyNativeDeviceTypes
+    @parametrize("align_corners", [False, True])
+    @parametrize(
+        "op",
+        [
+            aten.upsample_linear1d.default,
+            aten.upsample_bilinear2d.default,
+            aten.upsample_trilinear3d.default,
+        ],
+        name_fn=lambda op: op._schema.name.split("::")[1],
+    )
+    def test_upsample_linear_large_values(self, device, op, align_corners):
+        # The difference between the two values is not representable in float32
+        ndim = len(op._schema.arguments) - 3
+        x = torch.tensor([-3e38, 3e38], device=device).repeat(
+            1, 1, *[2] * (ndim - 1), 1
+        )
+        output_size = [4] * ndim
+        expected = op(x, output_size, align_corners)
+        self.assertTrue(expected.isfinite().all())
+        actual = decomposition_table[op](x, output_size, align_corners)
+        self.assertEqual(actual, expected)
 
     @onlyNativeDeviceTypes
     @skipIfCrossRef
@@ -1836,10 +1969,10 @@ class DecompOneOffTests(TestCase):
                 )
             )
             actual_res = decomposed_res[0]
-            # Output has form (N, H, L, E), but should be continuous on (L, N, H, E)
-            # in order for subsequent view(L * N, H * E) to be valid.
-            # So permute(2, 0, 1, 3) before checking that tensor is contiguous
-            self.assertTrue(actual_res.permute(2, 0, 1, 3).is_contiguous())
+            # Native CPU flash attention allocates empty_like(query).
+            self.assertEqual(
+                actual_res.stride(), torch.empty_like(query_layer).stride()
+            )
 
             eager_res = op(
                 query_layer,
@@ -1851,6 +1984,44 @@ class DecompOneOffTests(TestCase):
             )
 
             self.assertTrue(torch.allclose(actual_res, eager_res, atol=atol, rtol=rtol))
+
+    @onlyCPU
+    @parametrize(
+        "make_query",
+        [
+            subtest(lambda randn: randn(2, 3, 4, 8), name="contiguous"),
+            subtest(lambda randn: randn(4, 2, 3, 8).permute(1, 2, 0, 3), name="mha"),
+            subtest(lambda randn: randn(2, 4, 3, 8).transpose(1, 2), name="bert"),
+        ],
+    )
+    def test_cpu_flash_attention_output_layout(self, device, make_query):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        def randn(*shape):
+            return torch.randn(*shape, device=device, dtype=torch.double)
+
+        query = make_query(randn).requires_grad_()
+        key = torch.randn_like(query, requires_grad=True)
+        value = torch.randn_like(query, requires_grad=True)
+        inputs = (query, key, value)
+        decompose = (
+            torch._decomp.decompositions.scaled_dot_product_flash_attention_for_cpu
+        )
+        expected = aten._scaled_dot_product_flash_attention_for_cpu(*inputs)[0]
+        actual = decompose(*inputs)[0]
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual.stride(), expected.stride())
+
+        with FakeTensorMode() as mode:
+            fake_inputs = tuple(mode.from_tensor(x) for x in inputs)
+            fake_actual = decompose(*fake_inputs)[0]
+        self.assertEqual(fake_actual.stride(), expected.stride())
+
+        grad = torch.randn_like(expected)
+        self.assertEqual(
+            torch.autograd.grad(actual, inputs, grad),
+            torch.autograd.grad(expected, inputs, grad),
+        )
 
     @onlyCPU
     def test_native_layer_norm_cpu_decomp(self, device):
@@ -1878,7 +2049,9 @@ class DecompOneOffTests(TestCase):
             self.assertEqual(o_ref.dtype, o.dtype)
 
     @onlyAccelerator
-    @unittest.skipIf(TEST_CUDA and not SM70OrLater, "triton requires CUDA with SM>=7.0")
+    @unittest.skipIf(
+        TEST_CUDA and not PLATFORM_SUPPORTS_TRITON, "triton requires CUDA with SM>=7.0"
+    )
     def test_rms_norm_decomp_cuda(self, device):
         @torch.compile
         def rms_norm_sinh(a, b, c):
@@ -1898,10 +2071,11 @@ class DecompOneOffTests(TestCase):
 
         # check RMSNorm was fused with sinh
         self.assertTrue("triton_per_fused__fused_rms_norm_sinh" in generated_codes[0])
-        self.assertTrue(
-            "triton_per_fused__fused_rms_norm__fused_rms_norm_backward_cosh_mul"
-            in generated_codes[1]
-        )
+        bw_name = "triton_per_fused__fused_rms_norm__fused_rms_norm_backward_cosh_mul"
+        if IS_WINDOWS:
+            # Inductor caps long fused kernel names on Windows (MAX_PATH).
+            bw_name = bw_name[: len("triton_per_") + 41]
+        self.assertTrue(bw_name in generated_codes[1])
 
     @onlyAccelerator
     @skipIfCrossRef

@@ -57,6 +57,11 @@ on:
         required: false
         type: string
         description: Desired python version
+      verify_attestations:
+        required: false
+        type: boolean
+        default: false
+        description: Before publishing, check that every file was attested for build_name by a job of this run
     secrets:
       github-token:
         required: true
@@ -97,13 +102,14 @@ jobs:
       SHA1: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Checkout PyTorch
-        uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+        uses: pytorch/test-infra/.github/actions/checkout-pytorch@main
         with:
           no-sudo: true
           submodules: "false"
           fetch-depth: "1"
           sparse-checkout: |
             .ci/pytorch/binary_upload.sh
+            .github/actions/verify-attestations
 
       - name: Configure AWS credentials(PyTorch account) for nightly
         if: ${{ github.event_name == 'push' && github.event.ref == 'refs/heads/nightly' }}
@@ -134,6 +140,16 @@ jobs:
         if: ${{ github.event_name == 'push' && (github.event.ref == 'refs/heads/nightly' || (startsWith(github.event.ref, 'refs/tags/') && !startsWith(github.event.ref, 'refs/tags/ciflow/'))) }}
         run: |
           echo "DRY_RUN=disabled" >> "$GITHUB_ENV"
+
+      # A job on a shared runner could have replaced the artifact since the build
+      - name: Verify build attestations
+        if: ${{ inputs.verify_attestations && env.DRY_RUN == 'disabled' }}
+        timeout-minutes: 15
+        uses: ./.github/actions/verify-attestations
+        with:
+          path: ${{ runner.temp }}/artifacts
+          build-name: ${{ inputs.build_name }}
+          github-token: ${{ secrets.github-token }}
 
       - name: Set UPLOAD_CHANNEL (only for tagged pushes)
         if: ${{ github.event_name == 'push' && startsWith(github.event.ref, 'refs/tags/') && !startsWith(github.event.ref, 'refs/tags/ciflow/') }}

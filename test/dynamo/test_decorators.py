@@ -2,10 +2,13 @@
 import base64
 import binascii
 import functools
+import linecache
 import operator
 import os
 import re
 import sys
+import traceback
+import typing
 import unittest
 import unittest.mock as mock
 from unittest.mock import patch
@@ -173,6 +176,133 @@ class DecoratorTests(PytreeRegisteringTestCase):
         with torch.compiler.set_stance("eager_on_recompile"):
             self.assertEqual(inner(x), x + 1)
             self.assertEqual(inner(x), x + 1)
+
+    def test_disable_wrapper_frames_are_eval_frame_frames(self):
+        # Stack-trace filters drop eval_frame.py's frames, so they must drop the
+        # generated wrapper's frames too.
+        @torch._dynamo.disable
+        def f():
+            raise ValueError
+
+        # Not assertRaises, which drops the traceback.
+        try:
+            f()
+        except ValueError as e:
+            wrapper_frame = traceback.extract_tb(e.__traceback__)[-2]
+        else:
+            self.fail("f() didn't raise")
+        eval_frame = torch._dynamo.eval_frame
+        self.assertEqual(wrapper_frame.filename, eval_frame.__file__)
+        # The template's last call of fn, the one outside export.
+        lines = eval_frame._DISABLE_WRAPPER_TEMPLATE.splitlines()
+        call = max(i for i, line in enumerate(lines) if "return _dynamo_fn(" in line)
+        self.assertEqual(
+            wrapper_frame.lineno, eval_frame._DISABLE_WRAPPER_TEMPLATE_LINE + call
+        )
+        # Read from eval_frame.py itself, so it's there at that line. Unstripped:
+        # the template has two such lines, indented differently.
+        source = linecache.getline(wrapper_frame.filename, wrapper_frame.lineno)
+        self.assertEqual(source.rstrip("\n"), lines[call])
+
+    @parametrize("stance", typing.get_args(torch._dynamo.eval_frame.StanceStr))
+    def test_disable_installs_stance_callback(self, stance):
+        # A disabled function runs with no callback (None), except under
+        # eager_on_recompile, which runs cached compiled code (False).
+        from torch._C._dynamo.eval_frame import get_eval_frame_callback
+
+        @torch._dynamo.disable
+        def callback_inside():
+            return get_eval_frame_callback()
+
+        with torch.compiler.set_stance(stance):
+            expected = False if stance == "eager_on_recompile" else None
+            self.assertIs(callback_inside(), expected)
+        self.assertIsNone(callback_inside())
+
+    def test_set_stance_rejects_invalid_stance(self):
+        from torch._C._dynamo.eval_frame import get_eval_frame_callback
+
+        @torch._dynamo.disable
+        def callback_inside():
+            return get_eval_frame_callback()
+
+        stance: typing.Any = "forced_eager"
+        with torch.compiler.set_stance("eager_on_recompile"):
+            with self.assertRaisesRegex(RuntimeError, "invalid torch.compile stance"):
+                torch.compiler.set_stance(stance)
+            # The previous stance, and its callback, stay in place.
+            eval_frame = torch._dynamo.eval_frame
+            self.assertEqual(eval_frame._stance.stance, "eager_on_recompile")
+            self.assertIs(callback_inside(), False)
+
+    def test_compiled_graph_honors_eager_on_recompile_stance(self):
+        # Compiled graphs use a C disable wrapper; it must run the graph under
+        # the same callback as the Python disable() would for the stance.
+        callbacks = []
+
+        def backend(gm, example_inputs):
+            def compiled_fn(*args):
+                callbacks.append(torch._C._dynamo.eval_frame.get_eval_frame_callback())
+                return gm(*args)
+
+            return compiled_fn
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        x = torch.randn(4)
+        fn(x)
+        with torch.compiler.set_stance("eager_on_recompile"):
+            fn(x)
+        fn(x)
+
+        self.assertEqual(callbacks, [None, False, None])
+
+    def test_compiled_graph_module_runs_hooks(self):
+        # A backend may return an nn.Module; disable() must still call it via
+        # Module.__call__ so its hooks run.
+        hook_calls = []
+
+        def backend(gm, example_inputs):
+            gm.register_forward_hook(lambda *args: hook_calls.append(1))
+            return gm
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        fn(torch.randn(4))
+        fn(torch.randn(4))
+
+        self.assertEqual(len(hook_calls), 2)
+
+    def test_compiled_graph_wrapped_module_runs_hooks(self):
+        # Same as above, but the backend returns a non-Module wrapper around a
+        # Module whose forward does not go through __call__.
+        hook_calls = []
+
+        class Inner(torch.nn.Module):
+            def __init__(self, gm):
+                super().__init__()
+                self.gm = gm
+
+            def forward(self, *args):
+                return self.gm.forward(*args)
+
+        def backend(gm, example_inputs):
+            inner = Inner(gm)
+            inner.register_forward_hook(lambda *args: hook_calls.append(1))
+            return torch._dynamo.disable(inner, recursive=False)
+
+        @torch.compile(backend=backend)
+        def fn(x):
+            return x + 1
+
+        fn(torch.randn(4))
+        fn(torch.randn(4))
+
+        self.assertEqual(len(hook_calls), 2)
 
     def test_disable_ignores_outer_wraps(self):
         def orig_inner():
@@ -2108,6 +2238,53 @@ class DecoratorTests(PytreeRegisteringTestCase):
             self.assertEqual(fn(x3), x3 + 1)
 
         self.assertEqual(cnts.frame_count, 2)
+
+    @parametrize("stance", ["eager_then_compile", "aot_eager_then_compile"])
+    @patch("torch._dynamo.eval_frame._EXAMPLE_INPUTS", None)
+    def test_set_stance_delayed_compile_with_make_fx(self, stance):
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def inner(a):
+            return a + 1
+
+        @torch.compile(backend=cnts)
+        def fn(x):
+            traced = make_fx(inner)(x)
+            return traced(x)
+
+        with torch.compiler.set_stance(stance):
+            x1 = torch.randn(2, 2)
+            self.assertEqual(fn(x1), x1 + 1)
+            x2 = torch.randn(2, 2)
+            self.assertEqual(fn(x2), x2 + 1)
+            x3 = torch.randn(2, 2)
+            self.assertEqual(fn(x3), x3 + 1)
+
+        # Under aot_eager_then_compile, call 1 runs aot_eager and the two
+        # graph-break resume frames share one co_firstlineno key; because
+        # make_fx returns a fresh GraphModule each call, each call recompiles.
+        expected_count = 1 if stance == "eager_then_compile" else 3
+        self.assertEqual(cnts.frame_count, expected_count)
+
+    @patch("torch._dynamo.eval_frame._EXAMPLE_INPUTS", None)
+    def test_set_stance_eager_then_compile_flex_attention_fwd(self):
+        from torch.nn.attention.flex_attention import flex_attention
+
+        cnts = torch._dynamo.testing.CompileCounterWithBackend("eager")
+
+        @torch.compile(backend=cnts)
+        def fn(q, k, v):
+            return flex_attention(q, k, v)
+
+        with torch.compiler.set_stance("eager_then_compile"):
+            for _ in range(3):
+                q, k, v = (torch.randn(1, 2, 64, 16) for _ in range(3))
+                out = fn(q, k, v)
+                self.assertEqual(out.shape, (1, 2, 64, 16))
+
+        self.assertEqual(cnts.frame_count, 1)
 
     def test_set_stance_force_eager(self):
         @torch.compile(backend="eager")

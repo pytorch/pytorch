@@ -313,6 +313,9 @@ if sys.platform == "win32":
             if platform.machine() != "ARM64":
                 ctypes.CDLL("vcruntime140_1.dll")
         except OSError:
+            # The vc_redist.x64.exe URL below is intentional on ARM64: the x64
+            # redistributable installs both the ARM64 and x64 runtimes.
+            # https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist#latest-supported-redistributable-version
             print(
                 textwrap.dedent(
                     """
@@ -1866,7 +1869,8 @@ def use_deterministic_algorithms(
         * :func:`torch.Tensor.index_copy` when called on a CPU or CUDA tensor
         * :func:`torch.Tensor.scatter` when `src` type is Tensor and called on CUDA tensor
         * :func:`torch.Tensor.scatter_reduce` when ``reduce='sum'`` or ``reduce='mean'`` and called on CUDA tensor
-        * :class:`torch.nn.MaxPool3d` when attempting to differentiate a CUDA tensor
+        * :class:`torch.nn.MaxPool3d` and :func:`torch.nn.functional.max_pool3d`
+          with ``return_indices=True`` when attempting to differentiate a CUDA or XPU tensor
         * :func:`torch.nn.functional.interpolate` with ``mode='bilinear'`` and ``antialias=False``
           when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.Embedding` when attempting to differentiate a CUDA tensor
@@ -1883,6 +1887,8 @@ def use_deterministic_algorithms(
     The following normally-nondeterministic operations will throw a
     :class:`RuntimeError` when ``mode=True``:
 
+        * :class:`torch.nn.MaxPool3d` and :func:`torch.nn.functional.max_pool3d`
+          with ``return_indices=False`` when attempting to differentiate a CUDA or XPU tensor
         * :class:`torch.nn.AvgPool3d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.AdaptiveAvgPool2d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.AdaptiveAvgPool3d` when attempting to differentiate a CUDA tensor
@@ -3211,6 +3217,8 @@ def compile(
     Optimizes given model/function using TorchDynamo and specified backend.
     If you are compiling an :class:`torch.nn.Module`, you can also use :meth:`torch.nn.Module.compile`
     to compile the module inplace without changing its structure.
+    To compile ahead of time and load the result in another process, see
+    :ref:`torch.precompile <torch.compiler_precompile>`.
 
     Concretely, for every frame executed within the compiled region, we will attempt
     to compile it and cache the compiled result on the code object for future
@@ -3484,6 +3492,14 @@ if "TORCH_CUDA_SANITIZER" in os.environ:
 # Populate magic methods on SymInt and SymFloat
 import torch.fx.experimental.sym_node
 from torch import compiler as compiler, fx as fx
+
+# torch.precompile is torch.compiler.precompile under a shorter name. The
+# sys.modules entry makes "import torch.precompile" resolve to it at runtime,
+# and torch/precompile.pyi does the same for type checkers.
+from torch.compiler import precompile as precompile
+
+
+sys.modules["torch.precompile"] = precompile
 
 
 class _TritonLibrary:

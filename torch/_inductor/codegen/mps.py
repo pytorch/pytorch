@@ -23,7 +23,13 @@ from torch.utils._sympy.value_ranges import ValueRanges
 from .. import config
 from ..codecache import code_hash, get_path
 from ..scheduler import WhyNoFuse
-from ..utils import ceildiv, get_bounds_index_expr, get_kernel_metadata, Placeholder
+from ..utils import (
+    ceildiv,
+    get_bounds_index_expr,
+    get_kernel_metadata,
+    Placeholder,
+    sympy_subs,
+)
 from ..virtualized import ops, OpsWrapper, V
 from .common import (
     CSEVariable,
@@ -736,15 +742,20 @@ class MetalKernel(SIMDKernel):
             atomic_type = f"c10::metal::AtomicType<{dtype_str}>"
             cast_var = f"reinterpret_cast<device {atomic_type}::type *>({var})"
             line = f"{atomic_type}::atomic_add({cast_var}, {self.index_to_str(index)}, {cast_val});"
-            # Past the reduction every thread holds the same value, so only one may accumulate it
-            if self.features.is_reduction() and not self.inside_reduction:
-                reduction_dim = next(t for t in self.range_trees if t.is_reduction)
-                line = f"if ({reduction_dim.name} == 0) {line}"
         else:
             raise RuntimeError(f"Unimplemented store mode {mode}")
         if self.inside_reduction:
             self.compute.writeline(DeferredLine(name, line))
         else:
+            if self.features.is_reduction() and self.max_threadgroup_size > 1:
+                # Past the reduction all lanes hold the same value, so only lane 0 stores.
+                # In-place stores wait until every lane has loaded the old value.
+                if self.mutations and not self.stores:
+                    self.stores.writeline(
+                        "threadgroup_barrier(metal::mem_flags::mem_device);"
+                    )
+                reduction_dim = next(t for t in self.range_trees if t.is_reduction)
+                line = f"if ({reduction_dim.name} == 0) {line}"
             self.stores.writeline(DeferredLine(name, line))
 
     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
@@ -1018,7 +1029,19 @@ class MetalKernel(SIMDKernel):
         raise NotImplementedError(reduction_type)
 
     def codegen_iteration_ranges_entry(self, entry: IterationRangesEntry) -> None:
+        """Map the linear thread or reduction index to a coordinate in this range."""
         index_expr = self.rename_indexing(entry.expr)
+        if self.index_dtype == "int" and index_expr.args:
+            # Divisors and moduli divide the guarded iteration space, so they
+            # fit in int32. Other uses of the same arguments may need 64 bits.
+            index_expr = sympy_subs(
+                index_expr,
+                {
+                    arg: f"static_cast<int>({arg})"
+                    for arg in index_expr.args[1:]
+                    if isinstance(arg, sympy.Symbol)
+                },
+            )
         index_str = self.sexpr(index_expr)  # type: ignore[misc]
 
         if not entry.is_reduction or (
@@ -1135,7 +1158,7 @@ class MetalKernel(SIMDKernel):
         """Prefixes of non-reduction ranges that may exceed the grid. These launch
         min(numel, grid_stride) threads that each loop over the range in grid_stride steps."""
         # 32-bit indexing already guards the whole iteration space to fit in int32
-        if self.get_index_dtype_as_torch_dtype() != torch.int64:
+        if self.get_index_dtype_and_disable_body_reuse() != torch.int64:
             return OrderedSet()
         return OrderedSet(
             t.prefix
@@ -1206,7 +1229,10 @@ class MetalKernel(SIMDKernel):
                     else:
                         dtype_str = self.dtype_to_str(dtype)
                     on_cpu = V.graph.is_zero_dim_cpu_buffer(outer)
-                    tensors.append((f"constant {dtype_str}*", inner, on_cpu))
+                    # Tensor view offsets can violate the 4-byte alignment
+                    # required for Metal constant buffers.
+                    qualifier = "constant" if on_cpu else "device const"
+                    tensors.append((f"{qualifier} {dtype_str}*", inner, on_cpu))
                 ints = list(self.args.sizevars.values())
 
                 # Write dynamic values as inputs

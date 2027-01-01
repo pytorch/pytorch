@@ -33,6 +33,12 @@ ToIValueAllowNumbersAsTensors::~ToIValueAllowNumbersAsTensors() {
   allow_numbers_as_tensors = old_;
 }
 
+bool opAllowsNumbersAsTensors(c10::Symbol symbol) {
+  return symbol.is_prims() || symbol.is_nvprims() ||
+      (symbol.is_aten() &&
+       at::should_allow_numbers_as_tensors(symbol.toUnqualString()));
+}
+
 // This is a hack to remove instances deleted in C++ from the PyBind cache
 // C++->Python. We need this because otherwise we may get the old Python object
 // if C++ creates a new object at the memory location of the deleted object.
@@ -613,9 +619,12 @@ py::object toPyObject(IValue ivalue) {
   } else if (ivalue.isTensor()) {
     auto tensor = std::move(ivalue).toTensor();
     if (tensor.unsafeGetTensorImpl()->is_wrapped_number()) {
-      TORCH_INTERNAL_ASSERT(
-          tensor.device().is_cpu() ||
-          (tensor._is_zerotensor() && tensor.dim() == 0));
+      // Device wrapped scalars (e.g., from searchsorted) must stay tensors:
+      // unwrapping reads host storage. ZeroTensors need no storage reads.
+      if (!tensor.device().is_cpu() && !tensor._is_zerotensor()) {
+        return py::cast(std::move(tensor));
+      }
+      TORCH_INTERNAL_ASSERT(tensor.device().is_cpu() || tensor.dim() == 0);
       auto py_tensor = py::cast(tensor);
       if (PyObject_HasAttrString(py_tensor.ptr(), "_wrapped_number")) {
         return py_tensor.attr("_wrapped_number");
@@ -924,6 +933,8 @@ py::object invokeOperatorFromPython(
   END_HANDLE_TH_ERRORS_PYBIND
 }
 
+// PyObject dispatch's fast path collects overloaded arguments the same way
+// (pyobject_dispatch_handle_torch_function in python_dispatch.cpp).
 std::optional<py::object> _maybe_handle_torch_function(
     const std::string& ns,
     const std::string& method_name,
@@ -1035,22 +1046,17 @@ py::object _get_operation_for_overload_or_packet(
 std::optional<InferredType> detail::_tryToInferTypeImpl(py::handle input) {
 #ifdef USE_DISTRIBUTED
   if (py::isinstance<c10d::ProcessGroup>(input)) {
+    // A FakeScriptObject of a ProcessGroup passes isinstance too. Keep the
+    // wrapper: a trace tells a group that is a graph input from one made in
+    // the graph by the object it is handed. get_process_group() in
+    // c10d/Functional.cpp unwraps it for a kernel.
+    if (py::hasattr(input, "real_obj")) {
+      return InferredType(PyObjectType::get());
+    }
     return InferredType(CapsuleType::get());
   }
   if (py::isinstance<c10d::ReduceOp>(input)) {
     return InferredType(CapsuleType::get());
-  }
-  // During Dynamo tracing with compile-on-one-rank (CooR), opaque reference
-  // types like ProcessGroup are wrapped in FakeScriptObject.  Python-level
-  // isinstance() sees through the wrapper (via CustomClassBaseMeta), but the
-  // C++ py::isinstance above does too -- yet the subsequent pybind11 cast would
-  // fail because FakeScriptObject is not a C++ bound object.  Detect this
-  // case by checking for the wrapped real_obj attribute.
-  if (py::hasattr(input, "real_obj")) {
-    py::object real = input.attr("real_obj");
-    if (py::isinstance<c10d::ProcessGroup>(real)) {
-      return InferredType(CapsuleType::get());
-    }
   }
 #endif
 

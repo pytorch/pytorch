@@ -20,14 +20,16 @@
 # bash -> cmd boundary is removed and the python.org .exe installer
 # runs directly under bash.
 #
-# amd64 builds several Pythons on one runner (see build_all.sh), so there each
-# minor gets its own install dir and each DESIRED_PYTHON its own venv, like the
-# macOS build. The installer registers the install machine-wide, and re-running
-# the same version's installer only modifies the registered install instead of
-# adding a second one. So 3.14 and 3.14t come from one install, which always
-# includes the free-threaded interpreter (3.13+). On Windows both interpreters
-# share the install's Lib/site-packages, so a cp314 numpy installed for 3.14
-# would satisfy, and break, the 3.14t build without the per-Python venv.
+# build_all.sh builds several Pythons on one runner, so each minor gets its own
+# install dir; on amd64 each DESIRED_PYTHON also gets its own venv here, like
+# the macOS build (arm64's build_pytorch.bat makes its own venv). The installer
+# registers the install (machine-wide on amd64, per user on arm64), and
+# re-running the same version's installer only modifies the registered install
+# instead of adding a second one. So 3.14 and 3.14t come from one install,
+# which always includes the free-threaded interpreter (3.13+). On Windows both
+# interpreters share the install's Lib/site-packages, so a cp314 numpy
+# installed for 3.14 would satisfy, and break, the 3.14t build without the
+# per-Python venv.
 
 set -e
 
@@ -65,9 +67,9 @@ else
     PYTHON_EXE_NAME="python.exe"
     EXPECT_GIL_DISABLED=0
 fi
-# amd64: one install per minor serves both the regular and the free-threaded
-# Python, so include the latter whenever the minor has one.
-if [[ "$PYTHON_ARCH" == amd64 && "$PYTHON_BASE" != 3.11 && "$PYTHON_BASE" != 3.12 ]]; then
+# One install per minor serves both the regular and the free-threaded Python,
+# so include the latter whenever the minor has one.
+if [[ "$PYTHON_BASE" != 3.11 && "$PYTHON_BASE" != 3.12 ]]; then
     ADDITIONAL_OPTIONS="Include_freethreaded=1"
 fi
 # Explicit per-minor patch pin. The old ".0" pin (gh-151035) froze every
@@ -104,7 +106,7 @@ if [[ "$PYTHON_ARCH" == arm64 ]]; then
         echo "DEPENDENCIES_DIR must be set for ARM64 Python installation" >&2
         exit 1
     fi
-    PYDIR="$(cygpath -u "$DEPENDENCIES_DIR")/Python"
+    PYDIR="$(cygpath -u "$DEPENDENCIES_DIR")/Python${PYTHON_BASE}"
     mkdir -p "$(dirname "$PYDIR")"
 fi
 PYDIR_W="$(cygpath -w "$PYDIR")"
@@ -120,7 +122,7 @@ if [[ -n "$ADDITIONAL_OPTIONS" ]]; then
 fi
 PS_INSTALL_ARGS="${PS_INSTALL_ARGS},'TargetDir=${PYDIR_W}'"
 
-if [[ "$PYTHON_ARCH" == amd64 && -x "$PYDIR/$PYTHON_EXE_NAME" ]]; then
+if [[ -x "$PYDIR/$PYTHON_EXE_NAME" ]]; then
     # An earlier Python of this minor on the same runner (build_all.sh).
     echo "Python ${PYTHON_BASE} is already installed at $PYDIR"
 else
@@ -205,7 +207,9 @@ else
     # the free-threaded test job rejects. Downstream build steps must use this exe
     # so the wheel's ABI tag matches DESIRED_PYTHON.
     export DESIRED_PYTHON_EXE="$PYDIR/$PYTHON_EXE_NAME"
-    if [[ "$PYTHON_ARCH" == arm64 && -n "${GITHUB_ENV:-}" && -n "${GITHUB_PATH:-}" ]]; then
+    # Not for build_all.sh (DESIRED_PYTHONS): each of its Pythons is used only
+    # by its own iteration, not by later steps.
+    if [[ "$PYTHON_ARCH" == arm64 && -z "${DESIRED_PYTHONS:-}" && -n "${GITHUB_ENV:-}" && -n "${GITHUB_PATH:-}" ]]; then
         printf 'DESIRED_PYTHON_EXE=%s\n' "$(cygpath -w "$DESIRED_PYTHON_EXE")" >> "$GITHUB_ENV"
         printf '%s\n' "$PYDIR_W" "$(cygpath -w "$PYDIR/Scripts")" "$(cygpath -w "$PYDIR/libs")" >> "$GITHUB_PATH"
     fi

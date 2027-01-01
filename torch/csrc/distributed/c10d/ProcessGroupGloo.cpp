@@ -1088,6 +1088,12 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::allreduce(
 
   work = GlooAllreduceRegistry()->Create(
       device.type(), context, inputs, opts.reduceOp, tag, seq_, opts.timeout);
+  TORCH_CHECK(
+      work,
+      "ProcessGroupGloo::allreduce: no allreduce implementation is registered ",
+      "for device type ",
+      device.type(),
+      " in this build of PyTorch");
 
   enqueue(work);
   return work;
@@ -1555,7 +1561,7 @@ class AsyncAllgatherCUDAWork : public AsyncAllgatherWork {
 class LambdaWork : public Work {
  public:
   LambdaWork(
-      std::function<void(void)> fn,
+      std::function<void()> fn,
       const std::vector<c10::intrusive_ptr<Work>>& works)
       : fn_(std::move(fn)), resultFuture_(collectResults(works)) {}
 
@@ -1594,7 +1600,7 @@ class LambdaWork : public Work {
         c10::AnyEnumType::get());
   }
 
-  std::function<void(void)> fn_;
+  std::function<void()> fn_;
   c10::intrusive_ptr<c10::ivalue::Future> resultFuture_;
 };
 
@@ -1820,6 +1826,10 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::allgather_coalesced(
       invalidArgument, output_lists, input_list.size(), getSize());
 
   assertSameDevice(invalidArgument, input_list);
+  const auto& device = input_list[0].device();
+  if (device.type() != at::kCPU && device.type() != at::kCUDA) {
+    invalidArgument(c10::str("unsupported device type ", device.type()));
+  }
 
   // Expect i'th tensor of each list from 'output_lists' match i'th tensor
   // from 'input_list' in type and size.
@@ -2763,6 +2773,9 @@ static at::Tensor& checkSingleTensor(std::vector<at::Tensor>& tensors) {
   }
   if (tensor.is_sparse()) {
     TORCH_CHECK(false, "input tensor has to be dense");
+  }
+  if (!tensor.is_cpu() && !tensor.is_cuda()) {
+    TORCH_CHECK(false, "unsupported device type ", tensor.device().type());
   }
   return tensor;
 }

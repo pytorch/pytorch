@@ -270,7 +270,7 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
       [computeEncoder setComputePipelineState:indexCopyPSO];
       mtl_setArgs(computeEncoder, result, source, index);
       if (is_dense) {
-        const auto inner = result.stride(dim);
+        const auto inner = c10::multiply_integers(result.sizes().slice(dim + 1));
         const auto outer = slice_numel / inner;
         mtl_setArgs<3>(computeEncoder, dim_size, inner, indices_numel);
         auto maxTG = [indexCopyPSO maxTotalThreadsPerThreadgroup];
@@ -318,12 +318,6 @@ static void nonzero_impl_mps(const Tensor& self, Tensor& out_, std::optional<int
               max_elements ? "nonzero_static" : "nonzero",
               ": Expected out tensor to have scalar type Long but got scalar type ",
               out_.scalar_type());
-  TORCH_CHECK(self.device() == out_.device(),
-              "expected self and out to be on the same device, but got out on ",
-              out_.device(),
-              " and self on ",
-              self.device());
-  TORCH_CHECK(out_.is_mps());
 
   Tensor input = self.contiguous();
   const int64_t nDim = self.dim();

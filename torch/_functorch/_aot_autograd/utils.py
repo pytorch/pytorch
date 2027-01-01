@@ -108,6 +108,30 @@ def partial_flatten_asdict(obj: object) -> Any:
         return obj
 
 
+# _dynamo_propagated_dynamic_indices: A guardless attribute for cross-graph-break
+# dynamism propagation. When AOTAutograd traces a graph and discovers that output
+# dimensions are symbolic (dynamic), it stamps this attribute on the output tensors
+# at runtime. This tells Dynamo to treat those dims as weakly dynamic when the tensor
+# appears as input to a subsequent graph (e.g., after a graph break), avoiding
+# unnecessary specialization and recompilation.
+#
+# Unlike _dynamo_weak_dynamic_indices (which is user-facing, set via maybe_mark_dynamic(),
+# and guarded on), this attribute is compiler-internal and NOT guarded on. This avoids
+# the problem where the compiler mutating an input tensor's attributes (through an
+# input-aliased output) would cause a spurious guard failure and recompilation.
+#
+# Note: this is best-effort. Eager code does not propagate
+# _dynamo_propagated_dynamic_indices, so there is no guarantee that the next graph
+# will have proper dynamism information. It only helps when the output of one compiled
+# graph feeds directly into the next.
+def mark_dynamo_propagated_dynamic_indices(t: torch.Tensor, dims: set[int]) -> None:
+    if hasattr(t, "_dynamo_propagated_dynamic_indices"):
+        # pyrefly: ignore [missing-attribute]
+        t._dynamo_propagated_dynamic_indices |= dims
+    else:
+        t._dynamo_propagated_dynamic_indices = dims.copy()  # type: ignore[attr-defined]
+
+
 @overload
 def normalize_as_list(x: _T) -> list[_T]: ...
 @overload
@@ -791,7 +815,13 @@ def copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
 
     This function supports matching forward and backward nodes across different
     subgraphs (e.g., in recursive submodules from HOPs), enabling backward nodes
-    in any submodule to match forward nodes in any submodule.
+    in any submodule to match forward nodes in any submodule. seq_nr is not unique
+    across subgraphs: nodes of a HOP's forward subgraph (e.g. cond/while_loop/map/
+    switch forward branches) share the HOP node's seq_nr, and the first forward
+    node seen for a seq_nr wins, root graph first. What matters is that the
+    seq_nr of backward-subgraph nodes does not collide with that of unrelated
+    forward nodes, so HOP backward subgraphs must keep their seq_nr when
+    re-traced (see `fx_traceback._preserve_node_seq_nr`).
     """
 
     # Build a global mapping of seq_nr to forward nodes across all subgraphs
@@ -863,7 +893,7 @@ def contain_metadata_mutation_ops(module: torch.fx.GraphModule) -> bool:
     return False
 
 
-_GRAPHSAFE_RNG_DEVICE_TYPES: set[str] = {"cuda"}
+_GRAPHSAFE_RNG_DEVICE_TYPES: set[str] = {"cuda", "xpu"}
 
 
 def register_graphsafe_rng_device_type(device_type: str) -> None:

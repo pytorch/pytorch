@@ -20,6 +20,7 @@ struct StashTorchDispatchModeGuard {
     }
   }
 
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~StashTorchDispatchModeGuard() {
     if (saved_mode_key_.has_value()) {
       c10::impl::TorchDispatchModeTLS::set_mode(

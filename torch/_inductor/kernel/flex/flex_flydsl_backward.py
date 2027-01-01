@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import sympy
 
@@ -10,7 +10,7 @@ from torch.nn.attention.flex_attention import _LARGE_SPARSE_BLOCK_SIZE
 
 from ...codegen.flydsl.flydsl_template import FlyDSLTemplate
 from ...codegen.flydsl.flydsl_utils import runtime_available
-from ...ir import FixedLayout, ShapeAsConstantBuffer, Subgraph, TensorBox
+from ...ir import ExternKernel, FixedLayout, ShapeAsConstantBuffer, Subgraph, TensorBox
 from ...lowering import empty_strided
 from ...select_algorithm import autotune_select_algorithm
 from ...virtualized import V
@@ -21,8 +21,7 @@ from ..vendored_templates.flydsl.kernels.flex_attn_bwd_utils import (
     MAX_DQ_WORKSPACE_BYTES,
 )
 from .common import (
-    create_indices_fake,
-    create_num_blocks_fake_generator,
+    block_mask_input_gen_fns,
     freeze_irnodes,
     infer_dense_strides,
     load_flex_template,
@@ -312,6 +311,8 @@ def create_flydsl_flex_attention_backward_kernel(
     )
     if config is None:
         return None
+    # The FlyDSL kernel indexes LSE as a dense [B, H, seq_len_q] buffer.
+    logsumexp = cast(TensorBox, ExternKernel.require_contiguous(logsumexp))
     if (
         kv_num_blocks is None
         or kv_indices is None
@@ -454,12 +455,7 @@ def create_flydsl_flex_attention_backward_kernel(
         choices,
         input_nodes,
         output_layout,
-        input_gen_fns={
-            8: create_num_blocks_fake_generator(kv_indices),
-            9: create_indices_fake,
-            10: create_num_blocks_fake_generator(full_kv_indices),
-            11: create_indices_fake,
-        },
+        input_gen_fns=block_mask_input_gen_fns(8, [kv_indices, full_kv_indices]),
         return_multi_template=False,
     )
     return (template_output, grad_key, grad_value, tuple())
