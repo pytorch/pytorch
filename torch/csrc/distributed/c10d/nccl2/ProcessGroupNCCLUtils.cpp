@@ -4,14 +4,20 @@
 
 #include <torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCL.hpp>
 
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/util/flat_hash_map.h>
+#include <c10/util/hash.h>
 #include <nccl.h>
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NCCLCachingAllocatorHook.hpp>
 #include <algorithm>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -108,6 +114,66 @@ void createPreMulSum(
       comm,
       nccl_api->redOpCreatePreMulSum(op, scalar, dataType, residence, comm),
       "NCCL redOpCreatePreMulSum failed");
+}
+
+// This utility function gets a stream that is guaranteed not to be
+// part of another stream capture. This is intended to prevent
+// problems cited in #185836, due to pytorch's current fixed size pool
+// of 32 streams. This will return the currently capturing internal
+// stream for current_stream's capture if one already exists.
+//
+// We maintain a process-lifetime stream pool
+// CUDACachingAllocator::recordStream() calls can make a cudaStream_t
+// outlive the ProcessGroupNCCL instance.
+cudaStream_t getStreamForThisCapture(
+    const at::cuda::CUDAStream& current_stream,
+    int priority,
+    at::cuda::CUDAEvent& dependency_event) {
+  const auto capture_info =
+      c10::cuda::captureInfoMayInitCtx(current_stream.stream());
+  TORCH_INTERNAL_ASSERT(
+      capture_info.status == c10::cuda::CaptureStatus::Active,
+      "getStreamForThisCapture requires a capturing stream");
+  const auto capture_id = capture_info.id;
+  const auto device = current_stream.device_index();
+  auto sync_stream = [&](const at::cuda::CUDAStream& stream) {
+    dependency_event.record(current_stream);
+    dependency_event.block(stream);
+    return stream.stream();
+  };
+
+  static std::mutex pool_mutex;
+  using StreamPool = std::vector<at::cuda::CUDAStream>;
+  using StreamPoolKey = std::pair<c10::DeviceIndex, int>;
+  static ska::flat_hash_map<StreamPoolKey, StreamPool, c10::hash<StreamPoolKey>>
+      pools;
+  std::lock_guard<std::mutex> lock(pool_mutex);
+  auto& streams = pools[{device, priority}];
+  std::optional<at::cuda::CUDAStream> idle_stream;
+  // Scanning the pool makes N nested captures take O(N^2) queries.
+  // We cannot use a hash table keyed on capture id because we have no
+  // way to know when a stream exits stream capture. If we could
+  // register a callback here that runs when cudaStreamEndCapture()
+  // runs, we could fix the quadratic growth.
+  for (const auto& stream : streams) {
+    auto info = c10::cuda::captureInfoMayInitCtx(stream.stream());
+    if (info.status == c10::cuda::CaptureStatus::Active &&
+        info.id == capture_id) {
+      return sync_stream(stream);
+    }
+    if (info.status == c10::cuda::CaptureStatus::None && !idle_stream) {
+      idle_stream = stream;
+    }
+  }
+  if (!idle_stream) {
+    cudaStream_t raw_stream = nullptr;
+    C10_CUDA_CHECK(cudaStreamCreateWithPriority(
+        &raw_stream, cudaStreamNonBlocking, priority));
+    idle_stream = at::cuda::getStreamFromExternal(raw_stream, device);
+    streams.push_back(*idle_stream);
+  }
+  // Join before unlocking so another capture cannot take the same idle stream.
+  return sync_stream(*idle_stream);
 }
 
 } // namespace
@@ -478,15 +544,18 @@ void ProcessGroupNCCL::enqueueWork(
   if (getGraphCaptureMode()) {
     auto capture_info = c10::cuda::captureInfoMayInitCtx(stream);
     if (capture_info.status == c10::cuda::CaptureStatus::Active) {
-      std::lock_guard<std::mutex> lock(graph_capture_work_mutex_);
-
-      // Check if this is the first work object for this graph
-      bool is_first_work = graph_capture_work_refs_[capture_info.id].empty();
-
-      graph_capture_work_refs_[capture_info.id].push_back(work->state_);
+      bool is_first_work = false;
+      {
+        std::lock_guard<std::mutex> lock(graph_capture_work_mutex_);
+        auto& graph_work_refs = graph_capture_work_refs_[capture_info.id];
+        is_first_work = graph_work_refs.empty();
+        graph_work_refs.push_back(work->state_);
+      }
 
       // If this is the first work object for this graph, set up automatic
-      // cleanup
+      // cleanup. Do not hold graph_capture_work_mutex_ here: HIP runs
+      // graphCleanupCallback while holding a runtime lock that the user object
+      // APIs called by retainGraphUserObject also take.
       if (is_first_work) {
         c10::cuda::retainGraphUserObject(
             capture_info.graph,
@@ -531,21 +600,41 @@ void ProcessGroupNCCL::drainRetiredGraphWork() {
 
 cudaStream_t ProcessGroupNCCL::getOperationStream(bool async_op) {
   c10::cuda::CUDAGuard gpuGuard(device_);
-  if (async_op) {
-    auto current_stream = at::cuda::getCurrentCUDAStream(device_.index());
-    TORCH_CHECK(
-        dependency_event_.has_value() && internal_stream_.has_value(),
-        "NCCL stream resources are not initialized");
-    auto& dependency_event = dependency_event_.value();
-    auto& internal_stream = internal_stream_.value();
-
-    dependency_event.record(current_stream);
-    dependency_event.block(internal_stream);
-
-    return internal_stream.stream();
-  } else {
-    return at::cuda::getCurrentCUDAStream(device_.index()).stream();
+  auto device = device_.index();
+  auto current_stream = at::cuda::getCurrentCUDAStream(device);
+  if (!async_op) {
+    return current_stream.stream();
   }
+  TORCH_CHECK(
+      dependency_event_.has_value() && internal_stream_.has_value(),
+      "NCCL stream resources are not initialized");
+  auto& dependency_event = dependency_event_.value();
+  const auto& internal_stream = internal_stream_.value();
+  auto sync_stream = [&](const at::cuda::CUDAStream& stream) {
+    dependency_event.record(current_stream);
+    dependency_event.block(stream);
+    return stream.stream();
+  };
+
+  if (C10_LIKELY(!c10::cuda::CUDACachingAllocator::isCaptureContext(device))) {
+    return sync_stream(internal_stream);
+  }
+
+  // Otherwise, current stream is capturing. Put the internal stream
+  // into capture mode if it isn't already in capture mode for this
+  // capture.
+  auto cur_info = c10::cuda::captureInfoMayInitCtx(current_stream.stream());
+  auto nccl_info = c10::cuda::captureInfoMayInitCtx(internal_stream.stream());
+  if (nccl_info.status != c10::cuda::CaptureStatus::Active ||
+      nccl_info.id == cur_info.id) {
+    return sync_stream(internal_stream);
+  }
+
+  // We reach this point only if more than one stream capture is
+  // happening at once. See getStreamForThisCapture() comment for
+  // details.
+  return getStreamForThisCapture(
+      current_stream, internal_stream.priority(), dependency_event);
 }
 
 void ProcessGroupNCCL::ensureTensorContiguous(const at::Tensor& tensor) {
@@ -580,6 +669,56 @@ void ProcessGroupNCCL::attachMemoryHook() {
 
 void ProcessGroupNCCL::detachMemoryHook() {
   NCCLCachingAllocatorHook::getInstance().deregisterComm(this);
+  // The hook dropped the registrations it made. After an abort, NCCL freed the
+  // rest with the communicator.
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  if (nccl_comm_ != nullptr) {
+    for (const auto& [addr, handle] : memoryRegistrationHandles_) {
+      if (handle.winHandle != nullptr) {
+        NCCL_CHECK_IGNORE(
+            nccl_api_,
+            nccl_api_->commWindowDeregister(nccl_comm_, handle.winHandle),
+            "ncclCommWindowDeregister failed for segment");
+      }
+      NCCL_CHECK_IGNORE(
+          nccl_api_,
+          nccl_api_->commDeregister(nccl_comm_, handle.regHandle),
+          "ncclCommDeregister failed for segment");
+    }
+  }
+  memoryRegistrationHandles_.clear();
+}
+
+void ProcessGroupNCCL::abortCommAndDetachMemory(
+    std::chrono::milliseconds timeout,
+    std::string_view operation,
+    bool ignoreErrors) {
+  try {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    abortCommLocked(timeout);
+  } catch (const std::exception& e) {
+    detachMemoryHook();
+    if (!ignoreErrors) {
+      throw;
+    }
+    TC_LOG(ERROR, this) << operation << ": " << e.what();
+    return;
+  }
+  detachMemoryHook();
+}
+
+void ProcessGroupNCCL::abortCommLocked(std::chrono::milliseconds timeout) {
+  if (nccl_comm_ == nullptr) {
+    return;
+  }
+  retireComm();
+  auto comm = std::exchange(nccl_comm_, nullptr);
+  waitForNcclCompletion(
+      *nccl_api_,
+      comm,
+      nccl_api_->commAbort(comm),
+      timeout,
+      "NCCL Abort failed");
 }
 
 void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
@@ -599,10 +738,10 @@ void ProcessGroupNCCL::register_address(
     void* addr,
     size_t len,
     const std::optional<c10::MempoolId_t>& pool) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return;
   }
-  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   TORCH_CHECK(
       !memoryRegistrationHandles_.count(addr),
       "Memory already registered with NCCL");
@@ -639,10 +778,10 @@ void ProcessGroupNCCL::register_address(
 void ProcessGroupNCCL::deregister_address(
     void* addr,
     bool from_allocator_hook) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return;
   }
-  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   auto it = memoryRegistrationHandles_.find(addr);
   if (it == memoryRegistrationHandles_.end()) {
     return;
@@ -694,6 +833,9 @@ ProcessGroupNCCL::RegistrationMap::iterator ProcessGroupNCCL::
 std::pair<ncclWindow_t, size_t> ProcessGroupNCCL::lookupSegmentWindow(
     const void* ptr) {
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  if (nccl_comm_ == nullptr) {
+    return {nullptr, 0};
+  }
   auto it = findContainingRegistrationLocked(ptr);
   if (it == memoryRegistrationHandles_.end() ||
       it->second.winHandle == nullptr) {
@@ -705,10 +847,10 @@ std::pair<ncclWindow_t, size_t> ProcessGroupNCCL::lookupSegmentWindow(
 }
 
 ncclResult_t ProcessGroupNCCL::ensureSegmentWindow(const void* ptr) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return ncclInvalidUsage;
   }
-  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   auto it = findContainingRegistrationLocked(ptr);
   if (it == memoryRegistrationHandles_.end()) {
     return ncclInvalidArgument;

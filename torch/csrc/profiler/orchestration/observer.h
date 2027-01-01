@@ -17,6 +17,7 @@ enum class C10_API_ENUM ActivityType {
   HPU, // HPU kernels, runtime
   MTIA, // MTIA kernels, runtime
   PrivateUse1, // PrivateUse1 kernels, runtime
+  MPS, // Metal kernels
   NUM_KINETO_ACTIVITIES, // must be the last one
 };
 
@@ -24,7 +25,8 @@ inline std::string actToString(ActivityType t) {
   const std::array<
       std::string,
       static_cast<size_t>(ActivityType::NUM_KINETO_ACTIVITIES)>
-      ActivityTypeNames = {"CPU", "XPU", "CUDA", "MTIA", "PrivateUse1"};
+      ActivityTypeNames = {
+          "CPU", "XPU", "CUDA", "HPU", "MTIA", "PrivateUse1", "MPS"};
   return ActivityTypeNames[static_cast<int>(t)];
 }
 
@@ -57,7 +59,6 @@ struct TORCH_API ExperimentalConfig {
       bool verbose = false,
       std::vector<std::string> performance_events = {},
       bool enable_cuda_sync_events = false,
-      bool adjust_profiler_step = false,
       bool disable_external_correlation = false,
       bool profile_all_threads = false,
       bool capture_overload_names = false,
@@ -79,13 +80,6 @@ struct TORCH_API ExperimentalConfig {
    * This feature is new and currently disabled by default.
    */
   bool enable_cuda_sync_events;
-  /*
-   * Deprecated no-op. Used to align ProfilerStep annotations with their parent
-   * Python event; removed because the alignment made downstream tools
-   * misreport step durations. Retained so the Python layer can detect it and
-   * warn, and so the constructor's argument order stays stable.
-   */
-  bool adjust_profiler_step;
   /*
    * Controls whether or not external correlation is disabled. This is used to
    * lower the amount of events received by CUPTI as correlation events are

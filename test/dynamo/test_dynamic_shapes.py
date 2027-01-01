@@ -1,36 +1,53 @@
 # Owner(s): ["module: dynamo"]
+import unittest
 import warnings
 
 from torch._dynamo import config
 from torch._dynamo.testing import make_test_cls_with_patches
 from torch.fx.experimental import _config as fx_config
-from torch.testing._internal.common_utils import periodic, slowTest, TEST_Z3
+from torch.testing._internal.common_utils import IS_S390X, periodic, slowTest, TEST_Z3
 
 
 try:
     from . import (
         test_aot_autograd,
+        test_closures,
         test_ctx_manager,
+        test_dataclasses,
         test_export,
         test_functions,
+        test_guards,
         test_higher_order_ops,
+        test_itertools,
+        test_list,
         test_misc,
         test_modules,
+        test_namedtuples,
+        test_numpy,
         test_repros,
         test_sdpa,
+        test_sets,
         test_subgraphs,
     )
 except ImportError:
     import test_aot_autograd
+    import test_closures
     import test_ctx_manager
+    import test_dataclasses
     import test_export
     import test_functions
+    import test_guards
     import test_higher_order_ops
+    import test_itertools
+    import test_list
     import test_misc
 
     import test_modules
+    import test_namedtuples
+    import test_numpy
     import test_repros
     import test_sdpa
+    import test_sets
     import test_subgraphs
 
 
@@ -68,12 +85,20 @@ def make_dynamic_cls(cls):
 
 
 tests = [
+    test_closures.ClosureTests,
     test_ctx_manager.CtxManagerTests,
+    test_dataclasses.DataclassTests,
     test_functions.FunctionTests,
+    test_guards.GuardTests,
+    test_itertools.ItertoolsTests,
+    test_list.SequenceTracingTests,
     test_misc.MiscTests,
+    test_namedtuples.NamedTupleTests,
+    test_numpy.NumpyTests,
     test_repros.ReproTests,
     test_modules.NNModuleTests,
     test_export.ExportTests,
+    test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
     test_higher_order_ops.HigherOrderOpTests,
     test_higher_order_ops.FuncTorchHigherOrderOpTests,
@@ -100,6 +125,12 @@ DynamicShapesExportTests.test_retracibility_nested_list_out_dynamic_shapes = slo
 DynamicShapesMiscTests.test_torch_size_tensor_index_scalar_constant_dynamic_shapes = periodic(  # noqa: F821
     DynamicShapesMiscTests.test_torch_size_tensor_index_scalar_constant_dynamic_shapes  # noqa: F821
 )
+
+# Skip test_recursion_depth_guards on s390x due to recursion depth issues
+DynamicShapesMiscTests.test_recursion_depth_guards_dynamic_shapes = unittest.skipIf(  # noqa: F821
+    IS_S390X,
+    "test_recursion_depth_guards_nested_graph_breaks fails on s390x and python 3.12",
+)(DynamicShapesMiscTests.test_recursion_depth_guards_dynamic_shapes)  # noqa: F821
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests

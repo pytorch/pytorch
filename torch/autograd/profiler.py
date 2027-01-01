@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import copy
 import logging
+import os
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable
@@ -23,6 +24,7 @@ from torch.autograd import (
     _kineto_step,
     _prepare_profiler,
     _ProfilerResult,
+    _stop_profiler_collection,
     _supported_activities,
     _toggle_collection_dynamic,
     DeviceType,
@@ -34,6 +36,7 @@ from torch.autograd import (
 from torch.autograd.profiler_util import (
     _filter_name,
     _filter_stack_entry,
+    _KINETO_KERNEL_DEVICE_TYPES,
     _rewrite_name,
     EventList,
     FunctionEvent,
@@ -57,6 +60,13 @@ __all__ = [
     "FunctionEvent",
     "MemRecordsAcc",
 ]
+
+_WITH_MODULES_DEPRECATION_MSG = (
+    "with_modules is deprecated and will be removed in a future release; "
+    "stop passing it. It only collects data for TorchScript models, which "
+    "are themselves deprecated, and does nothing in eager mode. Use "
+    "with_stack=True, which records nn.Module events for eager models."
+)
 
 try:
     # Available in Python >= 3.2
@@ -127,7 +137,8 @@ class profile:
 
         use_device (str, optional): Enables timing of device events.
             Adds approximately 4us of overhead to each tensor operation when use cuda.
-            The valid devices options are 'cuda', 'xpu', 'mtia' and 'privateuseone'.
+            The valid device options are 'cuda', 'xpu', 'mps', 'mtia', 'hpu' and 'privateuseone'.
+            MPS timing commits a command buffer after each profiled Metal kernel.
 
         record_shapes (bool, optional): If shapes recording is set, information
             about input dimensions will be collected. This allows one to see which
@@ -154,8 +165,9 @@ class profile:
             module B's forward which contains an aten::add op,
             then aten::add's module hierarchy is A.B
 
-            .. deprecated::
+            .. deprecated:: 2.15
                 ``with_modules`` is deprecated and will be removed in a future version.
+                Passing it with any value, including ``False``, warns.
                 It only collects data for TorchScript models, which are themselves
                 deprecated, and does nothing in eager mode. Use ``with_stack=True``,
                 which records ``nn.Module`` events for eager models.
@@ -221,7 +233,7 @@ class profile:
         with_flops=False,
         profile_memory=False,
         with_stack=False,
-        with_modules=False,
+        with_modules=None,
         use_kineto=False,
         use_cpu=True,
         experimental_config=None,
@@ -231,6 +243,8 @@ class profile:
         activity_filters: dict[ProfilerActivity, set[str]] | None = None,
         _profiler_extensions: dict[str, str] | None = None,
     ):
+        if with_modules is not None:
+            warn(_WITH_MODULES_DEPRECATION_MSG, FutureWarning, stacklevel=2)
         self.enabled: bool = enabled
         if not self.enabled:
             return
@@ -246,7 +260,7 @@ class profile:
         self.record_shapes |= self.with_flops
         self.profile_memory = profile_memory
         self.with_stack = with_stack
-        self.with_modules = with_modules
+        self.with_modules = bool(with_modules)
         self.use_cpu = use_cpu
         self.acc_events = acc_events
         if experimental_config is None:
@@ -259,22 +273,6 @@ class profile:
             )
             experimental_config = copy.copy(experimental_config)
             experimental_config.trace_only = False
-        if experimental_config.adjust_profiler_step:
-            warn(
-                "adjust_profiler_step is deprecated and ignored. It will be "
-                "removed in a future release.",
-                FutureWarning,
-                stacklevel=2,
-            )
-        if with_modules:
-            warn(
-                "with_modules is deprecated and will be removed in a future release. "
-                "It only collects data for TorchScript models, which are themselves "
-                "deprecated, and does nothing in eager mode. Use with_stack=True, "
-                "which records nn.Module events for eager models.",
-                FutureWarning,
-                stacklevel=2,
-            )
         self.experimental_config = experimental_config
         self.kineto_results: _ProfilerResult | None = None
         self.profiling_start_time_ns = 0
@@ -292,7 +290,7 @@ class profile:
                 )
 
         if self.use_device is not None:
-            VALID_DEVICE_OPTIONS = ["cuda", "xpu", "mtia", "hpu"]
+            VALID_DEVICE_OPTIONS = ["cuda", "xpu", "mps", "mtia", "hpu"]
             if _get_privateuse1_backend_name() != "privateuseone":
                 VALID_DEVICE_OPTIONS.append(_get_privateuse1_backend_name())
             if self.use_device not in VALID_DEVICE_OPTIONS:
@@ -307,6 +305,13 @@ class profile:
 
             if self.use_device == "xpu" and not torch.xpu.is_available():
                 warn("XPU is not available, disabling XPU profiling", stacklevel=2)
+                self.use_device = None
+
+            if (
+                self.use_device == "mps"
+                and ProfilerActivity.MPS not in _supported_activities()
+            ):
+                warn("MPS profiling is unavailable, disabling it", stacklevel=2)
                 self.use_device = None
 
             if self.use_device == "hpu" and not (
@@ -333,6 +338,8 @@ class profile:
                     "Legacy XPU profiling is not supported. Requires use_kineto=True on XPU devices."
                 )
             self.kineto_activities.add(ProfilerActivity.XPU)
+        elif self.use_device == "mps":
+            self.kineto_activities.add(ProfilerActivity.MPS)
         elif self.use_device == "mtia":
             if not (use_kineto and ProfilerActivity.MTIA in _supported_activities()):
                 raise AssertionError(
@@ -425,6 +432,11 @@ class profile:
         self._stats.profiler_enable_call_duration_us = int((t1 - t0) / 1000)
         self.profiling_start_time_ns = t1
 
+    def _stop_collection(self) -> None:
+        self.profiling_end_time_ns = perf_counter_ns()
+        _stop_profiler_collection()
+        _run_on_profiler_stop()
+
     def __exit__(self, exc_type, exc_val, exc_tb):
         if not self.enabled:
             return
@@ -443,7 +455,9 @@ class profile:
         self.kineto_results = _disable_profiler()
         t1 = perf_counter_ns()
         self._stats.profiler_disable_call_duration_us = int((t1 - t0) / 1000)
-        self.profiling_end_time_ns = t0
+        # A window that _stop_collection() ended keeps its end.
+        if self.profiling_end_time_ns <= self.profiling_start_time_ns:
+            self.profiling_end_time_ns = t0
 
         _run_on_profiler_stop()
 
@@ -577,6 +591,29 @@ class profile:
 
     export_chrome_trace.__doc__ = EventList.export_chrome_trace.__doc__
 
+    def export_perfetto_trace(self, path):
+        """
+        Exports the collected trace in Perfetto native protobuf (.pftrace) format.
+        Writes directly to ``path`` without compression.
+        """
+        if not kineto_available():
+            raise RuntimeError(
+                "export_perfetto_trace() requires PyTorch built with Kineto support"
+            )
+        kineto_results = getattr(self, "kineto_results", None)
+        if kineto_results is None:
+            raise RuntimeError(
+                "Profiler must be exited before exporting perfetto trace"
+            )
+        path = os.fspath(path)
+        if path.endswith((".gz", ".zst")):
+            raise ValueError(
+                "Compressed output (.gz/.zst) is not supported by "
+                "torch.autograd.profiler.profile.export_perfetto_trace(); "
+                "use torch.profiler.profile.export_perfetto_trace() instead"
+            )
+        kineto_results.save_perfetto(path)
+
     def export_stacks(self, path: str, metric: str = "self_cpu_time_total"):
         self._ensure_function_events()
         if self._function_events is None:
@@ -670,17 +707,10 @@ class profile:
             )
 
         def _device_memory_usage(mem_record):
-            return (
-                mem_record.nbytes()
-                if mem_record.device_type()
-                in [
-                    DeviceType.CUDA,
-                    DeviceType.PrivateUse1,
-                    DeviceType.HIP,
-                    DeviceType.XPU,
-                ]
-                else 0
-            )
+            device = mem_record.device_type()
+            if device in _KINETO_KERNEL_DEVICE_TYPES or device == DeviceType.HIP:
+                return mem_record.nbytes()
+            return 0
 
         # Create and return FunctionEvent list, which contains all function events
         # Here 2 function events are created:
@@ -800,11 +830,7 @@ class profile:
                 and fe.id in device_corr_map
             ):
                 for f_evt in device_corr_map[fe.id]:
-                    if f_evt.device_type in [
-                        DeviceType.CUDA,
-                        DeviceType.PrivateUse1,
-                        DeviceType.XPU,
-                    ]:
+                    if f_evt.device_type in _KINETO_KERNEL_DEVICE_TYPES:
                         fe.append_kernel(
                             f_evt.name,
                             f_evt.device_index,

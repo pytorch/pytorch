@@ -14,6 +14,8 @@
     :nosignatures:
 
     is_available
+    is_initialized
+    device
     device_count
     synchronize
     get_rng_state
@@ -51,9 +53,32 @@
 .. autosummary::
     :toctree: generated
     :nosignatures:
+    :template: autosummary/classnoinheritance.rst
 
     event.Event
 
+```
+
+## MPS Stream
+
+```{eval-rst}
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+    :template: autosummary/classnoinheritance.rst
+
+    Stream
+```
+
+```{eval-rst}
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+
+    stream
+    current_stream
+    default_stream
+    set_stream
 ```
 
 % This module needs to be documented. Adding here in the meantime
@@ -66,4 +91,8 @@
 
 ```{eval-rst}
 .. py:module:: torch.mps.profiler
+```
+
+```{eval-rst}
+.. py:module:: torch.mps.streams
 ```

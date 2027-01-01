@@ -576,14 +576,9 @@ Tensor& addmm_out_cuda_impl(Tensor& result, const Tensor& self, const Tensor& ma
   checkAllSameGPU(__func__, targs);
 
   // Handle whether to use the Lt interface {
-  static bool persistent_disable_addmm_cuda_lt = isGloballyDisabledAddmmCudaLt(self.device());
-  // if lt path fails, we recurse back into this function here and force the lt path to off
-  // we cannot update variable disable_addmm_cuda_lt from above since it is static and would be permanent
-  bool disable_addmm_cuda_lt = persistent_disable_addmm_cuda_lt || disable_addmm_cuda_lt_override;
-  #ifdef USE_ROCM
-  // Conditioned on the device index, which is not persistent
-  disable_addmm_cuda_lt = disable_addmm_cuda_lt || isGloballyDisabledAddmmCudaLt(self.device());
-  #endif
+  // Not cached: on ROCm the answer depends on the device and on the preferred BLAS backend, which can change.
+  // If the lt path fails, we recurse back into this function with disable_addmm_cuda_lt_override set.
+  bool disable_addmm_cuda_lt = isGloballyDisabledAddmmCudaLt(self.device()) || disable_addmm_cuda_lt_override;
   // Everything above is a property of the build/device rather than the inputs.
   // The distinct-C/D path applies its own input checks, so it keys off this.
   const bool disable_addmm_cuda_lt_for_device = disable_addmm_cuda_lt;
@@ -1134,7 +1129,9 @@ TORCH_IMPL_FUNC(addmv_out_cuda)(const Tensor &self, const Tensor &mat, const Ten
 Tensor& _int_mm_out_cuda(const Tensor& self, const Tensor& mat2, Tensor& result) {
   // NOTE: cuBLAS is currently broken for some combination of transposed inputs.
   check_mm_shapes(self, mat2, "_int_mm");
+#ifndef USE_ROCM
   TORCH_CHECK(self.size(0) > 16, "self.size(0) needs to be greater than 16, but got ", self.size(0));
+#endif
   TORCH_CHECK(self.size(1) > 0 && self.size(1) % 8 == 0, "self.size(1) needs to be greater than 0 and a multiple of 8, but got ", self.size(1));
   TORCH_CHECK(mat2.size(1) > 0 && mat2.size(1) % 8 == 0, "mat2.size(1) needs to be greater than 0 and a multiple of 8, but got ", mat2.size(1));
 
@@ -1145,6 +1142,10 @@ Tensor& _int_mm_out_cuda(const Tensor& self, const Tensor& mat2, Tensor& result)
   TORCH_CHECK(result.dim() == 2, "Expected result to be of dimension 2 but got ", result.dim());
 
   TORCH_CHECK(result.is_contiguous(), "Expected result to be contiguous.");
+
+  if (result.numel() == 0) {
+    return result;
+  }
 
   cublasCommonArgs args(self, mat2, result);
 

@@ -120,7 +120,7 @@ endfunction()
 macro(caffe2_update_option variable value)
   if(CAFFE2_CMAKE_BUILDING_WITH_MAIN_REPO)
     get_property(__help_string CACHE ${variable} PROPERTY HELPSTRING)
-    set(${variable} ${value} CACHE BOOL ${__help_string} FORCE)
+    set(${variable} ${value} CACHE BOOL "${__help_string}" FORCE)
   else()
     set(${variable} ${value})
   endif()
@@ -294,17 +294,17 @@ macro(torch_hip_get_arch_list store_var)
 endmacro()
 
 ##############################################################################
-# composable_kernel supports CK GEMM only on these gfx archs. Keep this list in
-# sync with at::Context::ckGemmSupported() (aten/src/ATen/Context.cpp) and the
-# runtime dispatch in aten/src/ATen/native/hip/ck_gemm_{half,bfloat16}.hip.
-# Returns the subset of PYTORCH_ROCM_ARCH that CK GEMM supports, matching on the
-# base arch so feature-suffixed targets (e.g. gfx942:xnack+) are kept, mirroring
-# the substring match in at::cuda::detail::CUDAHooks::isGPUArch.
+# Returns the subset of PYTORCH_ROCM_ARCH that CK GEMM supports, i.e. the archs
+# in TORCH_CK_GEMM_ARCH_LIST (the single source of truth, declared in the
+# top-level CMakeLists.txt and also surfaced to C++ via ATen/ROCmCKGEMMConfig.h).
+# Strips the ':' feature suffix and compares the base name with list(FIND).
+# gfx942:xnack+ stays eligible; gfx1250-strict does not match gfx1250.
+# Only the right-hand boundary is shared with CUDAHooks::isGPUArch.
 # Usage:
 #   torch_filter_ck_gemm_arches(variable_to_store_arches)
 #
 function(torch_filter_ck_gemm_arches out_var)
-  set(_supported "gfx90a;gfx942;gfx950")
+  set(_supported "${TORCH_CK_GEMM_ARCH_LIST}")
   set(_filtered "")
   foreach(_arch IN LISTS PYTORCH_ROCM_ARCH)
     string(REGEX REPLACE ":.*$" "" _base "${_arch}")
@@ -516,6 +516,7 @@ endfunction()
 
 include(CheckCXXCompilerFlag)
 include(CheckCCompilerFlag)
+include(CheckCompilerFlag)
 include(CheckLinkerFlag)
 
 ##############################################################################
@@ -552,6 +553,15 @@ function(append_c_flag_if_supported flag outputvar)
 
     check_c_compiler_flag("${new_flag}" ${_FLAG_NAME})
     if(${_FLAG_NAME})
+        string(APPEND ${outputvar} " ${flag}")
+        set(${outputvar} "${${outputvar}}" PARENT_SCOPE)
+    endif()
+endfunction()
+
+function(append_cuda_flag_if_supported flag outputvar)
+    string(MAKE_C_IDENTIFIER "HAS_CUDA${flag}" _has_flag)
+    check_compiler_flag(CUDA "${flag}" ${_has_flag})
+    if(${_has_flag})
         string(APPEND ${outputvar} " ${flag}")
         set(${outputvar} "${${outputvar}}" PARENT_SCOPE)
     endif()
@@ -613,6 +623,33 @@ function(torch_optimize_layout_if_enabled tgt)
   endif()
 
   if(USE_LLVM_BOLT)
+    set(_bolt_compile_flags
+      "-fno-plt" # shows a perf boost in NVIDIA internal CI
+      "-fno-jump-tables" # disable jump tables since BOLT skips such functions
+      "-fno-reorder-blocks-and-partition" # required by BOLT when using GCC>=8
+    )
+    foreach(_flag IN LISTS _bolt_compile_flags)
+      set(_c_flag "")
+      append_c_flag_if_supported("${_flag}" _c_flag)
+      if(NOT "${_c_flag}" STREQUAL "")
+        target_compile_options(${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:C>:${_flag}>")
+      endif()
+
+      set(_cxx_flag "")
+      append_cxx_flag_if_supported("${_flag}" _cxx_flag)
+      if(NOT "${_cxx_flag}" STREQUAL "")
+        target_compile_options(${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${_flag}>")
+      endif()
+
+      if(USE_CUDA)
+        set(_cuda_flag "")
+        append_cuda_flag_if_supported("-Xcompiler=${_flag}" _cuda_flag)
+        if(NOT "${_cuda_flag}" STREQUAL "")
+          target_compile_options(${tgt} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${_flag}>")
+        endif()
+      endif()
+    endforeach()
+
     # BOLT needs --emit-relocs. This flag increases the binary size so we
     # scope it to bolt optimized targets rather than applying globally.
     target_link_options_if_supported(${tgt} "--emit-relocs")

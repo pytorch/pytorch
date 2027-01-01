@@ -21,8 +21,9 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
-from typing import Any, TYPE_CHECKING
-from typing_extensions import ParamSpec, Required, TypedDict, TypeVar, Unpack
+import os
+from typing import Any, Required, TYPE_CHECKING
+from typing_extensions import ParamSpec, TypedDict, TypeVar, Unpack
 from unittest.mock import patch
 
 import torch
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from torch._inductor.compile_fx import CompilerConfigExtra
-    from torch._ops import OpOverload
+    from torch.fx.experimental.proxy_tensor import _DecompositionTable
 
 
 log = logging.getLogger(__name__)
@@ -59,10 +60,7 @@ class AotAutogradKwargs(TypedDict, total=False):
     bw_compiler: Callable[..., Any] | None
     inference_compiler: Callable[..., Any] | None
     partition_fn: Callable[..., Any]
-    decompositions: (
-        dict[OpOverload, Callable[..., Any]]
-        | Callable[[], dict[OpOverload, Callable[..., Any]]]
-    )
+    decompositions: _DecompositionTable | Callable[[], _DecompositionTable]
     keep_inference_input_mutations: bool
     compiler_config_extra: CompilerConfigExtra | None
     ignore_shape_env: bool
@@ -136,7 +134,6 @@ class AotAutograd:
         )
 
         from functorch.compile import nop
-        from torch._inductor.debug import enable_aot_logging
 
         # debug asserts slow down compile time noticeably,
         # So only default them on when the aot_eager backend is used.
@@ -147,9 +144,16 @@ class AotAutograd:
         else:
             patch_config = contextlib.nullcontext()
 
+        aot_logging: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+        if os.environ.get("TORCH_COMPILE_DEBUG", "0") == "1":
+            # This imports most of Inductor, which other backends don't need
+            from torch._inductor.debug import enable_aot_logging
+
+            aot_logging = enable_aot_logging()
+
         try:
             # NB: NOT cloned!
-            with enable_aot_logging(), patch_config:
+            with aot_logging, patch_config:
                 # The decompositions thunk is resolved to a concrete table by the
                 # callable check above, but pyrefly cannot narrow that through the
                 # TypedDict subscript assignment, so the spread looks ill-typed.

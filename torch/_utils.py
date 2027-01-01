@@ -13,10 +13,19 @@ import warnings
 from collections import defaultdict
 from collections.abc import Callable
 from types import ModuleType
-from typing import Any, cast, Generic, TYPE_CHECKING, TypedDict
-from typing_extensions import deprecated, NotRequired, ParamSpec
+from typing import Any, cast, Generic, NotRequired, TYPE_CHECKING, TypedDict
+from typing_extensions import deprecated, ParamSpec
 
 import torch
+
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+def normalize_path_separator(orig_path: str) -> str:
+    if IS_WINDOWS:
+        return orig_path.replace(os.sep, "/")
+    return orig_path
 
 
 def _type(self, dtype=None, non_blocking=False, **kwargs):
@@ -229,12 +238,14 @@ def copy_backend_meta(src, dst, for_fake=False):
 
 
 def _restore_device_fake_mode(tensor):
+    from torch._subclasses.fake_tensor import maybe_set_fake_device
+
     if torch._guards.detect_fake_mode(None) is not None:
         if tensor.untyped_storage()._fake_device is not None:
             device = _get_restore_location(tensor.untyped_storage()._fake_device)
             if not isinstance(device, torch.device):
                 device = torch.device(device)
-            tensor.fake_device = torch.device(device)
+            maybe_set_fake_device(tensor, torch.device(device))
     return tensor
 
 

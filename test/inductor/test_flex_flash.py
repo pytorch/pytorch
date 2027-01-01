@@ -28,7 +28,6 @@ from torch.nn.attention.flex_attention import (
 )
 from torch.profiler import profile, ProfilerActivity
 from torch.testing._internal.common_cuda import (
-    IS_SM90,
     PLATFORM_SUPPORTS_FP8,
     SM120OrLater,
     SM80OrLater,
@@ -45,6 +44,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     decorateIf,
     DeterministicGuard,
+    HardwareClassification,
     parametrize,
 )
 
@@ -915,6 +915,8 @@ GQA_MQA_BLOCK_MASK_CASES = [
     not ensure_flash_available(), "Flash attention (CUTE) library is not available"
 )
 class TestFlexFlash(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
     # `FlashAttentionForwardSm120` does not have `apply_score_mod`.
     @xfailIfSM8X
     @xfailIfSM120OrLater
@@ -2581,10 +2583,6 @@ class TestFlexFlash(InductorTestCase):
     # 'FlashAttentionForwardSm120' object has no attribute 'apply_score_mod'
     @xfailIfSM8X
     @xfailIfSM120OrLater
-    @decorateIf(
-        unittest.expectedFailure,
-        lambda params: IS_SM90,
-    )
     @torch._inductor.config.patch(max_autotune=True)
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize(
@@ -2622,6 +2620,8 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
     Dynamic-shape coverage for flex flash attention: score_mod captures and masks,
     plus backward, batch, and length variants.
     """
+
+    hw_classification = HardwareClassification.CUDA
 
     def _run_dynamic_test(
         self, seq_lens, score_mod=None, block_mask_factory=None, requires_grad=False
@@ -3068,10 +3068,6 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
 
     @xfailIfSM8X
     @xfailIfSM120OrLater
-    @decorateIf(
-        unittest.expectedFailure,
-        lambda params: IS_SM90,
-    )
     @requires_flash_aux_scalars
     def test_dynamic_multiple_scalar_closures_with_max_autotune(self):
         fn = self._dynamic_multiple_scalar_closures_fn()
@@ -3226,6 +3222,8 @@ class TestFlexFlashDynamicShapes(InductorTestCase):
 
 
 class TestHierarchicalIndex(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_flash_attention_unavailable_message_has_install_link(self):
         message = _flash_attention_unavailable_message()
         self.assertIn("pip install --pre flash-attn-4", message)
@@ -3299,6 +3297,10 @@ class TestHierarchicalIndex(InductorTestCase):
         with self.assertRaises(AssertionError) as ctx:
             indexer([b])
         self.assertIn("Rank mismatch", str(ctx.exception))
+
+
+class TestHierarchicalIndexCuda(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
 
     # 'FlashAttentionForwardSm120' object has no attribute 'apply_score_mod'
     @xfailIfSM8X

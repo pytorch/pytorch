@@ -3,11 +3,11 @@
 """Tests for sequence protocol operations (sq_*) in PyTorch Dynamo."""
 
 import collections
-import sys
 
 import torch
 import torch._dynamo.test_case
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     make_dynamo_test,
     parametrize,
@@ -82,8 +82,44 @@ class IndexLike:
         return self.value
 
 
+class LengthHintRecorder:
+    """Iterable that logs __iter__/__length_hint__/__next__ calls; hint_exc is raised by __length_hint__."""
+
+    def __init__(self, items, hint_exc=None):
+        self.items = list(items)
+        self.hint_exc = hint_exc
+        self.events = []
+
+    def __iter__(self):
+        self.events.append("iter")
+        self.it = iter(self.items)
+        return self
+
+    def __next__(self):
+        self.events.append("next")
+        return next(self.it)
+
+    def __length_hint__(self):
+        self.events.append("hint")
+        if self.hint_exc is not None:
+            raise self.hint_exc
+        return len(self.items)
+
+
+class DictIterOverride(dict):
+    def __iter__(self):
+        return iter(["z"])
+
+
+class SetIterOverride(set):
+    def __iter__(self):
+        return iter([42])
+
+
 class TestSqConcat(torch._dynamo.test_case.TestCase):
     """Tests for sq_concat (+) and sq_inplace_concat (+=) operators for sequences."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def setUp(self):
         super().setUp()
@@ -138,6 +174,16 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
     @make_dynamo_test
     def test_tuple_concat_chained(self):
         self.assertEqual((1,) + (2,) + (3,), (1, 2, 3))
+
+    @make_dynamo_test
+    def test_tuple_concat_empty_identity(self):
+        # tuple_concat returns an exact tuple operand when the other one is empty.
+        a, empty = (1, 2), ()
+        self.assertIs(a + empty, a)
+        self.assertIs(empty + a, a)
+        u = UserDefinedTuple(a)
+        self.assertIsNot(u + empty, u)
+        self.assertIs(type(u + empty), tuple)
 
     # --- String concatenation (via ConstantVariable) ---
 
@@ -293,7 +339,7 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
         self.assertEqual(d.maxlen, 2)
 
     def test_user_defined_deque_graph_input(self):
-        # A deque subclass passed in as a graph input is built by builder.py
+        # A deque subclass passed in as a graph input is built by VariableBuilder
         # (sourced path), and in-place mutations are replayed onto the original.
         def fn(d):
             d.append(99)
@@ -487,6 +533,73 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
         with self.assertRaises(TypeError):
             x.__init__(5)
         self.assertEqual(x, [])
+
+    # --- list.extend asks a generic iterable for a length hint (PyObject_LengthHint) ---
+
+    @make_dynamo_test
+    def test_list_extend_length_hint_order(self):
+        # list_extend_iter_lock_held: GetIter, then LengthHint, then iterate.
+        r = LengthHintRecorder([1, 2])
+        x = [0]
+        x.extend(r)
+        self.assertEqual(x, [0, 1, 2])
+        self.assertEqual(r.events, ["iter", "hint", "next", "next", "next"])
+
+    @make_dynamo_test
+    def test_list_extend_length_hint_error_propagates(self):
+        r = LengthHintRecorder([1, 2], hint_exc=RuntimeError("boom"))
+        x = [0]
+        with self.assertRaises(RuntimeError):
+            x.extend(r)
+        self.assertEqual(x, [0])
+        self.assertEqual(r.events, ["iter", "hint"])
+
+    @make_dynamo_test
+    def test_list_extend_length_hint_type_error_ignored(self):
+        # PyObject_LengthHint swallows a TypeError and uses the default.
+        r = LengthHintRecorder([1, 2], hint_exc=TypeError("ignored"))
+        self.assertEqual(list(r), [1, 2])
+
+    @make_dynamo_test
+    def test_deque_extend_skips_length_hint(self):
+        # deque_extend never calls PyObject_LengthHint.
+        r = LengthHintRecorder([1, 2], hint_exc=RuntimeError("boom"))
+        d = collections.deque([0])
+        d.extend(r)
+        self.assertEqual(list(d), [0, 1, 2])
+        self.assertEqual(r.events, ["iter", "next", "next", "next"])
+
+    @make_dynamo_test
+    def test_deque_extend_trims_per_item(self):
+        # deque_append_lock_held trims to maxlen after every item, so the
+        # iterable sees a deque that never grows past maxlen.
+        d = collections.deque([0, 1], maxlen=2)
+        seen = []
+
+        def gen():
+            for i in range(2, 5):
+                seen.append(len(d))
+                yield i
+
+        d.extend(gen())
+        self.assertEqual(list(d), [3, 4])
+        self.assertEqual(seen, [2, 2, 2])
+
+    @make_dynamo_test
+    def test_deque_extend_self(self):
+        d = collections.deque([1, 2])
+        d.extend(d)
+        self.assertEqual(list(d), [1, 2, 1, 2])
+        d += d
+        self.assertEqual(len(d), 8)
+
+    @make_dynamo_test
+    def test_list_extend_dict_set_subclass_uses_iter(self):
+        # Only exact dicts and sets skip __iter__ in list_extend.
+        x = [0]
+        x.extend(DictIterOverride(a=1))
+        self.assertEqual(x, [0, "z"])
+        self.assertEqual(list(SetIterOverride({1})), [42])
 
     # --- deque re-init (deque.__init__) ---
 
@@ -775,6 +888,8 @@ instantiate_parametrized_tests(TestSqConcat)
 class TestSqRepeat(torch._dynamo.test_case.TestCase):
     """Tests for sq_repeat (*) and sq_inplace_repeat (*=) on sequences."""
 
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self._u_prev = torch._dynamo.config.enable_trace_unittest
@@ -815,6 +930,33 @@ class TestSqRepeat(torch._dynamo.test_case.TestCase):
         self.assertEqual(list(a), [1, 1, 1])
         self.assertIs(type(a), UserDefinedList)
         self.assertIs(a, b)
+
+
+class TestSubscript(torch._dynamo.test_case.TestCase):
+    """Tests for mp_subscript ([]) on lists and tuples."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        super().setUp()
+        self._u_prev = torch._dynamo.config.enable_trace_unittest
+        torch._dynamo.config.enable_trace_unittest = True
+
+    def tearDown(self):
+        super().tearDown()
+        torch._dynamo.config.enable_trace_unittest = self._u_prev
+
+    @make_dynamo_test
+    def test_list_index_out_of_range(self):
+        for lst in ([1, 2], UserDefinedList([1, 2])):
+            with self.assertRaisesRegex(IndexError, "^list index out of range$"):
+                lst[5]
+
+    @make_dynamo_test
+    def test_tuple_index_out_of_range(self):
+        for t in ((1, 2), UserDefinedTuple((1, 2)), torch.Size([1, 2])):
+            with self.assertRaisesRegex(IndexError, "^tuple index out of range$"):
+                t[5]
 
 
 # ---------------------------------------------------------------------------
@@ -862,6 +1004,8 @@ _SEQUENCE_TYPES = [
 
 class TestSqAssItem(torch._dynamo.test_case.TestCase):
     """All sequence __setitem__ tests in one class."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def setUp(self):
         super().setUp()
@@ -1122,10 +1266,7 @@ class TestSqAssItem(torch._dynamo.test_case.TestCase):
         class L(list):
             pass
 
-        if sys.version_info >= (3, 11):
-            with self.assertRaises(TypeError):
-                L([1, 2], newarg=3)
-        else:
+        with self.assertRaises(TypeError):
             L([1, 2], newarg=3)
 
     # -- mutation visibility --
@@ -1251,6 +1392,11 @@ class TestSqAssItem(torch._dynamo.test_case.TestCase):
         lst = [1, 2, 3, 4, 5]
         with self.assertRaisesRegex(ValueError, "slice step cannot be zero"):
             lst[::0] = [10, 20]
+
+    @make_dynamo_test
+    def test_error_range_slice_step_zero(self):
+        with self.assertRaisesRegex(ValueError, "slice step cannot be zero"):
+            range(5)[::0]
 
     @make_dynamo_test
     def test_error_extended_slice_size_mismatch(self):
@@ -1444,6 +1590,8 @@ class _IndexObj:
 
 
 class TestRangeUserIndex(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     # range() and range subscript apply __index__ (PyNumber_Index) to their
     # arguments and slice members.
 
@@ -1494,6 +1642,8 @@ class TestRangeUserIndex(torch._dynamo.test_case.TestCase):
 
 @instantiate_parametrized_tests
 class TestRangeIndex(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("value", [True, 1.0, 1 + 0j])
     def test_numeric_equality_returns_int(self, value):
         def fn():
@@ -1625,7 +1775,114 @@ class TestRangeIndex(torch._dynamo.test_case.TestCase):
         self.assertEqual(counter.frame_count, 3)
 
 
+@instantiate_parametrized_tests
+class TestRangeCount(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("backend", ["eager", "aot_eager"])
+    @parametrize("value", [True, 1.0, 1 + 0j, 2.5])
+    def test_numeric_equality(self, backend, value):
+        def fn(x):
+            return x + range(3).count(value)
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend=backend, fullgraph=True)(x), fn(x))
+
+    @parametrize("bounds", [(0, 5, 1), (5, 0, -2), (0, 0, 1)])
+    def test_custom_equality_counts_all_matches(self, bounds):
+        class Match:
+            def __init__(self):
+                self.seen = []
+
+            def __eq__(self, other):
+                self.seen.append(other)
+                return other % 2 == 1
+
+        def fn(x):
+            needle = Match()
+            return x + range(*bounds).count(needle), needle.seen
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_int_subclass_uses_overridden_equality(self):
+        class Match(int):
+            def __eq__(self, other):
+                return other % 2 == 1
+
+        def fn(x):
+            return x + range(5).count(Match(99))
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_int_subclass_uses_inherited_equality(self):
+        class IntSubclass(int):
+            pass
+
+        def fn(x):
+            return x + range(3).count(IntSubclass(1))
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_symbolic_integer_needle(self):
+        def fn(x):
+            return x + range(10).count(x.shape[0])
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        for size in (3, 12):
+            x = torch.zeros(size)
+            self.assertEqual(compiled(x), fn(x))
+
+    def test_comparison_exception_propagates(self):
+        seen = []
+
+        class Match:
+            def __eq__(self, other):
+                seen.append(other)
+                if other == 2:
+                    raise RuntimeError("comparison failed")
+                return False
+
+        def fn():
+            try:
+                range(5).count(Match())
+            except RuntimeError:
+                return seen
+            return None
+
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(), [0, 1, 2]
+        )
+
+    def test_changed_bounds_and_search_value(self):
+        class EqualTo:
+            def __init__(self, target):
+                self.target = target
+
+            def __eq__(self, other):
+                return other == self.target
+
+        def fn(x, values, needle):
+            return x + values.count(needle)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        x = torch.zeros(3)
+        needle = EqualTo(3)
+        self.assertEqual(compiled(x, range(5), needle), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+        needle.target = 9
+        self.assertEqual(compiled(x, range(5), needle), x)
+        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(compiled(x, range(10, 0, -1), needle), x + 1)
+        self.assertEqual(counter.frame_count, 3)
+
+
 class TestRangeIteratorSetstate(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     # range_iterator.__setstate__(k) sets the iterator index, clamped to
     # [0, len], mirroring CPython rangeiter_setstate.
 
@@ -1693,6 +1950,8 @@ class TestRangeIteratorSetstate(torch._dynamo.test_case.TestCase):
 
 
 class TestRangeDynamicBounds(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     # With assume_static_by_default=False a captured range object's
     # start/stop/step are wrapped as symbolic ints; range math must specialize
     # them instead of assuming a plain python constant.
@@ -1728,6 +1987,8 @@ class TestRangeDynamicBounds(torch._dynamo.test_case.TestCase):
 
 
 class TestRangeContains(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     # range.__contains__ uses the arithmetic fast path only for exact int/bool
     # operands; everything else falls back to an __eq__ linear scan, matching
     # CPython range_contains / _PySequence_IterSearch.
@@ -1760,6 +2021,17 @@ class TestRangeContains(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(fn(), (True, True, True, True, True, False, False))
 
+    def test_symbolic_integer_needle(self):
+        def fn(x):
+            return x + (x.shape[0] in range(10))
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
+        for size in (3, 12):
+            x = torch.zeros(size)
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(counter.frame_count, 2)
+
     def test_negative_step_and_strided(self):
         @torch.compile(backend="eager", fullgraph=True)
         def fn():
@@ -1777,6 +2049,8 @@ class TestRangeContains(torch._dynamo.test_case.TestCase):
 
 class TestDequeConstruct(torch._dynamo.test_case.TestCase):
     """Tests for collections.deque() construction under Dynamo."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def setUp(self):
         super().setUp()

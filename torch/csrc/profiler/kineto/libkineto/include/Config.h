@@ -83,6 +83,23 @@ class Config : public AbstractConfig {
     return rocprofPerThreadBufferEnabled_;
   }
 
+  [[nodiscard]] std::chrono::milliseconds rocprofDispatchRecordWait() const {
+    return rocprofDispatchRecordWait_;
+  }
+
+  [[nodiscard]] std::chrono::milliseconds cuptiAcquireWait() const {
+    return cuptiAcquireWait_;
+  }
+
+  // Whether this trace may trace any device. It covers the GPU tracer, which
+  // never runs in a profiler registered without GPU support, and every child
+  // profiler that traces a device, which must return no session from
+  // configure when this is false. The KINETO_CONFIG file is parsed after the
+  // client's config string, so it can override what the client asked for.
+  [[nodiscard]] bool deviceTracingEnabled() const {
+    return deviceTracingEnabled_;
+  }
+
   void setSelectedActivityTypes(const std::set<ActivityType>& types) {
     selectedActivityTypes_ = types;
   }
@@ -328,6 +345,18 @@ class Config : public AbstractConfig {
   // Kept separate from perThreadBufferEnabled_ because existing configs already
   // set that key true, and reusing it would flip every ROCm run onto the path.
   bool rocprofPerThreadBufferEnabled_{false};
+
+  // Upper bound on how long stopping a ROCm trace waits for kernel dispatch
+  // records that are still in flight.
+  std::chrono::milliseconds rocprofDispatchRecordWait_{20};
+
+  // Upper bound on how long the start of a trace waits for a CUPTI finalize
+  // or resubscribe that is running on another thread. 0 means not at all.
+  std::chrono::milliseconds cuptiAcquireWait_{250};
+
+  // Lets a client keep a trace that requested no device activity away from
+  // device tracers, which may be shared with other tools.
+  bool deviceTracingEnabled_{true};
   std::set<ActivityType> selectedActivityTypes_;
 
   // The activity profiler settings are all on-demand

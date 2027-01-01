@@ -52,8 +52,8 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, NoReturn, Protocol, TypeVar
-from typing_extensions import Self, TypeIs
+from typing import Any, NoReturn, Protocol, Self, TypeVar
+from typing_extensions import TypeIs
 
 import torch
 import torch._guards
@@ -68,7 +68,7 @@ from torch._subclasses.fake_tensor import (
     maybe_get_fake_constant,
     unset_fake_temporarily,
 )
-from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.proxy_tensor import _coor_device_index_is_current, make_fx
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     ShapeEnv,
@@ -81,12 +81,19 @@ from torch.fx.traceback import preserve_node_meta
 from torch.utils._ordered_set import OrderedSet
 
 from .._functorch import config as functorch_config
+from .._functorch._aot_autograd.utils import disable_compiled_graph_wrapper
 from .._functorch.aot_autograd import aot_function, make_boxed_func
 from .._functorch.partitioners import default_partition
 from .._subclasses import FakeTensorMode
 from ..fx import Transformer
 from . import config
 from .decomposition import select_decomp_table
+from .fx_utils import (
+    compute_mutation_region_ids,
+    is_mutation_op,
+    rank_agnostic,
+    rank_agnostic_device,
+)
 from .lowering import fallback_node_due_to_unsupported_type
 
 
@@ -358,18 +365,8 @@ class Match:
         # pyrefly: ignore [bad-context-manager]
         with context:
             if trace_fn is None:
-                # Under compile-on-one-rank the graph stays rank-agnostic until
-                # post_grad's respecialize_current_device_nodes, so a replacement
-                # spliced in before then must not bake the compiling rank's device.
-                rank_agnostic = bool(
-                    self.graph.find_nodes(
-                        op="call_function", target=torch.ops.coor.current_device.default
-                    )
-                )
                 trace_fn = functools.partial(
-                    fwd_only,
-                    run_functional_passes=run_functional_passes,
-                    is_replacement=rank_agnostic,
+                    fwd_only, run_functional_passes=run_functional_passes
                 )
 
             if should_propagate_eager_input_vals(self.nodes):
@@ -440,6 +437,7 @@ class Match:
                         example_vals, _convert_to_fake_mode
                     )
                 replacement = trace_fn(replacement_fn, example_vals)
+            _use_current_device_node(replacement)
             if len(self.nodes) == 1:
                 for n in replacement.graph.nodes:
                     _transfer_meta(
@@ -1127,6 +1125,20 @@ class _TargetArgsExpr(_TargetExpr):
                 if not is_match(child_match):
                     return child_match
                 m.extend(child_match)
+            elif (
+                isinstance(pattern, torch.device)
+                and isinstance(child_node, torch.fx.Node)
+                and child_node.target is torch.ops.coor.current_device.default
+            ):
+                # Under compile-on-one-rank, patterns are traced on the compiling
+                # rank's device while the graph keeps a rank-agnostic device node.
+                if not _coor_device_index_is_current(pattern):
+                    return FailedMatch(
+                        "constant_args: {} {!r}!={pattern!r}",
+                        node,
+                        child_node,
+                        pattern=pattern,
+                    )
             elif isinstance(child_node, torch.fx.Node) or child_node != pattern:
                 return FailedMatch(
                     "constant_args: {} {!r}!={pattern!r}",
@@ -1455,6 +1467,8 @@ class PatternPrettyPrinter:
             return _tensor_constant_repr(obj)
         if hasattr(obj, "pretty_print"):
             return obj.pretty_print(self)
+        if isinstance(obj, list):
+            return f"[{', '.join(self.pretty_print(x) for x in obj)}]"
 
         return repr(obj)
 
@@ -1709,6 +1723,9 @@ class ReplacementPatternEntry(PatternEntry):
                     # look at the recompute tags of the original output node to
                     # propagate the tag from the output all the way to the input
                     args_set, _ = pytree.tree_flatten(args)
+                    args_set = [
+                        arg for arg in args_set if isinstance(arg, torch.fx.Node)
+                    ]
                     # args (named as args in the replace_with_graph).
                     # Note that this is best effort. Since patterns are from
                     # many to many, there is no easy way to correctly map the
@@ -1758,9 +1775,13 @@ class ReplacementPatternEntry(PatternEntry):
                 for user in old_uses:
                     idx = maybe_getitem(user)
                     if idx is None:
-                        # Output is used directly
+                        # Output is used directly and `new` is a tuple of Nodes.
+                        # replace_all_uses_with crashes on `replace_with.name`
+                        # when _replace_hooks exist; _replace_input_with rewrites
+                        # only this user's input (bypassing _replace_hooks), and
+                        # _transfer_meta copies provenance metadata.
                         # pyrefly: ignore [bad-argument-type]
-                        old.replace_all_uses_with(new)
+                        user._replace_input_with(old, new)
                     else:
                         replace(user, new[idx])
                 graph.erase_node(old)
@@ -2215,6 +2236,7 @@ def register_replacement(
                 match.replacement_graph = trace_fn(
                     replace_fn, args, get_decomp_fn=get_decomp_fn
                 )
+                _use_current_device_node(match.replacement_graph)
                 match.kwargs = structured_match_kwargs
                 if len(match.nodes) == 1:
                     for n in match.replacement_graph.graph.nodes:
@@ -2548,50 +2570,6 @@ def is_start_of_fx_graph(graph: torch.fx.Graph, node: torch.fx.Node) -> bool:
     return node is next(iter(graph.nodes))
 
 
-# match: copy_, relu_, _set_grad_enabled, manual_seed, _enter_autocast, etc
-# doesn't match: __rshift__, etc
-_mutation_op_re = re.compile(r"(?<!_)(_$|_[.]|(\b|_)(set|enter|exit|seed)(\b|_))(?!_)")
-
-
-def fixme_incorrect_inductor_schema_op(op: torch._ops.OpOverload) -> bool:
-    if op.namespace != "inductor":
-        return False
-
-    # TODO - fix schema
-    # Don't add any more!
-    return op in (torch.ops.inductor.resize_storage_bytes_.default,)
-
-
-def is_mutation_op(node: torch.fx.Node) -> bool:
-    if isinstance(
-        node.target, torch._ops.OpOverload
-    ) and not fixme_incorrect_inductor_schema_op(node.target):
-        return node.target._schema.is_mutable
-    elif isinstance(
-        node.target, torch._higher_order_ops.auto_functionalize.AutoFunctionalized
-    ):
-        return False
-    if node.op == "call_function":
-        if not callable(node.target):
-            raise AssertionError(f"expected callable node.target, got {node.target}")
-        if _mutation_op_re.search(node.target.__name__):
-            return True
-    elif node.op == "call_method":
-        if not isinstance(node.target, str):
-            raise AssertionError(f"expected str node.target, got {type(node.target)}")
-        if _mutation_op_re.search(node.target):
-            return True
-    return node.kwargs.get("out") is not None
-
-
-def same_mutation_regions(a: torch.fx.Node, b: torch.fx.Node) -> bool:
-    if "mutation_region_id" not in a.meta:
-        raise AssertionError("mutation_region_id missing from a.meta")
-    if "mutation_region_id" not in b.meta:
-        raise AssertionError("mutation_region_id missing from b.meta")
-    return a.meta["mutation_region_id"] == b.meta["mutation_region_id"]
-
-
 def get_mutation_region_id(graph: torch.fx.Graph, node: torch.fx.Node) -> int:
     n = node
     while "mutation_region_id" not in n.meta and not is_start_of_fx_graph(graph, n):
@@ -2607,14 +2585,6 @@ def get_mutation_region_id(graph: torch.fx.Graph, node: torch.fx.Node) -> int:
 
 def should_compute_mutation_region_ids(graph: torch.fx.Graph) -> bool:
     return "mutation_region_id" not in next(iter(graph.nodes)).meta
-
-
-def compute_mutation_region_ids(graph: torch.fx.Graph) -> None:
-    mutation_region_id = 0
-    for nd in graph.nodes:
-        if is_mutation_op(nd):
-            mutation_region_id += 1
-        nd.meta["mutation_region_id"] = mutation_region_id
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3145,6 +3115,30 @@ def fx_to_pattern(
     return pattern
 
 
+def _use_current_device_node(gm: torch.fx.GraphModule) -> None:
+    # trace_fns trace with CooR off, so a replacement bakes this rank's device.
+    # TODO: only the top-level graph is walked, so a replacement containing a HOP
+    # still bakes this rank's device inside the HOP's subgraph.
+    if not rank_agnostic():
+        return
+    graph = gm.graph
+    swapped = False
+
+    def swap(a: Any) -> Any:
+        nonlocal swapped
+        if not isinstance(a, torch.device):
+            return a
+        operand = rank_agnostic_device(graph, a)
+        swapped |= operand is not a
+        return operand
+
+    for n in list(graph.nodes):
+        n.args = torch.fx.node.map_aggregate(n.args, swap)
+        n.kwargs = torch.fx.node.map_aggregate(n.kwargs, swap)
+    if swapped:
+        gm.recompile()
+
+
 @torch.no_grad()
 def fwd_only(
     fn: Callable[..., Any],
@@ -3152,26 +3146,17 @@ def fwd_only(
     *,
     run_functional_passes: bool = True,
     get_decomp_fn: Callable[..., Any] = select_decomp_table,
-    is_replacement: bool = False,
 ) -> torch.fx.GraphModule:
     """Build a normalized inference graph, for use with fx_to_pattern"""
-    import contextlib
-
     from torch.compiler import config as compiler_config
 
     # TODO - look into using aot autograd, asserting no mutating ops here
-    # A pattern template is matched against, never spliced in, so tracing it with a
-    # fixed example device is fine -- and CooR's single-device check would reject it.
-    # A replacement spliced into a still rank-agnostic graph has to be traced with
-    # CooR live or it bakes a rank-specific device into that graph.
-    coor_ctx = (
-        contextlib.nullcontext()
-        if is_replacement
-        # pyrefly: ignore [missing-attribute]
-        else compiler_config.patch(compile_on_one_rank=False)
-    )
+    # Traced on a fixed example device, which CooR's single-device check would reject.
+    # A replacement spliced into a rank-agnostic graph gets its device swapped back
+    # afterwards; see _use_current_device_node.
     with (
-        coor_ctx,
+        # pyrefly: ignore [missing-attribute]
+        compiler_config.patch(compile_on_one_rank=False),
         enable_python_dispatcher(),
         preserve_node_meta(),
     ):
@@ -3217,8 +3202,12 @@ def joint_fwd_bwd(
     from torch.compiler import config as compiler_config
 
     # Keep compile-on-one-rank device handling out of pattern tracing (see fwd_only).
-    # pyrefly: ignore [missing-attribute]
-    with torch._guards.tracing(None), compiler_config.patch(compile_on_one_rank=False):
+    with (
+        torch._guards.tracing(None),
+        # pyrefly: ignore[missing-attribute]
+        compiler_config.patch(compile_on_one_rank=False),
+        disable_compiled_graph_wrapper(),
+    ):
         aot_function(
             fn,
             # pyrefly: ignore[bad-argument-type]

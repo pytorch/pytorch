@@ -8,6 +8,7 @@
 #include <torch/csrc/python_headers.h>
 #include <torch/csrc/utils/device_lazy_init.h>
 #include <torch/csrc/utils/pybind.h>
+#include <torch/csrc/utils/pycfunction_helpers.h>
 #include <torch/csrc/utils/python_numbers.h>
 #include <torch/csrc/utils/python_strings.h>
 #include <memory>
@@ -15,7 +16,9 @@
 
 #ifdef USE_MPS
 #include <ATen/mps/MPSAllocatorInterface.h>
+#include <ATen/mps/MPSDevice.h>
 #include <ATen/mps/MPSProfiler.h>
+#include <ATen/mps/MPSSleep.h>
 #include <ATen/native/mps/MetalShaderLibrary.h>
 #include <torch/csrc/mps/Stream.h>
 #endif
@@ -67,6 +70,20 @@ static PyObject* MPSModule_isMacOSorNewer(
   } else {
     Py_RETURN_FALSE;
   }
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* MPSModule_hasMpp(PyObject* /*_unused*/, PyObject* /*noargs*/) {
+  HANDLE_TH_ERRORS
+#ifdef USE_MPS
+  if (at::mps::has_mpp()) {
+    Py_RETURN_TRUE;
+  } else {
+    Py_RETURN_FALSE;
+  }
+#else
+  Py_RETURN_FALSE;
+#endif
   END_HANDLE_TH_ERRORS
 }
 
@@ -166,102 +183,44 @@ static PyObject* MPSModule_profilerStopTrace(
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* MPSModule_acquireEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  const bool enable_timing = THPUtils_unpackBool(args);
-  return THPUtils_packUInt32(
-      at::detail::getMPSHooks().acquireEvent(enable_timing));
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_releaseEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  const uint32_t event_id = THPUtils_unpackUInt32(args);
-  at::detail::getMPSHooks().releaseEvent(event_id);
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_recordEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  PyObject* event_id_o = nullptr;
-  PyObject* stream_id_o = nullptr;
-  if (!PyArg_ParseTuple(args, "OO", &event_id_o, &stream_id_o)) {
-    return nullptr;
-  }
-  const uint32_t event_id = THPUtils_unpackUInt32(event_id_o);
-  const int64_t stream_id = THPUtils_unpackLong(stream_id_o);
-  at::detail::getMPSHooks().recordEvent(event_id, stream_id);
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_waitForEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  PyObject* event_id_o = nullptr;
-  PyObject* stream_id_o = nullptr;
-  if (!PyArg_ParseTuple(args, "OO", &event_id_o, &stream_id_o)) {
-    return nullptr;
-  }
-  const uint32_t event_id = THPUtils_unpackUInt32(event_id_o);
-  const int64_t stream_id = THPUtils_unpackLong(stream_id_o);
-  at::detail::getMPSHooks().waitForEvent(event_id, stream_id);
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_synchronizeEvent(
-    PyObject* /*_unused*/,
-    PyObject* args) {
-  HANDLE_TH_ERRORS
-  const uint32_t event_id = THPUtils_unpackUInt32(args);
-  {
-    // See MPSModule_deviceSynchronize.
-    pybind11::gil_scoped_release no_gil;
-    at::detail::getMPSHooks().synchronizeEvent(event_id);
-  }
-  Py_RETURN_NONE;
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_queryEvent(PyObject* /*_unused*/, PyObject* args) {
-  HANDLE_TH_ERRORS
-  const uint32_t event_id = THPUtils_unpackUInt32(args);
-
-  if (at::detail::getMPSHooks().queryEvent(event_id)) {
-    Py_RETURN_TRUE;
-  } else {
-    Py_RETURN_FALSE;
-  }
-  END_HANDLE_TH_ERRORS
-}
-
-static PyObject* MPSModule_elapsedTimeOfEvents(
-    PyObject* /*_unused*/,
-    PyObject* args) {
-  HANDLE_TH_ERRORS
-  PyObject* start_event_o = nullptr;
-  PyObject* end_event_o = nullptr;
-  if (!PyArg_ParseTuple(args, "OO", &start_event_o, &end_event_o)) {
-    return nullptr;
-  }
-  const uint32_t start_event_id = THPUtils_unpackUInt32(start_event_o);
-  const uint32_t end_event_id = THPUtils_unpackUInt32(end_event_o);
-  return PyFloat_FromDouble(at::detail::getMPSHooks().elapsedTimeOfEvents(
-      start_event_id, end_event_id));
-  END_HANDLE_TH_ERRORS
-}
-
 #ifdef USE_MPS
-static PyObject* MPSModule_setStream(PyObject* _unused, PyObject* stream) {
+static PyObject* MPSModule_setStream_wrap(
+    PyObject* self,
+    PyObject* args,
+    PyObject* kwargs) {
   HANDLE_TH_ERRORS
-  at::mps::MPSStream* mps_stream = nullptr;
-  if (stream != Py_None) {
-    TORCH_CHECK(
-        THPMPSStream_Check(stream), "invalid stream argument to setStream");
-    mps_stream = reinterpret_cast<THPMPSStream*>(stream)->mps_stream;
+  int64_t stream_id = 0;
+  int64_t device_index = 0;
+  int64_t device_type = 0;
+
+  // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
+  constexpr const char* kwlist[] = {
+      "stream_id", "device_index", "device_type", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(
+          args,
+          kwargs,
+          "LLL",
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+          const_cast<char**>(kwlist),
+          &stream_id,
+          &device_index,
+          &device_type)) {
+    return nullptr;
   }
-  at::mps::setCurrentMPSStream(mps_stream);
+  TORCH_CHECK(
+      device_type <= std::numeric_limits<int8_t>().max() &&
+          device_type >= std::numeric_limits<int8_t>().min(),
+      "expected an MPS stream but got ",
+      device_type);
+  TORCH_CHECK(
+      static_cast<c10::DeviceType>(device_type) == c10::kMPS,
+      "expected an MPS stream but got ",
+      static_cast<c10::DeviceType>(device_type));
+  TORCH_CHECK(
+      device_index == 0 || device_index == -1,
+      "unrecognized MPS device index ",
+      device_index);
+  at::mps::setCurrentMPSStream(at::mps::getStreamByID(stream_id));
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -300,6 +259,7 @@ static struct PyMethodDef _MPSModule_methods[] = {
      MPSModule_isMacOSorNewer,
      METH_VARARGS,
      nullptr},
+    {"_mps_has_mpp", MPSModule_hasMpp, METH_NOARGS, nullptr},
     {"_mps_get_default_generator",
      MPSModule_getDefaultMPSGenerator,
      METH_NOARGS,
@@ -327,18 +287,11 @@ static struct PyMethodDef _MPSModule_methods[] = {
      MPSModule_profilerStopTrace,
      METH_NOARGS,
      nullptr},
-    {"_mps_acquireEvent", MPSModule_acquireEvent, METH_O, nullptr},
-    {"_mps_releaseEvent", MPSModule_releaseEvent, METH_O, nullptr},
-    {"_mps_recordEvent", MPSModule_recordEvent, METH_VARARGS, nullptr},
-    {"_mps_waitForEvent", MPSModule_waitForEvent, METH_VARARGS, nullptr},
-    {"_mps_synchronizeEvent", MPSModule_synchronizeEvent, METH_O, nullptr},
-    {"_mps_queryEvent", MPSModule_queryEvent, METH_O, nullptr},
-    {"_mps_elapsedTimeOfEvents",
-     MPSModule_elapsedTimeOfEvents,
-     METH_VARARGS,
-     nullptr},
 #ifdef USE_MPS
-    {"_mps_setStream", MPSModule_setStream, METH_O, nullptr},
+    {"_mps_setStream",
+     castPyCFunctionWithKeywords(MPSModule_setStream_wrap),
+     METH_VARARGS | METH_KEYWORDS,
+     nullptr},
     {"_mps_getCurrentStream", MPSModule_getCurrentStream, METH_NOARGS, nullptr},
 #endif /* USE_MPS */
     {nullptr}};
@@ -458,11 +411,7 @@ struct OptionalArgCaster {
         /* List of tensors, most often to overcome the limits of 32-args per
          * kernel */
         auto tensorlist = py::cast<std::vector<at::Tensor>>(arg);
-        std::vector<void*> tl_ptrs;
-        for (auto& t : tensorlist) {
-          tl_ptrs.push_back(at::native::mps::get_tensor_gpu_address(t));
-        }
-        f.setArg(idx, tl_ptrs);
+        f.setTensorListArg(idx, tensorlist);
       } else {
         TORCH_CHECK(false, "Unexpected argument types");
       }
@@ -515,7 +464,7 @@ void initModule(PyObject* module) {
               self.startEncoding();
               for (auto idx : c10::irange(args.size())) {
                 if (THPVariable_Check(args[idx].ptr())) {
-                  auto t = THPVariable_Unpack(args[idx].ptr());
+                  const auto& t = THPVariable_Unpack(args[idx].ptr());
                   self.setArg(idx, t);
                   if (!threads) {
                     threads = {static_cast<uint64_t>(t.numel())};
@@ -620,6 +569,10 @@ void initModule(PyObject* module) {
   });
   m.def("_mps_get_core_count", []() {
     return at::mps::MPSDevice::getInstance()->getCoreCount();
+  });
+  m.def("_mps_sleep", [](int64_t cycles) {
+    pybind11::gil_scoped_release no_gil;
+    at::mps::sleep(cycles);
   });
   m.def("_mps_host_alias_storage", [](py::object py_storage) -> py::object {
     PyObject* obj = py_storage.ptr();
