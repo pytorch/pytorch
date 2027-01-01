@@ -975,6 +975,163 @@ def _handle_backward_input_mutations(
                 before.copy_(after)
 
 
+# Snapshot taken in JointFnHandle.post_forward, between the forward and the
+# backward: the unwrapped primals, their functional wrappers, and the wrappers'
+# mutation counters (-1 for inputs not mutated in the graph).
+@dataclass
+class _InputsAfterForward:
+    primals: list[Any]
+    f_args: list[Any]
+    mutation_counters: list[MutationCounters]
+
+
+def _apply_in_graph_input_mutations(
+    args: tuple[list[FxValue], ...],
+    f_args: Any,
+    meta: ViewAndMutationMeta,
+    trace_joint: bool,
+    after_forward: _InputsAfterForward | None,
+) -> None:
+    # Note: This is a bit annoying. There's a layering issue here, where:
+    # (1) functionalization needs to operate on **synthetic base** inputs, before unpacking them into the "real" inputs.
+    # (2) For keep_input_mutations, we support tracing a call to copy_() directly on mutated inputs.
+    #     However, we **only** want to support this for inputs that have data-only (and no metadata) mutations,
+    #     because inductor (and backends in generally) would prefer not to see these (e.g. as_strided_(), resize_()).
+    #     This makes it pretty difficult for this logic to operate on synthetic bases.
+    # (3) In addition, there are cases where it's significantly cheaper to perform the copy on the individual
+    #     (unpacked) input aliases, instead of the synthetic base.
+    # Example case where (3) could be important:
+    #
+    #     def f(x, y):
+    #         x.mul_(2)
+    #         y.mul_(3)
+    #         return x, y
+    #    a = torch.ones(1'000'000)
+    #    x, y = out(a[0:9], a[1:10])
+    #
+    # It would be much better to add copy_() calls into the graph for the two tiny slices, instead of materializing
+    # a giant "updated synthetic base" and copying into a's entire storage.
+    #
+    # For now, we are pessimistically not performing the optimization from (3);
+    # we will materialize an "updated" synthetic base, and copy it back to the synthetic input base.
+    # This allows us to factor aot autograd much more nicely, since only one area of the code needs to worry
+    # about synthetic bases.
+
+    # Apply in graph forward mutations only in joint case.
+    # Note: Mutations of primals in forward AND backward.
+    # If we have mutations of the same input in forward and in backward,
+    # we can not fuse them into one copy_ node. As in this case partitioner will put it
+    # either in forward or in backward. This will lead to incorrect state
+    # after forward and before backward.
+    # We have to emit two copy_ nodes, marking with additional meta each node,
+    # if it must be in forward or backward.
+    # We memorize mutation counter of the inputs after forward.
+    # Based on this after joint graph we check if backward also mutated input or not.
+    # We emit copy_ only in the end of joint tracing, to provide invariant for joint
+    # graph passes, that our graph is functional, except only some number of copy_ nodes
+    # in the end.
+    mcs_applied: list[MutationCounters] = [MutationCounters(0, 0, 0)] * len(
+        meta.input_info
+    )
+    if after_forward is not None:
+        primals_before = args[0]
+        for idx, (f_inpt, before, after, inpt_info) in enumerate(
+            zip(
+                after_forward.f_args,
+                primals_before,
+                after_forward.primals,
+                meta.input_info,
+            )
+        ):
+            if inpt_info.mutation_type != MutationType.MUTATED_IN_GRAPH:
+                continue
+
+            mcs_after_forward = after_forward.mutation_counters[idx]
+            with (
+                torch.fx.traceback.preserve_node_meta(),
+                set_partitioner_tag_must_be_in_forward(),
+                _proxy_tensor_disable_update_tensor_tracker(),
+            ):
+                apply_in_graph_mutations(
+                    inpt_info,
+                    # pyrefly: ignore [bad-argument-type]
+                    before,
+                    after,
+                    f_inpt,
+                    idx,
+                    mcs_after_forward,
+                    mcs_applied[idx],
+                )
+                mcs_applied[idx] = mcs_after_forward
+
+    for idx, (inpt_old, f_inpt) in enumerate(
+        zip(args, f_args) if not trace_joint else zip(args[0], f_args[0])  # type: ignore[arg-type]
+    ):
+        if not isinstance(f_inpt, torch.Tensor):
+            continue
+        if not is_fun(f_inpt):
+            raise AssertionError(f"expected functional tensor, got {type(f_inpt)}")
+        inpt_new = from_fun(f_inpt)
+        if meta.input_info[idx].mutation_type != MutationType.MUTATED_IN_GRAPH:
+            continue
+        mcs: MutationCounters | None = None
+        if after_forward is not None:
+            # This could happen for subclasses tracing
+            # Subclasses support for mutations in fw and bw is TBD.
+            mcs = _get_mutation_counters(f_inpt)
+            if mcs == mcs_applied[idx]:
+                # No mutation in backward; mutation was already applied.
+                continue
+
+        with (
+            torch.fx.traceback.preserve_node_meta(),
+            set_partitioner_tag_must_be_in_backward(),
+        ):
+            apply_in_graph_mutations(
+                meta.input_info[idx],
+                # pyrefly: ignore[bad-argument-type]
+                inpt_old,
+                # pyrefly: ignore[bad-argument-type]
+                inpt_new,
+                f_inpt,
+                idx,
+                mcs,
+                mcs_applied[idx],
+            )
+
+
+def _unwrap_outputs_returning_mutated_inputs(
+    f_outs: Any,
+    args: tuple[list[FxValue], ...],
+    meta: ViewAndMutationMeta,
+    trace_joint: bool,
+) -> Any:
+    # When an output tensor is a functionalized mutated input, and we
+    # were able to move the mutation in to the graph then we can return
+    # the mutated input directly. This prevents duplicating the
+    # tensors contents.
+    flat_outs, outs_spec = pytree.tree_flatten(f_outs)
+    flat_outs = [from_fun(o) for o in flat_outs]
+    num_outs = len(meta.output_info)
+    # User outputs come after the inputs mutated outside the graph.
+    num_mutated_runtime_inps = meta.num_mutated_inp_runtime_indices
+
+    for i in range(num_outs):
+        info = meta.output_info[i]
+        if info.output_type != OutputType.is_input:
+            continue
+
+        if info.base_idx is None:
+            raise AssertionError("info.base_idx must not be None")
+        if (
+            meta.input_info[info.base_idx].mutation_type
+            == MutationType.MUTATED_IN_GRAPH
+        ):
+            fw_args = args[0] if trace_joint else args
+            flat_outs[num_mutated_runtime_inps + i] = fw_args[info.base_idx]
+    return pytree.tree_unflatten(flat_outs, outs_spec)
+
+
 # This creates the final function that we want to trace using make_fx(),
 # in both aot_dispatch_autograd and aot_dispatch_base.
 # Preconditions:
@@ -997,9 +1154,7 @@ def create_functionalized_fn(
     trace_joint: bool,
     joint_fn_handle: JointFnHandle | None = None,
 ) -> Any:
-    primals_after_forward = None
-    f_args_after_forward = None
-    f_args_mutation_counters_after_forward: list[MutationCounters] | None = None
+    after_forward: _InputsAfterForward | None = None
     inputs_mutated_in_graph = [
         info.mutation_type == MutationType.MUTATED_IN_GRAPH for info in meta.input_info
     ]
@@ -1026,17 +1181,19 @@ def create_functionalized_fn(
                 if trace_joint and has_input_mutated_in_graph and joint_fn_handle:
                     # TODO(ivankobzarev): Support fw and bw mutations for subclasses
                     def _post_forward(primals: Any) -> None:
-                        nonlocal primals_after_forward
+                        nonlocal after_forward
                         primals_after_forward = pytree.tree_map(from_fun, primals)
-                        nonlocal f_args_after_forward
                         f_args_after_forward = f_args[0]
-                        nonlocal f_args_mutation_counters_after_forward
-                        f_args_mutation_counters_after_forward = [
-                            MutationCounters(-1, -1, -1)
-                            if not inputs_mutated_in_graph[i]
-                            else _get_mutation_counters(f_arg)
-                            for i, f_arg in enumerate(f_args_after_forward)
-                        ]
+                        after_forward = _InputsAfterForward(
+                            primals_after_forward,
+                            f_args_after_forward,
+                            [
+                                MutationCounters(-1, -1, -1)
+                                if not inputs_mutated_in_graph[i]
+                                else _get_mutation_counters(f_arg)
+                                for i, f_arg in enumerate(f_args_after_forward)
+                            ],
+                        )
 
                     joint_fn_handle.post_forward = _post_forward
 
@@ -1047,143 +1204,13 @@ def create_functionalized_fn(
                 _handle_backward_input_mutations(args, f_args, meta)
 
             if aot_config.keep_inference_input_mutations:
-                # Note: This is a bit annoying. There's a layering issue here, where:
-                # (1) functionalization needs to operate on **synthetic base** inputs, before unpacking them into the "real" inputs.
-                # (2) For keep_input_mutations, we support tracing a call to copy_() directly on mutated inputs.
-                #     However, we **only** want to support this for inputs that have data-only (and no metadata) mutations,
-                #     because inductor (and backends in generally) would prefer not to see these (e.g. as_strided_(), resize_()).
-                #     This makes it pretty difficult for this logic to operate on synthetic bases.
-                # (3) In addition, there are cases where it's significantly cheaper to perform the copy on the individual
-                #     (unpacked) input aliases, instead of the synthetic base.
-                # Example case where (3) could be important:
-                #
-                #     def f(x, y):
-                #         x.mul_(2)
-                #         y.mul_(3)
-                #         return x, y
-                #    a = torch.ones(1'000'000)
-                #    x, y = out(a[0:9], a[1:10])
-                #
-                # It would be much better to add copy_() calls into the graph for the two tiny slices, instead of materializing
-                # a giant "updated synthetic base" and copying into a's entire storage.
-                #
-                # For now, we are pessimistically not performing the optimization from (3);
-                # we will materialize an "updated" synthetic base, and copy it back to the synthetic input base.
-                # This allows us to factor aot autograd much more nicely, since only one area of the code needs to worry
-                # about synthetic bases.
-
-                # Apply in graph forward mutations only in joint case.
-                # Note: Mutations of primals in forward AND backward.
-                # If we have mutations of the same input in forward and in backward,
-                # we can not fuse them into one copy_ node. As in this case partitioner will put it
-                # either in forward or in backward. This will lead to incorrect state
-                # after forward and before backward.
-                # We have to emit two copy_ nodes, marking with additional meta each node,
-                # if it must be in forward or backward.
-                # We memorize mutation counter of the inputs after forward.
-                # Based on this after joint graph we check if backward also mutated input or not.
-                # We emit copy_ only in the end of joint tracing, to provide invariant for joint
-                # graph passes, that our graph is functional, except only some number of copy_ nodes
-                # in the end.
-                mcs_applied: list[MutationCounters] = [MutationCounters(0, 0, 0)] * len(
-                    meta.input_info
+                _apply_in_graph_input_mutations(
+                    args, f_args, meta, trace_joint, after_forward
                 )
-                if f_args_mutation_counters_after_forward is not None:
-                    primals_before = args[0]
-                    for idx, (f_inpt, before, after, inpt_info) in enumerate(
-                        # pyrefly: ignore [no-matching-overload]
-                        zip(
-                            f_args_after_forward,  # type: ignore[arg-type]
-                            primals_before,  # type: ignore[arg-type]
-                            primals_after_forward,  # type: ignore[arg-type]
-                            meta.input_info,
-                        )
-                    ):
-                        if inpt_info.mutation_type != MutationType.MUTATED_IN_GRAPH:
-                            continue
-
-                        mcs_after_forward = f_args_mutation_counters_after_forward[idx]
-                        with (
-                            torch.fx.traceback.preserve_node_meta(),
-                            set_partitioner_tag_must_be_in_forward(),
-                            _proxy_tensor_disable_update_tensor_tracker(),
-                        ):
-                            apply_in_graph_mutations(
-                                inpt_info,
-                                # pyrefly: ignore [bad-argument-type]
-                                before,
-                                after,
-                                f_inpt,
-                                idx,
-                                mcs_after_forward,
-                                mcs_applied[idx],
-                            )
-                            mcs_applied[idx] = mcs_after_forward
-
-                for idx, (inpt_old, f_inpt) in enumerate(
-                    zip(args, f_args) if not trace_joint else zip(args[0], f_args[0])  # type: ignore[arg-type]
-                ):
-                    if not isinstance(f_inpt, torch.Tensor):
-                        continue
-                    if not is_fun(f_inpt):
-                        raise AssertionError(
-                            f"expected functional tensor, got {type(f_inpt)}"
-                        )
-                    inpt_new = from_fun(f_inpt)
-                    if (
-                        meta.input_info[idx].mutation_type
-                        != MutationType.MUTATED_IN_GRAPH
-                    ):
-                        continue
-                    mcs: MutationCounters | None = None
-                    if f_args_mutation_counters_after_forward is not None:
-                        # This could happen for subclasses tracing
-                        # Subclasses support for mutations in fw and bw is TBD.
-                        mcs = _get_mutation_counters(f_inpt)
-                        if mcs == mcs_applied[idx]:
-                            # No mutation in backward; mutation was already applied.
-                            continue
-
-                    with (
-                        torch.fx.traceback.preserve_node_meta(),
-                        set_partitioner_tag_must_be_in_backward(),
-                    ):
-                        apply_in_graph_mutations(
-                            meta.input_info[idx],
-                            # pyrefly: ignore[bad-argument-type]
-                            inpt_old,
-                            # pyrefly: ignore[bad-argument-type]
-                            inpt_new,
-                            f_inpt,
-                            idx,
-                            mcs,
-                            mcs_applied[idx],
-                        )
-
-                # When an output tensor is a functionalized mutated input, and we
-                # were able to move the mutation in to the graph then we can return
-                # the mutated input directly. This prevents duplicating the
-                # tensors contents.
-                flat_outs, outs_spec = pytree.tree_flatten(f_outs)
-                flat_outs = [from_fun(o) for o in flat_outs]
-                num_outs = len(meta.output_info)
-                # User outputs come after the inputs mutated outside the graph.
-                num_mutated_runtime_inps = meta.num_mutated_inp_runtime_indices
-
-                for i in range(num_outs):
-                    info = meta.output_info[i]
-                    if info.output_type != OutputType.is_input:
-                        continue
-
-                    if info.base_idx is None:
-                        raise AssertionError("info.base_idx must not be None")
-                    if (
-                        meta.input_info[info.base_idx].mutation_type
-                        == MutationType.MUTATED_IN_GRAPH
-                    ):
-                        fw_args = args[0] if trace_joint else args
-                        flat_outs[num_mutated_runtime_inps + i] = fw_args[info.base_idx]
-                return pytree.tree_unflatten(flat_outs, outs_spec), f_outs_descs
+                outs = _unwrap_outputs_returning_mutated_inputs(
+                    f_outs, args, meta, trace_joint
+                )
+                return outs, f_outs_descs
 
             return pytree.tree_map(from_fun, f_outs), f_outs_descs
 
