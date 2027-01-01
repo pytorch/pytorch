@@ -14,7 +14,7 @@ std::vector<std::shared_ptr<ForwardADLevel>> all_forward_levels_;
 // all_forward_levels_mutex_.
 std::atomic<uint64_t> active_forward_levels_{0};
 
-const static at::Tensor singleton_undefined_tensor;
+const at::Tensor singleton_undefined_tensor;
 } // namespace
 
 uint64_t ForwardADLevel::get_next_idx() {
@@ -66,6 +66,7 @@ std::shared_ptr<ForwardADLevel> ForwardADLevel::try_get_by_idx(uint64_t idx) {
   }
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape)
 ForwardADLevel::~ForwardADLevel() {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = grads_.begin();

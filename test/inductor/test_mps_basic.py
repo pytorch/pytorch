@@ -87,6 +87,18 @@ class MPSBasicTests(TestCase):
             check_lowp=False,
         )
 
+    # TODO(malfet): Delete this test once MPS CI runs these tests with
+    # TORCHINDUCTOR_CPP_WRAPPER=1, as any test there would catch this regression.
+    @inductor_config.patch(cpp_wrapper=True)
+    def test_cpp_wrapper_jit_sin(self):
+        # Regression for #205433. JIT cpp_wrapper must define get_mps_lib_*_handle.
+        def fn(x):
+            return x.sin() + 1
+
+        x = torch.randn(8, device=self.device)
+        result = torch.compile(fn)(x)
+        self.assertEqual(result, fn(x))
+
     @contextlib.contextmanager
     def _lower_to_external_template(
         self, op, source, *, multi_output=False, allow_fusion=False
@@ -468,6 +480,21 @@ class MPSBasicTests(TestCase):
             )
         self.assertEqual(out, x * 2 + 1)
         self.assertIn("uint xindex [[thread_position_in_grid]]", "\n".join(codes))
+
+    @parametrize("use_32bit", [True, False])
+    def test_dynamic_index_divisors(self, use_32bit):
+        def fn(x, n):
+            return x.transpose(1, 2).contiguous() + n
+
+        x = torch.randint(100, (1, 7, 31, 16), device=self.device)
+        n = 2**40 + 1  # Data scalars must stay wide even with 32-bit indexing.
+        with contextlib.nullcontext() if use_32bit else force_grid_stride():
+            out, (code,) = run_and_get_code(torch.compile(fn, dynamic=True), x, n)
+        self.assertEqual(out, fn(x, n))
+        divisor = "static_cast<int>(ks" if use_32bit else "ks"
+        self.assertIn(f"/ ({divisor}", code)
+        self.assertIn(f"% ({divisor}", code)
+        self.assertIn(f"floor_divide(xindex, {divisor}", code)
 
     def test_argmax_bf16(self):
         def fn(x):
