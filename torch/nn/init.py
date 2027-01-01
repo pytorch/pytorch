@@ -734,7 +734,8 @@ def sparse_(
 
     Args:
         tensor: an n-dimensional `torch.Tensor`
-        sparsity: The fraction of elements in each column to be set to zero
+        sparsity: The fraction of elements in each column to be set to zero.
+            Must be in the range [0, 1]
         std: the standard deviation of the normal distribution used to generate
             the non-zero values
         generator: the torch Generator to sample from (default: None)
