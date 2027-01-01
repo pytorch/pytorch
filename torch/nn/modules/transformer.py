@@ -430,6 +430,13 @@ class TransformerEncoder(Module):
         Shape:
             see the docs in :class:`~torch.nn.Transformer`.
         """
+        is_float_mask = (mask is not None and torch.is_floating_point(mask)) or (
+            src_key_padding_mask is not None
+            and torch.is_floating_point(src_key_padding_mask)
+        )
+        orig_src_key_padding_mask = src_key_padding_mask
+        orig_mask = mask
+
         src_key_padding_mask = F._canonical_mask(
             mask=src_key_padding_mask,
             mask_name="src_key_padding_mask",
@@ -450,7 +457,10 @@ class TransformerEncoder(Module):
         output = src
         convert_to_nested = False
         first_layer = self.layers[0]
-        src_key_padding_mask_for_layers = src_key_padding_mask
+        src_key_padding_mask_for_layers = (
+            src_key_padding_mask if is_float_mask else orig_src_key_padding_mask
+        )
+        mask_for_layers = mask if is_float_mask else orig_mask
         why_not_sparsity_fast_path = ""
         str_first_layer = "self.layers[0]"
         batch_first = first_layer.self_attn.batch_first
@@ -460,6 +470,10 @@ class TransformerEncoder(Module):
         if not is_fastpath_enabled:
             why_not_sparsity_fast_path = (
                 "torch.backends.mha.get_fastpath_enabled() was not True"
+            )
+        elif is_float_mask:
+            why_not_sparsity_fast_path = (
+                "floating-point masks are not supported for fast path."
             )
         elif not hasattr(self, "use_nested_tensor"):
             why_not_sparsity_fast_path = "use_nested_tensor attribute not present"
@@ -541,7 +555,7 @@ class TransformerEncoder(Module):
         for mod in self.layers:
             output = mod(
                 output,
-                src_mask=mask,
+                src_mask=mask_for_layers,
                 is_causal=is_causal,
                 src_key_padding_mask=src_key_padding_mask_for_layers,
             )
@@ -820,6 +834,13 @@ class TransformerEncoderLayer(Module):
         Shape:
             see the docs in :class:`~torch.nn.Transformer`.
         """
+        is_float_mask = (
+            src_mask is not None and torch.is_floating_point(src_mask)
+        ) or (
+            src_key_padding_mask is not None
+            and torch.is_floating_point(src_key_padding_mask)
+        )
+
         src_key_padding_mask = F._canonical_mask(
             mask=src_key_padding_mask,
             mask_name="src_key_padding_mask",
@@ -843,6 +864,10 @@ class TransformerEncoderLayer(Module):
         if not is_fastpath_enabled:
             why_not_sparsity_fast_path = (
                 "torch.backends.mha.get_fastpath_enabled() was not True"
+            )
+        elif is_float_mask:
+            why_not_sparsity_fast_path = (
+                "floating-point masks are not supported for fast path."
             )
         elif src.dim() != 3:
             why_not_sparsity_fast_path = (
