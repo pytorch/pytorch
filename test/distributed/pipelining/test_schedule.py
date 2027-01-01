@@ -1706,12 +1706,15 @@ class ScheduleTest(TestCase):
         finally:
             torch.distributed.destroy_process_group()
 
+    def _uneven_check_schedule(self, num_stages=2):
+        stage = MockPipelineStage(num_stages=num_stages, group_size=1, group_rank=0)
+        stage.stage_index = 0
+        return ScheduleGPipe(stage, n_microbatches=2)
+
     def test_check_inputs_rejects_uneven_microbatch_shapes(self):
         # Issue #210361: receive buffers are sized from microbatch 0, so uneven
         # microbatches must be rejected before any P2P communication.
-        stage = MockPipelineStage(num_stages=1, group_size=1, group_rank=0)
-        stage.stage_index = 0
-        schedule = ScheduleGPipe(stage, n_microbatches=2)
+        schedule = self._uneven_check_schedule()
         even = [torch.ones(2, 4), torch.ones(2, 4)]
         uneven = [torch.ones(2, 4), torch.ones(1, 4)]
 
@@ -1728,10 +1731,38 @@ class ScheduleTest(TestCase):
         with self.assertRaisesRegex(ValueError, r"target_mbs\[1\]"):
             schedule._check_inputs(arg_mbs=[(x,) for x in even], target_mbs=uneven)
 
-        # equal shapes and empty middle-stage inputs are accepted
+        # equal shapes, reordered keyword inputs and empty middle-stage inputs
         schedule._check_inputs(arg_mbs=[(x,) for x in even], target_mbs=even)
+        schedule._check_inputs(
+            kwarg_mbs=[
+                {"x": torch.ones(2, 4), "y": torch.ones(2)},
+                {"y": torch.ones(2), "x": torch.ones(2, 4)},
+            ]
+        )
         schedule._check_inputs(*schedule._split_inputs((torch.ones(4, 4),)))
         schedule._check_inputs(*schedule._split_inputs(()))
+
+        # a single-stage pipeline has no receive buffers and keeps working
+        single = self._uneven_check_schedule(num_stages=1)
+        single._check_inputs(*single._split_inputs((torch.ones(3, 4),)))
+
+    def test_check_inputs_rejects_uneven_dtensor_microbatches(self):
+        from torch.distributed.device_mesh import DeviceMesh
+        from torch.distributed.tensor import DTensor, Replicate
+
+        torch.distributed.init_process_group(
+            backend="fake", rank=0, world_size=1, store=FakeStore()
+        )
+        try:
+            mesh = DeviceMesh("cpu", [0])
+            schedule = self._uneven_check_schedule()
+            x = DTensor.from_local(torch.ones(3, 4), mesh, [Replicate()])
+            with self.assertRaisesRegex(ValueError, r"arg_mbs\[1\]"):
+                schedule._check_inputs(*schedule._split_inputs((x,)))
+            y = DTensor.from_local(torch.ones(4, 4), mesh, [Replicate()])
+            schedule._check_inputs(*schedule._split_inputs((y,)))
+        finally:
+            torch.distributed.destroy_process_group()
 
 
 instantiate_parametrized_tests(ScheduleTest)
