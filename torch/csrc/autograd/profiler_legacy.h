@@ -381,6 +381,7 @@ struct TORCH_API TLSLegacyProfilerGuard {
         profilerDisableOptions_(profilerDisableOptions) {
     enableProfilerLegacy(cfg);
   }
+  // NOLINTNEXTLINE(bugprone-exception-escape)
   ~TLSLegacyProfilerGuard() {
     thread_event_lists event_lists =
         disableProfilerLegacy(profilerDisableOptions_);
