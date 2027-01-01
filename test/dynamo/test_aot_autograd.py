@@ -2401,6 +2401,49 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
 
         self._check_leaf_and_view_reuse_raises(ScaledView.apply)
 
+    def test_nonleaf_graph_reused_for_leaf_and_view(self):
+        def f(x, v):
+            y = v * 3
+            with torch.no_grad():
+                v.mul_(2)
+            return y + x
+
+        def run(fn, nonleaf=False, hook=False):
+            leaf = torch.arange(4.0, requires_grad=True)
+            x = leaf * 5 if nonleaf else leaf
+            v = x.view(-1)
+            if hook:
+                v.register_hook(lambda g: g * 7)
+            out = fn(x, v)
+            out.sum().backward()
+            return out, x, leaf.grad
+
+        counter = CompileCounterWithBackend("aot_eager")
+        f_compiled = torch.compile(f, backend=counter, fullgraph=True)
+        self.assertEqual(run(f_compiled, nonleaf=True), run(f, nonleaf=True))
+        self.assertEqual(run(f_compiled), run(f))
+        with self.assertRaisesRegex(RuntimeError, "gradient does not flow straight"):
+            run(f_compiled, hook=True)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_leaf_and_no_grad_view(self):
+        def f(x, v):
+            with torch.no_grad():
+                v.mul_(2)
+            return x * 3
+
+        def run(fn):
+            x = torch.arange(4.0, requires_grad=True)
+            with torch.no_grad():
+                v = x.view(-1)
+            out = fn(x, v)
+            out.sum().backward()
+            return out, x, x.grad
+
+        f_compiled = torch.compile(f, backend="aot_eager", fullgraph=True)
+        for _ in range(2):
+            self.assertEqual(run(f_compiled), run(f))
+
     @scoped_load_inline
     def test_leaf_and_view_reuse_with_cpp_custom_function(self, load_inline):
         cpp_source = """

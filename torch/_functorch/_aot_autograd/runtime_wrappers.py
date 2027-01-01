@@ -1869,6 +1869,8 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     other_arg_indices: list[int] = field(default_factory=list)
     # Bases that are passed as a leaf input together with non-leaf views of it.
     leaf_and_view_bases: list[int] = field(default_factory=list)
+    # Bases whose aliases are all non-leaves.
+    non_leaf_bases: list[int] = field(default_factory=list)
     # Source indices (into aot_config.aot_autograd_arg_pos_to_source) of aliased
     # inputs whose concrete int storage_offset is baked into synthetic-base views.
     # Reused in post_compile so both cache misses and AOTAutogradCache hits
@@ -2001,6 +2003,8 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 self.base_groups[base_idx].append(orig_idx)
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
+        base_info = fw_metadata_updated.input_info
+        self.non_leaf_bases = [i for i in self.base_groups if not base_info[i].is_leaf]
 
         self.concrete_storage_offset_source_indices = []
         for group in self.base_groups.values():
@@ -2125,7 +2129,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             artifact_name="synthetic_base_wrapper",
         )
         buf.bind(torch=torch, _compiled_fn_=compiled_fn)
-        if self.trace_joint and self.leaf_and_view_bases:
+        if self.trace_joint:
             buf.bind(_check_gradients_=_check_synthetic_base_gradients)
 
         with buf.indent():
@@ -2152,9 +2156,18 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     )
                     buf.writeline(f"_b.set_(args[{first_orig}].untyped_storage())")
                     buf.writeline(f"_bases[{base_idx}] = _b")
-                if self.trace_joint and base_idx in self.leaf_and_view_bases:
+                if self.trace_joint:
+                    base = f"_bases[{base_idx}]"
                     aliases = ", ".join(f"args[{i}]" for i in group)
-                    buf.writeline(f"_check_gradients_(_bases[{base_idx}], [{aliases}])")
+                    check = f"_check_gradients_({base}, [{aliases}])"
+                    if base_idx in self.leaf_and_view_bases:
+                        buf.writeline(check)
+                    elif base_idx in self.non_leaf_bases:
+                        # Dynamo can reuse this graph for a leaf and views of it.
+                        is_input = f"any({base} is a for a in [{aliases}])"
+                        buf.writeline(f"if {base}.is_leaf and {is_input}:")
+                        with buf.indent():
+                            buf.writeline(check)
 
             other_items = ", ".join(f"args[{orig}]" for orig in other_indices)
             buf.writeline(f"_new_args = _bases + [{other_items}]")
