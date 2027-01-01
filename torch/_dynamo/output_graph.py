@@ -4321,7 +4321,10 @@ class OutputGraph(OutputGraphCommon):
         self.register_finalizer_fns.append(register_finalizer)
 
     def has_unsafe_tensor_use(self, tensor: torch.Tensor, *, allow_reads: bool) -> bool:
-        """Check for prior uses of the tensor or its aliases, optionally allowing reads."""
+        """Check uses of inputs aliasing tensor in the current graph.
+
+        Any use is unsafe unless allow_reads is set and we can prove it read-only.
+        """
         from torch._decomp import _should_decompose_because_unsafe_op
         from torch._library.utils import lookup_op
         from torch.fx.operator_schemas import get_signature_for_torch_op
@@ -4346,7 +4349,7 @@ class OutputGraph(OutputGraphCommon):
         if not pending:
             return False
 
-        # Cache only schema facts for this walk. Later groups can add new users.
+        # Cache schema facts, not the result of the check: later groups can add users.
         @functools.cache
         def read_only_args(target: fx.node.Target) -> list[dict[int | str, bool]]:
             """Map read-only arguments to whether they may alias a result, per overload."""

@@ -483,7 +483,9 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         opt = torch.optim.Rprop([p], lr=lr, foreach=False)
         step = opt.step.__wrapped__.__wrapped__
 
-        @torch.compile(backend="eager")
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter)
         def fn(buf):
             torch.ops.aten.set_.source_Tensor(buf, lr)
             buf.mul_(2.0)
@@ -492,6 +494,7 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         with torch.no_grad():
             fn(torch.ones_like(lr))
         self.assertEqual(p, torch.full_like(p, 0.75))
+        self.assertEqual(counter.frame_count, 2)
 
     @parametrize("view", (False, True))
     def test_tensor_lr_method_write(self, view):
