@@ -857,6 +857,124 @@ def apply_in_graph_mutations(
         inpt_old.copy_(inpt_new)
 
 
+def _handle_backward_input_mutations(
+    args: tuple[list[FxValue], ...], f_args: Any, meta: ViewAndMutationMeta
+) -> None:
+    # We support a limited amount of mutation of graph inputs during the backward pass.
+    # (This is used e.g. by Float8, which needs to update buffers during the backward pass)
+    # Here, we perform extra checks for primals that were mutated in the **backward**
+    # We're doing the checks here instead of doing them with the rest of the input mutation handling because:
+    # - We need to detect inputs that were mutated in the backward **separately** from mutations that happened
+    #   during the forward, because the handling is different: some input mutations from the forward
+    #   can be only handled in a fw-only runtime epilogue, and in theory if we wanted to handle those same
+    #   types of mutations in the backward we would need a bw-only runtime epilogue.
+    # - We could in theory have our analysis pass differentiate mutations in the fw from mutations in
+    #   the bw by running our analysis first on the fw-only graph, and then on the joint graph. This would
+    #   require an extra round of tracing though, so it's more efficient to do in-line here.
+    if not (
+        isinstance(args, tuple)
+        and len(args) == 2
+        and isinstance(args[0], (list, tuple))
+    ):
+        raise AssertionError(
+            f"expected args to be tuple of (list/tuple, ...), got {type(args)}"
+        )
+    # Only look at mutations that happened to forward inputs (e.g. fw buffers that were saved for bw)
+    primals_before = args[0]
+    primals_after = pytree.tree_map(from_fun, f_args[0])
+    for idx, (f_inpt, before, after, inpt_info) in enumerate(
+        zip(f_args[0], primals_before, primals_after, meta.input_info)
+    ):
+        # Store information about mutations in joint(for backward analysis)
+        joint_mutates_data = has_data_mutation(f_inpt)
+
+        joint_mutates_metadata = has_metadata_mutation(
+            f_inpt, before, check_only_storage_mutation=False
+        )
+
+        # Ban metadata mutations on fw inputs during the bw
+        if not inpt_info.mutates_metadata:
+            if joint_mutates_metadata:
+                raise AssertionError(
+                    "Found a graph input that had its metadata mutated in the backward. This is not supported"
+                )
+
+        # Ban storage resizing on fw inputs during the bw
+        if not inpt_info.mutation_inductor_storage_resize:
+            if was_inductor_storage_resized(f_inpt):
+                raise AssertionError(
+                    "Found a graph input that had storage resizing in the backward. This is not supported"
+                )
+
+        # Allow data mutations on fw inputs during the bw, but only if they do not require grad
+        # So we can guarantee that we can keep the mutations in the graph
+        if (
+            joint_mutates_data
+            and not inpt_info.mutates_data
+            and not inpt_info.mutates_storage_metadata
+        ):
+            # Not banning here mutations on inpt_info.requires_grad -
+            # we'll check at runtime and fail only when backward is under torch.is_grad_enabled (create_graph)
+            # Add node meta for copy_ for partitioner that this node should be in backward graph.
+            with (
+                torch.fx.traceback.preserve_node_meta(),
+                set_partitioner_tag_must_be_in_backward(),
+            ):
+                # before and after should be tensors if we're calling copy_ on them
+                if not (
+                    isinstance(before, torch.Tensor) and isinstance(after, torch.Tensor)
+                ):
+                    raise AssertionError(
+                        f"expected both before and after to be Tensors, got {type(before)} and {type(after)}"
+                    )
+                # no_grad prevents the FakeTensor's requires_grad from
+                # triggering check_inplace during tracing.  The
+                # requires_grad case is checked at runtime instead
+                with torch.no_grad():
+                    before.copy_(after)
+            meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw.append(idx)
+    # Now that we covered mutations to *forward* inputs during the backward,
+    # we also need to cover mutations to *backward-only* inputs during the backward (e.g. mutation to a grad_out).
+    # Today, we will just error in all cases of this happening unless someone needs us to support it.
+    tangents_before = args[1]
+    tangents_after = pytree.tree_map(from_fun, f_args[1])
+    for f_inpt, before, after in zip(f_args[1], tangents_before, tangents_after):
+        if has_metadata_mutation(f_inpt, before, check_only_storage_mutation=False):
+            raise AssertionError(
+                "Found an input to the backward that had metadata mutated "
+                "during the backward pass. This is not supported"
+            )
+        if has_data_mutation(f_inpt):
+            can_be_in_graph = _check_if_mutation_can_be_in_graph(
+                keep_input_mutations=True,
+                mutates_data=True,
+                mutates_metadata=False,
+                mutations_hidden_from_autograd=are_all_mutations_hidden_from_autograd(
+                    f_inpt
+                ),
+                mutations_under_no_grad_or_inference_mode=are_all_mutations_under_no_grad_or_inference_mode(
+                    f_inpt
+                ),
+                mutates_storage_metadata=False,
+                mutation_inductor_storage_resize=was_inductor_storage_resized(f_inpt),
+                requires_grad=f_inpt.requires_grad,
+            )
+            if not can_be_in_graph:
+                raise AssertionError(
+                    "a backward input that had data mutated in an autograd-aware way. This is not supported"
+                )
+            # Perform the input mutation
+            with torch.fx.traceback.preserve_node_meta():
+                # before and after should be tensors if we're calling copy_ on them
+                if not (
+                    isinstance(before, torch.Tensor) and isinstance(after, torch.Tensor)
+                ):
+                    raise AssertionError(
+                        f"expected both before and after to be Tensors, got {type(before)} and {type(after)}"
+                    )
+                before.copy_(after)
+
+
 # This creates the final function that we want to trace using make_fx(),
 # in both aot_dispatch_autograd and aot_dispatch_base.
 # Preconditions:
@@ -926,129 +1044,7 @@ def create_functionalized_fn(
                 f_outs, f_outs_descs = call_and_expect_output_descs(fn, f_args)
 
             if trace_joint:
-                # We support a limited amount of mutation of graph inputs during the backward pass.
-                # (This is used e.g. by Float8, which needs to update buffers during the backward pass)
-                # Here, we perform extra checks for primals that were mutated in the **backward**
-                # We're doing the checks here instead of doing them with the rest of the input mutation handling because:
-                # - We need to detect inputs that were mutated in the backward **separately** from mutations that happened
-                #   during the forward, because the handling is different: some input mutations from the forward
-                #   can be only handled in a fw-only runtime epilogue, and in theory if we wanted to handle those same
-                #   types of mutations in the backward we would need a bw-only runtime epilogue.
-                # - We could in theory have our analysis pass differentiate mutations in the fw from mutations in
-                #   the bw by running our analysis first on the fw-only graph, and then on the joint graph. This would
-                #   require an extra round of tracing though, so it's more efficient to do in-line here.
-                if not (
-                    isinstance(args, tuple)
-                    and len(args) == 2
-                    and isinstance(args[0], (list, tuple))
-                ):
-                    raise AssertionError(
-                        f"expected args to be tuple of (list/tuple, ...), got {type(args)}"
-                    )
-                # Only look at mutations that happened to forward inputs (e.g. fw buffers that were saved for bw)
-                primals_before = args[0]
-                primals_after = pytree.tree_map(from_fun, f_args[0])
-                for idx, (f_inpt, before, after, inpt_info) in enumerate(
-                    zip(f_args[0], primals_before, primals_after, meta.input_info)
-                ):
-                    # Store information about mutations in joint(for backward analysis)
-                    joint_mutates_data = has_data_mutation(f_inpt)
-
-                    joint_mutates_metadata = has_metadata_mutation(
-                        f_inpt, before, check_only_storage_mutation=False
-                    )
-
-                    # Ban metadata mutations on fw inputs during the bw
-                    if not inpt_info.mutates_metadata:
-                        if joint_mutates_metadata:
-                            raise AssertionError(
-                                "Found a graph input that had its metadata mutated in the backward. This is not supported"
-                            )
-
-                    # Ban storage resizing on fw inputs during the bw
-                    if not inpt_info.mutation_inductor_storage_resize:
-                        if was_inductor_storage_resized(f_inpt):
-                            raise AssertionError(
-                                "Found a graph input that had storage resizing in the backward. This is not supported"
-                            )
-
-                    # Allow data mutations on fw inputs during the bw, but only if they do not require grad
-                    # So we can guarantee that we can keep the mutations in the graph
-                    if (
-                        joint_mutates_data
-                        and not inpt_info.mutates_data
-                        and not inpt_info.mutates_storage_metadata
-                    ):
-                        # Not banning here mutations on inpt_info.requires_grad -
-                        # we'll check at runtime and fail only when backward is under torch.is_grad_enabled (create_graph)
-                        # Add node meta for copy_ for partitioner that this node should be in backward graph.
-                        with (
-                            torch.fx.traceback.preserve_node_meta(),
-                            set_partitioner_tag_must_be_in_backward(),
-                        ):
-                            # before and after should be tensors if we're calling copy_ on them
-                            if not (
-                                isinstance(before, torch.Tensor)
-                                and isinstance(after, torch.Tensor)
-                            ):
-                                raise AssertionError(
-                                    f"expected both before and after to be Tensors, got {type(before)} and {type(after)}"
-                                )
-                            # no_grad prevents the FakeTensor's requires_grad from
-                            # triggering check_inplace during tracing.  The
-                            # requires_grad case is checked at runtime instead
-                            with torch.no_grad():
-                                before.copy_(after)
-                        meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw.append(
-                            idx
-                        )
-                # Now that we covered mutations to *forward* inputs during the backward,
-                # we also need to cover mutations to *backward-only* inputs during the backward (e.g. mutation to a grad_out).
-                # Today, we will just error in all cases of this happening unless someone needs us to support it.
-                tangents_before = args[1]
-                tangents_after = pytree.tree_map(from_fun, f_args[1])
-                for f_inpt, before, after in zip(
-                    f_args[1], tangents_before, tangents_after
-                ):
-                    if has_metadata_mutation(
-                        f_inpt, before, check_only_storage_mutation=False
-                    ):
-                        raise AssertionError(
-                            "Found an input to the backward that had metadata mutated "
-                            "during the backward pass. This is not supported"
-                        )
-                    if has_data_mutation(f_inpt):
-                        can_be_in_graph = _check_if_mutation_can_be_in_graph(
-                            keep_input_mutations=True,
-                            mutates_data=True,
-                            mutates_metadata=False,
-                            mutations_hidden_from_autograd=are_all_mutations_hidden_from_autograd(
-                                f_inpt
-                            ),
-                            mutations_under_no_grad_or_inference_mode=are_all_mutations_under_no_grad_or_inference_mode(
-                                f_inpt
-                            ),
-                            mutates_storage_metadata=False,
-                            mutation_inductor_storage_resize=was_inductor_storage_resized(
-                                f_inpt
-                            ),
-                            requires_grad=f_inpt.requires_grad,
-                        )
-                        if not can_be_in_graph:
-                            raise AssertionError(
-                                "a backward input that had data mutated in an autograd-aware way. This is not supported"
-                            )
-                        # Perform the input mutation
-                        with torch.fx.traceback.preserve_node_meta():
-                            # before and after should be tensors if we're calling copy_ on them
-                            if not (
-                                isinstance(before, torch.Tensor)
-                                and isinstance(after, torch.Tensor)
-                            ):
-                                raise AssertionError(
-                                    f"expected both before and after to be Tensors, got {type(before)} and {type(after)}"
-                                )
-                            before.copy_(after)
+                _handle_backward_input_mutations(args, f_args, meta)
 
             if aot_config.keep_inference_input_mutations:
                 # Note: This is a bit annoying. There's a layering issue here, where:
