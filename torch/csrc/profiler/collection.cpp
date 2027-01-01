@@ -904,7 +904,7 @@ class IValueMetadataVisitor final : public libkineto::ITypedMetadataVisitor {
 
 // Assumption: Total threads number will not exceed 2^16-1, and total ops will
 // not exceed 2^48 -1.
-static uint64_t getForwardThreadKey(uint64_t tid, uint64_t seqNr) {
+uint64_t getForwardThreadKey(uint64_t tid, uint64_t seqNr) {
   return ((tid << 48) | (seqNr & (((uint64_t)1 << 48) - 1)));
 }
 
@@ -1013,9 +1013,9 @@ void generateForwardBackwardLinks(
 }
 #endif // USE_KINETO
 
-static constexpr const char* indexKey = "Ev Idx";
+constexpr const char* indexKey = "Ev Idx";
 
-static std::string sanitizeNameForKinetoJSON(std::string name) {
+std::string sanitizeNameForKinetoJSON(std::string name) {
   // Kineto's Chrome trace writer quotes names itself but does not escape '"'.
   std::replace(name.begin(), name.end(), '"', '\'');
   return name;

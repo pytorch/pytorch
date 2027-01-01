@@ -1983,15 +1983,21 @@ def fn(x):
             self.assertEqual(torch.compile(fn)(x), expected)  # noqa: UNSPECIFIED_BACKEND
         self.assertEqual(torch._dynamo.utils.counters["frames"]["total"], compiles)
 
-    def _serve_from_a_fresh_import(self, fn_name):
+    def _serve_from_a_fresh_import(self, fn_name, sources):
+        # sources maps module names to source code. The last module has the function.
         ctx = DiskDynamoStore()
-        module_name = "torch.test_package_graph_break_helper"
-        self.addCleanup(sys.modules.pop, module_name, None)
         with tempfile.TemporaryDirectory() as tmp_dir:
-            helper_path = os.path.join(tmp_dir, "package_graph_break_helper.py")
-            with open(helper_path, "w") as f:
-                f.write(PKG_GRAPH_BREAK_MODULE)
-            fn = getattr(import_from_path(module_name, helper_path), fn_name)
+
+            def import_fn():
+                for module_name, source in sources.items():
+                    helper_path = os.path.join(tmp_dir, f"{module_name}.py")
+                    with open(helper_path, "w") as f:
+                        f.write(source)
+                    self.addCleanup(sys.modules.pop, module_name, None)
+                    module = import_from_path(module_name, helper_path)
+                return getattr(module, fn_name)
+
+            fn = import_fn()
             x = torch.randn(3)
             expected = fn(x)
             package = CompilePackage(fn)
@@ -2003,7 +2009,7 @@ def fn(x):
 
             torch._dynamo.reset()
             # A fresh import, as the loading process would see the module.
-            fn = getattr(import_from_path(module_name, helper_path), fn_name)
+            fn = import_fn()
             with torch.compiler.set_stance("fail_on_recompile"):
                 package, backends = ctx.load_package(fn, self.path())
                 compiled_fn = torch._dynamo.optimize(package=package)(fn)
@@ -2014,7 +2020,32 @@ def fn(x):
     def test_an_iterator_rebuilt_at_a_graph_break_is_served(self, fn_name):
         # Rebuilding the iterator calls a builtin or a module attribute, loaded
         # through a global the loading process has to bind as well.
-        self._serve_from_a_fresh_import(fn_name)
+        sources = {"torch.test_package_graph_break_helper": PKG_GRAPH_BREAK_MODULE}
+        self._serve_from_a_fresh_import(fn_name, sources)
+
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_same_code_after_a_graph_break_in_two_modules(self):
+        # The code after the break is the same in both modules. The package still has
+        # to tell the two resume functions apart.
+        step = """
+import torch
+
+def step(x):
+    x = x {} 1
+    torch._dynamo.graph_break()
+    return x * 2
+"""
+        fn = """
+from _resume_mod_a import step as step_a
+
+def fn(x):
+    return step(step_a(x))
+"""
+        sources = {
+            "_resume_mod_a": step.format("+"),
+            "_resume_mod_b": step.format("-") + fn,
+        }
+        self._serve_from_a_fresh_import("fn", sources)
 
     def test_file_change(self):
         ctx = DiskDynamoStore()
