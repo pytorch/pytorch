@@ -1168,6 +1168,98 @@ def get_hop_args(
     return args
 
 
+def _collect_graph_output_vts(
+    tx: "InstructionTranslatorBase",
+    subtracer: "SubgraphTracer",
+    output: VariableTracker,
+    allow_side_effects: bool,
+    filter_aliased_intermediates: bool,
+) -> list[VariableTracker]:
+    # NOTE: [Separation of graph outputs and output VTs]
+    # In Dynamo (outside of speculate_subgraph), VTs and the graph are
+    # separate concepts:
+    # - VTs (VariableTrackers) can "run ahead" and continue Dynamo tracing
+    # - The graph is just a side data structure tracking computation seen so far
+    #
+    # This separation is crucial for HOPs with non-proxyable outputs (e.g.,
+    # custom user-defined objects containing tensors). The function may return
+    # complex Python objects for Dynamo to continue tracing, but only the
+    # tensor/symint VTs need to be registered as actual graph outputs.
+    #
+    # Example:
+    #   class Foo:
+    #       def __init__(self, a, b):
+    #           self.a = a  # tensor
+    #           self.b = b  # tensor
+    #
+    #   def gn(x):
+    #       return Foo(torch.sin(x), torch.cos(x))
+    #
+    # Here, `output` VT is a UserDefinedObjectVariable wrapping Foo, but
+    # `graph_output_vts` contains only the tensor VTs (a and b) that should
+    # be actual FX graph outputs.
+    # Collect only tensor and symint VTs that should be graph outputs.
+    # We walk the output structure and extract proxyable VTs.
+    graph_output_vts: list[VariableTracker] = []
+
+    def visit(vt: VariableTracker) -> None:
+        if vt.is_tensor() or isinstance(
+            vt, (SymNodeVariable, CustomClassObjectVariable)
+        ):
+            graph_output_vts.append(vt)
+
+    VariableTracker.visit(visit, output, side_effects=tx.output.side_effects)
+
+    # NOTE - [Return subgraph intermediates as subgraph outputs]
+    # This helps HOPs which allow side effects. Consider the
+    # following example
+    #
+    # def gn(x, z):
+    #     o = torch.matmul(x, x) @ x
+    #     out = x.sin()
+    #     z.append(out)
+    #     return torch.cos(torch.sin(o))
+
+    # def fn(x):
+    #     z = []
+    #     out1 = torch.utils.checkpoint.checkpoint(
+    #         gn,
+    #         x,
+    #         z,
+    #         use_reentrant=False,
+    #     )
+    #     return out1, z[0]
+    #
+    # In this example, list `z` is in outer scope and gets appended
+    # in the subgraph with `out`. But `out` is not an output of the
+    # subgraph. This can cause issue because later on when the outer
+    # graph returns `z[0]` it needs to have access to the graph node
+    # `out`. To solve this problem, we just return all intermediates
+    # from the subgraph.
+
+    # TODO - Today this is supported only for AC. AC HOP gets
+    # desugared in AOTDispatcher so even though subgraph has extra
+    # unused outputs in Dynamo, its ok even if we don't DCE them in
+    # Dynamo. As AOTDispatcher desugars/inlines the subgraph, the
+    # subgraph boundary disappears. And even for AC, today this only
+    # works when the skip_fwd_side_effects_in_bwd_under_checkpoint
+    # flag is True, i.e., only when we allow side-effects. But, we
+    # want this to be supported for other Hops as well, specifically
+    # nested_compile_region and autograd.Function. Today, its safe
+    # because we error out on seeing a side-effect.
+
+    traced_externally = (
+        tx.output.current_tracer.traced_with_externally_visible_side_effects
+    )
+    has_side_effects = subtracer.side_effect_stack is not None or traced_externally
+    if (allow_side_effects or traced_externally) and has_side_effects:
+        extra_outputs = collect_intermediate_outputs(
+            tx, subtracer, graph_output_vts, filter_aliased_intermediates
+        )
+        graph_output_vts = graph_output_vts + extra_outputs
+    return graph_output_vts
+
+
 # TODO - The eventual goal is to replace
 # speculate_subgraph_with_auto_output_flattening with speculate_subgraph or
 # merge them two into one. We are following a staged approach because of
@@ -1382,90 +1474,9 @@ def speculate_subgraph_with_auto_output_flattening(
                 sub_kwargs,
             )
 
-            # NOTE: [Separation of graph outputs and output VTs]
-            # In Dynamo (outside of speculate_subgraph), VTs and the graph are
-            # separate concepts:
-            # - VTs (VariableTrackers) can "run ahead" and continue Dynamo tracing
-            # - The graph is just a side data structure tracking computation seen so far
-            #
-            # This separation is crucial for HOPs with non-proxyable outputs (e.g.,
-            # custom user-defined objects containing tensors). The function may return
-            # complex Python objects for Dynamo to continue tracing, but only the
-            # tensor/symint VTs need to be registered as actual graph outputs.
-            #
-            # Example:
-            #   class Foo:
-            #       def __init__(self, a, b):
-            #           self.a = a  # tensor
-            #           self.b = b  # tensor
-            #
-            #   def gn(x):
-            #       return Foo(torch.sin(x), torch.cos(x))
-            #
-            # Here, `output` VT is a UserDefinedObjectVariable wrapping Foo, but
-            # `graph_output_vts` contains only the tensor VTs (a and b) that should
-            # be actual FX graph outputs.
-            # Collect only tensor and symint VTs that should be graph outputs.
-            # We walk the output structure and extract proxyable VTs.
-            graph_output_vts: list[VariableTracker] = []
-
-            def visit(vt: VariableTracker) -> None:
-                if vt.is_tensor() or isinstance(
-                    vt, (SymNodeVariable, CustomClassObjectVariable)
-                ):
-                    graph_output_vts.append(vt)
-
-            VariableTracker.visit(visit, output, side_effects=tx.output.side_effects)
-
-            # NOTE - [Return subgraph intermediates as subgraph outputs]
-            # This helps HOPs which allow side effects. Consider the
-            # following example
-            #
-            # def gn(x, z):
-            #     o = torch.matmul(x, x) @ x
-            #     out = x.sin()
-            #     z.append(out)
-            #     return torch.cos(torch.sin(o))
-
-            # def fn(x):
-            #     z = []
-            #     out1 = torch.utils.checkpoint.checkpoint(
-            #         gn,
-            #         x,
-            #         z,
-            #         use_reentrant=False,
-            #     )
-            #     return out1, z[0]
-            #
-            # In this example, list `z` is in outer scope and gets appended
-            # in the subgraph with `out`. But `out` is not an output of the
-            # subgraph. This can cause issue because later on when the outer
-            # graph returns `z[0]` it needs to have access to the graph node
-            # `out`. To solve this problem, we just return all intermediates
-            # from the subgraph.
-
-            # TODO - Today this is supported only for AC. AC HOP gets
-            # desugared in AOTDispatcher so even though subgraph has extra
-            # unused outputs in Dynamo, its ok even if we don't DCE them in
-            # Dynamo. As AOTDispatcher desugars/inlines the subgraph, the
-            # subgraph boundary disappears. And even for AC, today this only
-            # works when the skip_fwd_side_effects_in_bwd_under_checkpoint
-            # flag is True, i.e., only when we allow side-effects. But, we
-            # want this to be supported for other Hops as well, specifically
-            # nested_compile_region and autograd.Function. Today, its safe
-            # because we error out on seeing a side-effect.
-
-            traced_externally = (
-                tx.output.current_tracer.traced_with_externally_visible_side_effects
+            graph_output_vts = _collect_graph_output_vts(
+                tx, subtracer, output, allow_side_effects, filter_aliased_intermediates
             )
-            has_side_effects = (
-                subtracer.side_effect_stack is not None or traced_externally
-            )
-            if (allow_side_effects or traced_externally) and has_side_effects:
-                extra_outputs = collect_intermediate_outputs(
-                    tx, subtracer, graph_output_vts, filter_aliased_intermediates
-                )
-                graph_output_vts = graph_output_vts + extra_outputs
 
             tx.output.current_tracer.traced_with_externally_visible_side_effects = (
                 old_value
