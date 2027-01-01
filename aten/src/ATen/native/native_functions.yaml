@@ -666,8 +666,10 @@
     CompositeExplicitAutograd: affine_grid_generator
   autogen: affine_grid_generator.out
 
-- func: affine_grid_generator_backward(Tensor grad, SymInt[] size, bool align_corners) -> Tensor
+- func: affine_grid_generator_backward(Tensor grad, SymInt[] size, bool align_corners) -> Tensor grad_theta
   variants: function
+  dispatch:
+    CompositeExplicitAutograd: affine_grid_generator_backward
 
 - func: _is_all_true(Tensor self) -> Tensor
   variants: function, method
