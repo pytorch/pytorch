@@ -1090,6 +1090,41 @@ def break_graph_if_unsupported(
     return decorator
 
 
+def _codegen_filter_resumed_frames(cg: PyCodegen, idxes: list[int]) -> None:
+    """Keep only the frame values and cells of the frames at depths `idxes`."""
+    # filter out frame values of skipped tx'es
+    filter_insts = []
+    for idx in idxes:
+        filter_insts.extend(
+            [
+                create_dup_top(),
+                cg.create_load_const(idx),
+                cg.create_binary_subscr(),
+                *create_swap(2),
+            ]
+        )
+    # TOS: cells, frame_values[idxes[0]], ..., frame_values[idxes[...]], frame_values
+    filter_insts.extend(
+        [
+            create_instruction("POP_TOP"),
+            create_instruction("BUILD_LIST", arg=len(idxes)),
+        ]
+    )
+    # TOS: cells, filtered frame_values
+
+    cg.extend_output(filter_insts)
+    # filter out cells of skipped tx'es using the same instructions in filter_insts,
+    # but with cells as TOS instead of frame values
+    cg.extend_output(
+        [
+            *create_swap(2),
+            *copy.deepcopy(filter_insts),
+            *create_swap(2),
+        ]
+    )
+    # TOS: filtered cells, filtered frame_values
+
+
 class BytecodeDispatchTableMeta(type):
     """Installs a `cls.dispatch_table` on every subclass to speed up calls to self.OPCODE()"""
 
@@ -2753,29 +2788,7 @@ class InstructionTranslatorBase(
         self.instruction_pointer = None
 
         cg = PyCodegen(self.output.root_tx)
-
-        # NOTE: We do not need to codegen frames whose resume instruction is RETURN_VALUE
-        # We could also do something similar for RETURN_CONST, but a lot more code is necessary
-        # since we would need to track RETURN_CONST values and inject the constant in the right places.
-
-        # Filter out tx'es that are resuming on RETURN_*.
-        txes: list[InstructionTranslatorBase] = []
-        idxes: list[int] = []
-        resume_insts: list[Instruction] = []
-        cur_tx: InstructionTranslatorBase | None = self
-        idx = 0
-        while cur_tx is not None:
-            if cur_tx is self:
-                resume_inst = inst
-            else:
-                resume_inst = cur_tx.next_instruction
-            if resume_inst.opname != "RETURN_VALUE":
-                txes.append(cur_tx)
-                idxes.append(idx)
-                resume_insts.append(resume_inst)
-
-            cur_tx = cur_tx.parent
-            idx += 1
+        txes, idxes, resume_insts = self._frames_to_resume(inst)
 
         current_num_stack = len(self.stack) - len(
             all_stack_locals_metadata[0].stack_null_idxes
@@ -2806,73 +2819,10 @@ class InstructionTranslatorBase(
         #         ...,
         #         frame 1 stack + locals
         #     ]
-
-        # create the stack values that should be moved
-        if txes[0] is self:
-            # Frame N is non-returning, pack all of frame N's stack to
-            # be moved to frame N's frame values
-            cg.append_output(create_instruction("BUILD_LIST", arg=current_num_stack))
-            # frame N stack is not yet on the frame N's frame values
-            stack_insert_idx = 0
-            all_stack_locals_metadata[0].num_stack = current_num_stack
-        else:
-            # Frame N is returning. Let frame k be the deepest non-returning frame.
-            # Add frame N's TOS to frame k's stack.
-            # pop frame N stack except TOS
-            if current_num_stack > 1:
-                cg.extend_output(create_swap(current_num_stack))
-            for _ in range(current_num_stack - 1):
-                cg.append_output(create_instruction("POP_TOP"))
-            cg.append_output(create_instruction("BUILD_LIST", arg=1))
-            # frame k stack is already on frame k's frame values
-            stack_insert_idx = all_stack_locals_metadata[idxes[0]].num_stack
-            all_stack_locals_metadata[idxes[0]].num_stack += 1
-            txes[0].push(UnknownVariable())
-
-        # move the predetermined stack value(s) to the deepest non-returning frame
-        cg.extend_output(
-            [
-                *create_copy(2),
-                # frame_values, return_const, frame_values
-                cg.create_load_const(idxes[0]),
-                cg.create_binary_subscr(),
-                *create_binary_slice(stack_insert_idx, stack_insert_idx, True),
-                # frame_values[idxes[0]][stack_insert_idx:stack_insert_idx] = frame N stack/[return_const/TOS]
-                # frame_values left on top of stack
-            ]
+        self._codegen_move_stack_to_resumed_frame(
+            cg, txes[0], idxes[0], current_num_stack, all_stack_locals_metadata
         )
-
-        # filter out frame values of skipped tx'es
-        filter_insts = []
-        for idx in idxes:
-            filter_insts.extend(
-                [
-                    create_dup_top(),
-                    cg.create_load_const(idx),
-                    cg.create_binary_subscr(),
-                    *create_swap(2),
-                ]
-            )
-        # TOS: cells, frame_values[idxes[0]], ..., frame_values[idxes[...]], frame_values
-        filter_insts.extend(
-            [
-                create_instruction("POP_TOP"),
-                create_instruction("BUILD_LIST", arg=len(idxes)),
-            ]
-        )
-        # TOS: cells, filtered frame_values
-
-        cg.extend_output(filter_insts)
-        # filter out cells of skipped tx'es using the same instructions in filter_insts,
-        # but with cells as TOS instead of frame values
-        cg.extend_output(
-            [
-                *create_swap(2),
-                *copy.deepcopy(filter_insts),
-                *create_swap(2),
-            ]
-        )
-        # TOS: filtered cells, filtered frame_values
+        _codegen_filter_resumed_frames(cg, idxes)
 
         resume_codes: list[types.CodeType] = []
         resume_names = []
@@ -2893,6 +2843,84 @@ class InstructionTranslatorBase(
         cg.append_output(create_instruction("RETURN_VALUE"))
 
         return cg.get_instructions()
+
+    def _frames_to_resume(
+        self, inst: Instruction
+    ) -> tuple[list[InstructionTranslatorBase], list[int], list[Instruction]]:
+        """
+        Return the frames from `self` up to the root that need a resume function,
+        their depths (0 for `self`) and the instructions they resume at.
+        """
+        # NOTE: We do not need to codegen frames whose resume instruction is RETURN_VALUE
+        # We could also do something similar for RETURN_CONST, but a lot more code is necessary
+        # since we would need to track RETURN_CONST values and inject the constant in the right places.
+
+        # Filter out tx'es that are resuming on RETURN_*.
+        txes: list[InstructionTranslatorBase] = []
+        idxes: list[int] = []
+        resume_insts: list[Instruction] = []
+        cur_tx: InstructionTranslatorBase | None = self
+        idx = 0
+        while cur_tx is not None:
+            if cur_tx is self:
+                resume_inst = inst
+            else:
+                resume_inst = cur_tx.next_instruction
+            if resume_inst.opname != "RETURN_VALUE":
+                txes.append(cur_tx)
+                idxes.append(idx)
+                resume_insts.append(resume_inst)
+
+            cur_tx = cur_tx.parent
+            idx += 1
+        return txes, idxes, resume_insts
+
+    def _codegen_move_stack_to_resumed_frame(
+        self,
+        cg: PyCodegen,
+        resume_tx: InstructionTranslatorBase,
+        resume_idx: int,
+        current_num_stack: int,
+        all_stack_locals_metadata: list[StackLocalsMetadata],
+    ) -> None:
+        """
+        Move frame N's stack (all of it if frame N resumes, else its TOS) into the
+        frame values of `resume_tx`, the deepest frame that resumes, at depth `resume_idx`.
+        """
+        # create the stack values that should be moved
+        if resume_tx is self:
+            # Frame N is non-returning, pack all of frame N's stack to
+            # be moved to frame N's frame values
+            cg.append_output(create_instruction("BUILD_LIST", arg=current_num_stack))
+            # frame N stack is not yet on the frame N's frame values
+            stack_insert_idx = 0
+            all_stack_locals_metadata[0].num_stack = current_num_stack
+        else:
+            # Frame N is returning. Let frame k be the deepest non-returning frame.
+            # Add frame N's TOS to frame k's stack.
+            # pop frame N stack except TOS
+            if current_num_stack > 1:
+                cg.extend_output(create_swap(current_num_stack))
+            for _ in range(current_num_stack - 1):
+                cg.append_output(create_instruction("POP_TOP"))
+            cg.append_output(create_instruction("BUILD_LIST", arg=1))
+            # frame k stack is already on frame k's frame values
+            stack_insert_idx = all_stack_locals_metadata[resume_idx].num_stack
+            all_stack_locals_metadata[resume_idx].num_stack += 1
+            resume_tx.push(UnknownVariable())
+
+        # move the predetermined stack value(s) to the deepest non-returning frame
+        cg.extend_output(
+            [
+                *create_copy(2),
+                # frame_values, return_const, frame_values
+                cg.create_load_const(resume_idx),
+                cg.create_binary_subscr(),
+                *create_binary_slice(stack_insert_idx, stack_insert_idx, True),
+                # frame_values[resume_idx][stack_insert_idx:stack_insert_idx] = frame N stack/[return_const/TOS]
+                # frame_values left on top of stack
+            ]
+        )
 
     def _can_compile_partial_graph(self) -> bool:
         # Do not compile if current instruction's block is not the top with block
@@ -4899,6 +4927,67 @@ _binary_op_lookup = [
 ]
 
 
+def _check_inline_arguments(
+    func: BaseUserFunctionVariable,
+    code: types.CodeType,
+    args: list[VariableTracker],
+    sub_locals: dict[str, Any],
+) -> None:
+    for v in sub_locals.values():
+        if not isinstance(v, VariableTracker):
+            unimplemented(
+                gb_type="Encountered unconverted argument when attempting to inline",
+                context=f"func: {func}, arg: {v}",
+                explanation="An argument to an inlined function was not successfully converted to a VariableTracker.",
+                hints=[*graph_break_hints.DYNAMO_BUG],
+            )
+
+    if code.co_name in (
+        "__setitem__",
+        "__setattr__",
+        "__delitem__",
+        "__delattr__",
+    ) and not (
+        args
+        and isinstance(
+            args[0],
+            (
+                variables.UserDefinedObjectVariable,
+                variables.UserDefinedClassVariable,
+            ),
+        )
+    ):
+        unimplemented(
+            gb_type="Unsupported __setitem__/__setattr__/__delitem__/__delattr__ inline attempt",
+            context=f"code name: {code.co_name}, args: {args}",
+            explanation=f"Attempted to inline {code.co_name} where first argument (self) is not a user-defined object.",
+            hints=[],
+        )
+
+
+def _record_inlined_graphmodule(
+    parent: InstructionTranslatorBase, arg0: VariableTracker
+) -> None:
+    # Detect inline GraphModule calls in order to propagate node metadata,
+    # by checking if the first argument (self) is a variable tracking a GraphModule.
+    # For unrealized lazy VTs, use peek_type to skip non-Module args
+    # without realizing them (which would install unnecessary guards).
+    if isinstance(arg0, LazyVariableTracker) and not arg0.is_realized():
+        if not issubclass(arg0.peek_type(), torch.nn.Module):
+            return
+        arg0 = arg0.realize()
+
+    if isinstance(arg0, NNModuleVariable):
+        module = parent.output.get_submodule(arg0.module_key)
+    elif isinstance(arg0, UnspecializedNNModuleVariable):
+        module = arg0.value
+    else:
+        return
+    if isinstance(module, torch.fx.GraphModule):
+        context = code_context.get_context(module.forward.__code__)
+        context["orig_graphmodule"] = weakref.ref(module)
+
+
 class InliningInstructionTranslator(InstructionTranslatorBase):
     """Trace and inline a called method"""
 
@@ -5037,37 +5126,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 tracing_ctx.previously_inlined_functions[code] = result
 
         sub_locals = func.bind_args(parent, args, kwargs)
-
-        for v in itertools.chain(sub_locals.values()):
-            if not isinstance(v, VariableTracker):
-                unimplemented(
-                    gb_type="Encountered unconverted argument when attempting to inline",
-                    context=f"func: {func}, arg: {v}",
-                    explanation="An argument to an inlined function was not successfully converted to a VariableTracker.",
-                    hints=[*graph_break_hints.DYNAMO_BUG],
-                )
-
-        if code.co_name in (
-            "__setitem__",
-            "__setattr__",
-            "__delitem__",
-            "__delattr__",
-        ) and not (
-            args
-            and isinstance(
-                args[0],
-                (
-                    variables.UserDefinedObjectVariable,
-                    variables.UserDefinedClassVariable,
-                ),
-            )
-        ):
-            unimplemented(
-                gb_type="Unsupported __setitem__/__setattr__/__delitem__/__delattr__ inline attempt",
-                context=f"code name: {code.co_name}, args: {args}",
-                explanation=f"Attempted to inline {code.co_name} where first argument (self) is not a user-defined object.",
-                hints=[],
-            )
+        _check_inline_arguments(func, code, args, sub_locals)
 
         suffix = ""
         # TODO: mlazos, add support for enabling multiple artifact logs
@@ -5085,61 +5144,28 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         trace_call_log.debug("%s", LazyString(get_trace_call_log_str))
         log.debug("INLINING %s%s, %s", code, suffix, result.reason)
 
-        # Detect inline GraphModule calls in order to propagate node metadata,
-        # by checking if the first argument (self) is a variable tracking a GraphModule.
-        # For unrealized lazy VTs, use peek_type to skip non-Module args
-        # without realizing them (which would install unnecessary guards).
         if args:
-            arg0 = args[0]
-            should_check = True
-            if isinstance(arg0, LazyVariableTracker) and not arg0.is_realized():
-                if issubclass(arg0.peek_type(), torch.nn.Module):
-                    arg0 = arg0.realize()
-                else:
-                    should_check = False
-
-            if should_check:
-                if isinstance(arg0, NNModuleVariable):
-                    module = parent.output.get_submodule(arg0.module_key)
-                    if isinstance(module, torch.fx.GraphModule):
-                        code_context.get_context(module.forward.__code__)[
-                            "orig_graphmodule"
-                        ] = weakref.ref(module)
-                elif isinstance(arg0, UnspecializedNNModuleVariable):
-                    module = arg0.value
-                    if isinstance(module, torch.fx.GraphModule):
-                        code_context.get_context(module.forward.__code__)[
-                            "orig_graphmodule"
-                        ] = weakref.ref(module)
+            _record_inlined_graphmodule(parent, args[0])
 
         if isinstance(func, SkipFunctionVariable):
             raise AssertionError(
                 "expected not isinstance(func, SkipFunctionVariable) to be true"
             )
-        tracer: InliningInstructionTranslator
-        if is_generator(code):
-            tracer = InliningGeneratorInstructionTranslator(
-                parent,
-                code,
-                sub_locals,
-                parent.symbolic_globals,
-                parent.symbolic_torch_function_state,
-                parent.symbolic_stream_state,
-                func,
-                allow_nested_graph_breaks=allow_nested_graph_breaks,
-            )
-        else:
-            tracer = InliningInstructionTranslator(
-                parent,
-                code,
-                sub_locals,
-                parent.symbolic_globals,
-                parent.symbolic_torch_function_state,
-                parent.symbolic_stream_state,
-                func,
-                allow_nested_graph_breaks=allow_nested_graph_breaks,
-            )
-        return tracer
+        tracer_cls = (
+            InliningGeneratorInstructionTranslator
+            if is_generator(code)
+            else InliningInstructionTranslator
+        )
+        return tracer_cls(
+            parent,
+            code,
+            sub_locals,
+            parent.symbolic_globals,
+            parent.symbolic_torch_function_state,
+            parent.symbolic_stream_state,
+            func,
+            allow_nested_graph_breaks=allow_nested_graph_breaks,
+        )
 
     def inline_call_(self) -> VariableTracker:
         parent = self.parent
