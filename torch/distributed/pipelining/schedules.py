@@ -2509,7 +2509,7 @@ def _defer_recv_ops(
 ) -> dict[int, list[_Action]]:
     """
     Defers RECV operations to reduce interference with unrelated compute ops,
-    while maintaining deadlock-safe ordering via rank-parity P2P ordering.
+    while keeping P2P matching correct and deadlock-safe.
 
     By default, the schedule places RECV ops as early as possible (ASAP) to overlap
     P2P communication with computation. However, on some platforms (e.g., AMD ROCm),
@@ -2518,14 +2518,11 @@ def _defer_recv_ops(
 
     This function defers each RECV to as late as possible, subject to:
       1. A RECV must appear before the compute op that consumes its data.
-      2. Deadlock avoidance via rank-parity ordering (see pytorch/pytorch#172668):
-         - When current rank > peer rank: SEND before RECV is safe, so deferred
-           RECVs from that peer are NOT flushed before SENDs to that peer.
-         - When current rank < peer rank: RECV before SEND is required, so
-           deferred RECVs from that peer ARE flushed before SENDs to that peer.
-
-    This breaks circular waits: the lower-ranked side always posts RECV first,
-    providing the matching target for the higher-ranked side's SEND.
+      2. Preserve receive order from each peer. Forward and backward messages
+         of the same shape can otherwise silently reach the wrong buffers.
+      3. Post outstanding receives from a peer before sending to that peer,
+         on both ranks. Large sends may block until a matching receive is
+         posted (see pytorch/pytorch#207016).
     """
     RECV_F = _ComputationType.RECV_F
     RECV_B = _ComputationType.RECV_B
@@ -2547,7 +2544,11 @@ def _defer_recv_ops(
     result: dict[int, list[_Action]] = {}
     for rank, action_list in actions.items():
         new_actions: list[_Action] = []
-        deferred: dict[tuple[int, _ComputationType, int | None], _Action] = {}
+        # NCCL matches messages in posting order, including forward and backward
+        # messages from the same peer. Never move a receive past a later one.
+        deferred: dict[
+            int, OrderedDict[tuple[int, _ComputationType, int | None], _Action]
+        ] = defaultdict(OrderedDict)
 
         for action in action_list:
             if action.computation_type in (RECV_F, RECV_B):
@@ -2556,19 +2557,13 @@ def _defer_recv_ops(
                     action.computation_type,
                     action.microbatch_index,
                 )
-                deferred[key] = action
+                deferred[_recv_peer_rank(action)][key] = action
                 continue
 
             if action.computation_type in (SEND_F, SEND_B):
                 peer = _send_peer_rank(action)
-                # Rank-parity rule: only flush RECVs when rank < peer
-                # (lower rank does RECV before SEND)
-                if rank < peer:
-                    to_flush = [
-                        k for k, v in deferred.items() if _recv_peer_rank(v) == peer
-                    ]
-                    for key in to_flush:
-                        new_actions.append(deferred.pop(key))
+                if peer in deferred:
+                    new_actions.extend(deferred.pop(peer).values())
 
             # Constraint 1: before a compute op, flush the RECV it consumes
             consumers = (
@@ -2577,19 +2572,21 @@ def _defer_recv_ops(
             for sub in consumers:
                 if sub.computation_type == FORWARD:
                     key = (sub.stage_index, RECV_F, sub.microbatch_index)
-                    if key in deferred:
-                        new_actions.append(deferred.pop(key))
                 elif sub.computation_type in (FULL_BACKWARD, BACKWARD_INPUT):
                     key = (sub.stage_index, RECV_B, sub.microbatch_index)
-                    if key in deferred:
-                        new_actions.append(deferred.pop(key))
+                else:
+                    continue
+                for pending in deferred.values():
+                    while key in pending:
+                        new_actions.append(pending.popitem(last=False)[1])
 
             new_actions.append(action)
 
-        if deferred:
+        remaining = [r for queue in deferred.values() for r in queue.values()]
+        if remaining:
             raise AssertionError(
                 f"Malformed input schedule on rank {rank}: leftover RECV ops "
-                f"with no consumer found: {list(deferred.values())}. "
+                f"with no consumer found: {remaining}. "
                 "Every RECV must be consumed by a downstream compute op."
             )
 
@@ -3285,7 +3282,8 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
     Instantiate this class directly and call :meth:`_load_csv`, or subclass it
     and construct the schedule IR in the subclass.
 
-    ``defer_pp_recv`` moves each receive next to its consuming compute action.
+    ``defer_pp_recv`` moves receives closer to their consumers while preserving
+    per-peer order and posting pending receives before sends to the same peer.
     ``max_active_stages`` controls FSDP parameter residency, while
     ``unshard_lookahead`` independently controls all-gather issue distance; see
     :func:`_resolve_unshard_lookahead` for its policies.

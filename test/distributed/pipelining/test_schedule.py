@@ -4,6 +4,7 @@ import copy
 import csv
 import logging
 import os
+from collections import defaultdict
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -3197,14 +3198,14 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                         "0B1",
                     ],
                     1: [
-                        # Rank 1 > rank 0: SEND before RECV (no flush constraint)
-                        # 1RECV_F0 deferred to before 1F0
-                        # 1RECV_F1 deferred to before 1F1
+                        # Rank 1: deferred RECVs from rank 0 are flushed
+                        # before the next SEND to rank 0, so 1RECV_F1 moves
+                        # to before 1SEND_B0 instead of before 1F1.
                         "1RECV_F0",
                         "1F0",
                         "1B0",
-                        "1SEND_B0",
                         "1RECV_F1",
+                        "1SEND_B0",
                         "1F1",
                         "1B1",
                         "1SEND_B1",
@@ -3263,8 +3264,7 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 },
                 "expected": {
                     0: [
-                        # Rank 0 < rank 1: RECV before SEND (flush constraint)
-                        # RECVs already right before consumers, no change
+                        # Rank 0: RECVs already right before consumers, no change
                         "0F0",
                         "0SEND_F0",
                         "0F1",
@@ -3287,21 +3287,23 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                         "0W1",
                     ],
                     1: [
-                        # Rank 1 > rank 0: SEND before RECV (no flush constraint)
-                        # All RECVs deferred to right before their consumers
+                        # Rank 1: deferred RECVs from rank 0 are flushed
+                        # before the next SEND to rank 0 (1RECV_F1 before
+                        # 2SEND_F0, 2RECV_B0 before 2SEND_F1, 2RECV_B1
+                        # before 1SEND_B0).
                         "1RECV_F0",
                         "1F0",
                         "2F0",
-                        "2SEND_F0",
                         "1RECV_F1",
+                        "2SEND_F0",
                         "1F1",
                         "2F1",
-                        "2SEND_F1",
                         "2RECV_B0",
+                        "2SEND_F1",
                         "2B0",
                         "1B0",
-                        "1SEND_B0",
                         "2RECV_B1",
+                        "1SEND_B0",
                         "2B1",
                         "1B1",
                         "1SEND_B1",
@@ -3351,7 +3353,8 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 "expected": {
                     0: [
                         # 0RECV_B0 deferred until just before 0SEND_F0 (flush
-                        # required: rank 0 < peer rank 1). 0RECV_B1 deferred
+                        # required: deferred RECVs from a peer are flushed
+                        # before the next SEND to that peer). 0RECV_B1 deferred
                         # to immediately before its consumer 0I1 (BACKWARD_INPUT
                         # consumes RECV_B).
                         "0F0",
@@ -3366,15 +3369,16 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                         "0W1",
                     ],
                     1: [
-                        # Rank 1 > peer rank 0: no flush. RECV_Fs deferred to
-                        # right before their forward consumers. BACKWARD_WEIGHT
-                        # (1W0/1W1) does not consume any RECV.
+                        # Rank 1: deferred RECVs from rank 0 are flushed
+                        # before the next SEND to rank 0, so 1RECV_F1 moves
+                        # to before 1SEND_B0. BACKWARD_WEIGHT (1W0/1W1) does
+                        # not consume any RECV.
                         "1RECV_F0",
                         "1F0",
                         "1I0",
+                        "1RECV_F1",
                         "1SEND_B0",
                         "1W0",
-                        "1RECV_F1",
                         "1F1",
                         "1I1",
                         "1SEND_B1",
@@ -3429,8 +3433,8 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 },
                 "expected": {
                     0: [
-                        # Rank 0 < peer rank 1, but every RECV is already
-                        # adjacent to its consumer; no movement.
+                        # Rank 0: every RECV is already adjacent to its
+                        # consumer; no movement.
                         "0F0",
                         "0SEND_F0",
                         "0F1",
@@ -3453,16 +3457,17 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                         "0W1",
                     ],
                     1: [
-                        # Rank 1 > peer rank 0, no flush. 1RECV_F0 moves to
-                        # before 1F0; 1RECV_F1 and 2RECV_B0 are both flushed
-                        # immediately before the OVERLAP_F_B that consumes
-                        # them via its sub_actions.
+                        # Rank 1: 1RECV_F0 moves to before 1F0; 1RECV_F1 and
+                        # 2RECV_B0 are flushed before 2SEND_F0 (deferred
+                        # RECVs from a peer are flushed before the next
+                        # SEND to that peer) instead of before the
+                        # OVERLAP_F_B that consumes them via its sub_actions.
                         "1RECV_F0",
                         "1F0",
                         "2F0",
-                        "2SEND_F0",
                         "1RECV_F1",
                         "2RECV_B0",
+                        "2SEND_F0",
                         "(1F1;2B0)OVERLAP_F_B",
                         "2W0",
                         "1B0",
@@ -3473,10 +3478,82 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 "stage_to_rank": lambda stage_idx: [0, 1, 1, 0][stage_idx],
                 "num_stages": 4,
             },
+            {
+                # Regression test for pytorch/pytorch#207016: two RECVs from
+                # the same peer whose consumers run in the opposite order.
+                # Rank 1 sends 2SEND_F0 (stage 2 -> 3) before 1SEND_B0
+                # (stage 1 -> 0), so rank 0 must post 3RECV_F0 before
+                # 0RECV_B0 even though stage 0's backward (the consumer of
+                # 0RECV_B0) comes before stage 3's forward (the consumer of
+                # 3RECV_F0). The old code inverted the two receives and the
+                # peer's messages landed in the wrong buffers.
+                "schedule": "v_2_rank_4_stage_defer_recv_peer_order",
+                "input": {
+                    0: [
+                        "0F0",
+                        "0SEND_F0",
+                        "3RECV_F0",
+                        "0RECV_B0",
+                        "0B0",
+                        "3F0",
+                        "3B0",
+                        "3SEND_B0",
+                        "0W0",
+                        "3W0",
+                    ],
+                    1: [
+                        "1RECV_F0",
+                        "2RECV_B0",
+                        "1F0",
+                        "2F0",
+                        "2SEND_F0",
+                        "1B0",
+                        "1SEND_B0",
+                        "1W0",
+                        "2B0",
+                        "2W0",
+                    ],
+                },
+                "expected": {
+                    0: [
+                        # 3RECV_F0 is flushed first: it was deferred before
+                        # 0RECV_B0, and both come from rank 1.
+                        "0F0",
+                        "0SEND_F0",
+                        "3RECV_F0",
+                        "0RECV_B0",
+                        "0B0",
+                        "3F0",
+                        "3B0",
+                        "3SEND_B0",
+                        "0W0",
+                        "3W0",
+                    ],
+                    1: [
+                        # 2RECV_B0 is flushed before 2SEND_F0 (deferred
+                        # RECVs from a peer are flushed before the next
+                        # SEND to that peer).
+                        "1RECV_F0",
+                        "1F0",
+                        "2F0",
+                        "2RECV_B0",
+                        "2SEND_F0",
+                        "1B0",
+                        "1SEND_B0",
+                        "1W0",
+                        "2B0",
+                        "2W0",
+                    ],
+                },
+                "stage_to_rank": lambda stage_idx: [0, 1, 1, 0][stage_idx],
+                "num_stages": 4,
+            },
         ],
     )
     def test_defer_recv_ops(self, test_info):
-        """Tests that _defer_recv_ops defers RECVs with rank-parity ordering."""
+        """Tests that _defer_recv_ops defers RECVs while preserving per-peer
+        receive order and flushing deferred RECVs before SENDs to the same
+        peer."""
         input_sch = {
             rank: self._parse_actions(test_info["input"][rank])
             for rank in test_info["input"]
@@ -3502,14 +3579,73 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 )
             self.assertEqual(len(result_sch[rank]), len(expected_sch[rank]))
 
+    @parametrize("same_peer", [True, False])
+    def test_defer_recv_preserves_peer_order(self, same_peer):
+        # Stage 2 consumes the second message first. Only receives from
+        # different peers can be posted out of order.
+        ranks = (0, 1, 1, 0 if same_peer else 2)
+        actions = self._parse_actions(["1RECV_F2", "2RECV_B0", "2I0", "1F2"])
+        result = _defer_recv_ops({1: actions}, lambda stage: ranks[stage])
+        expected = (
+            actions
+            if same_peer
+            else self._parse_actions(["2RECV_B0", "2I0", "1RECV_F2", "1F2"])
+        )
+        self.assertEqual(result[1], expected)
+
+    @parametrize(
+        "ScheduleClass",
+        [
+            ScheduleInterleaved1F1B,
+            ScheduleInterleavedZeroBubble,
+            ScheduleZBVZeroBubble,
+            ScheduleLoopedBFS,
+            ScheduleDualPipeV,
+        ],
+    )
+    def test_deferred_receives_match_peer_sends(self, ScheduleClass):
+        for pp in (2, 3, 4, 8):
+            for batches in (2 * pp, 4 * pp, 8 * pp, 16 * pp):
+                with self.subTest(pp=pp, microbatches=batches):
+                    stages = [
+                        MockPipelineStage(
+                            group_size=pp, group_rank=0, num_stages=2 * pp
+                        )
+                        for _ in range(2)
+                    ]
+                    schedule = ScheduleClass(stages, batches, defer_pp_recv=True)
+                    ranks = schedule.stage_index_to_group_rank
+                    sends = defaultdict(list)
+                    receives = defaultdict(list)
+                    # Forward and backward messages share a peer stream. Match
+                    # the ordered (source stage, destination stage, microbatch)
+                    # sequence without relying on the simulator's readiness check.
+                    for rank, actions in schedule.pipeline_order_with_comms.items():
+                        for action in actions:
+                            op = action.computation_type
+                            stage = action.stage_index
+                            mb = action.microbatch_index
+                            if op in (SEND_F, SEND_B):
+                                dst = stage + (1 if op == SEND_F else -1)
+                                sends[rank, ranks[dst]].append((stage, dst, mb))
+                            elif op in (RECV_F, RECV_B):
+                                src = stage + (-1 if op == RECV_F else 1)
+                                receives[ranks[src], rank].append((src, stage, mb))
+                    self.assertEqual(receives, sends)
+
     def test_defer_recv_ops_no_deadlock(self):
         """Tests the issue from pytorch/pytorch#172668: RECV_F for stage 2 should not
         be placed before unrelated compute op 0F1 on the same rank, and the deferred
         schedule must not introduce deadlocks.
 
-        Deadlock safety is ensured via rank-parity P2P ordering:
-        - Lower rank (rank < peer): RECV before SEND
-        - Higher rank (rank > peer): SEND before RECV
+        Deadlock safety and P2P matching are ensured by two invariants
+        (see pytorch/pytorch#207016):
+        - Per-peer receive order: for each rank and peer, the RECVs from that
+          peer appear in the deferred schedule in the same order as in the
+          input schedule.
+        - Flush before send: every RECV from a peer that precedes a SEND to
+          that peer in the input schedule also precedes it in the deferred
+          schedule.
         """
         from torch.distributed.pipelining._schedule_visualizer import get_schedule_ops
 
@@ -3547,20 +3683,17 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
         f1_pos_overlap = find_action(rank0_overlap, 0, F, 1)
         self.assertGreater(f1_pos_overlap, recv_f0_pos_overlap)
 
-        # Without overlap (rank 0 < rank 1, so RECV before SEND applies):
-        # RECVs are flushed before SENDs to the same peer, which may interpose
-        # a SEND between the RECV and its compute consumer. So on rank 0 we
-        # only assert that the RECV moved later than in the overlap=True
+        # Without overlap: RECVs are flushed before SENDs to the same peer,
+        # which may interpose a SEND between the RECV and its compute consumer.
+        # So we only assert that the RECV moved later than in the overlap=True
         # schedule (i.e. deferral happened), not that it lands immediately
         # before its consumer.
         recv_f0_pos_no_overlap = find_action(rank0_no_overlap, 2, RECV_F, 0)
         self.assertGreater(recv_f0_pos_no_overlap, recv_f0_pos_overlap)
 
-        # On rank 1 (higher rank, no flush constraint) the strict invariant
-        # holds: every standalone RECV is placed immediately before the
-        # compute op that consumes it. Apply the strict
-        # assertEqual(recv_pos, consumer_pos - 1) check that is the core
-        # invariant _defer_recv_ops is supposed to guarantee.
+        # On rank 1 the first RECV is still placed immediately before its
+        # consumer: no SEND to rank 0 precedes 1F0, so nothing flushes
+        # 1RECV_F0 early.
         rank1_no_overlap = schedule_ops_no_overlap[1]
         rank1_overlap = schedule_ops_overlap[1]
 
@@ -3569,43 +3702,71 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
         f0_pos_rank1 = find_action(rank1_no_overlap, 1, F, 0)
         self.assertEqual(recv_f0_pos_rank1, f0_pos_rank1 - 1)
 
-        # Generalize: every RECV on rank 1 is immediately followed by its
-        # consumer (handles compound actions like OVERLAP_F_B by inspecting
-        # sub_actions).
-        non_none = [a for a in rank1_no_overlap if a is not None]
-        for i, a in enumerate(non_none):
-            if a.computation_type not in (RECV_F, RECV_B):
-                continue
-            self.assertLess(
-                i,
-                len(non_none) - 1,
-                lambda msg: f"{msg}\nRECV {a} on rank 1 has no following consumer",
-            )
-            consumer = non_none[i + 1]
-            consumer_subs = (
-                consumer.sub_actions
-                if consumer.sub_actions is not None
-                else (consumer,)
-            )
-            if a.computation_type == RECV_F:
-                matched = any(
-                    s.stage_index == a.stage_index
-                    and s.computation_type == F
-                    and s.microbatch_index == a.microbatch_index
-                    for s in consumer_subs
+        # The strict "every RECV is immediately followed by its consumer"
+        # invariant no longer holds: a RECV may be flushed before a SEND to
+        # the same peer, or pulled forward by a later RECV from
+        # the same peer. Assert the two invariants the fix guarantees
+        # instead, on both ranks. Interleaved1F1B assigns stage s to rank
+        # s % 2.
+        def stage_to_rank(stage_idx):
+            return stage_idx % 2
+
+        def _recv_peer_rank(action):
+            if action.computation_type == RECV_F:
+                return stage_to_rank(action.stage_index - 1)
+            return stage_to_rank(action.stage_index + 1)
+
+        def _send_peer_rank(action):
+            if action.computation_type == SEND_F:
+                return stage_to_rank(action.stage_index + 1)
+            return stage_to_rank(action.stage_index - 1)
+
+        for rank in (0, 1):
+            input_actions = [a for a in schedule_ops_overlap[rank] if a is not None]
+            output_actions = [a for a in schedule_ops_no_overlap[rank] if a is not None]
+            # Receives from one peer keep their original order.
+            peers = {
+                _recv_peer_rank(a)
+                for a in input_actions
+                if a.computation_type in (RECV_F, RECV_B)
+            }
+            for peer in peers:
+                input_recvs = [
+                    a
+                    for a in input_actions
+                    if a.computation_type in (RECV_F, RECV_B)
+                    and _recv_peer_rank(a) == peer
+                ]
+                output_recvs = [
+                    a
+                    for a in output_actions
+                    if a.computation_type in (RECV_F, RECV_B)
+                    and _recv_peer_rank(a) == peer
+                ]
+                self.assertEqual(
+                    input_recvs,
+                    output_recvs,
+                    lambda msg: f"{msg}\nRank {rank}: RECVs from peer {peer} "
+                    "are reordered by deferral.",
                 )
-            else:
-                matched = any(
-                    s.stage_index == a.stage_index
-                    and s.computation_type in (B, I)
-                    and s.microbatch_index == a.microbatch_index
-                    for s in consumer_subs
-                )
-            self.assertTrue(
-                matched,
-                lambda msg: f"{msg}\nRECV {a} on rank 1 is not immediately followed by its "
-                f"consumer (next action: {consumer})",
-            )
+            # Every RECV from a peer that precedes a SEND to that peer in
+            # the input also precedes it in the output.
+            output_pos = {a: i for i, a in enumerate(output_actions)}
+            for i, action in enumerate(input_actions):
+                if action.computation_type not in (SEND_F, SEND_B):
+                    continue
+                peer = _send_peer_rank(action)
+                for recv in input_actions[:i]:
+                    if (
+                        recv.computation_type in (RECV_F, RECV_B)
+                        and _recv_peer_rank(recv) == peer
+                    ):
+                        self.assertLess(
+                            output_pos[recv],
+                            output_pos[action],
+                            lambda msg: f"{msg}\nRank {rank}: RECV {recv} from "
+                            f"peer {peer} is deferred behind SEND {action}.",
+                        )
 
         # Sanity: total RECV count should be unchanged by deferral.
         recv_count_overlap = sum(
