@@ -197,23 +197,6 @@ def forward(self, x, y):
 
         self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
 
-    def test_export_mismatched_out_2(self):
-        def func(x):
-            y = x + 1
-            return ([x, x], (y, y))
-
-        opt_func = torch.compile(func, backend="eager", fullgraph=True, dynamic=True)
-        real_result = opt_func(torch.tensor([[[1.3737, 0.1]]]))
-
-        torch._dynamo.reset()
-
-        exported = torch._dynamo.export(func)(torch.tensor([[[1.3737, 0.1]]]))
-        out_graph = exported[0]
-
-        dynamo_result = out_graph(torch.tensor([[[1.3737, 0.1]]]))
-
-        self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
-
     def test_export_graph_with_list(self):
         inp = [
             torch.tensor([0.1, 0.1]),
@@ -266,25 +249,6 @@ def forward(self, x, y):
         self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
 
     def test_dupes(self):
-        inp = torch.tensor([0.1, 0.1])
-
-        def func(x):
-            y = x + 1
-            return y, y
-
-        opt_func = torch.compile(func, backend="eager", fullgraph=True, dynamic=True)
-        real_result = opt_func(inp)
-
-        torch._dynamo.reset()
-
-        exported = torch._dynamo.export(func)(inp)
-        out_graph = exported[0]
-
-        dynamo_result = out_graph(inp)
-
-        self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
-
-    def test_dupes_2(self):
         inp = torch.tensor([0.1, 0.1])
 
         def func(x):
@@ -702,25 +666,6 @@ def forward(self, x, y):
 
         self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
 
-    def test_export_mismatched_out_2_with_aten_graph(self):
-        def func(x):
-            y = x + 1
-            return ([x, x], (y, y))
-
-        opt_func = torch.compile(func, backend="eager", fullgraph=True, dynamic=True)
-        real_result = opt_func(torch.tensor([[[1.3737, 0.1]]]))
-
-        torch._dynamo.reset()
-
-        exported = torch._dynamo.export(func, aten_graph=True)(
-            torch.tensor([[[1.3737, 0.1]]])
-        )
-        out_graph = exported[0]
-
-        dynamo_result = out_graph(torch.tensor([[[1.3737, 0.1]]]))
-
-        self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
-
     def test_export_graph_with_list_with_aten_graph(self):
         inp = [
             torch.tensor([0.1, 0.1]),
@@ -773,25 +718,6 @@ def forward(self, x, y):
         self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
 
     def test_dupes_with_aten_graph(self):
-        inp = torch.tensor([0.1, 0.1])
-
-        def func(x):
-            y = x + 1
-            return y, y
-
-        opt_func = torch.compile(func, backend="eager", fullgraph=True, dynamic=True)
-        real_result = opt_func(inp)
-
-        torch._dynamo.reset()
-
-        exported = torch._dynamo.export(func, aten_graph=True)(inp)
-        out_graph = exported[0]
-
-        dynamo_result = out_graph(inp)
-
-        self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
-
-    def test_dupes_2_with_aten_graph(self):
         inp = torch.tensor([0.1, 0.1])
 
         def func(x):
