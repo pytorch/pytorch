@@ -529,31 +529,11 @@ See <https://pytorch.org/tutorials/advanced/custom_ops_landing_page.html> for mo
 
 #### Printing
 
-Printing/logging/issuing warnings will result in a graph break. If you have a function that makes many logging calls,
+Printing, logging, and issuing warnings can cause graph breaks. If you have a function that makes many logging calls,
 for example, a function that logs data about a training iteration, consider applying `torch.compiler.disable` on it.
 
-Alternatively, you can try using `torch._dynamo.config.reorderable_logging_functions`.
-This config is used to reorder logging functions so that they are called at the end of the traced function,
-thus avoiding a graph break. However, the logged contents may differ if, for example, a mutation occurs.
-
-```py
-import torch
-
-torch._dynamo.config.reorderable_logging_functions.add(print)
-
-@torch.compile
-def fn(x):
-    x += 1
-    print("log!")
-    return torch.sin(x)
-
-fn(torch.ones(3, 3))
-```
-
-```
-$ TORCH_LOGS="graph_breaks" python playground.py
-log!
-```
+For calls that can safely run at the end of the compiled region, see
+{ref}`compile-printing-and-logging` for how to configure reorderable logging and its limitations.
 
 #### Incorrect code
 
