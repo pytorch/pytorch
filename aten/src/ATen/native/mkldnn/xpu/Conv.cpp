@@ -329,24 +329,34 @@ Tensor _convolution_out(
   check_shape_forward(input, weight, bias, params);
 
   // a caller-supplied output is described to oneDNN by its own strides and
-  // written in place; callers must ensure it does not overlap the inputs
+  // written in place; callers must ensure it does not overlap the inputs.
+  // A sum post-op accumulates into it, so it must have the output shape.
   Tensor output;
   if (output_r.defined()) {
     output = ndim == 3 ? view4d(output_r) : output_r;
   }
-  if (transposed_) {
-    // create output and propagate memory format
+  auto prepare_output = [&](IntArrayRef dst_tz) {
     if (!output.defined()) {
-      auto dst_tz = deconv_dst_size(
-          input.sizes(),
-          weight.sizes(),
-          params.padding,
-          params.stride,
-          params.dilation,
-          params.output_padding,
-          params.groups);
       output = at::empty(dst_tz, input.options(), mfmt);
+    } else {
+      TORCH_CHECK_VALUE(
+          !attr.with_sum() || output.sizes() == dst_tz,
+          "convolution with a sum post-op needs the output (`other`) to have the "
+          "convolution's output shape ",
+          dst_tz,
+          ", but got ",
+          output.sizes());
     }
+  };
+  if (transposed_) {
+    prepare_output(deconv_dst_size(
+        input.sizes(),
+        weight.sizes(),
+        params.padding,
+        params.stride,
+        params.dilation,
+        params.output_padding,
+        params.groups));
 
     onednn::deconvolution(
         output,
@@ -377,18 +387,14 @@ Tensor _convolution_out(
       }
     }
 
-    // create output and propagate memory format
-    if (!output.defined()) {
-      auto dst_tz = conv_dst_size(
-          input.ndimension(),
-          input.sizes(),
-          weight.sizes(),
-          padding_front_top_left,
-          padding_back_bottom_right,
-          params.stride,
-          params.dilation);
-      output = at::empty(dst_tz, input.options(), mfmt);
-    }
+    prepare_output(conv_dst_size(
+        input.ndimension(),
+        input.sizes(),
+        weight.sizes(),
+        padding_front_top_left,
+        padding_back_bottom_right,
+        params.stride,
+        params.dilation));
     onednn::convolution(
         output,
         input,
@@ -660,11 +666,14 @@ Tensor convolution_pointwise_binary(
     torch::List<std::optional<at::Scalar>> unary_scalars,
     std::optional<std::string_view> unary_algorithm) {
   c10::DeviceGuard device_guard(input_t.device());
-  Tensor output;
+  // "sum" accumulates into dst, so dst must start as a copy of other.
+  Tensor output = binary_attr == "sum" ? other_t.clone() : Tensor();
   Tensor bias = bias_opt.has_value() ? bias_opt.value() : at::Tensor();
   // Step1: Construct binary attr
   Attr attr;
-  attr = construct_binary_attr(attr, binary_attr, other_t);
+  // 1-D convs run as 2-D (see _convolution_out), so the operand must match.
+  attr = construct_binary_attr(
+      attr, binary_attr, input_t.dim() == 3 ? view4d(other_t) : other_t);
   // Step2: Append unary attr
   if (unary_attr.has_value())
     attr = construct_unary_attr(
@@ -711,7 +720,9 @@ Tensor& convolution_pointwise_binary_(
   }
   // Step1: Construct binary attr
   Attr attr;
-  attr = construct_binary_attr(attr, binary_attr, other_t);
+  // 1-D convs run as 2-D (see _convolution_out), so the operand must match.
+  attr = construct_binary_attr(
+      attr, binary_attr, input_t.dim() == 3 ? view4d(other_t) : other_t);
 
   // Step2: Append unary attr
   if (unary_attr.has_value())
