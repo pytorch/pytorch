@@ -10095,6 +10095,36 @@ class TestTorch(TestCase):
             torch._C._set_fast_parse_enabled(prev)
         self.assertEqual(res_on, res_off)
 
+    def test_pow_ipow_and_floordiv_c_dunders(self):
+        # Verify these dunders are inherited directly from C TensorBase (not Python wrappers).
+        for name in ("__pow__", "__ipow__", "__floordiv__"):
+            self.assertIs(getattr(torch.Tensor, name), getattr(torch._C.TensorBase, name))
+
+        a = torch.tensor([6.0, 8.0])
+        b = torch.tensor([2.0, 4.0])
+        self.assertEqual(a // b, torch.tensor([3.0, 2.0]))
+        self.assertEqual(a // 2, torch.tensor([3.0, 4.0]))
+        self.assertEqual(9.0 // b, torch.tensor([4.0, 2.0]))
+        self.assertEqual(a**b, torch.tensor([36.0, 4096.0]))
+        self.assertEqual(a**2, torch.tensor([36.0, 64.0]))
+        self.assertEqual(2.0**b, torch.tensor([4.0, 16.0]))
+
+        # In-place **= must mutate in place and __ipow__ retains keyword args.
+        c = b.clone()
+        orig = c
+        c **= 2
+        self.assertIs(c, orig)
+        self.assertEqual(c, torch.tensor([4.0, 16.0]))
+        self.assertIs(c.__ipow__(exponent=0.5), orig)
+        self.assertEqual(c, torch.tensor([2.0, 4.0]))
+
+        with self.assertRaisesRegex(TypeError, "unsupported operand type"):
+            pow(a, b, 2)
+        with self.assertRaisesRegex(TypeError, "unsupported operand type"):
+            _ = a // object()
+        with self.assertRaisesRegex(TypeError, "unsupported operand type"):
+            _ = a**object()
+
     def test_from_buffer(self):
         a = bytearray([1, 2, 3, 4])
         self.assertEqual(torch.ByteStorage.from_buffer(a).tolist(), [1, 2, 3, 4])
