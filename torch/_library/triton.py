@@ -56,6 +56,9 @@ def get_inner_triton_kernels(fn: Callable[..., Any]) -> list[object]:
 
         # unwrap decorated fn's (e.g., @lru_cache) to get the original
         fn = inspect.unwrap(fn)
+        # The AST includes @triton_op itself, not just calls in the user's code.
+        if depth and fn is triton_op:
+            return []
 
         # init visited set and check for cycles/depth limit
         if visited_fns is None:
