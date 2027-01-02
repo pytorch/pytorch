@@ -102,9 +102,10 @@ class TORCH_API FlightRecorderHook
  private:
   // The backend serving one device type of the group. A group can mix
   // backends ("cpu:gloo,cuda:nccl2"), so the recorder instance, the comm_lib
-  // field of profiling_name and the timeout are all per device, resolved once
-  // at attach. A null recorder means the backend records into a FlightRecorder
-  // itself and the hook must leave its ops alone.
+  // field of profiling_name and the fallback timeout are all per device,
+  // resolved once at attach; dynamic updates come from Backend::getTimeout().
+  // A null recorder means the backend records into a FlightRecorder itself and
+  // the hook must leave its ops alone.
   struct BackendTarget {
     std::string name{"c10d"};
     FlightRecorder<c10::Event>* recorder = nullptr;

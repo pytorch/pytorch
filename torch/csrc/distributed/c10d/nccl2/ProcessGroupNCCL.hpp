@@ -292,6 +292,10 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   at::Tensor allocateTensor(long size, at::TensorOptions options) override;
   bool supportsTensorAlloc(c10::DeviceIndex deviceIdx) override;
   void setTimeout(std::chrono::milliseconds timeout) override;
+  std::optional<std::chrono::milliseconds> getTimeout() const override {
+    return std::chrono::milliseconds(
+        timeout_ms_.load(std::memory_order_relaxed));
+  }
   void addEphemeralTimeout(const std::chrono::milliseconds& timeout) override;
   void setBoundDeviceId(std::optional<at::Device> device) override;
   void eagerConnectSingleDevice(at::Device device) override;
@@ -715,6 +719,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   const bool blocking_wait_;
 
   c10::intrusive_ptr<Options> options_c10d_;
+  std::atomic<int64_t> timeout_ms_;
 
   std::mutex ephemeral_timeout_mutex_;
   std::chrono::milliseconds ephemeral_timeout_active_{0};

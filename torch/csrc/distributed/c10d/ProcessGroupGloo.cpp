@@ -648,6 +648,7 @@ ProcessGroupGloo::ProcessGroupGloo(
     : Backend(rank, size),
       store_(new GlooStore(store)),
       options_(std::move(options)),
+      timeout_ms_(options_->timeout.count()),
       c10dStore_(store) {
   auto& devices = options_->devices;
   if (devices.empty()) {

@@ -260,6 +260,9 @@ class LazyBackend : public Backend {
       channel->setTimeout(timeout);
     }
   }
+  std::optional<std::chrono::milliseconds> getTimeout() const override {
+    return primary_->getTimeout();
+  }
   void shutdown() override {
     // Drain pair comms before the primary, since they may share global state
     // (e.g. a caching-allocator hook) with it.

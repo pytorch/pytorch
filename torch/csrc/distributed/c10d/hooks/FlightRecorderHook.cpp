@@ -529,6 +529,9 @@ void FlightRecorderHook::onPre(const PreHookArgs& args) {
   // its own.
   const bool mirror_inputs =
       args.output_tensors.empty() && recordsInPlace(args.name);
+  const auto timeout =
+      (target.backend ? target.backend->getTimeout() : std::nullopt)
+          .value_or(target.timeout);
   op.trace_id = recorder->recordWithResetEnabled(
       pg_id_,
       pg_name,
@@ -540,7 +543,7 @@ void FlightRecorderHook::onPre(const PreHookArgs& args) {
       mirror_inputs ? args.input_tensors : args.output_tensors,
       /*start=*/nullptr,
       /*end=*/nullptr,
-      target.timeout,
+      timeout,
       pg_status_,
       is_p2p);
 

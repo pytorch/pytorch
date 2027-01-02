@@ -170,6 +170,7 @@ class TORCH_API ProcessGroupWrapper : public Backend {
       int shrink_flags = 0,
       const c10::intrusive_ptr<Options>& opts_override = nullptr) override;
   void setTimeout(std::chrono::milliseconds timeout) override;
+  std::optional<std::chrono::milliseconds> getTimeout() const override;
   void startCoalescing() override;
   c10::intrusive_ptr<Work> endCoalescing() override;
   const std::string getBackendName() const override;
