@@ -3864,7 +3864,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 source = self.get_source_by_walking_mro(tx, name)
             prop_vt = variables.PropertyVariable.create(type_attr, source)
             return prop_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
-        if isinstance(type_attr, types.MemberDescriptorType):
+        if isinstance(
+            type_attr, (types.MemberDescriptorType, types.GetSetDescriptorType)
+        ):
             if tx.output.side_effects.has_pending_mutation_of_attr(
                 self, name, AttrMutationKind.GENERIC_SETATTR
             ):
@@ -3878,23 +3880,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                         ],
                     )
                 return result
-            md_vt = variables.MemberDescriptorVariable.create(type_attr, source)
-            return md_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
-
-        if isinstance(type_attr, types.GetSetDescriptorType):
-            if tx.output.side_effects.has_pending_mutation_of_attr(
-                self, name, AttrMutationKind.GENERIC_SETATTR
-            ):
-                result = tx.output.side_effects.load_attr(self, name, deleted_ok=True)
-                if isinstance(result, variables.DeletedVariable):
-                    raise_observed_exception(
-                        AttributeError,
-                        tx,
-                        args=[
-                            f"'{type(self.value).__name__}' object has no attribute '{name}'"
-                        ],
-                    )
-                return result
+            if isinstance(type_attr, types.MemberDescriptorType):
+                md_vt = variables.MemberDescriptorVariable.create(type_attr, source)
+                return md_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
             gs_vt = variables.GetSetDescriptorVariable.create(type_attr, source)
             return gs_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
 
