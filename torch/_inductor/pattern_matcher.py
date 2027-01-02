@@ -1594,6 +1594,10 @@ class ReplacementPatternEntry(PatternEntry):
                         old_node=node,
                         pass_name=pass_name or "",
                     )
+                    if node.meta.get("low_precision_pointwise_barrier"):
+                        # Preserve the emulate_precision_casts rounding barrier
+                        # recorded while tracing the replacement graph.
+                        result.meta["low_precision_pointwise_barrier"] = True
                     _merge_custom_context(result.meta, custom_context)
                     # This function copy-pastes the replacement graph into
                     # the graph. If the replacement graph had any eager_input_vals,
