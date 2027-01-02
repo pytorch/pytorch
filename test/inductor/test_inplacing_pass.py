@@ -2729,6 +2729,211 @@ class TestReinplacingPassCorrectness(InductorTestCase):
             if my_wait_functional._opoverload in inplaceable_ops:
                 del inplaceable_ops[my_wait_functional._opoverload]
 
+    @parametrize("layout", ["stacked", "per_layer"])
+    def test_index_copy_into_view_of_input(self, layout):
+        # https://github.com/pytorch/pytorch/issues/203980
+        def f(cache, pos, x):
+            for i in range(3):
+                cache[i][0].index_copy_(1, pos, x + i)
+
+        def make_cache():
+            if layout == "stacked":
+                return torch.zeros(3, 1, 2, 16, 8, device=device)
+            return [torch.zeros(1, 2, 16, 8, device=device) for _ in range(3)]
+
+        pos = torch.tensor([3], device=device)
+        x = torch.randn(2, 1, 8, device=device)
+        expected, actual = make_cache(), make_cache()
+        f(expected, pos, x)
+        torch.compile(f, fullgraph=True)(actual, pos, x)
+
+        # Each write goes straight into the cache: no clone of the view, no
+        # scatter back into the input.
+        rewrites = counters["inductor"]["reinplace_index_put_into_scatter_base"]
+        self.assertEqual(rewrites, 3)
+        self.assertEqual(actual, expected)
+
+    @parametrize("shared_subgraph", [False, True])
+    def test_index_copy_into_non_dense_view_of_input(self, shared_subgraph):
+        # The non-dense cache's layout differs from the contiguous scatters it
+        # would replace. Replacing the first one would give the subgraph shared
+        # by the layers two input layouts, so then nothing is replaced.
+        def attn(k_cache, q):
+            return q @ k_cache.transpose(-1, -2)
+
+        if shared_subgraph:
+            attn = torch.compiler.nested_compile_region(attn)
+
+        def f(k_cache, pos, x, q):
+            out = []
+            for i in range(3):
+                k_cache[i].index_copy_(1, pos, x + i)
+                out.append(attn(k_cache, q))
+            return out
+
+        cache = torch.randn(3, 2, 2, 16, 8, device=device)
+        pos = torch.tensor([3], device=device)
+        x = torch.randn(2, 1, 8, device=device)
+        q = torch.randn(2, 1, 8, device=device)
+        expected_cache, actual_cache = cache.clone()[:, 0], cache.clone()[:, 0]
+        expected = f(expected_cache, pos, x, q)
+        actual = torch.compile(f, fullgraph=True)(actual_cache, pos, x, q)
+
+        rewrites = counters["inductor"]["reinplace_index_put_into_scatter_base"]
+        self.assertEqual(rewrites, 0 if shared_subgraph else 3)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_cache, expected_cache)
+
+    def test_index_put_into_view_of_input_then_read(self):
+        # The values read the rows being written, and the view is read after.
+        def f(cache, pos, q):
+            out = []
+            for i in range(cache.size(0)):
+                layer = cache[i][0]
+                layer[:, pos] = layer[:, pos.flip(0)] * 2
+                out.append(q @ layer.transpose(-1, -2))
+            return out
+
+        cache = torch.randn(2, 1, 2, 16, 8, device=device)
+        pos = torch.tensor([3, 5], device=device)
+        q = torch.randn(2, 1, 8, device=device)
+        expected_cache, actual_cache = cache.clone(), cache.clone()
+        expected = f(expected_cache, pos, q)
+        actual = torch.compile(f, fullgraph=True)(actual_cache, pos, q)
+
+        rewrites = counters["inductor"]["reinplace_index_put_into_scatter_base"]
+        self.assertEqual(rewrites, 2)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_cache, expected_cache)
+
+    def test_index_put_into_view_of_input_then_mutated(self):
+        # After the rewrite, sin's functionalized base is the input itself (the
+        # clone is folded into auto_functionalized_v2), so sin must not be
+        # reinplaced into it: the copy_ of the second write would overwrite snap.
+        def f(cache, pos, val, other):
+            cache[0].index_copy_(0, pos, val)
+            snap = cache.clone()
+            cache[1] = other
+            sin(other, snap[1])
+            return snap
+
+        args = (
+            torch.randn(2, 4, 8, device=device),
+            torch.tensor([1], device=device),
+            torch.randn(1, 8, device=device),
+            torch.randn(4, 8, device=device),
+        )
+        expected_args = [a.clone() for a in args]
+        actual_args = [a.clone() for a in args]
+        expected = f(*expected_args)
+        actual = torch.compile(f, fullgraph=True)(*actual_args)
+
+        rewrites = counters["inductor"]["reinplace_index_put_into_scatter_base"]
+        self.assertEqual(rewrites, 1)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_args, expected_args)
+
+    @parametrize(
+        "case",
+        [
+            "reinplaced",
+            "reinplaced_unsafe_index_put",
+            "read_before_scatter",
+            "read_after_scatter",
+            "index_put_has_other_user",
+            "different_view",
+            "base_not_input",
+            "no_copy_back",
+            "values_alias_base",
+            "copy_into_view_before_scatter",
+            "copy_back_of_other_value",
+            "copy_back_of_input_itself",
+            "two_copies_into_input",
+        ],
+    )
+    def test_index_put_into_view_scattered_back(self, case):
+        unsafe = case == "reinplaced_unsafe_index_put"
+        op = aten._unsafe_index_put.default if unsafe else aten.index_put.default
+        inplace_op = {
+            aten.index_put.default: aten.index_put_.default,
+            aten._unsafe_index_put.default: inductor_prims._unsafe_index_put_,
+        }[op]
+
+        def f(cache, pos, val, other):
+            base = aten.mul.Tensor(cache, 2) if case == "base_not_input" else cache
+            view = aten.select.int(base, 0, 0)
+            if case == "values_alias_base":
+                val = aten.slice.Tensor(aten.select.int(base, 0, 1), 0, 0, 1)
+            updated = op(view, [pos], val)
+            out = []
+            if case == "read_before_scatter":
+                out.append(aten.sin.default(view))
+            if case == "index_put_has_other_user":
+                out.append(aten.sin.default(updated))
+            if case == "copy_into_view_before_scatter":
+                aten.copy_.default(view, other[0])
+            index = 1 if case == "different_view" else 0
+            new_base = aten.select_scatter.default(base, updated, 0, index)
+            if case == "read_after_scatter":
+                out.append(aten.sin.default(view))
+            if case == "base_not_input":
+                # Copying a later scatter back passes all but the input check.
+                updated = op(aten.select.int(new_base, 0, 1), [pos], val)
+                new_base = aten.select_scatter.default(new_base, updated, 0, 1)
+                aten.copy_.default(base, new_base)
+            if case in ("base_not_input", "no_copy_back"):
+                out.append(new_base)
+            elif case == "copy_back_of_other_value":
+                out.append(aten.select.int(new_base, 0, 0))
+                aten.copy_.default(cache, other)
+            elif case == "copy_back_of_input_itself":
+                out.append(aten.sin.default(new_base))
+                aten.copy_.default(cache, cache)
+            elif case == "two_copies_into_input":
+                aten.copy_.default(cache, new_base)
+                updated = op(aten.select.int(new_base, 0, 1), [pos], val)
+                out.append(aten.sin.default(cache))
+                new_base = aten.select_scatter.default(new_base, updated, 0, 1)
+                aten.copy_.default(cache, new_base)
+            else:
+                aten.copy_.default(cache, new_base)
+            return out
+
+        args = (
+            torch.randn(2, 4, 8, device=device),
+            torch.tensor([1], device=device),
+            torch.randn(1, 8, device=device),
+            torch.randn(2, 4, 8, device=device),
+        )
+        gm = make_fx(f, tracing_mode="fake")(*args)
+        # As after functionalization, later uses of a copy_ dst read the dst.
+        copies = gm.graph.find_nodes(op="call_function", target=aten.copy_.default)
+        for node in copies:
+            node.replace_all_uses_with(node.args[0])
+        fake_mode = detect_fake_mode([node.meta.get("val") for node in gm.graph.nodes])
+        with V.set_fake_mode(fake_mode):
+            reinplace_inplaceable_ops(FakeTensorUpdater(gm), gm.graph)
+        gm.graph.lint()
+        gm.recompile()
+
+        targets = [node.target for node in gm.graph.nodes]
+        if case.startswith("reinplaced"):
+            self.assertIn(inplace_op, targets)
+            self.assertNotIn(op, targets)
+            self.assertNotIn(aten.select_scatter.default, targets)
+            self.assertNotIn(aten.copy_.default, targets)
+            if unsafe:
+                # prims._unsafe_index_put_ can't be run outside of Inductor.
+                return
+        else:
+            self.assertIn(op, targets)
+            self.assertNotIn(inplace_op, targets)
+
+        expected_args = [a.clone() for a in args]
+        actual_args = [a.clone() for a in args]
+        self.assertEqual(gm(*actual_args), f(*expected_args))
+        self.assertEqual(actual_args, expected_args)
+
 
 def scatter(graph, inp, src, slot):
     """One _generalized_scatter writing `src` into `inp[slot]`."""
