@@ -17,7 +17,11 @@ import torch.fx as fx
 import torch.nn as nn
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.autograd.graph import get_gradient_edge, GradientEdge
-from torch.distributed.fsdp import FSDPModule, GradientReductionHandle
+from torch.distributed.fsdp import (
+    FSDPModule,
+    GradientReductionHandle,
+    UnshardHandle,
+)
 from torch.distributed.pipelining._utils import (
     _derive_grad_metas,
     _DTensorMeta,
@@ -1126,6 +1130,22 @@ class _PipelineStageBase(ABC):
         elif isinstance(self.submod, FSDPModule):
             self.submod.set_reshard_after_backward(False)
             self.submod.set_requires_gradient_sync(False)
+            if backward_type in ("input", "weight"):
+                # Split backward reads `self.submod.parameters()` before
+                # autograd runs to match weight `AccumulateGrad` nodes (and
+                # map computed grads back), and `stage_backward_weight` starts
+                # from interior intermediate nodes that bypass FSDP's
+                # output-attached `pre_backward` hook. Ensure all nested
+                # FSDPModules are unsharded when `reshard_after_forward=True`
+                # left them sharded (no-op if already unsharded).
+                handles: list[UnshardHandle] = []
+                for submodule in self.submod.modules():
+                    if isinstance(submodule, FSDPModule):
+                        handle = submodule.unshard(async_op=True)
+                        if handle is not None:
+                            handles.append(handle)
+                for handle in handles:
+                    handle.wait()
             result = perform_backward(backward_type)()
 
         else:
