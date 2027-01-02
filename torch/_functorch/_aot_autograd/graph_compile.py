@@ -2113,7 +2113,8 @@ def _aot_stage2b_compile_forward_or_inference(
         )
 
         # Set tracing context
-        if tracing_context := torch._guards.TracingContext.try_get():
+        tracing_context = torch._guards.TracingContext.try_get()
+        if tracing_context is not None:
             tracing_context.fw_metadata = _get_inner_meta(
                 maybe_subclass_meta, fw_metadata
             )
@@ -2126,7 +2127,17 @@ def _aot_stage2b_compile_forward_or_inference(
             )
 
         graph_name = get_aot_graph_name()
+        layout_ctx = (
+            TracingContext.patch(
+                fw_out_layout=compiled_fw_out_layout(
+                    fw_metadata, maybe_subclass_meta, include_saved=not is_inference
+                )
+            )
+            if tracing_context is not None
+            else nullcontext()
+        )
         with (
+            layout_ctx,
             TracingContext.report_output_strides() as fwd_output_strides,
             dynamo_timed("aot_call_fw_compiler", log_pt2_compile_event=True),
         ):
