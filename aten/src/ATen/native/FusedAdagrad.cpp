@@ -2,6 +2,7 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/FusedAdagrad.h>
+#include <ATen/native/FusedOptimizerUtils.h>
 #include <c10/util/irange.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -49,6 +50,12 @@ void _fused_adagrad_kernel_cpu_(
         eps,
         maximize,
         grad_scale_ptr);
+    bump_fused_optimizer_version(params[i]);
+    bump_fused_optimizer_version(state_sums[i]);
+    bump_fused_optimizer_version(state_steps[i]);
+    if (grad_scale.has_value()) {
+      bump_fused_optimizer_version(grads[i]);
+    }
   }
 }
 

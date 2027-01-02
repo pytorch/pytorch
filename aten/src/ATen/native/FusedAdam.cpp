@@ -2,6 +2,7 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/FusedAdam.h>
+#include <ATen/native/FusedOptimizerUtils.h>
 #include <c10/util/irange.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -68,6 +69,16 @@ void _fused_adam_kernel_cpu_(
       maximize,
       grad_scale_ptr,
       ADAM_MODE::ORIGINAL);
+    bump_fused_optimizer_version(params[i]);
+    bump_fused_optimizer_version(exp_avgs[i]);
+    bump_fused_optimizer_version(exp_avg_sqs[i]);
+    bump_fused_optimizer_version(state_steps[i]);
+    if (amsgrad) {
+      bump_fused_optimizer_version(max_exp_avg_sqs[i]);
+    }
+    if (grad_scale.has_value()) {
+      bump_fused_optimizer_version(grads[i]);
+    }
   }
 }
 
@@ -144,6 +155,16 @@ void _fused_adamw_kernel_cpu_(
       maximize,
       grad_scale_ptr,
       ADAM_MODE::ADAMW);
+    bump_fused_optimizer_version(params[i]);
+    bump_fused_optimizer_version(exp_avgs[i]);
+    bump_fused_optimizer_version(exp_avg_sqs[i]);
+    bump_fused_optimizer_version(state_steps[i]);
+    if (amsgrad) {
+      bump_fused_optimizer_version(max_exp_avg_sqs[i]);
+    }
+    if (grad_scale.has_value()) {
+      bump_fused_optimizer_version(grads[i]);
+    }
   }
 }
 

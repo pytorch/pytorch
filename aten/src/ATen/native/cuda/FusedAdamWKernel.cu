@@ -1,6 +1,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/TypeDefault.h>
 #include <ATen/native/ForeachUtils.h>
+#include <ATen/native/FusedOptimizerUtils.h>
 #include <c10/util/Exception.h>
 #include <ATen/native/cuda/fused_adamw_amsgrad_impl.cuh>
 #include <ATen/native/cuda/fused_adamw_impl.cuh>
@@ -76,6 +77,17 @@ void _fused_adamw_kernel_cuda_(
         maximize,
         grad_scale,
         found_inf);
+  }
+  if (!fused_optimizer_step_skipped(found_inf)) {
+    bump_fused_adam_versions(
+        params,
+        grads,
+        exp_avgs,
+        exp_avg_sqs,
+        max_exp_avg_sqs,
+        state_steps,
+        amsgrad,
+        grad_scale.has_value());
   }
 }
 
@@ -180,6 +192,17 @@ void _fused_adamw_kernel_cuda_(
         maximize,
         grad_scale,
         found_inf);
+  }
+  if (!fused_optimizer_step_skipped(found_inf)) {
+    bump_fused_adam_versions(
+        params,
+        grads,
+        exp_avgs,
+        exp_avg_sqs,
+        max_exp_avg_sqs,
+        state_steps,
+        amsgrad,
+        grad_scale.has_value());
   }
 }
 
