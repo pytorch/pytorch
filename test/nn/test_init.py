@@ -272,17 +272,16 @@ class TestNNInit(TestCase):
             filter_var = torch.cat([filter_var] * groups)
             init.dirac_(filter_var, groups)
             output_var = F.conv1d(input_var, filter_var)
-            input_tensor, output_tensor = input_var, output_var
             for g in range(groups):
                 # Assert in_c outputs are preserved (per each group)
                 self.assertEqual(
-                    input_tensor[:, :, 1:-1],
-                    output_tensor[:, eff_out_c * g : eff_out_c * g + in_c, :],
+                    input_var[:, :, 1:-1],
+                    output_var[:, eff_out_c * g : eff_out_c * g + in_c, :],
                 )
                 # Assert extra outputs are 0
                 if (
                     torch.nonzero(
-                        output_tensor[:, eff_out_c * g + in_c : eff_out_c * (g + 1), :]
+                        output_var[:, eff_out_c * g + in_c : eff_out_c * (g + 1), :]
                     ).numel()
                     != 0
                 ):
@@ -294,19 +293,16 @@ class TestNNInit(TestCase):
             filter_var = torch.cat([filter_var] * groups)
             init.dirac_(filter_var, groups)
             output_var = F.conv2d(input_var, filter_var)
-            input_tensor, output_tensor = input_var, output_var
             for g in range(groups):
                 # Assert in_c outputs are preserved (per each group)
                 self.assertEqual(
-                    input_tensor[:, :, 1:-1, 1:-1],
-                    output_tensor[:, eff_out_c * g : eff_out_c * g + in_c, :, :],
+                    input_var[:, :, 1:-1, 1:-1],
+                    output_var[:, eff_out_c * g : eff_out_c * g + in_c, :, :],
                 )
                 # Assert extra outputs are 0
                 if (
                     torch.nonzero(
-                        output_tensor[
-                            :, eff_out_c * g + in_c : eff_out_c * (g + 1), :, :
-                        ]
+                        output_var[:, eff_out_c * g + in_c : eff_out_c * (g + 1), :, :]
                     ).numel()
                     != 0
                 ):
@@ -320,17 +316,16 @@ class TestNNInit(TestCase):
             filter_var = torch.cat([filter_var] * groups)
             init.dirac_(filter_var, groups)
             output_var = F.conv3d(input_var, filter_var)
-            input_tensor, output_tensor = input_var, output_var
             for g in range(groups):
                 # Assert in_c outputs are preserved (per each group)
                 self.assertEqual(
-                    input_tensor[:, :, 1:-1, 1:-1, 1:-1],
-                    output_tensor[:, eff_out_c * g : eff_out_c * g + in_c, :, :, :],
+                    input_var[:, :, 1:-1, 1:-1, 1:-1],
+                    output_var[:, eff_out_c * g : eff_out_c * g + in_c, :, :, :],
                 )
                 # Assert extra outputs are 0
                 if (
                     torch.nonzero(
-                        output_tensor[
+                        output_var[
                             :, eff_out_c * g + in_c : eff_out_c * (g + 1), :, :, :
                         ]
                     ).numel()
