@@ -48,7 +48,7 @@ from torch.testing._internal.inductor_strict_numerics import (
     diff_kind,
     strict_equal,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.testing._internal.inductor_utils import HAS_TRITON
 from torch.testing._internal.opinfo.core import (
     BinaryUfuncInfo,
     generate_elementwise_binary_with_scalar_samples,
@@ -64,9 +64,11 @@ HALF_DTYPES = (torch.float16, torch.bfloat16)
 STRICT_MODES = ("strict_pointwise", "strict")
 NUMERICS_MODES = ("default", "strict_pointwise", "strict_reduction", "strict")
 INNER_TREE_CALL = "reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
-REQUIRES_NVIDIA_TRITON = unittest.skipUnless(
-    HAS_CUDA_AND_TRITON and torch.version.hip is None,
-    "requires NVIDIA CUDA and Triton",
+# Any accelerator backend whose Triton can compile here (not ROCm: the strict
+# numerics expectations were measured on NVIDIA CUDA).
+REQUIRES_TRITON_ACCEL = unittest.skipUnless(
+    HAS_TRITON and torch.version.hip is None,
+    "requires an accelerator with Triton",
 )
 
 
@@ -527,7 +529,7 @@ STRICT_CASES += [
 ]
 
 
-@REQUIRES_NVIDIA_TRITON
+@REQUIRES_TRITON_ACCEL
 class StrictNumericsCompileTest(StrictNumericsTestCase):
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
@@ -650,10 +652,10 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         )
 
 
-instantiate_device_type_tests(StrictNumericsCompileTest, globals(), only_for="cuda")
+instantiate_device_type_tests(StrictNumericsCompileTest, globals(), except_for="cpu")
 
 
-@REQUIRES_NVIDIA_TRITON
+@REQUIRES_TRITON_ACCEL
 class StrictCaseTest(StrictNumericsTestCase):
     @parametrize("case,params", list(_expand_cases(STRICT_CASES)))
     def test_case(self, device, case, params):
@@ -672,7 +674,7 @@ class StrictCaseTest(StrictNumericsTestCase):
             case.extra(self, results, p)
 
 
-instantiate_device_type_tests(StrictCaseTest, globals(), only_for="cuda")
+instantiate_device_type_tests(StrictCaseTest, globals(), except_for="cpu")
 
 
 # Exactly rounded on every backend, so eager and compiled results must match.
@@ -817,7 +819,7 @@ class StrictHarnessTest(StrictNumericsTestCase):
                 self.check_strict(fn, call, **kwargs)
 
 
-instantiate_device_type_tests(StrictHarnessTest, globals(), only_for=("cpu", "cuda"))
+instantiate_device_type_tests(StrictHarnessTest, globals())
 
 
 # Strict reductions (inner-tree order).
@@ -871,10 +873,8 @@ _NO_CACHES = {"force_disable_caches": True}
 
 
 @unittest.skipUnless(
-    HAS_CUDA_AND_TRITON
-    and torch.version.hip is None
-    and has_triton_reduction_ordering(),
-    "requires CUDA and tl.ReductionOrdering",
+    HAS_TRITON and torch.version.hip is None and has_triton_reduction_ordering(),
+    "requires an accelerator with Triton and tl.ReductionOrdering",
 )
 class StrictNumericsTest(StrictNumericsTestCase):
     def _assert_eager_equal(self, actual, expected):
@@ -1144,7 +1144,7 @@ class StrictNumericsTest(StrictNumericsTestCase):
         self.assertIn("tensor_descriptor" if kind == "split" else "tl.store", code)
 
 
-instantiate_device_type_tests(StrictNumericsTest, globals(), only_for="cuda")
+instantiate_device_type_tests(StrictNumericsTest, globals(), except_for="cpu")
 
 
 # Compare eager and compiled pointwise OpInfos on reference and raw-bit inputs.
@@ -1593,7 +1593,7 @@ _LEDGER_ARCH = LazyVal(lambda: bool(IS_SM89 or IS_SM90 or IS_SM100))
 
 
 @unittest.skipUnless(
-    HAS_CUDA_AND_TRITON and torch.version.hip is None and _LEDGER_ARCH,
+    HAS_TRITON and torch.version.hip is None and _LEDGER_ARCH,
     "requires CUDA and Triton on sm_89, sm_90 or sm_100 (the ledger's measured arches)",
 )
 class PointwiseStrictNumericsTest(TestCase):
@@ -1792,11 +1792,15 @@ class PointwiseStrictNumericsTest(TestCase):
         if (*key, what) in ENV_DEPENDENT_XFAIL:
             self.skipTest("differs from eager only with some CUDA and Triton builds")
         if key in xfail:
-            self.assertTrue(
-                mismatches,
-                f"{key} {what} now matches eager under strict numerics; "
-                f"remove it from {xfail_name}.",
-            )
+            # CUDA-specific expected-fail ledger: on non-CUDA backends (e.g. NPU)
+            # the strict numerics reference is the device's own eager, which may
+            # legitimately match compiled output where CUDA's would differ.
+            if getattr(self, "device_type", "cuda") == "cuda":
+                self.assertTrue(
+                    mismatches,
+                    f"{key} {what} now matches eager under strict numerics; "
+                    f"remove it from {xfail_name}.",
+                )
         else:
             self.assertFalse(
                 mismatches,
