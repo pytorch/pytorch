@@ -14,7 +14,10 @@ namespace py = pybind11;
 
 // LITERALINCLUDE START: OCCL PYBIND
 void initProcessGroupBindings(py::module& m) {
-  py::class_<c10d::ProcessGroupOCCL, c10d::Backend, c10::intrusive_ptr<c10d::ProcessGroupOCCL>>(m, "ProcessGroupOCCL")
+  py::class_<
+      c10d::ProcessGroupOCCL,
+      c10d::Backend,
+      c10::intrusive_ptr<c10d::ProcessGroupOCCL>>(m, "ProcessGroupOCCL")
       .def(
           py::init([](const c10::intrusive_ptr<::c10d::Store>& /*store*/,
                       int rank,
@@ -25,7 +28,7 @@ void initProcessGroupBindings(py::module& m) {
           py::arg("store"),
           py::arg("rank"),
           py::arg("size"),
-          py::arg("timeout") = std::chrono::milliseconds(30 * 60 * 1000));
+          py::arg("timeout") = kBackendDefaultTimeout);
 }
 // LITERALINCLUDE END: OCCL PYBIND
 #endif // USE_DISTRIBUTED

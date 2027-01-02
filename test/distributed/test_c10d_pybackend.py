@@ -1286,7 +1286,7 @@ class TestPyBackendOptions(TestCase):
         create_process_group(backend).split_group([0])
         self.assertIs(type(backend.split_opts), dist.BackendBase.Options)
         self.assertEqual(backend.split_opts.backend, "splittable-python-backend")
-        self.assertEqual(backend.split_opts._timeout, timedelta(minutes=30))
+        self.assertEqual(backend.split_opts._timeout, dist.default_pg_timeout)
 
     def test_merge_remote_group_none_options(self) -> None:
         backend = OptionsBackend(0, 1, lambda: None)
