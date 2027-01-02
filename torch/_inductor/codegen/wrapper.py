@@ -4318,17 +4318,23 @@ class PythonWrapperCodegen(CodeGen):
         planning_states = [MemoryPlanningState()]
         past_planning_states = []
         peak_estimate_stack: list[EfficientPeakEstimate] = []
+        # An inlined subgraph's lines are planned against the subgraph, which
+        # owns their buffers (e.g. its removed_buffers).
+        graphs = [V.graph]
         for i in range(len(self.lines)):
             line = self.lines[i]
             if isinstance(line, MemoryPlanningLine):
-                self.lines[i] = line.plan(planning_states[-1])
+                with V.set_graph_handler(graphs[-1]):
+                    self.lines[i] = line.plan(planning_states[-1])
             elif isinstance(line, EnterSubgraphLine):
+                graphs.append(line.graph)
                 planning_states.append(MemoryPlanningState())
                 if config.allow_buffer_reuse:
                     peak_estimate_stack.append(self.estimate_peak)
                     with V.set_graph_handler(line.graph):
                         self.estimate_peak = EfficientPeakEstimate()
             elif isinstance(line, ExitSubgraphLine):
+                graphs.pop()
                 past_planning_states.append(planning_states.pop())
                 if config.allow_buffer_reuse:
                     self.estimate_peak = peak_estimate_stack.pop()
