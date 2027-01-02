@@ -142,6 +142,15 @@ def _cache_key(key: object) -> str:
     return key
 
 
+def _group_has_binary(members: Iterable[str]) -> bool:
+    # Triton's CompiledKernel treats every non-JSON member of a kernel group as
+    # an assembly artifact and picks the executable with the active backend's
+    # ``binary_ext``. Out-of-tree backends may use another extension (for
+    # example Triton-Ascend's ``.npubin``), so accept any non-metadata member
+    # rather than only the in-tree binary suffixes.
+    return any(not member.endswith(".json") for member in members)
+
+
 def _read_json(path: Path, data: bytes) -> Any:
     try:
         return json.loads(data)
@@ -206,7 +215,7 @@ def export_runtime_cache(*, context: Any = None, exclude: Iterable[str] = ()) ->
                 if not isinstance(children, dict) or group not in children:
                     raise RuntimeError(f"Incomplete Triton runtime-cache group: {path}")
                 members = list(children)
-                if not any(member.endswith(_BINARY_SUFFIXES) for member in members):
+                if not _group_has_binary(members):
                     raise RuntimeError(
                         f"Triton runtime-cache group has no compiled binary: {path}"
                     )
@@ -351,7 +360,7 @@ def _decode(
             members = record["members"]
             if group not in members or len(members) != len(set(members)):
                 raise RuntimeError("Incomplete Triton runtime-cache kernel group")
-            if not any(name.endswith(_BINARY_SUFFIXES) for name in members):
+            if not _group_has_binary(members):
                 raise RuntimeError("Triton runtime-cache kernel group has no binary")
             name = "__grp__" + group
         elif kind in ("native", "autotune"):
