@@ -156,6 +156,86 @@ class ClosureConversionError(NotImplementedError):
     pass
 
 
+def _python_value_contains_tensor(value: Any, seen: set[int]) -> bool:
+    if isinstance(value, torch.Tensor):
+        return True
+    idx = id(value)
+    if idx in seen:
+        return False
+    seen.add(idx)
+    value_type = type(value)
+    if value_type in (tuple, list, set, frozenset):
+        return any(_python_value_contains_tensor(item, seen) for item in value)
+    if value_type is dict:
+        return any(
+            _python_value_contains_tensor(key, seen)
+            or _python_value_contains_tensor(item, seen)
+            for key, item in value.items()
+        )
+    return False
+
+
+def _closure_contents_may_realize_tensor(
+    value: Any, seen: set[int] | None = None
+) -> bool:
+    """Whether converting a closure value would realize an unrealized tensor.
+
+    Closure conversion calls as_python_constant() on captured cells. For
+    containers, that can realize lazy entries one by one before discovering an
+    entry that cannot be converted, such as a tensor. Walk the tracked
+    structure without realizing anything so conversion can fail before it has
+    installed guards or created symbols.
+    """
+    from .hashable import HashableTracker
+
+    if seen is None:
+        seen = set()
+    if isinstance(value, HashableTracker):
+        value = value.vt
+    if not isinstance(value, VariableTracker):
+        return False
+
+    idx = id(value)
+    if idx in seen:
+        return False
+    seen.add(idx)
+
+    if isinstance(value, variables.LazyVariableTracker):
+        if value.is_realized():
+            return _closure_contents_may_realize_tensor(value.unwrap(), seen)
+        return _python_value_contains_tensor(value.peek_value(), seen)
+
+    if isinstance(value, variables.ConstDictVariable):
+        for key, item in value.items.items():
+            if _closure_contents_may_realize_tensor(
+                key, seen
+            ) or _closure_contents_may_realize_tensor(item, seen):
+                return True
+        return False
+
+    if isinstance(
+        value,
+        (
+            variables.ListVariable,
+            variables.TupleVariable,
+            variables.DequeVariable,
+            variables.RangeVariable,
+        ),
+    ):
+        return any(
+            _closure_contents_may_realize_tensor(item, seen) for item in value.items
+        )
+
+    from .sets import BaseSetVariable
+
+    if isinstance(value, BaseSetVariable):
+        return any(
+            _closure_contents_may_realize_tensor(item, seen) for item in value.items
+        )
+
+    return False
+
+
 @functools.lru_cache
 def get_pytree_SUPPORTED_NODES_source() -> AttrSource:
     # Cached, so callers are responsible for installing the ID_MATCH guard on the
@@ -2108,11 +2188,11 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             from torch._dynamo.symbolic_convert import InstructionTranslator
 
             tx = InstructionTranslator.current_tx()
-            cells = []
+            cell_contents_list: list[VariableTracker | None] = []
 
             for cell_var in self.closure.items:  # type: ignore[attr-defined]
                 if tx.output.side_effects.is_deleted_cell(cell_var):
-                    cells.append(types.CellType())
+                    cell_contents_list.append(None)
                     continue
                 # Get the cell contents from side_effects or pre_existing_contents
                 # load_cell will replay the side-effects
@@ -2128,6 +2208,22 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 #     return helper
                 if cell_contents is self:
                     raise ClosureConversionError("self-referential nested function")
+
+                # Converting a container cell walks its values and can realize
+                # lazy entries before finding one that cannot become a Python
+                # constant. Reject such closures before converting any cell, so
+                # failed conversion does not install guards or create symbols.
+                if _closure_contents_may_realize_tensor(cell_contents):
+                    raise ClosureConversionError(
+                        "failed to convert closure cell to Python constant"
+                    )
+                cell_contents_list.append(cell_contents)
+
+            cells = []
+            for cell_contents in cell_contents_list:
+                if cell_contents is None:
+                    cells.append(types.CellType())
+                    continue
 
                 # If the cell contents is a NestedUserFunctionVariable, call get_function
                 # directly to properly propagate the _converting set for cycle detection

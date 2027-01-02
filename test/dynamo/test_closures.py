@@ -1,9 +1,15 @@
 # Owner(s): ["module: dynamo"]
+import functools
+
 import torch
 import torch._dynamo.testing
 import torch._inductor.test_case
 from torch._dynamo.testing import CompileCounter, same, unsupported
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 def closure_adder(val):
@@ -243,13 +249,73 @@ class ClosureTests(torch._inductor.test_case.TestCase):
 
         cnts = torch._dynamo.testing.CompileCounter()
         opt_fn = torch.compile(indirect, backend=cnts, fullgraph=True)
+        # The closure is not converted to Python constants, so the float cell
+        # does not install a CONSTANT_MATCH guard. The compiled graph is reused
+        # and reads and mutates the tracked cells on every call.
         for i in range(1, 4):
             result1, result2, _ = opt_fn()
             self.assertAlmostEqual(orig1 + 1 * i, result1)
             self.assertTrue(torch.allclose(orig2 + 10 * i, result2))
-            self.assertEqual(cnts.frame_count, 1)
-            self.assertEqual(cnts.op_count, 3)
-            cnts.clear()
+        self.assertEqual(cnts.frame_count, 1)
+        self.assertEqual(cnts.op_count, 3)
+
+    @parametrize("operation", ["hasattr", "getattr", "partial", "wraps"])
+    def test_nested_function_closure_conversion_does_not_realize_unused_tensor(
+        self, operation
+    ):
+        def fn(model_inputs):
+            def g():
+                return model_inputs["input"] + 1
+
+            if operation == "hasattr":
+                hasattr(g, "foo")
+            elif operation == "getattr":
+                getattr(g, "foo", None)
+            elif operation == "partial":
+                return functools.partial(g)()
+            elif operation == "wraps":
+
+                def h():
+                    return g()
+
+                return functools.wraps(g)(h)()
+            return g()
+
+        cnt = CompileCounter()
+        compiled_fn = torch.compile(fn, backend=cnt, fullgraph=True, dynamic=True)
+        x = torch.randn(4, 5, requires_grad=True)
+        unused_cases = (
+            torch.ones(2, 3),
+            torch.ones(4, dtype=torch.float64),
+            torch.ones(2, 3, 4, dtype=torch.int64),
+        )
+        for unused in unused_cases:
+            model_inputs = {"input": x, "unused": unused}
+            self.assertEqual(compiled_fn(model_inputs), fn(model_inputs))
+
+        self.assertEqual(cnt.frame_count, 1)
+
+        # Converting g's closure must not realize the unused entry. Otherwise
+        # its symbolic size ID collides with the used input's ID, and moving
+        # the key changes the graph input shape and misses the FX graph cache.
+        def graph_input_shapes(model_inputs):
+            torch._dynamo.reset()
+            backend = torch._dynamo.testing.EagerAndRecordGraphs()
+            torch.compile(fn, backend=backend, fullgraph=True, dynamic=True)(
+                model_inputs
+            )
+            return [
+                str(node.meta["example_value"].shape)
+                for node in backend.graphs[0].graph.nodes
+                if node.op == "placeholder"
+                and isinstance(node.meta.get("example_value"), torch.Tensor)
+            ]
+
+        unused = unused_cases[0]
+        self.assertEqual(
+            graph_input_shapes({"unused": unused, "input": x}),
+            graph_input_shapes({"input": x, "unused": unused}),
+        )
 
     def test_closure_with_mutation_and_graph_break(self):
         def fn():
@@ -704,6 +770,9 @@ class ClosureTests(torch._inductor.test_case.TestCase):
         ones = torch.ones(4, requires_grad=True)
         fn(ones)
         nonlocal_fn()
+
+
+instantiate_parametrized_tests(ClosureTests)
 
 
 if __name__ == "__main__":
