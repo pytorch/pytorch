@@ -1684,7 +1684,16 @@ def _std_var(
             count = torch.maximum(count, count.new_zeros([]))
         output = torch.divide(total, count).to(dtype=dtype)
         if take_sqrt:
-            output = torch.sqrt(output)
+            # sqrt's derivative is infinite at zero: the upstream gradient is
+            # divided by 2 * sqrt(0) and becomes inf, and that inf is then
+            # multiplied by x - mean == 0 in the backward of x * x.conj(),
+            # turning it into NaN. Compute sqrt on a safe input and select the
+            # zero/NaN values out, matching torch.std (zero grad) and the
+            # fully-masked-out NaN contract.
+            nonzero = output != 0
+            output = torch.where(
+                nonzero, torch.sqrt(torch.where(nonzero, output, 1)), 0
+            )
         return output
     else:
         raise ValueError(

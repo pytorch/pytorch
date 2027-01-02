@@ -17,7 +17,7 @@ from torch.testing._internal.common_utils import \
 from torch.testing._internal.common_methods_invocations import \
     (op_db, SampleInput)
 from torch.testing._internal.common_device_type import \
-    (instantiate_device_type_tests, ops, precisionOverride)
+    (dtypes, instantiate_device_type_tests, ops, precisionOverride)
 
 
 def apply_masked_reduction_along_dim(op, input, *args, **kwargs):
@@ -328,6 +328,20 @@ class TestMasked(TestCase):
             self.assertEqualMasked(actual, expected, outmask)
 
 
+
+
+    @dtypes(torch.float32, torch.float64, torch.complex64)
+    def test_std_zero_variance_grad_is_zero(self, device, dtype):
+        x = torch.tensor(
+            [2.0, 2.0, 2.0], dtype=dtype, device=device, requires_grad=True
+        )
+        torch.masked.std(x).real.backward()
+        self.assertEqual(x.grad, torch.zeros_like(x))
+
+    @dtypes(torch.float32, torch.float64, torch.complex64)
+    def test_std_zero_variance_value(self, device, dtype):
+        x = torch.tensor([2.0, 2.0, 2.0], dtype=dtype, device=device)
+        self.assertEqual(torch.masked.std(x).item(), 0.0)
 
 
 class TestMaskedGeneric(TestCase):
