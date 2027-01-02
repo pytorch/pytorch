@@ -150,6 +150,11 @@ TEST_F(FileStoreTest, testGetAndSetWithPrefix) {
   testGetSet(path_, "testPrefix");
 }
 
+TEST_F(FileStoreTest, testReusableBarrier) {
+  c10d::FileStore store(path_, -1);
+  c10d::test::testReusableBarrier(store);
+}
+
 TEST_F(FileStoreTest, testStressStore) {
   stressTestStore(path_);
 }

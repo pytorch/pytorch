@@ -285,6 +285,27 @@ class StoreTestBase:
     def test_barrier(self):
         self._test_barrier(self._create_store())
 
+    def test_barrier_reusable(self):
+        store = self._create_store()
+        for _ in range(3):
+            with self.assertRaisesRegex(DistStoreError, "timeout"):
+                store.barrier_reusable("same_key", 2, timedelta(milliseconds=20))
+
+        def worker():
+            handle = store.clone()
+            for _ in range(5):
+                handle.barrier_reusable("same_key", 2, timedelta(seconds=5))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(worker)
+            second = pool.submit(worker)
+            first.result()
+            second.result()
+
+        with self.assertRaisesRegex(DistStoreError, "timeout"):
+            store.barrier_reusable("same_key", 2, timedelta(milliseconds=20))
+        store.barrier_reusable("same_key", 1)
+
     # This is the number of keys used in test_set_get. Adding this as a class
     # property instead of hardcoding in the test since some Store
     # implementations will have differing number of keys. In the base case,

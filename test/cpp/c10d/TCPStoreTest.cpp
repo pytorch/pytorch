@@ -337,3 +337,8 @@ void testBarrierTimeout() {
 TEST(TCPStoreTest, testBarrierTimeout) {
   testBarrierTimeout();
 }
+
+TEST(TCPStoreTest, testReusableBarrier) {
+  auto store = _createServer();
+  c10d::test::testReusableBarrier(*store);
+}
