@@ -891,6 +891,19 @@ def _get_sid(tensor: torch.Tensor) -> _SID:
     return (data_ptr, tensor._version)
 
 
+def _get_sids(tensor: torch.Tensor) -> tuple[_SID, ...]:
+    sid = _get_sid(tensor)
+    if torch._is_functional_tensor(tensor) or isinstance(
+        tensor,
+        (
+            torch._subclasses.fake_tensor.FakeTensor,
+            torch._subclasses.functional_tensor.FunctionalTensor,
+        ),
+    ):
+        return (sid,)
+    return (sid, (tensor.untyped_storage().data_ptr(), tensor._version))
+
+
 class _Handle:
     pass
 
@@ -899,12 +912,12 @@ class _swap_with_cloned(saved_tensors_hooks):
     def __init__(self, ctx: "_AllowMutationOnSavedContext") -> None:
         def pack_hook(tensor: torch.Tensor) -> _Handle:
             tid = _get_tid(tensor)
-            sid = _get_sid(tensor)
             # Tensors saved for backward have an entry in _tid_to_weakhandle
             handle: _Handle | None = None
 
             # Save aliasing information
-            ctx.sid_to_tid[sid].add(tid)
+            for sid in _get_sids(tensor):
+                ctx.sid_to_tid[sid].add(tid)
 
             # NB: The same tensor (of the same version) can be saved multiple times
             if tid not in ctx.tid_to_weakhandle:
@@ -949,10 +962,9 @@ class _CloneArgBeforeMutateMode(TorchDispatchMode):
 
         def maybe_clone(t: torch.Tensor) -> None:
             tid = _get_tid(t)
-            sid = _get_sid(t)
             ctx = self.ctx
-            if sid in ctx.sid_to_tid:
-                for tid in ctx.sid_to_tid[sid]:
+            for sid in _get_sids(t):
+                for tid in ctx.sid_to_tid.get(sid, ()):
                     if tid not in ctx.tid_to_weakhandle:
                         # We know that if tid is in sid_to_tid, then it must also be in
                         # tid_to_weakhandle. However, it is possible for the tensor to be
