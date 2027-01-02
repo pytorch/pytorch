@@ -12,29 +12,39 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard, OffloadPolicy
 from torch.nn.parallel.scatter_gather import _is_namedtuple
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     check_sharded_parity,
     DoubleLinear,
     FSDPTestContinuous,
     FSDPTestMultiThread,
-    get_devtype,
     MLP,
 )
-from torch.testing._internal.common_utils import run_tests, TEST_HPU
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TEST_HPU,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     ModelArgs,
     Transformer,
 )
 
 
-device_type = torch.device(get_devtype())
+def _device_count() -> int:
+    # CPU-only machines have one logical device
+    if torch.accelerator.is_available():
+        return torch.accelerator.device_count()
+    return 1
 
 
 class TestFullyShardAutograd(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
-        return min(4, torch.get_device_module(device_type).device_count())
+        return min(4, _device_count())
 
     def _reduce_1d_partial_grads(
         self, module: nn.Module, group: dist.ProcessGroup | None = None
@@ -45,7 +55,7 @@ class TestFullyShardAutograd(FSDPTestContinuous):
                 param.grad.div_(group.size())
 
     @skip_if_lt_x_gpu(2)
-    def test_unused_forward_output(self):
+    def test_unused_forward_output(self, device):
         """
         Tests that gradients propagate when running a backward where some
         forward output is not used to compute the loss, motivated by:
@@ -54,9 +64,11 @@ class TestFullyShardAutograd(FSDPTestContinuous):
         self.run_subtests(
             {"reshard_after_forward": [True, False, 2]},
             self._test_unused_forward_output,
+            device,
         )
 
-    def _test_unused_forward_output(self, reshard_after_forward: bool | int):
+    def _test_unused_forward_output(self, device, reshard_after_forward: bool | int):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         local_batch_size = 2
         global_batch_size, dim = (self.world_size * local_batch_size, 24)
@@ -91,7 +103,7 @@ class TestFullyShardAutograd(FSDPTestContinuous):
             check_sharded_parity(self, ref_model, model)
 
     @skip_if_lt_x_gpu(2)
-    def test_unused_forward_module(self):
+    def test_unused_forward_module(self, device):
         """
         Tests that gradients propagate when running a backward where some
         forward module is not used to compute the loss, motivated by:
@@ -100,9 +112,11 @@ class TestFullyShardAutograd(FSDPTestContinuous):
         self.run_subtests(
             {"reshard_after_forward": [True, False, 2]},
             self._test_unused_forward_module,
+            device,
         )
 
-    def _test_unused_forward_module(self, reshard_after_forward: bool | int):
+    def _test_unused_forward_module(self, device, reshard_after_forward: bool | int):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         local_batch_size, dim = (2, 24)
         global_batch_size = self.world_size * local_batch_size
@@ -133,7 +147,7 @@ class TestFullyShardAutograd(FSDPTestContinuous):
                 _optim.zero_grad(set_to_none=(iter_idx % 2))
 
     @skip_if_lt_x_gpu(2)
-    def test_nontensor_activations(self):
+    def test_nontensor_activations(self, device):
         """
         Tests that gradients propagate when running forward with nontensor
         data structures wrapping the activations. This is mainly to test the
@@ -142,9 +156,12 @@ class TestFullyShardAutograd(FSDPTestContinuous):
         self.run_subtests(
             {"container_type": [list, collections.namedtuple, tuple, dict]},
             self._test_nontensor_activations,
+            device,
         )
 
-    def _test_nontensor_activations(self, container_type: type):
+    def _test_nontensor_activations(self, device, container_type: type):
+        device_type = torch.device(device).type
+
         class Module(nn.Module):
             def __init__(self, dim: int):
                 super().__init__()
@@ -243,7 +260,7 @@ class TestFullyShardAutograd(FSDPTestContinuous):
                 _optim.zero_grad(set_to_none=(iter_idx % 2))
 
     @skip_if_lt_x_gpu(2)
-    def test_post_acc_grad_hook_optim_parity(self):
+    def test_post_acc_grad_hook_optim_parity(self, device):
         """
         Tests parity of running the optimizer via the post-accumulate-grad
         hook vs. normally.
@@ -257,9 +274,11 @@ class TestFullyShardAutograd(FSDPTestContinuous):
         self.run_subtests(
             {"use_cpu_offload": [False, True]},
             self._test_post_acc_grad_hook_optim_parity,
+            device,
         )
 
-    def _test_post_acc_grad_hook_optim_parity(self, use_cpu_offload: bool):
+    def _test_post_acc_grad_hook_optim_parity(self, device, use_cpu_offload: bool):
+        device_type = torch.device(device).type
         if use_cpu_offload and TEST_HPU:
             return  # pin_memory requires CUDA/XPU
         torch.manual_seed(42)
@@ -311,11 +330,14 @@ class TestFullyShardAutograd(FSDPTestContinuous):
 
 
 class TestFullyShardPostAccGradHookMultiThread(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
-    def test_post_acc_grad_hook_runs(self):
+    def test_post_acc_grad_hook_runs(self, device):
+        device_type = torch.device(device).type
         param_name_to_hook_count = collections.defaultdict(int)
 
         def hook(param_name: str, param: torch.Tensor) -> None:
@@ -338,12 +360,16 @@ class TestFullyShardPostAccGradHookMultiThread(FSDPTestMultiThread):
 
 
 class TestFullyShardViewOutputWarning(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         # warnings.catch_warnings is not thread-safe.
         return 1
 
-    def test_view_output_warning(self):
+    def test_view_output_warning(self, device):
+        device_type = torch.device(device).type
+
         class ViewInCustomFunction(torch.autograd.Function):
             @staticmethod
             def forward(ctx, x):
@@ -372,6 +398,27 @@ class TestFullyShardViewOutputWarning(FSDPTestMultiThread):
         with warnings.catch_warnings():
             warnings.filterwarnings("error", message=".*returned a view tensor")
             model(inp)
+
+
+instantiate_device_type_tests(
+    TestFullyShardAutograd,
+    globals(),
+    allow_xpu=True,
+)
+
+
+instantiate_device_type_tests(
+    TestFullyShardPostAccGradHookMultiThread,
+    globals(),
+    allow_xpu=True,
+)
+
+
+instantiate_device_type_tests(
+    TestFullyShardViewOutputWarning,
+    globals(),
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
