@@ -1442,6 +1442,13 @@ static void index_reduce_func_impl(
     if (numel == 0) {
       return;
     }
+    // masked_fill_ doesn't support these dtypes, and it only runs after result
+    // has been modified, so raise before that.
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        op != ReductionType::MEAN ||
+            !c10::isBarebonesUnsignedType(result.scalar_type()),
+        "index_reduce(): reduce 'mean' is not implemented for ",
+        result.scalar_type());
     auto selfSlice = result.select(dim, 0);
     auto sourceSlice = source.select(dim, 0);
     auto self_stride_bytes =

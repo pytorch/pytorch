@@ -28,6 +28,7 @@ from torch.testing._internal.common_dtype import (
     highest_precision_float,
     all_passthru_types,
     all_passthru_types_and,
+    barebones_unsigned_types,
 )
 from torch.testing._internal.common_device_type import (
     onlyCPU, onlyCUDA, onlyNativeDeviceTypes, onlyOn, disablecuDNN,
@@ -12611,7 +12612,12 @@ op_db: list[OpInfo] = [
                         else np.add(input, np.multiply(alpha, other))
                     ),
                     dtypes=all_types_and_complex_and(torch.bool, torch.bfloat16,
-                                                     torch.float16, torch.chalf),
+                                                     torch.float16, torch.chalf,
+                                                     *barebones_unsigned_types()),
+                    dtypesIfCUDA=all_types_and_complex_and(torch.bool, torch.bfloat16,
+                                                           torch.float16, torch.chalf),
+                    dtypesIfMPS=all_types_and_complex_and(torch.bool, torch.bfloat16,
+                                                          torch.float16, torch.chalf),
                     dtypesIfHpu=custom_types(torch.float32, torch.bfloat16, torch.int32),
                     assert_autodiffed=True,
                     sample_inputs_func=sample_inputs_add_sub,
@@ -12927,9 +12933,18 @@ op_db: list[OpInfo] = [
                     sample_inputs_sparse_bsc_func=partial(sample_inputs_sparse_mul, layout=torch.sparse_bsc)),
     BinaryUfuncInfo('sub',
                     # NumPy has no builtin reference for the alpha kwarg, but it is easy enough to emulate
-                    ref=lambda input, other, *, alpha=1: np.subtract(input, np.multiply(alpha, other)),
+                    # NumPy 1.x promotes 1 * <0-d unsigned array> to a signed type, so skip the multiply when alpha is 1.
+                    # Complex inputs keep it, because it turns some infs into nans, as torch.sub does.
+                    ref=lambda input, other, *, alpha=1: (
+                        np.subtract(input, other)
+                        if alpha == 1 and not np.iscomplexobj(other)
+                        else np.subtract(input, np.multiply(alpha, other))
+                    ),
                     aliases=('subtract',),
-                    dtypes=all_types_and_complex_and(torch.bfloat16, torch.float16, torch.chalf),
+                    dtypes=all_types_and_complex_and(torch.bfloat16, torch.float16, torch.chalf,
+                                                     *barebones_unsigned_types()),
+                    dtypesIfCUDA=all_types_and_complex_and(torch.bfloat16, torch.float16, torch.chalf),
+                    dtypesIfMPS=all_types_and_complex_and(torch.bfloat16, torch.float16, torch.chalf),
                     dtypesIfHpu=custom_types(torch.float32, torch.bfloat16),
                     assert_autodiffed=True,
                     supports_forward_ad=True,
