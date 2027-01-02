@@ -80,6 +80,54 @@ class TestTorchDlPack(TestCase):
         with self.assertRaisesRegex(BufferError, r"conjugate bit"):
             y.__dlpack__()
 
+    def test_dlpack_export_is_neg(self):
+        # See https://github.com/pytorch/pytorch/issues/209926.
+        # DLPack cannot represent the lazy negative bit either.
+        x = torch.tensor([-1 + 1j, -2 + 2j, 3 - 3j])
+        y = torch.conj(x).imag
+        self.assertTrue(y.is_neg())
+        with self.assertRaisesRegex(BufferError, r"negative bit"):
+            y.__dlpack__()
+
+    def test_dlpack_exchange_api_rejects_conj_and_neg(self):
+        # See https://github.com/pytorch/pytorch/issues/209926.
+        import ctypes
+
+        class DLPackExchangeAPI(ctypes.Structure):
+            _fields_ = [
+                ("major", ctypes.c_uint32),
+                ("minor", ctypes.c_uint32),
+                ("prev_api", ctypes.c_void_p),
+                ("managed_tensor_allocator", ctypes.c_void_p),
+                (
+                    "managed_tensor_from_py_object_no_sync",
+                    ctypes.PYFUNCTYPE(
+                        ctypes.c_int, ctypes.py_object, ctypes.POINTER(ctypes.c_void_p)
+                    ),
+                ),
+            ]
+
+        get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+        get_pointer.restype = ctypes.c_void_p
+        get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+        api = DLPackExchangeAPI.from_address(
+            get_pointer(
+                torch.Tensor.__dlpack_c_exchange_api__, b"dlpack_exchange_api"
+            )
+        )
+
+        x = torch.tensor([-1 + 1j, -2 + 2j, 3 - 3j])
+        for y, bit in ((torch.conj(x), "conjugate"), (torch.conj(x).imag, "negative")):
+            managed = ctypes.c_void_p()
+            with self.assertRaisesRegex(BufferError, rf"{bit} bit"):
+                api.managed_tensor_from_py_object_no_sync(y, ctypes.byref(managed))
+
+        # Plain tensors still export through the exchange API.
+        managed = ctypes.c_void_p()
+        self.assertEqual(
+            api.managed_tensor_from_py_object_no_sync(x, ctypes.byref(managed)), 0
+        )
+
     def test_dlpack_export_non_strided(self):
         x = torch.sparse_coo_tensor([[0]], [1], size=(1,))
         y = torch.conj(x)

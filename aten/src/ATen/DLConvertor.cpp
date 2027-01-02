@@ -409,6 +409,19 @@ ScalarType toScalarType(const DLDataType& dtype) {
 
 namespace {
 
+// DLPack has no way to represent the lazy conjugate or negative bits, so
+// exporting such a tensor would silently hand the consumer the unconjugated
+// or non-negated data. Tensor.__dlpack__ rejects the conjugate bit in Python,
+// but the DLPack exchange API calls the converters below directly, and
+// neither path checked the negative bit. See
+// https://github.com/pytorch/pytorch/issues/209926.
+void checkNoConjugateOrNegativeBit(const Tensor& src) {
+  TORCH_CHECK_BUFFER(
+      !src.is_conj(), "Can't export tensors with the conjugate bit set");
+  TORCH_CHECK_BUFFER(
+      !src.is_neg(), "Can't export tensors with the negative bit set");
+}
+
 int64_t toStorageOffset(int64_t byte_offset, ScalarType stype) {
   if (byte_offset == 0) {
     return 0;
@@ -453,6 +466,7 @@ void fillVersion<DLManagedTensorVersioned>(
 // DLPACK_FLAG_BITMASK_READ_ONLY flag is set on the versioned struct.
 template <class T>
 T* toDLPackImpl(const Tensor& src, bool read_only) {
+  checkNoConjugateOrNegativeBit(src);
   auto atDLMTensor = std::make_unique<ATenDLMTensor<T>>();
   atDLMTensor->handle = src;
   atDLMTensor->tensor.manager_ctx = atDLMTensor.get();
@@ -538,6 +552,7 @@ template at::Tensor fromDLPackImpl<DLManagedTensorVersioned>(DLManagedTensorVers
 } // namespace
 
 void toDLPackNonOwning(const Tensor& src, DLTensor* out, bool read_only) {
+  checkNoConjugateOrNegativeBit(src);
   // Fill in the pre-allocated DLTensor struct with direct pointers
   // This is a non-owning conversion - the caller owns the tensor
   // and must keep it alive for the duration of DLTensor usage
