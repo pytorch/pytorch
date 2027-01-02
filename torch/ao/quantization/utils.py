@@ -88,6 +88,7 @@ func_list = {
     torch.nn.functional.hardsigmoid,
     torch.nn.functional.sigmoid,
     torch.transpose,
+    torch.repeat,
     torch.repeat_interleave,
     torch.sigmoid,
     torch.squeeze,

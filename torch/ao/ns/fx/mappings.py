@@ -275,6 +275,10 @@ def get_base_name_to_sets_of_related_ops() -> dict[str, set[NSNodeTargetType]]:
         {
             torch.sort,
         },
+        # repeat
+        {
+            torch.repeat,
+        },
         # repeat_interleave
         {
             torch.repeat_interleave,
@@ -569,6 +573,7 @@ def get_node_type_to_io_type_map() -> dict[str, set[NSNodeTargetType]]:
         torch.mean,
         torch.min,
         torch.narrow,
+        torch.repeat,
         torch.repeat_interleave,
         torch.sort,
         torch.squeeze,
