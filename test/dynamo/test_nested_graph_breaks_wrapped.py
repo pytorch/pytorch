@@ -29,11 +29,16 @@ try:
         test_dicts_views,
         test_exceptions,
         test_functions,
+        test_functions_attributes,
         test_functions_descriptors,
+        test_functions_dict,
         test_functions_iter,
         test_functions_math,
         test_functions_methods,
+        test_functions_operator,
         test_functions_partial,
+        test_functions_sequences,
+        test_functions_size,
         test_functions_wrappers,
         test_global,
         test_guards,
@@ -92,11 +97,16 @@ except ImportError:
     import test_dicts_views
     import test_exceptions
     import test_functions
+    import test_functions_attributes
     import test_functions_descriptors
+    import test_functions_dict
     import test_functions_iter
     import test_functions_math
     import test_functions_methods
+    import test_functions_operator
     import test_functions_partial
+    import test_functions_sequences
+    import test_functions_size
     import test_functions_wrappers
     import test_global
     import test_guards
@@ -189,6 +199,11 @@ tests = [
     test_functions_iter.FunctionIterTests,
     test_functions_descriptors.FunctionDescriptorTests,
     test_functions_methods.FunctionMethodTests,
+    test_functions_dict.FunctionDictTests,
+    test_functions_sequences.FunctionSequenceTests,
+    test_functions_operator.FunctionOperatorTests,
+    test_functions_size.FunctionSizeTests,
+    test_functions_attributes.FunctionAttributeTests,
     test_global.TestGlobals,
     test_guards.GuardTests,
     test_hooks.HooksTests,
