@@ -479,6 +479,10 @@ class ConvolutionBinaryInplace(ExternKernelAlloc):
         self.device_type = get_device_type(inputs[0])
         reordered_inputs = [inputs[1], inputs[0]] + inputs[2:]
 
+        # See Note [mark_buffer_mutated ordering]
+        V.graph.mark_buffer_mutated(inputs[0].get_name())
+        V.graph.mark_buffer_mutated(inputs[1].get_name())
+
         super().__init__(
             kernel_layout,
             reordered_inputs,
