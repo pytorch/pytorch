@@ -5,6 +5,7 @@
 #include <metal_stdlib>
 
 using namespace metal;
+#include <ATen/native/mps/kernels/AttentionBackward.h>
 #include <ATen/native/mps/kernels/DecodeAttention.h>
 #include <ATen/native/mps/kernels/MppAttention.h>
 #include <ATen/native/mps/kernels/PrefillAttention.h>

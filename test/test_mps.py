@@ -13109,6 +13109,93 @@ class TestSDPA(TestCaseMPS):
                     self.assertLessEqual(eff, 25 * math_err + torch.finfo(dtype).eps * r.abs().max().item())
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    def test_efficient_attention_backward_fused(self, dtype):
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        def rand(*shape):
+            return torch.randn(*shape, device="mps", dtype=dtype)
+
+        def qkv(q_len=45, kv_len=70, d=64, heads=3, kv_heads=3, batch=(2,)):
+            return rand(*batch, heads, q_len, d), rand(*batch, kv_heads, kv_len, d), rand(*batch, kv_heads, kv_len, d)
+
+        bool_mask = torch.rand(2, 1, 45, 70, device="mps") > 0.3
+        bool_mask[:, :, 5] = False
+        q_t, k_t, v_t = (rand(2, n, 3, 64).transpose(1, 2) for n in (45, 70, 70))
+        cases = {f"d{d}": (qkv(d=d), {}) for d in (32, 64, 72, 80, 96, 128)}
+        cases |= {
+            "causal_q_shorter": (qkv(40, 100), {"is_causal": True}),
+            "causal_q_longer": (qkv(100, 40), {"is_causal": True}),
+            "causal_d128": (qkv(d=128), {"is_causal": True}),
+            "short_q": (qkv(q_len=5), {}),
+            "gqa": (qkv(heads=8, kv_heads=2), {"enable_gqa": True, "is_causal": True}),
+            "bool_mask": (qkv(), {"attn_mask": bool_mask}),
+            "dtype_mask": (qkv(), {"attn_mask": rand(45, 70)}),
+            "fp32_mask": (qkv(), {"attn_mask": torch.randn(3, 45, 70, device="mps")}),
+            "strided": ((q_t, k_t, v_t), {"scale": -0.5}),
+            "broadcast_batch": ((rand(1, 3, 45, 64), *qkv()[1:]), {}),
+            "5d": (qkv(batch=(2, 2)), {"is_causal": True}),
+        }
+        for name, ((q, k, v), kwargs) in cases.items():
+            with self.subTest(name):
+                inputs = [t.requires_grad_() for t in (q, k, v)]
+                ref_inputs = [t.detach().cpu().double().requires_grad_() for t in inputs]
+                ref_kwargs = dict(kwargs)
+                if "attn_mask" in kwargs:
+                    ref_kwargs["attn_mask"] = kwargs["attn_mask"].cpu()
+                    if ref_kwargs["attn_mask"].is_floating_point():
+                        ref_kwargs["attn_mask"] = ref_kwargs["attn_mask"].double()
+                y_ref = F.scaled_dot_product_attention(*ref_inputs, **ref_kwargs)
+                grad_out = torch.randn(y_ref.shape, device="mps", dtype=dtype)
+                ref = torch.autograd.grad(y_ref, ref_inputs, grad_out.cpu().double())
+                errors = {}
+                for backend in [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]:
+                    with sdpa_kernel([backend]):
+                        y = F.scaled_dot_product_attention(*inputs, **kwargs)
+                    grads = torch.autograd.grad(y, inputs, grad_out)
+                    errors[backend] = [((g.cpu().double() - r).norm() / r.norm()).item() for g, r in zip(grads, ref)]
+                for eff, math_err in zip(errors[SDPBackend.EFFICIENT_ATTENTION], errors[SDPBackend.MATH]):
+                    self.assertLessEqual(eff, 3 * math_err + torch.finfo(dtype).eps)
+
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    def test_efficient_attention_backward_fused_finfo_min_row(self, dtype):
+        # Up to 8 queries run the decode kernels, whose logsumexp for such a row overflows in the log2 domain
+        for q_len in (5, 45):
+            q, k, v = (torch.randn(1, 2, n, 64, device="mps", dtype=dtype, requires_grad=True) for n in (q_len, 20, 20))
+            mask = torch.zeros(q_len, 20, device="mps")
+            mask[1] = torch.finfo(torch.float32).min
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            for grad in torch.autograd.grad(y.sum(), (q, k, v)):
+                self.assertTrue(grad.isfinite().all())
+
+    def test_efficient_attention_backward_fused_memory(self):
+        # The fallback materializes the fp32 scores
+        heads, length = 4, 4096
+        q, k, v = (torch.randn(1, heads, length, 64, device="mps", dtype=torch.half, requires_grad=True) for _ in range(3))
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        torch.mps.synchronize()
+        torch.mps.empty_cache()
+        before = torch.mps.driver_allocated_memory()
+        torch.autograd.grad(y, (q, k, v), torch.ones_like(y))
+        torch.mps.synchronize()
+        self.assertLess(torch.mps.driver_allocated_memory() - before, heads * length * length * 4)
+
+    def test_efficient_attention_backward_direct_call(self):
+        def backward(q, k, v, mask=None, is_causal=False):
+            args = [t.float() for t in (q, k, v)]
+            out, lse, seed, offset = torch.ops.aten._scaled_dot_product_efficient_attention(*args, mask, True, 0.0, is_causal)
+            return torch.ops.aten._scaled_dot_product_efficient_attention_backward(
+                torch.ones_like(out), q, k, v, mask, out, lse, seed, offset, 0.0, [True, True, True, False], is_causal)[:3]
+
+        q, k, v = (torch.randn(1, 4, n, 64, device="mps") for n in (40, 50, 50))
+        k_half, v_half = k.half(), v.half()
+        for grad, ref in zip(backward(q, k_half, v_half), backward(q, k_half.float(), v_half.float())):
+            self.assertEqual(grad, ref, atol=1e-2, rtol=1e-2, exact_dtype=False)
+        mask = torch.rand(40, 50, device="mps") > 0.3
+        additive = torch.zeros(40, 50, device="mps").masked_fill(~mask, float("-inf"))
+        for grad, ref in zip(backward(q, k, v, mask), backward(q, k, v, additive)):
+            self.assertEqual(grad, ref, atol=1e-4, rtol=1e-4)
+
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     def test_efficient_attention_logsumexp(self, dtype):
         cases = self._efficient_attention_cases(dtype)
         long_kv = torch.randn(1, 4, 1100, 64, device="mps", dtype=dtype)
