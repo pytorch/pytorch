@@ -407,8 +407,8 @@ class TestAttentionFusionDeviceHooks(TestCase):
 
     def _match_for(self, device_type):
         device = SimpleNamespace(type=device_type)
-        tensor = SimpleNamespace(dtype=torch.float32, device=device)
-        node = SimpleNamespace(meta={"val": tensor})
+        val = SimpleNamespace(dtype=torch.float32, device=device, shape=(2, 4, 8, 16))
+        node = SimpleNamespace(meta={"val": val}, users={})
         return SimpleNamespace(
             kwargs={"query": node, "key": node, "value": node},
             nodes=[],
