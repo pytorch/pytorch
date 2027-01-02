@@ -268,7 +268,7 @@ def check_node_safe(node: Node) -> None:
         - Any call_module that dynamo deemed safe to allow AOTAutograd to trace
         - Non callable nodes, such as placeholder, output, get_attr
 
-    The test suite test_aot_autograd_cache.py::AOTAutogradCachePicklerTests tries its best to fully cover/specify this behavior.
+    The test suite test_aot_autograd_cache_pickler.py::AOTAutogradCachePicklerTests tries its best to fully cover/specify this behavior.
     """
     SAFE_TORCH_MODULES = ("torch.functional", "torch.nn.functional")
     SAFE_TORCH_FUNCTIONS = (
