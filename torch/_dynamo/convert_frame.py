@@ -625,6 +625,48 @@ def register_bytecode_hook(hook: BytecodeHook) -> RemovableHandle:
     return handle
 
 
+def run_tracer(tracer: InstructionTranslator, speculation_log: SpeculationLog) -> None:
+    from torch.fx.experimental.validator import bisect, translation_validation_enabled
+
+    try:
+        tracer.output.mark_bytecode_tracing_start()
+        # An fx annotation active when this frame starts (e.g. an annotated
+        # caller that graph-broke into this frame) applies to every node it
+        # traces. OutputGraph guards on it, so the graph is not reused under
+        # a different annotation.
+        preserve_ambient_annotation = (
+            torch.fx.traceback.preserve_node_meta()
+            if tracer.output.fx_annotation
+            else contextlib.nullcontext()
+        )
+        with (
+            tracing(tracer.output.tracing_context),
+            tracer.set_current_tx(),
+            preserve_ambient_annotation,
+        ):
+            tracer.run()
+    except exc.UnspecializeRestartAnalysis:
+        speculation_log.clear()  # type: ignore[has-type]
+        raise
+    except (
+        exc.SpeculationRestartAnalysis,
+        exc.TensorifyScalarRestartAnalysis,
+        exc.SkipFrame,
+    ):
+        raise
+    except Exception:
+        if translation_validation_enabled():
+            bisect(tracer.output.shape_env)
+        raise
+    finally:
+        # Normally a no-op: tracer.run() already stopped bytecode tracing. If
+        # something raised before that, this ends the bytecode_tracing span
+        # and restores the enclosing bytecode_tracing_timed timings.
+        tracer.output.compiler_trace_stack.close()
+        tracer.output.call_cleanup_hooks()
+        tracer.f_locals = {}
+
+
 # TODO - We want to run preserve_node_meta context manager here, but the CI
 # fails (its unclear if the failures were flaky)
 # @torch.fx.traceback.preserve_node_meta()
@@ -648,8 +690,6 @@ def trace_frame(
     distributed_state: DistributedState | None = None,
     package: CompilePackage | None = None,
 ) -> DynamoTracerOutput:
-    from torch.fx.experimental.validator import bisect, translation_validation_enabled
-
     accelerator = torch.accelerator.current_accelerator(check_available=True)
     if (
         accelerator is not None
@@ -685,47 +725,8 @@ def trace_frame(
         package=package,
     )
 
-    def run_tracer() -> None:
-        try:
-            tracer.output.mark_bytecode_tracing_start()
-            # An fx annotation active when this frame starts (e.g. an annotated
-            # caller that graph-broke into this frame) applies to every node it
-            # traces. OutputGraph guards on it, so the graph is not reused under
-            # a different annotation.
-            preserve_ambient_annotation = (
-                torch.fx.traceback.preserve_node_meta()
-                if tracer.output.fx_annotation
-                else contextlib.nullcontext()
-            )
-            with (
-                tracing(tracer.output.tracing_context),
-                tracer.set_current_tx(),
-                preserve_ambient_annotation,
-            ):
-                tracer.run()
-        except exc.UnspecializeRestartAnalysis:
-            speculation_log.clear()  # type: ignore[has-type]
-            raise
-        except (
-            exc.SpeculationRestartAnalysis,
-            exc.TensorifyScalarRestartAnalysis,
-            exc.SkipFrame,
-        ):
-            raise
-        except Exception:
-            if translation_validation_enabled():
-                bisect(tracer.output.shape_env)
-            raise
-        finally:
-            # Normally a no-op: tracer.run() already stopped bytecode tracing. If
-            # something raised before that, this ends the bytecode_tracing span
-            # and restores the enclosing bytecode_tracing_timed timings.
-            tracer.output.compiler_trace_stack.close()
-            tracer.output.call_cleanup_hooks()
-            tracer.f_locals = {}
-
     try:
-        run_tracer()
+        run_tracer(tracer, speculation_log)
         tracer_output = DynamoTracerOutput(tracer)
         output = tracer_output.output_graph
         if output is None:
@@ -1416,29 +1417,8 @@ def compile_frame(  # type: ignore[return]
                     last_attempt_start_time=last_attempt_start_time,
                 )
         except exc.RestartAnalysis as e:
-            if not isinstance(e, exc.TensorifyScalarRestartAnalysis):
-                TensorifyState.clear()
-            log.info(
-                "Restarting analysis due to %s",
-                LazyString(format_traceback_short, e.__traceback__),
-            )
-            # Clean up the failed tracer output's graph to break reference cycles
-            failed_tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
-            if failed_tracer_output:
-                failed_tracer_output._cleanup_output_graph()
-            # If restart reason is None just log the type of the exception
-            restart_reasons.add(e.restart_reason or str(type(e)))
             # We now have a new "last attempt", reset the clock
-            last_attempt_start_time = time.time()
-            if attempt > 100:
-                unimplemented(
-                    gb_type="Excessive RestartAnalysis() calls",
-                    context="",
-                    explanation="Dynamo attempted to trace the same frame 100+ times. "
-                    "Giving up on compiling as the compile time tradeoff is likely not "
-                    "worth the performance gain.",
-                    hints=[],
-                )
+            last_attempt_start_time = _prepare_restart(e, attempt, restart_reasons)
         except exc.SkipFrame as e:
             if not isinstance(e, exc.TensorifyScalarRestartAnalysis):
                 TensorifyState.clear()
@@ -1447,6 +1427,36 @@ def compile_frame(  # type: ignore[return]
             if failed_tracer_output:
                 failed_tracer_output._cleanup_output_graph()
             raise
+
+
+def _prepare_restart(
+    e: exc.RestartAnalysis, attempt: int, restart_reasons: set[str]
+) -> float:
+    """Clean up after a tracing attempt that raised RestartAnalysis and return
+    the start time of the next attempt."""
+    if not isinstance(e, exc.TensorifyScalarRestartAnalysis):
+        TensorifyState.clear()
+    log.info(
+        "Restarting analysis due to %s",
+        LazyString(format_traceback_short, e.__traceback__),
+    )
+    # Clean up the failed tracer output's graph to break reference cycles
+    failed_tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
+    if failed_tracer_output:
+        failed_tracer_output._cleanup_output_graph()
+    # If restart reason is None just log the type of the exception
+    restart_reasons.add(e.restart_reason or str(type(e)))
+    last_attempt_start_time = time.time()
+    if attempt > 100:
+        unimplemented(
+            gb_type="Excessive RestartAnalysis() calls",
+            context="",
+            explanation="Dynamo attempted to trace the same frame 100+ times. "
+            "Giving up on compiling as the compile time tradeoff is likely not "
+            "worth the performance gain.",
+            hints=[],
+        )
+    return last_attempt_start_time
 
 
 def _raise_recompile_limit_hit(
