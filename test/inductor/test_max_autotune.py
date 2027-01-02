@@ -4441,7 +4441,44 @@ class TestMaxAutotune(TestCase):
             | {"index_dtype"},
             make_key_args,
         )
-        self.assertEqual(len(generate_and_load_args), 22)
+        self.assertEqual(len(generate_and_load_args), 23)
+
+    @fresh_cache()
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            # Only the generated code is checked, so don't run the 2-CTA choice.
+            "test_configs.autotune_choice_desc_regex": "^(?!.*num_ctas)",
+        }
+    )
+    @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
+    def test_triton_template_generated_code_cache_num_ctas(self):
+        from torch._inductor.heuristics.registry import get_registered_heuristic_class
+
+        template = torch._inductor.kernel.mm.mm_template
+        base_class = get_registered_heuristic_class(template.uid, GPU_TYPE, "mm")
+
+        class NumCtasHeuristic(base_class):
+            def _get_template_configs_impl(self, kernel_inputs, op_name):
+                configs = super()._get_template_configs_impl(kernel_inputs, op_name)
+                template_config = next(iter(configs))
+                yield template_config
+                yield {**template_config, "num_ctas": 2}
+
+        a = torch.rand(10, 22, device=GPU_TYPE)
+        b = torch.rand(22, 30, device=GPU_TYPE)
+        with override_template_heuristics(
+            device_type=GPU_TYPE,
+            template_op_pairs=[(template.uid, "mm")],
+            override_heuristic_class=NumCtasHeuristic,
+        ):
+            out = torch.compile(torch.mm, dynamic=False)(a, b)
+        self.assertEqual(out, a @ b, atol=0.05, rtol=0.05)
+
+        entries = template._generated_code_cache._cache.values()
+        num_ctas = [re.findall(r"num_ctas=\d+", entry.code) for entry in entries]
+        self.assertEqual(num_ctas, [[], ["num_ctas=2"]])
 
     @fresh_cache()
     @config.patch(
@@ -4538,7 +4575,8 @@ class TestMaxAutotune(TestCase):
                         'input_aliasing':(0,1),
                         'num_stages':1,'num_warps':2,'prefix_args':0,'suffix_args':0,'call_sizes':[10,30],
                         'layout':"[[10,30],[30,1],torch.float32,device(type='cuda',index=0),0]",
-                        'num_consumer_groups':0,'num_buffers_warp_spec':0,'epilogue_fn_hash':'identity','tma_store':False,
+                        'num_consumer_groups':0,'num_buffers_warp_spec':0,'num_ctas':1,
+                        'epilogue_fn_hash':'identity','tma_store':False,
                         'tma_load_for_template_epilogue':False,'transpose_discontiguous_tensor_descriptors_override':None,
                         'kwargs':{'EVEN_K':False,'USE_FAST_ACCUM':False,'ACC_TYPE':'tl.float32',
                         'BLOCK_M':16,'BLOCK_N':32,'BLOCK_K':16,'GROUP_M':8,'ALLOW_TF32':False},
@@ -4582,7 +4620,7 @@ class TestMaxAutotune(TestCase):
                     'input_aliasing':(0,1),
                     'num_stages':1,'num_warps':2,'prefix_args':0,'suffix_args':0,'call_sizes':[s77,s94],
                     'layout':"[[s77,s94],[s94,1],torch.float32,device(type='cuda',index=0),0]",'num_consumer_groups':0,
-                    'num_buffers_warp_spec':0,'epilogue_fn_hash':'identity','tma_store':False,
+                    'num_buffers_warp_spec':0,'num_ctas':1,'epilogue_fn_hash':'identity','tma_store':False,
                     'tma_load_for_template_epilogue':False,'transpose_discontiguous_tensor_descriptors_override':None,
                     'kwargs':{'EVEN_K':False,'USE_FAST_ACCUM':False,'ACC_TYPE':'tl.float32','BLOCK_M':16,'BLOCK_N':32,
                     'BLOCK_K':16,'GROUP_M':8,'ALLOW_TF32':False},
