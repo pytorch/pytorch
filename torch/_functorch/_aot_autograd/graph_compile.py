@@ -647,6 +647,20 @@ def aot_stage2_inference(
         fw_module, None, aot_config, default_partition_fn=partition_fn
     )
 
+    # See Note [Side-Effectful Tokens in AOTAutograd]
+    # If aot_dispatch_base_graph deferred unlift_tokens because bw
+    # invoke_subgraph nodes were present (trace_autograd_ops=True), unlift them
+    # now that HOP partitioning has finalized the fw/bw subgraphs.
+    num_tokens = len(fw_metadata.tokens)
+    if num_tokens != 0 and config.unlift_effect_tokens:
+        unlift_tokens(
+            fw_module,
+            fw_metadata,
+            aot_config,
+            inner_meta=_get_inner_meta(maybe_subclass_meta, fw_metadata),
+        )
+        updated_flat_args = updated_flat_args[num_tokens:]
+
     # Apply AC rematerialization after HOP partitioning. This must happen
     # after partitioning so remat duplicates the partitioned fw subgraphs
     # (not the original unpartitioned ones).

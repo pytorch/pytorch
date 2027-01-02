@@ -84,8 +84,10 @@ from torch._inductor.utils import run_and_get_code
 from torch.testing import FileCheck
 
 _IS_SM8X = False
+_GLUON_SUPPORTED = False
 if TEST_CUDA:
     _IS_SM8X = torch.cuda.get_device_capability(0)[0] == 8
+    _GLUON_SUPPORTED = torch.cuda.get_device_capability(0) in [(10, 0), (10, 3)]
 
 # Protects against includes accidentally setting the default dtype
 if torch.get_default_dtype() is not torch.float32:
@@ -1338,10 +1340,8 @@ print("DONE", flush=True)
         if max_autotune and torch.device(device).type == "xpu":
             self.skipTest("XPU has no Triton grouped_mm template, only the ATEN kernel")
 
-        if template == "gluon":
-            major, minor = torch.cuda.get_device_capability()
-            if not (major == 10 and minor in [0, 3]):
-                self.skipTest("Supported only on CC 10.0 and 10.3")
+        if template == "gluon" and not _GLUON_SUPPORTED:
+            self.skipTest("Gluon grouped gemm needs SM 10.0 or 10.3")
 
         dtype_offset = torch.int32
 
@@ -1466,10 +1466,8 @@ print("DONE", flush=True)
     @parametrize("template", ["triton", "gluon"])
     @parametrize("epilogue", ["relu", "scale", "dtypes", "keep_gemm"])
     def test_grouped_gemm_compiled_epilogue(self, template, epilogue):
-        if template == "gluon":
-            major, minor = torch.cuda.get_device_capability()
-            if not (major == 10 and minor in [0, 3]):
-                self.skipTest("Supported only on CC 10.0 and 10.3")
+        if template == "gluon" and not _GLUON_SUPPORTED:
+            self.skipTest("Gluon grouped gemm needs SM 10.0 or 10.3")
         if not IS_BIG_GPU:
             self.skipTest("max-autotune requires a big GPU")
 
@@ -1515,13 +1513,10 @@ print("DONE", flush=True)
                 # 2-D A with 3-D B stores through the ragged-descriptor helper, one call per output.
                 self.assertEqual(len(re.findall(r"async_store_ragged\w*\(\s*\w+_desc,", code[0])), num_tma_stores)
 
-    @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
+    @unittest.skipIf(not _GLUON_SUPPORTED, "Gluon grouped gemm needs SM 10.0 or 10.3")
     @parametrize("b_k_major", [True, False])
     @parametrize("allow_tf32", [True, False])
     def test_grouped_gemm_gluon_fp32_falls_back_to_triton(self, b_k_major, allow_tf32):
-        major, minor = torch.cuda.get_device_capability()
-        if not (major == 10 and minor in [0, 3]):
-            self.skipTest("Supported only on CC 10.0 and 10.3")
         if not IS_BIG_GPU:
             self.skipTest("max-autotune requires a big GPU")
 
@@ -1546,11 +1541,8 @@ print("DONE", flush=True)
         template = "gluon" if b_k_major and allow_tf32 else "triton"
         FileCheck().check(f"{template}_tem_fused__grouped_mm").run(code[0])
 
-    @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
+    @unittest.skipIf(not _GLUON_SUPPORTED, "Gluon grouped gemm needs SM 10.0 or 10.3")
     def test_grouped_gemm_gluon_unaligned_n_offsets(self):
-        major, minor = torch.cuda.get_device_capability()
-        if not (major == 10 and minor in [0, 3]):
-            self.skipTest("Supported only on CC 10.0 and 10.3")
         if not IS_BIG_GPU:
             self.skipTest("max-autotune requires a big GPU")
 
@@ -1575,11 +1567,8 @@ print("DONE", flush=True)
         self.assertEqual(out, F.grouped_mm(A, B, offs=offs), atol=5e-2, rtol=2e-2)
         FileCheck().check("gluon_tem_fused__grouped_mm").run(code[0])
 
-    @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
+    @unittest.skipIf(not _GLUON_SUPPORTED, "Gluon grouped gemm needs SM 10.0 or 10.3")
     def test_grouped_gemm_gluon_fp8_epilogue_n_offsets(self):
-        major, minor = torch.cuda.get_device_capability()
-        if not (major == 10 and minor in [0, 3]):
-            self.skipTest("Supported only on CC 10.0 and 10.3")
         if not IS_BIG_GPU:
             self.skipTest("max-autotune requires a big GPU")
 
@@ -1610,13 +1599,10 @@ print("DONE", flush=True)
         # Only the bf16 output can be stored with TMA.
         self.assertEqual(len(re.findall(r"tma\.async_store\(\s*c\d+_desc,", code[0])), 1)
 
-    @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
+    @unittest.skipIf(not _GLUON_SUPPORTED, "Gluon grouped gemm needs SM 10.0 or 10.3")
     @parametrize("op", ["2d/3d", "3d/2d", "3d/3d"])
     @parametrize("two_cta", [False, True])
     def test_grouped_gemm_gluon_empty_k(self, op, two_cta):
-        major, minor = torch.cuda.get_device_capability()
-        if not (major == 10 and minor in [0, 3]):
-            self.skipTest("Supported only on CC 10.0 and 10.3")
         if not IS_BIG_GPU:
             self.skipTest("max-autotune requires a big GPU")
 
@@ -1651,11 +1637,8 @@ print("DONE", flush=True)
         x @ x
         self.assertEqual(f(A, B, offs=offs), torch.zeros(out_shape, **kw))
 
-    @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
+    @unittest.skipIf(not _GLUON_SUPPORTED, "Gluon grouped gemm needs SM 10.0 or 10.3")
     def test_grouped_gemm_gluon_two_cta_cpp_wrapper(self):
-        major, minor = torch.cuda.get_device_capability()
-        if not (major == 10 and minor in [0, 3]):
-            self.skipTest("Supported only on CC 10.0 and 10.3")
         if not IS_BIG_GPU:
             self.skipTest("max-autotune requires a big GPU")
 

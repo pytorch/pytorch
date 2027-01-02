@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 from dataclasses import asdict, dataclass
@@ -45,90 +46,43 @@ def get_epilogue_subtile(
     return epilogue_n, min(4, BLOCK_N // epilogue_n)
 
 
-def compute_stage_variants_gluon(
+def get_buffer_counts(
     BLOCK_M: int,
     BLOCK_N: int,
     BLOCK_K: int,
-    dtype,
-    tmem_max_columns: int = 512,
-    max_configs: int = 1,
-    uses_c_smem: bool = True,
-    use_two_cta: bool = False,
-):
+    dtype: torch.dtype,
+    use_tma_store: bool,
+    use_two_cta: bool,
+) -> tuple[int, int] | None:
     """
-    Compute valid (NUM_LOAD_BUFFERS, NUM_ACC_BUFFERS) pairs for the
-    given block dimensions, sampled evenly across the valid range so
-    the result isn't biased toward the largest NUM_LOAD_BUFFERS that
-    fits. Returns at most max_configs pairs.
+    Return the largest (NUM_LOAD_BUFFERS, NUM_ACC_BUFFERS) that fit, load
+    buffers first, or None if the block doesn't fit in shared memory.
 
-    uses_c_smem must match the kernel: the C staging buffer only
-    exists on the TMA store path, so budgeting for it otherwise
-    reserves memory the kernel never uses and caps NUM_LOAD_BUFFERS.
+    Pipeline depth dominates: one CTA per SM leaves no spare warps to hide
+    load latency.
     """
-    dtype_bytes = dtype.itemsize
-    smem_limit = 227 * 1024  # hardware limit
-
-    a_bytes_per_stage = BLOCK_M * BLOCK_K * dtype_bytes
-    b_bytes_per_stage = BLOCK_N * BLOCK_K * dtype_bytes
-    if use_two_cta:
-        b_bytes_per_stage //= 2
-    epilogue_n, epilogue_stages = get_epilogue_subtile(
-        BLOCK_M, BLOCK_N, uses_c_smem, use_two_cta
-    )
-    c_bytes = BLOCK_M * epilogue_n * epilogue_stages * dtype_bytes if uses_c_smem else 0
-    ab_bytes_per_stage = a_bytes_per_stage + b_bytes_per_stage
-
-    min_load_buffers = 1
-    min_acc_buffers = 1
+    tmem_columns = 512
     compiler_overhead = 256
+    barrier_bytes = 2 * 8  # each buffer has two barriers
 
-    min_smem = (
-        ab_bytes_per_stage * min_load_buffers
-        + c_bytes
-        + 8 * min_load_buffers * 2
-        + 8 * min_acc_buffers * 2
-        + compiler_overhead
-    )
+    a_bytes = BLOCK_M * BLOCK_K * dtype.itemsize
+    b_bytes = BLOCK_N * BLOCK_K * dtype.itemsize // (2 if use_two_cta else 1)
+    load_bytes = a_bytes + b_bytes + barrier_bytes
+    smem = 227 * 1024 - compiler_overhead
+    if use_tma_store:
+        epilogue_n, epilogue_stages = get_epilogue_subtile(
+            BLOCK_M, BLOCK_N, use_tma_store, use_two_cta
+        )
+        smem -= BLOCK_M * epilogue_n * epilogue_stages * dtype.itemsize
 
-    if min_smem > smem_limit:
-        return []
-
-    # Pipeline depth dominates: one CTA per SM leaves no spare warps to
-    # hide load latency. Bound it by shared memory, not a constant.
-    max_load_buffers = (smem_limit - c_bytes) // (ab_bytes_per_stage + 8 * 2)
-
-    all_valid = []
-    for num_load_buffers in range(max_load_buffers, 0, -1):
-        ab_smem = ab_bytes_per_stage * num_load_buffers
-        c_smem = c_bytes
-        load_barrier_smem = 8 * num_load_buffers * 2
-
-        base_smem = ab_smem + c_smem + load_barrier_smem + compiler_overhead
-
-        if base_smem > smem_limit:
-            continue
-
-        max_acc_by_tmem = tmem_max_columns // BLOCK_N
-        remaining_smem = smem_limit - base_smem
-        max_acc_by_smem = remaining_smem // (8 * 2)
-
-        max_acc_buffers = min(max_acc_by_tmem, max_acc_by_smem, 8)
-
-        for num_acc_buffers in range(max_acc_buffers, 0, -1):
-            acc_barrier_smem = 8 * num_acc_buffers * 2
-            total_smem = base_smem + acc_barrier_smem
-            tmem_cols = BLOCK_N * num_acc_buffers
-
-            if total_smem <= smem_limit and tmem_cols <= tmem_max_columns:
-                all_valid.append((num_load_buffers, num_acc_buffers))
-
-    if len(all_valid) <= max_configs:
-        return all_valid
-
-    stride = len(all_valid) / max_configs
-    return [all_valid[int(i * stride)] for i in range(max_configs)]
+    num_load_buffers = (smem - barrier_bytes) // load_bytes
+    if num_load_buffers < 1:
+        return None
+    smem -= num_load_buffers * load_bytes
+    return num_load_buffers, min(tmem_columns // BLOCK_N, smem // barrier_bytes, 8)
 
 
+@functools.cache
 def get_grouped_mm_configs(
     dtype_AB,
     k_is_varying: bool = False,
@@ -167,7 +121,6 @@ def get_grouped_mm_configs(
     GROUP_SIZE_N_vals = [1, 8]
     USE_TMA_STORE_vals = [False, True]
     USE_TWO_CTA_vals = [False, True]
-    buffer_configs_per_combo = 1
 
     configs = []
     for (
@@ -183,30 +136,25 @@ def get_grouped_mm_configs(
         USE_TMA_STORE_vals,
         USE_TWO_CTA_vals,
     ):
-        buffer_variants = compute_stage_variants_gluon(
-            BLOCK_M,
-            BLOCK_N,
-            BLOCK_K,
-            dtype=dtype_AB,
-            max_configs=buffer_configs_per_combo,
-            uses_c_smem=use_tma_store,
-            use_two_cta=use_two_cta,
+        buffer_counts = get_buffer_counts(
+            BLOCK_M, BLOCK_N, BLOCK_K, dtype_AB, use_tma_store, use_two_cta
         )
-
-        for num_load_buffers, num_acc_buffers in buffer_variants:
-            configs.append(
-                GluonGroupedMMConfig(
-                    BLOCK_M=BLOCK_M,
-                    BLOCK_N=BLOCK_N,
-                    BLOCK_K=BLOCK_K,
-                    NUM_LOAD_BUFFERS=num_load_buffers,
-                    NUM_ACC_BUFFERS=num_acc_buffers,
-                    NUM_STORE_WARPS=4 if use_tma_store else 8,
-                    GROUP_SIZE_N=group_size_n,
-                    USE_TMA_STORE=use_tma_store,
-                    USE_TWO_CTA=use_two_cta,
-                )
+        if buffer_counts is None:
+            continue
+        num_load_buffers, num_acc_buffers = buffer_counts
+        configs.append(
+            GluonGroupedMMConfig(
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                BLOCK_K=BLOCK_K,
+                NUM_LOAD_BUFFERS=num_load_buffers,
+                NUM_ACC_BUFFERS=num_acc_buffers,
+                NUM_STORE_WARPS=4 if use_tma_store else 8,
+                GROUP_SIZE_N=group_size_n,
+                USE_TMA_STORE=use_tma_store,
+                USE_TWO_CTA=use_two_cta,
             )
+        )
 
     return configs
 
