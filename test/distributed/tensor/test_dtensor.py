@@ -16,6 +16,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
+from torch.distributed._local_tensor import LocalTensorMode
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import (
     DeviceMesh,
@@ -42,7 +43,9 @@ from torch.distributed.tensor.parallel import (
 )
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing import make_tensor
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
@@ -58,6 +61,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     LocalDTensorContinuousTestBase,
     map_local_tensor_for_rank,
     NUM_DEVICES,
+    register_cpu_fallback,
     with_comms,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
@@ -1120,6 +1124,8 @@ class DTensorSubclassTest(DTensorContinuousTestBase):
 
 
 class DTensorMeshTest(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 8
@@ -1131,28 +1137,28 @@ class DTensorMeshTest(DTensorTestBase):
             self.assertEqual(tensor, exp_out_of_mesh)
 
     @with_comms
-    def test_dtensor_device_mesh_device_conversion(self):
+    def test_dtensor_device_mesh_device_conversion(self, device):
         # construct a gpu device mesh
-        mesh = self.build_device_mesh()
+        mesh = self.build_device_mesh(device)
 
         # construct from a cpu local tensor with gpu device mesh
         # should automatically convert the dist tensor to gpu
         placements = [Shard(0)]
         local_tensor = torch.randn(3, 3)
         dist_tensor = DTensor.from_local(local_tensor, mesh, placements)
-        self.assertEqual(dist_tensor.device.type, self.device_type)
-        self.assertEqual(dist_tensor.to_local().device.type, self.device_type)
+        self.assertEqual(dist_tensor.device.type, mesh.device_type)
+        self.assertEqual(dist_tensor.to_local().device.type, mesh.device_type)
 
     @with_comms
-    def test_dtensor_api_device_mesh_context_manager(self):
-        with self.build_device_mesh() as mesh:
+    def test_dtensor_api_device_mesh_context_manager(self, device):
+        with self.build_device_mesh(device) as mesh:
             placements = [Shard(0)]
             local_tensor = torch.randn(3, 3)
             sharded_tensor = DTensor.from_local(
                 local_tensor, device_mesh=mesh, placements=placements
             )
 
-        with self.build_device_mesh():
+        with self.build_device_mesh(device):
             placements = [Shard(0)]
             local_tensor = torch.randn(3, 3)
             sharded_tensor = DTensor.from_local(local_tensor, placements=placements)
@@ -1162,7 +1168,7 @@ class DTensorMeshTest(DTensorTestBase):
                 replica_tensor.size(), torch.Size([3 * self.world_size, 3])
             )
 
-        with self.build_device_mesh():
+        with self.build_device_mesh(device):
             placements = [Shard(0)]
             global_shape = torch.Size([3 * self.world_size, 3])
             global_tensor = torch.randn(global_shape)
@@ -1170,7 +1176,7 @@ class DTensorMeshTest(DTensorTestBase):
             self.assertEqual(sharded_tensor.to_local().shape, torch.Size([3, 3]))
 
             mesh_2d = DeviceMesh(
-                self.device_type, torch.arange(self.world_size).reshape(2, 4)
+                torch.device(device).type, torch.arange(self.world_size).reshape(2, 4)
             )
 
             with mesh_2d:
@@ -1183,10 +1189,10 @@ class DTensorMeshTest(DTensorTestBase):
             self.assertEqual(sharded_after_2d.to_local().shape, torch.Size([3, 3]))
 
     @with_comms
-    def test_dtensor_2d_mesh(self):
+    def test_dtensor_2d_mesh(self, device):
         mesh_tensor = torch.arange(self.world_size).reshape(2, 4)
         # construct a gpu device mesh
-        mesh = DeviceMesh(self.device_type, mesh_tensor)
+        mesh = DeviceMesh(torch.device(device).type, mesh_tensor)
 
         # construct a dist tensor on 2d device mesh and test if works
         placements = [Shard(0), Shard(1)]
@@ -1195,8 +1201,8 @@ class DTensorMeshTest(DTensorTestBase):
         self.assertEqual(
             dist_tensor.size(), torch.Size([3 * mesh.size(0), 3 * mesh.size(1)])
         )
-        self.assertEqual(dist_tensor.device.type, self.device_type)
-        self.assertEqual(dist_tensor.to_local().device.type, self.device_type)
+        self.assertEqual(dist_tensor.device.type, mesh.device_type)
+        self.assertEqual(dist_tensor.to_local().device.type, mesh.device_type)
 
         # if shard on the same tensor dimension
         # we should correctly construct the global tensor size
@@ -1206,30 +1212,30 @@ class DTensorMeshTest(DTensorTestBase):
         self.assertEqual(dist_tensor.size(), torch.Size([3 * self.world_size, 3]))
 
     @with_comms
-    def test_device_mesh_nd(self):
+    def test_device_mesh_nd(self, device):
         # construct a gpu device mesh
         mesh_tensor = torch.arange(self.world_size).reshape(2, 2, 2)
-        mesh = DeviceMesh(self.device_type, mesh_tensor)
+        mesh = DeviceMesh(torch.device(device).type, mesh_tensor)
         # construct a dist tensor on 3d device mesh and test if works
         placements = [Shard(0), Shard(1), Shard(2)]
         local_tensor = torch.randn(3, 3, 3)
         dist_tensor = DTensor.from_local(local_tensor, mesh, placements)
         self.assertEqual(dist_tensor.size(), torch.Size([6, 6, 6]))
-        self.assertEqual(dist_tensor.device.type, self.device_type)
-        self.assertEqual(dist_tensor.to_local().device.type, self.device_type)
+        self.assertEqual(dist_tensor.device.type, mesh.device_type)
+        self.assertEqual(dist_tensor.to_local().device.type, mesh.device_type)
 
         # construct a dist tensor on 3d device mesh with some shards on same dim
         placements = [Shard(0), Shard(0), Shard(2)]
         local_tensor = torch.randn(3, 3, 3)
         dist_tensor = DTensor.from_local(local_tensor, mesh, placements)
         self.assertEqual(dist_tensor.size(), torch.Size([12, 3, 6]))
-        self.assertEqual(dist_tensor.device.type, self.device_type)
-        self.assertEqual(dist_tensor.to_local().device.type, self.device_type)
+        self.assertEqual(dist_tensor.device.type, mesh.device_type)
+        self.assertEqual(dist_tensor.to_local().device.type, mesh.device_type)
 
     @with_comms
-    def test_dtensor_spec_local_shard_offset(self):
+    def test_dtensor_spec_local_shard_offset(self, device):
         device_mesh = DeviceMesh(
-            self.device_type, torch.arange(self.world_size).reshape(2, 4)
+            torch.device(device).type, torch.arange(self.world_size).reshape(2, 4)
         )
         tensor_shape = (3 * self.world_size, 3 * self.world_size)
         # sharding specs and its corresponding local shard offsets
@@ -1266,8 +1272,8 @@ class DTensorMeshTest(DTensorTestBase):
             self.assertEqual(expected_shard_offsets, offset)
 
     @with_comms
-    def test_from_local_sub_mesh(self):
-        mesh = DeviceMesh(self.device_type, [0, 2])
+    def test_from_local_sub_mesh(self, device):
+        mesh = DeviceMesh(torch.device(device).type, [0, 2])
         local_tensor = torch.ones(3, 4)
 
         dtensor = DTensor.from_local(local_tensor, mesh, [Shard(0)])
@@ -1293,13 +1299,13 @@ class DTensorMeshTest(DTensorTestBase):
         )
 
     @with_comms
-    def test_inplace_op_sub_mesh(self):
+    def test_inplace_op_sub_mesh(self, device):
         """Test that inplace ops work correctly on sub-meshes.
 
         This verifies that non-participating ranks (not in the sub-mesh) can
         handle redistribute cost calculation gracefully during sharding propagation.
         """
-        mesh = DeviceMesh(self.device_type, [0, 2])
+        mesh = DeviceMesh(torch.device(device).type, [0, 2])
         local_tensor = torch.ones(3, 4)
 
         dtensor = DTensor.from_local(local_tensor, mesh, [Shard(0)])
@@ -1326,8 +1332,8 @@ class DTensorMeshTest(DTensorTestBase):
         )
 
     @with_comms
-    def test_default_value_sub_mesh(self):
-        mesh = DeviceMesh(self.device_type, [0, 2])
+    def test_default_value_sub_mesh(self, device):
+        mesh = DeviceMesh(torch.device(device).type, [0, 2])
 
         # test scalar return value
         local_tensor1 = torch.ones(4, 3)
@@ -1364,23 +1370,23 @@ class DTensorMeshTest(DTensorTestBase):
         )
 
     @with_comms
-    def test_distribute_partial_sum_integer_sub_mesh(self):
+    def test_distribute_partial_sum_integer_sub_mesh(self, device):
         # Ranks outside the mesh hold an empty local tensor and must not need
         # a mesh coordinate to partition it.
-        mesh = DeviceMesh(self.device_type, [0, 2])
-        full = torch.tensor([3, 5], dtype=torch.int64, device=self.device_type)
+        mesh = DeviceMesh(torch.device(device).type, [0, 2])
+        full = torch.tensor([3, 5], dtype=torch.int64, device=mesh.device_type)
         dt = distribute_tensor(full, mesh, [Partial("sum")])
         self.assertEqual(dt.to_local().dtype, torch.int64)
         self.sub_mesh_assert_equal(
             mesh.mesh,
             full if self.rank == 0 else torch.zeros_like(full),
-            torch.tensor([], dtype=torch.int64, device=self.device_type),
+            torch.tensor([], dtype=torch.int64, device=mesh.device_type),
             dt.to_local(),
         )
 
     @with_comms
-    def test_redistribute_sub_mesh(self):
-        mesh = DeviceMesh(self.device_type, [0, 2])
+    def test_redistribute_sub_mesh(self, device):
+        mesh = DeviceMesh(torch.device(device).type, [0, 2])
 
         # test redistribute on a submesh
         local_tensor1 = torch.ones(4, 3)
@@ -1395,15 +1401,15 @@ class DTensorMeshTest(DTensorTestBase):
         )
 
     @with_comms
-    def test_implicit_replication(self):
-        mesh = self.build_device_mesh()
+    def test_implicit_replication(self, device):
+        mesh = self.build_device_mesh(device)
         local_tensor1 = torch.ones(4, 3)
         sharded_dtensor = DTensor.from_local(local_tensor1, mesh, [Shard(0)])
 
         with implicit_replication():
             # We put the scalar tensor as the left operand so we can test out
             # when a non-dtensor is a the arg in the args list.
-            out_dt = torch.ones(3, device=self.device_type) + sharded_dtensor
+            out_dt = torch.ones(3, device=mesh.device_type) + sharded_dtensor
             self.assertEqual(out_dt.placements, [Shard(0)])
             self.assertEqual(out_dt.shape, (4 * self.world_size, 3))
             local_shard = out_dt.to_local()
@@ -1411,8 +1417,8 @@ class DTensorMeshTest(DTensorTestBase):
             self.assertEqual(local_shard, torch.ones(4, 3) + torch.ones(3))
 
     @with_comms
-    def test_vmap_embedding(self):
-        mesh = self.build_device_mesh()
+    def test_vmap_embedding(self, device):
+        mesh = self.build_device_mesh(device)
         batch_size, seq_len = 2, 6
         output_dim = 32
 
@@ -1436,26 +1442,26 @@ class DTensorMeshTest(DTensorTestBase):
 
     @unittest.expectedFailure
     @with_comms
-    def test_inplace_on_local_tensor_view(self):
-        mesh = self.build_device_mesh()
+    def test_inplace_on_local_tensor_view(self, device):
+        mesh = self.build_device_mesh(device)
         seq = 8
         vocab = 16
-        leaf = torch.randn((seq, vocab), device=self.device_type, requires_grad=True)
+        leaf = torch.randn((seq, vocab), device=mesh.device_type, requires_grad=True)
         dtensor_leaf = DTensor.from_local(leaf, mesh, [Shard(1)])
         dtensor_vocab_parallel_logits = dtensor_leaf * 2  # make this non-leaf
         vocab_parallel_logits = dtensor_vocab_parallel_logits.to_local()
-        logits_max = torch.randn(seq, device=self.device_type)
+        logits_max = torch.randn(seq, device=mesh.device_type)
         vocab_parallel_logits -= logits_max.unsqueeze(dim=1)
 
     @with_comms
-    def test_auto_implicit_replication(self):
-        mesh = self.build_device_mesh()
+    def test_auto_implicit_replication(self, device):
+        mesh = self.build_device_mesh(device)
 
-        local_tensor = torch.ones(self.world_size, 3, device=self.device_type)
+        local_tensor = torch.ones(self.world_size, 3, device=mesh.device_type)
         sharded_dtensor = DTensor.from_local(local_tensor, mesh, [Shard(0)])
 
         # automatically turn tensor to DTensor replicate when ndim = 0 and numel = 1
-        ndim_0_tensor = torch.tensor(1, device=self.device_type)
+        ndim_0_tensor = torch.tensor(1, device=mesh.device_type)
 
         def add_scalar_tensor_with_dtensor():
             return ndim_0_tensor + sharded_dtensor
@@ -1468,15 +1474,15 @@ class DTensorMeshTest(DTensorTestBase):
         )
 
         # automatically turn tensor to DTensor replicate when ndim = 1 and numel = 1
-        numel_1_tensor = torch.tensor([1], device=self.device_type)
+        numel_1_tensor = torch.tensor([1], device=mesh.device_type)
         self.assertEqual(
             (numel_1_tensor + sharded_dtensor).to_local(), numel_1_tensor + local_tensor
         )
 
     @unittest.expectedFailure
     @with_comms
-    def test_dtensor_cond(self):
-        mesh = self.build_device_mesh()
+    def test_dtensor_cond(self, device):
+        mesh = self.build_device_mesh(device)
 
         def make_dtensor(*shape, dtype, device):
             return distribute_tensor(
@@ -1485,7 +1491,7 @@ class DTensorMeshTest(DTensorTestBase):
                 placements=None,
             )
 
-        x = make_dtensor(1, 1, dtype=torch.bfloat16, device=self.device_type)
+        x = make_dtensor(1, 1, dtype=torch.bfloat16, device=mesh.device_type)
 
         # Fails with AssertionError: P1972527564
         torch.cond(
@@ -1495,8 +1501,8 @@ class DTensorMeshTest(DTensorTestBase):
         )
 
     @with_comms
-    def test_metadata_consistency_check(self):
-        device_mesh = self.build_device_mesh()
+    def test_metadata_consistency_check(self, device):
+        device_mesh = self.build_device_mesh(device)
         placements = [Shard(0)]
 
         # Create a local tensor with specific metadata and check dtype change
@@ -1542,12 +1548,12 @@ class DTensorMeshTest(DTensorTestBase):
             self.fail("Unexpected ValueError raised with run_check=False")
 
     @with_comms
-    def test_as_strided_identity(self):
+    def test_as_strided_identity(self, device):
         # Test calling as_strided with the same size/stride/offset as input tensor
         # This should be a no-op but currently fails
-        device_mesh = self.build_device_mesh()
+        device_mesh = self.build_device_mesh(device)
         placements = [Shard(0)]
-        local_tensor = torch.randn(3, 4, device=self.device_type)
+        local_tensor = torch.randn(3, 4, device=device_mesh.device_type)
         dtensor = DTensor.from_local(local_tensor, device_mesh, placements)
 
         # Get the current size, stride, and storage_offset
@@ -1564,12 +1570,14 @@ class DTensorMeshTest(DTensorTestBase):
         self.assertEqual(result.to_local(), dtensor.to_local())
 
     @with_comms
-    def test_as_strided_permutation(self):
+    def test_as_strided_permutation(self, device):
         # AOTAutograd regenerates an output aliasing an input with as_strided,
         # so a compiled function returning a transposed view lands here.
-        device_mesh = self.build_device_mesh()
+        device_mesh = self.build_device_mesh(device)
         dtensor = distribute_tensor(
-            torch.randn(4, 6, 8, device=self.device_type), device_mesh, [Shard(0)]
+            torch.randn(4, 6, 8, device=device_mesh.device_type),
+            device_mesh,
+            [Shard(0)],
         )
 
         for dims in ((1, 0, 2), (2, 1, 0), (0, 2, 1)):
@@ -1581,10 +1589,10 @@ class DTensorMeshTest(DTensorTestBase):
             self.assertEqual(result.full_tensor(), expected.full_tensor())
 
     @with_comms
-    def test_as_strided_non_permutation_errors(self):
-        device_mesh = self.build_device_mesh()
+    def test_as_strided_non_permutation_errors(self, device):
+        device_mesh = self.build_device_mesh(device)
         dtensor = distribute_tensor(
-            torch.randn(4, 6, device=self.device_type), device_mesh, [Shard(0)]
+            torch.randn(4, 6, device=device_mesh.device_type), device_mesh, [Shard(0)]
         )
 
         # Not reachable by permuting the base dims.
@@ -1610,26 +1618,28 @@ DTensorMeshTestWithLocalTensor = create_local_tensor_test_class(
 
 
 class TestDTensorPlacementTypes(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         return 8
 
-    def _create_tensor(self, size):
+    def _create_tensor(self, size, device_type):
         # Keep everything deterministic.
         torch.manual_seed(0)
         tensor = torch.rand(size)
-        if self.device_type != "cpu":
-            return tensor.to(self.device_type)
+        if device_type != "cpu":
+            return tensor.to(device_type)
         else:
             return tensor
 
     @with_comms
-    def test_split_tensor_1D(self) -> None:
-        mesh = self.build_device_mesh()
+    def test_split_tensor_1D(self, device) -> None:
+        mesh = self.build_device_mesh(device)
         shard_placement = Shard(0)
 
         for size in range(8):
-            tensor = self._create_tensor(size)
+            tensor = self._create_tensor(size, mesh.device_type)
             splitted_tensor_list, pad_sizes = shard_placement._split_tensor(
                 tensor,
                 mesh.size(),
@@ -1678,12 +1688,17 @@ TestDTensorPlacementTypesWithLocalTensor = create_local_tensor_test_class(
 )
 
 
-class TestDTensorSpec(DTensorTestBase):
-    @property
-    def world_size(self):
-        return 8
+class TestDTensorSpecGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_dtensor_spec_print(self):
+        self._check_spec_print()
+
+    def test_dtensor_spec_print_with_local_tensor(self):
+        with LocalTensorMode(8):
+            self._check_spec_print()
+
+    def _check_spec_print(self):
         self.assertExpectedInline(
             DTensorSpec.format_shard_order_str((Shard(2), Shard(1), Shard(0)), None),
             """S(2)S(1)S(0)""",
@@ -1719,11 +1734,19 @@ class TestDTensorSpec(DTensorTestBase):
             """RRS(1)""",
         )
 
+
+class TestDTensorSpec(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @property
+    def world_size(self):
+        return 8
+
     @with_comms
-    def test_dtensor_spec_with_invalid_shard_order(self):
+    def test_dtensor_spec_with_invalid_shard_order(self, device):
         mesh_shape = (2, 2, self.world_size // 4)
-        mesh = init_device_mesh(self.device_type, mesh_shape)
-        tensor_local = torch.randn(8, 6, 5, device=self.device_type)
+        mesh = init_device_mesh(torch.device(device).type, mesh_shape)
+        tensor_local = torch.randn(8, 6, 5, device=mesh.device_type)
         tensor_global = DTensor.from_local(
             tensor_local, mesh, [Shard(1), Shard(1), Shard(0)]
         )
@@ -1769,10 +1792,10 @@ class TestDTensorSpec(DTensorTestBase):
             )
 
     @with_comms
-    def test_dtensor_spec_update(self):
+    def test_dtensor_spec_update(self, device):
         mesh_shape = (2, 2, self.world_size // 4)
-        mesh = init_device_mesh(self.device_type, mesh_shape)
-        tensor_local = torch.randn(8, 6, 5, device=self.device_type)
+        mesh = init_device_mesh(torch.device(device).type, mesh_shape)
+        tensor_local = torch.randn(8, 6, 5, device=mesh.device_type)
         tensor_global_1 = DTensor.from_local(
             tensor_local, mesh, [Shard(1), Shard(1), Shard(0)]
         )
@@ -1792,10 +1815,10 @@ class TestDTensorSpec(DTensorTestBase):
         self.assertNotEqual(tensor_global_1._spec, tensor_global_2._spec)
 
     @with_comms
-    def test_dtensor_spec_default_shard_order_generation(self):
+    def test_dtensor_spec_default_shard_order_generation(self, device):
         mesh_shape = (2, 2, self.world_size // 4)
-        mesh = init_device_mesh(self.device_type, mesh_shape)
-        tensor_local = torch.randn(8, 6, 5, device=self.device_type)
+        mesh = init_device_mesh(torch.device(device).type, mesh_shape)
+        tensor_local = torch.randn(8, 6, 5, device=mesh.device_type)
 
         tensor_global = DTensor.from_local(
             tensor_local, mesh, [Shard(1), Shard(1), Shard(0)]
@@ -1820,10 +1843,10 @@ class TestDTensorSpec(DTensorTestBase):
         self.assertEqual(tensor_global._spec.shard_order, ())
 
     @with_comms
-    def test_default_shard_order(self):
+    def test_default_shard_order(self, device):
         mesh_shape = (2, 2, self.world_size // 4)
-        mesh = init_device_mesh(self.device_type, mesh_shape)
-        tensor_local = torch.randn(8, 6, 5, device=self.device_type)
+        mesh = init_device_mesh(torch.device(device).type, mesh_shape)
+        tensor_local = torch.randn(8, 6, 5, device=mesh.device_type)
 
         tensor_global = DTensor.from_local(
             tensor_local, mesh, [Shard(1), Shard(2), Shard(1)]
@@ -1849,10 +1872,10 @@ class TestDTensorSpec(DTensorTestBase):
         )
 
     @with_comms
-    def test_num_shards_with_strided_shard(self):
+    def test_num_shards_with_strided_shard(self, device):
         """DTensorSpec.num_shards must count _StridedShard placements."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
-        full = torch.randn(4, self.world_size * 2, 6, device=self.device_type)
+        mesh = self.build_device_mesh(device)
+        full = torch.randn(4, self.world_size * 2, 6, device=mesh.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
         dt_flat = dt.flatten(0, 1)
 
@@ -1860,10 +1883,10 @@ class TestDTensorSpec(DTensorTestBase):
         self.assertEqual(dt_flat._spec.num_shards, self.world_size)
 
     @with_comms
-    def test_dim_map_with_strided_shard(self):
+    def test_dim_map_with_strided_shard(self, device):
         """DTensorSpec.dim_map must map _StridedShard dims to mesh dims."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
-        full = torch.randn(4, self.world_size * 2, 6, device=self.device_type)
+        mesh = self.build_device_mesh(device)
+        full = torch.randn(4, self.world_size * 2, 6, device=mesh.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
         dt_flat = dt.flatten(0, 1)
 
@@ -1872,10 +1895,10 @@ class TestDTensorSpec(DTensorTestBase):
         self.assertEqual(dt_flat._spec.dim_map[shard_dim], 0)
 
     @with_comms
-    def test_num_shards_map_with_strided_shard(self):
+    def test_num_shards_map_with_strided_shard(self, device):
         """DTensorSpec.num_shards_map must count _StridedShard placements per dim."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
-        full = torch.randn(4, self.world_size * 2, 6, device=self.device_type)
+        mesh = self.build_device_mesh(device)
+        full = torch.randn(4, self.world_size * 2, 6, device=mesh.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
         dt_flat = dt.flatten(0, 1)
 
@@ -1884,10 +1907,10 @@ class TestDTensorSpec(DTensorTestBase):
         self.assertEqual(dt_flat._spec.num_shards_map[shard_dim], self.world_size)
 
     @with_comms
-    def test_compute_local_tensor_info_with_strided_shard(self):
+    def test_compute_local_tensor_info_with_strided_shard(self, device):
         """compute_local_tensor_info must handle _StridedShard placements."""
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
-        full = torch.randn(4, self.world_size * 2, 6, device=self.device_type)
+        mesh = self.build_device_mesh(device)
+        full = torch.randn(4, self.world_size * 2, 6, device=mesh.device_type)
         dt = distribute_tensor(full, mesh, [Shard(1)])
         dt_flat = dt.flatten(0, 1)
 
@@ -1908,7 +1931,7 @@ class TestDTensorSpec(DTensorTestBase):
         self.assertEqual(len(local_stride), len(list(global_tensor.stride())))
 
         # _StridedShard on dim 1: shard dim changes, strides on dim 0 should shrink
-        full2 = torch.randn(3, 5, self.world_size * 2, device=self.device_type)
+        full2 = torch.randn(3, 5, self.world_size * 2, device=mesh.device_type)
         dt2 = distribute_tensor(full2, mesh, [Shard(2)])
         dt2_flat = dt2.flatten(1, 2)  # _StridedShard(dim=1)
 
@@ -1927,6 +1950,26 @@ class TestDTensorSpec(DTensorTestBase):
 TestDTensorSpecWithLocalTensor = create_local_tensor_test_class(
     TestDTensorSpec,
 )
+
+
+# Build the LocalTensor classes before instantiation removes the template methods.
+excluded = register_cpu_fallback(
+    globals(), 8, DTensorMeshTest, TestDTensorPlacementTypes, TestDTensorSpec
+)
+instantiate_device_type_tests(
+    DTensorMeshTest, globals(), except_for=excluded, allow_xpu=True
+)
+instantiate_device_type_tests(DTensorMeshTestWithLocalTensor, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestDTensorPlacementTypes, globals(), except_for=excluded, allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestDTensorPlacementTypesWithLocalTensor, globals(), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestDTensorSpec, globals(), except_for=excluded, allow_xpu=True
+)
+instantiate_device_type_tests(TestDTensorSpecWithLocalTensor, globals(), allow_xpu=True)
 
 
 class TestMixedPartialTypes(TestCase):

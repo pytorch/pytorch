@@ -51,6 +51,11 @@ from torch.distributed.tensor.parallel import (
     RowwiseParallel,
     SequenceParallel,
 )
+from torch.testing._internal.common_device_type import (
+    CPUTestBase,
+    filter_desired_device_types,
+    get_desired_device_type_test_bases,
+)
 from torch.testing._internal.common_distributed import (
     ACCELERATOR_DIST_BACKENDS,
     MultiProcContinuousTest,
@@ -61,6 +66,7 @@ from torch.testing._internal.common_distributed import (
     TEST_SKIPS,
 )
 from torch.testing._internal.common_utils import (
+    NOTEST_CPU,
     preserves_unittest_skip_marks,
     set_rng_seed,
     TEST_CUDA,
@@ -649,6 +655,24 @@ def _get_device_type(world_size: int) -> str:
     return DEVICE_TYPE
 
 
+def register_cpu_fallback(scope, world_size, *test_classes):
+    """Preserve the legacy Gloo run on accelerator-only jobs with too few devices."""
+    if DEVICE_TYPE == "cpu" or not 0 < DEVICE_COUNT < world_size:
+        return []
+    bases = get_desired_device_type_test_bases(allow_xpu=True)
+    if not filter_desired_device_types(bases, only_for=[DEVICE_TYPE]):
+        return []
+    if CPUTestBase not in bases and not NOTEST_CPU and dist.is_gloo_available():
+        for cls in test_classes:
+            name = cls.__name__ + "CPU"
+            cpu = type(name, (CPUTestBase, cls), {"__module__": cls.__module__})
+            for method, test in vars(cls).items():
+                if method.startswith("test_"):
+                    cpu.instantiate_test(method, test, generic_cls=cls)
+            scope[name] = cpu
+    return [DEVICE_TYPE]
+
+
 class DTensorTestMixin:
     """Shared test helpers for DTensorTestBase and DTensorContinuousTestBase."""
 
@@ -660,8 +684,9 @@ class DTensorTestMixin:
     def device_type(self) -> str:
         return _get_device_type(self.world_size)
 
-    def build_device_mesh(self) -> DeviceMesh:
-        return init_device_mesh(self.device_type, (self.world_size,))
+    def build_device_mesh(self, device=None) -> DeviceMesh:
+        device_type = self.device_type if device is None else torch.device(device).type
+        return init_device_mesh(device_type, (self.world_size,))
 
     def init_manual_seed_for_rank(self) -> None:
         torch.manual_seed(self.rank)
@@ -784,9 +809,9 @@ class LocalDTensorContinuousTestBase(DTensorContinuousTestBase):
     def rank(self, rank):
         pass
 
-    def build_device_mesh(self) -> DeviceMesh:
+    def build_device_mesh(self, device=None) -> DeviceMesh:
         with maybe_disable_local_tensor_mode():
-            return super().build_device_mesh()
+            return super().build_device_mesh(device)
 
     def init_manual_seed_for_rank(self) -> None:
         torch.manual_seed(0)
@@ -1210,9 +1235,9 @@ class LocalDTensorTestBase(DTensorTestBase):
 
         return types.MethodType(wrapper, self)
 
-    def build_device_mesh(self) -> DeviceMesh:
+    def build_device_mesh(self, device=None) -> DeviceMesh:
         with maybe_disable_local_tensor_mode():
-            return super().build_device_mesh()
+            return super().build_device_mesh(device)
 
     def init_pg(self, eager_init, backend: str | None = None) -> None:
         dist.init_process_group("fake", rank=0, world_size=self.world_size)
@@ -1234,7 +1259,7 @@ class LocalDTensorTestBase(DTensorTestBase):
 
 def make_wrapped(fn, ctxs):
     @functools.wraps(fn)
-    def wrapped(self):
+    def wrapped(self, *args, **kwargs):
         torch._dynamo.reset()
         stack = contextlib.ExitStack()
         for ctx in ctxs:
@@ -1243,7 +1268,7 @@ def make_wrapped(fn, ctxs):
             else:
                 stack.enter_context(ctx)
         try:
-            out = fn(self)
+            out = fn(self, *args, **kwargs)
         finally:
             stack.close()
         return out
