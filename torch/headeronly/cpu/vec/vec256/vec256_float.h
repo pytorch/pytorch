@@ -201,11 +201,115 @@ class Vectorized<float> {
   Vectorized<float> acos() const {
     return Vectorized<float>(Sleef_acosf8_u10(values));
   }
-  // Sleef acoshf/sinhf/coshf overflow for large float inputs where the scalar
-  // C library returns finite results, because Sleef uses float-range
-  // intermediates internally while the scalar C library uses double precision.
+  // Division-free Lookup8 float32 acoshf (<= 1 ULP w/ FMA, zero overflow up to
+  // FLT_MAX via x >= 8192.0f bypass, no Sleef dependency).
   Vectorized<float> acosh() const {
-    return map(std::acosh);
+    constexpr float kNear1K0 = -8.333330938e-02f;
+    constexpr float kNear1K1 = +1.874933414e-02f;
+    constexpr float kNear1K2 = -5.574177088e-03f;
+    constexpr float kNear1K3 = +1.871471798e-03f;
+    constexpr float kNear1K4 = -6.323617376e-04f;
+    constexpr float kNear1K5 = +1.758860576e-04f;
+    constexpr float kNear1K6 = -2.698452633e-05f;
+    constexpr float kLut8C3  = +3.333323002e-01f;
+    constexpr float kLut8C4  = -2.505171597e-01f;
+    constexpr float kLut8C5  = +2.007917911e-01f;
+    constexpr float kLn2Hi   = 0.693145751953125f;
+    constexpr float kLn2Lo   = 1.428606765330187045e-6f;
+
+    const __m256 x     = values;
+    const __m256 one   = _mm256_set1_ps(1.0f);
+    const __m256 two   = _mm256_set1_ps(2.0f);
+    const __m256 m_one = _mm256_set1_ps(-1.0f);
+
+    const __m256 is_near  = _mm256_cmp_ps(x, two, _CMP_LT_OQ);
+    const __m256 is_large = _mm256_cmp_ps(x, _mm256_set1_ps(8192.0f), _CMP_GE_OQ);
+
+    const __m256 t = _mm256_sub_ps(x, one);
+    const __m256 a = _mm256_add_ps(t, t);
+#if defined(__FMA__)
+    const __m256 r = _mm256_fmadd_ps(x, x, m_one);
+#else
+    const __m256 r = _mm256_add_ps(_mm256_mul_ps(x, x), m_one);
+#endif
+    const __m256 sqrt_arg = _mm256_blendv_ps(r, a, is_near);
+    const __m256 u  = _mm256_sqrt_ps(sqrt_arg);
+    const __m256 h0 = _mm256_mul_ps(_mm256_set1_ps(0.5f), _mm256_rsqrt_ps(a));
+
+    auto fmadd = [](__m256 p, __m256 q, __m256 s) {
+#if defined(__FMA__)
+      return _mm256_fmadd_ps(p, q, s);
+#else
+      return _mm256_add_ps(_mm256_mul_ps(p, q), s);
+#endif
+    };
+    auto fnmadd = [](__m256 p, __m256 q, __m256 s) {
+#if defined(__FMA__)
+      return _mm256_fnmadd_ps(p, q, s);
+#else
+      return _mm256_sub_ps(s, _mm256_mul_ps(p, q));
+#endif
+    };
+
+    const __m256 t2 = _mm256_mul_ps(t, t);
+    __m256 pe = fmadd(_mm256_set1_ps(kNear1K6), t2, _mm256_set1_ps(kNear1K4));
+    __m256 po = fmadd(_mm256_set1_ps(kNear1K5), t2, _mm256_set1_ps(kNear1K3));
+    pe        = fmadd(pe, t2, _mm256_set1_ps(kNear1K2));
+    po        = fmadd(po, t2, _mm256_set1_ps(kNear1K1));
+    pe        = fmadd(pe, t2, _mm256_set1_ps(kNear1K0));
+    const __m256 qn = fmadd(po, t, pe);
+
+    const __m256 ru = fnmadd(u, u, a);
+    const __m256 ut = _mm256_mul_ps(u, t);
+    const __m256 res_near = _mm256_add_ps(u, fmadd(ut, qn, _mm256_mul_ps(h0, ru)));
+
+    const __m256 arg_log = _mm256_blendv_ps(_mm256_add_ps(x, u), x, is_large);
+    const __m256i ai     = _mm256_castps_si256(arg_log);
+    const __m256i e_raw  = _mm256_sub_epi32(_mm256_srli_epi32(ai, 23), _mm256_set1_epi32(127));
+    const __m256i e_int  = _mm256_sub_epi32(e_raw, _mm256_castps_si256(is_large));
+    const __m256 ef      = _mm256_cvtepi32_ps(e_int);
+
+    const __m256i idx = _mm256_srli_epi32(ai, 20);
+    const __m256i mi  = _mm256_or_si256(
+        _mm256_and_si256(ai, _mm256_set1_epi32(0x007fffff)),
+        _mm256_set1_epi32(0x3f800000));
+    const __m256 m    = _mm256_castsi256_ps(mi);
+
+    const __m256 t_invc = _mm256_setr_ps(
+        9.411764741e-01f, 8.421052694e-01f, 7.619047761e-01f, 6.956521869e-01f,
+        6.399999857e-01f, 5.925925970e-01f, 5.517241359e-01f, 5.161290169e-01f);
+    const __m256 t_hi = _mm256_setr_ps(
+        +6.060791016e-02f, +1.718750000e-01f, +2.719116211e-01f, +3.629150391e-01f,
+        +4.462890625e-01f, +5.232543945e-01f, +5.947265625e-01f, +6.613769531e-01f);
+    const __m256 t_lo = _mm256_setr_ps(
+        +1.670793426e-05f, -2.475052315e-05f, +2.207576290e-05f, -9.563999811e-06f,
+        -1.937519755e-06f, -6.258217127e-06f, -1.945102849e-05f, +2.155892253e-05f);
+
+    const __m256 invc = _mm256_permutevar8x32_ps(t_invc, idx);
+    const __m256 l_hi = _mm256_permutevar8x32_ps(t_hi, idx);
+    const __m256 l_lo = _mm256_permutevar8x32_ps(t_lo, idx);
+
+    const __m256 z  = fmadd(m, invc, m_one);
+    const __m256 z2 = _mm256_mul_ps(z, z);
+    __m256 q = fmadd(_mm256_set1_ps(kLut8C5), z, _mm256_set1_ps(kLut8C4));
+    q        = fmadd(q, z, _mm256_set1_ps(kLut8C3));
+    q        = fmadd(q, z, _mm256_set1_ps(-0.5f));
+
+    const __m256 lo      = fmadd(z2, q, fmadd(ef, _mm256_set1_ps(kLn2Lo), l_lo));
+    const __m256 hi      = fmadd(ef, _mm256_set1_ps(kLn2Hi), l_hi);
+    const __m256 res_gen = _mm256_add_ps(hi, _mm256_add_ps(z, lo));
+
+    __m256 res = _mm256_blendv_ps(res_gen, res_near, is_near);
+
+    const __m256i xi    = _mm256_castps_si256(x);
+    const __m256 is_one = _mm256_castsi256_ps(_mm256_cmpeq_epi32(xi, _mm256_set1_epi32(0x3f800000)));
+    const __m256 is_inf = _mm256_castsi256_ps(_mm256_cmpeq_epi32(xi, _mm256_set1_epi32(0x7f800000)));
+    const __m256 is_bad = _mm256_cmp_ps(x, one, _CMP_NGE_UQ);
+
+    res = _mm256_andnot_ps(is_one, res);
+    res = _mm256_blendv_ps(res, x, is_inf);
+    res = _mm256_or_ps(res, is_bad);
+    return Vectorized<float>(res);
   }
   Vectorized<float> asin() const {
     return Vectorized<float>(Sleef_asinf8_u10(values));
