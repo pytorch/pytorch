@@ -17,7 +17,7 @@ class Role(enum.Enum):
 
 
 def format_millis(millis):
-    seconds, millis = divmod(millis, 1000)
+    seconds, millis = divmod(int(round(millis)), 1000)
     minutes, seconds = divmod(seconds, 60)
     return f"{minutes:>5}m {seconds:02}.{millis:03}s"
 
@@ -62,14 +62,23 @@ def main():
                 target_link_times[args["target"]] += duration_ms
             case Role.COMPILE:
                 target_compile_times[args["target"]] += duration_ms
-                source_compile_times.append(
-                    (os.path.relpath(args["source"], cmdargs.root), duration_ms)
+                source = (
+                    os.path.relpath(args["source"], cmdargs.root)
+                    if cmdargs.root
+                    else args["source"]
                 )
+                source_compile_times.append((source, duration_ms))
             case _ as role:
                 stage_times[role] += duration_ms
 
     print("\nStage durations")
-    for stage in [Role.CONFIGURE, Role.GENERATE, Role.CMAKEBUILD, Role.INSTALL]:
+    for stage in [
+        Role.CONFIGURE,
+        Role.GENERATE,
+        Role.CMAKEBUILD,
+        Role.CMAKEINSTALL,
+        Role.INSTALL,
+    ]:
         if stage in stage_times:
             print(f"{stage.name:>12}: {format_millis(stage_times[stage])}")
     log_top10(source_compile_times, "\nSource compile CPU time")
