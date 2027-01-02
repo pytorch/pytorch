@@ -5365,6 +5365,29 @@ class TestFxGraphCacheHashing(TestCase):
             pickler.dumps(details3),
         )
 
+    def test_hash_prefer_cublaslt_grouped_gemm_change(self):
+        """
+        The flag decides whether `_grouped_mm` with offs is CUDAGraph-safe on
+        sm110 bf16, so it must be part of the FX cache key to prevent invalid
+        cache reuse across processes (note: in-process toggles are not currently
+        guarded by Dynamo's GlobalStateGuard).
+        """
+        orig = torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
+        try:
+            torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = False
+            details_off = FxGraphHashDetails(None, [], {}, [])
+            details_off_again = FxGraphHashDetails(None, [], {}, [])
+
+            torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = True
+            details_on = FxGraphHashDetails(None, [], {}, [])
+        finally:
+            torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = orig
+
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        pickler = FxGraphCachePickler(gm)
+        self.assertEqual(pickler.dumps(details_off), pickler.dumps(details_off_again))
+        self.assertNotEqual(pickler.dumps(details_off), pickler.dumps(details_on))
+
     def test_hash_config_comms_changes(self):
         """
         Test that changes to config_comms settings affect hashes.

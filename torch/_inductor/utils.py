@@ -2815,6 +2815,85 @@ def _rocm_version_at_least(major: int, minor: int) -> bool:
     return _rocm_version_tuple() >= (major, minor)
 
 
+_MAX_CUBLASLT_GROUPED_BATCH_COUNT = 1024
+
+
+def grouped_mm_needs_offsets_on_host(
+    dtype: torch.dtype,
+    device: torch.device | None = None,
+    num_groups: int | SymInt | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> bool:
+    """Whether ATen's `_grouped_mm` must read `offs` on the host on CUDA.
+
+    Returns `False` on non-CUDA devices and on ROCm (ROCm is intentionally left
+    unchanged).
+
+    Keep in sync with `select_grouped_mm_kernel` in
+    `aten/src/ATen/native/cuda/GroupedBlas.cpp` and
+    `kMaxCublasGroupedBatchCount` in
+    `aten/src/ATen/native/cuda/CublasGroupedArgs.h`.
+
+    `select_grouped_mm_kernel` picks a fused kernel from arch, dtype,
+    `out_dtype`, compiled CUDA version, and (for cuBLASLt) group count.
+    Everything else lands in `_grouped_mm_fallback`, which does `offs.cpu()`
+    followed by one `mm` per group (`GroupedMMUtils.h`), and that
+    device-to-host copy cannot be captured by a CUDA graph. The 3D x 3D case is
+    exempt: it has no `offs` and falls through to a plain `bmm`.
+    """
+    if not torch.cuda.is_available():
+        return False
+    if torch.version.hip:
+        # ROCm is deliberately left unchanged (optimistically returning False):
+        # ROCm selects between CK-Tile and CK via a per-call cost model, so it
+        # can still crash under graph capture if a host-syncing fallback runs.
+        return False
+    if device is not None and torch.device(device).type != "cuda":
+        return False
+    if out_dtype is not None and out_dtype != dtype:
+        # Forward-looking: ATen currently rejects `out_dtype != mat_a.dtype` in
+        # `_resolve_grouped_mm_out_dtype` (`GroupedMMUtils.h`), so this case
+        # does not reach `select_grouped_mm_kernel` today. If the fp32 output
+        # TODO there lands, the fused kernels' `out_dtype` predicate would send
+        # mismatched pairs to the fallback, so stay conservative.
+        return True
+    major = torch.cuda.get_device_capability(device)[0]
+    # CUTLASS grouped GEMM: bf16 only, sm90/sm100 only. ATen's GroupMM.cu has
+    # TORCH_CHECK(group_count < 1024), which raises in eager too, so no cap
+    # needs modeling here.
+    if major in (9, 10) and dtype == torch.bfloat16:
+        return False
+    # cuBLASLt grouped GEMM: sm90-sm110, CUDA_VERSION >= 13030 (CUDA 13.3), and
+    # 1 <= num_groups <= 1024 (`kMaxCublasGroupedBatchCount` in
+    # `CublasGroupedArgs.h`). fp16 always uses it when in range; bf16
+    # (relevant on sm110, since sm90/sm100 matched CUTLASS above) requires
+    # `prefer_cublaslt_grouped_gemm`.
+    get_cuda_compiled_version = getattr(torch._C, "_cuda_getCompiledVersion", None)
+    if (
+        9 <= major <= 11
+        and get_cuda_compiled_version is not None
+        and get_cuda_compiled_version() >= 13030
+    ):
+        cublaslt_dtype = dtype == torch.float16 or (
+            dtype == torch.bfloat16
+            and torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
+        )
+        if cublaslt_dtype and num_groups is not None:
+            from torch.fx.experimental.symbolic_shapes import (
+                statically_known_true,
+                sym_and,
+            )
+
+            if statically_known_true(
+                sym_and(
+                    num_groups >= 1,
+                    num_groups <= _MAX_CUBLASLT_GROUPED_BATCH_COUNT,
+                )
+            ):
+                return False
+    return True
+
+
 def _gfx1250_device_prereqs(device: torch.device | None) -> bool:
     """Check the runtime and compiler prerequisites shared by TDM paths.
 
@@ -5726,6 +5805,72 @@ def fx_node_crosses_devices(fx_node: torch.fx.Node) -> bool:
     return len(devices) > 1
 
 
+@functools.cache
+def _grouped_mm_ops() -> tuple[torch._ops.OpOverload, ...]:
+    return (
+        torch.ops.aten._grouped_mm.default,
+        torch.ops.aten._grouped_mm.out,
+    )
+
+
+def _extern_grouped_mm_needs_offsets_on_host(node: ExternKernel) -> bool:
+    """Whether a lowered ATen `_grouped_mm` extern node will copy `offs` to host.
+
+    Checked post-lowering on extern/fallback kernels only, so Triton template
+    lowerings (e.g. `triton_grouped_mm_template`) remain cudagraphable. CuTeDSL
+    templates are not covered: they read device tensors on the host (#199909).
+    """
+    op_overload = node.op_overload
+    if (
+        not isinstance(op_overload, torch._ops.OpOverload)
+        or op_overload not in _grouped_mm_ops()
+    ):
+        return False
+
+    fx_node = getattr(node, "fx_node", None)
+    if not isinstance(fx_node, torch.fx.Node):
+        return False
+    target = fx_node.target
+    if not isinstance(target, torch._ops.OpOverload) or target not in _grouped_mm_ops():
+        return False
+
+    from torch.fx.operator_schemas import normalize_function
+
+    normalized = normalize_function(
+        target,
+        fx_node.args,
+        fx_node.kwargs,
+        normalize_to_only_use_kwargs=True,
+    )
+    if normalized is None:
+        return True
+    _, kwargs = normalized
+    offs = kwargs.get("offs")
+    if offs is None:
+        return False
+
+    def _value(arg: object) -> torch.Tensor | None:
+        if isinstance(arg, torch.fx.Node):
+            arg = arg.meta.get("val")
+        return arg if isinstance(arg, torch.Tensor) else None
+
+    input_val = _value(kwargs["input"])
+    offs_val = _value(offs)
+    if input_val is None or offs_val is None:
+        # No tensor metadata to dispatch on; assume the host-syncing fallback.
+        return True
+    # `offs` is validated 1-D by `_grouped_mm_validate_inputs`; a non-1-D value
+    # leaves `num_groups=None` (predicate returns True).
+    num_groups = offs_val.shape[0] if offs_val.ndim >= 1 else None
+    out_dtype = kwargs.get("out_dtype")
+    return grouped_mm_needs_offsets_on_host(
+        input_val.dtype,
+        device=input_val.device,
+        num_groups=num_groups,
+        out_dtype=out_dtype if isinstance(out_dtype, torch.dtype) else None,
+    )
+
+
 def is_cudagraph_unsafe_op(node: Operation) -> bool:
     """
     Returns True if the node is an op that is not cudagraphable.
@@ -5733,6 +5878,7 @@ def is_cudagraph_unsafe_op(node: Operation) -> bool:
     - Ops in FORBIDDEN_CUDAGRAPH_OPS (CPU sync, dynamic alloc, etc.)
     - Ops with the cudagraph_unsafe tag
     - index_put_ with boolean indices (triggers .nonzero() during capture)
+    - ATen _grouped_mm extern calls that copy offs to host
     - Control flow nodes (Switch, WhileLoop)
     - Ops with sparse tensor outputs
     """
@@ -5747,6 +5893,9 @@ def is_cudagraph_unsafe_op(node: Operation) -> bool:
 
     fx_node = getattr(node, "fx_node", None)
     if fx_node is not None and is_cudagraph_unsafe_fx_node(fx_node):
+        return True
+
+    if _extern_grouped_mm_needs_offsets_on_host(node):
         return True
 
     return False

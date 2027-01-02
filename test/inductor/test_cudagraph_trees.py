@@ -13,6 +13,7 @@ import warnings
 import weakref
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -392,6 +393,453 @@ class GraphTreeBackendTests(TestCase):
                         graph_interface,
                         allocator_interface,
                     )
+
+
+class TestGroupedMMCudagraphPredicate(TestCase):
+    """CPU-only tests for the `_grouped_mm` CUDA graph predicate.
+
+    `grouped_mm_needs_offsets_on_host` and
+    `_extern_grouped_mm_needs_offsets_on_host` only inspect hand-built FX nodes
+    and their tensor metadata, so their case table does not need a CUDA device
+    once the capability/version queries are mocked.
+    """
+
+    @contextlib.contextmanager
+    def _mock_cuda(self, capability=(9, 0), compiled_version=13030):
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch(
+                "torch.cuda.get_device_capability", return_value=capability
+            ) as mock_cap,
+            mock.patch.object(
+                torch._C,
+                "_cuda_getCompiledVersion",
+                return_value=compiled_version,
+                create=True,
+            ),
+        ):
+            yield mock_cap
+
+    @staticmethod
+    def _fake_cuda_tensor(shape, dtype):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            return torch.empty(shape, dtype=dtype, device="cuda")
+
+    def _grouped_mm_stub(
+        self, target, dtype, num_groups, *, out_dtype=None, with_out=False
+    ):
+        """An FX node calling `target`, with `meta["val"]` set on its operands."""
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("input")
+        inp.meta["val"] = self._fake_cuda_tensor((8, 16), dtype)
+        mat2 = graph.placeholder("mat2")
+        args = (inp, mat2)
+        if num_groups is not None:
+            offs = graph.placeholder("offs")
+            offs.meta["val"] = self._fake_cuda_tensor((num_groups,), torch.int32)
+            args += (offs,)
+        kwargs = {}
+        if out_dtype is not None:
+            kwargs["out_dtype"] = out_dtype
+        if with_out:
+            kwargs["out"] = graph.placeholder("out")
+        node = graph.call_function(target, args, kwargs)
+        return SimpleNamespace(op_overload=target, fx_node=node)
+
+    def test_grouped_mm_needs_offsets_on_host_table(self):
+        from torch._dynamo.source import ConstantSource
+        from torch._inductor.utils import grouped_mm_needs_offsets_on_host
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        target_dev = torch.device("cuda", 1)
+
+        # Without CUDA, or on ROCm, the predicate never claims a host sync.
+        with mock.patch("torch.cuda.is_available", return_value=False):
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float32, device=target_dev, num_groups=4
+                )
+            )
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch.object(torch.version, "hip", "6.3"),
+        ):
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float32, device=target_dev, num_groups=4
+                )
+            )
+
+        # Non-CUDA device never queries CUDA capability or triggers fallback.
+        with self._mock_cuda() as mock_cap:
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=torch.device("cpu"), num_groups=4
+                )
+            )
+            mock_cap.assert_not_called()
+
+        # Device argument is forwarded to get_device_capability.
+        with self._mock_cuda(capability=(9, 0), compiled_version=13030) as mock_cap:
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=1024
+                )
+            )
+            mock_cap.assert_called_with(target_dev)
+
+            # cuBLASLt [1, 1024] boundary for fp16 on sm90 + CUDA 13.3.
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=0
+                )
+            )
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=1
+                )
+            )
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=1025
+                )
+            )
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=None
+                )
+            )
+            # bf16 on sm90 selects CUTLASS regardless of num_groups; ATen's
+            # GroupMM.cu TORCH_CHECK(group_count < 1024) raises in eager too.
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.bfloat16, device=target_dev, num_groups=1025
+                )
+            )
+            # out_dtype mismatch: ATen currently rejects this in
+            # `_resolve_grouped_mm_out_dtype`, so the predicate is only
+            # expected to stay conservative (True) for a future fp32 output.
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.bfloat16,
+                    device=target_dev,
+                    num_groups=4,
+                    out_dtype=torch.float32,
+                )
+            )
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16,
+                    device=target_dev,
+                    num_groups=4,
+                    out_dtype=torch.float32,
+                )
+            )
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16,
+                    device=target_dev,
+                    num_groups=4,
+                    out_dtype=torch.float16,
+                )
+            )
+
+        # sm80 has no fused grouped GEMM path at all.
+        with self._mock_cuda(capability=(8, 0), compiled_version=13030):
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=4
+                )
+            )
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.bfloat16, device=target_dev, num_groups=4
+                )
+            )
+
+        # CUDA < 13.3 has no cuBLASLt grouped GEMM for fp16 on sm90.
+        with self._mock_cuda(capability=(9, 0), compiled_version=13000):
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=4
+                )
+            )
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.bfloat16, device=target_dev, num_groups=4
+                )
+            )
+
+        # sm110 bf16 has no CUTLASS: depends on prefer_cublaslt_grouped_gemm
+        # and [1, 1024] group count. The global flag is process-wide (not
+        # thread-local), so restore it in `finally`.
+        orig_prefer = torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm
+        try:
+            with self._mock_cuda(capability=(11, 0), compiled_version=13030):
+                torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = False
+                self.assertTrue(
+                    grouped_mm_needs_offsets_on_host(
+                        torch.bfloat16, device=target_dev, num_groups=4
+                    )
+                )
+                torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = True
+                self.assertFalse(
+                    grouped_mm_needs_offsets_on_host(
+                        torch.bfloat16, device=target_dev, num_groups=1024
+                    )
+                )
+                self.assertTrue(
+                    grouped_mm_needs_offsets_on_host(
+                        torch.bfloat16, device=target_dev, num_groups=1025
+                    )
+                )
+        finally:
+            torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = orig_prefer
+
+        # Symbolic num_groups on sm90 + CUDA 13.3 (fp16): statically_known_true
+        # is conservative unless the SymInt (backed or unbacked) is statically
+        # proven within [1, 1024].
+        with self._mock_cuda(capability=(9, 0), compiled_version=13030):
+            shape_env = ShapeEnv()
+            s_backed = shape_env.create_symintnode(
+                shape_env.create_symbol(4, source=ConstantSource("num_groups")),
+                hint=4,
+            )
+            # Backed SymInt with hint 4 but no upper bound <= 1024 stays
+            # conservatively unsafe without adding a shape guard.
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=s_backed
+                )
+            )
+            torch._check(s_backed >= 1)
+            torch._check(s_backed <= 1024)
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=s_backed
+                )
+            )
+
+            u_unbounded = shape_env.create_unbacked_symint()
+            self.assertTrue(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=u_unbounded
+                )
+            )
+            u_bounded = shape_env.create_unbacked_symint()
+            torch._check(u_bounded >= 1)
+            torch._check(u_bounded <= 1024)
+            self.assertFalse(
+                grouped_mm_needs_offsets_on_host(
+                    torch.float16, device=target_dev, num_groups=u_bounded
+                )
+            )
+
+    def test_extern_grouped_mm_metadata_cases(self):
+        from torch._inductor.utils import _extern_grouped_mm_needs_offsets_on_host
+
+        target = torch.ops.aten._grouped_mm.default
+        with self._mock_cuda(capability=(9, 0), compiled_version=13030):
+            # cuBLASLt [1, 1024] group count read from the `offs` node metadata.
+            for num_groups, expected in (
+                (4, False),
+                (1024, False),
+                (1025, True),
+                (0, True),
+            ):
+                stub = self._grouped_mm_stub(target, torch.float16, num_groups)
+                self.assertEqual(
+                    _extern_grouped_mm_needs_offsets_on_host(stub), expected
+                )
+            # bf16 on sm90 takes CUTLASS regardless of group count.
+            self.assertFalse(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    self._grouped_mm_stub(target, torch.bfloat16, 1025)
+                )
+            )
+            # out_dtype must be read off the FX node and forwarded.
+            self.assertTrue(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    self._grouped_mm_stub(
+                        target, torch.float16, 4, out_dtype=torch.float32
+                    )
+                )
+            )
+            self.assertTrue(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    self._grouped_mm_stub(
+                        target, torch.bfloat16, 4, out_dtype=torch.float32
+                    )
+                )
+            )
+            self.assertFalse(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    self._grouped_mm_stub(
+                        target, torch.float16, 4, out_dtype=torch.float16
+                    )
+                )
+            )
+
+        with self._mock_cuda(capability=(9, 0), compiled_version=13000):
+            # CUDA < 13.3 has no cuBLASLt grouped GEMM: fp16 falls back, bf16
+            # still selects CUTLASS.
+            self.assertTrue(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    self._grouped_mm_stub(target, torch.float16, 4)
+                )
+            )
+            self.assertFalse(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    self._grouped_mm_stub(target, torch.bfloat16, 4)
+                )
+            )
+
+    def test_extern_grouped_mm_without_offs(self):
+        from torch._inductor.utils import _extern_grouped_mm_needs_offsets_on_host
+
+        target = torch.ops.aten._grouped_mm.default
+        # 3D x 3D has no `offs` (ATen falls through to `bmm`), so the answer is
+        # False even where a ragged call would need the host-syncing path.
+        with self._mock_cuda(capability=(8, 0), compiled_version=13030):
+            self.assertTrue(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    self._grouped_mm_stub(target, torch.float32, 4)
+                )
+            )
+            self.assertFalse(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    self._grouped_mm_stub(target, torch.float32, None)
+                )
+            )
+
+    def test_extern_grouped_mm_out_overload(self):
+        from torch._inductor.utils import (
+            _extern_grouped_mm_needs_offsets_on_host,
+            _grouped_mm_ops,
+        )
+
+        self.assertIn(torch.ops.aten._grouped_mm.out, _grouped_mm_ops())
+        with self._mock_cuda(capability=(9, 0), compiled_version=13030):
+            for num_groups, expected in ((4, False), (1025, True)):
+                stub = self._grouped_mm_stub(
+                    torch.ops.aten._grouped_mm.out,
+                    torch.float16,
+                    num_groups,
+                    with_out=True,
+                )
+                self.assertEqual(
+                    _extern_grouped_mm_needs_offsets_on_host(stub), expected
+                )
+
+    def test_extern_grouped_mm_metadata_fallbacks(self):
+        from torch._inductor.utils import _extern_grouped_mm_needs_offsets_on_host
+
+        target = torch.ops.aten._grouped_mm.default
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("input")
+        inp.meta["val"] = self._fake_cuda_tensor((8, 16), torch.float16)
+        mat2 = graph.placeholder("mat2")
+        inp_no_meta = graph.placeholder("input")
+        offs_no_meta = graph.placeholder("offs")
+        offs_int4 = graph.placeholder("offs")
+        offs_int4.meta["val"] = self._fake_cuda_tensor((4,), torch.int32)
+        # A 0-D `offs` leaves num_groups=None, so the predicate stays safe.
+        offs_scalar = graph.placeholder("offs")
+        offs_scalar.meta["val"] = self._fake_cuda_tensor((), torch.int32)
+        const_offs_4 = self._fake_cuda_tensor((4,), torch.int32)
+        const_offs_1025 = self._fake_cuda_tensor((1025,), torch.int32)
+
+        def stub(*args):
+            node = graph.call_function(target, args)
+            return SimpleNamespace(op_overload=target, fx_node=node)
+
+        with self._mock_cuda(capability=(9, 0), compiled_version=13030):
+            # Missing metadata on either input or offs assumes the fallback.
+            self.assertTrue(
+                _extern_grouped_mm_needs_offsets_on_host(stub(inp, mat2, offs_no_meta))
+            )
+            self.assertTrue(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    stub(inp_no_meta, mat2, offs_int4)
+                )
+            )
+            # Constant tensor `offs` is classified by its shape.
+            self.assertFalse(
+                _extern_grouped_mm_needs_offsets_on_host(stub(inp, mat2, const_offs_4))
+            )
+            self.assertTrue(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    stub(inp, mat2, const_offs_1025)
+                )
+            )
+            self.assertTrue(
+                _extern_grouped_mm_needs_offsets_on_host(stub(inp, mat2, offs_scalar))
+            )
+
+    def test_extern_grouped_mm_non_fx_node(self):
+        from torch._inductor.utils import _extern_grouped_mm_needs_offsets_on_host
+
+        target = torch.ops.aten._grouped_mm.default
+        with self._mock_cuda(capability=(8, 0), compiled_version=13030):
+            self.assertTrue(
+                _extern_grouped_mm_needs_offsets_on_host(
+                    self._grouped_mm_stub(target, torch.float32, 1025)
+                )
+            )
+            for stub in (
+                SimpleNamespace(op_overload=target),
+                SimpleNamespace(op_overload=target, fx_node=None),
+                SimpleNamespace(op_overload=target, fx_node=object()),
+            ):
+                self.assertFalse(_extern_grouped_mm_needs_offsets_on_host(stub))
+
+    def test_extern_grouped_mm_other_ops(self):
+        from torch._inductor.utils import _extern_grouped_mm_needs_offsets_on_host
+
+        target = torch.ops.aten._grouped_mm.default
+        grouped = self._grouped_mm_stub(target, torch.float32, 1025)
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("input")
+        inp.meta["val"] = self._fake_cuda_tensor((8, 16), torch.float32)
+        mat2 = graph.placeholder("mat2")
+        # Invalid kwargs make normalize_function return None, so dropping the
+        # target check would flip this stub to True.
+        mm_node = graph.call_function(
+            torch.ops.aten.mm.default, (inp, mat2), {"not_a_mm_arg": 1}
+        )
+
+        with self._mock_cuda(capability=(8, 0), compiled_version=13030):
+            self.assertTrue(_extern_grouped_mm_needs_offsets_on_host(grouped))
+            for stub in (
+                SimpleNamespace(
+                    op_overload=torch.ops.aten.mm.default, fx_node=grouped.fx_node
+                ),
+                SimpleNamespace(
+                    op_overload=torch.ops.aten._grouped_mm, fx_node=grouped.fx_node
+                ),
+                SimpleNamespace(op_overload=target, fx_node=mm_node),
+            ):
+                self.assertFalse(_extern_grouped_mm_needs_offsets_on_host(stub))
+
+    def test_extern_grouped_mm_normalize_failure(self):
+        from torch._inductor.utils import _extern_grouped_mm_needs_offsets_on_host
+
+        target = torch.ops.aten._grouped_mm.default
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("input")
+        inp.meta["val"] = self._fake_cuda_tensor((8, 16), torch.float16)
+        mat2 = graph.placeholder("mat2")
+        with self._mock_cuda(capability=(9, 0), compiled_version=13030):
+            for kwargs in ({"self": inp}, {"not_a_grouped_mm_arg": 1}):
+                node = graph.call_function(target, (inp, mat2), kwargs)
+                self.assertTrue(
+                    _extern_grouped_mm_needs_offsets_on_host(
+                        SimpleNamespace(op_overload=target, fx_node=node)
+                    )
+                )
 
 
 if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
@@ -6529,6 +6977,211 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             FileCheck().check(
                 "Created 2 graph partitions: 1 cudagraphable, 1 non-cudagraphable"
             ).run(log_stream.getvalue())
+
+        @onlyCUDA
+        @torch._inductor.config.patch("graph_partition", True)
+        @skipIfRocm
+        @parametrize(
+            "dtype,num_groups",
+            [
+                (torch.bfloat16, 4),
+                (torch.float32, 4),
+                (torch.float16, 1024),
+                (torch.float16, 1025),
+            ],
+        )
+        def test_graph_partition_skips_grouped_mm_offsets_on_host(
+            self, device, dtype, num_groups
+        ):
+            # `_grouped_mm` with `offs` copies `offs` to the host in ATen's
+            # fallback (GroupedMMUtils.h), which a CUDA graph cannot record.
+            # The op has to land in a non-cudagraphable partition while the
+            # pointwise op next to it stays captured.
+            import torch.nn.functional as F
+            import torch.profiler
+            from torch._inductor.utils import (
+                grouped_mm_needs_offsets_on_host,
+                is_cudagraph_unsafe_fx_node,
+            )
+
+            weight = torch.randn(num_groups, 64, 32, device=device, dtype=dtype)
+            x = torch.randn(num_groups * 2, 64, device=device, dtype=dtype)
+            offs = torch.arange(
+                2, num_groups * 2 + 1, 2, device=device, dtype=torch.int32
+            )
+
+            def f(x, offs):
+                return F.grouped_mm(x, weight, offs=offs) * 2.0
+
+            # Ground truth from ATen, not from the predicate under test: the
+            # fallback is the only path that issues a device-to-host copy here.
+            def copies_offs_to_host():
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CUDA]
+                ) as prof:
+                    torch._grouped_mm(x, weight, offs=offs)
+                    torch.cuda.synchronize()
+                events = prof.key_averages()
+                self.assertTrue(
+                    any(
+                        event.device_type == torch.autograd.DeviceType.CUDA
+                        and event.count > 0
+                        for event in events
+                    ),
+                    "Expected CUDA profiler to record at least one device event",
+                )
+                return any("DtoH" in event.key for event in events)
+
+            needs_host_copy = copies_offs_to_host()
+
+            gm = make_fx(f)(x, offs)
+            grouped_node = next(
+                node
+                for node in gm.graph.nodes
+                if node.target is torch.ops.aten._grouped_mm.default
+            )
+            # Safety is checked post-selection (ATen extern only), not on the
+            # raw FX node, so Triton template lowerings remain cudagraphable;
+            # CuTeDSL templates (host reads of device tensors, #199909) are not
+            # covered by this check.
+            self.assertFalse(is_cudagraph_unsafe_fx_node(grouped_node))
+            self.assertEqual(
+                grouped_mm_needs_offsets_on_host(
+                    dtype, device=x.device, num_groups=num_groups
+                ),
+                needs_host_copy,
+            )
+
+            expected = f(x, offs)
+            compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
+            log_stream, ctx = logs_to_string("torch._inductor.scheduler", "cudagraphs")
+            with ctx():
+                for _ in range(3):
+                    actual = compiled_f(x, offs)
+                    self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
+
+            if needs_host_copy:
+                # This is the case that used to raise "Cannot copy between CPU
+                # and CUDA tensors during CUDA graph capture".
+                FileCheck().check(
+                    "Created 2 graph partitions: 1 cudagraphable, 1 non-cudagraphable"
+                ).run(log_stream.getvalue())
+            else:
+                FileCheck().check(
+                    "Created 1 graph partitions: 1 cudagraphable, 0 non-cudagraphable"
+                ).run(log_stream.getvalue())
+
+        @onlyCUDA
+        @torch._inductor.config.patch("graph_partition", False)
+        @skipIfRocm
+        @parametrize("fallback_by_default", [False, True])
+        def test_grouped_mm_whole_graph_cudagraph_disables_on_aten_fallback(
+            self, device, fallback_by_default
+        ):
+            import torch.nn.functional as F
+
+            # ATen fallback (fp32 always copies offs to host): whole-graph mode
+            # must disable CUDA graphs cleanly instead of crashing capture, both
+            # when selected via tuned_grouped_mm (ExternKernelAlloc) and when
+            # lowered via make_fallback / fallback_by_default (FallbackKernel).
+            num_groups = 4
+            weight_fp32 = torch.randn(
+                num_groups, 64, 32, device=device, dtype=torch.float32
+            )
+            x_fp32 = torch.randn(num_groups * 2, 64, device=device, dtype=torch.float32)
+            offs = torch.arange(
+                2, num_groups * 2 + 1, 2, device=device, dtype=torch.int32
+            )
+
+            def f_fp32(x, offs):
+                return F.grouped_mm(x, weight_fp32, offs=offs) * 2.0
+
+            expected_fp32 = f_fp32(x_fp32, offs)
+            counters.clear()
+            log_stream, ctx = logs_to_string(
+                "torch._inductor.cudagraph_utils", "cudagraphs"
+            )
+            with (
+                torch._inductor.config.patch(
+                    "fallback_by_default", fallback_by_default
+                ),
+                ctx(),
+            ):
+                # torch.compile is lazy; lowering (which reads
+                # fallback_by_default) happens on the first call below.
+                compiled_fp32 = torch.compile(
+                    f_fp32, mode="reduce-overhead", fullgraph=True
+                )
+                for _ in range(3):
+                    actual_fp32 = compiled_fp32(x_fp32, offs)
+                    self.assertEqual(actual_fp32, expected_fp32, atol=1e-2, rtol=1e-2)
+
+            FileCheck().check("aten._grouped_mm fallback copies offsets to host").run(
+                log_stream.getvalue()
+            )
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
+
+        @onlyCUDA
+        @torch._inductor.config.patch("graph_partition", False)
+        @skipIfRocm
+        def test_grouped_mm_whole_graph_cudagraph_triton_stays_capturable(self, device):
+            from unittest import mock
+
+            import torch.nn.functional as F
+            from torch._inductor.kernel.mm_grouped import has_grouped_mm_triton_support
+
+            if not has_grouped_mm_triton_support():
+                self.skipTest("Requires Triton grouped_mm support (sm90+)")
+
+            # Triton template selection: even when ATen would need a host copy
+            # (e.g. fp16 with CUDA < 13.3), choosing the Triton template keeps
+            # whole-graph CUDA graphs enabled.
+            num_groups = 4
+            weight_fp16 = torch.randn(
+                num_groups, 64, 64, device=device, dtype=torch.float16
+            )
+            x_fp16 = torch.randn(
+                num_groups * 32, 64, device=device, dtype=torch.float16
+            )
+            offs_fp16 = torch.arange(
+                32, num_groups * 32 + 1, 32, device=device, dtype=torch.int32
+            )
+
+            def f_fp16(x, offs):
+                return F.grouped_mm(x, weight_fp16, offs=offs) * 2.0
+
+            expected_fp16 = f_fp16(x_fp16, offs_fp16)
+            counters.clear()
+            with (
+                torch._inductor.config.patch({"max_autotune_gemm_backends": "TRITON"}),
+                mock.patch("torch._C._cuda_getCompiledVersion", return_value=12080),
+            ):
+                compiled_fp16 = torch.compile(
+                    f_fp16, mode="max-autotune", fullgraph=True
+                )
+                for _ in range(3):
+                    actual_fp16 = compiled_fp16(x_fp16, offs_fp16)
+                    self.assertEqual(actual_fp16, expected_fp16, atol=1e-1, rtol=1e-1)
+
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+            self.assertIsNotNone(self.get_manager())
+            self.assertEqual(self.get_manager().new_graph_id().id, 1)
+
+        @onlyCUDA
+        @skipIfRocm
+        def test_grouped_mm_needs_offsets_on_host_matches_device(self, device):
+            from torch._inductor.utils import grouped_mm_needs_offsets_on_host
+
+            # Pure-mock case table lives in TestGroupedMMCudagraphPredicate;
+            # this exercises the real device capability query with `device=`.
+            with_device = grouped_mm_needs_offsets_on_host(
+                torch.float32, device=device, num_groups=4
+            )
+            self.assertTrue(with_device)
+            self.assertEqual(
+                with_device,
+                grouped_mm_needs_offsets_on_host(torch.float32, num_groups=4),
+            )
 
         @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_log_message(self, device):
