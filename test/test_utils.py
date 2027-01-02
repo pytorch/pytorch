@@ -257,6 +257,44 @@ class TestCheckpoint(TestCase):
                     use_reentrant=use_reentrant,
                 )
 
+    def test_checkpoint_sequential_repeated_modules(self):
+        torch.manual_seed(0)
+        shared_relu = nn.ReLU()
+        shared_linear = nn.Linear(4, 4)
+        models = (
+            nn.Sequential(
+                nn.Linear(4, 4),
+                shared_relu,
+                nn.Linear(4, 4),
+                shared_relu,
+                nn.Linear(4, 4),
+            ),
+            nn.Sequential(
+                nn.Linear(4, 4),
+                shared_linear,
+                shared_linear,
+                nn.Linear(4, 4),
+            ),
+        )
+        input_data = torch.tensor(
+            [[-1.0, -2.0, 0.5, 1.5], [2.0, -3.0, 4.0, -5.0]]
+        )
+        for model in models:
+            for segments in (1, 2, 4):
+                for use_reentrant in (True, False):
+                    with self.subTest(
+                        layers=len(model),
+                        segments=segments,
+                        use_reentrant=use_reentrant,
+                    ):
+                        self._check_checkpoint_sequential(
+                            model,
+                            [model, list(model)],
+                            segments,
+                            input_data.clone().requires_grad_(True),
+                            use_reentrant=use_reentrant,
+                        )
+
     def test_checkpoint_sequential_deprecated_multiple_args(self):
         class Two(nn.Module):
             def forward(self, a, b):

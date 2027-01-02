@@ -790,7 +790,7 @@ def checkpoint_sequential(functions, segments, input, use_reentrant=None, **kwar
         return forward
 
     if isinstance(functions, torch.nn.Sequential):
-        functions = list(functions.children())
+        functions = list(functions)
 
     segment_size = len(functions) // segments
     # the last chunk has to be non-volatile
