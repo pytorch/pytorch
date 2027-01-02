@@ -67,17 +67,17 @@ class BytesReader:
         return len(self._data) == self._i
 
     def read_uint64(self) -> int:
-        result = int.from_bytes(
-            self._data[self._i : self._i + 8], byteorder="big", signed=False
-        )
-        self._i += 8
-        return result
+        return int.from_bytes(self._read(8), byteorder="big", signed=False)
 
     def read_str(self) -> str:
         return base64.b64decode(self.read_bytes()).decode("utf-8")
 
     def read_bytes(self) -> bytes:
-        size = self.read_uint64()
+        return self._read(self.read_uint64())
+
+    def _read(self, size: int) -> bytes:
+        if size > len(self._data) - self._i:
+            raise ValueError("Truncated serialized data")
         result = self._data[self._i : self._i + size]
         self._i += size
         return result
@@ -123,10 +123,10 @@ class AppendingByteSerializer(Generic[T]):
     @staticmethod
     def to_list(data: bytes, *, deserialize_fn: Callable[[BytesReader], T]) -> list[T]:
         reader = BytesReader(data)
-        if reader.read_uint64() != _ENCODING_VERSION:
+        version = reader.read_uint64()
+        if version != _ENCODING_VERSION:
             raise AssertionError(
-                f"Encoding version mismatch in AppendingByteSerializer.to_list, \
-                    got {reader.read_uint64()}"
+                f"Encoding version mismatch in AppendingByteSerializer.to_list, got {version}"
             )
 
         result: list[T] = []
