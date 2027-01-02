@@ -105,12 +105,11 @@ from .runtime_wrappers import (
     AOTDedupeWrapper,
     AOTDispatchAutograd,
     AOTDispatchAutogradCompileSpec,
-    AOTDispatchSubclassWrapper,
     AOTSyntheticBaseWrapper,
+    apply_fw_post_compile_wrappers,
     AutogradLazyBackwardCompileInfo,
     CompilerWrapper,
     DebugAssertWrapper,
-    EffectTokensWrapper,
     FakifiedOutWrapper,
     FunctionalizedRngRuntimeWrapper,
     make_runtime_safe,
@@ -2085,11 +2084,6 @@ def _aot_stage2b_compile_forward_or_inference(
             fw_module, adjusted_flat_args, aot_config, fw_metadata=fw_metadata
         )
 
-        # Initialize RNG wrapper based on mode
-        functionalized_rng_wrapper = FunctionalizedRngRuntimeWrapper(
-            return_new_outs=is_inference
-        )
-
         # Add RNG states for forward mode only
         if not is_inference and fw_metadata.num_graphsafe_rng_states > 0:
             index = fw_metadata.graphsafe_rng_state_index
@@ -2108,7 +2102,9 @@ def _aot_stage2b_compile_forward_or_inference(
             ]
             adjusted_flat_args.extend(rng_states)  # type: ignore[arg-type]
 
-        functionalized_rng_wrapper.pre_compile(
+        # pre_compile is stateless (post_compile runs on a fresh instance inside
+        # apply_fw_post_compile_wrappers).
+        FunctionalizedRngRuntimeWrapper().pre_compile(
             fw_module, adjusted_flat_args, aot_config, fw_metadata=fw_metadata
         )
 
@@ -2159,27 +2155,14 @@ def _aot_stage2b_compile_forward_or_inference(
             fakified_out_wrapper.set_fwd_output_strides(fwd_output_strides)  # type: ignore[arg-type]
 
         # Apply post-compile wrappers
-        compiled_fw_func = EffectTokensWrapper().post_compile(
+        compiled_fw_func = apply_fw_post_compile_wrappers(
             compiled_fw_func,
             aot_config,
-            runtime_metadata=fw_metadata,
-        )
-
-        compiled_fw_func = AOTDispatchSubclassWrapper(
-            fw_only=None,
-            trace_joint=False,
+            fw_metadata=fw_metadata,
             maybe_subclass_meta=maybe_subclass_meta,
+            is_inference=is_inference,
             num_fw_outs_saved_for_bw=num_fw_outs_saved_for_bw,
-        ).post_compile(
-            compiled_fw_func,
-            aot_config,
-            runtime_metadata=fw_metadata,
         )
-
-        compiled_fw_func = functionalized_rng_wrapper.post_compile(
-            compiled_fw_func, aot_config, runtime_metadata=fw_metadata
-        )
-
         compiled_fw_func = fakified_out_wrapper.post_compile(
             compiled_fw_func,
             aot_config,

@@ -17488,11 +17488,7 @@ class MockFXGraphCache:
 
 # The following tests fail in strict caching mode (i.e. they bypass or
 # cache miss instead of cache hitting).
-FAILING_CACHE_TESTS = (
-    # Not a bypass: effect tokens fail under the cache, even without aliased
-    # inputs.
-    "test_input_mutation_aliases_other_input_effect_tokens",
-)
+FAILING_CACHE_TESTS: tuple[str, ...] = ()
 
 
 class _AOTAutogradCacheMixin(_AOTAutogradDynamoMixin):

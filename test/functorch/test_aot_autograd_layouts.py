@@ -1296,6 +1296,164 @@ class TestAOTAutogradLayouts(TestCase):
             )
         self.assertEqual(seen_const_visible, [[0, 1]])
 
+    def test_apply_fw_post_compile_wrappers_live_and_cache_parity(self):
+        from unittest.mock import patch
+
+        from torch._functorch._aot_autograd import runtime_wrappers as rw
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            GenericAOTAutogradResult,
+        )
+        from torch._functorch._aot_autograd.runtime_wrappers import (
+            apply_fw_post_compile_wrappers,
+            FakifiedOutWrapper,
+        )
+        from torch._functorch._aot_autograd.schemas import AOTConfig
+
+        aot_config = AOTConfig(
+            fw_compiler=lambda gm, _: gm,
+            bw_compiler=lambda gm, _: gm,
+            partition_fn=lambda gm, _: (gm, gm),
+            decompositions={},
+            num_params_buffers=0,
+            aot_id=0,
+            keep_inference_input_mutations=False,
+        )
+
+        # Behavioral check: EffectTokensWrapper strips the leading token input/output
+        # when invoked through apply_fw_post_compile_wrappers.
+        token_meta = _make_meta(
+            num_inputs=1, num_mutated=0, num_outputs=1, num_tokens=1
+        )
+        seen_inner_args: list[list[object]] = []
+
+        def inner_fn(args):
+            seen_inner_args.append(list(args))
+            tok, x = args
+            return [tok, x * 3]
+
+        wrapped_fn = apply_fw_post_compile_wrappers(
+            inner_fn,
+            aot_config,
+            fw_metadata=token_meta,
+            maybe_subclass_meta=None,
+            is_inference=True,
+        )
+        inp = torch.tensor([1.0, 2.0])
+        out = wrapped_fn([inp])
+        self.assertEqual(len(seen_inner_args), 1)
+        self.assertEqual(len(seen_inner_args[0]), 2)
+        self.assertEqual(out, [inp * 3])
+
+        # Wrapper order parity: live _aot_stage2b_compile_forward_or_inference and
+        # cache-load GenericAOTAutogradResult._apply_runtime_wrappers apply the exact
+        # same inner wrapper stack (EffectTokens -> Subclass -> FunctionalizedRng)
+        # with return_new_outs=is_inference, plus FakifiedOutWrapper on live compiles.
+        from torch._functorch._aot_autograd.graph_compile import (
+            _aot_stage2b_compile_forward_or_inference,
+        )
+
+        g_live = fx.Graph()
+        p_tok = g_live.placeholder("token0")
+        p_x = g_live.placeholder("x")
+        g_live.output((p_tok, p_x))
+        gm_live = fx.GraphModule({}, g_live)
+
+        for is_inference in (True, False):
+            with self.subTest(is_inference=is_inference):
+                meta = _make_meta(
+                    num_inputs=1,
+                    num_mutated=0,
+                    num_outputs=1,
+                    num_tokens=1,
+                    is_rng_op_functionalized=True,
+                    saved_counts=None if is_inference else (1, 0, 0, 0),
+                )
+                order: list[tuple[str, object]] = []
+
+                def make_spy(name, *attrs):
+                    def _spy(self_w, fn, *args, **kwargs):
+                        vals = tuple(getattr(self_w, a) for a in attrs)
+                        order.append((name, vals if attrs else None))
+                        return fn
+
+                    return _spy
+
+                sub_meta = SubclassMeta()
+                sub_meta.fw_metadata = meta
+                sub_meta.grad_input_metas = []
+                saved_count = None if is_inference else 1
+
+                with (
+                    patch.object(
+                        rw.EffectTokensWrapper,
+                        "post_compile",
+                        make_spy("EffectTokens"),
+                    ),
+                    patch.object(
+                        rw.AOTDispatchSubclassWrapper,
+                        "post_compile",
+                        make_spy(
+                            "Subclass",
+                            "maybe_subclass_meta",
+                            "num_fw_outs_saved_for_bw",
+                        ),
+                    ),
+                    patch.object(
+                        rw.FunctionalizedRngRuntimeWrapper,
+                        "post_compile",
+                        make_spy("Rng", "return_new_outs"),
+                    ),
+                    patch.object(
+                        FakifiedOutWrapper,
+                        "post_compile",
+                        make_spy("Fakified"),
+                    ),
+                ):
+                    _aot_stage2b_compile_forward_or_inference(
+                        gm_live,
+                        [None, torch.empty(2)],
+                        sub_meta,
+                        meta,
+                        aot_config,
+                        lambda gm, _: (lambda args: args),
+                        is_inference=is_inference,
+                        num_fw_outs_saved_for_bw=saved_count,
+                    )
+                    live_order = list(order)
+                    order.clear()
+
+                    # Construct minimal cache entry with only fields read by _apply_runtime_wrappers.
+                    res = GenericAOTAutogradResult.__new__(GenericAOTAutogradResult)
+                    res.maybe_subclass_meta = sub_meta
+                    res.runtime_metadata = meta
+                    res.num_fw_outs_saved_for_bw = saved_count
+                    res.indices_of_inps_to_detach = []
+                    res.dispatch_wrappers = []
+                    res.serialized_bw_module = None
+                    res.compiled_bw = (
+                        None
+                        if is_inference
+                        else SimpleNamespace(
+                            num_symints_saved_for_bw_=0,
+                            backward_state_indices=[],
+                        )
+                    )
+                    res._apply_runtime_wrappers(
+                        lambda args: args,
+                        None if is_inference else (lambda args: args),
+                        not is_inference,
+                        aot_config,
+                    )
+                    cache_order = list(order)
+
+                expected_shared = [
+                    ("EffectTokens", None),
+                    ("Subclass", (sub_meta, saved_count)),
+                    ("Rng", (is_inference,)),
+                ]
+                self.assertEqual(live_order, [*expected_shared, ("Fakified", None)])
+                self.assertEqual(cache_order, expected_shared)
+
 
 if __name__ == "__main__":
     run_tests()
