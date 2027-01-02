@@ -2179,7 +2179,7 @@ _LEDGER_ARCH = LazyVal(lambda: bool(IS_SM89 or IS_SM90 or IS_SM100))
 
 
 @unittest.skipUnless(
-    HAS_CUDA_AND_TRITON and torch.version.hip is None and _LEDGER_ARCH,
+    HAS_TRITON and torch.version.hip is None and _LEDGER_ARCH,
     "requires CUDA and Triton on sm_89, sm_90 or sm_100 (the ledger's measured arches)",
 )
 class PointwiseStrictNumericsTest(TestCase):
