@@ -64,6 +64,15 @@ using scatter_reduce_two_fn = void (*)(
     const Tensor& index,
     const Tensor& src,
     const ReductionType& reduce);
+// Scatters in a fixed order. Returns false, without writing, if the device has
+// no kernel for these inputs. Callers guarantee what scatter_meta_impl checks
+// (same dtype for self and src, same number of dims) and a non-empty index.
+using try_scatter_deterministic_fn = bool (*)(
+    const Tensor& self,
+    int64_t dim,
+    const Tensor& index,
+    const Tensor& src,
+    bool accumulate);
 
 DECLARE_DISPATCH(index_put_with_sort_fn, index_put_with_sort_stub)
 DECLARE_DISPATCH(
@@ -76,6 +85,7 @@ DECLARE_DISPATCH(scatter_add_fn, scatter_add_stub)
 DECLARE_DISPATCH(scatter_reduce_fn, scatter_reduce_stub)
 DECLARE_DISPATCH(scatter_scalar_reduce_fn, scatter_scalar_reduce_stub)
 DECLARE_DISPATCH(scatter_reduce_two_fn, scatter_reduce_two_stub)
+DECLARE_DISPATCH(try_scatter_deterministic_fn, try_scatter_deterministic_stub)
 
 TORCH_API Tensor& index_out(
     Tensor& result,

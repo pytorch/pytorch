@@ -592,6 +592,8 @@ DEFINE_DISPATCH(scatter_add_stub);
 DEFINE_DISPATCH(scatter_reduce_stub);
 DEFINE_DISPATCH(scatter_scalar_reduce_stub);
 DEFINE_DISPATCH(scatter_reduce_two_stub);
+DEFINE_DISPATCH(try_scatter_deterministic_stub);
+REGISTER_NO_CPU_DISPATCH(try_scatter_deterministic_stub)
 
 DEFINE_DISPATCH(scatter_add_expanded_index_stub);
 DEFINE_DISPATCH(scatter_reduce_expanded_index_stub);
@@ -2293,6 +2295,24 @@ static void _scatter_via_index_put(
   mut_out.index_put_(indices, src_view, accumulate);
 }
 
+// Gives the same bits on every run, also when an index repeats.
+static void scatter_deterministic(
+    const Tensor& self,
+    int64_t dim,
+    const Tensor& index,
+    const Tensor& src,
+    const Tensor& mut_out,
+    bool accumulate) {
+  const auto device_type = mut_out.device().type();
+  const bool handled =
+      try_scatter_deterministic_stub.is_device_supported(device_type) &&
+      try_scatter_deterministic_stub(
+          device_type, mut_out, dim, index, src, accumulate);
+  if (!handled) {
+    _scatter_via_index_put(self, dim, index, src, mut_out, accumulate);
+  }
+}
+
 template <
     bool use_new_options = false,
     typename T,
@@ -2344,7 +2364,7 @@ static void scatter_impl(
     // both runtime and compile check are required
     if constexpr (std::is_same_v<T, Tensor>) {
       bool accumulate = reduce.has_value();
-      _scatter_via_index_put(self, dim, index, src, mut_out, accumulate);
+      scatter_deterministic(self, dim, index, src, mut_out, accumulate);
       return;
     }
   }
@@ -2435,7 +2455,7 @@ TORCH_IMPL_FUNC(scatter_add)
       (self.device().type() == DeviceType::CUDA ||
        self.device().type() == DeviceType::XPU) &&
       !at::isIntegralType(self.scalar_type(), /*includeBool=*/true)) {
-    _scatter_via_index_put(self, dim, index, src, mut_out, /*accumulate*/ true);
+    scatter_deterministic(self, dim, index, src, mut_out, /*accumulate*/ true);
   } else {
     if (can_use_expanded_index_path(
             mut_out, dim, index, src, /*is_scatter_like*/ true)) {
