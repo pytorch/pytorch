@@ -464,6 +464,25 @@ class TestExportAPIDynamo(common_utils.TestCase):
         onnx_testing.assert_onnx_program(onnx_program)
 
 
+class TestCircularPadTorchScript(common_utils.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_crop_before_wrapping(self):
+        import onnx
+        from onnx.reference import ReferenceEvaluator
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return torch.nn.functional.pad(x, (-1, 1), mode="circular")
+
+        x = torch.tensor([[[1.0, 2.0, 3.0, 4.0]]])
+        output = io.BytesIO()
+        torch.onnx.export(Model(), (x,), output, input_names=["x"], dynamo=False)
+        model = onnx.load_from_string(output.getvalue())
+        (actual,) = ReferenceEvaluator(model).run(None, {"x": x.numpy()})
+        self.assertEqual(torch.from_numpy(actual), Model()(x))
+
+
 class TestCustomTranslationTable(common_utils.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
