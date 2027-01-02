@@ -37,6 +37,7 @@ from ..custom_graph_pass import get_custom_graph_passes
 from ..pattern_matcher import (
     Arg,
     CallFunction,
+    fwd_only_no_lowp_barrier,
     Ignored,
     init_once_fakemode,
     KeywordArg,
@@ -1140,6 +1141,8 @@ def _partial_softmax_pattern(linear_func, reverse=False, to_dtype=False):
 def _preserve_scaled_softmax_nonfinite_semantics(scaled, stable, dim, keepdim):
     # This pattern also matches the raw scaled - amax(scaled) expression.  Only
     # use the stable form when it preserves that expression's nonfinite behavior.
+    # NOTE: the callers trace with fwd_only_no_lowp_barrier. That suits the stable form,
+    # but emulate_precision_casts then doesn't round the original form like eager does.
     original = scaled - torch.amax(scaled, dim=dim, keepdim=keepdim)
     finite_scaled = torch.all(torch.isfinite(scaled), dim=dim, keepdim=True)
     return torch.where(finite_scaled, stable, original)
@@ -1231,7 +1234,7 @@ def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         )
 
     # pyrefly: ignore [bad-argument-type]
-    match.replace_by_example(repl, [inp, other])
+    match.replace_by_example(repl, [inp, other], trace_fn=fwd_only_no_lowp_barrier)
 
 
 for reverse, to_dtype in itertools.product((False, True), repeat=2):
@@ -1270,7 +1273,7 @@ def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         )
 
     # pyrefly: ignore [bad-argument-type]
-    match.replace_by_example(repl, [inp, other])
+    match.replace_by_example(repl, [inp, other], trace_fn=fwd_only_no_lowp_barrier)
 
 
 for to_dtype in (False, True):

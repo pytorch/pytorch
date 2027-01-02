@@ -8,6 +8,8 @@ Passes may assume that FakeTensor metadata is consistent when they begin. If a r
 
 Other `node.meta` entries, in particular `eager_input_vals` (used by lowering to enforce stride requirements), must also be preserved when a pass replaces or rebuilds a node.
 
+`low_precision_pointwise_barrier` marks the bf16/fp16 ops that `emulate_precision_casts` rounds. Keep it on ops that eager also runs, and leave it off nodes that compute intermediates eager never stores. Ops traced for `replace_by_example` or `register_replacement` get it by default. If a replacement expands one op into several (e.g. `mm` into `mul` + `sum`, where eager rounds only the finished sum) or changes the math, pass `trace_fn=fwd_only_no_lowp_barrier` (from `torch._inductor.pattern_matcher`).
+
 ## Operator arguments
 Passes cannot assume that an operator's arguments have been normalized into `Node.args`, because manually constructed nodes may place schema arguments in `Node.kwargs`. When inspecting a known operator, use `get_arg_value(node, index, kwarg_name)` to handle either representation:
 
