@@ -7,8 +7,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -158,6 +161,104 @@ class TestQuackVendorScript(TestCase):
             "vendor.sh --check reported drift; edit the FlexGEMM patchset or "
             "PyTorch vendoring patches, not the vendored files",
         )
+
+
+def _load_vendored_jit_module(state_mod):
+    """Load torch/_vendor/quack/cache/jit.py directly from this checkout."""
+    jit_path = REPO_ROOT / "torch" / "_vendor" / "quack" / "cache" / "jit.py"
+    quack_stub = types.ModuleType("torch._vendor.quack")
+    quack_stub.cache = state_mod
+    stubs = {
+        "torch._vendor.quack": quack_stub,
+        "torch._vendor.quack.cache": state_mod,
+    }
+    if importlib.util.find_spec("fcntl") is None:
+        fcntl_stub = types.ModuleType("fcntl")
+        fcntl_stub.LOCK_EX = 0
+        fcntl_stub.LOCK_SH = 0
+        fcntl_stub.LOCK_NB = 0
+        fcntl_stub.flock = lambda *args, **kwargs: None
+        stubs["fcntl"] = fcntl_stub
+    if importlib.util.find_spec("cutlass") is None:
+        cutlass_stub = types.ModuleType("cutlass")
+        cutlass_stub.__version__ = "0.0.0"
+        cute_stub = types.ModuleType("cutlass.cute")
+        cutlass_stub.cute = cute_stub
+        stubs["cutlass"] = cutlass_stub
+        stubs["cutlass.cute"] = cute_stub
+    if importlib.util.find_spec("tvm_ffi") is None:
+        tvm_ffi_stub = types.ModuleType("tvm_ffi")
+        tvm_ffi_stub.__version__ = "0.0.0"
+        stubs["tvm_ffi"] = tvm_ffi_stub
+
+    spec = importlib.util.spec_from_file_location("_test_vendored_quack_jit", jit_path)
+    mod = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, stubs):
+        spec.loader.exec_module(mod)
+    return mod
+
+
+class TestQuackCachePathFallback(TestCase):
+    def _load_jit(self, cache_root=None):
+        state_mod = types.ModuleType("torch._vendor.quack.cache")
+        state_mod.get_cache_dir = lambda: cache_root
+        return _load_vendored_jit_module(state_mod)
+
+    def test_get_cache_path_preserves_username_and_override(self):
+        jit = self._load_jit()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with (
+                mock.patch.object(jit.tempfile, "gettempdir", return_value=tmp),
+                mock.patch.object(jit, "getuser", return_value="alice"),
+            ):
+                path = jit.get_cache_path()
+            self.assertEqual(path, tmp_path / "alice" / "torch_vendor_quack_cache")
+            self.assertTrue(path.is_dir())
+
+            override = tmp_path / "explicit_cache"
+            jit_override = self._load_jit(cache_root=str(override))
+            with mock.patch.object(
+                jit_override, "getuser", side_effect=KeyError("should not be called")
+            ):
+                self.assertEqual(jit_override.get_cache_path(), override)
+            self.assertTrue(override.is_dir())
+
+    def test_get_cache_path_falls_back_to_uid_on_missing_passwd(self):
+        for exc in (KeyError("getpwuid(): uid not found: 12345"), OSError("no pwd")):
+            with self.subTest(exc=type(exc).__name__):
+                jit = self._load_jit()
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    with (
+                        mock.patch.object(
+                            jit.tempfile, "gettempdir", return_value=tmp
+                        ),
+                        mock.patch.object(jit, "getuser", side_effect=exc),
+                        mock.patch.object(
+                            jit.os, "getuid", return_value=12345, create=True
+                        ),
+                    ):
+                        path = jit.get_cache_path()
+                    self.assertEqual(
+                        path, tmp_path / "uid_12345" / "torch_vendor_quack_cache"
+                    )
+                    self.assertTrue(path.is_dir())
+
+    def test_get_cache_path_falls_back_without_getuid(self):
+        jit = self._load_jit()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with (
+                mock.patch.object(jit.tempfile, "gettempdir", return_value=tmp),
+                mock.patch.object(jit, "getuser", side_effect=OSError("no user")),
+                mock.patch.object(jit.os, "getuid", None, create=True),
+            ):
+                path = jit.get_cache_path()
+            self.assertEqual(
+                path, tmp_path / "unknown_user" / "torch_vendor_quack_cache"
+            )
+            self.assertTrue(path.is_dir())
 
 
 if __name__ == "__main__":
