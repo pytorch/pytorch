@@ -1812,12 +1812,16 @@ class TestDistributionsDevice(DistributionsTestCase):
         bin0 = Binomial(total_count, 0)
         self.assertEqual(bin0.sample(), 0)
         self.assertEqual(bin0.log_prob(torch.tensor([0.0]))[0], 0, atol=1e-3, rtol=0)
+        self.assertEqual(bin0.log_prob(torch.tensor([1.0]))[0], -inf)
+        self.assertEqual(bin0.entropy(), 0)
         self.assertEqual(float(bin0.log_prob(torch.tensor([1.0])).exp()), 0)
         bin1 = Binomial(total_count, 1)
         self.assertEqual(bin1.sample(), total_count)
         self.assertEqual(
             bin1.log_prob(torch.tensor([float(total_count)]))[0], 0, atol=1e-3, rtol=0
         )
+        self.assertEqual(bin1.log_prob(torch.tensor([float(total_count - 1)]))[0], -inf)
+        self.assertEqual(bin1.entropy(), 0)
         self.assertEqual(
             float(bin1.log_prob(torch.tensor([float(total_count - 1)])).exp()), 0
         )
