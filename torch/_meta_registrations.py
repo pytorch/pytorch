@@ -7855,7 +7855,8 @@ def meta_quantize_tensor_dual(
     )
 
 
-@register_meta([aten._scaled_mm_v2.default])
+@register_meta([aten._scaled_mm_v2.default, aten._scaled_mm_v2.out])
+@out_wrapper(exact_dtype=True)
 def meta_scaled_mm_v2(
     self: torch.Tensor,
     mat2: torch.Tensor,

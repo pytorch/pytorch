@@ -397,6 +397,7 @@ void validate_scaled_mm_v2_inputs(
   // runs this on meta tensors, so fall back to the build's backend there.
   const bool is_xpu =
       mat_a.is_xpu() || (mat_a.is_meta() && at::globalContext().hasXPU());
+  const bool is_cpu = mat_a.is_cpu();
   const bool unswizzled = is_xpu || mat_a.is_mps();
 
   auto sym_ceil_div = [](const c10::SymInt& a, int64_t b) {
@@ -415,14 +416,18 @@ void validate_scaled_mm_v2_inputs(
   };
 
   // NVFP4 (BlockWise1x16) blockwise scale element count for a given outer
-  // dim, shared by the single- and two-level NVFP4 recipes. XPU and MPS use the
-  // unpadded shape. ROCm's count, rows * round_up(K/16, 8), is used only for
-  // SWIZZLE_128; any other swizzle is rejected before the size checks. The
-  // remaining case is the padded SWIZZLE_32_4_4 shape. The arch gate stays
-  // in the kernel, which can query the device.
-  const bool rocm_nvfp4 = !unswizzled && at::globalContext().hasROCM();
-  auto nvfp4_scale_elems = [&](const c10::SymInt& dim) {
-    if (unswizzled) {
+  // dim, shared by the single- and two-level NVFP4 recipes. XPU, MPS, and
+  // unswizzled CPU use the unpadded shape. ROCm's count, rows * round_up(K/16, 8),
+  // is used only for SWIZZLE_128; any other swizzle is rejected before the size
+  // checks. The remaining case is the padded SWIZZLE_32_4_4 shape. The arch gate
+  // stays in the kernel, which can query the device.
+  const bool rocm_nvfp4 =
+      !unswizzled && !is_cpu && at::globalContext().hasROCM();
+  auto nvfp4_scale_elems = [&](const c10::SymInt& dim,
+                               ArrayRef<SwizzleType> swizzle) {
+    const bool cpu_unswizzled =
+        is_cpu && (swizzle.empty() || swizzle[0] != SwizzleType::SWIZZLE_32_4_4);
+    if (unswizzled || cpu_unswizzled) {
       return dim * sym_ceil_div(K_unpacked, 16);
     }
     if (rocm_nvfp4) {
@@ -454,9 +459,10 @@ void validate_scaled_mm_v2_inputs(
   // reported as a scale-size error for whichever side disagrees with
   // swizzle_a. The arch/version gate stays in the kernel's `check_mx_swizzle`,
   // which can query the device. `hasROCM()` is a property of the process, so
-  // exclude XPU and MPS tensors explicitly: they take the unswizzled path
-  // below, which accepts an empty swizzle list.
-  const bool is_rocm_mx = is_mx_1x32 && !unswizzled && at::globalContext().hasROCM();
+  // exclude CPU, XPU, and MPS tensors explicitly: XPU and MPS take the
+  // unswizzled path below, which accepts an empty swizzle list.
+  const bool is_rocm_mx =
+      is_mx_1x32 && !unswizzled && !is_cpu && at::globalContext().hasROCM();
   if (is_rocm_mx) {
     TORCH_CHECK_VALUE(
         swizzle_a.size() == 1 && swizzle_b.size() == 1,
@@ -474,6 +480,31 @@ void validate_scaled_mm_v2_inputs(
   const bool is_nv_1x16 = is_single_recipe(
       recipe_a, recipe_b, ScalingType::BlockWise1x16, ScalingType::BlockWise1x16);
   const bool is_nv_2lvl = is_two_level_nvfp4(recipe_a, recipe_b);
+  const bool is_cpu_nvfp4 = is_cpu && (is_nv_1x16 || is_nv_2lvl);
+  // CPU NVFP4 supports both unswizzled (NO_SWIZZLE or omitted) and
+  // SWIZZLE_32_4_4 blockwise scales, independently per operand. Validate the
+  // swizzle metadata before computing the expected scale element counts.
+  if (is_cpu_nvfp4) {
+    auto check_swizzle = [&](ArrayRef<SwizzleType> swizzle,
+                             size_t num_args,
+                             const char* name) {
+      TORCH_CHECK_VALUE(
+          swizzle.empty() || swizzle.size() == num_args,
+          "swizzle_a/swizzle_b must be empty or match the number of scale recipes, got ",
+          swizzle_a.size(), " and ", swizzle_b.size());
+      if (!swizzle.empty()) {
+        TORCH_CHECK_VALUE(
+            swizzle[0] == SwizzleType::NO_SWIZZLE ||
+                swizzle[0] == SwizzleType::SWIZZLE_32_4_4,
+            "For CPU NVFP4 gemm, ", name, " swizzle must be NO_SWIZZLE or SWIZZLE_32_4_4");
+        TORCH_CHECK_VALUE(
+            swizzle.size() < 2 || swizzle[1] == SwizzleType::NO_SWIZZLE,
+            "For CPU NVFP4 gemm, the tensorwise ", name, " swizzle must be NO_SWIZZLE");
+      }
+    };
+    check_swizzle(swizzle_a, recipe_a.size(), "scale_a");
+    check_swizzle(swizzle_b, recipe_b.size(), "scale_b");
+  }
   // ROCm has one NVFP4 layout. Reject anything else before the size checks, so
   // a CUDA-style call is NotImplementedError rather than a shape-dependent
   // ValueError. This does not query the device, so it is safe for CPU and Meta.
@@ -589,7 +620,7 @@ void validate_scaled_mm_v2_inputs(
       expected_a_elems = M * sym_ceil_div(K_unpacked, 32);
       expected_b_elems = N * sym_ceil_div(K_unpacked, 32);
       scale_layout = "NO_SWIZZLE";
-    } else if (at::globalContext().hasROCM()) {
+    } else if (!is_cpu && at::globalContext().hasROCM()) {
       // ROCm: K_multiplier=2 doubles M and N (the non-contraction dims) for
       // packed fp4; K (= mat_a.sym_size(1)) is used raw on both sides.
       const auto K = mat_a.sym_size(1);
@@ -617,8 +648,8 @@ void validate_scaled_mm_v2_inputs(
         "For Blockwise scaling with ", scale_layout, " scale_b should have ", expected_b_elems,
         " elements, got: ", scale_b.empty() ? c10::SymInt(0) : scale_b[0].sym_numel(), scale_layout_hint);
   } else if (is_nv_1x16) {
-    const auto expected_a_elems = nvfp4_scale_elems(M);
-    const auto expected_b_elems = nvfp4_scale_elems(N);
+    const auto expected_a_elems = nvfp4_scale_elems(M, swizzle_a);
+    const auto expected_b_elems = nvfp4_scale_elems(N, swizzle_b);
     TORCH_CHECK_VALUE(
         scale_a.size() == 1 && scale_a[0].sym_numel() == expected_a_elems &&
             scale_a[0].scalar_type() == ScalarType::Float8_e4m3fn,
@@ -630,8 +661,8 @@ void validate_scaled_mm_v2_inputs(
         "For Blockwise scaling scale_b should have ", expected_b_elems,
         " elements, got: ", scale_b.empty() ? c10::SymInt(0) : scale_b[0].sym_numel());
   } else if (is_nv_2lvl) {
-    const auto expected_a_elems = nvfp4_scale_elems(M);
-    const auto expected_b_elems = nvfp4_scale_elems(N);
+    const auto expected_a_elems = nvfp4_scale_elems(M, swizzle_a);
+    const auto expected_b_elems = nvfp4_scale_elems(N, swizzle_b);
     // Split the count check from the per-element check so the error
     // message points at the actual mismatch.
     TORCH_CHECK_VALUE(
@@ -680,7 +711,7 @@ void validate_scaled_mm_v2_inputs(
             : "For Blockwise scaling both scales should be contiguous");
     const auto num_args_a = recipe_a.size();
     const auto num_args_b = recipe_b.size();
-    const bool is_rocm = at::globalContext().hasROCM();
+    const bool is_rocm = !is_cpu && at::globalContext().hasROCM();
     if (unswizzled) {
       // XPU and MPS consume unswizzled scales for all MX/NVFP4 recipes.
       // swizzle_a/swizzle_b may be omitted (empty) by Python callers
@@ -702,7 +733,7 @@ void validate_scaled_mm_v2_inputs(
             s == SwizzleType::NO_SWIZZLE,
             "For XPU and MPS MX/NVFP4 gemm, scale_b swizzle entries must all be NO_SWIZZLE");
       }
-    } else if (!is_rocm) {
+    } else if (!is_rocm && !is_cpu_nvfp4) {
       TORCH_CHECK_VALUE(
           swizzle_a.size() == num_args_a,
           "swizzle_a must have ", num_args_a, " value",
@@ -723,8 +754,8 @@ void validate_scaled_mm_v2_inputs(
           swizzle_b[0] == SwizzleType::SWIZZLE_32_4_4,
           "scale_b must be swizzled to SWIZZLE_32_4_4 format");
     }
-    // ROCm's MX and NVFP4 swizzle pairs were already validated above, ahead of
-    // the per-recipe size checks.
+    // ROCm's MX/NVFP4 and CPU's NVFP4 swizzles were already validated above,
+    // ahead of the per-recipe size checks.
   }
 }
 

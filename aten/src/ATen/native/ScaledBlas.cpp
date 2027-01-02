@@ -9,7 +9,9 @@
 #include <ATen/native/Resize.h>
 #include <ATen/native/GroupedMMUtils.h>
 #include <ATen/BlasBackend.h>
+#include <ATen/ceil_div.h>
 #include <ATen/native/ScaledBlasUtils.h>
+#include <ATen/native/cpu/scaled_mm_kernel.h>
 #if !defined(__s390x__) && !defined(__powerpc__)
 #include <cpuinfo.h>
 #endif
@@ -265,6 +267,8 @@ TORCH_META_FUNC(_scaled_grouped_mm_v2)(
 
 namespace at::native {
 
+DEFINE_DISPATCH(scaled_mm_nvfp4_stub);
+
 using at::blas::ScalingType;
 using at::blas::SwizzleType;
 
@@ -280,6 +284,7 @@ void invalid_scaling_config(
   exception_ss << "- For TensorWise scaling, a and b should be float8, scales should be float and singletons.\n";
   exception_ss << "- For RowWise scaling, a and b should be float8, scales should be float, scale_a should be (";
   exception_ss << mat_a.size(0) << ", 1) and scale_b should be (1, " << mat_b.size(1) << "), and both should be contiguous.\n";
+  exception_ss << "- For NVFP4 BlockWise1x16 scaling, a and b should be float4_e2m1fn_x2, block scales should be contiguous float8_e4m3fn, and optional tensorwise scales should be float singletons.\n";
   exception_ss << "Got mat_a.dtype()=" << mat_a.scalar_type();
   if (scale_a.has_value()) {
     exception_ss << ", scale_a.dtype()=" << scale_a.value().scalar_type() << ", scale_a.size()=" << scale_a.value().sizes() << ", scale_a.stride()=" << scale_a.value().strides();
@@ -476,6 +481,73 @@ _scaled_mm_out_cpu_emulated(const Tensor& mat1, const Tensor& mat2,
   return out;
 }
 
+static void check_and_run_cpu_nvfp4_scaled_mm(
+    const Tensor& mat_a,
+    const Tensor& mat_b,
+    ArrayRef<Tensor> scale_a,
+    ArrayRef<Tensor> scale_b,
+    bool swizzle_a,
+    bool swizzle_b,
+    const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& scale_result,
+    bool use_fast_accum,
+    bool resize_out,
+    Tensor& out) {
+  TORCH_CHECK_VALUE(
+      !use_fast_accum,
+      "`use_fast_accum` is not supported when `mat_a` or `mat_b` tensors "
+      "have the `Float4_e2m1fn_x2` dtype.");
+  TORCH_CHECK_VALUE(
+      out.scalar_type() == kBFloat16 || out.scalar_type() == kHalf ||
+          out.scalar_type() == kFloat,
+      "CPU NVFP4 scaled_mm only supports BFloat16, Half, or Float output "
+      "dtype, got ",
+      out.scalar_type());
+  if (resize_out) {
+    at::native::resize_output(out, {mat_a.size(0), mat_b.size(1)});
+  }
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, mat_a);
+  at::assert_no_overlap(out, mat_b);
+  for (const auto& s : scale_a) {
+    at::assert_no_overlap(out, s);
+  }
+  for (const auto& s : scale_b) {
+    at::assert_no_overlap(out, s);
+  }
+  if (bias.has_value()) {
+    at::assert_no_overlap(out, *bias);
+  }
+  if (scale_result.has_value()) {
+    at::assert_no_overlap(out, *scale_result);
+  }
+  if (mat_a.size(0) == 0 || mat_a.size(1) == 0 || mat_b.size(1) == 0) {
+    if (mat_a.size(1) == 0) {
+      out.zero_();
+    }
+    return;
+  }
+  TORCH_CHECK_VALUE(
+      (mat_a.size(1) == 1 || mat_a.stride(1) == 1) &&
+          (mat_b.size(0) == 1 || mat_b.stride(0) == 1),
+      "CPU NVFP4 scaled_mm expects mat_a.stride(1) == 1 and "
+      "mat_b.stride(0) == 1, got strides ",
+      mat_a.strides(), " and ", mat_b.strides());
+  const bool two_level = scale_a.size() == 2;
+  scaled_mm_nvfp4_stub(
+      kCPU,
+      mat_a,
+      mat_b,
+      scale_a[0],
+      scale_b[0],
+      two_level ? std::optional<Tensor>{scale_a[1]} : std::nullopt,
+      two_level ? std::optional<Tensor>{scale_b[1]} : std::nullopt,
+      swizzle_a,
+      swizzle_b,
+      bias,
+      out);
+}
+
 Tensor&
 _scaled_mm_out_cpu(const Tensor& mat1, const Tensor& mat2,
           const Tensor& scale_a,
@@ -485,6 +557,58 @@ _scaled_mm_out_cpu(const Tensor& mat1, const Tensor& mat2,
           std::optional<c10::ScalarType> out_dtype,
           bool use_fast_accum,
           Tensor& out) {
+  if (mat1.scalar_type() == kFloat4_e2m1fn_x2 ||
+      mat2.scalar_type() == kFloat4_e2m1fn_x2) {
+    TORCH_CHECK_VALUE(mat1.dim() == 2, "mat1 must be a matrix");
+    TORCH_CHECK_VALUE(mat2.dim() == 2, "mat2 must be a matrix");
+    TORCH_CHECK_VALUE(
+        mat1.size(1) == mat2.size(0),
+        "mat1 and mat2 shapes cannot be multiplied (",
+        mat1.size(0), "x", mat1.size(1), " and ",
+        mat2.size(0), "x", mat2.size(1), ")");
+    TORCH_CHECK_VALUE(
+        mat1.scalar_type() == kFloat4_e2m1fn_x2 &&
+            mat2.scalar_type() == kFloat4_e2m1fn_x2,
+        "mat1 and mat2 must both be Float4_e2m1fn_x2, got: ",
+        mat1.scalar_type(), " and ", mat2.scalar_type());
+    TORCH_CHECK_VALUE(
+        !out_dtype || *out_dtype == out.scalar_type(),
+        "out_dtype must match output matrix type");
+    TORCH_CHECK_VALUE(
+        !scale_result ||
+            (scale_result->numel() == 1 &&
+             scale_result->scalar_type() == kFloat),
+        "scale_result must be a float scalar");
+    if (bias.has_value()) {
+      TORCH_CHECK_VALUE(
+          bias->numel() == mat2.size(1),
+          "Bias must be size ", mat2.size(1), " but got ", bias->numel());
+      TORCH_CHECK_VALUE(
+          bias->scalar_type() == kFloat ||
+              bias->scalar_type() == kBFloat16 ||
+              bias->scalar_type() == kHalf,
+          "Bias must be Float32 or BFloat16 or Half, but got ",
+          bias->scalar_type());
+    }
+    const int64_t k_blocks_padded =
+        at::round_up<int64_t>(at::ceil_div<int64_t>(mat1.size(1) * 2, 16), 4);
+    auto check_scale = [&](const Tensor& s, int64_t dim, const char* name) {
+      const int64_t expected = at::round_up<int64_t>(dim, 128) * k_blocks_padded;
+      TORCH_CHECK_VALUE(
+          s.scalar_type() == kFloat8_e4m3fn && s.numel() == expected &&
+              s.is_contiguous(),
+          "For NVFP4 Blockwise scaling ", name,
+          " should be a contiguous Float8_e4m3fn tensor with ", expected,
+          " elements, got ", s.numel(), " elements of dtype ", s.scalar_type());
+    };
+    check_scale(scale_a, mat1.size(0), "scale_a");
+    check_scale(scale_b, mat2.size(1), "scale_b");
+    check_and_run_cpu_nvfp4_scaled_mm(
+        mat1, mat2, {scale_a}, {scale_b}, /*swizzle_a=*/true,
+        /*swizzle_b=*/true, bias, scale_result, use_fast_accum,
+        /*resize_out=*/true, out);
+    return out;
+  }
 #if AT_MKLDNN_ENABLED() && !defined(__powerpc__)
   if (at::globalContext().userEnabledMkldnn() && scale_a.numel() == 1 && scale_b.numel() == 1) {
     bool mixed_dtype = mat1.scalar_type() != mat2.scalar_type();
@@ -549,13 +673,19 @@ using scaled_blas::convert_int_to_enum;
 using scaled_blas::ScaledGemmImplementation;
 using scaled_blas::ScaleKernelDispatchEntry;
 
-std::array<ScaleKernelDispatchEntry, 2> scale_kernel_dispatch = {{
+std::array<ScaleKernelDispatchEntry, 4> scale_kernel_dispatch = {{
     {"tensorwise_tensorwise",
      scaled_blas::check_tensorwise_recipe,
      ScaledGemmImplementation::TENSORWISE_TENSORWISE},
     {"rowwise_rowwise",
      scaled_blas::check_rowwise_recipe,
      ScaledGemmImplementation::ROWWISE_ROWWISE},
+    {"nvfp4_nvfp4",
+     scaled_blas::check_nvfp4_recipe,
+     ScaledGemmImplementation::NVFP4_NVFP4},
+    {"nvfp4_nvfp4_single_scale",
+     scaled_blas::check_nvfp4_recipe_single_scale,
+     ScaledGemmImplementation::NVFP4_NVFP4_SINGLE_SCALE},
 }};
 
 TORCH_IMPL_FUNC(_scaled_mm_cpu_v2_out)(
@@ -578,11 +708,14 @@ TORCH_IMPL_FUNC(_scaled_mm_cpu_v2_out)(
   std::vector<Tensor> scale_b(scale_b_list.begin(), scale_b_list.end());
   ArrayRef<Tensor> scale_a_ref(scale_a);
   ArrayRef<Tensor> scale_b_ref(scale_b);
+  const bool has_fp4 = mat_a.scalar_type() == kFloat4_e2m1fn_x2 ||
+      mat_b.scalar_type() == kFloat4_e2m1fn_x2;
 
   // If any of M, K, N is 0 - return early (the tensorwise/rowwise float8 gemm kernels
   // do not support this case). The output has already been sized by the
   // structured-op meta function; we only need to zero-fill when K=0.
-  if (mat_a.size(0) == 0 || mat_a.size(1) == 0 || mat_b.size(1) == 0) {
+  if (!has_fp4 &&
+      (mat_a.size(0) == 0 || mat_a.size(1) == 0 || mat_b.size(1) == 0)) {
     if (mat_a.size(1) == 0) {
       const_cast<Tensor&>(out).zero_();
     }
@@ -604,11 +737,13 @@ TORCH_IMPL_FUNC(_scaled_mm_cpu_v2_out)(
   auto scale_recipe_b_enum = convert_int_to_enum<ScalingType>(scale_recipe_b);
   auto swizzle_b_enum = convert_int_to_enum<SwizzleType>(swizzle_b);
 
-  if (!swizzle_a_enum.empty() && !swizzle_b_enum.empty()) {
+  if (!has_fp4 && (!swizzle_a_enum.empty() || !swizzle_b_enum.empty())) {
     TORCH_CHECK_VALUE(
-      swizzle_a_enum[0] == at::blas::SwizzleType::NO_SWIZZLE &&
-          swizzle_b_enum[0] == at::blas::SwizzleType::NO_SWIZZLE,
-      "CPU does not support swizzle.");
+        (swizzle_a_enum.empty() ||
+         swizzle_a_enum[0] == at::blas::SwizzleType::NO_SWIZZLE) &&
+            (swizzle_b_enum.empty() ||
+             swizzle_b_enum[0] == at::blas::SwizzleType::NO_SWIZZLE),
+        "CPU does not support swizzle.");
   }
 
   // at this point we can start working out what we want to be doing
@@ -651,6 +786,17 @@ TORCH_IMPL_FUNC(_scaled_mm_cpu_v2_out)(
       use_fast_accum,
       gemm_impl,
       const_cast<Tensor&>(out));
+  } else if (
+      gemm_impl == ScaledGemmImplementation::NVFP4_NVFP4 ||
+      gemm_impl == ScaledGemmImplementation::NVFP4_NVFP4_SINGLE_SCALE) {
+    const bool is_swizzle_a = !swizzle_a_enum.empty() &&
+        swizzle_a_enum[0] == SwizzleType::SWIZZLE_32_4_4;
+    const bool is_swizzle_b = !swizzle_b_enum.empty() &&
+        swizzle_b_enum[0] == SwizzleType::SWIZZLE_32_4_4;
+    check_and_run_cpu_nvfp4_scaled_mm(
+        mat_a, mat_b, scale_a_ref, scale_b_ref, is_swizzle_a, is_swizzle_b,
+        bias_opt, std::nullopt, use_fast_accum, /*resize_out=*/false,
+        const_cast<Tensor&>(out));
   } else {
     TORCH_CHECK_VALUE(false, "Invalid state - found an implementation, but not really");
   }
