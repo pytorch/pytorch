@@ -14,7 +14,12 @@ from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config
-from ._partitioner_utils import must_recompute
+from ._partitioner_utils import (
+    _find_saved_tensors_vc_bw_insert_before,
+    _find_saved_tensors_vc_fw_insert_idx,
+    _splice_saved_vc_output_meta,
+    must_recompute,
+)
 from .utils import get_default_generator, get_device_rng_state, supports_graphsafe_rng
 
 
@@ -167,7 +172,8 @@ def functionalize_rng_ops(
     joint_module: fx.GraphModule,
     fw_module: fx.GraphModule,
     bw_module: fx.GraphModule,
-    num_sym_nodes: int,
+    *,
+    num_fwd_outputs: int,
 ) -> tuple[fx.GraphModule, fx.GraphModule]:
     # During user-driven activation checkpointing, we have to ensure that a rng
     # op in fwd yields the same output as the recomputed rng op in the bwd.  To
@@ -179,11 +185,13 @@ def functionalize_rng_ops(
     # Step 2 - Modify the fwd pass such that
     #   1) Replace rand with run_and_save_rng_state wrapper
     #   2) Replace the users of the original op with the output[1] of this op.
-    #   3) Collect all the rng_state - output[0] of each op, and make them
-    #   output nodes. Special care needs to be taken here because fwd outputs
-    #   has symints at the very end.
+    #   3) Collect all the rng_state - output[0] of each op, and append them to
+    #   the version-counter-checked saved tensors segment (before no_vc, opaque,
+    #   and symint outputs, and never before num_fwd_outputs).
     # Step 3 - Modify the bwd pass such that
-    #   1) Add the input nodes just before the tangents for the stashed rng states
+    #   1) Add the input nodes for the stashed rng states at the end of the
+    #   version-counter-checked saved tensors segment (before no_vc, opaque,
+    #   trailing symint, tangent, seed/offset, BackwardState, and Generator placeholders)
     #   2) Replace rand with run_with_save_rng_state wrappers
     #   3) Use the stashed states as inputs to these ops
 
@@ -251,15 +259,7 @@ def functionalize_rng_ops(
     run_and_save_rng = torch._prims.rng_prims.run_and_save_rng_state
     run_with_rng_state = torch._prims.rng_prims.run_with_rng_state
 
-    bw_tangent_start_node = None
-    for node in bw_module.graph.find_nodes(op="placeholder"):
-        if "tangent" in node.name:
-            bw_tangent_start_node = node
-            break
-    if bw_tangent_start_node is None:
-        raise RuntimeError(
-            "Couldn't find tangent node in graph inputs. This is unexpected, please file a bug if you see this"
-        )
+    bw_insert_before_node = _find_saved_tensors_vc_bw_insert_before(bw_module.graph)
 
     fw_rng_state_outputs: list[fx.Node] = []
 
@@ -348,7 +348,7 @@ def functionalize_rng_ops(
                 fw_rng_state_outputs.append(state)
 
             # Step 3 - Modify the bwd pass such that
-            with bw_graph.inserting_before(bw_tangent_start_node):
+            with bw_graph.inserting_before(bw_insert_before_node):
                 state_name = f"rng_state_output_{next(uid)}"
                 bw_rng_state_node = bw_graph.placeholder(state_name)
                 bw_rng_state_node.meta["val"] = get_sample_rng_state(device)
@@ -369,20 +369,21 @@ def functionalize_rng_ops(
                 bw_node.replace_all_uses_with(rng_output)
                 bw_graph.erase_node(bw_node)
 
-    # Add the rng states in the output of the fwd graph. AOT Autograd assumes
-    # that symints are at the end of forward graph outputs. So, insert the new
-    # rng states accordingly.
+    # Add the rng states at the end of the version-counter-checked saved tensors
+    # segment (before no_vc, opaque, and symints, and never before num_fwd_outputs).
     if fw_rng_state_outputs:
         fw_output_node = next(iter(fw_module.graph.find_nodes(op="output")))
         fw_outputs = fw_output_node.args[0]
-        sym_node_start_idx = len(fw_outputs) - num_sym_nodes
+        insert_idx = _find_saved_tensors_vc_fw_insert_idx(fw_outputs, num_fwd_outputs)
         outputs = (
-            fw_outputs[:sym_node_start_idx]
+            fw_outputs[:insert_idx]
             + tuple(fw_rng_state_outputs)
-            + fw_outputs[sym_node_start_idx:]
+            + fw_outputs[insert_idx:]
         )
-        fw_module.graph.output(outputs)
-        fw_module.graph.erase_node(fw_output_node)
+        _splice_saved_vc_output_meta(
+            fw_output_node, len(fw_outputs), insert_idx, len(fw_rng_state_outputs)
+        )
+        fw_output_node.update_arg(0, outputs)
     fw_module.recompile()
     bw_module.recompile()
     return fw_module, bw_module

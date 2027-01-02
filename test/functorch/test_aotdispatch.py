@@ -125,6 +125,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfCppFakeTensor,
+    skipIfTorchDynamo,
     TEST_MKL,
     TestCase,
     xfail_inherited_tests,
@@ -8722,6 +8723,11 @@ def _make_effectful_op(name):
     return op
 
 
+class _OpaqueScaleForTest(torch._custom_class_base.CustomClassBase):
+    def __init__(self, scale: float):
+        self.scale = scale
+
+
 class TestPartitioning(AOTTestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -9542,6 +9548,797 @@ def forward(self, primals_1, tangents_1):
                     len(direct_users),
                     1,
                     lambda msg: f"{msg}\nQuantized placeholder {quant_placeholder.name} should have minimal direct users",
+                )
+
+    def test_quantize_activation_segment_placement_and_lint(self):
+        import torch.fx as fx
+        from torch._functorch._aot_autograd._partitioner_quantization import (
+            enable_activation_quantization,
+            perform_fp8_activation_quantization,
+        )
+        from torch._functorch._aot_autograd.descriptors import (
+            PlainAOTOutput,
+            SavedForBackwardsAOTOutput,
+            SavedForBackwardsNoVcCheckAOTOutput,
+        )
+        from torch._inductor.lowering import _has_saved_lowp_output_use
+        from torch._library.fake_class_registry import FakeScriptObject
+        from torch._subclasses.fake_tensor import (
+            extract_tensor_metadata,
+            FakeTensorMode,
+        )
+        from torch.fx.experimental._backward_state import BackwardState
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+        from torch.utils._ordered_set import OrderedSet
+
+        def make_opaque():
+            return FakeScriptObject(object(), "dummy_opaque", None)
+
+        def build_modules():
+            shape_env = ShapeEnv()
+            fake_mode = FakeTensorMode(shape_env=shape_env)
+            with fake_mode:
+                s0_val = shape_env.create_unbacked_symint()
+                t_val = torch.randn(100, 100, dtype=torch.bfloat16)
+
+            fwd_g = fx.Graph()
+            x = fwd_g.placeholder("primals_1")
+            x.meta["val"] = t_val
+            x.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            opq = fwd_g.placeholder("opq")
+            opq.meta["val"] = make_opaque()
+            sym = fwd_g.placeholder("s0")
+            sym.meta["val"] = s0_val
+
+            no_vc = fwd_g.call_function(torch.ops.aten.sin.default, (x,))
+            no_vc.meta["val"] = t_val
+            no_vc.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            no_vc.meta["saved_tensor_with_no_vc_check"] = True
+
+            vc0 = fwd_g.call_function(torch.ops.aten.mul.Tensor, (x, x))
+            vc0.meta["val"] = t_val
+            vc0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+
+            vc1 = fwd_g.call_function(torch.ops.aten.sub.Tensor, (x, x))
+            vc1.meta["val"] = t_val
+            vc1.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+
+            # Give vc1 (passed as static so it stays unquantized) a forward user
+            # so _has_saved_lowp_output_use exercises Inductor's descriptor lookup.
+            u0 = fwd_g.call_function(torch.ops.aten.add.Tensor, (x, vc1))
+            u0.meta["val"] = t_val
+            u0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+
+            out_n = fwd_g.output((u0, vc0, vc1, no_vc, opq, sym))
+            out_n.meta["desc"] = [
+                PlainAOTOutput(0),
+                SavedForBackwardsAOTOutput(0),
+                SavedForBackwardsAOTOutput(1),
+                SavedForBackwardsNoVcCheckAOTOutput(2),
+                SavedForBackwardsAOTOutput(3),
+                SavedForBackwardsAOTOutput(4),
+            ]
+            out_n.meta["output_stack_traces"] = ["t0", "t1", "t2", "t3", "t4", "t5"]
+            fwd_mod = fx.GraphModule({}, fwd_g)
+
+            bwd_g = fx.Graph()
+            b_sym = bwd_g.placeholder("s0")
+            b_sym.meta["val"] = s0_val
+            b_vc0 = bwd_g.placeholder(vc0.name)
+            b_vc0.meta["val"] = t_val
+            b_vc0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_vc1 = bwd_g.placeholder(vc1.name)
+            b_vc1.meta["val"] = t_val
+            b_vc1.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_no_vc = bwd_g.placeholder(no_vc.name)
+            b_no_vc.meta["val"] = t_val
+            b_no_vc.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            b_opq = bwd_g.placeholder("opq")
+            b_opq.meta["val"] = make_opaque()
+            b_tan = bwd_g.placeholder("tangents_1")
+            b_tan.meta["val"] = t_val
+            b_tan.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_state = bwd_g.placeholder("bw_state")
+            b_state.meta["val"] = BackwardState()
+
+            r0 = bwd_g.call_function(torch.ops.aten.mul.Tensor, (b_vc0, b_tan))
+            r1 = bwd_g.call_function(torch.ops.aten.add.Tensor, (r0, b_vc1))
+            r2 = bwd_g.call_function(torch.ops.aten.add.Tensor, (r1, b_no_vc))
+            bwd_g.output((r2,))
+            bwd_mod = fx.GraphModule({}, bwd_g)
+            return fwd_mod, bwd_mod, [vc0, vc1, no_vc], vc1
+
+        base_cfg = {
+            "allowed_dtypes": "torch.bfloat16",
+            "size_in_mb": 0.0,
+            "exclude_primals": False,
+            "skip_dynamo_guards": True,
+            "quantize_dynamic_shape": False,
+            "quant_type": "torch.float16",
+        }
+
+        def assert_placeholders_first(gm):
+            seen_non_ph = False
+            for node in gm.graph.nodes:
+                if node.op == "placeholder":
+                    self.assertFalse(
+                        seen_non_ph,
+                        f"placeholder {node.name!r} appeared after non-placeholder",
+                    )
+                else:
+                    seen_non_ph = True
+
+        # Case 1: use_scaling=True quantizes no_vc while propagating
+        # saved_tensor_with_no_vc_check, inserts scales at end of saved_tensors_vc,
+        # splices desc/output_stack_traces in place (preserving
+        # _has_saved_lowp_output_use), and passes FX lint.
+        with patch.dict(
+            "torch._inductor.config.post_grad_fusion_options",
+            {"activation_quantization_aten_pass": {**base_cfg, "use_scaling": True}},
+        ):
+            fwd_mod, bwd_mod, saved_vals, static_vc = build_modules()
+            assert_placeholders_first(fwd_mod)
+            enable_activation_quantization(
+                saved_vals,
+                fwd_mod,
+                bwd_mod,
+                static_lifetime_input_nodes=OrderedSet([static_vc]),
+                num_fwd_outputs=1,
+            )
+            fwd_mod.graph.lint()
+            bwd_mod.graph.lint()
+            assert_placeholders_first(fwd_mod)
+            assert_placeholders_first(bwd_mod)
+
+            fwd_out = fwd_mod.graph.find_nodes(op="output")[0]
+            self.assertEqual(
+                fwd_out.meta["desc"],
+                [
+                    PlainAOTOutput(0),
+                    SavedForBackwardsAOTOutput(0),
+                    SavedForBackwardsAOTOutput(1),
+                    SavedForBackwardsAOTOutput(2),
+                    SavedForBackwardsAOTOutput(3),
+                    SavedForBackwardsNoVcCheckAOTOutput(4),
+                    SavedForBackwardsAOTOutput(5),
+                    SavedForBackwardsAOTOutput(6),
+                ],
+            )
+            self.assertEqual(
+                fwd_out.meta["output_stack_traces"],
+                ["t0", "t1", "t2", None, None, "t3", "t4", "t5"],
+            )
+            self.assertTrue(_has_saved_lowp_output_use(static_vc))
+            fwd_out_names = [n.name for n in fwd_out.args[0]]
+            self.assertEqual(
+                fwd_out_names,
+                [
+                    "add_tensor",
+                    "fp8_quant_pos_1_mul_tensor",
+                    "sub_tensor",
+                    "fp8_scale_pos_1_mul_tensor",
+                    "fp8_scale_pos_3_sin_default",
+                    "fp8_quant_pos_3_sin_default",
+                    "opq",
+                    "s0",
+                ],
+            )
+            self.assertTrue(
+                fwd_out.args[0][5].meta.get("saved_tensor_with_no_vc_check", False)
+            )
+            bwd_phs = list(bwd_mod.graph.find_nodes(op="placeholder"))
+            self.assertEqual(
+                [n.name for n in bwd_phs],
+                [
+                    "s0",
+                    "fp8_quant_pos_1_mul_tensor",
+                    "sub_tensor",
+                    "fp8_scale_pos_1_mul_tensor",
+                    "fp8_scale_pos_3_sin_default",
+                    "fp8_quant_pos_3_sin_default",
+                    "opq",
+                    "tangents_1",
+                    "bw_state",
+                ],
+            )
+            self.assertTrue(bwd_phs[5].meta.get("saved_tensor_with_no_vc_check", False))
+
+        # Case 2: use_scaling=False keeps all placeholders before dequant call_functions.
+        with patch.dict(
+            "torch._inductor.config.post_grad_fusion_options",
+            {"activation_quantization_aten_pass": {**base_cfg, "use_scaling": False}},
+        ):
+            fwd_mod, bwd_mod, saved_vals, _ = build_modules()
+            enable_activation_quantization(
+                saved_vals, fwd_mod, bwd_mod, num_fwd_outputs=1
+            )
+            fwd_mod.graph.lint()
+            bwd_mod.graph.lint()
+            assert_placeholders_first(fwd_mod)
+            assert_placeholders_first(bwd_mod)
+            bwd_call_names = [
+                n.name for n in bwd_mod.graph.nodes if n.op == "call_function"
+            ]
+            self.assertTrue(
+                any("dequant" in name for name in bwd_call_names),
+                f"expected dequant nodes in backward graph, got {bwd_call_names}",
+            )
+
+        # Case 3: fallback when bwd_module has no trailing placeholders after saved_tensors_vc
+        # preserves forward order and keeps all placeholders before dequant ops.
+        with patch.dict(
+            "torch._inductor.config.post_grad_fusion_options",
+            {"activation_quantization_aten_pass": {**base_cfg, "use_scaling": True}},
+        ):
+            with FakeTensorMode():
+                t_val = torch.randn(100, 100, dtype=torch.bfloat16)
+            fwd_g = fx.Graph()
+            x = fwd_g.placeholder("primals_1")
+            x.meta["val"] = t_val
+            x.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            a0 = fwd_g.call_function(torch.ops.aten.mul.Tensor, (x, x))
+            a0.meta["val"] = t_val
+            a0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            a0.meta["saved_for_quantization"] = True
+            a1 = fwd_g.call_function(torch.ops.aten.sub.Tensor, (x, x))
+            a1.meta["val"] = t_val
+            a1.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            a1.meta["saved_for_quantization"] = True
+            fwd_g.output((a0, a1))
+            fwd_mod = fx.GraphModule({}, fwd_g)
+
+            bwd_g = fx.Graph()
+            b_a0 = bwd_g.placeholder(a0.name)
+            b_a0.meta["val"] = t_val
+            b_a0.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_a0.meta["saved_for_quantization"] = True
+            b_a0.meta["dequant_type"] = torch.bfloat16
+            b_a1 = bwd_g.placeholder(a1.name)
+            b_a1.meta["val"] = t_val
+            b_a1.meta["tensor_meta"] = extract_tensor_metadata(t_val)
+            b_a1.meta["saved_for_quantization"] = True
+            b_a1.meta["dequant_type"] = torch.bfloat16
+            res = bwd_g.call_function(torch.ops.aten.add.Tensor, (b_a0, b_a1))
+            bwd_g.output((res,))
+            bwd_mod = fx.GraphModule({}, bwd_g)
+
+            perform_fp8_activation_quantization(
+                fwd_mod,
+                bwd_mod,
+                {n.name: n for n in bwd_mod.graph.find_nodes(op="placeholder")},
+                num_fwd_outputs=0,
+            )
+            fwd_mod.graph.lint()
+            bwd_mod.graph.lint()
+            assert_placeholders_first(fwd_mod)
+            assert_placeholders_first(bwd_mod)
+            self.assertEqual(
+                [n.name for n in bwd_mod.graph.find_nodes(op="placeholder")],
+                [
+                    "fp8_quant_pos_0_mul_tensor",
+                    "fp8_quant_pos_1_sub_tensor",
+                    "fp8_scale_pos_0_mul_tensor",
+                    "fp8_scale_pos_1_sub_tensor",
+                ],
+            )
+
+        # Case 4: quantizing a saved primal placeholder when another placeholder follows
+        # must keep all placeholders first in both forward and backward (both scaling modes).
+        for use_scaling in (True, False):
+            with (
+                self.subTest(use_scaling=use_scaling),
+                patch.dict(
+                    "torch._inductor.config.post_grad_fusion_options",
+                    {
+                        "activation_quantization_aten_pass": {
+                            "quant_type": "torch.float8_e5m2",
+                            "use_scaling": use_scaling,
+                        }
+                    },
+                ),
+            ):
+                with FakeTensorMode():
+                    p_val = torch.randn(100, 100, dtype=torch.bfloat16)
+                fwd_g = fx.Graph()
+                p0 = fwd_g.placeholder("primals_1")
+                p0.meta["val"] = p_val
+                p0.meta["tensor_meta"] = extract_tensor_metadata(p_val)
+                p0.meta["saved_for_quantization"] = True
+                p1 = fwd_g.placeholder("primals_2")
+                p1.meta["val"] = p_val
+                p1.meta["tensor_meta"] = extract_tensor_metadata(p_val)
+                out_y = fwd_g.call_function(torch.ops.aten.add.Tensor, (p0, p1))
+                out_y.meta["val"] = p_val
+                fwd_g.output((out_y, p0))
+                fwd_mod = fx.GraphModule({}, fwd_g)
+
+                bwd_g = fx.Graph()
+                b_p0 = bwd_g.placeholder("primals_1")
+                b_p0.meta["val"] = p_val
+                b_p0.meta["tensor_meta"] = extract_tensor_metadata(p_val)
+                b_p0.meta["saved_for_quantization"] = True
+                b_p0.meta["dequant_type"] = torch.bfloat16
+                b_tan = bwd_g.placeholder("tangents_1")
+                b_tan.meta["val"] = p_val
+                res = bwd_g.call_function(torch.ops.aten.add.Tensor, (b_p0, b_tan))
+                bwd_g.output((res,))
+                bwd_mod = fx.GraphModule({}, bwd_g)
+
+                perform_fp8_activation_quantization(
+                    fwd_mod,
+                    bwd_mod,
+                    {n.name: n for n in bwd_mod.graph.find_nodes(op="placeholder")},
+                    num_fwd_outputs=1,
+                )
+                fwd_mod.graph.lint()
+                bwd_mod.graph.lint()
+                assert_placeholders_first(fwd_mod)
+                assert_placeholders_first(bwd_mod)
+                fwd_outs4 = next(iter(fwd_mod.graph.find_nodes(op="output"))).args[0]
+                bwd_phs4 = [n.name for n in bwd_mod.graph.find_nodes(op="placeholder")]
+                self.assertTrue(any("fp8_quant_" in n.name for n in fwd_outs4))
+                self.assertTrue(any("fp8_quant_" in name for name in bwd_phs4))
+                if use_scaling:
+                    self.assertTrue(any("fp8_scale_" in n.name for n in fwd_outs4))
+                    self.assertTrue(any("fp8_scale_" in name for name in bwd_phs4))
+
+    def test_functionalize_rng_ops_places_rng_state_in_saved_tensors_vc(self):
+        import torch.fx as fx
+        from torch._functorch._aot_autograd._partitioner_rng import (
+            functionalize_rng_ops,
+        )
+        from torch._functorch._aot_autograd.descriptors import (
+            PlainAOTOutput,
+            SavedForBackwardsAOTOutput,
+            SavedForBackwardsNoVcCheckAOTOutput,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+        from torch.utils.checkpoint import CheckpointPolicy
+
+        shape_env = ShapeEnv()
+        fake_mode = FakeTensorMode(shape_env=shape_env)
+        with fake_mode:
+            s0_val = shape_env.create_unbacked_symint()
+            t_val = torch.randn(4, device="cpu")
+
+            joint_g = fx.Graph()
+            j_x = joint_g.placeholder("primals_1")
+            j_x.meta["val"] = t_val
+            j_rand = joint_g.call_function(torch.ops.aten.rand.default, ([4],))
+            j_rand.meta["val"] = t_val
+            j_rand.meta["recompute"] = CheckpointPolicy.MUST_RECOMPUTE
+            joint_g.output((j_rand,))
+            joint_mod = fx.GraphModule({}, joint_g)
+
+            fw_g = fx.Graph()
+            f_x = fw_g.placeholder("primals_1")
+            f_x.meta["val"] = t_val
+            f_sym = fw_g.placeholder("s0")
+            f_sym.meta["val"] = s0_val
+            f_rand = fw_g.call_function(torch.ops.aten.rand.default, ([4],))
+            f_rand.meta["val"] = t_val
+            f_u0 = fw_g.call_function(torch.ops.aten.add.Tensor, (f_x, f_rand))
+            f_u0.meta["val"] = t_val
+            f_vc = fw_g.call_function(torch.ops.aten.mul.Tensor, (f_x, f_x))
+            f_vc.meta["val"] = t_val
+            f_no_vc = fw_g.call_function(torch.ops.aten.sin.default, (f_x,))
+            f_no_vc.meta["val"] = t_val
+            f_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            f_out = fw_g.output((f_u0, f_vc, f_no_vc, f_sym))
+            f_out.meta["desc"] = [
+                PlainAOTOutput(0),
+                SavedForBackwardsAOTOutput(0),
+                SavedForBackwardsNoVcCheckAOTOutput(1),
+                SavedForBackwardsAOTOutput(2),
+            ]
+            f_out.meta["output_stack_traces"] = ["u", "v", "nv", "s"]
+            fw_mod = fx.GraphModule({}, fw_g)
+
+            bw_g = fx.Graph()
+            b_sym = bw_g.placeholder("s0")
+            b_sym.meta["val"] = s0_val
+            b_vc = bw_g.placeholder(f_vc.name)
+            b_vc.meta["val"] = t_val
+            b_no_vc = bw_g.placeholder(f_no_vc.name)
+            b_no_vc.meta["val"] = t_val
+            b_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            b_tan = bw_g.placeholder("tangents_1")
+            b_tan.meta["val"] = t_val
+            b_rand = bw_g.call_function(torch.ops.aten.rand.default, ([4],))
+            b_rand.meta["val"] = t_val
+            b_out = bw_g.call_function(torch.ops.aten.add.Tensor, (b_rand, b_tan))
+            bw_g.output((b_out,))
+            bw_mod = fx.GraphModule({}, bw_g)
+
+            fw_mod, bw_mod = functionalize_rng_ops(
+                joint_mod, fw_mod, bw_mod, num_fwd_outputs=1
+            )
+            fw_mod.graph.lint()
+            bw_mod.graph.lint()
+
+            fw_out_node = next(iter(fw_mod.graph.find_nodes(op="output")))
+            fw_outs = fw_out_node.args[0]
+            self.assertEqual(len(fw_outs), 5)
+            self.assertEqual(fw_outs[0].name, "add_tensor")
+            self.assertEqual(fw_outs[1].name, "mul_tensor")
+            self.assertEqual(fw_outs[2].target, operator.getitem)
+            self.assertEqual(fw_outs[2].args[1], 0)
+            self.assertEqual(fw_outs[3].name, "sin_default")
+            self.assertEqual(fw_outs[4].name, "s0")
+            self.assertEqual(
+                fw_out_node.meta["desc"],
+                [
+                    PlainAOTOutput(0),
+                    SavedForBackwardsAOTOutput(0),
+                    SavedForBackwardsAOTOutput(1),
+                    SavedForBackwardsNoVcCheckAOTOutput(2),
+                    SavedForBackwardsAOTOutput(3),
+                ],
+            )
+            self.assertEqual(
+                fw_out_node.meta["output_stack_traces"], ["u", "v", None, "nv", "s"]
+            )
+
+            bw_phs = [n.name for n in bw_mod.graph.find_nodes(op="placeholder")]
+            self.assertEqual(
+                bw_phs,
+                ["s0", "mul_tensor", "rng_state_output_0", "sin_default", "tangents_1"],
+            )
+
+            # Clamping check: when saved_tensors_vc is empty and a user output carries
+            # saved_tensor_with_no_vc_check, insertion still stops at num_fwd_outputs.
+            fw_g2 = fx.Graph()
+            f2_x = fw_g2.placeholder("primals_1")
+            f2_x.meta["val"] = t_val
+            f2_rand = fw_g2.call_function(torch.ops.aten.rand.default, ([4],))
+            f2_rand.meta["val"] = t_val
+            f2_u0 = fw_g2.call_function(torch.ops.aten.add.Tensor, (f2_x, f2_rand))
+            f2_u0.meta["val"] = t_val
+            f2_u0.meta["saved_tensor_with_no_vc_check"] = True
+            f2_no_vc = fw_g2.call_function(torch.ops.aten.sin.default, (f2_x,))
+            f2_no_vc.meta["val"] = t_val
+            f2_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            fw_g2.output((f2_u0, f2_no_vc))
+            fw_mod2 = fx.GraphModule({}, fw_g2)
+
+            bw_g2 = fx.Graph()
+            b2_no_vc = bw_g2.placeholder(f2_no_vc.name)
+            b2_no_vc.meta["val"] = t_val
+            b2_no_vc.meta["saved_tensor_with_no_vc_check"] = True
+            b2_tan = bw_g2.placeholder("tangents_1")
+            b2_tan.meta["val"] = t_val
+            b2_rand = bw_g2.call_function(torch.ops.aten.rand.default, ([4],))
+            b2_rand.meta["val"] = t_val
+            b2_out = bw_g2.call_function(torch.ops.aten.add.Tensor, (b2_rand, b2_tan))
+            bw_g2.output((b2_out,))
+            bw_mod2 = fx.GraphModule({}, bw_g2)
+
+            fw_mod2, bw_mod2 = functionalize_rng_ops(
+                joint_mod, fw_mod2, bw_mod2, num_fwd_outputs=1
+            )
+            fw_mod2.graph.lint()
+            bw_mod2.graph.lint()
+            fw_outs2 = next(iter(fw_mod2.graph.find_nodes(op="output"))).args[0]
+            self.assertEqual(len(fw_outs2), 3)
+            self.assertEqual(fw_outs2[0].name, "add_tensor")
+            self.assertEqual(fw_outs2[1].target, operator.getitem)
+            self.assertEqual(fw_outs2[1].args[1], 0)
+            self.assertEqual(fw_outs2[2].name, "sin_default")
+            self.assertEqual(
+                [n.name for n in bw_mod2.graph.find_nodes(op="placeholder")],
+                ["rng_state_output_0", "sin_default", "tangents_1"],
+            )
+
+    def test_find_saved_tensors_vc_bw_insert_before_canonical_orders(self):
+        import torch.fx as fx
+        from torch._functorch._aot_autograd._partitioner_utils import (
+            _find_saved_tensors_vc_bw_insert_before,
+        )
+        from torch._library.fake_class_registry import FakeScriptObject
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            s_val = shape_env.create_unbacked_symint()
+            t_val = torch.empty(4)
+
+        def build_bw_graph(kinds):
+            g = fx.Graph()
+            nodes = {}
+            for kind in kinds:
+                n = g.placeholder(kind)
+                if kind == "s0":
+                    n.meta["val"] = s_val
+                elif kind == "vc0":
+                    n.meta["val"] = t_val
+                elif kind == "no_vc0":
+                    n.meta["val"] = t_val
+                    n.meta["saved_tensor_with_no_vc_check"] = True
+                elif kind == "opq0":
+                    n.meta["val"] = FakeScriptObject(object(), "dummy_opaque", None)
+                elif kind == "tangents_1":
+                    n.meta["val"] = t_val
+                nodes[kind] = n
+            out = g.output(())
+            return g, nodes, out
+
+        g1, n1, _ = build_bw_graph(["s0", "vc0", "no_vc0", "opq0", "tangents_1"])
+        self.assertIs(_find_saved_tensors_vc_bw_insert_before(g1), n1["no_vc0"])
+        g2, n2, _ = build_bw_graph(["s0", "opq0", "tangents_1"])
+        self.assertIs(_find_saved_tensors_vc_bw_insert_before(g2), n2["opq0"])
+        g3, n3, _ = build_bw_graph(["s0", "tangents_1"])
+        self.assertIs(_find_saved_tensors_vc_bw_insert_before(g3), n3["tangents_1"])
+        g4, _, out4 = build_bw_graph(["s0", "vc0"])
+        self.assertIs(_find_saved_tensors_vc_bw_insert_before(g4), out4)
+        g5, _, out5 = build_bw_graph([])
+        self.assertIs(_find_saved_tensors_vc_bw_insert_before(g5), out5)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @skipIfTorchDynamo("Invokes torch.compile directly with partitioner passes")
+    def test_post_partition_saved_activation_placement_e2e(self):
+        from torch._dynamo.backends.common import aot_autograd
+        from torch._functorch._aot_autograd.graph_compile import is_opaque_node
+        from torch._functorch.partitioners import min_cut_rematerialization_partition
+        from torch._library.opaque_object import (
+            get_opaque_type_name,
+            register_custom_class,
+            unregister_custom_class,
+        )
+        from torch.utils.checkpoint import checkpoint
+
+        fp8_cfg = {
+            "allowed_dtypes": "torch.bfloat16",
+            "size_in_mb": 0.0,
+            "exclude_primals": False,
+            "skip_dynamo_guards": True,
+            "quantize_dynamic_shape": False,
+            "quant_type": "torch.float16",
+            "use_scaling": True,
+        }
+
+        # 1. ctx-stashed activation under FP8 quantization stays quantized with
+        # saved_tensor_with_no_vc_check propagated and scales in saved_tensors_vc.
+        with self.subTest("fp8_ctx_stashed_no_vc"):
+
+            class StashOnCtxFP8(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, x, w):
+                    h = w @ w
+                    ctx.x = x
+                    ctx.h = h
+                    return h + x.to(h.dtype)
+
+                @staticmethod
+                def backward(ctx, grad_out):
+                    # Read ctx.x's value (not just its dtype) so x is genuinely
+                    # lifted as a no-vc saved tensor and x.add_(1.0) exercises
+                    # the in-place mutation path end to end.
+                    return grad_out.to(ctx.x.dtype) * ctx.x, (
+                        grad_out * ctx.h
+                    ).sum() * torch.ones_like(ctx.h)
+
+            seen_fw, seen_bw = [], []
+            with patch.dict(
+                "torch._inductor.config.post_grad_fusion_options",
+                {"activation_quantization_aten_pass": fp8_cfg},
+            ):
+                x = torch.randn(32, 32, dtype=torch.float32, requires_grad=True)
+                w = torch.randn(32, 32, dtype=torch.bfloat16, requires_grad=True)
+                cf = torch.compile(
+                    lambda a, b: StashOnCtxFP8.apply(a, b),
+                    backend=aot_autograd(
+                        fw_compiler=lambda gm, _: (seen_fw.append(gm), gm)[1],
+                        bw_compiler=lambda gm, _: (seen_bw.append(gm), gm)[1],
+                        partition_fn=min_cut_rematerialization_partition,
+                    ),
+                    fullgraph=True,
+                )
+                out = cf(x, w)
+                with torch.no_grad():
+                    x.add_(1.0)
+                out.sum().backward()
+
+            fw_outs = seen_fw[0].graph.output_node().args[0]
+            bw_phs = seen_bw[0].graph.find_nodes(op="placeholder")
+            scale_fw_idxs = [i for i, n in enumerate(fw_outs) if "fp8_scale_" in n.name]
+            quant_fw_idxs = [i for i, n in enumerate(fw_outs) if "fp8_quant_" in n.name]
+            self.assertTrue(scale_fw_idxs)
+            self.assertTrue(quant_fw_idxs)
+            self.assertLess(max(scale_fw_idxs), min(quant_fw_idxs))
+            self.assertTrue(
+                all(
+                    fw_outs[i].meta.get("saved_tensor_with_no_vc_check", False)
+                    for i in quant_fw_idxs
+                )
+            )
+            scale_bw_idxs = [i for i, n in enumerate(bw_phs) if "fp8_scale_" in n.name]
+            quant_bw_idxs = [i for i, n in enumerate(bw_phs) if "fp8_quant_" in n.name]
+            self.assertTrue(scale_bw_idxs)
+            self.assertTrue(quant_bw_idxs)
+            self.assertLess(max(scale_bw_idxs), min(quant_bw_idxs))
+            self.assertTrue(
+                all(
+                    bw_phs[i].meta.get("saved_tensor_with_no_vc_check", False)
+                    for i in quant_bw_idxs
+                )
+            )
+
+        # 2. ctx-stashed activation + AC RNG places rng_state_output before no-vc.
+        with self.subTest("ac_rng_ctx_stashed_no_vc"):
+
+            class StashOnCtxRNG(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, x):
+                    y = x.sin()
+                    ctx.y = y
+                    return y
+
+                @staticmethod
+                def backward(ctx, grad_out):
+                    return grad_out * ctx.y.cos()
+
+            def fn_rng_novc(x):
+                def ckpt_body(t):
+                    return (t + torch.rand_like(t)).sin()
+
+                return StashOnCtxRNG.apply(
+                    checkpoint(ckpt_body, x, use_reentrant=False)
+                )
+
+            seen_bw2 = []
+            with functorch_config.patch(graphsafe_rng_functionalization=False):
+                x2 = torch.randn(8, 8, requires_grad=True)
+                cf2 = torch.compile(
+                    fn_rng_novc,
+                    backend=aot_autograd(
+                        fw_compiler=lambda gm, _: gm,
+                        bw_compiler=lambda gm, _: (seen_bw2.append(gm), gm)[1],
+                        partition_fn=min_cut_rematerialization_partition,
+                    ),
+                    fullgraph=True,
+                )
+                out2 = cf2(x2)
+                out2.detach().add_(1.0)
+                out2.sum().backward()
+
+            bw2_phs = seen_bw2[0].graph.find_nodes(op="placeholder")
+            rng_idx = next(
+                i for i, n in enumerate(bw2_phs) if "rng_state_output" in n.name
+            )
+            novc_idx = next(
+                i
+                for i, n in enumerate(bw2_phs)
+                if n.meta.get("saved_tensor_with_no_vc_check", False)
+            )
+            self.assertLess(rng_idx, novc_idx)
+
+        # 3. Saved opaque object with AC RNG and with FP8 activation quantization.
+        register_custom_class(_OpaqueScaleForTest, typ="symbolic")
+        self.addCleanup(unregister_custom_class, _OpaqueScaleForTest)
+        box_type = get_opaque_type_name(_OpaqueScaleForTest)
+        with torch.library._scoped_library("test_aot_post_part_e2e", "FRAGMENT") as lib:
+            torch.library.define(
+                "test_aot_post_part_e2e::scale_box",
+                f"(Tensor x, {box_type} box) -> Tensor",
+                tags=torch.Tag.pt2_compliant_tag,
+                lib=lib,
+            )
+            torch.library.impl(
+                "test_aot_post_part_e2e::scale_box",
+                "CompositeExplicitAutograd",
+                lambda x, box: x * box.scale,
+                lib=lib,
+            )
+            torch.library.register_fake(
+                "test_aot_post_part_e2e::scale_box",
+                lambda x, box: torch.empty_like(x),
+                lib=lib,
+            )
+
+            def _setup(ctx, inputs, output):
+                ctx.box = inputs[1]
+
+            def _bwd(ctx, grad):
+                return torch.ops.test_aot_post_part_e2e.scale_box(grad, ctx.box), None
+
+            torch.library.register_autograd(
+                "test_aot_post_part_e2e::scale_box",
+                _bwd,
+                setup_context=_setup,
+                lib=lib,
+            )
+
+            with self.subTest("opaque_with_ac_rng"):
+
+                def fn_opaque_rng(x, box):
+                    def ckpt_body(t):
+                        return (t + torch.rand_like(t)).sin()
+
+                    return torch.ops.test_aot_post_part_e2e.scale_box(
+                        checkpoint(ckpt_body, x, use_reentrant=False), box
+                    )
+
+                seen_bw3 = []
+                with functorch_config.patch(graphsafe_rng_functionalization=False):
+                    x3 = torch.randn(8, 8, requires_grad=True)
+                    cf3 = torch.compile(
+                        fn_opaque_rng,
+                        backend=aot_autograd(
+                            fw_compiler=lambda gm, _: gm,
+                            bw_compiler=lambda gm, _: (seen_bw3.append(gm), gm)[1],
+                            partition_fn=min_cut_rematerialization_partition,
+                        ),
+                        fullgraph=True,
+                    )
+                    out3 = cf3(x3, _OpaqueScaleForTest(2.0))
+                    out3.sum().backward()
+
+                bw3_phs = seen_bw3[0].graph.find_nodes(op="placeholder")
+                rng_i = next(
+                    i for i, n in enumerate(bw3_phs) if "rng_state_output" in n.name
+                )
+                opq_i = next(i for i, n in enumerate(bw3_phs) if is_opaque_node(n))
+                self.assertLess(rng_i, opq_i)
+
+            with self.subTest("opaque_with_fp8"):
+
+                def fn_opaque_fp8(w, box):
+                    return torch.ops.test_aot_post_part_e2e.scale_box(
+                        (w @ w).sin(), box
+                    )
+
+                seen_bw4 = []
+                with patch.dict(
+                    "torch._inductor.config.post_grad_fusion_options",
+                    {"activation_quantization_aten_pass": fp8_cfg},
+                ):
+                    w4 = torch.randn(32, 32, dtype=torch.bfloat16, requires_grad=True)
+                    cf4 = torch.compile(
+                        fn_opaque_fp8,
+                        backend=aot_autograd(
+                            fw_compiler=lambda gm, _: gm,
+                            bw_compiler=lambda gm, _: (seen_bw4.append(gm), gm)[1],
+                            partition_fn=min_cut_rematerialization_partition,
+                        ),
+                        fullgraph=True,
+                    )
+                    out4 = cf4(w4, _OpaqueScaleForTest(2.0))
+                    out4.sum().backward()
+
+                bw4_phs = seen_bw4[0].graph.find_nodes(op="placeholder")
+                scale_idxs = [
+                    i for i, n in enumerate(bw4_phs) if "fp8_scale_" in n.name
+                ]
+                opq_i = next(i for i, n in enumerate(bw4_phs) if is_opaque_node(n))
+                self.assertTrue(scale_idxs)
+                self.assertLess(max(scale_idxs), opq_i)
+
+    def test_offload_activation_preserves_no_vc_check(self):
+        import torch.fx as fx
+        from torch._functorch._activation_offloading.activation_offloading import (
+            offload_activation_fw,
+            offload_activation_fw_async,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        for offload_fn in (offload_activation_fw, offload_activation_fw_async):
+            with self.subTest(offload_fn=offload_fn.__name__), FakeTensorMode():
+                g = fx.Graph()
+                p = g.placeholder("x")
+                p.meta["val"] = torch.empty(4)
+                s = g.call_function(torch.ops.aten.sin.default, (p,))
+                s.meta["val"] = torch.empty(4)
+                s.meta["saved_for_offloading"] = True
+                s.meta["saved_tensor_with_no_vc_check"] = True
+                out_n = g.output((s,))
+                offload_fn(g)
+                replaced = out_n.args[0][0]
+                self.assertIsNot(replaced, s)
+                self.assertTrue(
+                    replaced.meta.get("saved_tensor_with_no_vc_check", False)
                 )
 
     def test_size_of_device_valued_node(self):
