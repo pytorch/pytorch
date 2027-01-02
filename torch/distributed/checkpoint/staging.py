@@ -1,3 +1,4 @@
+import functools
 import os
 import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -154,6 +155,10 @@ class DefaultStager(AsyncStager):
         staged_dict = future.result()
         stager.close()
 
+    Create the stager after selecting the device (for example with
+    ``torch.cuda.set_device``): async staging runs on the device that is
+    current when the stager is constructed.
+
     Performance Considerations:
         - Async staging provides best performance when model computation
           can overlap with staging operations
@@ -177,13 +182,23 @@ class DefaultStager(AsyncStager):
         self._staging_executor = None
         self._staging_stream = None
         if self._config.use_async_staging:
-            self._staging_executor = ThreadPoolExecutor(max_workers=1)
+            initializer = None
             if torch.accelerator.is_available():
                 # Note: stream needs to be initialized on the main thread after default cuda
                 # stream is setup/used to avoid the risk of accidentally reusing the main
                 # compute stream or in other cases kernels actually launching from the
                 # main thread.
                 self._staging_stream = torch.Stream()
+                # A new thread starts on device 0. Pinning memory, and leaving
+                # the staging stream context, on the worker would create a
+                # context there on ranks that use another device.
+                initializer = functools.partial(
+                    torch.accelerator.set_device_index,
+                    self._staging_stream.device_index,
+                )
+            self._staging_executor = ThreadPoolExecutor(
+                max_workers=1, initializer=initializer
+            )
 
         if self._config.use_non_blocking_copy:
             if not torch.accelerator.is_available():

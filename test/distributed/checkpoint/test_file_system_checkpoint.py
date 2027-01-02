@@ -2,8 +2,10 @@
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import unittest
 
 import torch
 import torch.distributed as dist
@@ -23,6 +25,7 @@ from torch.distributed.checkpoint import (
 )
 from torch.distributed.checkpoint._extension import ZStandard
 from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
+from torch.testing._internal.common_cuda import TEST_CUDA, TEST_MULTIGPU
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
     requires_accelerator_dist_backend,
@@ -30,6 +33,7 @@ from torch.testing._internal.common_distributed import (
     TEST_SKIPS,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -166,6 +170,75 @@ class TestDistributedStateDictSaveLoad(TestCase):
             )
 
             assert_state_dict_equal(self, state_dict_to_load_to, state_dict_to_save)
+
+
+def _run_script(test: TestCase, script: str) -> None:
+    try:
+        subprocess.check_output(
+            [sys.executable, "-c", script], stderr=subprocess.STDOUT, timeout=300
+        )
+    except subprocess.CalledProcessError as e:
+        test.fail(e.output.decode())
+
+
+@unittest.skipIf(not TEST_CUDA, "requires CUDA")
+class TestFileSystemWriterCuda(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    # The async checkpoint process runs the save write path on staged CPU
+    # tensors; async_save runs it on an upload thread.
+    def test_saving_cpu_tensors_does_not_initialize_cuda(self) -> None:
+        _run_script(
+            self,
+            """
+import tempfile
+import torch
+import torch.distributed.checkpoint as dcp
+
+with tempfile.TemporaryDirectory() as path:
+    dcp.save({"w": torch.ones(4, 2)}, checkpoint_id=path + "/a", no_dist=True)
+    assert not torch.cuda.is_initialized(), "save of CPU tensors initialized CUDA"
+    dcp.async_save(
+        {"w": torch.ones(4, 2)}, checkpoint_id=path + "/b", no_dist=True
+    ).result()
+assert not torch.cuda.is_initialized(), "async_save of CPU tensors initialized CUDA"
+""",
+        )
+
+
+@unittest.skipIf(not TEST_MULTIGPU, "requires 2 GPUs")
+class TestAsyncSaveDevice(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_async_save_does_not_create_context_on_device_0(self) -> None:
+        _run_script(
+            self,
+            """
+import tempfile
+import torch
+import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint.staging import DefaultStager, StagingOptions
+
+torch.cuda.set_device(1)
+state_dict = {"w": torch.ones(4, 2, device="cuda:1")}
+stager = DefaultStager(
+    StagingOptions(
+        use_pinned_memory=True,
+        use_shared_memory=False,
+        use_async_staging=False,
+        use_non_blocking_copy=False,
+    )
+)
+with tempfile.TemporaryDirectory() as path:
+    dcp.async_save(state_dict, checkpoint_id=path + "/a").result()
+    dcp.async_save(
+        state_dict, checkpoint_id=path + "/b", async_stager=stager
+    ).result()
+stager.close()
+assert torch._C._cuda_hasPrimaryContext(1)
+assert not torch._C._cuda_hasPrimaryContext(0), "context created on cuda:0"
+""",
+        )
 
 
 class _CheckpointContinuousTest(MultiProcContinuousTest):
