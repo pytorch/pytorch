@@ -319,7 +319,8 @@ class NodeTimerObserver(CuspyObserver):
 
     def drain_annotated(self, flush: bool = False) -> dict[str, list[tuple[int, int]]]:
         """Resolve the spans delivered since the last call to region names and
-        return ``{name: [(start_ns, end_ns), ...]}`` (and reset). Each span is named
+        return ``{name: [(start_ns, end_ns), ...]}`` (clearing closed region names
+        while retaining still-open enclosing annotations). Each span is named
         graph-first, eager-fallback: the graph resolver on ``graph_node_id`` for
         captured nodes, else the ``correlation_id -> external_id -> name`` join for
         eager regions. Spans that resolve to no name (incl. when no naming is enabled)
