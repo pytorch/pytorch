@@ -3107,6 +3107,14 @@ class triton:
     # Raise instead of warning when extra_kernel_configs or an
     # InductorChoices.extra_kernel_configs override targets another API version.
     strict_kernel_config_version: bool = False
+    # On compute capability 10.3 (B300, GB300), run INNER reductions over 1025 to
+    # 2048 elements as persistent kernels with an extra 4-warp candidate (skipped
+    # under batch_invariant or dynamic rows hinted <= 1024). Off: disables this
+    # 2048 threshold and 4-warp candidate (other sm_103 heuristics stay active).
+    sm103_persistent_inner_reduction_2048: bool = (
+        os.environ.get("TORCHINDUCTOR_SM103_PERSISTENT_INNER_REDUCTION_2048", "1")
+        == "1"
+    )
 
 
 class aot_inductor:
