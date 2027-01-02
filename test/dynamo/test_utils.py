@@ -58,6 +58,23 @@ class TestUtils(TestCase):
     def test_is_function_recognizes_function_types(self, fn):
         self.assertTrue(utils.is_function(fn))
 
+    def test_is_torch_sym_ignores_instance_class_property(self):
+        class ClaimsSymInt:
+            v = 2
+
+            @property
+            def __class__(self):
+                return torch.SymInt
+
+        def fn(x, obj):
+            return x + obj.v
+
+        obj = ClaimsSymInt()
+        self.assertFalse(utils.is_torch_sym(obj))
+        x = torch.ones(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, obj), fn(x, obj))
+
     def test_fast_getattr_static(self):
         class C:
             __slots__ = ("slot",)
