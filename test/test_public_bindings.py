@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import os
+import pickle
 import pkgutil
 import unittest
 from collections.abc import Callable
@@ -679,6 +680,40 @@ class TestPublicBindings(TestCase):
 
         # empty lists are considered false in python
         self.assertTrue(not failure_list, msg)
+
+    def test_public_module_names_resolve_for_pickle_and_fx(self):
+        # Rewriting __module__ of a builtin whose __name__ keeps its C name
+        # (e.g. torch.linalg.cholesky is "linalg_cholesky") must not leave a
+        # qualified name that resolves to nothing: pickle, FX codegen and
+        # torch.package all look the object up by that name.
+        from torch.fx.node import _get_qualified_name
+
+        for func in (
+            torch.linalg.cholesky,
+            torch.linalg.norm,
+            torch.special.erf,
+            torch.sparse.mm,
+            torch.fft.fft,
+        ):
+            with self.subTest(func=func):
+                self.assertIs(pickle.loads(pickle.dumps(func)), func)
+                qualified = _get_qualified_name(func)
+                module_name, _, attr = qualified.rpartition(".")
+                module = importlib.import_module(module_name)
+                self.assertIs(getattr(module, attr), func)
+                # The C name resolves but is not public API surface.
+                self.assertNotIn(attr, dir(module))
+
+    def test_linalg_error_pickle(self):
+        self.assertEqual(torch.linalg.LinAlgError.__module__, "torch.linalg")
+        self.assertEqual(torch.linalg.LinAlgError.__qualname__, "LinAlgError")
+        self.assertIs(
+            pickle.loads(pickle.dumps(torch.linalg.LinAlgError)),
+            torch.linalg.LinAlgError,
+        )
+        err = pickle.loads(pickle.dumps(torch.linalg.LinAlgError("boom")))
+        self.assertIs(type(err), torch.linalg.LinAlgError)
+        self.assertEqual(str(err), "boom")
 
 
 if __name__ == "__main__":
