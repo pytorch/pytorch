@@ -27,7 +27,10 @@ from torch.testing._internal.common_cuda import (
     TEST_CUSPARSE_GENERIC,
     TEST_HIPSPARSE_GENERIC,
 )
-from torch.testing._internal.common_dtype import get_all_dtypes
+from torch.testing._internal.common_dtype import (
+    get_all_dtypes,
+    get_unsupported_dtypes_for_device,
+)
 from torch.testing._internal.common_utils import (
     _omit_skipped_tests,
     _TestParametrizer,
@@ -1109,6 +1112,18 @@ class PrivateUse1TestBase(DeviceTypeTestBase):
             if idx != primary_device_idx
         ]
         return [prim_device] + non_primary_devices
+
+    @classmethod
+    def _get_dtypes(cls, test):
+        dtypes = super()._get_dtypes(test)
+        unsupported = get_unsupported_dtypes_for_device(cls.device_type)
+        if dtypes is None or not unsupported:
+            return dtypes
+        return tuple(
+            d
+            for d in dtypes
+            if not any(x in unsupported for x in (d if isinstance(d, (tuple, list)) else (d,)))
+        )
 
     @classmethod
     def setUpClass(cls):

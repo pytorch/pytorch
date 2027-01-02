@@ -54,7 +54,7 @@ from torch.testing._internal.common_device_type import \
      DeviceTypeTestBase, PrivateUse1TestBase, preserves_device_selection, MPSTestBase, CPUTestBase, onlyAccelerator)
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal import common_cuda, opinfo
-from torch.testing._internal.common_dtype import all_types_and_complex_and, floating_types
+from torch.testing._internal.common_dtype import all_types_and_complex_and, floating_types, get_unsupported_dtypes_for_device
 from torch.testing._internal.common_modules import modules, module_db, ModuleInfo
 from torch.testing._internal.opinfo.core import SampleInput, DecorateInfo, OpInfo
 import operator
@@ -611,6 +611,18 @@ instantiate_device_type_tests(TestTesting, globals())
 
 
 class TestFrameworkUtils(TestCase):
+
+    def test_unsupported_dtypes_for_device(self):
+        self.assertEqual(get_unsupported_dtypes_for_device("cpu"), set())
+        acc = torch.device(torch._C._get_privateuse1_backend_name())
+        capability = {"supported_dtypes": {torch.float32}}
+        with (
+            unittest.mock.patch("torch.accelerator.current_accelerator", return_value=acc),
+            unittest.mock.patch("torch.accelerator.get_device_capability", return_value=capability),
+        ):
+            unsupported = get_unsupported_dtypes_for_device("privateuse1")
+        self.assertIn(torch.float64, unsupported)
+        self.assertNotIn(torch.float32, unsupported)
 
     def test_rocm_version_uses_sdk_version(self):
         with (

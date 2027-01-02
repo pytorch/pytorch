@@ -247,6 +247,25 @@ def get_all_int_dtypes() -> list[torch.dtype]:
     return [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64]
 
 
+def get_unsupported_dtypes_for_device(device_type: str) -> set[torch.dtype]:
+    """Return the dtypes a PrivateUse1 accelerator declares as unsupported.
+
+    Uses ``torch.accelerator.get_device_capability()``, whose ``supported_dtypes``
+    entry lists the dtypes the device can allocate. Returns an empty set for any
+    other device type, or when the PrivateUse1 backend is not the current accelerator.
+    """
+    backend = torch._C._get_privateuse1_backend_name()
+    if device_type not in ("privateuse1", backend):
+        return set()
+    acc = torch.accelerator.current_accelerator()
+    if acc is None or acc.type != backend:
+        return set()
+    supported = torch.accelerator.get_device_capability(acc).get("supported_dtypes")
+    if supported is None:
+        return set()
+    return set(get_all_dtypes(include_complex=True, include_complex32=True)) - supported
+
+
 def get_all_fp_dtypes(include_half=True, include_bfloat16=True) -> list[torch.dtype]:
     dtypes = [torch.float32, torch.float64]
     if include_half:
