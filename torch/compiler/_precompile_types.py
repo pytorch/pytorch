@@ -115,9 +115,11 @@ class PrecompileSummary:
         backend_graphs: Compiled backend graphs.
         bypassed: The ``co_name`` of each frame the package holds nothing
             servable for: no compile of the frame recorded a guarded code and
-            one was bypassed (its guards could not be serialized, or its graph
-            held parameters by static address), or a backend artifact was
-            missing when the package was saved. A graphless frame run as plain
+            one was bypassed (its guards could not be serialized, its graph
+            held parameters by static address, or it used a construct a
+            package cannot carry, such as an ``assume_constant_result`` tensor
+            constant), or a backend artifact was missing when the package was
+            saved. A graphless frame run as plain
             Python (see ``frames``) is not listed. Not an eager fallback: the
             frame ran compiled during capture, but the package kept no variant
             of it a load can serve, so a call that reaches it raises.
