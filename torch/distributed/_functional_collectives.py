@@ -2111,18 +2111,13 @@ These schemas intentionally match torch.distributed.distributed_c10d.* ops that 
 """
 
 
-_ASYNC_OP_REMAP_ERROR = (
-    "Dynamo can only remap synchronous torch.distributed collectives "
-    "(async_op=False) to functional collectives. If your program does not need "
-    "the Work handle, set async_op=False. Otherwise, rewrite the collective "
-    "with torch.distributed.functional_collectives and synchronize the "
-    "returned tensor with wait_tensor or wait_tensors. Tracking issue: "
-    "https://github.com/pytorch/pytorch/issues/119890"
-)
-
-
-def _raise_async_op_remap_error() -> None:
-    raise AssertionError(_ASYNC_OP_REMAP_ERROR)
+def _raise_if_async_op(async_op: bool) -> None:
+    if async_op:
+        raise AssertionError(
+            "Dynamo cannot remap an asynchronous in-place collective because "
+            "the returned Work object is not traceable. Use the corresponding "
+            "torch.distributed._functional_collectives operation instead."
+        )
 
 
 def all_gather_tensor_inplace(
@@ -2191,8 +2186,7 @@ def all_reduce_inplace(
     *,
     config=None,
 ):
-    if async_op:
-        _raise_async_op_remap_error()
+    _raise_if_async_op(async_op)
 
     group = group or dist.group.WORLD
     if group is None:
@@ -2235,6 +2229,7 @@ def all_gather_inplace(
     *,
     config=None,
 ):
+    _raise_if_async_op(async_op)
     if async_op:
         _raise_async_op_remap_error()
     if tensor.dim() != 0 and not all(t.size(0) == tensor.size(0) for t in tensor_list):
@@ -2273,6 +2268,7 @@ def reduce_scatter_inplace(
     *,
     config=None,
 ):
+    _raise_if_async_op(async_op)
     if async_op:
         _raise_async_op_remap_error()
     if not all(t.size() == output.size() for t in input_list):
