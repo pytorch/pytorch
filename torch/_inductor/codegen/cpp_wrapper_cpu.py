@@ -4809,6 +4809,8 @@ if (!custom_op_wrapper) {
         val_is_scalar = isinstance(val, (bool, complex, float, int, *SymTypes))
         if isinstance(type_, torch.TensorType) and val_is_scalar:
             val_str = self.val_to_arg_str_for_prim_type(val, None)
+            if (dtype := type_.dtype()) is not None:
+                val_str = f"static_cast<{DTYPE_TO_CPP[dtype]}>({val_str})"
             return self.codegen_scalar_to_tensor(val_str)
 
         return self.val_to_arg_str_for_prim_type(val, type_)
