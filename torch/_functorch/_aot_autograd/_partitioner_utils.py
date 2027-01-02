@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 import torch
 import torch.fx as fx
 from torch._library.fake_class_registry import FakeScriptObject
-from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import is_sym_node, py_sym_types
 from torch.fx.experimental.symbolic_shapes import optimization_hint
 from torch.utils.checkpoint import CheckpointPolicy
@@ -19,7 +18,7 @@ from .descriptors import (
     SavedForBackwardsAOTOutput,
 )
 from .graph_compile import is_opaque_node
-from .utils import _is_bwd_seed_offset, _is_tangent
+from .utils import _is_backward_state, _is_bwd_seed_offset, _is_tangent
 
 
 if TYPE_CHECKING:
@@ -139,8 +138,9 @@ def _find_saved_tensors_vc_fw_insert_idx(
 ) -> int:
     # Forward outputs place saved activations as:
     #   [...fwd_outputs, saved_tensors_vc, saved_tensors_no_vc, saved_opaque, saved_symints]
-    # (matching ViewAndMutationMeta.tensors_saved_for_backwards_with_vc_check_slice).
-    # Scan backward from the tail to the end of saved_tensors_vc, never crossing num_fwd_outputs.
+    # Scan backward from the tail to the end of saved_tensors_vc (matching the
+    # end of ViewAndMutationMeta.tensors_saved_for_backwards_with_vc_check_slice),
+    # never crossing num_fwd_outputs.
     idx = len(fw_outputs)
     while idx > num_fwd_outputs:
         node = fw_outputs[idx - 1]
@@ -159,12 +159,15 @@ def _find_saved_tensors_vc_fw_insert_idx(
 
 
 def _find_saved_tensors_vc_bw_insert_before(
-    bw_placeholders: Sequence[fx.Node],
-) -> fx.Node | None:
+    bw_graph: fx.Graph,
+) -> fx.Node:
     # Backward inputs place saved activations as:
     #   [saved_symints, saved_tensors_vc, saved_tensors_no_vc, saved_opaque, tangents, ...]
-    # Return the first placeholder after saved_tensors_vc so extra saved tensors stay
-    # before no_vc, opaque, trailing symints, tangents, seed/offset, BackwardState, and RNG inputs.
+    # Return the node to insert new saved_tensors_vc placeholders before so extra
+    # saved tensors stay before no_vc, opaque, trailing symints, tangents,
+    # seed/offset, BackwardState, and RNG inputs (falling back right after the
+    # last placeholder, or the first node when there are no placeholders).
+    bw_placeholders = list(bw_graph.find_nodes(op="placeholder"))
     seen_non_sym = False
     for node in bw_placeholders:
         if not seen_non_sym and is_sym_node(node):
@@ -176,14 +179,11 @@ def _find_saved_tensors_vc_bw_insert_before(
             or is_sym_node(node)
             or _is_tangent(node)
             or _is_bwd_seed_offset(node)
-            or (
-                node.op == "placeholder"
-                and isinstance(node.meta.get("val"), BackwardState)
-            )
+            or _is_backward_state(node)
             or isinstance(node.meta.get("val"), torch.Generator)
         ):
             return node
-    return None
+    return bw_placeholders[-1].next if bw_placeholders else next(iter(bw_graph.nodes))
 
 
 def _splice_saved_vc_output_meta(
