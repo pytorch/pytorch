@@ -35,7 +35,7 @@ might be used interchangeably in this documentation.
 :::
 
 `torch.compile` compiles while your program runs. To compile ahead of time, use the
-prototype `torch.precompile` API (a short name for `torch.compiler.precompile`). It
+`torch.precompile` API (a short name for `torch.compiler.precompile`). It
 captures a whole computation -- `fn(model, x)`, with the model(s) passed as arguments --
 from the caller's own calls and lowers it to a self-contained, runnable Python source
 artifact plus an acceleration cache that a fresh process reloads. No weights are baked in,

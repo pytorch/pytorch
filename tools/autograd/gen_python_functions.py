@@ -268,6 +268,17 @@ def is_py_special_function(f: NativeFunction) -> bool:
     return f.python_module == "special"
 
 
+_PY_FUNCTION_MODULES = (
+    (is_py_nn_function, "torch.nn", "python_nn_functions.cpp", True),
+    (is_py_fft_function, "torch.fft", "python_fft_functions.cpp", True),
+    (is_py_linalg_function, "torch.linalg", "python_linalg_functions.cpp", True),
+    (is_py_nested_function, "torch.nested", "python_nested_functions.cpp", False),
+    (is_py_sparse_function, "torch.sparse", "python_sparse_functions.cpp", True),
+    (is_py_special_function, "torch.special", "python_special_functions.cpp", True),
+)
+_PY_FUNCTION_PREDICATES = (is_py_torch_function, *(p for p, *_ in _PY_FUNCTION_MODULES))
+
+
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
 #
 #                            Main Function
@@ -315,64 +326,16 @@ def gen(
         symint=symint,
     )
 
-    create_python_bindings(
-        fm,
-        functions,
-        is_py_nn_function,
-        "torch.nn",
-        "python_nn_functions.cpp",
-        method=False,
-        symint=symint,
-    )
-
-    create_python_bindings(
-        fm,
-        functions,
-        is_py_fft_function,
-        "torch.fft",
-        "python_fft_functions.cpp",
-        method=False,
-        symint=symint,
-    )
-
-    create_python_bindings(
-        fm,
-        functions,
-        is_py_linalg_function,
-        "torch.linalg",
-        "python_linalg_functions.cpp",
-        method=False,
-        symint=symint,
-    )
-
-    create_python_bindings(
-        fm,
-        functions,
-        is_py_nested_function,
-        "torch.nested",
-        "python_nested_functions.cpp",
-        method=False,
-    )
-
-    create_python_bindings(
-        fm,
-        functions,
-        is_py_sparse_function,
-        "torch.sparse",
-        "python_sparse_functions.cpp",
-        method=False,
-        symint=symint,
-    )
-
-    create_python_bindings(
-        fm,
-        functions,
-        is_py_special_function,
-        "torch.special",
-        "python_special_functions.cpp",
-        method=False,
-        symint=symint,
-    )
+    for pred, module, filename, pass_symint in _PY_FUNCTION_MODULES:
+        create_python_bindings(
+            fm,
+            functions,
+            pred,
+            module,
+            filename,
+            method=False,
+            symint=symint if pass_symint else True,
+        )
 
     # Currently, we only use `functions` to generate `return_types` bindings.
     # All methods which return structseq have function variant at this point.
@@ -988,7 +951,7 @@ def method_impl(
 
 
 # Keep in sync with TORCH_FAST_PARSE_KW in python_arg_parser_fast.h.
-# Exact-type only (no Python callbacks); failed fast-path locals are
+# Exact-type only (no Python conversion protocols); failed fast-path locals are
 # block-scoped and discarded before PythonArgParser fallback.
 _FAST_KW_NAMES = frozenset(
     {
@@ -1243,20 +1206,10 @@ if (${cond}) {
 """
 )
 
-PY_FAST_PATH_BRANCH = CodeTemplate(
-    """\
-{
-  ${stmts}
-}
-"""
-)
+PY_FAST_PATH_BRANCH = CodeTemplate("{\n  ${stmts}\n}\n")
 
 PY_FAST_PATH = CodeTemplate(
-    """\
-if (torch::fast_parse::can_use_fast_path(${self_expr})) {
-  ${branches}
-}
-"""
+    "if (torch::fast_parse::can_use_fast_path(${self_expr})) {\n  ${branches}\n}\n"
 )
 
 
@@ -1277,7 +1230,7 @@ def _emit_fast_dispatch_call(
             callee=cpp_dispatch_target(f),
             dargs=", ".join(cpp_dispatch_exprs(f, python_signature=ps)),
             cargs=", ".join(expr_map[la.name] for la in largs),
-        ).rstrip("\n")
+        )
 
     return go(f)
 
@@ -1317,7 +1270,7 @@ def emit_fast_path(
     return PY_FAST_PATH.substitute(
         self_expr="self_" if method else "nullptr",
         branches=branches,
-    ).rstrip("\n")
+    )
 
 
 def _try_emit_fast_path_branch(
@@ -1390,9 +1343,9 @@ def _try_emit_fast_path_branch(
 
     topt_init: list[str] = []
     if has_toptions:
-        # Guard ps.method defensively: methods like to.dtype_layout carry
-        # TensorOptions without requires_grad and are only excluded via
-        # _SKIP_PYTHON_BINDINGS.
+        # Regular method bindings guard device init with tensor_has_dispatch(self)
+        # (torchgen/api/python.py), whereas the fast path calls
+        # maybe_initialize_device unconditionally; exclude ps.method as belt-and-braces.
         if ps.method or any(req not in m for req in TENSOR_OPTIONS_FIELDS):
             return ""
         topt_init = [
@@ -1414,7 +1367,7 @@ def _try_emit_fast_path_branch(
             return ""
         body = PY_FAST_PATH_OUT.substitute(
             out_var=out_var, base_call=base_call, out_call=out_call
-        ).rstrip("\n")
+        )
 
     fp = "torch::fast_parse"
     tlist = ", ".join(f"{fp}::{t}" for t in pos_tags)
@@ -1440,10 +1393,8 @@ def _try_emit_fast_path_branch(
     else:
         cond = f"kwnames == nullptr && {pos_check}"
 
-    if_stmt = PY_FAST_PATH_IF.substitute(cond=cond, body=[*topt_init, body]).rstrip(
-        "\n"
-    )
-    return PY_FAST_PATH_BRANCH.substitute(stmts=[*decls, if_stmt]).rstrip("\n")
+    if_stmt = PY_FAST_PATH_IF.substitute(cond=cond, body=[*topt_init, body])
+    return PY_FAST_PATH_BRANCH.substitute(stmts=[*decls, if_stmt])
 
 
 def gen_has_torch_function_check(

@@ -674,7 +674,14 @@ class CeilDiv(sympy.Function):
         base = sympy.sympify(base)
         divisor = sympy.sympify(divisor)
         try:
-            if sympy.gcd(base, divisor) == divisor:
+            if (
+                isinstance(divisor, sympy.Integer)
+                and divisor > 1
+                and _is_wide_add(base)
+            ):
+                if all(_is_integer(term / divisor) for term in base.args):
+                    return CleanDiv(base, divisor)
+            elif sympy.gcd(base, divisor) == divisor:
                 return CleanDiv(base, divisor)
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276
