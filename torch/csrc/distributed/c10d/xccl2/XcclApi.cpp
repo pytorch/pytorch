@@ -14,6 +14,15 @@ std::string_view DefaultXcclApi::getErrorString(onecclResult_t result) {
   return error_string ? std::string_view(error_string) : std::string_view{};
 }
 
+std::string DefaultXcclApi::getLastError(onecclComm_t comm) {
+  if (comm == nullptr) {
+    return std::string();
+  }
+  std::lock_guard<std::mutex> lock(api_mutex_);
+  const char* last_error = onecclGetLastError(comm);
+  return last_error ? std::string(last_error) : std::string();
+}
+
 onecclResult_t DefaultXcclApi::setDevice(int device) {
   std::lock_guard<std::mutex> lock(api_mutex_);
   return onecclSetDevice(device);
