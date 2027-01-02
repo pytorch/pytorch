@@ -1246,26 +1246,15 @@ def aot_module_simplified(
             disable_functionalization=disable_functionalization,
         )
 
-        compiled_fn = None
-
-        if (
-            isinstance(fw_compiler, SerializableAOTDispatchCompiler)
-            or torch._functorch.config.force_autograd_cache
-        ):
-            local = should_use_local_autograd_cache()
-            remote = should_use_remote_autograd_cache()
-            if local or remote:
-                set_feature_use("aot_autograd_remote_cache", remote)
-                compiled_fn, aot_config = AOTAutogradCache.try_load(
-                    mod,
-                    fake_flat_args,
-                    aot_config,
-                    compiler_config_extra,
-                    local,
-                    remote,
-                    act_input_paths,
-                    compile_region_name=compile_region_name,
-                )
+        compiled_fn, aot_config = _try_load_from_autograd_cache(
+            mod,
+            fw_compiler,
+            fake_flat_args,
+            aot_config,
+            compiler_config_extra,
+            act_input_paths,
+            compile_region_name,
+        )
 
         if compiled_fn is None:
             if (
@@ -1342,6 +1331,38 @@ def aot_module_simplified(
     if aot_config.precompile_backend_id is not None:
         _backend_id_of_returned[forward] = aot_config.precompile_backend_id
     return forward
+
+
+def _try_load_from_autograd_cache(
+    mod: torch.fx.GraphModule | torch._dynamo.utils.GmWrapper,
+    fw_compiler: AOTDispatchCompiler,
+    fake_flat_args: FakifiedFlatArgs,
+    aot_config: AOTConfig,
+    compiler_config_extra: CompilerConfigExtra | None,
+    act_input_paths: list[ActInputPath],
+    compile_region_name: str | None,
+) -> tuple[Callable[..., Any] | None, AOTConfig]:
+    compiled_fn = None
+
+    if (
+        isinstance(fw_compiler, SerializableAOTDispatchCompiler)
+        or torch._functorch.config.force_autograd_cache
+    ):
+        local = should_use_local_autograd_cache()
+        remote = should_use_remote_autograd_cache()
+        if local or remote:
+            set_feature_use("aot_autograd_remote_cache", remote)
+            compiled_fn, aot_config = AOTAutogradCache.try_load(
+                mod,
+                fake_flat_args,
+                aot_config,
+                compiler_config_extra,
+                local,
+                remote,
+                act_input_paths,
+                compile_region_name=compile_region_name,
+            )
+    return compiled_fn, aot_config
 
 
 def boxed_nop_preserve_node_meta(
