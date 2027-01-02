@@ -7750,6 +7750,19 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         check(2, 3, 5, 5)
 
     @skipCPUIfNoLapack
+    @dtypes(torch.double, torch.cdouble)
+    def test_matrix_power_int64_limits(self, device, dtype):
+        "Regression test for https://github.com/pytorch/pytorch/issues/211537"
+        # Swapping two rows is its own inverse, so its powers are exact
+        p = torch.tensor([[0, 1, 0], [1, 0, 0], [0, 0, 1]], dtype=dtype, device=device)
+        eye = torch.eye(3, dtype=dtype, device=device)
+        for n, expected in ((-(2**63), eye), (2**63 - 1, p)):
+            self.assertEqual(torch.linalg.matrix_power(p, n), expected)
+            out = torch.empty_like(p)
+            torch.linalg.matrix_power(p, n, out=out)
+            self.assertEqual(out, expected)
+
+    @skipCPUIfNoLapack
     @dtypes(torch.float, torch.complex64)
     def test_linalg_matrix_exp_utils(self, device, dtype):
         # test linear combination

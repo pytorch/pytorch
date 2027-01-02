@@ -659,13 +659,14 @@ Tensor linalg_matrix_power_impl(
 
   // For negative n we inverte the input matrix before raising to power abs(n)
   auto a = n < 0 ? at::linalg_inv(self) : self;
-  n = std::abs(n);
+  // std::abs(n) is undefined for n == INT64_MIN, so take the magnitude as unsigned
+  uint64_t m = n < 0 ? -static_cast<uint64_t>(n) : static_cast<uint64_t>(n);
 
   // Fast paths for small powers
-  if (n == 2) {
+  if (m == 2) {
     return _out.has_value() ? at::matmul_out(out, a, a) : at::matmul(a, a);
   }
-  if (n == 3) {
+  if (m == 3) {
     return _out.has_value() ? at::matmul_out(out, at::matmul(a, a), a)
                             : at::matmul(at::matmul(a, a), a);
   }
@@ -678,12 +679,12 @@ Tensor linalg_matrix_power_impl(
   // number of bits + number of bits that equal 1 ~ O(log n)
   // instead of O(n)
   Tensor z, result;
-  while (n > 0) {
-    const auto bit = n % 2;
-    n = n / 2;
+  while (m > 0) {
+    const auto bit = m % 2;
+    m = m / 2;
     z = z.defined() ? at::matmul(z, z) : a;
     if (bit == 1) {
-      if (_out.has_value() && n <= 0) {
+      if (_out.has_value() && m == 0) {
         // Last multiplication can use the out version
         return result.defined() ? at::matmul_out(out, result, z) : out.copy_(z);
       }
