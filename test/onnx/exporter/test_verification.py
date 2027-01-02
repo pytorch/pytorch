@@ -11,6 +11,7 @@ from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import HardwareClassification
 
 
+@common_utils.instantiate_parametrized_tests
 class VerificationInfoTest(common_utils.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -51,6 +52,81 @@ class VerificationInfoTest(common_utils.TestCase):
         )
         self.assertEqual(verification_info.expected_dtype, torch.int64)
         self.assertEqual(verification_info.actual_dtype, torch.int64)
+
+    @common_utils.parametrize(
+        "dtype, expected_value, actual_value, expected_diff",
+        [
+            common_utils.subtest((torch.int8, 127, -128, 255.0), name="int8_extremes"),
+            common_utils.subtest((torch.uint8, 0, 255, 255.0), name="uint8_extremes"),
+            common_utils.subtest(
+                (torch.int16, 32767, -32768, 65535.0), name="int16_extremes"
+            ),
+            common_utils.subtest(
+                (torch.uint16, 0, 65535, 65535.0), name="uint16_extremes"
+            ),
+            common_utils.subtest(
+                (torch.int32, 2147483647, -2147483648, 4294967295.0),
+                name="int32_extremes",
+            ),
+            common_utils.subtest(
+                (torch.uint32, 0, 4294967295, 4294967295.0),
+                name="uint32_extremes",
+            ),
+            common_utils.subtest(
+                (
+                    torch.int64,
+                    torch.iinfo(torch.int64).max,
+                    torch.iinfo(torch.int64).min,
+                    float(torch.iinfo(torch.int64).max)
+                    - float(torch.iinfo(torch.int64).min),
+                ),
+                name="int64_extremes",
+            ),
+            common_utils.subtest(
+                (torch.int64, 2**53 + 1, 2**53, 1.0), name="int64_adjacent_large"
+            ),
+            common_utils.subtest(
+                (torch.uint64, 2**53 + 1, 2**53, 1.0), name="uint64_adjacent_large"
+            ),
+            common_utils.subtest(
+                (torch.uint64, torch.iinfo(torch.uint64).max, 0, float(2**64 - 1)),
+                name="uint64_max",
+            ),
+        ],
+    )
+    def test_from_tensors_integer_overflow(
+        self, dtype, expected_value, actual_value, expected_diff
+    ):
+        # Integer subtraction must not wrap, and promotion must not hide
+        # differences between adjacent int64/uint64 values above 2**53.
+        expected = torch.tensor([expected_value], dtype=dtype)
+        actual = torch.tensor([actual_value], dtype=dtype)
+        verification_info = _verification.VerificationInfo.from_tensors(
+            "integer_overflow", expected, actual
+        )
+        self.assertEqual(verification_info.max_abs_diff, expected_diff, atol=0, rtol=0)
+
+    def test_from_tensors_mixed_integer_dtypes(self):
+        # Mixed signed/unsigned comparisons must not raise during the mismatch
+        # check. Values here are exactly representable in float64.
+        cases = (
+            (torch.int64, torch.uint64, 1, 2, 1.0),
+            (torch.uint8, torch.int8, 200, -1, 201.0),
+            (torch.int32, torch.uint32, -1, 1, 2.0),
+            # These values collapse to the same float64 representation.
+            (torch.int64, torch.uint64, 2**53 + 1, 2**53, 1.0),
+            (torch.uint64, torch.int64, 2**53 + 1, 2**53, 1.0),
+            # Equal bit patterns with different signed interpretations differ.
+            (torch.int64, torch.uint64, -1, 2**64 - 1, float(2**64)),
+        )
+        for expected_dtype, actual_dtype, expected_value, actual_value, diff in cases:
+            with self.subTest(expected_dtype=expected_dtype, actual_dtype=actual_dtype):
+                info = _verification.VerificationInfo.from_tensors(
+                    "mixed_integer_dtypes",
+                    torch.tensor([expected_value], dtype=expected_dtype),
+                    torch.tensor([actual_value], dtype=actual_dtype),
+                )
+                self.assertEqual(info.max_abs_diff, diff, atol=0, rtol=0)
 
     def test_asdict(self):
         # Test the asdict method

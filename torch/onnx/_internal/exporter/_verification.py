@@ -36,7 +36,10 @@ class VerificationInfo:
 
     Attributes:
         name: The name of the value (output or intermediate).
-        max_abs_diff: The maximum absolute difference between the expected and actual values.
+        max_abs_diff: The maximum absolute difference between the expected and actual
+            values. For integer tensors, the reported difference is computed after
+            float64 promotion and may be approximate for int64/uint64 values above
+            2**53; mismatches that round to zero are reported as 1.0.
         max_rel_diff: The maximum relative difference between the expected and actual values.
         abs_diff_hist: A tuple of tensors representing the histogram of absolute differences.
             The first tensor is the histogram counts and the second tensor is the bin edges.
@@ -129,12 +132,35 @@ def _compare_tensors(
     actual = actual.detach().cpu()
     if expected.numel() == 0 or actual.numel() == 0:
         return math.inf, math.inf, torch.tensor(math.inf), torch.tensor(math.inf)
+    integer_mismatch = None
     if expected.dtype == torch.bool:
         expected = expected.to(torch.float32)
         actual = actual.to(torch.float32)
+    elif (
+        not expected.is_floating_point()
+        and not expected.is_complex()
+        and not actual.is_floating_point()
+        and not actual.is_complex()
+    ):
+        # Compare integer bit patterns before promotion so subtraction cannot
+        # overflow and mixed signed/unsigned comparisons remain well-defined.
+        expected_int64 = expected.to(torch.int64)
+        actual_int64 = actual.to(torch.int64)
+        integer_mismatch = expected_int64 != actual_int64
+        signed_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64)
+        if expected.dtype in signed_dtypes and actual.dtype not in signed_dtypes:
+            integer_mismatch |= expected < 0
+        elif actual.dtype in signed_dtypes and expected.dtype not in signed_dtypes:
+            integer_mismatch |= actual < 0
+        expected = expected.to(torch.float64)
+        actual = actual.to(torch.float64)
     if torch.is_complex(expected):
         expected = torch.view_as_real(expected)
     abs_diff = torch.abs(expected - actual)
+    if integer_mismatch is not None:
+        # float64 cannot distinguish every int64/uint64 value. Keep any real
+        # integer mismatch visible even when promotion rounds its difference to 0.
+        abs_diff.masked_fill_((abs_diff == 0) & integer_mismatch, 1)
     eps = 1e-7
     normalizer = torch.abs(expected) + eps
     rel_diff = abs_diff / normalizer

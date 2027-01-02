@@ -1208,18 +1208,24 @@ class InputObserver:
                         success = False
                         error = "not the same type"
                         break
-                    err = (torch_tensor - ort_tensor).abs().max().item()
-                    err_abs = max(err_abs, err)
+                    if torch_tensor.is_floating_point() or torch_tensor.is_complex():
+                        expected_for_diff = torch_tensor
+                        ort_for_diff = ort_tensor
+                        integer_mismatch = None
+                    else:
+                        expected_for_diff = torch_tensor.to(torch.float64)
+                        ort_for_diff = ort_tensor.to(torch.float64)
+                        integer_mismatch = torch_tensor != ort_tensor
+
+                    abs_diff = (expected_for_diff - ort_for_diff).abs()
+                    if integer_mismatch is not None:
+                        # float64 cannot distinguish every int64/uint64 value.
+                        # Preserve a nonzero mismatch if promotion rounds it to zero.
+                        abs_diff.masked_fill_(integer_mismatch & (abs_diff == 0), 1)
+                    err_abs = max(err_abs, abs_diff.max().item())
                     if err_abs > atol:
                         success = False
-                    err = (
-                        (
-                            (torch_tensor - ort_tensor).abs()
-                            / (torch_tensor.abs() + rtol)
-                        )
-                        .max()
-                        .item()
-                    )
+                    err = (abs_diff / (expected_for_diff.abs() + rtol)).max().item()
                     err_rel = max(err_rel, err)
                     if err_rel > rtol:
                         success = False
