@@ -5659,6 +5659,21 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             torch.matmul(a, b, out=c)
 
     @dtypes(torch.float, torch.complex64)
+    @parametrize("rhs_shape", [(4,), (4, 5)])
+    def test_matmul_folded_strided_out(self, device, dtype, rhs_shape):
+        a = make_tensor((2, 3, 4), device=device, dtype=dtype)
+        b = make_tensor(rhs_shape, device=device, dtype=dtype)
+        expected = a @ b
+        # Folding the leading dimensions of this slice requires a copy.
+        base = torch.zeros((2, 2, *expected.shape[1:]), device=device, dtype=dtype)
+        out = base[:, 1]
+        strides = out.stride()
+        self.assertIs(torch.matmul(a, b, out=out), out)
+        self.assertEqual(out.stride(), strides)
+        self.assertEqual(base[:, 1], expected)
+        self.assertEqual(base[:, 0], torch.zeros_like(base[:, 0]))
+
+    @dtypes(torch.float, torch.complex64)
     def test_matmul_vector_matrix_out(self, device, dtype):
         a = make_tensor((4,), device=device, dtype=dtype)
         b = make_tensor((4, 3), device=device, dtype=dtype)
