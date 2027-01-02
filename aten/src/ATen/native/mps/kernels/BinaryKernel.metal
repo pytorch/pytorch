@@ -534,11 +534,12 @@ struct lcm_functor {
     if (g == 0) {
       return 0;
     }
-    // `auto` keeps the C++ integer-promoted type (sub-int types widen to int),
-    // so the abs matches the CPU/CUDA kernels: abs is taken before narrowing
-    // back to T on return. Divide before multiplying to limit overflow.
-    auto r = a / g * b;
-    return ::metal::abs(r);
+    if IF_CONSTEXPR (::metal::is_unsigned_v<T>) {
+      // ushort promotes to signed int, which can overflow in the product.
+      using U = ::metal::make_unsigned_t<decltype(a / g)>;
+      return static_cast<U>(a / g) * b;
+    }
+    return ::metal::abs(a / g * b);
   }
 };
 
@@ -602,7 +603,10 @@ struct logical_xor_functor {
   REGISTER_BINARY_OP(NAME, int, int);            \
   REGISTER_BINARY_OP(NAME, short, short);        \
   REGISTER_BINARY_OP(NAME, uchar, uchar);        \
-  REGISTER_BINARY_OP(NAME, char, char)
+  REGISTER_BINARY_OP(NAME, char, char);          \
+  REGISTER_BINARY_OP(NAME, ushort, ushort);      \
+  REGISTER_BINARY_OP(NAME, uint, uint);          \
+  REGISTER_BINARY_OP(NAME, ulong, ulong)
 
 #define REGISTER_INTEGER_BINARY_OP(NAME)    \
   REGISTER_INTEGER_BINARY_OP_NO_BOOL(NAME); \
@@ -615,6 +619,11 @@ struct logical_xor_functor {
   REGISTER_BINARY_OP(NAME, uchar, float);  \
   REGISTER_BINARY_OP(NAME, char, float);   \
   REGISTER_BINARY_OP(NAME, bool, float)
+
+#define REGISTER_UNSIGNED2FLOAT_BINARY_OP(NAME) \
+  REGISTER_BINARY_OP(NAME, ushort, float);      \
+  REGISTER_BINARY_OP(NAME, uint, float);        \
+  REGISTER_BINARY_OP(NAME, ulong, float)
 
 #define REGISTER_FLOAT_BINARY_OP(NAME)    \
   REGISTER_BINARY_OP(NAME, float, float); \
@@ -673,8 +682,10 @@ struct logical_xor_functor {
 REGISTER_FLOAT_BINARY_OP(hypot);
 REGISTER_FLOAT_BINARY_OP(atan2);
 REGISTER_INT2FLOAT_BINARY_OP(atan2);
+REGISTER_UNSIGNED2FLOAT_BINARY_OP(atan2);
 REGISTER_FLOAT_BINARY_OP(copysign);
 REGISTER_INT2FLOAT_BINARY_OP(copysign);
+REGISTER_UNSIGNED2FLOAT_BINARY_OP(copysign);
 REGISTER_FLOAT_BINARY_OP(fmax);
 REGISTER_FLOAT_BINARY_OP(fmin);
 REGISTER_FLOAT_BINARY_OP(maximum);
@@ -690,6 +701,7 @@ REGISTER_FLOAT_BINARY_OP(logaddexp2);
 REGISTER_INT2FLOAT_BINARY_OP(logaddexp2);
 REGISTER_FLOAT_BINARY_OP(xlogy);
 REGISTER_INT2FLOAT_BINARY_OP(xlogy);
+REGISTER_UNSIGNED2FLOAT_BINARY_OP(xlogy);
 REGISTER_FLOAT_BINARY_OP(xlog1py);
 REGISTER_INT2FLOAT_BINARY_OP(xlog1py);
 REGISTER_FLOAT_BINARY_OP(chebyshev_polynomial_t);
@@ -734,6 +746,7 @@ REGISTER_FLOAT_BINARY_OP(div_trunc);
 REGISTER_INTEGER_BINARY_OP(div_trunc);
 REGISTER_OPMATH_FLOAT_BINARY_OP(div_true);
 REGISTER_INT2FLOAT_BINARY_OP(div_true);
+REGISTER_UNSIGNED2FLOAT_BINARY_OP(div_true);
 REGISTER_OPMATH_FLOAT_BINARY_OP(remainder);
 REGISTER_INTEGER_BINARY_OP(remainder);
 REGISTER_OPMATH_FLOAT_BINARY_OP(fmod);
@@ -773,6 +786,9 @@ REGISTER_BINARY_ALPHA_OP(add_alpha, short, short, short);
 REGISTER_BINARY_ALPHA_OP(add_alpha, uchar, uchar, uchar);
 REGISTER_BINARY_ALPHA_OP(add_alpha, char, char, char);
 REGISTER_BINARY_ALPHA_OP(add_alpha, bool, bool, bool);
+REGISTER_BINARY_ALPHA_OP(add_alpha, ushort, ushort, ushort);
+REGISTER_BINARY_ALPHA_OP(add_alpha, uint, uint, uint);
+REGISTER_BINARY_ALPHA_OP(add_alpha, ulong, ulong, ulong);
 REGISTER_BINARY_ALPHA_OP(lerp_alpha, float, float, float);
 REGISTER_BINARY_ALPHA_OP(lerp_alpha, half, float, half);
 
