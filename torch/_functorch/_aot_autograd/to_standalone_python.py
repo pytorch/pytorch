@@ -185,6 +185,10 @@ def _known_helper_table() -> dict[int, tuple[str, str]]:
     _RT = "from torch._functorch._aot_autograd.standalone_runtime import"
     table: dict[int, tuple[str, str]] = {
         id(torch): ("import torch", "torch"),
+        id(rt._runtime_alias_extent): (
+            f"{_RT} _runtime_alias_extent",
+            "_runtime_alias_extent",
+        ),
         id(rt.normalize_as_list): (f"{_RT} normalize_as_list", "normalize_as_list"),
         id(rt.mark_dynamo_propagated_dynamic_indices): (
             f"{_RT} mark_dynamo_propagated_dynamic_indices",

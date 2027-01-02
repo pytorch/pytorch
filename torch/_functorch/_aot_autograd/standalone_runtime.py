@@ -19,6 +19,7 @@ from torch._prims_common import CUDARngStateHelper
 # would route to its internal AOTAutograd location instead of this stable surface.
 # The same contract covers the get_torch_state_as_tuple and set_new_offset
 # staticmethods of CUDARngStateHelper.
+from ._synthetic_base import _runtime_alias_extent
 from .functional_utils import gen_alias_from_base
 from .runtime_wrappers import (
     _unwrap_tensoralias,
@@ -28,6 +29,7 @@ from .utils import normalize_as_list
 
 
 __all__ = [
+    "_runtime_alias_extent",
     "gen_alias_from_base",
     "_unwrap_tensoralias",
     "mark_dynamo_propagated_dynamic_indices",

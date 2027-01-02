@@ -5,11 +5,14 @@ runtime_wrappers.py uses this, and does the same to the real inputs of each call
 """
 
 import collections
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor
+from torch._prims_common import compute_required_storage_length
+from torch.fx.experimental import _config as symbolic_shapes_config
 from torch.multiprocessing.reductions import StorageWeakRef
+from torch.types import IntLikeType
 
 from .descriptors import AOTInput, SyntheticBaseAOTInput, ViewBaseAOTInput
 from .input_output_analysis import (
@@ -22,6 +25,43 @@ from .utils import strict_zip
 
 
 zip = strict_zip
+
+
+def _runtime_alias_extent(aliases: list[Tensor]) -> IntLikeType:
+    """Match _storage_alias_extent in elements, ignoring empty aliases."""
+    # Contiguous runtime tensors need no stride arithmetic.
+    extent = 0
+    for alias in aliases:
+        size = alias.numel()
+        if not size:
+            continue
+        end = alias.storage_offset()
+        if alias.is_contiguous():
+            end += size
+        else:
+            end += 1
+            for dim, stride in zip(alias.shape, alias.stride()):
+                end += (dim - 1) * stride
+        if end > extent:
+            extent = end
+    return extent
+
+
+def _storage_alias_extent(aliases: list[Tensor]) -> IntLikeType:
+    """Maximum reachable extent in elements for symbolic storage-backed bases."""
+
+    extent: IntLikeType = 0
+    for alias in aliases:
+        length = compute_required_storage_length(
+            alias.shape, alias.stride(), cast(int, alias.storage_offset())
+        )
+        if symbolic_shapes_config.backed_size_oblivious:
+            # A backed size can be zero even though symbolic comparisons
+            # assume it is positive. For nonnegative n, 1 // (n + 1) is
+            # exactly the empty indicator, without a zero/one guard.
+            length = length * (1 - 1 // (alias.numel() + 1))
+        extent = torch.sym_max(extent, length)
+    return extent
 
 
 # Note [Handling mutations on an input that aliases other inputs]
@@ -65,7 +105,8 @@ zip = strict_zip
 #     //     base = a._base
 #     // (2) a and b both don't require gradients. Create a base from the storage
 #     //     assert a._base is None and b._base is None
-#     //     base = torch.Tensor(a.storage())
+#     //     use the whole storage for static inputs, or the maximum reachable
+#     //     extent for symbolic inputs whose fake storage may omit the tail.
 #     a_updated, out = traced_forward(base)
 #     a.copy_(a_updated)
 #     return out
@@ -100,6 +141,7 @@ def merge_view_inputs(
     # The autograd case currently has more restrictions than the inference case.
     is_inference: bool,
     inputs_mutated_in_bw: list[int],
+    dynamic_extent_groups: set[int] | None = None,
 ) -> tuple[list[Any], list[AOTInput], list[int | tuple[int, torch.Tensor]] | None]:
     def _are_differentiable_views(view1: torch.Tensor, view2: torch.Tensor) -> bool:
         if view1 is view2:
@@ -302,7 +344,27 @@ def merge_view_inputs(
             )
             # We don't actually have a convenient way of going from storage -> tensor,
             # So using set_() here (we suffer some minor overhead, but this case is rare).
-            synthetic_base.set_(example_alias.untyped_storage())
+            aliases = [fwd_inputs[j] for j in aliased_input_indices]
+            storage = example_alias.untyped_storage()
+            if any(alias._has_symbolic_sizes_strides for alias in aliases):
+                extent = _storage_alias_extent(aliases)
+                # The aliases already fit in this storage. A fake storage may
+                # have a concrete capacity from the first example; guarding
+                # set_ against that capacity would specialize on its size.
+                shape_env = (
+                    extent.node.shape_env if isinstance(extent, torch.SymInt) else None
+                )
+                if shape_env is not None:
+                    with shape_env.suppress_guards():
+                        synthetic_base.set_(storage, 0, (extent,), (1,))
+                else:
+                    synthetic_base.set_(storage, 0, (extent,), (1,))
+                # Record the choice for runtime codegen before appending this base.
+                if dynamic_extent_groups is not None:
+                    dynamic_extent_groups.add(len(base_args))
+            else:
+                # Static graphs can observe the unused tail via as_strided.
+                synthetic_base.set_(storage)
             synthetic_base_desc = SyntheticBaseAOTInput(fwd_inputs_descs[example_idx])
         else:
             # Case where all of the aliases require gradients, and have the same _base.

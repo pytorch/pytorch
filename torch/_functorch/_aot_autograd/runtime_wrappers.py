@@ -61,7 +61,7 @@ from ._autograd_codegen import (
     _codegen_finalize_forward,
     _codegen_save_from_forward,
 )
-from ._synthetic_base import merge_view_inputs
+from ._synthetic_base import _runtime_alias_extent, merge_view_inputs
 from .codegen import _codegen_normalize_as_list
 from .collect_metadata_analysis import run_functionalized_fw_and_collect_metadata
 from .descriptors import AOTInput, AOTOutput, MetadataMutationAOTOutput, PlainAOTInput
@@ -1827,6 +1827,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     base_groups: dict[int, list[int]] = field(
         default_factory=lambda: collections.defaultdict(list)
     )
+    dynamic_extent_groups: set[int] = field(default_factory=set)
     other_arg_indices: list[int] = field(default_factory=list)
     # Source indices (into aot_config.aot_autograd_arg_pos_to_source) of aliased
     # inputs whose concrete int storage_offset is baked into synthetic-base views.
@@ -1895,6 +1896,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             fw_metadata.input_info,
             is_inference=is_inference,
             inputs_mutated_in_bw=self.inputs_mutated_in_bw,
+            dynamic_extent_groups=self.dynamic_extent_groups,
         )
 
         # Happy path: we don't need synthetic bases
@@ -2082,6 +2084,8 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             args="args",
             artifact_name="synthetic_base_wrapper",
         )
+        if self.dynamic_extent_groups:
+            buf.bind(_extent=_runtime_alias_extent)
         buf.bind(torch=torch, _compiled_fn_=compiled_fn)
 
         with buf.indent():
@@ -2089,6 +2093,15 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             for base_idx in sorted(base_groups):
                 group = base_groups[base_idx]
                 first_orig = group[0]
+                storage = f"args[{first_orig}].untyped_storage()"
+                if base_idx in self.dynamic_extent_groups:
+                    # Match the storage-backed base used at trace time even
+                    # if a later call supplies views with a larger _base.
+                    aliases = ", ".join(f"args[{j}]" for j in group)
+                    buf.writeline(f"_b = args[{first_orig}].new_empty((0,))")
+                    buf.writeline(f"_b.set_({storage}, 0, (_extent([{aliases}]),))")
+                    buf.writeline(f"_bases[{base_idx}] = _b")
+                    continue
                 if len(group) == 1:
                     indices_check = f"args[{first_orig}]._base is not None"
                     base_expr = f"args[{first_orig}]._base"
@@ -2106,7 +2119,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     buf.writeline(
                         f"_b = torch.empty((0,), dtype=args[{first_orig}].dtype, device=args[{first_orig}].device)"
                     )
-                    buf.writeline(f"_b.set_(args[{first_orig}].untyped_storage())")
+                    buf.writeline(f"_b.set_({storage})")
                     buf.writeline(f"_bases[{base_idx}] = _b")
 
             other_items = ", ".join(f"args[{orig}]" for orig in other_indices)
