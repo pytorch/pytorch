@@ -7773,10 +7773,10 @@ def meta_quantize_tensor(
     )
     from torch.nn.functional import SwizzleType
 
-    if input.device.type not in ("cuda", "meta") or (
+    if input.device.type not in ("cuda", "mps", "meta") or (
         input.device.type == "cuda" and torch.version.hip is not None
     ):
-        raise RuntimeError("quantize_tensor requires an NVIDIA CUDA tensor")
+        raise RuntimeError("quantize_tensor requires an NVIDIA CUDA or MPS tensor")
     torch._check_value(
         input.dtype in (torch.float16, torch.bfloat16, torch.float32),
         lambda: "quantize_tensor supports only fp16, bf16, and fp32 input",
@@ -7796,6 +7796,7 @@ def meta_quantize_tensor(
         False,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
+        enforce_tma_alignment=swizzle_type == SwizzleType.SWIZZLE_32_4_4.value,
     )
 
 
