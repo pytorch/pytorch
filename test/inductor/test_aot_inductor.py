@@ -4323,6 +4323,18 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             args = inputs()
             self.assertEqual(compiled(*args), model(*args))
 
+    def test_while_loop_zero_trip_result_not_reused(self):
+        # With no iteration the loop returns its initial value, whose buffer
+        # must not be reused for a later value while the result still lives.
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                (out,) = torch.while_loop(
+                    lambda t: t.sum() > 1e6, lambda t: (t + 1,), (x.sin(),)
+                )
+                return out, out.cos() + x
+
+        self.check_model(Model(), (torch.randn(8, 16, device=self.device),))
+
     def test_while_loop_nested(self):
         inputs = (
             torch.randn((10, 20), device=self.device),
