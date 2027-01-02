@@ -1238,6 +1238,15 @@ class AutogradCompilerInstance:
             return True
         return False
 
+    def _hook_nodes(self, hook_type: HookType) -> list[Any]:
+        return [
+            node
+            for node in self.fx_tracer.graph.find_nodes(
+                op="call_function", target=call_hook
+            )
+            if node.kwargs.get("hook_type", None) == hook_type
+        ]
+
     def reorder_accumulate_grad_nodes(self) -> None:
         """
         Usage of AOTAutograd causes all the accumulate_grad_ nodes to get pushed to the end of
@@ -1272,12 +1281,7 @@ class AutogradCompilerInstance:
         """
         We can delay unpack hooks until they are needed, even later than in the eager autograd engine.
         """
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "unpack_hook":
-                continue
-
+        for node in self._hook_nodes("unpack_hook"):
             first_user = min(node.users)
             first_user.prepend(node)
 
@@ -1288,12 +1292,7 @@ class AutogradCompilerInstance:
         them as soon as possible. This pass attempts to reorder the graph to
         mimic eager behavior.
         """
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "tensor_pre_hook":
-                continue
-
+        for node in self._hook_nodes("tensor_pre_hook"):
             getitem_node = node.args[0]
             input_node = node.args[1]  # tensor_pre_hook handle only one grad tensor
 
@@ -1309,12 +1308,7 @@ class AutogradCompilerInstance:
         the pre hooks are registered to them. After reordering acc grad node, we
         will reorder the pre hooks again to mimic eager behavior.
         """
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "pre_hook":
-                continue
-
+        for node in self._hook_nodes("pre_hook"):
             getitem_node = node.args[0]
             # pre_hook handle a tuple of grad tensors
             input_nodes = self.get_all_nodes(node.args[1])
@@ -1344,13 +1338,7 @@ class AutogradCompilerInstance:
         right before their registered node execution. This pass attempts to
         reorder the graph to mimic eager behavior.
         """
-        pre_hooks = []
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "pre_hook":
-                continue
-            pre_hooks.append(node)
+        pre_hooks = self._hook_nodes("pre_hook")
 
         for node in reversed(pre_hooks):
             hook_getitem_node = node.args[0]
@@ -1382,13 +1370,7 @@ class AutogradCompilerInstance:
         schedules them as soon as possible. This pass attempts to reorder the
         graph to mimic eager behavior.
         """
-        post_acc_grad_hooks = []
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "post_acc_grad_hook":
-                continue
-            post_acc_grad_hooks.append(node)
+        post_acc_grad_hooks = self._hook_nodes("post_acc_grad_hook")
 
         # nodes in post_acc_grad_hooks are in topo order. For hooks registered
         # to same node, we should keep their relative order
@@ -1419,13 +1401,7 @@ class AutogradCompilerInstance:
         soon as possible. This pass attempts to reorder the graph to mimic eager
         behavior.
         """
-        post_hooks = []
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "post_hook":
-                continue
-            post_hooks.append(node)
+        post_hooks = self._hook_nodes("post_hook")
 
         for node in reversed(post_hooks):
             getitem_node = node.args[0]
