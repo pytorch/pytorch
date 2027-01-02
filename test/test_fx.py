@@ -2675,6 +2675,56 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertIs(torch.nn.Module.__getattr__, _orig_module_getattr)
         self.assertIs(torch.nn.Module.__call__, _orig_module_call)
 
+    @torch._dynamo.disable
+    def test_get_fresh_qualname_stateless_and_nested(self):
+        root = torch.nn.Module()
+        tracer = torch.fx.Tracer()
+        tracer.root = root
+
+        # Empty root starts at 0.
+        self.assertEqual(tracer.get_fresh_qualname("p"), "p0")
+
+        # Contiguous slots return the next free index.
+        for i in range(3):
+            root.register_module(f"c{i}", torch.nn.Module())
+        self.assertEqual(tracer.get_fresh_qualname("c"), "c3")
+
+        # Gap returns a free index (2).
+        for i in (0, 1, 3):
+            root.register_module(f"g{i}", torch.nn.Module())
+        self.assertEqual(tracer.get_fresh_qualname("g"), "g2")
+
+        # Index 0 free even when 1 is taken.
+        root.register_module("s1", torch.nn.Module())
+        self.assertEqual(tracer.get_fresh_qualname("s"), "s0")
+
+        # Nested tracer on a fresh root does not reset an outer tracer's search
+        # and finds the next free slot in O(log N) attribute probes.
+        outer_root = torch.nn.Module()
+        for i in range(100):
+            outer_root.register_module(f"n{i}", torch.nn.Module())
+
+        outer_tracer = torch.fx.Tracer()
+        outer_tracer.root = outer_root
+        inner_tracer = torch.fx.Tracer()
+        inner_tracer.root = torch.nn.Module()
+
+        self.assertEqual(inner_tracer.get_fresh_qualname("n"), "n0")
+
+        probes = 0
+        orig_hasattr = builtins.hasattr
+
+        def counting_hasattr(obj, name):
+            nonlocal probes
+            if obj is outer_root and name.startswith("n"):
+                probes += 1
+            return orig_hasattr(obj, name)
+
+        with unittest.mock.patch("builtins.hasattr", new=counting_hasattr):
+            self.assertEqual(outer_tracer.get_fresh_qualname("n"), "n100")
+        self.assertGreater(probes, 0)
+        self.assertLess(probes, 25)
+
     def test_module_dispatchers_fall_back_to_originals_on_empty_stack(self):
         from torch.fx._symbolic_trace import (
             _module_call_dispatcher,

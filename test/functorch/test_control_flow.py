@@ -6859,6 +6859,28 @@ class TestUniqueGraphName(TestCase):
             {f"scan_combine_graph_{i}" for i in range(25)}.issubset(submodules)
         )
 
+    def test_get_lowered_module_name_and_gaps(self):
+        from torch._higher_order_ops.executorch_call_delegate import (
+            get_lowered_module_name,
+        )
+
+        root = torch.nn.Module()
+        for i in range(4):
+            mod = torch.nn.Module()
+            name = get_lowered_module_name(root, mod)
+            self.assertEqual(name, f"lowered_module_{i}")
+            self.assertIs(getattr(root, name), mod)
+
+        # Gapped pre-populated slots: {0, 1, 3} -> 2.
+        gapped_root = torch.nn.Module()
+        for i in (0, 1, 3):
+            gapped_root.register_module(f"lowered_module_{i}", torch.nn.Module())
+        extra = torch.nn.Module()
+        self.assertEqual(
+            get_lowered_module_name(gapped_root, extra), "lowered_module_2"
+        )
+        self.assertIs(gapped_root.lowered_module_2, extra)
+
 
 only_for = ("cpu", "cuda", "xpu")
 
