@@ -88,6 +88,7 @@ def gh_add_labels(
     gh_fetch_url_and_headers(
         url=f"https://api.github.com/repos/{org}/{repo}/issues/{pr_num}/labels",
         data={"labels": labels},
+        retry_server_errors=True,
     )
 
 
