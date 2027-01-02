@@ -6,6 +6,7 @@
 #include <unistd.h>
 #endif
 
+#include <future>
 #include <iostream>
 #include <thread>
 
@@ -148,6 +149,49 @@ TEST_F(FileStoreTest, testGetAndSet) {
 
 TEST_F(FileStoreTest, testGetAndSetWithPrefix) {
   testGetSet(path_, "testPrefix");
+}
+
+TEST_F(FileStoreTest, testQueueReplayAcrossHandles) {
+  c10d::FileStore writer(path_, 3);
+  c10d::FileStore reader(path_, 3);
+  const auto initial_key_count = reader.getNumKeys();
+  writer.queuePush("jobs", {});
+  writer.queuePush("jobs", {0, 1, 255});
+  EXPECT_TRUE(reader.check({"jobs"}));
+  EXPECT_EQ(reader.queueLen("jobs"), 2);
+  EXPECT_TRUE(reader.queuePop("jobs", false).empty());
+  EXPECT_EQ(reader.getNumKeys(), initial_key_count);
+
+  auto reopened = writer.clone();
+  EXPECT_EQ(reopened->queueLen("jobs"), 1);
+  EXPECT_EQ(reopened->queuePop("jobs", false),
+            (std::vector<uint8_t>{0, 1, 255}));
+  EXPECT_FALSE(reader.check({"jobs"}));
+  EXPECT_THROW(reader.queuePop("jobs", false), c10::DistQueueEmptyError);
+}
+
+TEST_F(FileStoreTest, testQueueCompetingConsumers) {
+  c10d::FileStore writer(path_, 3);
+  c10d::FileStore first(path_, 3);
+  c10d::FileStore second(path_, 3);
+  first.setTimeout(std::chrono::seconds(2));
+  second.setTimeout(std::chrono::seconds(2));
+  auto a = std::async(std::launch::async, [&] {
+    return first.queuePop("jobs", true);
+  });
+  auto b = std::async(std::launch::async, [&] {
+    return second.queuePop("jobs", true);
+  });
+  writer.queuePush("jobs", {1});
+  writer.queuePush("jobs", {2});
+  const auto x = a.get();
+  const auto y = b.get();
+  EXPECT_TRUE(
+      (x == std::vector<uint8_t>{1} && y == std::vector<uint8_t>{2}) ||
+      (x == std::vector<uint8_t>{2} && y == std::vector<uint8_t>{1}));
+  EXPECT_EQ(writer.queueLen("jobs"), 0);
+  first.setTimeout(std::chrono::milliseconds(20));
+  EXPECT_THROW(first.queuePop("jobs", true), c10::DistStoreError);
 }
 
 TEST_F(FileStoreTest, testStressStore) {
