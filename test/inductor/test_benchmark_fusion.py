@@ -603,6 +603,32 @@ if HAS_GPU_AND_TRITON:
                 self.assertIn("triton_tem_", code)
                 self.assertNotIn("triton_poi_", code)
 
+        @fresh_cache()
+        @config.patch({"max_autotune": True, "max_autotune_gemm_backends": "TRITON"})
+        def test_in_place_epilogue_within_timing_noise_fuses(self):
+            # The standalone relu writes the GEMM output in place, so it is timed
+            # with a clone of that buffer, minus a separate timing of the clone.
+            # When noise makes the two timings equal (or the clone slower), the
+            # pair must still go to the fused benchmark, not be refused at once.
+            class EqualTimings:
+                def benchmark(self, fn, *args, **kwargs):
+                    fn()
+                    return 0.01
+
+            def f(a, b):
+                return torch.relu(a @ b)
+
+            a = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.float16)
+            b = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.float16)
+            with unittest.mock.patch(
+                "torch._inductor.codegen.triton.benchmarker", EqualTimings()
+            ):
+                out, code = run_and_get_code(torch.compile(f), a, b)
+            self.assertEqual(out, f(a, b), atol=1e-1, rtol=1e-2)
+            FileCheck().check("triton_tem_fused_mm_relu").check_count(
+                "@triton.jit", 1, exactly=True
+            ).run(code[0])
+
     class MultiTemplateFusionDecisionGpuTest(InductorTestCase):
         """V.choices.multi_template_fusion_decision in real compilations: the
         hook alone decides whether a MultiTemplateBuffer fuses and the
