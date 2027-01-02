@@ -76,4 +76,8 @@ class TestCase(DynamoTestCase):
                 config.patch({"test_configs.strict_flexible_layout_strides": True})
             )
 
+        self._inductor_test_stack.enter_context(
+            config.patch({"test_configs.raise_on_split_shared_read_cat": True})
+        )
+
         self._inductor_test_stack.enter_context(maybe_fresh_cache())
