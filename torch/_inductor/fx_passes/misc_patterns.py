@@ -187,7 +187,7 @@ def _misc_patterns_init(device: str):
         # to the integer below, making ceil return the wrong value and the
         # uint8 output differ by 1.  The bit-manipulation approach reads the
         # IEEE 754 biased exponent directly, which is always correct for any
-        # representable positive normal float32 value.
+        # representable positive finite float32 value (normal or subnormal).
         E8M0_BIAS = 127
 
         def e8m0_rceil_log2_pattern(inp):
@@ -205,15 +205,21 @@ def _misc_patterns_init(device: str):
         else:
             # Bit-manipulation fallback: extract IEEE 754 biased exponent with
             # ceiling rounding.  Equivalent to clamp(ceil(log2(inp)), -127, 127)
-            # + 127 for all positive normal float32 values, but avoids software
-            # log2 imprecision near exact powers of 2.
+            # + 127 for all positive finite float32 values (normals and
+            # subnormals), while avoiding software log2 imprecision near exact
+            # powers of 2.
             # Clamp to [0, 254] to match the satfinite semantics of the original
             # pattern (clamp(ceil_val, -127, 127) + 127 gives at most 254).
             def e8m0_rceil_log2_replacement(inp):
                 inp_bits = inp.view(torch.int32)
                 biased_exp = (inp_bits >> 23) & 0xFF
                 mantissa = inp_bits & 0x7FFFFF
-                needs_round_up = mantissa != 0
+                # For subnormals (biased_exp == 0), inp = 2^-126 * (mantissa / 2^23).
+                # Values <= 2^-127 (mantissa <= 0x400000) clamp to 0 (2^-127); only
+                # subnormals strictly above 2^-127 (mantissa > 0x400000) round up to 1.
+                needs_round_up = torch.where(
+                    biased_exp == 0, mantissa > 0x400000, mantissa != 0
+                )
                 e8m0_biased = biased_exp + needs_round_up.to(torch.int32)
                 e8m0_biased = torch.clamp(e8m0_biased, 0, 254)
                 return e8m0_biased.to(torch.uint8)
