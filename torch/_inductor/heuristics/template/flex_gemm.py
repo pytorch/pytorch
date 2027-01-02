@@ -103,6 +103,14 @@ _VARLEN_PRIORITY_RANK = _sm100_priority_rank(
 )
 
 
+# Untuned plain fp8 varlen-M default (TensorWise/RowWise scaled grouped_mm):
+# 128x256 c2x1 beat the 128x128 c2x1 varlen default by 6-13% on each of the GB300
+# MoE forward shapes (G, total_M, K, N) = (8, 16384, 7168, 2048),
+# (64, 32768, 2048, 7168), (128, 8192, 4096, 1536) with uneven routing (2026-12,
+# CUDA-graph timing of configs pinned through kernel_options["config"]).
+(_FP8_VARLEN_DEFAULT,) = _sm100_priority_rank(((128, 256, 2, 1, True),))
+
+
 def _rank_key(config: QuackConfigKey) -> tuple[Any, ...]:
     fields = dict(config)
     return (
@@ -190,6 +198,7 @@ def flex_gemm_default_config(
     legal_configs: tuple[QuackConfigKey, ...],
     *,
     varlen: bool = False,
+    fp8: bool = False,
     dense_shape: tuple[int, int] | None = None,
 ) -> QuackConfigKey:
     """Return the config pinned when autotuning is off.
@@ -197,9 +206,15 @@ def flex_gemm_default_config(
     ``dense_shape`` is the ``(M, N)`` optimization hint of a dense call; it picks
     from the measured dense table without guarding (a different runtime shape
     still runs a legal config). Varlen-M calls take the best-ranked legal
-    grouped_mm config. Otherwise QuACK's untuned default (``legal_configs[0]``).
+    grouped_mm config, or, with ``fp8`` (fp8 operands on a plain, not
+    block-scaled, main loop), ``_FP8_VARLEN_DEFAULT`` when legal. Otherwise
+    QuACK's untuned default (``legal_configs[0]``).
     """
     if varlen:
+        if fp8:
+            for config in legal_configs:
+                if _rank_key(config) == _FP8_VARLEN_DEFAULT:
+                    return config
         if prioritized := _prioritized(legal_configs, varlen=True):
             return prioritized[0]
         return legal_configs[0]
