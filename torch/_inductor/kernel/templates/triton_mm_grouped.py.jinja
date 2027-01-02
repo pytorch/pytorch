@@ -115,7 +115,7 @@ def do_mma(a, b, accumulator):
     {{ assign_maybe_constexpr("A_STRIDE_K", stride("a_ptr", -1)) }}
 {%- if not A_IS_2D %}
     {{ assign_maybe_constexpr("A_STRIDE_G", stride("a_ptr", 0)) }}
-{%- if SCALED %}
+{%- if SCALED and not SCALE_A_IS_SCALAR and not SCALE_A_IS_GROUP_SCALAR %}
     {{ assign_maybe_constexpr("SCALE_A_STRIDE_G", stride("scale_a_ptr", 0)) }}
 {%- endif %}
 {%- endif %}
@@ -124,7 +124,7 @@ def do_mma(a, b, accumulator):
 {%- if not B_IS_2D %}
     {{ assign_maybe_constexpr("B_STRIDE_G", stride("b_ptr", 0)) }}
     B_STRIDE_G = {{stride("b_ptr", 0)}}
-{%- if SCALED %}
+{%- if SCALED and not SCALE_B_IS_SCALAR and not SCALE_B_IS_GROUP_SCALAR %}
     {{ assign_maybe_constexpr("SCALE_B_STRIDE_G", stride("scale_b_ptr", 0)) }}
 {%- endif %}
 {%- endif %}
@@ -332,6 +332,11 @@ def do_mma(a, b, accumulator):
                 offs_am = tile_m_idx * BLOCK_M + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)
                 offs_bn = tile_n_idx * BLOCK_N + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
 {%- if SCALED %}
+{%- if SCALE_A_IS_SCALAR %}
+                scale_a = tl.load(scale_a_ptr)
+{%- elif SCALE_A_IS_GROUP_SCALAR %}
+                scale_a = tl.load(scale_a_ptr + g)
+{%- else %}
                 scale_a = tl.load(
                     scale_a_ptr
 {%- if A_IS_2D %}
@@ -343,6 +348,12 @@ def do_mma(a, b, accumulator):
                     mask=offs_am[:, None] < m_size,
                     other=tl.zeros((), dtype=scale_a_ptr.dtype.element_ty),
                 )
+{%- endif %}
+{%- if SCALE_B_IS_SCALAR %}
+                scale_b = tl.load(scale_b_ptr)
+{%- elif SCALE_B_IS_GROUP_SCALAR %}
+                scale_b = tl.load(scale_b_ptr + g)
+{%- else %}
                 scale_b = tl.load(
                     scale_b_ptr
 {%- if B_IS_2D %}
@@ -354,6 +365,7 @@ def do_mma(a, b, accumulator):
                     mask=offs_bn[None, :] < n_size,
                     other=tl.zeros((), dtype=scale_b_ptr.dtype.element_ty),
                 )
+{%- endif %}
                 c = accumulator.to(tl.float32) * scale_a * scale_b
 {%- else %}
                 c = accumulator.to(tl.float32)

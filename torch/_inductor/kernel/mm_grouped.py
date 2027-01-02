@@ -940,8 +940,26 @@ def get_flydsl_mxfp8_wgrad_template_kwargs(
 # equal to neither ints nor freshly constructed instances of themselves, so the
 # two the lowering can serve are pinned to their integer values here.
 _MXFP8_SCALE_RECIPE = cast(int, ScalingType.BlockWise1x32.value)
+_TENSORWISE_SCALE_RECIPE = cast(int, ScalingType.TensorWise.value)
+_ROWWISE_SCALE_RECIPE = cast(int, ScalingType.RowWise.value)
 _NO_SWIZZLE = cast(int, SwizzleType.NO_SWIZZLE.value)
-
+_XPU_FP8_GROUPED_CONFIGS = [
+    Config(
+        {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk},
+        num_stages=ns,
+        num_warps=nw,
+    )
+    for (bm, bn, bk, ns, nw) in [
+        (32, 128, 32, 2, 8),
+        (64, 128, 32, 2, 8),
+        (64, 128, 64, 2, 8),
+        (64, 256, 32, 2, 16),
+        (128, 128, 32, 2, 16),
+        (128, 128, 64, 2, 16),
+        (128, 256, 32, 3, 32),
+        (256, 128, 32, 2, 32),
+    ]
+]
 
 # Inductor has no template or extern choice for most _scaled_grouped_mm_v2
 # recipes; defer those to the eager op exactly as the absence of a lowering
@@ -1072,6 +1090,85 @@ def tuned_scaled_grouped_mm_v2(
                 input_gen_fns=input_gen_fns,
             )
             return node
+    fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+    is_xpu_fp8 = (
+        offs is not None
+        and mat_a.get_device_or_error().type == "xpu"
+        and is_single_level_scale
+        and len(scale_recipe_a) == 1
+        and scale_recipe_a == scale_recipe_b
+        and int(scale_recipe_a[0]) in (_TENSORWISE_SCALE_RECIPE, _ROWWISE_SCALE_RECIPE)
+        and not any(int(s) != _NO_SWIZZLE for s in swizzle_a)
+        and not any(int(s) != _NO_SWIZZLE for s in swizzle_b)
+        and bias is None
+        and not contraction_dim
+        and mat_a.get_dtype() in fp8_dtypes
+        and mat_b.get_dtype() in fp8_dtypes
+        and scale_a[0].get_dtype() == torch.float32
+        and scale_b[0].get_dtype() == torch.float32
+        and len(mat_a.get_size()) == 2
+        and len(mat_b.get_size()) == 3
+    )
+    if is_xpu_fp8 and offs is not None:
+        m1_size, m2_size, mm_layout, mat_a, mat_b, offs = grouped_mm_args(
+            mat_a, mat_b, offs, layout=layout, out_dtype=out_dtype or torch.bfloat16
+        )
+        _, is_nonzero = _is_static_problem(mm_layout)
+        if is_nonzero and use_triton_template(mm_layout, enable_float8=True):
+            scale_a_real, scale_b_real = realize_inputs(scale_a[0], scale_b[0])
+            offs_real = realize_inputs(offs)
+            input_nodes = [mat_a, mat_b, scale_a_real, scale_b_real, offs_real]
+            is_tensorwise = int(scale_recipe_a[0]) == _TENSORWISE_SCALE_RECIPE
+            sa_size = scale_a_real.get_size()
+            sb_size = scale_b_real.get_size()
+            sa_is_scalar = is_tensorwise and (len(sa_size) == 0 or sa_size == [1])
+            sb_is_scalar = is_tensorwise and (len(sb_size) == 0 or sb_size == [1])
+            sa_is_group_scalar = is_tensorwise and not sa_is_scalar
+            sb_is_group_scalar = is_tensorwise and not sb_is_scalar
+            kwargs = {
+                "SCALED": True,
+                "A_IS_2D": True,
+                "B_IS_2D": False,
+                "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
+                "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
+                "USE_FAST_ACCUM": use_fast_accum,
+                "NUM_SMS": get_num_sms(),
+                "USE_TMA_LOAD": False,
+                "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": False,
+                "SCALE_A_IS_SCALAR": sa_is_scalar,
+                "SCALE_A_IS_GROUP_SCALAR": sa_is_group_scalar,
+                "SCALE_B_IS_SCALAR": sb_is_scalar,
+                "SCALE_B_IS_GROUP_SCALAR": sb_is_group_scalar,
+            }
+            choices = []
+            m, k = m1_size
+            g, _, n = m2_size
+            for cfg in early_config_prune(
+                g, m, mat_a.dtype.itemsize, _XPU_FP8_GROUPED_CONFIGS, kwargs
+            ):
+                triton_scaled_grouped_mm_template.maybe_append_choice(
+                    choices,
+                    input_nodes=input_nodes,
+                    layout=mm_layout,
+                    num_stages=cfg.num_stages,
+                    num_warps=cfg.num_warps,
+                    **kwargs,
+                    **cfg.kwargs,
+                )
+            if choices:
+                counters["aten_mm_info"]["aten._scaled_grouped_mm_v2.default"] += 1
+                alignment = 16 // mat_a.dtype.itemsize
+                input_gen_fns = {
+                    4: lambda x: create_offsets(x, True, False, m, n, k, alignment)
+                }
+                node, _ = autotune_select_algorithm(
+                    "scaled_grouped_mm_v2",
+                    choices,
+                    input_nodes,
+                    mm_layout,
+                    input_gen_fns=input_gen_fns,
+                )
+                return node
 
     # contraction_dim is a non-optional int[] in the schema (default []); this
     # lowering defaults it to None, so coerce before the eager call.
