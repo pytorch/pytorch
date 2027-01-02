@@ -225,6 +225,7 @@ tests = [
     test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
 ]
+tests.extend(test_activation_checkpointing.get_via_tags_device_test_classes())
 tests.extend(test_functions.get_function_device_test_classes())
 
 test = None
