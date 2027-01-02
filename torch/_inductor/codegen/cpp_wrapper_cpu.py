@@ -1096,6 +1096,24 @@ class CppWrapperCpu(PythonWrapperCodegen):
                         }}
                     """)
 
+            # A rebased explicit as_strided offset reads what eager reads only at
+            # the storage offset the input was compiled with.
+            storage_offset = V.graph.graph_input_storage_offsets.get(name)
+            if name in V.graph.inputs_with_rebased_as_strided_offset and isinstance(
+                storage_offset, (int, sympy.Integer)
+            ):
+                self.prefix.splice_aot(f"""
+                        int64_t {name}_storage_offset;
+                        AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_storage_offset({name}, &{name}_storage_offset));
+                        if ({storage_offset} != {name}_storage_offset) {{
+                            std::stringstream ss;
+                            ss << "{handle_kind}[{idx}]: unmatched storage offset, "
+                               << "expected: {storage_offset}, " << "but got: " << {name}_storage_offset
+                               << " (an as_strided with an explicit storage offset reads this input)\\n";
+                            throw std::runtime_error(std::move(ss).str());
+                        }}
+                    """)
+
             # check input device type
             if isinstance(tensor, ir.TensorBox):
                 tensor_device = tensor.get_device()
