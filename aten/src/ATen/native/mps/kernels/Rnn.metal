@@ -78,3 +78,79 @@ kernel void lstm_cell_backward(
 REGISTER_LSTM(float);
 REGISTER_LSTM(half);
 REGISTER_LSTM(bfloat);
+
+template <typename T, typename idx_t>
+[[max_total_threads_per_threadgroup(kCellMaxThreadsPerThreadgroup)]]
+kernel void gru_cell_forward(
+    device T* gates,
+    device T* new_recurrent,
+    device const T* recurrent,
+    device const T* hx,
+    device T* hy,
+    device const T* input_bias,
+    device const T* recurrent_bias,
+    constant uint& hidden_size,
+    uint2 pos [[thread_position_in_grid]]) {
+  const idx_t h = hidden_size, col = pos.x, row = pos.y;
+  const idx_t idx = row * h + col, offset = row * kGruGates * h + col;
+  float3 x, r;
+  for (uint k = 0; k < kGruGates; ++k) {
+    x[k] = float(gates[offset + k * h]) + float(input_bias[col + k * h]);
+    r[k] =
+        float(recurrent[offset + k * h]) + float(recurrent_bias[col + k * h]);
+  }
+  float3 g;
+  g.xy = 1.0f / (1.0f + precise::exp(-(x.xy + r.xy)));
+  g.z = precise::tanh(x.z + g.x * r.z);
+  hy[idx] = T(g.z + g.y * (float(hx[idx]) - g.z));
+  new_recurrent[idx] = T(r.z);
+  for (uint k = 0; k < kGruGates; ++k) {
+    gates[offset + k * h] = T(g[k]);
+  }
+}
+
+template <typename T, typename idx_t>
+kernel void gru_cell_backward(
+    device const T* gates,
+    device const T* new_recurrent,
+    device const T* hx,
+    device const T* dy,
+    device const T* dh_recurrent,
+    device T* dh,
+    device T* dg,
+    device T* dg_new,
+    constant uint& hidden_size,
+    uint2 pos [[thread_position_in_grid]]) {
+  const idx_t h = hidden_size, col = pos.x, row = pos.y;
+  const idx_t idx = row * h + col, offset = row * kGruGates * h + col;
+  float3 g;
+  for (uint k = 0; k < kGruGates; ++k) {
+    g[k] = float(gates[offset + k * h]);
+  }
+  const float grad_h =
+      float(dy[idx]) + float(dh[idx]) + float(dh_recurrent[idx]);
+  const float grad_new = grad_h * (1.0f - g.y) * (1.0f - g.z * g.z);
+  dh[idx] = T(grad_h * g.y);
+  const float3 grad = float3(
+      grad_new * float(new_recurrent[idx]) * g.x * (1.0f - g.x),
+      grad_h * (float(hx[idx]) - g.z) * g.y * (1.0f - g.y),
+      grad_new * g.x);
+  dg_new[idx] = T(grad_new);
+  for (uint k = 0; k < kGruGates; ++k) {
+    dg[offset + k * h] = T(grad[k]);
+  }
+}
+
+#define REGISTER_GRU(T)                                             \
+  template [[host_name("gru_cell_forward_" #T "_u32")]] [[kernel]]  \
+  decltype(gru_cell_forward<T, uint>) gru_cell_forward<T, uint>;    \
+  template [[host_name("gru_cell_forward_" #T "_u64")]] [[kernel]]  \
+  decltype(gru_cell_forward<T, ulong>) gru_cell_forward<T, ulong>;  \
+  template [[host_name("gru_cell_backward_" #T "_u32")]] [[kernel]] \
+  decltype(gru_cell_backward<T, uint>) gru_cell_backward<T, uint>;  \
+  template [[host_name("gru_cell_backward_" #T "_u64")]] [[kernel]] \
+  decltype(gru_cell_backward<T, ulong>) gru_cell_backward<T, ulong>
+
+REGISTER_GRU(float);
+REGISTER_GRU(half);
+REGISTER_GRU(bfloat);
