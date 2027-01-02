@@ -1,6 +1,6 @@
 # Owner(s): ["module: dynamo"]
 import sys
-import unittest
+import unittest.mock
 
 import torch
 import torch._dynamo.testing
