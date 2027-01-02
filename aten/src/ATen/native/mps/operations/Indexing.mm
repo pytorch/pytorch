@@ -31,6 +31,8 @@
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/native/IndexKernel.h>
+#include <ATen/ops/aminmax.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/index.h>
 #include <ATen/ops/index_add_native.h>
 #include <ATen/ops/index_copy_native.h>
@@ -44,6 +46,9 @@
 #include <ATen/ops/nonzero_native.h>
 #include <ATen/ops/nonzero_static_native.h>
 #include <ATen/ops/ones_like.h>
+#include <ATen/ops/sort.h>
+#include <ATen/ops/stack.h>
+#include <ATen/ops/where.h>
 #endif
 
 namespace at::native {
@@ -101,13 +106,15 @@ static void dispatch_index_kernel(TensorIteratorBase& iter,
                                   IntArrayRef index_size,
                                   IntArrayRef index_stride,
                                   const std::string& kernel_name,
-                                  const bool serial = false) {
+                                  const bool serial = false,
+                                  const Tensor& offsets = {}) {
   validateInputData(iter, index_size, index_stride, "index.Tensor_out");
   if (iter.numel() == 0)
     return;
   if (!iter.can_use_32bit_indexing()) {
+    TORCH_INTERNAL_ASSERT(!offsets.defined());
     for (auto& sub_iter : iter.with_32bit_indexing()) {
-      dispatch_index_kernel(sub_iter, index_size, index_stride, kernel_name);
+      dispatch_index_kernel(sub_iter, index_size, index_stride, kernel_name, serial);
     }
     return;
   }
@@ -140,7 +147,44 @@ static void dispatch_index_kernel(TensorIteratorBase& iter,
                    index_stride,
                    ndim_nindiees,
                    mpsStream->getErrorBuffer());
+    if (offsets.defined()) {
+      // Slot right after error_buffer in the index_put_offsets kernel
+      mtl_setArgs<11>(computeEncoder, offsets);
+    }
     mtl_dispatch1DJob(computeEncoder, indexSelectPSO, serial ? 1 : iter.numel());
+  });
+}
+
+// Implements deterministic index_put with accumulation by sorting the indices
+// and then executing one thread per output element. Since each thread
+// accumulates only one output element, it avoids using atomic-add.
+static void index_put_accumulate_deterministic(TensorIterator& iter, IntArrayRef index_size, IntArrayRef index_stride) {
+  if (iter.numel() == 0) {
+    return;
+  }
+  if (!iter.can_use_32bit_indexing()) {
+    // Splits can share destinations. The MPS stream executes their dispatches
+    // in order so each split sees the previous split's writes.
+    for (auto& sub_iter : iter.with_32bit_indexing()) {
+      index_put_accumulate_deterministic(sub_iter, index_size, index_stride);
+    }
+    return;
+  }
+  auto offsets = at::empty({iter.numel()}, iter.tensor_base(0).options().dtype(kLong));
+  dispatch_index_kernel(iter, index_size, index_stride, "index_put_offsets", false, offsets);
+  Tensor sorted_offsets, order;
+  std::tie(sorted_offsets, order) = at::sort(offsets, /*stable=*/true, /*dim=*/0, /*descending=*/false);
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    auto encoder = stream->commandEncoder();
+    auto pso = lib.getPipelineStateForFunc(
+        fmt::format("index_put_accumulate_grouped_{}", scalarToMetalTypeString(iter.tensor_base(0))));
+    [encoder setComputePipelineState:pso];
+    bind_iter_tensors(encoder, iter, 2);
+    const std::array<uint32_t, 2> ndim_numel = {static_cast<uint32_t>(iter.ndim()),
+                                                static_cast<uint32_t>(iter.numel())};
+    mtl_setArgs<2>(encoder, sorted_offsets, order, iter.shape(), iter.strides(1), ndim_numel);
+    mtl_dispatch1DJob(encoder, pso, iter.numel());
   });
 }
 
@@ -157,12 +201,14 @@ static void index_put_kernel_mps(TensorIterator& iter,
   @autoreleasepool {
     validateInputData(iter, index_size, index_stride, "index_put_impl");
     if (accumulate) {
-      // Metal atomic-add is non-associative for floating/complex types, so
-      // duplicate indices race on the result. Integer adds are associative
-      // and remain deterministic
       const auto dtype = iter.tensor_base(0).scalar_type();
-      if (at::isFloatingType(dtype) || at::isComplexType(dtype)) {
-        at::globalContext().alertNotDeterministic("index_put_with_accumulate_mps");
+      // See Note [Enabling Deterministic Operations]
+      // Normally nondeterministic due to atomic-add
+      const bool needs_determinism =
+          at::globalContext().deterministicAlgorithms() && (at::isFloatingType(dtype) || at::isComplexType(dtype));
+      if (needs_determinism) {
+        index_put_accumulate_deterministic(iter, index_size, index_stride);
+        return;
       }
       dispatch_index_kernel(iter,
                             index_size,
@@ -236,20 +282,50 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
     result.copy_(self);
   }
 
-  const auto is_dense = source.is_contiguous() && result.is_contiguous() && index.is_contiguous();
-  const auto indices_numel = index.numel();
-  const auto slice_numel = source.numel() / indices_numel;
-  if (slice_numel == 0) {
+  if (source.numel() == 0) {
     return;
   }
 
-  const auto use_32 = canUse32BitIndexMath(result) && canUse32BitIndexMath(source) && canUse32BitIndexMath(index);
+  const auto dim_size = result.size(dim);
+  Tensor index_ = index.reshape(-1);
+  Tensor source_ = source.dim() == 0 ? source.view(1) : source;
+
+  // See Note [Enabling Deterministic Operations]
+  // Duplicate indices race in the parallel copy kernels. In deterministic mode,
+  // drop every write that a later one to the same slot would overwrite: after a
+  // stable sort, that keeps only the last entry in each run of equal indices.
+  if (globalContext().deterministicAlgorithms()) {
+    index_ = at::where(index_.lt(0), index_.add(dim_size), index_);
+    // The copy kernels do not check bounds
+    const auto [min_index, max_index] = at::aminmax(index_);
+    const auto bounds = at::stack({min_index, max_index}).cpu();
+    TORCH_CHECK_INDEX(bounds[0].item<int64_t>() >= 0 && bounds[1].item<int64_t>() < dim_size,
+                      "index_copy_(): index out of bounds for dimension ",
+                      dim,
+                      " with size ",
+                      dim_size);
+    if (index_.numel() > 1) {
+      const auto [sorted, order] = at::sort(index_, /*stable=*/true, /*dim=*/0, /*descending=*/false);
+      auto is_last = at::ones_like(sorted, kBool);
+      is_last.slice(0, 0, -1).copy_(sorted.slice(0, 1).ne(sorted.slice(0, 0, -1)));
+      const auto kept = is_last.nonzero().squeeze(1);
+      if (kept.numel() < index_.numel()) {
+        index_ = sorted.index_select(0, kept);
+        source_ = source_.index_select(dim, order.index_select(0, kept));
+      }
+    }
+  }
+
+  const auto is_dense = source_.is_contiguous() && result.is_contiguous() && index_.is_contiguous();
+  const auto indices_numel = index_.numel();
+  const auto slice_numel = source_.numel() / indices_numel;
+
+  const auto use_32 = canUse32BitIndexMath(result) && canUse32BitIndexMath(source_) && canUse32BitIndexMath(index_);
   auto dense_or_strided = is_dense ? "dense" : "strided";
   auto long_or_int = (index.scalar_type() == ScalarType::Long) ? "long" : "int";
   auto indexCopyPSO = lib.getPipelineStateForFunc(fmt::format(
       "index_copy_{}_{}_{}_{}", dense_or_strided, scalarToMetalTypeString(result), long_or_int, use_32 ? "32" : "64"));
 
-  const auto dim_size = result.size(dim);
   c10::SmallVector<int64_t> slice_sizes, slice_out_strides, slice_source_strides;
   if (!is_dense) {
     slice_sizes.reserve(result.dim() - 1);
@@ -259,7 +335,7 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
       if (d != dim) {
         slice_sizes.push_back(result.size(d));
         slice_out_strides.push_back(result.stride(d));
-        slice_source_strides.push_back(source.stride(d));
+        slice_source_strides.push_back(source_.stride(d));
       }
     }
   }
@@ -268,7 +344,7 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
     @autoreleasepool {
       auto computeEncoder = stream->commandEncoder();
       [computeEncoder setComputePipelineState:indexCopyPSO];
-      mtl_setArgs(computeEncoder, result, source, index);
+      mtl_setArgs(computeEncoder, result, source_, index_);
       if (is_dense) {
         const auto inner = c10::multiply_integers(result.sizes().slice(dim + 1));
         const auto outer = slice_numel / inner;
@@ -281,8 +357,8 @@ TORCH_IMPL_FUNC(index_copy_out_mps)(const Tensor& self,
                   threadsPerThreadgroup:MTLSizeMake(tgX, tgY, tgZ)];
       } else {
         auto dim_out_stride = result.stride(dim);
-        auto dim_source_stride = source.stride(dim);
-        auto indices_stride = index.stride(0);
+        auto dim_source_stride = source_.stride(dim);
+        auto indices_stride = index_.stride(0);
         auto slice_ndim = static_cast<uint32_t>(result.dim() - 1);
         mtl_setArgs<3>(computeEncoder,
                        dim_size,
@@ -587,7 +663,8 @@ TORCH_IMPL_FUNC(index_add_mps_out)
     for (const auto i : c10::irange(dim)) {
       indices.emplace_back();
     }
-    indices.emplace_back(index.to(at::kLong));
+    // index_put_ drops the indexed dim for a 0-dim index
+    indices.emplace_back(index.to(at::kLong).reshape(-1));
     const Tensor result_ = (result.dim() == 0) ? result.view(1) : result;
     const Tensor source_ = (source.dim() == 0) ? source.view(1) : source;
     result_.index_put_(indices, source_.mul(alpha), true);

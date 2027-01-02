@@ -1854,19 +1854,17 @@ def use_deterministic_algorithms(
         * :func:`torch.baddbmm` when called on a sparse CSR CUDA tensor, except on ROCm
         * :func:`torch.hspmm` when called on a CUDA tensor, except on ROCm
         * :func:`torch.cumsum` when called on a CUDA tensor when dtype is floating point or complex
-        * :func:`torch.Tensor.__getitem__` when attempting to differentiate a CPU tensor
+        * :func:`torch.Tensor.__getitem__` when attempting to differentiate a CPU or MPS tensor
           and the index is a list of tensors
         * :func:`torch.Tensor.index_put` with ``accumulate=False``
-        * :func:`torch.Tensor.index_put` with ``accumulate=True`` when called on a CPU
-          tensor
-        * :func:`torch.Tensor.put_` with ``accumulate=True`` when called on a CPU
-          tensor
+        * :func:`torch.Tensor.index_put` with ``accumulate=True`` when called on a CPU or MPS tensor
+        * :func:`torch.Tensor.put_` with ``accumulate=True`` when called on a CPU or MPS tensor
         * :func:`torch.Tensor.scatter_add_` when called on a CUDA tensor
         * :func:`torch.gather` when called on a CUDA tensor that requires grad
-        * :func:`torch.index_add` when called on CUDA tensor
-        * :func:`torch.index_select` when attempting to differentiate a CUDA tensor
-        * :func:`torch.repeat_interleave` when attempting to differentiate a CUDA tensor
-        * :func:`torch.Tensor.index_copy` when called on a CPU or CUDA tensor
+        * :func:`torch.index_add` when called on a CUDA or MPS tensor
+        * :func:`torch.index_select` when attempting to differentiate a CUDA or MPS tensor
+        * :func:`torch.repeat_interleave` when attempting to differentiate a CUDA or MPS tensor
+        * :func:`torch.Tensor.index_copy` when called on a CPU, CUDA or MPS tensor
         * :func:`torch.Tensor.scatter` when `src` type is Tensor and called on CUDA tensor
         * :func:`torch.Tensor.scatter_reduce` when ``reduce='sum'`` or ``reduce='mean'`` and called on CUDA tensor
         * :class:`torch.nn.MaxPool3d` and :func:`torch.nn.functional.max_pool3d`
@@ -1922,8 +1920,6 @@ def use_deterministic_algorithms(
           :func:`torch.mv`, :func:`torch.addmv`, :func:`torch.baddbmm` and :func:`torch.hspmm`
           when called on sparse-dense tensors on ROCm, with the sparse layouts listed above, and
           :func:`torch.bmm` when called on a sparse CSR tensor on ROCm
-        * :func:`torch.Tensor.index_put` with ``accumulate=True`` when called on
-          an MPS tensor with floating or complex dtype
         * :func:`torch.kthvalue` when called on an MPS tensor
         * :class:`torch.nn.Embedding` when attempting to differentiate an MPS tensor
         * :class:`torch.nn.EmbeddingBag` when attempting to differentiate an MPS tensor

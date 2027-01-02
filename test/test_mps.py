@@ -50,6 +50,7 @@ import torch.utils._pytree as pytree
 from torch._subclasses.fake_tensor import FakeTensorMode
 from itertools import product
 from torch.testing._internal.common_utils import (
+    DeterministicGuard,
     IS_MACOS,
 )
 
@@ -8539,6 +8540,38 @@ for dtype, tol in {tols}.items():
         for args in test_cases:
             helper(*args)
 
+    def test_index_copy_deterministic_scalar_index(self):
+        for dim, source_shape in ((0, (1, 4)), (1, (3, 1))):
+            source = torch.randn(source_shape)
+            x_cpu, x_mps = torch.zeros(3, 4), torch.zeros(3, 4, device="mps")
+            with DeterministicGuard(True):
+                x_cpu.index_copy_(dim, torch.tensor(1), source)
+                x_mps.index_copy_(dim, torch.tensor(1, device="mps"), source.to("mps"))
+            self.assertEqual(x_mps, x_cpu)
+
+    def test_index_add_deterministic_scalar_index(self):
+        for dim, source_shape in ((0, (1, 4)), (1, (3, 1))):
+            source = torch.randn(source_shape)
+            x_cpu, x_mps = torch.ones(3, 4), torch.ones(3, 4, device="mps")
+            with DeterministicGuard(True):
+                x_cpu.index_add_(dim, torch.tensor(1), source)
+                x_mps.index_add_(dim, torch.tensor(1, device="mps"), source.to("mps"))
+            self.assertEqual(x_mps, x_cpu)
+
+    def test_index_copy_deterministic_duplicates_and_bounds(self):
+        index = torch.tensor([1, 1, 0, 1])
+        with DeterministicGuard(True):
+            for dim in (0, 1):
+                source = torch.randn(4, 4)
+                x_cpu, x_mps = torch.zeros(4, 4), torch.zeros(4, 4, device="mps")
+                x_cpu.index_copy_(dim, index, source.t())
+                x_mps.index_copy_(dim, index.to("mps"), source.to("mps").t())
+                self.assertEqual(x_mps, x_cpu)
+            for bad_index in ([4], [0, 4]):
+                x, source = torch.zeros(4, device="mps"), torch.ones(len(bad_index), device="mps")
+                with self.assertRaisesRegex(IndexError, "out of bounds"):
+                    x.index_copy_(0, torch.tensor(bad_index, device="mps"), source)
+
     def test_index_select_scalar(self):
         def helper(value, dim, index, idx_dtype=torch.int32):
             cpu_x = torch.tensor(value, device='cpu', dtype=torch.float, requires_grad=False)
@@ -14259,21 +14292,6 @@ class TestAdvancedIndexing(TestCaseMPS):
             else:
                 helper(dtype, accumulate, deterministic)
 
-    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-    def test_index_put_accumulate_nondeterministic(self, dtype):
-        device = "mps"
-        t = torch.zeros(3, dtype=dtype, device=device)
-        idx = torch.tensor([0, 0, 1, 2, 2, 2], device=device)
-        src = torch.arange(idx.numel(), device=device, dtype=dtype)
-        try:
-            torch.use_deterministic_algorithms(True)
-            with self.assertRaisesRegex(RuntimeError, "does not have a deterministic implementation"):
-                t.index_put_((idx,), src, accumulate=True)
-            with self.assertRaisesRegex(RuntimeError, "does not have a deterministic implementation"):
-                torch.zeros(3, dtype=dtype, device=device).index_add_(0, idx, src)
-        finally:
-            torch.use_deterministic_algorithms(False)
-
     @parametrize("op", ["scatter_add_", "index_add_", "index_put_"])
     @parametrize("dtype", [torch.bool, torch.uint8])
     @parametrize("offset", [0, 1, 2, 3])
@@ -14529,6 +14547,18 @@ class TestNondeterministic(TestCaseMPS):
         values = torch.randn(10, device=device)
         return lambda: input.index_put(indices, values, accumulate=True)
 
+    def _case_put_accumulate(self, device):
+        input = torch.randn(4, device=device)
+        index = torch.zeros(16, dtype=torch.long, device=device)
+        source = torch.randn(16, device=device)
+        return lambda: input.put(index, source, accumulate=True)
+
+    def _case_index_add(self, device):
+        input = torch.randn(4, device=device)
+        index = torch.zeros(16, dtype=torch.long, device=device)
+        source = torch.randn(16, device=device)
+        return lambda: input.index_add(0, index, source)
+
     def _case_index_reduce(self, device):
         n = 16
         input = torch.randn(4, device=device)
@@ -14554,9 +14584,6 @@ class TestNondeterministic(TestCaseMPS):
         "embedding_bag_per_sample_weights_backward": (
             _case_embedding_bag_per_sample_weights_backward,
             "_embedding_bag_per_sample_weights_backward_mps",
-        ),
-        "index_put_accumulate": (
-            _case_index_put_accumulate, "index_put_with_accumulate_mps"
         ),
         "kthvalue": (
             _case_kthvalue, "kthvalue MPS"
@@ -14590,6 +14617,9 @@ class TestNondeterministic(TestCaseMPS):
         "upsample_nearest_exact_3d_backward": _case_upsample_nearest_exact_3d_backward,
         "scatter_reduce": _case_scatter_reduce,
         "scatter_reduce_strided": _case_scatter_reduce_strided,
+        "index_put_accumulate": _case_index_put_accumulate,
+        "put_accumulate": _case_put_accumulate,
+        "index_add": _case_index_add,
         "index_reduce": _case_index_reduce,
     }
 
@@ -15845,6 +15875,13 @@ class TestConsistency(TestCaseMPS):
 class TestErrorInputs(TestCase):
     _ignore_not_implemented_error = True
 
+    def test_deterministic_index_put_out_of_bounds(self, device):
+        with DeterministicGuard(True):
+            with self.assertRaisesRegex(torch.AcceleratorError, "out of bounds"):
+                x = torch.zeros(4, device=device)
+                x.index_put_((torch.tensor([0, 4], device=device),), torch.ones(2, device=device), accumulate=True)
+                torch.mps.synchronize()
+
     def test_index_put_out_of_bounds(self, device):
         x = torch.rand(10, 1, 10, device=device)
         with self.assertRaises(torch.AcceleratorError):
@@ -15997,6 +16034,41 @@ class TestComplex(TestCase):
 @skipIfSlowGradcheckEnv
 class TestCommon(TestCase):
     exact_dtype = True
+
+    @serialTest()
+    @largeTensorTest("3GB")
+    @largeMPSBufferTest((1 << 31) + 128)
+    @parametrize("accumulate", [False, True])
+    def test_index_put_deterministic_split(self, device, accumulate):
+        dtype = torch.float32 if accumulate else torch.uint8
+        source = [1e20, 1, -1e20, 3] if accumulate else [1, 2, 3, 4]
+        count = len(source)
+        # Span more than INT32_MAX bytes so TensorIterator splits into two pairs.
+        stride = (1 << 31) // ((count - 1) * dtype.itemsize) + 1
+        values = torch.empty_strided((count,), (stride,), dtype=dtype, device=device)
+        values.copy_(torch.tensor(source, dtype=dtype, device=device))
+        indices = torch.zeros(count, dtype=torch.long, device=device)
+        result = torch.zeros(1, dtype=dtype, device=device)
+        expected = torch.tensor([3 if accumulate else 4], dtype=dtype)
+        with DeterministicGuard(True):
+            result.index_put_((indices,), values, accumulate=accumulate)
+        self.assertEqual(result.cpu(), expected, atol=0, rtol=0)
+
+    def test_index_put_accumulate_rounding_order(self, device):
+        destinations, updates = 257, 17
+        dtype = torch.float32
+        large = 2 / torch.finfo(dtype).eps
+        indices = torch.arange(destinations, device=device).repeat(updates)
+        values = torch.empty(indices.numel(), 2, device=device, dtype=dtype)[:, 1]
+        row = torch.tensor([1] * (updates - 2) + [-large, 3], device=device, dtype=dtype)
+        values.copy_(row.repeat_interleave(destinations))
+        result = torch.full((destinations, 2), large, device=device, dtype=dtype)
+        # Each +1 rounds away before -large cancels the initial value.
+        expected = torch.full((destinations, 2), large, dtype=dtype)
+        expected[:, 1] = 3
+        with DeterministicGuard(True):
+            result[:, 1].index_put_((indices,), values, accumulate=True)
+        self.assertEqual(result.cpu(), expected, atol=0, rtol=0)
 
     @parametrize("shape, dtype", [((2, 3, 4, 5, 6), torch.complex64), ((32, 8192), torch.complex64),
                                   ((8192,), torch.complex32), ((64, 128), torch.complex32)])
