@@ -72,6 +72,36 @@ class TestDropoutNN(NNTestCase):
         self.assertRaises(ValueError, lambda: F.dropout(v, -0.1))
         self.assertRaises(ValueError, lambda: F.dropout(v, 1.1))
 
+    def test_refs_dropout_invalid_p(self):
+        import torch._refs.nn.functional as refs_F
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        x = torch.randn(2, 3)
+        for fn in (refs_F.dropout, refs_F.alpha_dropout):
+            for p in (-0.1, 1.1, float("nan"), float("inf"), float("-inf")):
+                for training in (False, True):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "dropout probability has to be between 0 and 1"
+                    ):
+                        fn(x, p=p, training=training)
+            for p in (0.0, 0.5, 1.0):
+                self.assertEqual(fn(x, p=p, training=False), x)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "dropout probability has to be between 0 and 1"
+        ):
+            refs_F.dropout(x, p=2.0, training=False, inplace=True)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "dropout probability has to be between 0 and 1"
+        ):
+            make_fx(
+                lambda t: torch.ops.aten.alpha_dropout(t, 2.0, False),
+                decomposition_table={
+                    torch.ops.aten.alpha_dropout.default: refs_F.alpha_dropout
+                },
+            )(x)
+
 
 class TestDropoutNNDeviceType(NNTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
