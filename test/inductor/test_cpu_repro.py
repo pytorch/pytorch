@@ -2595,6 +2595,25 @@ class CPUReproTests(TestCase):
     def test_dequant_maxpool2d_lowering_int8(self):
         self._test_dequant_maxpool2d_lowering_helper(torch.int8)
 
+    def test_quantized_maxpool2d_ceil_mode(self):
+        def fn(x, scale, zero_point, ceil_mode):
+            x = torch.ops.quantized_decomposed.dequantize_per_tensor(
+                x, scale, zero_point, 0, 255, torch.uint8
+            )
+            x = F.max_pool2d(x, kernel_size=2, stride=2, ceil_mode=ceil_mode)
+            x = torch.ops.quantized_decomposed.quantize_per_tensor(
+                x, scale, zero_point, 0, 255, torch.uint8
+            )
+            return x
+
+        x = torch.arange(50, dtype=torch.uint8).reshape(1, 2, 5, 5)
+        scale = 0.5
+        zero_point = 0
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        for ceil_mode in (True, False):
+            args = (x, scale, zero_point, ceil_mode)
+            self.assertEqual(compiled_fn(*args), fn(*args))
+
     def _test_tile2d_load_decomposed_dequant_add_relu_quant_helper(self, dtype):
         def fn(
             x,
