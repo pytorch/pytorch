@@ -2551,6 +2551,38 @@ class TestDistributionsDevice(DistributionsTestCase):
         log_prob = dist.log_prob(torch.ones(3, 1))
         self.assertEqual(log_prob.shape, (2, 3, 4))
 
+    def test_halfnormal_cdf_small_values(self):
+        scale = torch.ones(1, dtype=torch.float32)
+        for x in [2**-23, 2**-24, 2**-25]:
+            value = torch.tensor([x], dtype=torch.float32, requires_grad=True)
+            cdf = HalfNormal(scale).cdf(value)
+            expected = torch.erf(torch.tensor([x], dtype=torch.float64) / math.sqrt(2))
+            self.assertEqual(cdf.double(), expected, rtol=1e-6, atol=0)
+            self.assertGreater(cdf.item(), 0)
+            cdf.backward()
+            pdf = math.sqrt(2 / math.pi) * math.exp(-(x**2) / 2)
+            pdf = torch.tensor([pdf], dtype=torch.float64)
+            self.assertEqual(value.grad.double(), pdf, rtol=1e-6, atol=0)
+
+        value = torch.tensor([0.0, -1.0], dtype=torch.float32, requires_grad=True)
+        ones = torch.ones(2, dtype=torch.float32)
+        cdf = HalfNormal(ones, validate_args=False).cdf(value)
+        self.assertEqual(cdf, torch.zeros(2, dtype=torch.float32))
+        cdf.sum().backward()
+        self.assertEqual(
+            value.grad,
+            torch.tensor([math.sqrt(2 / math.pi), 0.0], dtype=torch.float32),
+            rtol=1e-6,
+            atol=0,
+        )
+
+        scale = torch.tensor([[1.0], [2.0]], dtype=torch.float32)
+        value = torch.tensor([0.5, 1.0, 2.0], dtype=torch.float32)
+        cdf = HalfNormal(scale).cdf(value)
+        self.assertEqual(cdf.shape, (2, 3))
+        expected = torch.erf(value.double() / (math.sqrt(2) * scale.double()))
+        self.assertEqual(cdf.double(), expected, rtol=1e-6, atol=0)
+
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_halfnormal_logprob(self):
         std = torch.randn(5, 1).abs().requires_grad_()
@@ -3943,6 +3975,35 @@ class TestDistributionsDevice(DistributionsTestCase):
         )
         self.assertEqual(Kumaraswamy(1.0, 1.0).sample().size(), ())
         self.assertEqual(Kumaraswamy(1.0, 1.0).sample((1,)).size(), (1,))
+
+    def test_kumaraswamy_cdf_small_values(self):
+        a = torch.tensor([2.0], dtype=torch.float32)
+        b = torch.tensor([3.0], dtype=torch.float32)
+        x = 2**-14
+        value = torch.tensor([x], dtype=torch.float32, requires_grad=True)
+        cdf = Kumaraswamy(a, b).cdf(value)
+        poly = 3 * x**2 - 3 * x**4 + x**6
+        poly = torch.tensor([poly], dtype=torch.float64)
+        self.assertEqual(cdf.double(), poly, rtol=1e-6, atol=0)
+        self.assertEqual(cdf.item(), 1.11758709e-08, rtol=1e-6, atol=0)
+        cdf.backward()
+        self.assertEqual(value.grad.item(), 3.66210938e-04, rtol=1e-6, atol=0)
+
+        value = torch.tensor([0.0, 1.0, -0.5, 1.5], dtype=torch.float32)
+        cdf = Kumaraswamy(a, b, validate_args=False).cdf(value)
+        self.assertEqual(cdf, torch.tensor([0.0, 1.0, 0.0, 1.0], dtype=torch.float32))
+
+        cdf = Kumaraswamy(a, b).cdf(torch.tensor([0.5], dtype=torch.float32))
+        self.assertEqual(cdf, torch.tensor([0.578125], dtype=torch.float32))
+
+        a = torch.tensor([[2.0], [0.5]], dtype=torch.float32)
+        b = torch.tensor([[3.0], [1.5]], dtype=torch.float32)
+        value = torch.tensor([0.1, 0.5, 0.9], dtype=torch.float32)
+        cdf = Kumaraswamy(a, b).cdf(value)
+        self.assertEqual(cdf.shape, (2, 3))
+        a64, b64, v64 = a.double(), b.double(), value.double()
+        expected = -torch.expm1(b64 * torch.log1p(-v64.pow(a64)))
+        self.assertEqual(cdf.double(), expected, rtol=1e-6, atol=0)
 
     # Kumaraswamy distribution is not implemented in SciPy
     # Hence these tests are explicit

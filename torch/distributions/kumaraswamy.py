@@ -95,6 +95,14 @@ class Kumaraswamy(TransformedDistribution):
             self.mean, 2
         )
 
+    def cdf(self, value):
+        if self._validate_args:
+            self._validate_sample(value)
+        value = value.clamp(0, 1)
+        return -torch.expm1(
+            self.concentration0 * torch.log1p(-value.pow(self.concentration1))
+        )
+
     def entropy(self):
         t1 = 1 - self.concentration1.reciprocal()
         t0 = 1 - self.concentration0.reciprocal()

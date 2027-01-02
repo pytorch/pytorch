@@ -75,7 +75,8 @@ class HalfNormal(TransformedDistribution):
     def cdf(self, value):
         if self._validate_args:
             self._validate_sample(value)
-        return 2 * self.base_dist.cdf(value) - 1
+        cdf = torch.erf(value / (math.sqrt(2) * self.scale))
+        return torch.where(value >= 0, cdf, torch.zeros_like(cdf))
 
     def icdf(self, prob):
         return self.base_dist.icdf((prob + 1) / 2)
