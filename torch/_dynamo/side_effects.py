@@ -1886,32 +1886,12 @@ def _skip_attribute_mutation_replay(var: VariableTracker) -> bool:
     priority=40,
 )
 def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
-    cg = ctx.codegen
     var = ctx.var
     side_effects = ctx.side_effects
     if _skip_attribute_mutation_replay(var):
         return
 
-    # Dict content-modification is self-contained (items vs. original_items),
-    # so it doesn't need the mutation_type dance that list/deque still do.
-    if isinstance(var, variables.UserDefinedDictVariable) and var.has_new_items():
-        _codegen_user_defined_dict_mutation(ctx)
-    elif isinstance(var, variables.UserDefinedSetVariable) and var.has_new_items():
-        _codegen_manual_container_update(ctx, _manual_set_update)
-    elif isinstance(var, variables.DefaultDictVariable) and var.has_new_items():
-        _codegen_const_dict_or_set_mutation(ctx)
-    else:
-        mt = var.mutation_type
-        if isinstance(mt, AttributeMutationNew):
-            contents_modified = True
-        elif isinstance(mt, ValueMutationExisting):
-            contents_modified = mt.is_modified
-        else:
-            contents_modified = False
-        if isinstance(var, variables.UserDefinedListVariable) and contents_modified:
-            _codegen_manual_container_update(ctx, _manual_list_update)
-        elif isinstance(var, variables.UserDefinedDequeVariable) and contents_modified:
-            _codegen_manual_container_update(ctx, _manual_deque_update)
+    _codegen_user_defined_container_contents(ctx)
 
     # Applying mutations involves two steps: 1) Push all reconstructed objects
     # onto the stack. 2) Call STORE_ATTR to apply the mutations.
@@ -1936,140 +1916,190 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                     f"Expected GlobalSource for NewGlobalVariable, "
                     f"got {type(var.source)}"  # type: ignore[attr-defined]
                 )
-            if isinstance(value, variables.DeletedVariable):
-                # TODO(3.16): CPython 3.16 compiles `del name` to PUSH_NULL;
-                # STORE_GLOBAL, so emit that pair once 3.16 is supported.
-                # Through 3.15, STORE_GLOBAL would write the null as an
-                # ordinary value into the dict, so DELETE_GLOBAL must be
-                # emitted.
-                if name in cg.tx.output.global_scope:
-                    cg.tx.output.update_co_names(name)
-                    ctx.suffixes.append(
-                        [create_instruction("DELETE_GLOBAL", argval=name)]
-                    )
-                    side_effect_occurred = True
-            else:
-                cg.tx.output.update_co_names(name)
-                cg(value)
-                ctx.suffixes.append([create_instruction("STORE_GLOBAL", argval=name)])
-                side_effect_occurred = True
+            emitted = _codegen_global_mutation(ctx, name, value)
         elif isinstance(value, variables.DeletedVariable):
-            if isinstance(var, variables.CellVariable):
-                # Cells created during inlining (no local_name) are rebuilt via
-                # make_cell(), which leaves None in the cell; existing cells
-                # keep their pre-graph contents. Replay the DELETE_DEREF by
-                # emptying the cell so later reads raise NameError.
-                cg.add_push_null(
-                    lambda: cg.load_import_from(utils.__name__, "clear_cell")
-                )
-                cg(var.source)  # type: ignore[attr-defined]
-                ctx.suffixes.append(
-                    [*create_call_function(1, False), create_instruction("POP_TOP")]
-                )
-                side_effect_occurred = True
-            elif (
-                isinstance(var, variables.UserDefinedObjectVariable)
-                and mutation_kind is AttrMutationKind.INSTANCE_DICT
-            ):
-                original_dict = getattr(getattr(var, "value", None), "__dict__", {})
-                # If the key only existed in the traced instance dict, the
-                # add/delete sequence is a replay no-op.
-                if name in original_dict:
-                    cg.add_push_null(
-                        lambda: cg.load_import_from(
-                            utils.__name__,
-                            "object_delattr_ignore_descriptor",
-                        )
-                    )
-                    cg(var.source)  # type: ignore[attr-defined]
-                    cg(name_vt)
-                    ctx.suffixes.append(
-                        [
-                            *create_call_function(2, False),
-                            create_instruction("POP_TOP"),
-                        ]
-                    )
-                    side_effect_occurred = True
-            elif (
-                isinstance(var, variables.UserDefinedClassVariable)
-                and var.traced_metaclass_setattr(delete=True)
-                and hasattr(var.value, name)
-            ):
-                # The metaclass __delattr__ already ran during tracing. An
-                # attribute added and deleted in the region needs no replay.
-                cg.load_import_from("builtins", "type")
-                cg.load_method("__delattr__")
-                cg(var)
-                cg(name_vt)
-                ctx.suffixes.append(
-                    [*create_call_method(2), create_instruction("POP_TOP")]
-                )
-                side_effect_occurred = True
-            # GENERIC_SETATTR deletions on UDOV fall through to the normal
-            # DELETE_ATTR path below so descriptor semantics are preserved
-            # during replay.
-            elif isinstance(var.mutation_type, AttributeMutationExisting) and hasattr(
-                var.value
-                if hasattr(var, "value")
-                else var.get_real_python_backed_value(),
-                name,
-            ):
-                cg.tx.output.update_co_names(name)
-                cg(var.source)
-                ctx.suffixes.append([create_instruction("DELETE_ATTR", argval=name)])
-                side_effect_occurred = True
-        elif (
-            isinstance(var, variables.UserDefinedObjectVariable)
-            and mutation_kind is AttrMutationKind.INSTANCE_DICT
-        ):
-            cg.add_push_null(
-                lambda: cg.load_import_from(
-                    utils.__name__, "object_setattr_ignore_descriptor"
-                )
-            )
-            cg(var.source)  # type: ignore[attr-defined]
-            cg(name_vt)
-            cg(value)
-            ctx.suffixes.append(
-                [
-                    *create_call_function(3, False),
-                    create_instruction("POP_TOP"),
-                ]
-            )
-            side_effect_occurred = True
-        elif (
-            isinstance(var, variables.UserDefinedObjectVariable)
-            and var.needs_slow_setattr()
-        ):
-            # __setattr__ is defined on this object, so call object.__setattr__
-            # directly.
-            cg.load_import_from("builtins", "object")
-            cg.load_method("__setattr__")
-            cg(var.source)  # type: ignore[attr-defined]
-            cg(name_vt)
-            cg(value)
-            ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
-            side_effect_occurred = True
-        elif isinstance(
-            var, variables.UserDefinedClassVariable
-        ) and var.traced_metaclass_setattr(delete=False):
-            # The metaclass __setattr__ already ran during tracing.
-            cg.load_import_from("builtins", "type")
-            cg.load_method("__setattr__")
-            cg(var)
-            cg(name_vt)
-            cg(value)
-            ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
-            side_effect_occurred = True
+            emitted = _codegen_attribute_deletion(ctx, name, name_vt, mutation_kind)
         else:
-            cg.tx.output.update_co_names(name)
-            cg(value)
-            cg(var)
-            ctx.suffixes.append([create_instruction("STORE_ATTR", argval=name)])
-            side_effect_occurred = True
+            emitted = _codegen_attribute_store(ctx, name, name_vt, value, mutation_kind)
+        side_effect_occurred |= emitted
 
     if side_effect_occurred:
         ctx.log(var)
+
+
+def _codegen_user_defined_container_contents(ctx: SideEffectReplayContext) -> None:
+    var = ctx.var
+    # Dict content-modification is self-contained (items vs. original_items),
+    # so it doesn't need the mutation_type dance that list/deque still do.
+    if isinstance(var, variables.UserDefinedDictVariable) and var.has_new_items():
+        _codegen_user_defined_dict_mutation(ctx)
+    elif isinstance(var, variables.UserDefinedSetVariable) and var.has_new_items():
+        _codegen_manual_container_update(ctx, _manual_set_update)
+    elif isinstance(var, variables.DefaultDictVariable) and var.has_new_items():
+        _codegen_const_dict_or_set_mutation(ctx)
+    else:
+        mt = var.mutation_type
+        if isinstance(mt, AttributeMutationNew):
+            contents_modified = True
+        elif isinstance(mt, ValueMutationExisting):
+            contents_modified = mt.is_modified
+        else:
+            contents_modified = False
+        if isinstance(var, variables.UserDefinedListVariable) and contents_modified:
+            _codegen_manual_container_update(ctx, _manual_list_update)
+        elif isinstance(var, variables.UserDefinedDequeVariable) and contents_modified:
+            _codegen_manual_container_update(ctx, _manual_deque_update)
+
+
+def _codegen_global_mutation(
+    ctx: SideEffectReplayContext, name: str, value: VariableTracker
+) -> bool:
+    cg = ctx.codegen
+    if isinstance(value, variables.DeletedVariable):
+        # TODO(3.16): CPython 3.16 compiles `del name` to PUSH_NULL;
+        # STORE_GLOBAL, so emit that pair once 3.16 is supported.
+        # Through 3.15, STORE_GLOBAL would write the null as an
+        # ordinary value into the dict, so DELETE_GLOBAL must be
+        # emitted.
+        if name in cg.tx.output.global_scope:
+            cg.tx.output.update_co_names(name)
+            ctx.suffixes.append([create_instruction("DELETE_GLOBAL", argval=name)])
+            return True
+    else:
+        cg.tx.output.update_co_names(name)
+        cg(value)
+        ctx.suffixes.append([create_instruction("STORE_GLOBAL", argval=name)])
+        return True
+    return False
+
+
+def _codegen_attribute_deletion(
+    ctx: SideEffectReplayContext,
+    name: str,
+    name_vt: VariableTracker,
+    mutation_kind: AttrMutationKind,
+) -> bool:
+    cg = ctx.codegen
+    var = ctx.var
+    if isinstance(var, variables.CellVariable):
+        # Cells created during inlining (no local_name) are rebuilt via
+        # make_cell(), which leaves None in the cell; existing cells
+        # keep their pre-graph contents. Replay the DELETE_DEREF by
+        # emptying the cell so later reads raise NameError.
+        cg.add_push_null(lambda: cg.load_import_from(utils.__name__, "clear_cell"))
+        cg(var.source)  # type: ignore[attr-defined]
+        ctx.suffixes.append(
+            [*create_call_function(1, False), create_instruction("POP_TOP")]
+        )
+        return True
+    elif (
+        isinstance(var, variables.UserDefinedObjectVariable)
+        and mutation_kind is AttrMutationKind.INSTANCE_DICT
+    ):
+        original_dict = getattr(getattr(var, "value", None), "__dict__", {})
+        # If the key only existed in the traced instance dict, the
+        # add/delete sequence is a replay no-op.
+        if name in original_dict:
+            cg.add_push_null(
+                lambda: cg.load_import_from(
+                    utils.__name__,
+                    "object_delattr_ignore_descriptor",
+                )
+            )
+            cg(var.source)  # type: ignore[attr-defined]
+            cg(name_vt)
+            ctx.suffixes.append(
+                [
+                    *create_call_function(2, False),
+                    create_instruction("POP_TOP"),
+                ]
+            )
+            return True
+    elif (
+        isinstance(var, variables.UserDefinedClassVariable)
+        and var.traced_metaclass_setattr(delete=True)
+        and hasattr(var.value, name)
+    ):
+        # The metaclass __delattr__ already ran during tracing. An
+        # attribute added and deleted in the region needs no replay.
+        cg.load_import_from("builtins", "type")
+        cg.load_method("__delattr__")
+        cg(var)
+        cg(name_vt)
+        ctx.suffixes.append([*create_call_method(2), create_instruction("POP_TOP")])
+        return True
+    # GENERIC_SETATTR deletions on UDOV fall through to the normal
+    # DELETE_ATTR path below so descriptor semantics are preserved
+    # during replay.
+    elif isinstance(var.mutation_type, AttributeMutationExisting) and hasattr(
+        var.value if hasattr(var, "value") else var.get_real_python_backed_value(),
+        name,
+    ):
+        cg.tx.output.update_co_names(name)
+        cg(var.source)
+        ctx.suffixes.append([create_instruction("DELETE_ATTR", argval=name)])
+        return True
+    return False
+
+
+def _codegen_attribute_store(
+    ctx: SideEffectReplayContext,
+    name: str,
+    name_vt: VariableTracker,
+    value: VariableTracker,
+    mutation_kind: AttrMutationKind,
+) -> bool:
+    cg = ctx.codegen
+    var = ctx.var
+    if (
+        isinstance(var, variables.UserDefinedObjectVariable)
+        and mutation_kind is AttrMutationKind.INSTANCE_DICT
+    ):
+        cg.add_push_null(
+            lambda: cg.load_import_from(
+                utils.__name__, "object_setattr_ignore_descriptor"
+            )
+        )
+        cg(var.source)  # type: ignore[attr-defined]
+        cg(name_vt)
+        cg(value)
+        ctx.suffixes.append(
+            [
+                *create_call_function(3, False),
+                create_instruction("POP_TOP"),
+            ]
+        )
+        return True
+    elif (
+        isinstance(var, variables.UserDefinedObjectVariable)
+        and var.needs_slow_setattr()
+    ):
+        # __setattr__ is defined on this object, so call object.__setattr__
+        # directly.
+        cg.load_import_from("builtins", "object")
+        cg.load_method("__setattr__")
+        cg(var.source)  # type: ignore[attr-defined]
+        cg(name_vt)
+        cg(value)
+        ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
+        return True
+    elif isinstance(
+        var, variables.UserDefinedClassVariable
+    ) and var.traced_metaclass_setattr(delete=False):
+        # The metaclass __setattr__ already ran during tracing.
+        cg.load_import_from("builtins", "type")
+        cg.load_method("__setattr__")
+        cg(var)
+        cg(name_vt)
+        cg(value)
+        ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
+        return True
+    else:
+        cg.tx.output.update_co_names(name)
+        cg(value)
+        cg(var)
+        ctx.suffixes.append([create_instruction("STORE_ATTR", argval=name)])
+        return True
 
 
 @register_side_effect_replay_handler(
