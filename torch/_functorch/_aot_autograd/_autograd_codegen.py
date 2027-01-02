@@ -486,15 +486,14 @@ def _codegen_finalize_forward(
     # Config variable resolution is expensive; get it off the hot path.
     do_debug_assert = config.debug_assert
     num_forward_returns = returns_layout.total
+    ib_start = returns_layout.intermediate_bases().start
 
     def finalize_forward(ctx: Any, fw_outs: Any) -> tuple[Any, ...]:
         raw_returns = list(fw_outs[:num_forward_returns])
         fw_outs_not_requiring_grad = _codegen_transform_raw_returns(raw_returns)
         if do_debug_assert:
             if num_outputs_aliased > 0:
-                intermediates_raw = returns_layout.extract(
-                    FwOut.INTERMEDIATE_BASES, raw_returns
-                )
+                intermediates_raw = raw_returns[ib_start:]
                 if any(isinstance(x, TensorAlias) for x in intermediates_raw):
                     raise AssertionError("expected no TensorAlias in intermediates_raw")
         if fw_outs_not_requiring_grad:

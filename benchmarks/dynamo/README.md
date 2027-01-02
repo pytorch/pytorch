@@ -64,6 +64,7 @@ Each of these scripts takes the same set of arguments.  The ones used by dashboa
 - `--device=cuda` or `--device=cpu`: selects device to measure.
 - `--amp`, `--bfloat16`, `--float16`, `--float32`:  selects precision to use `--amp` is used for training and `--bfloat16` for inference.
 - `--cold-start-latency`: disables caching to accurately measure compile times.
+- `--use-warm-peak-memory`: reports the peak memory of one call after warmup instead of the peak over compilation and warmup. Used by the performance runs of the configurations without cudagraphs on CUDA and ROCm, except AOTInductor.
 - `--backend=inductor`: selects TorchInductor as the compiler backend to measure.  Many more are available, see `--help`.
 - `--output=<filename>.csv`: where to write results to.
 - `--dynamic-shapes --dynamic-batch-only`: used when the `dynamic` config is enabled.
