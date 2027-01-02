@@ -55,6 +55,7 @@ def _propagate_use_strided_shard_flag(
     DTensorSpecs in the strategy that also contain _StridedShard must agree.
     Strategy functions may forget to propagate the flag; this function fixes
     them up centrally after the strategy is produced.
+    Masked out-variant outputs preserve the caller's spec without mutating it in place.
     """
     _use_strided: bool | None = None
     for spec in op_schema.args_spec:
@@ -73,6 +74,10 @@ def _propagate_use_strided_shard_flag(
             return
         if spec.use_strided_shard_as_shard_order == _use_strided:
             return
+        # A masked output reuses the caller's out argument, which may be cached.
+        for arg in op_schema.kwargs_schema.values():
+            if spec is arg:
+                return
         spec.use_strided_shard_as_shard_order = _use_strided
         if _use_strided:
             spec.shard_order = None  # pyrefly: ignore[bad-assignment]

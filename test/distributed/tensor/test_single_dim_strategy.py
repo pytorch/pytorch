@@ -1004,6 +1004,47 @@ class TestExpandPlaceholder(TestCase):
                     [s.placements for s in outs],
                 )
 
+    def test_out_variant_masked_output_preserves_cached_shard_order(self):
+        mesh = DeviceMesh("cpu", torch.arange(4).reshape(2, 2))
+        prop = DTensor._op_dispatcher.sharding_propagator
+        propagate = prop.propagate_op_sharding
+        self.addCleanup(propagate.cache_clear)
+
+        # Flattening a sharded inner dimension produces a strided view.
+        src = DTensorSpec(
+            mesh,
+            (Shard(1), Replicate()),
+            TensorMeta(torch.Size([2, 4]), (4, 1), torch.float32),
+        )
+        aten = torch.ops.aten
+        view = OpSchema(aten.view.default, (src, [8]), {}, RuntimeSchemaInfo(1))
+        out = propagate(view).output_spec
+        self.assertIsInstance(out.placements[0], _StridedShard)
+        self.assertFalse(out.use_strided_shard_as_shard_order)
+
+        # The inputs encode shard order with _StridedShard, unlike the masked out1.
+        x = DTensorSpec(
+            mesh,
+            (_StridedShard(1, split_factor=2), Shard(1)),
+            TensorMeta(torch.Size([4, 8, 3]), (24, 3, 1), torch.float32),
+        )
+        vec = DTensorSpec(
+            mesh, (_StridedShard(0, split_factor=2), Shard(0)), out.tensor_meta
+        )
+        schema = OpSchema(
+            aten.native_batch_norm_backward.out,
+            (x, x, vec, vec, vec, vec, vec, True, 1e-5, [True, False, True]),
+            {"out0": x, "out1": out, "out2": vec},
+        )
+        result = prop.propagate_op_sharding_non_cached(schema)
+        hits = propagate.cache_info().hits
+        cached = propagate(view).output_spec
+        self.assertEqual(propagate.cache_info().hits, hits + 1)
+        self.assertFalse(cached.use_strided_shard_as_shard_order)
+        fresh = prop.propagate_op_sharding_non_cached(view).output_spec
+        self.assertEqual(cached, fresh)
+        self.assertEqual(result.output_spec[1], cached)
+
     def test_expand_multi_output_strategy(self):
         """Test expanding single-dim strategies for multi-output ops.
 
