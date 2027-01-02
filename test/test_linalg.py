@@ -9282,6 +9282,29 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         last_row = causal_mask[-1]
         self.assertTrue((last_row == 0.0).all())
 
+    @parametrize("fn", [subtest(torch.triu, name="triu"), subtest(torch.tril, name="tril")])
+    @parametrize("k", [-1, 0, 1])
+    @parametrize("make_out", [
+        subtest(lambda d: torch.full((3, 2, 4, 4), nan, device=d).transpose(0, 1), name="transposed_batch"),
+        subtest(lambda d: torch.full((2, 6, 4, 4), nan, device=d)[:, :3], name="sliced_outer_batch"),
+        subtest(lambda d: torch.full((2, 6, 4, 4), nan, device=d)[:, ::2], name="strided_batch"),
+        subtest(lambda d: torch.full((2, 3, 8, 8), nan, device=d)[..., :4, :4], name="sliced_matrices"),
+    ])
+    def test_triu_tril_out_noncontiguous_batch(self, device, fn, k, make_out):
+        # Regression test for https://github.com/pytorch/pytorch/issues/200542
+        x = make_tensor((2, 3, 4, 4), dtype=torch.float32, device=device)
+        out = make_out(device)
+        fn(x, k, out=out)
+        self.assertEqual(out, fn(x, k))
+
+    @onlyCPU
+    @parametrize("fn", [subtest(torch.triu, name="triu"), subtest(torch.tril, name="tril")])
+    def test_triu_tril_out_expanded_batch(self, device, fn):
+        x = make_tensor((3, 4, 4), dtype=torch.float32, device=device)
+        out = torch.zeros(1, 4, 4, device=device).expand(3, 4, 4)
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            fn(x, out=out)
+
     @dtypes(*all_types_and_complex_and(torch.bool, torch.half, torch.bfloat16))
     def test_triu_tril_extreme_k_values(self, device, dtype):
         """
