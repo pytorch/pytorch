@@ -610,6 +610,80 @@ class TestFileSystemWriterErrorPropagation(TestCase):
             self.assertFalse(os.path.exists(os.path.join(path, ".metadata")))
 
 
+class _FailingMetadataReader(FileSystemReader):
+    def read_metadata(self, *args, **kwargs):
+        raise PermissionError("Injected metadata failure")
+
+
+class _NoneMetadataReader(FileSystemReader):
+    def read_metadata(self, *args, **kwargs):
+        return None
+
+
+class TestFileSystemReaderErrorPropagation(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_missing_metadata_preserves_file_not_found(self) -> None:
+        with tempfile.TemporaryDirectory() as path:
+            with self.assertRaises(CheckpointException) as cm:
+                load_state_dict(
+                    state_dict={"weight": torch.zeros(2, 2)},
+                    storage_reader=FileSystemReader(path=path),
+                    no_dist=True,
+                )
+            rank_0_exc = cm.exception.failures[0][0]
+            self.assertIsInstance(rank_0_exc, FileNotFoundError)
+            self.assertIn(".metadata", str(rank_0_exc))
+            self.assertIn(
+                "rank local metadata read also failed",
+                "\n".join(getattr(rank_0_exc, "__notes__", [])),
+            )
+
+    def test_reader_failure_keeps_its_type(self) -> None:
+        with tempfile.TemporaryDirectory() as path:
+            with self.assertRaises(CheckpointException) as cm:
+                load_state_dict(
+                    state_dict={"weight": torch.zeros(2, 2)},
+                    storage_reader=_FailingMetadataReader(path=path),
+                    no_dist=True,
+                )
+            rank_0_exc = cm.exception.failures[0][0]
+            self.assertIsInstance(rank_0_exc, PermissionError)
+            self.assertIn("Injected metadata failure", str(rank_0_exc))
+
+    def test_none_metadata_without_an_exception_still_asserts(self) -> None:
+        with tempfile.TemporaryDirectory() as path:
+            with self.assertRaises(CheckpointException) as cm:
+                load_state_dict(
+                    state_dict={"weight": torch.zeros(2, 2)},
+                    storage_reader=_NoneMetadataReader(path=path),
+                    no_dist=True,
+                )
+            rank_0_exc = cm.exception.failures[0][0]
+            self.assertIsInstance(rank_0_exc, AssertionError)
+            self.assertEqual(str(rank_0_exc), "metadata is None")
+
+    def test_rank_local_metadata_still_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as path:
+            saved = {"weight": torch.randn(2, 2)}
+            save_state_dict(
+                state_dict=saved,
+                storage_writer=FileSystemWriter(path=path),
+                no_dist=True,
+            )
+            os.rename(
+                os.path.join(path, ".metadata"),
+                os.path.join(path, "__0.metadata"),
+            )
+            loaded = {"weight": torch.zeros(2, 2)}
+            load_state_dict(
+                state_dict=loaded,
+                storage_reader=FileSystemReader(path=path),
+                no_dist=True,
+            )
+            self.assertEqual(loaded["weight"], saved["weight"])
+
+
 instantiate_parametrized_tests(TestFileSystemWriterErrorPropagation)
 instantiate_parametrized_tests(TestDistributedStateDictSaveLoad)
 instantiate_parametrized_tests(TestDistributedStateDictSaveLoadRot13)
