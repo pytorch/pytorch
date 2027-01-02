@@ -79,7 +79,12 @@ def quantize_per_tensor(
         )
     _quant_min_max_bounds_check(quant_min, quant_max, dtype)
 
-    if not math.isfinite(scale) or scale <= 0:
+    if torch.compiler.is_compiling() or isinstance(scale, torch.SymFloat):
+        torch._check_value(
+            (scale > 0) & (scale < math.inf),
+            "scale must be positive and finite",
+        )
+    elif not math.isfinite(scale) or scale <= 0:
         raise ValueError(f"scale must be positive and finite, got {scale}")
 
     inv_scale = 1.0 / scale
