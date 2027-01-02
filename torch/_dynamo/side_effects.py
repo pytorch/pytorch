@@ -1232,22 +1232,7 @@ class SideEffects:
             # Sourceless enum members registered with AttributeMutationNew
             # don't need __new__-based tempvar reconstruction -- they are
             # reconstructible as constants.
-            if (
-                var.is_python_constant()
-                and isinstance(var.mutation_type, AttributeMutationNew)
-                and isinstance(var, variables.UserDefinedObjectVariable)
-                and (
-                    isinstance(
-                        var.value,
-                        (
-                            enum.Enum,
-                            torch.DispatchKey,
-                            torch._C._functorch.TransformType,
-                        ),
-                    )
-                    or is_pybind11_enum_member(var.value)
-                )
-            ):
+            if _is_sourceless_enum_member(var):
                 continue
 
             if isinstance(var, variables.CellVariable):
@@ -1858,16 +1843,7 @@ def _codegen_user_defined_dict_mutation(ctx: SideEffectReplayContext) -> None:
     _codegen_manual_container_update(ctx, _manual_dict_setitem, mro_index=mro_index)
 
 
-def _skip_attribute_mutation_replay(var: VariableTracker) -> bool:
-    # FrozenDataClassVariable attributes were emitted in codegen_save_tempvars
-    # right after __new__. Skip here to avoid double-emitting.
-    if isinstance(var.mutation_type, AttributeMutationNew) and isinstance(
-        var, variables.FrozenDataClassVariable
-    ):
-        return True
-
-    # Sourceless enum members: mutations (like _inverted_ caching) already
-    # happened on the real object during tracing.
+def _is_sourceless_enum_member(var: VariableTracker) -> bool:
     return (
         var.is_python_constant()
         and isinstance(var.mutation_type, AttributeMutationNew)
@@ -1884,6 +1860,19 @@ def _skip_attribute_mutation_replay(var: VariableTracker) -> bool:
             or is_pybind11_enum_member(var.value)
         )
     )
+
+
+def _skip_attribute_mutation_replay(var: VariableTracker) -> bool:
+    # FrozenDataClassVariable attributes were emitted in codegen_save_tempvars
+    # right after __new__. Skip here to avoid double-emitting.
+    if isinstance(var.mutation_type, AttributeMutationNew) and isinstance(
+        var, variables.FrozenDataClassVariable
+    ):
+        return True
+
+    # Sourceless enum members: mutations (like _inverted_ caching) already
+    # happened on the real object during tracing.
+    return _is_sourceless_enum_member(var)
 
 
 @register_side_effect_replay_handler(
