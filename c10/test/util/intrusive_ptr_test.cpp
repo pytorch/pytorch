@@ -3560,7 +3560,8 @@ TEST(WeakIntrusivePtrTest, givenStrongOnlyPtr_whenReclaimCopy_thenRetainsWeakRef
     EXPECT_FALSE(resourcesReleased);
     EXPECT_FALSE(wasDestructed);
   }
-  EXPECT_FALSE(resourcesReleased);
+  // ~DestructableMock() sets *resourcesReleased_ = true.
+  EXPECT_TRUE(resourcesReleased);
   EXPECT_TRUE(wasDestructed);
 }
 
@@ -3603,16 +3604,13 @@ TEST(WeakIntrusivePtrTest, givenNullPtr_whenReclaimCopy_thenReturnsNull) {
   EXPECT_EQ(weak._unsafe_get_target(), nullptr);
 }
 
+#ifndef NDEBUG
 TEST(WeakIntrusivePtrTest, givenStackObject_whenReclaimCopy_thenCrashes) {
   SomeClass obj;
   weak_intrusive_ptr<SomeClass> ptr = make_invalid_weak<SomeClass>();
-#ifdef NDEBUG
-  // NOLINTNEXTLINE(cppcoreguidelines-avoid-goto,hicpp-avoid-goto)
-  EXPECT_NO_THROW(ptr = weak_intrusive_ptr<SomeClass>::reclaim_copy(&obj));
-#else
   EXPECT_ANY_THROW(ptr = weak_intrusive_ptr<SomeClass>::reclaim_copy(&obj));
-#endif
 }
+#endif
 
 TEST(
     WeakIntrusivePtrTest,

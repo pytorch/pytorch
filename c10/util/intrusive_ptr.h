@@ -1089,14 +1089,18 @@ class weak_intrusive_ptr final {
   }
 
   /**
-   * Takes a pointer to TTarget* (may be weak or strong) and creates a
-   * new weak_intrusive_ptr representing a new weak reference, i.e.
-   * the raw pointer retains ownership.
+   * Takes a pointer to a heap-allocated, intrusive_ptr-managed TTarget*
+   * (weakcount() > 0, including expired-but-not-yet-freed targets) or
+   * NullType::singleton(), and creates a new weak_intrusive_ptr representing
+   * a new weak reference without taking ownership of the raw pointer.
    */
   [[nodiscard]] static weak_intrusive_ptr reclaim_copy(TTarget* owning_ptr) {
+    // See Note [Stack allocated intrusive_ptr_target safety]
+    // Any live strong or weak reference implies weakcount() >= 1. Check before
+    // calling retain_(), which is noexcept and cannot throw on stack objects.
     TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
         owning_ptr == NullType::singleton() || owning_ptr->weakcount() > 0,
-        "weak_intrusive_ptr: Can only weak_intrusive_ptr::reclaim_copy() owning pointers.");
+        "weak_intrusive_ptr: reclaim_copy() requires weakcount() > 0; target is not managed by intrusive_ptr (stack-allocated?).");
     auto ret = weak_intrusive_ptr(owning_ptr);
     ret.retain_();
     return ret;
