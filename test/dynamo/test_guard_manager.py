@@ -405,9 +405,7 @@ class GuardManagerTests(torch._dynamo.test_case.TestCase):
         debug_info2 = guards.GuardDebugInfo(True, ["test_guard_passed"], 2)
         self.assertTrue(debug_info2.result)
         # user_stack should be None when not provided
-        self.assertTrue(
-            debug_info2.user_stack is None or debug_info2.user_stack is not None
-        )
+        self.assertIsNone(debug_info2.user_stack)
 
     def test_global_state_guard(self):
         root = RootGuardManager()
