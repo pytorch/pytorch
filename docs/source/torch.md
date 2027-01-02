@@ -670,6 +670,7 @@ False
     sort
     topk
     msort
+    ulp_diff
 
 ```
 

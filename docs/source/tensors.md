@@ -715,6 +715,7 @@ view of a storage and defines numeric operations on it.
     Tensor.trunc_
     Tensor.type
     Tensor.type_as
+    Tensor.ulp_diff
     Tensor.unbind
     Tensor.unflatten
     Tensor.unfold

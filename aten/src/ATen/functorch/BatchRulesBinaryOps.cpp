@@ -575,6 +575,10 @@ TORCH_LIBRARY_IMPL(aten, FuncTorchBatched, m) {
 
   BINARY_SCALAR_2(mul, Tensor, Scalar);
   BINARY_POINTWISE(nextafter);
+  // ulp_diff rejects mixed dtypes, so it takes the comparison rule, which does
+  // not promote a batched 0-D operand but does move a CPU one to the device.
+  VMAP_SUPPORT(ulp_diff,
+      SINGLE_ARG(comparison_pointwise_batch_rule<decltype(&ATEN_FN(ulp_diff)), &ATEN_FN(ulp_diff)>));
   BINARY_SCALAR_3(pow, Tensor_Tensor, Tensor_Scalar, Scalar);
   POINTWISE_BOXED2(pow_, Scalar);
   BINARY_POINTWISE(polar);

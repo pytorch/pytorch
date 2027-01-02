@@ -822,6 +822,35 @@ def sample_inputs_nextafter(op, device, dtype, requires_grad, **kwargs):
         )
 
 
+def sample_inputs_ulp_diff(op_info, device, dtype, requires_grad, **kwargs):
+    make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
+    shapes = (((), ()), ((S,), (S,)), ((S, S), (S,)), ((S, 1, S), (1, S, 1)), ((0, S), (S,)))
+    for lhs, rhs in shapes:
+        yield SampleInput(make_arg(lhs), args=(make_arg(rhs),))
+    yield SampleInput(make_arg((S, S), noncontiguous=True), args=(make_arg((S, S), noncontiguous=True),))
+
+    special = (0.0, -0.0, 1.0, -1.0, float("inf"), float("-inf"), float("nan"))
+    lhs, rhs = zip(*product(special, repeat=2))
+    yield SampleInput(
+        torch.tensor(lhs, device=device, dtype=dtype, requires_grad=requires_grad),
+        args=(torch.tensor(rhs, device=device, dtype=dtype),),
+    )
+
+
+def error_inputs_ulp_diff(op_info, device, **kwargs):
+    make_arg = partial(make_tensor, (S,), device=device)
+    yield ErrorInput(
+        SampleInput(make_arg(dtype=torch.float), args=(make_arg(dtype=torch.double),)),
+        error_type=TypeError,
+        error_regex="same dtype",
+    )
+    yield ErrorInput(
+        SampleInput(make_arg(dtype=torch.long), args=(make_arg(dtype=torch.long),)),
+        error_type=TypeError,
+        error_regex="expected a floating-point",
+    )
+
+
 def sample_inputs_ldexp(op_info, device, dtype, requires_grad, **kwargs):
     yield from sample_inputs_elementwise_binary(
         op_info, device, dtype, requires_grad, **kwargs
@@ -18144,6 +18173,12 @@ op_db: list[OpInfo] = [
                     supports_forward_ad=True,
                     supports_fwgrad_bwgrad=True,
                     supports_rhs_python_scalar=False),
+    OpInfo('ulp_diff',
+           dtypes=floating_types_and(torch.bfloat16, torch.half),
+           sample_inputs_func=sample_inputs_ulp_diff,
+           error_inputs_func=error_inputs_ulp_diff,
+           supports_out=True,
+           supports_autograd=False),
     OpInfo(
         "to",
         op=lambda x, *args, **kwargs: x.to(*args, **kwargs),
