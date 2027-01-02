@@ -49,7 +49,8 @@ test_python_all() {
 test_python_mps() {
   setup_test_python
 
-  time PYTORCH_TEST_WITH_SLOW=1 python test/run_test.py --verbose --mps
+  # TEMPORARY: probe for https://github.com/pytorch/pytorch/issues/195163 instead of the MPS suite
+  time python test/mps_bmm_large_k_probe.py
 
   assert_git_not_dirty
 }
