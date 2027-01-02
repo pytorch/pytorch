@@ -21,6 +21,7 @@ try:
         test_dataclasses,
         test_export,
         test_export_assume_constant,
+        test_export_constraints,
         test_functions,
         test_functions_descriptors,
         test_functions_iter,
@@ -78,6 +79,7 @@ except ImportError:
     import test_dataclasses
     import test_export
     import test_export_assume_constant
+    import test_export_constraints
     import test_functions
     import test_functions_descriptors
     import test_functions_iter
@@ -205,6 +207,7 @@ tests = [
     test_modules.NNModuleTests,
     test_export.ExportTests,
     test_export_assume_constant.ExportAssumeConstantTests,
+    test_export_constraints.ExportConstraintTests,
     test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
     test_higher_order_ops.HigherOrderOpTests,
