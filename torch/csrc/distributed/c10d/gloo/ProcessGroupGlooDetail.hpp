@@ -4,6 +4,7 @@
 
 #include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/util/Registry.h>
+#include <c10/util/strides.h>
 #include <torch/csrc/distributed/c10d/ProcessGroupGloo.hpp>
 
 #include <gloo/allgather.h>
@@ -252,16 +253,73 @@ void setOutput(O& opts, at::Tensor& tensor, std::vector<int64_t>& counts) {
   opts.setOutput(getDataPointer<T>(tensor), counts);
 }
 
-static at::Tensor pinnedLike(at::Tensor& tensor) {
+inline at::Tensor pinnedLike(
+    const at::Tensor& tensor,
+    at::IntArrayRef strides) {
   auto* allocator = at::detail::getCUDAHooks().getPinnedMemoryAllocator();
   auto storage = c10::Storage(
       c10::Storage::use_byte_size_t(),
       static_cast<int64_t>(at::detail::computeStorageNbytes(
-          tensor.sizes(), tensor.strides(), tensor.dtype().itemsize())),
+          tensor.sizes(), strides, tensor.dtype().itemsize())),
       allocator,
       /*resizable=*/false);
   return at::empty({0}, tensor.options().device(at::kCPU))
-      .set_(storage, 0, tensor.sizes(), tensor.strides());
+      .set_(storage, 0, tensor.sizes(), strides);
+}
+
+inline at::Tensor pinnedLike(const at::Tensor& tensor) {
+  return pinnedLike(tensor, tensor.strides());
+}
+
+// Staging for collectives that hand raw storage to gloo: the device-to-host
+// copy also makes the layout contiguous.
+inline at::Tensor pinnedContiguousLike(const at::Tensor& tensor) {
+  return pinnedLike(tensor, c10::contiguous_strides(tensor.sizes()));
+}
+
+// Gloo sees raw storage, which for a lazily negated or conjugated tensor does
+// not hold its values.
+inline bool canPassToGloo(const at::Tensor& tensor) {
+  return tensor.is_contiguous() && !tensor.is_neg() && !tensor.is_conj();
+}
+
+// Gloo reads and writes tensors through raw pointers, which neither autograd
+// nor the version counter sees. The staging copies around it must not be seen
+// either, or they would reject inference tensors and leaves that require grad,
+// and bump the version counter only for non-contiguous inputs.
+inline at::Tensor contiguousForGloo(const at::Tensor& tensor) {
+  if (canPassToGloo(tensor)) {
+    return tensor;
+  }
+  at::AutoDispatchBelowADInplaceOrView guard;
+  // clone() never carries the negative or conjugate bit over.
+  return tensor.clone(at::MemoryFormat::Contiguous);
+}
+
+// Device-to-host staging for a CUDA input, issued on the current stream. The
+// source is resolved on the device first: copy_ to the host gets lazy negation
+// and conjugation wrong for strided sources, and applies them on the host
+// without waiting for a non-blocking transfer.
+inline at::Tensor pinnedContiguousCopy(const at::Tensor& tensor) {
+  return pinnedContiguousLike(tensor).copy_(
+      contiguousForGloo(tensor), /*non_blocking=*/true);
+}
+
+// For buffers gloo only writes, so their old contents need not be copied.
+inline at::Tensor contiguousOutputForGloo(const at::Tensor& tensor) {
+  return canPassToGloo(tensor)
+      ? tensor
+      : at::empty_like(tensor, at::MemoryFormat::Contiguous);
+}
+
+inline void copyFromGloo(
+    const at::Tensor& tensor,
+    const at::Tensor& buffer,
+    bool non_blocking = false) {
+  if (!buffer.is_same(tensor)) {
+    at::AutoDispatchBelowADInplaceOrView guard;
+    tensor.copy_(buffer, non_blocking);
+  }
 }
 
 class AsyncAllreduceWork : public ProcessGroupGloo::AsyncWork {
@@ -290,6 +348,20 @@ class AsyncAllreduceWork : public ProcessGroupGloo::AsyncWork {
   const uint32_t tag;
 
   void allreduce(std::vector<at::Tensor>& tensors) {
+    // Gloo reduces raw storage in memory order, so ranks holding the same
+    // logical tensor with different strides must reduce contiguous buffers.
+    std::vector<at::Tensor> buffers;
+    buffers.reserve(tensors.size());
+    for (const auto& t : tensors) {
+      buffers.push_back(contiguousForGloo(t));
+    }
+    allreduceContiguous(buffers);
+    for (const auto i : c10::irange(tensors.size())) {
+      copyFromGloo(tensors[i], buffers[i]);
+    }
+  }
+
+  void allreduceContiguous(std::vector<at::Tensor>& tensors) {
     auto tensor = tensors[0];
     if (tensor.is_complex()) {
       TORCH_CHECK(
@@ -309,8 +381,11 @@ class AsyncAllreduceWork : public ProcessGroupGloo::AsyncWork {
     GENERATE_ALL_TYPES(scalarType, setOutputs, opts, tensors, tensor.numel());
     gloo::allreduce(opts);
 
-    // Gloo doesn't support AVG so we use SUM + division.
+    // Gloo doesn't support AVG so we use SUM + division. The division is part
+    // of the collective's result, so like gloo's own writes it must not be
+    // seen by autograd or the version counter.
     if (reduceOp == ReduceOp::AVG) {
+      at::AutoDispatchBelowADInplaceOrView guard;
       tensors[0] /= context_->size;
     }
   }
