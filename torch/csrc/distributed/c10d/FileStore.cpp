@@ -500,7 +500,9 @@ std::vector<std::string> FileStore::listKeys() {
   std::vector<std::string> keys;
   keys.reserve(cache_.size());
   for (const auto& kv : cache_) {
-    keys.push_back(kv.first.substr(regularPrefix_.size()));
+    if (kv.first.starts_with(regularPrefix_)) {
+      keys.push_back(kv.first.substr(regularPrefix_.size()));
+    }
   }
   return keys;
 }
