@@ -132,7 +132,10 @@ class LazyModuleMixin:
                  'fc2.bias': <UninitializedParameter>})
 
     Lazy modules can load regular :class:`torch.nn.Parameter` s (i.e. you can serialize/deserialize
-    initialized LazyModules and they will remain initialized)
+    initialized LazyModules and they will remain initialized). The lazy modules provided by
+    :mod:`torch.nn` become regular modules when a state dict that initializes them loads without
+    errors, so they don't need a "dry run". One without any parameters or buffers, such as a
+    default :class:`torch.nn.LazyInstanceNorm2d`, still becomes regular on its first forward.
 
 
     >>> full_mlp = LazyMLP()
@@ -226,6 +229,71 @@ class LazyModuleMixin:
                         with torch.no_grad():
                             param.materialize(input_param.shape)
 
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        num_errors = len(error_msgs)
+        num_key_errors = len(missing_keys) + len(unexpected_keys)
+        super()._load_from_state_dict(  # type: ignore[misc]
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if (
+            len(error_msgs) != num_errors
+            or self.has_uninitialized_params()  # type: ignore[misc]
+            or not self._infer_attributes_from_params()
+        ):
+            return
+        # Missing or unexpected keys make a strict load raise, so leave the class alone.
+        # The first forward still finalizes the module.
+        if (
+            len(missing_keys) + len(unexpected_keys) == num_key_errors
+            and self._can_finalize_on_load()
+        ):
+            # Keep in sync with the end of ``_infer_parameters``
+            self._initialize_hook.remove()
+            self._load_hook.remove()
+            del self._initialize_hook
+            del self._load_hook
+            self.__class__ = self.cls_to_become  # type: ignore[assignment]
+
+    def _can_finalize_on_load(self) -> bool:
+        r"""Check that skipping ``initialize_parameters`` can't lose any state.
+
+        A user subclass of e.g. ``LazyLinear`` may override it to derive more state from
+        the input, so such a class has to stay lazy until the first forward.
+        """
+        cls = type(self)
+        provider = next(
+            c for c in cls.__mro__ if "_infer_attributes_from_params" in c.__dict__
+        )
+        return (
+            cls.__dict__.get("cls_to_become") is not None
+            and cls.initialize_parameters is provider.initialize_parameters  # type: ignore[attr-defined]
+        )
+
+    def _infer_attributes_from_params(self) -> bool:
+        r"""Set input-dependent attributes, e.g. ``in_features``, from the loaded parameters.
+
+        Called after a state dict initialized all of the parameters and buffers. Returns
+        ``False`` if the attributes can't be inferred, and the module then stays lazy.
+        Returning ``True`` lets a class that declares ``cls_to_become`` turn into it without
+        calling the ``initialize_parameters`` defined next to this method.
+        """
+        return False
+
     def initialize_parameters(self: _LazyProtocol, *args, **kwargs):
         r"""Initialize parameters according to the input batch properties.
 
@@ -247,6 +315,7 @@ class LazyModuleMixin:
                 return True
         return False
 
+    # Keep the end of this function in sync with ``_load_from_state_dict``
     # torchrec tests the code consistency with the following code
     # fmt: off
     def _infer_parameters(self: _LazyProtocol, module, args, kwargs=None):
