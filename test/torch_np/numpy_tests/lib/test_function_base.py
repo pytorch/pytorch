@@ -477,6 +477,52 @@ class TestAverage(TestCase):
             w = np.array([[1, 2], [3, 4]], dtype=wt)
             assert_equal(np.average(a, weights=w).dtype, np.dtype(rt))
 
+    def test_complex_weights(self):
+        # Unweighted complex averages
+        a_c64 = np.array([1 + 2j, 3 + 4j], dtype=np.complex64)
+        a_c128 = np.array([1 + 2j, 3 + 4j], dtype=np.complex128)
+        assert_allclose(np.average(a_c64), 2 + 3j)
+        assert_equal(np.average(a_c64).dtype, np.dtype(np.complex64))
+        assert_allclose(np.average(a_c128), 2 + 3j)
+        assert_equal(np.average(a_c128).dtype, np.dtype(np.complex128))
+
+        # Complex inputs with real weights
+        w_f32 = np.array([1, 3], dtype=np.float32)
+        res_c64 = np.average(a_c64, weights=w_f32)
+        assert_allclose(res_c64, 2.5 + 3.5j)
+        assert_equal(res_c64.dtype, np.dtype(np.complex64))
+
+        res_c128 = np.average(a_c128, weights=[1, 1])
+        assert_allclose(res_c128, 2 + 3j)
+        assert_equal(res_c128.dtype, np.dtype(np.complex128))
+
+        # Complex inputs with complex weights
+        w_c64 = np.array([1 + 1j, 2 - 1j], dtype=np.complex64)
+        res_c64_cw = np.average(a_c64, weights=w_c64)
+        assert_allclose(res_c64_cw, 3 + (8 / 3) * 1j, rtol=1e-6)
+        assert_equal(res_c64_cw.dtype, np.dtype(np.complex64))
+
+        res_c128_cw = np.average(a_c128, weights=[1 + 1j, 2 - 1j])
+        assert_allclose(res_c128_cw, 3 + (8 / 3) * 1j)
+        assert_equal(res_c128_cw.dtype, np.dtype(np.complex128))
+
+        # Multidimensional complex input with axis, returned=True, and keepdims=True
+        a_2d = np.array([[1 + 2j, 3 + 4j], [5 + 6j, 7 + 8j]], dtype=np.complex128)
+        avg_0, wsum_0 = np.average(
+            a_2d, axis=0, weights=[1, 3], returned=True, keepdims=True
+        )
+        assert_allclose(avg_0, np.array([[4 + 5j, 6 + 7j]]))
+        assert_allclose(wsum_0, np.array([[4 + 0j, 4 + 0j]]))
+        assert_equal(avg_0.shape, (1, 2))
+        assert_equal(wsum_0.shape, (1, 2))
+        assert_equal(avg_0.dtype, np.dtype(np.complex128))
+        assert_equal(wsum_0.dtype, np.dtype(np.complex128))
+
+        avg_1 = np.average(a_2d, axis=1, weights=[1, 1], keepdims=True)
+        assert_allclose(avg_1, np.array([[2 + 3j], [6 + 7j]]))
+        assert_equal(avg_1.shape, (2, 1))
+        assert_equal(avg_1.dtype, np.dtype(np.complex128))
+
     @skip(reason="support Fraction objects?")
     def test_average_class_without_dtype(self):
         # see gh-21988
