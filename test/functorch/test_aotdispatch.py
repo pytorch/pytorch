@@ -10402,7 +10402,7 @@ def forward(self, primals_1, tangents_1):
             fw_mod = fx.GraphModule({}, fw_g)
             meta = make_meta(2)
             num_saved, num_syms = _categorize_saved_tensors_for_backward(
-                fw_mod, bw_mod, meta, meta, num_inner_fwd_outputs=0
+                fw_mod, bw_mod, None, meta, num_inner_fwd_outputs=0
             )
             self.assertEqual(num_saved, 3)
             self.assertEqual(num_syms, 0)
@@ -10412,7 +10412,12 @@ def forward(self, primals_1, tangents_1):
 
         # Subtest 2: non-tensor saved outputs before a dynamic tensor must not
         # shift dynamic_saved_tensors_idxs (saved-tensor index 0, raw index 2).
-        with self.subTest("dynamic_idx_excludes_preceding_non_tensors"):
+        # Guard against globally enabled debug_assert, since this synthetic
+        # fixture uses an intentionally non-canonical output order.
+        with (
+            self.subTest("dynamic_idx_excludes_preceding_non_tensors"),
+            functorch_config.patch(debug_assert=False),
+        ):
             fw_g = fx.Graph()
             s_node = fw_g.placeholder("s0")
             s_node.meta["val"] = s0
@@ -10424,7 +10429,7 @@ def forward(self, primals_1, tangents_1):
             fw_mod = fx.GraphModule({}, fw_g)
             meta = make_meta(3)
             num_saved, num_syms = _categorize_saved_tensors_for_backward(
-                fw_mod, bw_mod, meta, meta, num_inner_fwd_outputs=0
+                fw_mod, bw_mod, None, meta, num_inner_fwd_outputs=0
             )
             self.assertEqual(num_saved, 3)
             self.assertEqual(num_syms, 1)
@@ -10440,7 +10445,7 @@ def forward(self, primals_1, tangents_1):
             fw_mod = fx.GraphModule({}, fw_g)
             meta = make_meta(0)
             num_saved, num_syms = _categorize_saved_tensors_for_backward(
-                fw_mod, bw_mod, meta, meta, num_inner_fwd_outputs=0
+                fw_mod, bw_mod, None, meta, num_inner_fwd_outputs=0
             )
             self.assertEqual(num_saved, 1)
             self.assertEqual(num_syms, 0)
@@ -10454,7 +10459,7 @@ def forward(self, primals_1, tangents_1):
                 _categorize_saved_tensors_for_backward(
                     fx.GraphModule({}, fw_g2),
                     bw_mod,
-                    make_meta(0),
+                    None,
                     make_meta(0),
                     num_inner_fwd_outputs=0,
                 )
@@ -12031,6 +12036,9 @@ def forward(self, primals_1, tangents_1):
 
         mock_meta = SimpleNamespace(
             is_rng_op_functionalized=True,
+            num_mutated_inp_runtime_indices=0,
+            num_outputs=num_forward_returns,
+            num_intermediate_bases=0,
             num_forward_returns=num_forward_returns,
             num_outputs_rng_offset=1,
         )

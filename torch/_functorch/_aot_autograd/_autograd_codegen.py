@@ -21,6 +21,12 @@ from torch.fx.experimental._backward_state import BackwardState
 from .. import config
 from ._runtime_tangents import process_runtime_tangent
 from .codegen import _codegen_normalize_as_list, PySourceBuilder
+from .layouts import (
+    bw_out_trailing_counts,
+    FwOut,
+    raw_returns_layout,
+    runtime_fw_out_layout,
+)
 from .schemas import (
     MutationType,
     OutputType,
@@ -41,10 +47,8 @@ def _codegen_backward_prologue(
     maybe_subclass_meta: SubclassMeta | None,
     codegen_unwrap_fn: Callable[..., Any] | None,
 ) -> Callable[..., Any]:
-    num_mutated_runtime_inps = fw_metadata.num_mutated_inp_runtime_indices
-    num_outputs = fw_metadata.num_outputs
-    num_intermediate_bases = fw_metadata.num_intermediate_bases
-    expected_grad_outs = num_outputs + num_mutated_runtime_inps + num_intermediate_bases
+    returns_layout = raw_returns_layout(fw_metadata)
+    expected_grad_outs = returns_layout.total
     deterministic = fw_metadata.deterministic
     num_backward_tokens = fw_metadata.num_backward_tokens
     is_rng_op_functionalized = fw_metadata.is_rng_op_functionalized
@@ -54,11 +58,13 @@ def _codegen_backward_prologue(
     )
     input_info = fw_metadata.input_info
 
+    mutated = returns_layout.mutated_inputs()
     inp_surviving: list[int] = []
     for i, info_idx in enumerate(fw_metadata.mutated_inp_runtime_indices):
         if input_info[info_idx].mutates_data and input_info[info_idx].requires_grad:
-            inp_surviving.append(i)
+            inp_surviving.append(mutated.index(i))
 
+    user_outputs = returns_layout.user_outputs()
     out_surviving: list[int] = []
     for i, info in enumerate(fw_metadata.output_info):
         if (
@@ -71,13 +77,12 @@ def _codegen_backward_prologue(
             and issubclass(info.raw_type, torch.Tensor)
             and info.requires_grad_for_backward
         ):
-            out_surviving.append(num_mutated_runtime_inps + i)
+            out_surviving.append(user_outputs.index(i))
 
-    intermediate_start = num_mutated_runtime_inps + num_outputs
     all_surviving = (
         inp_surviving
         + out_surviving
-        + list(range(intermediate_start, expected_grad_outs))
+        + list(returns_layout.intermediate_bases().indices())
     )
     num_flat_bw_args_with_grads = len(all_surviving)
 
@@ -211,7 +216,7 @@ def _codegen_backward_epilogue(
     maybe_subclass_meta: SubclassMeta | None,
     codegen_wrap_fn: Callable[..., Any] | None,
 ) -> Callable[..., Any]:
-    num_bw_tokens = fw_metadata.num_backward_tokens
+    num_rng_offset, num_bw_tokens = bw_out_trailing_counts(fw_metadata)
     is_rng = fw_metadata.is_rng_op_functionalized
     has_subclass = maybe_subclass_meta is not None
 
@@ -228,9 +233,9 @@ def _codegen_backward_epilogue(
             buf.writeline(f"out = out[:-{num_bw_tokens}]")
 
         if is_rng:
-            if fw_metadata.num_outputs_rng_offset != 1:
+            if num_rng_offset != 1:
                 raise AssertionError(
-                    f"expected num_outputs_rng_offset == 1, got {fw_metadata.num_outputs_rng_offset}"
+                    f"expected num_outputs_rng_offset == 1, got {num_rng_offset}"
                 )
             buf.bind(_set_offset_=CUDARngStateHelper.set_new_offset)
             buf.writeline("_oi = len(out) - 1")
@@ -306,9 +311,11 @@ def _codegen_compiled_forward(
         # Under cudagraphs the compiled forward returns a static copy of an input
         # it reads, so save the caller's tensor for inputs the backward writes to.
         if fw_metadata.saved_tensor_inputs_mutated_in_bw:
-            start = fw_metadata.tensors_saved_for_backwards_slice.start
+            saved_tensors = runtime_fw_out_layout(
+                fw_metadata, include_saved=True
+            ).saved_tensors()
             for k, i in fw_metadata.saved_tensor_inputs_mutated_in_bw.items():
-                buf.writeline(f"fw_outs[{start + k}] = args[{i}]")
+                buf.writeline(f"fw_outs[{saved_tensors.index(k)}] = args[{i}]")
 
         buf.writeline("_save_(ctx, fw_outs)")
         buf.writeline("return _finalize_(ctx, fw_outs)")
@@ -320,20 +327,14 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
     """Codegen'd _AutogradSavedState.save_from_forward with the saved-output slices
     and per-tensor detach decisions resolved at compile time."""
 
-    def slice_src(s: slice) -> str:
-        start = "" if s.start is None else s.start
-        stop = "" if s.stop is None else s.stop
-        return f"{start}:{stop}"
-
-    vc_slice = fw_metadata.tensors_saved_for_backwards_with_vc_check_slice
-    no_vc_slice = fw_metadata.tensors_saved_for_backwards_no_vc_check_slice
-    symints_slice = fw_metadata.symints_saved_for_backwards_slice
-    opaque_slice = fw_metadata.opaque_objects_saved_for_backwards_slice
+    fw_layout = runtime_fw_out_layout(fw_metadata, include_saved=True)
+    vc_slice = fw_layout.saved_tensors_vc()
+    no_vc_slice = fw_layout.saved_tensors_no_vc()
+    saved_tensors = fw_layout.saved_tensors()
+    symints_slice = fw_layout.saved_symints()
+    opaque_slice = fw_layout.saved_opaque()
     is_graph_input = fw_metadata.saved_tensor_is_graph_input
-    num_no_vc_check = fw_metadata.num_tensors_saved_with_no_vc_check
-    if num_no_vc_check is None:
-        raise AssertionError("num_tensors_saved_with_no_vc_check must not be None")
-    num_vc_check = len(is_graph_input) - num_no_vc_check
+    num_vc_check = len(vc_slice)
 
     buf = PySourceBuilder(
         "_save_from_forward",
@@ -348,11 +349,18 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
     )
 
     with buf.indent():
-        buf.writeline(f"_symints = fw_outs[{slice_src(symints_slice)}]")
-        buf.writeline(f"_opaque = fw_outs[{slice_src(opaque_slice)}]")
         if config.debug_assert:
-            buf.writeline(f"_vc = fw_outs[{slice_src(vc_slice)}]")
-            buf.writeline(f"_no_vc = fw_outs[{slice_src(no_vc_slice)}]")
+            buf.writeline(f"if len(fw_outs) != {fw_layout.total}:")
+            with buf.indent():
+                buf.writeline(
+                    f"raise AssertionError(f'ForwardOutputLayout expected sequence of "
+                    f"length {fw_layout.total}, got {{len(fw_outs)}}')"
+                )
+        buf.writeline(f"_symints = fw_outs[{symints_slice.slice_src}]")
+        buf.writeline(f"_opaque = fw_outs[{opaque_slice.slice_src}]")
+        if config.debug_assert:
+            buf.writeline(f"_vc = fw_outs[{vc_slice.slice_src}]")
+            buf.writeline(f"_no_vc = fw_outs[{no_vc_slice.slice_src}]")
             checks = (
                 ("_vc", "isinstance(x, torch.Tensor)", "tensors_saved_with_vc_check to be Tensors"),
                 ("_no_vc", "isinstance(x, torch.Tensor)", "tensors_saved_no_vc_check to be Tensors"),
@@ -372,9 +380,7 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
         for i, graph_input in enumerate(is_graph_input):
             name = f"_t{i}"
             names.append(name)
-            # Saved tensors with and without VC checks are contiguous; see
-            # ViewAndMutationMeta.tensors_saved_for_backwards_slice
-            buf.writeline(f"{name} = fw_outs[{fw_metadata.num_forward + i}]")
+            buf.writeline(f"{name} = fw_outs[{saved_tensors.index(i)}]")
             if not graph_input:
                 buf.writeline(f"if {name}._is_view():")
                 with buf.indent():
@@ -409,8 +415,12 @@ def _codegen_finalize_forward(
     """Codegen for CompiledFunction.forward: emit straight-line TensorAlias
     wrapping, _unsafe_view, and non-differentiable output collection with
     all indices resolved at compile time."""
-    num_mutated_runtime_inps = fw_metadata.num_mutated_inp_runtime_indices
-    num_outputs = fw_metadata.num_outputs
+    returns_layout = raw_returns_layout(fw_metadata)
+    mutated = returns_layout.mutated_inputs()
+    user_outputs = returns_layout.user_outputs()
+    non_interm_end = returns_layout.contiguous_span(
+        FwOut.MUTATED_INPUTS, FwOut.USER_OUTPUTS
+    ).stop
     num_outputs_aliased = fw_metadata.num_outputs_aliased
 
     buf = PySourceBuilder(
@@ -426,18 +436,19 @@ def _codegen_finalize_forward(
         for i, idx in enumerate(fw_metadata.mutated_inp_runtime_indices):
             info = fw_metadata.input_info[idx]
             if info.mutates_metadata and not info.mutates_data:
-                buf.writeline(f"raw_returns[{i}] = TensorAlias(raw_returns[{i}])")
+                mi = mutated.index(i)
+                buf.writeline(f"raw_returns[{mi}] = TensorAlias(raw_returns[{mi}])")
 
         # detach() removes view metadata while sharing the version counter
         # with tensors saved for backward. _unsafe_view would lose that check.
         # The custom Function attaches its backward edge after forward returns.
         for idx in fw_metadata.detach_in_forward_indices:
-            ri = num_mutated_runtime_inps + idx
+            ri = user_outputs.index(idx)
             buf.writeline(f"raw_returns[{ri}] = raw_returns[{ri}].detach()")
 
         if fw_metadata.num_unsafe_view_outputs > 0:
             for idx in fw_metadata.unsafe_view_out_indices:
-                ri = num_mutated_runtime_inps + idx
+                ri = user_outputs.index(idx)
                 buf.writeline(f"_o = raw_returns[{ri}]")
                 buf.writeline(
                     f"raw_returns[{ri}] = torch.ops.aten._unsafe_view(_o, _o.shape)"
@@ -445,7 +456,7 @@ def _codegen_finalize_forward(
 
         if num_outputs_aliased > 0:
             for idx in fw_metadata.aliased_out_indices:
-                ri = num_mutated_runtime_inps + idx
+                ri = user_outputs.index(idx)
                 buf.writeline(f"raw_returns[{ri}] = TensorAlias(raw_returns[{ri}])")
 
         # Non-differentiable output collection: build a list of specific indices
@@ -459,7 +470,7 @@ def _codegen_finalize_forward(
             if x.mutation_type == MutationType.MUTATED_OUT_GRAPH
         ] + list(fw_metadata.output_info)
         for i, meta in enumerate(_returns_meta):
-            if i < num_mutated_runtime_inps + num_outputs and not meta.requires_grad:
+            if i < non_interm_end and not meta.requires_grad:
                 _non_diff_indices.append(i)
         if _non_diff_indices:
             checks = " + ".join(
@@ -474,16 +485,15 @@ def _codegen_finalize_forward(
     _codegen_transform_raw_returns: Callable[..., list[Any]] = buf.build()  # type: ignore[assignment]
     # Config variable resolution is expensive; get it off the hot path.
     do_debug_assert = config.debug_assert
-    num_forward_returns = fw_metadata.num_forward_returns
+    num_forward_returns = returns_layout.total
+    ib_start = returns_layout.intermediate_bases().start
 
     def finalize_forward(ctx: Any, fw_outs: Any) -> tuple[Any, ...]:
         raw_returns = list(fw_outs[:num_forward_returns])
         fw_outs_not_requiring_grad = _codegen_transform_raw_returns(raw_returns)
         if do_debug_assert:
             if num_outputs_aliased > 0:
-                intermediates_raw = raw_returns[
-                    num_mutated_runtime_inps + num_outputs :
-                ]
+                intermediates_raw = raw_returns[ib_start:]
                 if any(isinstance(x, TensorAlias) for x in intermediates_raw):
                     raise AssertionError("expected no TensorAlias in intermediates_raw")
         if fw_outs_not_requiring_grad:
