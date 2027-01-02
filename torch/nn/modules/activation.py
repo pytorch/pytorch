@@ -1,4 +1,5 @@
 # mypy: allow-untyped-defs
+import operator
 import warnings
 
 import torch
@@ -1767,6 +1768,21 @@ class Softmin(Module):
         return f"dim={self.dim}"
 
 
+def _validate_softmax_dim(dim: int | None) -> int | None:
+    if dim is None:
+        return None
+    if (
+        isinstance(dim, bool)
+        or (isinstance(dim, Tensor) and (dim.dtype == torch.bool or dim.ndim != 0))
+        or (type(dim).__name__ in ("bool", "bool_") and type(dim).__module__ == "numpy")
+    ):
+        raise TypeError(f"dim must be an int or None, got {type(dim)}")
+    try:
+        return operator.index(dim)
+    except TypeError as exc:
+        raise TypeError(f"dim must be an int or None, got {type(dim)}") from exc
+
+
 class Softmax(Module):
     r"""Applies the Softmax function to an n-dimensional input Tensor.
 
@@ -1811,8 +1827,7 @@ class Softmax(Module):
     dim: int | None
 
     def __init__(self, dim: int | None = None) -> None:
-        if dim is not None and (not isinstance(dim, int) or isinstance(dim, bool)):
-            raise TypeError(f"dim must be an int or None, got {type(dim)}")
+        dim = _validate_softmax_dim(dim)
         super().__init__()
         self.dim = dim
 
@@ -1898,8 +1913,7 @@ class LogSoftmax(Module):
     dim: int | None
 
     def __init__(self, dim: int | None = None) -> None:
-        if dim is not None and (not isinstance(dim, int) or isinstance(dim, bool)):
-            raise TypeError(f"dim must be an int or None, got {type(dim)}")
+        dim = _validate_softmax_dim(dim)
         super().__init__()
         self.dim = dim
 
