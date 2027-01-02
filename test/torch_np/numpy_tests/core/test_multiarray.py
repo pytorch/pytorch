@@ -4534,6 +4534,21 @@ class TestResize(TestCase):
         x_view.resize((0, 10))
         x_view.resize((0, 100))
 
+    def test_non_owning_resize(self):
+        x = np.arange(6).reshape(2, 3).T
+        expected = x.copy()
+        assert_raises(ValueError, x.resize, (4, 4))
+        assert_equal(x.shape, (3, 2))
+        assert_array_equal(x, expected)
+        assert_raises(ValueError, x.resize, (2,))
+        assert_equal(x.shape, (3, 2))
+        assert_array_equal(x, expected)
+
+    def test_non_owning_same_size_resize(self):
+        x = np.arange(6).reshape(2, 3).T
+        x.resize((2, 3))
+        assert_equal(x.shape, (2, 3))
+
     @skip(reason="ignore weakrefs for ndarray.resize")
     def test_check_weakref(self):
         x = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
