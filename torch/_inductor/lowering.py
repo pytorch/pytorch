@@ -132,7 +132,9 @@ FALLBACK_ALLOW_LIST = OrderedSet(
 log = logging.getLogger(__name__)
 lowerings: dict[Callable[..., Any] | str, Callable[..., Any]] = {}
 # User-registered lowerings that take priority over built-in lowerings.
-user_lowerings: dict[torch._ops.OpOverload, Callable[..., Any]] = {}
+user_lowerings: dict[
+    torch._ops.OpOverload | torch._ops.HigherOrderOperator, Callable[..., Any]
+] = {}
 # Use maybe_layout_constraints to access this dict, we lazily register tag-based layout constraints
 _maybe_layout_constraints: dict[torch._ops.OpOverload, Callable[..., Any] | None] = {}
 fallbacks = OrderedSet[torch._ops.OpOverload]()
@@ -575,8 +577,22 @@ def fetch_symint_args_kwargs(
     return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
 
 
+_LoweringCacheKey = str | Callable[[], str | None]
+
+
+@dataclasses.dataclass(eq=False)
+class _KeyedLowering:
+    """Keep the key on the installed callable so restoring a slot restores its key."""
+
+    __wrapped__: Callable[..., Any]
+    cache_key: _LoweringCacheKey
+
+    def __call__(self, *args, **kwargs):
+        return self.__wrapped__(*args, **kwargs)
+
+
 class _NamedFlexLowerings:
-    """Registration-only experiment. Install both directions in a fresh process."""
+    """Try named FlexAttention providers in registration order before the fallback."""
 
     def __init__(self, previous):
         self.previous = previous
@@ -602,6 +618,56 @@ class _NamedFlexLowerings:
         return self.previous(*args, **kwargs) if self.previous is not None else None
 
 
+def _user_lowering_cache_keys(
+    gm: torch.fx.GraphModule,
+) -> tuple[tuple[str, str | None, str], ...]:
+    """Snapshot live registrations, never the Python callbacks themselves."""
+    if not user_lowerings:
+        return ()
+
+    from .codecache import BypassFxGraphCache
+
+    ops = torch.ops.higher_order
+    flex_ops = (ops.flex_attention, ops.flex_attention_backward)
+    # AOTAutograd looks up the forward graph before tracing its backward.
+    # Include both registration chains even when only one HOP is visible.
+    has_flex = any(op in user_lowerings for op in flex_ops) and any(
+        module.graph.find_nodes(op="call_function", target=op)
+        for module in gm.modules()
+        if isinstance(module, torch.fx.GraphModule)
+        for op in flex_ops
+    )
+    keys: list[tuple[str, str | None, str]] = []
+    for op, slot in user_lowerings.items():
+        if op in flex_ops:
+            if not has_flex:
+                continue
+        elif not isinstance(slot, _KeyedLowering):
+            # Legacy unnamed registrations have their own cache policies.
+            continue
+
+        # Other keyed ops can first appear in decompositions or backward, so
+        # include them even when the original Dynamo graph doesn't mention them.
+        providers: list[tuple[str | None, Callable[..., Any]]] = []
+        if isinstance(slot, _NamedFlexLowerings):
+            providers.extend(slot.providers.items())
+            if slot.previous is not None:
+                providers.append((None, slot.previous))
+        else:
+            providers.append((None, slot))
+        for name, fn in providers:
+            key = fn.cache_key if isinstance(fn, _KeyedLowering) else None
+            if callable(key):
+                key = key()
+            if not isinstance(key, str) or not key:
+                raise BypassFxGraphCache(
+                    f"No stable cache key for {op} lowering {name}"
+                )
+            keys.append((str(op), name, key))
+    # Order between ops is immaterial. Within an op, AUTO uses insertion order.
+    return tuple(sorted(keys, key=operator.itemgetter(0)))
+
+
 def _register_lowering(
     aten_fn,
     decomp_fn: Callable[..., Any],
@@ -612,6 +678,7 @@ def _register_lowering(
     symint_args: bool = False,
     *,
     name: str | None = None,
+    cache_key: _LoweringCacheKey | None = None,
 ):
     """
     Add a lowering to lowerings dict
@@ -666,6 +733,13 @@ def _register_lowering(
         return out
 
     aten_fn = get_overloads(aten_fn)
+    registered: Callable[..., Any] = wrapped
+    if cache_key is not None:
+        if lowering_dict is not user_lowerings:
+            raise ValueError("cache_key requires lowering_dict=user_lowerings")
+        if not callable(cache_key) and not (isinstance(cache_key, str) and cache_key):
+            raise ValueError("cache_key must be a nonempty string or callable")
+        registered = _KeyedLowering(wrapped, cache_key)
     if name is not None:
         from torch.nn.attention import flex_attention as flex
 
@@ -680,19 +754,19 @@ def _register_lowering(
             slot = _NamedFlexLowerings(slot)
         if not name or name in flex._BUILTIN_BACKENDS or name in slot.providers:
             raise ValueError(f"Reserved or duplicate name: {name}")
-        slot.providers[name] = wrapped
+        slot.providers[name] = registered
         user_lowerings[op] = slot
         if op is ops.flex_attention:
             flex._VALID_BACKENDS = flex._BUILTIN_BACKENDS + tuple(slot.providers)
-        return wrapped
+        return registered
 
-    lowering_dict.update(dict.fromkeys(aten_fn, wrapped))
+    lowering_dict.update(dict.fromkeys(aten_fn, registered))
     if lowering_dict is lowerings:
         if symint_args:
             symint_lowerings.update(aten_fn)
         else:
             symint_lowerings.difference_update(aten_fn)
-    return wrapped
+    return registered
 
 
 def register_lowering(
@@ -705,9 +779,20 @@ def register_lowering(
     symint_args=False,
     *,
     name: str | None = None,
+    cache_key: _LoweringCacheKey | None = None,
 ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
-    """
-    Shim to support decorator syntax.
+    """Register a lowering, optionally naming a FlexAttention user provider.
+
+    For ``lowering_dict=user_lowerings``, ``cache_key`` is a stable nonempty
+    string or a zero-argument function evaluated at FX and AOTAutograd cache
+    lookup. Change it whenever the implementation, options or eligibility
+    change. Return None to bypass caching. It does not invalidate Dynamo code.
+
+    FlexAttention graphs require keys for both directions' active providers
+    and any previous user fallback, otherwise they bypass these caches. Other
+    keyed registrations affect all graphs because decomposition and autograd
+    can introduce operators after lookup. Other unkeyed registrations retain
+    their existing behavior.
     """
     return functools.partial(
         _register_lowering,
@@ -718,6 +803,7 @@ def register_lowering(
         lowering_dict=lowering_dict,
         symint_args=symint_args,
         name=name,
+        cache_key=cache_key,
     )
 
 

@@ -1799,6 +1799,11 @@ class FxGraphHashDetails:
                 processed_inputs.append(inp)
         self.example_inputs = processed_inputs
         self.cache_key_tag = cconfig.cache_key_tag
+        if gm is not None:
+            from .lowering import _user_lowering_cache_keys
+
+            if keys := _user_lowering_cache_keys(gm):
+                self.user_lowering_cache_keys = keys
         self.nested_inductor_config_patches = (
             _collect_nested_region_inductor_config_patches_for_hash(gm)
             if gm is not None
