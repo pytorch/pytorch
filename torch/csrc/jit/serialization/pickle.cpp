@@ -68,9 +68,11 @@ std::vector<char> pickle(
 std::vector<char> pickle_save(const at::IValue& ivalue) {
   // Pickle the IValue into an array of bytes
   std::vector<char> pickle_data;
-  Pickler pickler([&](const char* buf, size_t size) {
-    pickle_data.insert(pickle_data.end(), buf, buf + size);
-  });
+  Pickler pickler(
+      [&](const char* buf, size_t size) {
+        pickle_data.insert(pickle_data.end(), buf, buf + size);
+      },
+      Pickler::TensorFormat::TorchSave);
   pickler.protocol();
   pickler.pushIValue(ivalue);
   pickler.stop();

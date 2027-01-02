@@ -283,14 +283,8 @@ void Pickler::pushString(const std::string& string) {
   }
 }
 
-void Pickler::pushStorageOfTensor(const at::Tensor& tensor) {
+void Pickler::pushStorageOfTensor(const at::Tensor& tensor, bool untyped) {
   const at::Storage& storage = tensor.storage();
-  void* addr = storage.unsafeGetStorageImpl();
-  auto it = memoized_storage_map_.find(addr);
-  if (it != memoized_storage_map_.end()) {
-    pushBinGet(it->second);
-    return;
-  }
 
   // Tuple for persistent_load
   push<PickleOpCode>(PickleOpCode::MARK);
@@ -301,6 +295,8 @@ void Pickler::pushStorageOfTensor(const at::Tensor& tensor) {
       storage_type_memo_ids_[static_cast<size_t>(tensor.scalar_type())];
   if (storage_type_memo_id) {
     pushBinGet(*storage_type_memo_id);
+  } else if (untyped) {
+    storage_type_memo_id = pushGlobal("torch.storage", "UntypedStorage");
   } else {
     storage_type_memo_id = pushGlobal(
         "torch", std::string(toString(tensor.scalar_type())).append("Storage"));
@@ -312,15 +308,17 @@ void Pickler::pushStorageOfTensor(const at::Tensor& tensor) {
   pushString(root_key);
   // location
   pushString(tensor.device().str());
-  // size
+  // Untyped storage counts bytes, typed storage counts elements.
+  const auto nbytes = storage.nbytes();
   pushInt(
-      static_cast<int64_t>(tensor.storage().nbytes() / tensor.element_size()));
+      static_cast<int64_t>(untyped ? nbytes : nbytes / tensor.element_size()));
 
   push<PickleOpCode>(PickleOpCode::TUPLE);
   push<PickleOpCode>(PickleOpCode::BINPERSID);
 
   // TODO: Skip this if not writing tensors
-  memoized_storage_map_[addr] = pushNextBinPut();
+  memoized_storage_map_[storage.unsafeGetStorageImpl()] = {
+      static_cast<uint32_t>(pushNextBinPut()), untyped};
   tensor_data_.push_back(tensor);
 }
 
@@ -419,6 +417,14 @@ void Pickler::pushLiteralSparseTensor(const at::Tensor& tensor) {
   push<PickleOpCode>(PickleOpCode::REDUCE);
 }
 
+// Match torch.storage._new_dtypes(): these have no Python <type>Storage.
+static bool usesUntypedStorage(at::ScalarType dtype) {
+  return c10::isFloat8Type(dtype) || c10::isBitsType(dtype) ||
+      dtype == at::kFloat4_e2m1fn_x2 || dtype == at::kFloat6_e2m3fn_x4 ||
+      dtype == at::kComplexHalf || dtype == at::kBComplex32 ||
+      dtype == at::kUInt16 || dtype == at::kUInt32 || dtype == at::kUInt64;
+}
+
 void Pickler::pushLiteralTensor(const IValue& ivalue) {
   // In contrast to tensor references, literal tensors are included in the
   // pickle program binary blob. They are written to the file after the STOP
@@ -434,18 +440,32 @@ void Pickler::pushLiteralTensor(const IValue& ivalue) {
     return;
   }
 
-  bool quantized = tensor.is_quantized();
-  // The arguments to this function are:
-  //    storage, storage_offset, size, stride, requires_grad, backward_hooks
+  const bool quantized = tensor.is_quantized();
+  const auto dtype = tensor.scalar_type();
+  const auto storage_it =
+      memoized_storage_map_.find(tensor.storage().unsafeGetStorageImpl());
+  const bool seen_storage = storage_it != memoized_storage_map_.end();
+  // A view of an untyped storage must specify its own dtype, even if that
+  // dtype would normally use a legacy storage class.
+  const bool has_explicit_dtype = tensor_format_ == TensorFormat::TorchSave &&
+      !quantized &&
+      (usesUntypedStorage(dtype) ||
+       (seen_storage && storage_it->second.untyped));
   if (quantized) {
     pushGlobal("torch._utils", "_rebuild_qtensor");
+  } else if (has_explicit_dtype) {
+    pushGlobal("torch._utils", "_rebuild_tensor_v3");
   } else {
     pushCachedGlobal(
         rebuild_tensor_v2_memo_id_, "torch._utils", "_rebuild_tensor_v2");
   }
 
   push<PickleOpCode>(PickleOpCode::MARK);
-  pushStorageOfTensor(tensor);
+  if (seen_storage) {
+    pushBinGet(storage_it->second.id);
+  } else {
+    pushStorageOfTensor(tensor, has_explicit_dtype);
+  }
 
   // storage offset
   pushInt(tensor.storage_offset());
@@ -497,23 +517,27 @@ void Pickler::pushLiteralTensor(const IValue& ivalue) {
   // Construct the collections.OrderedDict for the backward_hooks
   push<PickleOpCode>(PickleOpCode::REDUCE);
 
+  if (has_explicit_dtype) {
+    pushGlobal("torch", c10::getDtypeNames(dtype).first);
+  }
+
   if (!quantized) {
-    // Only push it for regular tensor if the dictionary is not empty.
-    auto metadata = torch::jit::getTensorMetadata(tensor);
+    const auto metadata = torch::jit::getTensorMetadata(tensor);
     if (!metadata.empty()) {
-      // IValues based on std::unordered_map<K, V> are slow and deprecated.
-      // Thus, pass a c10::Dict to pushDict.
-      c10::Dict<std::string, bool> math_bits_;
-      for (const auto& pair : metadata) {
-        math_bits_.insert(pair.first, pair.second);
+      c10::Dict<std::string, bool> math_bits;
+      for (const auto& [key, value] : metadata) {
+        math_bits.insert(key, value);
       }
-      pushDict(math_bits_);
+      if (tensor_format_ == TensorFormat::TorchSave) {
+        // weights-only torch.load expects tensor metadata as a plain dict.
+        pushPlainDict(math_bits);
+      } else {
+        pushDict(math_bits);
+      }
     }
   }
 
   push<PickleOpCode>(PickleOpCode::TUPLE);
-
-  // Call torch._utils._rebuild_tensor_v2
   push<PickleOpCode>(PickleOpCode::REDUCE);
 }
 
@@ -654,10 +678,13 @@ void Pickler::endTypeTag(const IValue& ivalue) {
 }
 
 void Pickler::pushDict(const IValue& ivalue) {
-  auto dict = ivalue.toGenericDict();
-
   startTypeTag();
+  pushPlainDict(ivalue);
+  endTypeTag(ivalue);
+}
 
+void Pickler::pushPlainDict(const IValue& ivalue) {
+  auto dict = ivalue.toGenericDict();
   push<PickleOpCode>(PickleOpCode::EMPTY_DICT);
 
   static_assert(
@@ -672,8 +699,6 @@ void Pickler::pushDict(const IValue& ivalue) {
   }
 
   push<PickleOpCode>(PickleOpCode::SETITEMS);
-
-  endTypeTag(ivalue);
 }
 
 size_t Pickler::pushNextBinPut() {
