@@ -11,10 +11,14 @@ import functools
 import itertools
 import os
 import random
+import subprocess
+import sys
+import threading
 import types
 import unittest
 import warnings
 from collections import namedtuple, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 from common_utils import (
     check_vmap_fallback,
@@ -57,8 +61,11 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCPU,
+    onlyCUDA,
     OpDTypes,
     ops,
+    skipCUDAIfNoCudnn,
+    skipCUDAIfRocm,
     skipOps,
     tol,
     toleranceOverride,
@@ -67,6 +74,7 @@ from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
+    IS_FBCODE,
     IS_WINDOWS,
     markDynamoStrictTest,
     parametrize,
@@ -74,6 +82,7 @@ from torch.testing._internal.common_utils import (
     skipIfCppFakeTensor,
     skipIfTorchDynamo,
     subtest,
+    TEST_CUDA_GRAPH,
     TEST_WITH_ROCM,
     TEST_WITH_TORCHDYNAMO,
     TestCase,
@@ -5708,6 +5717,205 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
 @markDynamoStrictTest
 class TestRandomnessDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("chunk_size", [2, 3])
+    def test_chunked_same_default_rng(self, device, chunk_size):
+        if torch.device(device).type not in ("cpu", "cuda"):
+            self.skipTest("Tests the CPU and CUDA default generators")
+
+        def run(size):
+            torch.manual_seed(27)
+            x = torch.ones(5, 384, device=device)
+            y = torch.vmap(
+                lambda row: F.dropout(row, p=0.1, training=True),
+                randomness="same",
+                chunk_size=size,
+            )(x)
+            # The mapped argument need not live on the random operation's device.
+            z = torch.vmap(
+                lambda _: (torch.rand_like(x[0]), torch.rand(3, device=device)),
+                randomness="same",
+                chunk_size=size,
+            )(torch.ones(5))
+            state = (
+                torch.get_rng_state()
+                if x.device.type == "cpu"
+                else torch.cuda.get_rng_state(device)
+            )
+            return y, z, state, torch.rand(64, device=device)
+
+        self.assertEqual(run(chunk_size), run(None), atol=0, rtol=0)
+
+    @onlyCUDA
+    @unittest.skipIf(not TEST_CUDA_GRAPH, "Requires CUDA graph support")
+    def test_chunked_same_cuda_graph_replay(self, device):
+        with torch.cuda.device(device):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = torch.rand(64, device=device)
+
+            def draw(_):
+                graph.replay()
+                return captured.clone(), torch.rand_like(captured)
+
+            def run(size):
+                torch.manual_seed(27)
+                torch.rand(64, device=device)  # Start at a nonzero offset.
+                result = torch.vmap(draw, randomness="same", chunk_size=size)(
+                    torch.ones(5)
+                )
+                state = torch.cuda.get_rng_state(device)
+                return result, state, torch.rand_like(captured)
+
+            self.assertEqual(run(2), run(None), atol=0, rtol=0)
+
+    @onlyCUDA
+    def test_chunked_same_cuda_borrowed_state(self, device):
+        from torch._prims.rng_prims import graphsafe_run_with_rng_state
+
+        x = torch.ones(1, device=device)
+        torch.manual_seed(27)
+        original = torch.cuda.get_rng_state(device)
+        private = torch.Generator(device=device).manual_seed(27)
+        private.set_offset(4)
+        expected = private.get_state()
+        start = threading.Event()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def borrow(_):
+            entered.set()
+            self.assertTrue(release.wait(30))
+            return torch.cuda.get_rng_state(device)
+
+        def worker():
+            self.assertTrue(start.wait(30))
+            return graphsafe_run_with_rng_state(borrow, x, rng_state=private)
+
+        def negate(row):
+            start.set()
+            self.assertTrue(entered.wait(30))
+            # A rewind can be undone on exit, so check inside each chunk.
+            self.assertEqual(private.get_state(), expected)
+            return -row
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(worker)
+            # Wake the caller even if the worker fails before entering borrow.
+            future.add_done_callback(lambda _: entered.set())
+            try:
+                with self.assertWarnsRegex(UserWarning, "another thread borrowed"):
+                    torch.vmap(negate, randomness="same", chunk_size=2)(torch.ones(5))
+            finally:
+                release.set()
+                observed = future.result()
+            self.assertEqual(observed, expected)
+        self.assertEqual(private.get_state(), expected)
+        self.assertEqual(torch.cuda.get_rng_state(device), original)
+
+    @onlyCUDA
+    def test_chunked_same_cuda_out_of_order_borrows(self, device):
+        from torch._prims.rng_prims import graphsafe_run_with_rng_state
+
+        x = torch.ones(1, device=device)
+        original = torch.cuda.get_rng_state(device)
+        first = torch.Generator(device=device).manual_seed(11)
+        second = torch.Generator(device=device).manual_seed(22)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold(_):
+            entered.set()
+            self.assertTrue(release.wait(30))
+
+        def finish_first(_):
+            release.set()
+            future.result()
+            self.assertEqual(torch.cuda.get_rng_state(device), second.get_state())
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(graphsafe_run_with_rng_state, hold, x, rng_state=first)
+            future.add_done_callback(lambda _: entered.set())
+            try:
+                self.assertTrue(entered.wait(30))
+                graphsafe_run_with_rng_state(finish_first, x, rng_state=second)
+            finally:
+                release.set()
+                future.result()
+        self.assertEqual(torch.cuda.get_rng_state(device), original)
+
+    @onlyCUDA
+    @unittest.skipIf(IS_FBCODE, "can't subprocess in fbcode")
+    def test_chunked_same_cuda_lazy_init(self, device):
+        # Run the chunked case in a fresh process so the first draw initializes CUDA.
+        code = """
+import sys
+import torch
+
+device = sys.argv[1]
+initialized = []
+
+def draw(_):
+    initialized.append(torch.cuda.is_initialized())
+    return torch.rand(3, device=device)
+
+def run(size):
+    torch.manual_seed(27)
+    y = torch.vmap(draw, randomness="same", chunk_size=size)(torch.ones(5))
+    return y, torch.cuda.get_rng_state(device), torch.rand(64, device=device)
+
+actual = run(2)
+if len(initialized) != 3:
+    raise AssertionError(f"Expected 3 chunks, got {len(initialized)}")
+if initialized[0]:
+    raise AssertionError("CUDA was initialized before the first draw")
+torch.testing.assert_close(actual, run(None), atol=0, rtol=0)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code, device], capture_output=True, timeout=120
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
+    @onlyCUDA
+    @skipCUDAIfRocm
+    @skipCUDAIfNoCudnn
+    @parametrize("cuda_dropout", [False, True])
+    def test_chunked_same_preserves_cudnn_rnn_dropout(self, device, cuda_dropout):
+        model = torch.nn.LSTM(8, 16, num_layers=2, dropout=0.5, device=device)
+        x = torch.ones(6, 4, 8, device=device)
+        if cuda_dropout:
+            rows = torch.ones(5, 384, device=device)
+            fn = F.dropout
+        else:
+            rows = torch.ones(5)
+            fn = torch.neg
+
+        # The first call seeds the cuDNN dropout cache. A cache hit must not
+        # draw another seed from the default generator.
+        torch.manual_seed(27)
+        model(x)
+        torch.vmap(fn, randomness="same", chunk_size=2)(rows)
+        state = torch.cuda.get_rng_state(device)
+        model(x)
+        self.assertEqual(torch.cuda.get_rng_state(device), state)
+
+    @onlyCUDA
+    @skipCUDAIfRocm
+    @skipCUDAIfNoCudnn
+    def test_chunked_same_cudnn_rnn_seed(self, device):
+        model = torch.nn.LSTM(8, 16, num_layers=2, dropout=0.5, device=device)
+        x = torch.ones(6, 8, device=device)
+
+        def run(size):
+            torch.manual_seed(27)
+            # Check the default generator's seed draw. cuDNN's private dropout
+            # state is not replayed, so later chunks can use different masks.
+            torch.vmap(lambda _: model(x)[0], randomness="same", chunk_size=size)(
+                torch.ones(5)
+            )
+            return torch.cuda.get_rng_state(device), torch.rand(64, device=device)
+
+        self.assertEqual(run(2), run(None), atol=0, rtol=0)
 
     def _reset_random(self, generator, orig_state, use_generator, seed):
         return (

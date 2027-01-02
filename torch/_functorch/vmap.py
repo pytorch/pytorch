@@ -9,7 +9,9 @@ from __future__ import annotations
 import contextlib
 import functools
 import itertools
+import warnings
 from collections.abc import Callable  # noqa: TC003
+from enum import auto, Enum
 from functools import partial
 from typing import Any, cast, NoReturn, TYPE_CHECKING
 from typing_extensions import ParamSpec, TypeVar
@@ -410,6 +412,43 @@ def _concat_chunked_outputs(
     return flat_output
 
 
+def _save_cuda_states(states: dict[torch.Generator, torch.Generator]) -> None:
+    from torch._prims.rng_prims import _graphsafe_rng_access
+
+    # Even reading RNG state uses a generator slot during graph capture.
+    if not torch.cuda.is_current_stream_capturing():
+        for gen in torch.cuda.default_generators:
+            with _graphsafe_rng_access(gen) as available:
+                if available:
+                    states[gen] = gen.clone_state()
+
+
+class _CudaRngSkip(Enum):
+    UNCHANGED = auto()
+    BORROWED = auto()
+
+
+def _restore_cuda_state(
+    gen: torch.Generator, target: torch.Generator
+) -> torch.Generator | _CudaRngSkip:
+    from torch._prims.rng_prims import _graphsafe_rng_access
+
+    with _graphsafe_rng_access(gen) as available:
+        if not available:
+            return _CudaRngSkip.BORROWED
+        current = gen.clone_state()
+        if current.initial_seed() != target.initial_seed():
+            gen.set_state(target.get_state())
+        elif current.get_offset() != target.get_offset():
+            # Graphs retain the state object. Move its offset in place without
+            # resetting cuDNN's dropout cache as set_offset would. Outside
+            # capture, Philox advances modulo 2**64 in multiples of four.
+            gen.philox_state((target.get_offset() - current.get_offset()) % 2**64)
+        else:
+            return _CudaRngSkip.UNCHANGED
+        return current
+
+
 # Applies vmap on chunked_input and returns concatenated output over the chunks.
 def _chunked_vmap(
     func: Callable[_P, Tensor | tuple[Tensor, ...]],
@@ -422,37 +461,63 @@ def _chunked_vmap(
 ) -> Any:
     chunks_output: list[Any] = []
     rs = torch.get_rng_state() if randomness == "same" else None
-    for flat_args_tuple in chunks_flat_args:
-        flat_args = list(flat_args_tuple)
-        batch_size = _validate_and_get_batch_size(flat_in_dims, flat_args)
-
-        # The way we compute split the input in `_get_chunked_inputs`,
-        # we may get a tensor with `0` batch-size. We skip any computation
-        # in that case.
-        # Eg.
-        # >>> chunk_size = 1
-        # >>> batch_size = 6
-        # >>> t = torch.zeros(batch_size, 1)
-        # >>> t.tensor_split([1, 2, 3, 4, 5, 6])
-        # (tensor([[0.]]), tensor([[0.]]), tensor([[0.]]), tensor([[0.]]),
-        #  tensor([[0.]]), tensor([[0.]]), tensor([], size=(0, 1)))
-        if batch_size == 0:
-            continue
-
+    cuda_states: dict[torch.Generator, torch.Generator] = {}
+    # The first CUDA operation may be inside func, even for CPU inputs.
+    with contextlib.ExitStack() as stack:
         if rs is not None:
-            torch.set_rng_state(rs)
-        chunks_output.append(
-            _flat_vmap(
-                func,
-                batch_size,
-                flat_in_dims,
-                flat_args,
-                args_spec,
-                out_dims,
-                randomness,
-                **kwargs,
+            stack.enter_context(
+                torch.cuda._on_init(partial(_save_cuda_states, cuda_states))
             )
-        )
+        for flat_args_tuple in chunks_flat_args:
+            flat_args = list(flat_args_tuple)
+            batch_size = _validate_and_get_batch_size(flat_in_dims, flat_args)
+
+            # The way we compute split the input in `_get_chunked_inputs`,
+            # we may get a tensor with `0` batch-size. We skip any computation
+            # in that case.
+            # Eg.
+            # >>> chunk_size = 1
+            # >>> batch_size = 6
+            # >>> t = torch.zeros(batch_size, 1)
+            # >>> t.tensor_split([1, 2, 3, 4, 5, 6])
+            # (tensor([[0.]]), tensor([[0.]]), tensor([[0.]]), tensor([[0.]]),
+            #  tensor([[0.]]), tensor([[0.]]), tensor([], size=(0, 1)))
+            if batch_size == 0:
+                continue
+
+            if rs is not None:
+                torch.set_rng_state(rs)
+                if chunks_output:
+                    for gen, start in list(cuda_states.items()):
+                        end = _restore_cuda_state(gen, start)
+                        if len(chunks_output) == 1:
+                            if end is _CudaRngSkip.UNCHANGED:
+                                del cuda_states[gen]
+                            elif end is _CudaRngSkip.BORROWED:
+                                # A later snapshot may include draws from other chunks.
+                                del cuda_states[gen]
+                                warnings.warn(
+                                    f"vmap skipped RNG replay on {gen.device} because "
+                                    "another thread borrowed its default generator. "
+                                    "To keep draws consistent across chunks, avoid sharing "
+                                    "this generator with other threads during vmap.",
+                                    stacklevel=4,
+                                )
+                            else:
+                                # Only the first chunk may draw a cuDNN dropout seed.
+                                stack.callback(_restore_cuda_state, gen, end)
+            chunks_output.append(
+                _flat_vmap(
+                    func,
+                    batch_size,
+                    flat_in_dims,
+                    flat_args,
+                    args_spec,
+                    out_dims,
+                    randomness,
+                    **kwargs,
+                )
+            )
 
     flat_output_chunks, arg_spec = _flatten_chunks_output(chunks_output)
 

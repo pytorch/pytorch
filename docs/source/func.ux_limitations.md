@@ -315,6 +315,16 @@ x = torch.ones(3)
 result = vmap(add_noise, randomness="same")(x)  # we get the same value, repeated 3 times
 ```
 
+With `chunk_size` and `randomness="same"`, each chunk replays the default CPU
+and CUDA generators. This does not cover user-created generators, other
+backends, or cuDNN's private RNN dropout state. CUDA replay is skipped during
+graph capture and can be missed if another thread initializes CUDA.
+
+Outside graph capture, if CUDA is already initialized or the calling thread
+initializes it during the call, even a CPU-only function can cause all default
+CUDA generators to be saved and restored. Other threads must not use or swap
+them during the call because draws can be repeated or lost.
+
 :::{warning}
 Our system only determine the randomness behavior of PyTorch operators and cannot control the
 behavior of other libraries, like numpy. This is similar to JAX's limitations with their solutions

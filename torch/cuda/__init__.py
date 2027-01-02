@@ -19,7 +19,8 @@ import platform
 import threading
 import traceback
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from enum import auto, Enum
 from functools import cache, lru_cache
 from typing import Any, cast, NewType, Optional, TYPE_CHECKING
@@ -589,6 +590,27 @@ def init():
     _lazy_init()
 
 
+@contextmanager
+def _on_init(callback: Callable[[], None]) -> Iterator[None]:
+    """Run immediately if CUDA is initialized, otherwise after queued seeds
+    if this thread initializes CUDA within the scope.
+    """
+    if is_initialized():
+        callback()
+        yield
+        return
+
+    previous = getattr(_tls, "after_init", ())
+    _tls.after_init = (*previous, callback)
+    try:
+        yield
+    finally:
+        if previous:
+            _tls.after_init = previous
+        else:
+            del _tls.after_init
+
+
 def _lazy_init():
     global _initialized, _queued_calls
     if is_initialized() or hasattr(_tls, "is_initializing"):
@@ -638,6 +660,8 @@ def _lazy_init():
         finally:
             delattr(_tls, "is_initializing")
         _initialized = True
+    for callback in getattr(_tls, "after_init", ()):
+        callback()
 
 
 def cudart():
