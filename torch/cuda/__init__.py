@@ -17,16 +17,21 @@ import importlib.util
 import os
 import platform
 import threading
-import traceback
 import warnings
-from collections.abc import Callable
 from enum import auto, Enum
 from functools import cache, lru_cache
 from typing import Any, cast, NewType, Optional, TYPE_CHECKING
 
 import torch
 import torch._C
-from torch._utils import _dummy_type, _LazySeedTracker, classproperty
+from torch._utils import (
+    _dummy_type,
+    _format_lazy_call_stack,
+    _get_lazy_call_stack,
+    _LazyCall,
+    _LazySeedTracker,
+    classproperty,
+)
 from torch.types import Device
 
 from . import _device_limits, gds
@@ -52,9 +57,7 @@ except ImportError:
 _initialized = False
 _tls = threading.local()
 _initialization_lock = threading.Lock()
-_queued_calls: list[
-    tuple[Callable[[], None], list[str]]
-] = []  # don't invoke these until initialization occurs
+_queued_calls: list[_LazyCall] = []  # don't invoke these until initialization occurs
 _is_in_bad_fork = getattr(torch._C, "_cuda_isInBadFork", lambda: False)
 
 _HAS_PYNVML = False
@@ -547,17 +550,15 @@ def _lazy_call(callable, **kwargs):
         if is_initialized():
             run_now = True
         else:
-            # TODO(torch_deploy): this accesses linecache, which attempts to read the
-            # file system to get traceback info. Patch linecache or do something
-            # else here if this ends up being important.
             global _lazy_seed_tracker
+            orig_traceback = _get_lazy_call_stack()
             if kwargs.get("seed_all", False):
-                _lazy_seed_tracker.queue_seed_all(callable, traceback.format_stack())
+                _lazy_seed_tracker.queue_seed_all(callable, orig_traceback)
             elif kwargs.get("seed", False):
-                _lazy_seed_tracker.queue_seed(callable, traceback.format_stack())
+                _lazy_seed_tracker.queue_seed(callable, orig_traceback)
             else:
                 # Don't store the actual traceback to avoid memory cycle
-                _queued_calls.append((callable, traceback.format_stack()))
+                _queued_calls.append((callable, orig_traceback))
 
     if run_now:
         callable()
@@ -623,7 +624,7 @@ def _lazy_init():
         # However, we must not let any *other* threads in!
         _tls.is_initializing = True
 
-        _queued_calls.extend(calls for calls in _lazy_seed_tracker.get_calls() if calls)
+        _queued_calls.extend(_lazy_seed_tracker.get_calls())
 
         try:
             for queued_call, orig_traceback in _queued_calls:
@@ -632,7 +633,7 @@ def _lazy_init():
                 except Exception as e:
                     msg = (
                         f"CUDA call failed lazily at initialization with error: {str(e)}\n\n"
-                        f"CUDA call was originally invoked at:\n\n{''.join(orig_traceback)}"
+                        f"CUDA call was originally invoked at:\n\n{_format_lazy_call_stack(orig_traceback)}"
                     )
                     raise DeferredCudaCallError(msg) from e
         finally:
