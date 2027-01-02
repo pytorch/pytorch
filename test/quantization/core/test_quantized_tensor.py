@@ -13,6 +13,8 @@ from hypothesis import strategies as st
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     TemporaryFileName,
     TestCase,
 )
@@ -649,6 +651,41 @@ class TestQuantizedTensor(TestCase):
                 X.to(torch.bfloat16), scale, zero_point, 0, 255, torch.uint8)
         self.assertEqual(quantized_decomposed_X.dtype, torch.uint8)
         self.assertEqual(quantized_X.int_repr(), quantized_decomposed_X)
+
+    @parametrize("scale", [0.0, -0.0, -0.5, float("nan"), float("inf"), float("-inf")])
+    def test_decomposed_quantize_per_tensor_invalid_scale(self, scale):
+        # register the ops
+        import torch.ao.quantization.fx._decomposed
+        from torch.ao.quantization.fx._decomposed import quantize_per_tensor
+
+        x = torch.tensor([0.0, 1.0, -1.0, 2.5], dtype=torch.float32)
+        self.assertEqual(math.copysign(1.0, -0.0), -1.0)
+        with self.assertRaisesRegex(
+            ValueError, "scale must be positive and finite"
+        ):
+            quantize_per_tensor(x, scale, 0, 0, 255, torch.uint8)
+        with self.assertRaisesRegex(
+            ValueError, "scale must be positive and finite"
+        ):
+            torch.ops.quantized_decomposed.quantize_per_tensor.tensor(
+                x,
+                torch.tensor(scale, dtype=torch.float32),
+                torch.tensor(0, dtype=torch.int32),
+                0,
+                255,
+                torch.uint8,
+            )
+        with self.assertRaisesRegex(
+            ValueError, "scale must be positive and finite"
+        ):
+            torch.ops.quantized_decomposed.quantize_per_tensor.tensor2(
+                x,
+                torch.tensor(scale, dtype=torch.float32),
+                torch.tensor(0, dtype=torch.int32),
+                torch.tensor(0, dtype=torch.int32),
+                torch.tensor(255, dtype=torch.int32),
+                torch.uint8,
+            )
 
     def test_decomposed_dequantize_per_tensor(self):
         import torch.ao.quantization.fx._decomposed
@@ -1620,7 +1657,65 @@ class TestQuantizedTensorDevice(TestCase):
         self.assertEqual(x_pin.is_pinned(), False)
         self.assertRaises(RuntimeError, lambda: x_q.pin_memory())
 
+    @parametrize(
+        "scale,zero_point,expected",
+        [
+            (0.5, 0, [0, 2, 0, 5]),
+            (0.5, 10, [10, 12, 8, 15]),
+            (0.25, 0, [0, 4, 0, 10]),
+            (1e-12, 0, [0, 255, 0, 255]),
+            (1e-30, 7, [7, 255, 0, 255]),
+        ],
+    )
+    def test_decomposed_quantize_per_tensor_valid_scale(
+        self, device, scale, zero_point, expected
+    ):
+        # register the ops
+        import torch.ao.quantization.fx._decomposed
+        from torch.ao.quantization.fx._decomposed import quantize_per_tensor
 
+        x = torch.tensor([0.0, 1.0, -1.0, 2.5], dtype=torch.float32, device=device)
+        self.assertEqual(
+            quantize_per_tensor(x, scale, zero_point, 0, 255, torch.uint8).tolist(),
+            expected,
+        )
+
+    @parametrize(
+        "scale,expected",
+        [
+            (0.5, [0, 2, 0, 5]),
+            (1e-12, [0, 255, 0, 255]),
+        ],
+    )
+    def test_decomposed_quantize_per_tensor_tensor_valid_scale(
+        self, device, scale, expected
+    ):
+        # register the ops
+        import torch.ao.quantization.fx._decomposed
+
+        x = torch.tensor([0.0, 1.0, -1.0, 2.5], dtype=torch.float32, device=device)
+        scale_tensor = torch.tensor(scale, dtype=torch.float32, device=device)
+        zero_point_tensor = torch.tensor(0, dtype=torch.int32, device=device)
+        self.assertEqual(
+            torch.ops.quantized_decomposed.quantize_per_tensor.tensor(
+                x, scale_tensor, zero_point_tensor, 0, 255, torch.uint8
+            ).tolist(),
+            expected,
+        )
+        self.assertEqual(
+            torch.ops.quantized_decomposed.quantize_per_tensor.tensor2(
+                x,
+                scale_tensor,
+                zero_point_tensor,
+                torch.tensor(0, dtype=torch.int32, device=device),
+                torch.tensor(255, dtype=torch.int32, device=device),
+                torch.uint8,
+            ).tolist(),
+            expected,
+        )
+
+
+instantiate_parametrized_tests(TestQuantizedTensor)
 instantiate_device_type_tests(TestQuantizedTensorDevice, globals())
 
 
