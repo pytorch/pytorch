@@ -1571,6 +1571,192 @@ class TestSplitCatFxPasses(TestCase):
             for k in n.kwargs:
                 self.assertTrue(k not in {"x", "x1", "x2", "a", "axis", "keepdims"})
 
+    @torch._inductor.config.patch(pre_grad_fusion_options={"mutate_cat_pass": {}})
+    def test_mutate_cat_pass_negative_dim_and_aliasing(self):
+        # Regression for https://github.com/pytorch/pytorch/issues/206169:
+        # mutate_cat_pass without normalization_pass must normalize negative
+        # split/cat dims, preserve non-aliasing fresh storage on cat results,
+        # handle val-only tensor metadata, and skip symbolic split sections.
+        import operator
+
+        from torch._inductor.fx_passes.split_cat import PRE_GRAD_PATTERNS
+
+        def partial_neg_dim_2d(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-1)
+            y = torch.cat([a, b], dim=-1)
+            return (y + y).sum() + (a * b).sum() + c.sum()
+
+        def partial_neg_dim_3d(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-2)
+            y = torch.cat([b, c], dim=-2)
+            return (y + y).sum() + (a * c).sum() + b.sum()
+
+        def partial_mixed_dim_signs(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-1)
+            y = torch.cat([a, b], dim=1)
+            return (y + y).sum() + (a * b).sum() + c.sum()
+
+        def full_mixed_dim_signs(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-1)
+            y = torch.cat([a, b, c], dim=1)
+            return (y + y).sum() + (a * b).sum() + c.sum()
+
+        def mismatched_neg_dims(x):
+            a, b = torch.split(x, [2, 2], dim=-2)
+            y = torch.cat([a, b], dim=-1)
+            return (y + y).sum() + (a * b).sum()
+
+        def full_mixed_dim_mutate_cat(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-1)
+            y = torch.cat([a, b, c], dim=1)
+            y.add_(1)
+            return x.sum(), y.sum()
+
+        def partial_mixed_dim_mutate_cat(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-1)
+            y = torch.cat([a, b], dim=1)
+            y.add_(1)
+            return x.sum(), y.sum()
+
+        def partial_neg_dim_mutate_input_after_cat(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-1)
+            y = torch.cat([a, b], dim=-1)
+            x.add_(1)
+            return x.sum(), y.sum()
+
+        def sibling_cat_across_transpose_mutation(x):
+            x = x.clone()
+            a, b, c = torch.split(x, [1, 2, 1], dim=-1)
+            y1 = torch.cat([a, b], dim=1)
+            x.transpose_(0, 1)
+            y2 = torch.cat([a, b, c], dim=1)
+            return y1, y2
+
+        def channels_last_full_cat(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-3)
+            return torch.cat([a, b, c], dim=1), a.sum()
+
+        def channels_last_partial_cat(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-3)
+            return torch.cat([a, b], dim=1), c.sum()
+
+        def channels_last_singleton_c_full_cat(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-1)
+            return torch.cat([a, b, c], dim=3), a.sum()
+
+        def channels_last_singleton_c_partial_cat(x):
+            a, b, c = torch.split(x, [1, 2, 1], dim=-1)
+            return torch.cat([a, b], dim=3), c.sum()
+
+        torch.manual_seed(0)
+        x2d = torch.randn(4, 4)
+        x3d = torch.randn(2, 4, 3)
+        x_cl = torch.randn(2, 4, 3, 5).to(memory_format=torch.channels_last)
+        x_cl_c1 = torch.randn(2, 1, 3, 4).to(memory_format=torch.channels_last)
+
+        for fn, arg, expected_count in [
+            (partial_neg_dim_2d, x2d, 1),
+            (partial_neg_dim_3d, x3d, 1),
+            (partial_mixed_dim_signs, x2d, 1),
+            (full_mixed_dim_signs, x2d, 1),
+            (mismatched_neg_dims, x2d, 0),
+            (full_mixed_dim_mutate_cat, torch.zeros(4, 4), 1),
+            (partial_mixed_dim_mutate_cat, torch.zeros(4, 4), 1),
+            (partial_neg_dim_mutate_input_after_cat, torch.zeros(4, 4), 1),
+            (sibling_cat_across_transpose_mutation, torch.randn(3, 4), 1),
+        ]:
+            counters.clear()
+            expected = fn(arg.clone())
+            actual = torch.compile(fn, backend="inductor", fullgraph=True)(arg.clone())
+            torch.testing.assert_close(actual, expected)
+            self.assertEqual(
+                counters["inductor"]["mutate_cat_pass"],
+                expected_count,
+            )
+
+        for fn, arg in [
+            (channels_last_full_cat, x_cl),
+            (channels_last_partial_cat, x_cl),
+            (channels_last_singleton_c_full_cat, x_cl_c1),
+            (channels_last_singleton_c_partial_cat, x_cl_c1),
+        ]:
+            counters.clear()
+            expected = fn(arg)
+            actual = torch.compile(fn, backend="inductor", fullgraph=True)(arg)
+            torch.testing.assert_close(actual, expected)
+            self.assertEqual(actual[0].stride(), expected[0].stride())
+            self.assertEqual(counters["inductor"]["mutate_cat_pass"], 0)
+
+        # Direct FX check: val-only metadata (no example_value) works for both
+        # full and partial cats without KeyError.
+        for cat_indices in ([0, 1, 2], [0, 1]):
+            g = torch.fx.Graph()
+            x_node = g.placeholder("x")
+            x_node.meta["val"] = torch.empty(4, 4)
+            s = g.call_function(
+                torch.split, args=(x_node, [1, 2, 1]), kwargs={"dim": -1}
+            )
+            items = [g.call_function(operator.getitem, args=(s, i)) for i in range(3)]
+            cat = g.call_function(
+                torch.cat,
+                args=([items[i] for i in cat_indices],),
+                kwargs={"dim": 1},
+            )
+            cat_width = sum([1, 2, 1][i] for i in cat_indices)
+            cat.meta["val"] = torch.empty(4, cat_width)
+            g.output((cat, items[0], items[1], items[2]))
+            gm = torch.fx.GraphModule({}, g)
+            counters.clear()
+            PRE_GRAD_PATTERNS["mutate_cat_pass"].apply(gm.graph)
+            gm.recompile()
+            self.assertEqual(counters["inductor"]["mutate_cat_pass"], 1)
+            inp = torch.randn(4, 4)
+            expected_cat = torch.cat(
+                [torch.split(inp, [1, 2, 1], dim=-1)[i] for i in cat_indices], dim=1
+            )
+            out_cat = gm(inp)[0]
+            torch.testing.assert_close(out_cat, expected_cat)
+            self.assertEqual(out_cat.stride(), expected_cat.stride())
+            self.assertNotEqual(
+                out_cat.untyped_storage().data_ptr(),
+                inp.untyped_storage().data_ptr(),
+            )
+
+        # Direct FX check: missing cat metadata skips safely instead of guessing
+        # output strides from split_input alone.
+        g = torch.fx.Graph()
+        x_node = g.placeholder("x")
+        x_node.meta["val"] = torch.empty(4, 4)
+        s = g.call_function(torch.split, args=(x_node, [1, 2, 1]), kwargs={"dim": -1})
+        items = [g.call_function(operator.getitem, args=(s, i)) for i in range(3)]
+        cat = g.call_function(
+            torch.cat, args=([items[0], items[1]],), kwargs={"dim": 1}
+        )
+        g.output((cat, items[0], items[1], items[2]))
+        gm = torch.fx.GraphModule({}, g)
+        counters.clear()
+        PRE_GRAD_PATTERNS["mutate_cat_pass"].apply(gm.graph)
+        self.assertEqual(counters["inductor"]["mutate_cat_pass"], 0)
+
+        # Direct FX check: symbolic FX Node entries in split_sections do not
+        # crash Case 2 with TypeError.
+        g = torch.fx.Graph()
+        x_node = g.placeholder("x")
+        x_node.meta["val"] = torch.empty(4, 4)
+        s0 = g.placeholder("s0")
+        s1 = g.placeholder("s1")
+        s = g.call_function(torch.split, args=(x_node, [s0, s1, 1]), kwargs={"dim": -1})
+        g0 = g.call_function(operator.getitem, args=(s, 0))
+        g1 = g.call_function(operator.getitem, args=(s, 1))
+        g2 = g.call_function(operator.getitem, args=(s, 2))
+        cat = g.call_function(torch.cat, args=([g0, g1],), kwargs={"dim": 1})
+        cat.meta["val"] = torch.empty(4, 3)
+        g.output((cat, g0, g1, g2))
+        gm = torch.fx.GraphModule({}, g)
+        counters.clear()
+        PRE_GRAD_PATTERNS["mutate_cat_pass"].apply(gm.graph)
+        self.assertEqual(counters["inductor"]["mutate_cat_pass"], 0)
+
 
 class TestSplitCatFxPassesDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
