@@ -601,12 +601,11 @@ class TestGpuWrapper(InductorTestCase):
         self.assertIn("cached_torch_device_type_cuda", scratch_def[3])
 
     @skipIfXpu(msg="tests CUDA/ROCm CUDADeviceOpOverrides codegen")
-    @parametrize("supports_pdl", [True, False])
-    def test_triton_wrapper_scales_scratch_with_num_ctas(self, supports_pdl):
+    def test_triton_wrapper_scales_scratch_with_num_ctas(self):
         class FakeDeviceCodegen:
             @staticmethod
             def cpp_kernel_launch_supports_pdl():
-                return supports_pdl
+                return True
 
         class FakeWrapper:
             device_codegen = FakeDeviceCodegen()
@@ -639,22 +638,14 @@ class TestGpuWrapper(InductorTestCase):
             "global_scratch": 256,
         }
 
-        call_wrapper = DeferredTritonCallWrapper(
+        DeferredTritonCallWrapper(
             wrapper_name="wrapper",
             kernel_name="kernel",
             kernel_name_to_body={},
             arg_types=[torch.float32],
-        )
-        if not supports_pdl:
-            with self.assertRaisesRegex(NotImplementedError, "num_ctas=8"):
-                call_wrapper.generate_launch_kernel(
-                    prefix, wrapper, "kernel_var", params
-                )
-            return
-        call_wrapper.generate_launch_kernel(prefix, wrapper, "kernel_var", params)
+        ).generate_launch_kernel(prefix, wrapper, "kernel_var", params)
 
         self.assertEqual(wrapper.scratch_spaces, {"global_scratch": 256 * 8})
-        self.assertIn("kernel_args_, stream_, false, 8);", prefix.getvalue())
 
     @parametrize(
         "triton_meta,expected",

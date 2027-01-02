@@ -1410,6 +1410,60 @@ class TestFX(JitTestCase):
             "return a * b", 1, exactly=True
         ).run(stack_traces.strip())
 
+    def test_forward_trace_preserves_mapped_frames(self):
+        def generated(x):
+            return torch.relu(x)
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return generated(x)
+
+        def mapped_frames(filename, lineno):
+            if (filename, lineno) == (generated.__code__.co_filename, call_line):
+                return [
+                    {"filename": "inner.py", "line": 0, "name": "forward"},
+                    {"filename": "helper.py", "line": 3, "name": "mapped_helper"},
+                    {"filename": "outer.py", "line": 7, "name": "forward"},
+                ]
+            return None
+
+        seen = []
+
+        class DelegatingTracer(torch.fx.Tracer):
+            def _filter_traceback_frames(self, frames):
+                seen.extend(frame.name for frame in frames)
+                return super()._filter_traceback_frames(frames)
+
+        def trace(tracer):
+            tracer.record_stack_traces = True
+            tracer._record_forward_stack_traces_only = True
+            return [n.stack_trace for n in tracer.trace(M()).nodes]
+
+        call_line = generated.__code__.co_firstlineno + 1
+        with unittest.mock.patch(
+            "torch._inductor.codecache.PyCodeCache.stack_frames_for_code", mapped_frames
+        ):
+            with unittest.mock.patch.object(
+                torch.utils._traceback,
+                "_frame_summary",
+                wraps=torch.utils._traceback._frame_summary,
+            ) as summarize:
+                traces = trace(torch.fx.Tracer())
+            self.assertEqual(traces, trace(DelegatingTracer()))
+
+        self.assertIn("mapped_helper", seen)
+        constructed = [call.args[0]["name"] for call in summarize.call_args_list]
+        self.assertIn("forward", constructed)
+        self.assertNotIn("mapped_helper", constructed)
+        text = "".join(t for t in traces if t)
+        self.assertIn("return generated(x)", text)
+        self.assertNotIn("in generated", text)
+        self.assertNotIn("in mapped_helper", text)
+        self.assertLess(
+            text.index('File "outer.py", line 7, in forward'),
+            text.index('File "inner.py", line 0, in forward'),
+        )
+
     def test_stack_traces_with_transformer(self):
         class M(torch.nn.Module):
             def forward(self, a, b):
@@ -2794,6 +2848,39 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.checkGraphModule(Sqrt3(), [torch.zeros(8)])
         self.assertIs(sqrt, _sqrt)
         self.assertIs(math.sqrt, _sqrt)
+
+    def test_round_tracing(self):
+        def f(x, n):
+            return round(x), round(x, ndigits=0), round(x, n)
+
+        traced = symbolic_trace(f)
+        result = traced(1.625, 2)
+        self.assertEqual(result, f(1.625, 2))
+        self.assertIsInstance(result[0], int)
+        self.assertIsInstance(result[1], float)
+
+    def test_floor_ceil_tracing(self):
+        def f(x):
+            n = x.shape[0] / 3
+            return math.floor(n), math.ceil(n)
+
+        graph = Tracer(autowrap_modules=()).trace(f)
+        traced = GraphModule({}, graph)
+        self.assertEqual(traced(torch.empty(5)), (1, 2))
+        self.assertEqual(traced(torch.empty(7)), (2, 3))
+
+    def test_rounding_targets_during_autowrap(self):
+        # Capture the originals so the calls go through Proxy's magic methods.
+        floor, ceil = math.floor, math.ceil
+
+        def f(x):
+            return floor(x), ceil(x)
+
+        traced = symbolic_trace(f)
+        targets = [n.target for n in traced.graph.nodes if n.op == "call_function"]
+        self.assertEqual(targets, [math.floor, math.ceil])
+        restored = pickle.loads(pickle.dumps(traced))
+        self.assertEqual(restored(-1.5), (-2, -1))
 
     def test_torch_custom_ops(self):
         class M(torch.nn.Module):
