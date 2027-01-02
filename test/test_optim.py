@@ -44,6 +44,7 @@ from torch.testing._internal.common_optimizers import (
 )
 from torch.testing._internal.common_utils import (
     decorateIf,
+    DeterministicGuard,
     HardwareClassification,
     markDynamoStrictTest,
     parametrize,
@@ -52,6 +53,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_TORCHDYNAMO,
     TEST_XPU,
     TestCase,
+    xfailIfTorchDynamo,
 )
 from torch.utils._pytree import tree_leaves, tree_map_only
 
@@ -3119,6 +3121,149 @@ class TestOptimRenewed(TestCase):
             optimizer.state[param]["momentum_buffer"],
             expected,
         )
+
+    @parametrize("dampening", [0.0, 0.5])
+    @optims(
+        [optim for optim in optim_db if optim.optim_cls is SGD], dtypes=[torch.float32]
+    )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
+    def test_fused_sgd_momentum_after_rejected_first_step(
+        self, device, dtype, optim_info, dampening
+    ):
+        grads = [torch.randn(16, device=device, dtype=dtype) for _ in range(3)]
+        param = torch.randn(16, device=device, dtype=dtype)
+        ref_param = param.clone()
+        kwargs = dict(lr=0.1, momentum=0.9, dampening=dampening)
+        optimizer = optim_info.optim_cls([param], fused=True, **kwargs)
+        ref_optimizer = SGD([ref_param], foreach=False, **kwargs)
+        # Fill uninitialized memory with NaN so stale momentum buffers are detected deterministically.
+        with DeterministicGuard(True):
+            for step, grad in enumerate(grads):
+                param.grad = grad.clone()
+                optimizer.found_inf = torch.tensor(float(step == 0), device=device)
+                optimizer.step()
+                if step == 0:
+                    self.assertEqual(param, ref_param)
+                    if dampening != 0:
+                        self.assertEqual(dict(optimizer.state), {})
+                else:
+                    ref_param.grad = grad.clone()
+                    ref_optimizer.step()
+        self.assertEqual(param, ref_param)
+        self.assertEqual(
+            optimizer.state[param]["momentum_buffer"],
+            ref_optimizer.state[ref_param]["momentum_buffer"],
+        )
+
+    # Dynamo ignores the optimizer.found_inf set in the traced test body, so the
+    # rejected step runs as a normal step.
+    @xfailIfTorchDynamo
+    @parametrize("dampening", [0.0, 0.5])
+    @optims(
+        [optim for optim in optim_db if optim.optim_cls is SGD], dtypes=[torch.float32]
+    )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
+    def test_fused_sgd_state_dict_after_rejected_first_step(
+        self, device, dtype, optim_info, dampening
+    ):
+        model = torch.nn.Linear(4, 2, device=device, dtype=dtype)
+        kwargs = dict(lr=0.1, momentum=0.9, dampening=dampening)
+        optimizer = optim_info.optim_cls(model.parameters(), fused=True, **kwargs)
+        for p in model.parameters():
+            p.grad = torch.randn_like(p)
+        optimizer.found_inf = torch.ones((), device=device)
+        with DeterministicGuard(True):
+            optimizer.step()
+        if dampening != 0:
+            self.assertEqual(dict(optimizer.state), {})
+        else:
+            for p in model.parameters():
+                self.assertEqual(
+                    optimizer.state[p], {"momentum_buffer": torch.zeros_like(p)}
+                )
+        loaded_model, ref_model = deepcopy(model), deepcopy(model)
+        loaded_optimizer = optim_info.optim_cls(
+            loaded_model.parameters(), fused=True, **kwargs
+        )
+        loaded_optimizer.load_state_dict(deepcopy(optimizer.state_dict()))
+        ref_optimizer = SGD(ref_model.parameters(), foreach=False, **kwargs)
+        with DeterministicGuard(True):
+            for _ in range(2):
+                for p, ref_p in zip(
+                    loaded_model.parameters(), ref_model.parameters(), strict=True
+                ):
+                    p.grad = torch.randn_like(p)
+                    ref_p.grad = p.grad.clone()
+                loaded_optimizer.found_inf = torch.zeros((), device=device)
+                loaded_optimizer.step()
+                ref_optimizer.step()
+        self.assertEqual(list(loaded_model.parameters()), list(ref_model.parameters()))
+
+        if torch.distributed.is_available():
+            from torch.distributed.checkpoint.state_dict import (
+                get_optimizer_state_dict,
+                StateDictOptions,
+            )
+
+            # GradScaler clears grads and found_inf after the step, so a
+            # checkpoint taken now must initialize the momentum buffers itself.
+            optimizer.zero_grad(set_to_none=True)
+            del optimizer.found_inf
+            flat_state_dict = get_optimizer_state_dict(
+                model,
+                optimizer,
+                options=StateDictOptions(flatten_optimizer_state_dict=True),
+            )
+            self.assertEqual(
+                sorted(k for k in flat_state_dict if k.startswith("state.")),
+                ["state.bias.momentum_buffer", "state.weight.momentum_buffer"],
+            )
+
+    @parametrize("reject_first_step", [False, True])
+    @parametrize("dampening", [0.0, 0.5])
+    @optims(
+        [optim for optim in optim_db if optim.optim_cls is SGD], dtypes=[torch.float32]
+    )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
+    def test_fused_sgd_param_gets_first_grad_after_others(
+        self, device, dtype, optim_info, dampening, reject_first_step
+    ):
+        model = torch.nn.Linear(4, 2, device=device, dtype=dtype)
+        ref_model = deepcopy(model)
+        kwargs = dict(lr=0.1, momentum=0.9, dampening=dampening)
+        optimizer = optim_info.optim_cls(model.parameters(), fused=True, **kwargs)
+        ref_optimizer = SGD(ref_model.parameters(), foreach=False, **kwargs)
+        params = list(model.parameters())
+        ref_params = list(ref_model.parameters())
+        # (found_inf, bias_has_grad): the bias first gets a gradient one accepted
+        # step after the weight, so that step has only the weight's momentum buffer.
+        # The last step then uses the bias's persisted momentum buffer.
+        steps = [(1.0, True)] if reject_first_step else []
+        steps += [(0.0, False), (0.0, True), (0.0, True)]
+        with DeterministicGuard(True):
+            for found_inf, bias_has_grad in steps:
+                for p, ref_p in zip(params, ref_params, strict=True):
+                    p.grad = torch.randn_like(p)
+                    ref_p.grad = p.grad.clone()
+                if not bias_has_grad:
+                    params[1].grad = ref_params[1].grad = None
+                optimizer.found_inf = torch.full((), found_inf, device=device)
+                optimizer.step()
+                if not found_inf:
+                    ref_optimizer.step()
+        self.assertEqual(params, ref_params)
 
 
 class TestOptimizerLoadStateDictContext(TestCase):
