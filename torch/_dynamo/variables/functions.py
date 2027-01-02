@@ -2111,83 +2111,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             cells = []
 
             for cell_var in self.closure.items:  # type: ignore[attr-defined]
-                if tx.output.side_effects.is_deleted_cell(cell_var):
-                    cells.append(types.CellType())
-                    continue
-                # Get the cell contents from side_effects or pre_existing_contents
-                # load_cell will replay the side-effects
-                cell_contents = tx.output.side_effects.load_cell(cell_var)
-
-                # Check for self-referential closure (function capturing itself for recursion)
-                # For example:
-                # def outer():
-                #     def helper(n):
-                #         if n <= 0:
-                #             return 0
-                #         return n + helper(n - 1)  # helper calls itself
-                #     return helper
-                if cell_contents is self:
-                    raise ClosureConversionError("self-referential nested function")
-
-                # If the cell contents is a NestedUserFunctionVariable, call get_function
-                # directly to properly propagate the _converting set for cycle detection
-                if isinstance(cell_contents, NestedUserFunctionVariable):
-                    value = cell_contents.get_function(
-                        _converting,
-                        allow_sourced_cells=allow_sourced_cells,
-                    )
-                    cells.append(make_cell(value))
-                    continue
-
-                try:
-                    value = cell_contents.as_python_constant()
-                    cell = make_cell(value)
-                    if allow_sourced_cells:
-                        needs_tracking = False
-
-                        def check_mutation(var):
-                            nonlocal needs_tracking
-                            if var.mutation_type is not None:
-                                needs_tracking = True
-
-                        VariableTracker.visit(check_mutation, cell_contents)
-                        if needs_tracking:
-                            # Preserve tracked mutable contents, including
-                            # those nested inside immutable containers.
-                            tx.output.side_effects.track_cell_existing(
-                                None, cell, cell_contents
-                            )
-                    cells.append(cell)
-                    continue
-                except (NotImplementedError, Unsupported):
-                    if not allow_sourced_cells:
-                        raise ClosureConversionError(
-                            "failed to convert closure cell to Python constant"
-                        ) from None
-
-                # Non-constant closure cell (e.g. a class defined in a compiled
-                # region closing over a real object such as a TestCase
-                # instance). Only allow source-backed objects that have not
-                # been mutated during the trace, and pin their identity with
-                # an ID_MATCH guard. Materialize a real cell from the backing
-                # object and register it in side_effects mapping back to the
-                # traced VT, so that when methods of the built class are
-                # later inlined, bind_args reuses the original VT (preserving
-                # its source, guards, and identity) via load_cell. Only the
-                # __build_class__ path opts in; as_python_constant
-                # conversions must stay strict.
-                if not (
-                    isinstance(cell_contents, UserDefinedObjectVariable)
-                    and cell_contents.source is not None
-                    and not tx.output.side_effects.is_modified(cell_contents)
-                ):
-                    raise ClosureConversionError(
-                        "failed to convert closure cell to Python constant"
-                    )
-                value = cell_contents.guard_as_python_constant()
-                cell = make_cell(value)
-                tx.output.side_effects.track_cell_existing(None, cell, cell_contents)
-                cells.append(cell)
+                cells.append(
+                    self._closure_cell(tx, cell_var, _converting, allow_sourced_cells)
+                )
             closure_cells = tuple(cells)
 
         code = self.code.as_python_constant()
@@ -2214,6 +2140,88 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
                 )
             func.__annotations__ = annotations
         return func
+
+    def _closure_cell(
+        self,
+        tx: "InstructionTranslatorBase",
+        cell_var: VariableTracker,
+        _converting: set[int],
+        allow_sourced_cells: bool,
+    ) -> types.CellType:
+        if tx.output.side_effects.is_deleted_cell(cell_var):
+            return types.CellType()
+        # Get the cell contents from side_effects or pre_existing_contents
+        # load_cell will replay the side-effects
+        cell_contents = tx.output.side_effects.load_cell(cell_var)
+
+        # Check for self-referential closure (function capturing itself for recursion)
+        # For example:
+        # def outer():
+        #     def helper(n):
+        #         if n <= 0:
+        #             return 0
+        #         return n + helper(n - 1)  # helper calls itself
+        #     return helper
+        if cell_contents is self:
+            raise ClosureConversionError("self-referential nested function")
+
+        # If the cell contents is a NestedUserFunctionVariable, call get_function
+        # directly to properly propagate the _converting set for cycle detection
+        if isinstance(cell_contents, NestedUserFunctionVariable):
+            value = cell_contents.get_function(
+                _converting,
+                allow_sourced_cells=allow_sourced_cells,
+            )
+            return make_cell(value)
+
+        try:
+            value = cell_contents.as_python_constant()
+            cell = make_cell(value)
+            if allow_sourced_cells:
+                needs_tracking = False
+
+                def check_mutation(var):
+                    nonlocal needs_tracking
+                    if var.mutation_type is not None:
+                        needs_tracking = True
+
+                VariableTracker.visit(check_mutation, cell_contents)
+                if needs_tracking:
+                    # Preserve tracked mutable contents, including
+                    # those nested inside immutable containers.
+                    tx.output.side_effects.track_cell_existing(
+                        None, cell, cell_contents
+                    )
+            return cell
+        except (NotImplementedError, Unsupported):
+            if not allow_sourced_cells:
+                raise ClosureConversionError(
+                    "failed to convert closure cell to Python constant"
+                ) from None
+
+        # Non-constant closure cell (e.g. a class defined in a compiled
+        # region closing over a real object such as a TestCase
+        # instance). Only allow source-backed objects that have not
+        # been mutated during the trace, and pin their identity with
+        # an ID_MATCH guard. Materialize a real cell from the backing
+        # object and register it in side_effects mapping back to the
+        # traced VT, so that when methods of the built class are
+        # later inlined, bind_args reuses the original VT (preserving
+        # its source, guards, and identity) via load_cell. Only the
+        # __build_class__ path opts in; as_python_constant
+        # conversions must stay strict.
+        if not (
+            isinstance(cell_contents, UserDefinedObjectVariable)
+            and cell_contents.source is not None
+            and not tx.output.side_effects.is_modified(cell_contents)
+        ):
+            raise ClosureConversionError(
+                "failed to convert closure cell to Python constant"
+            )
+        value = cell_contents.guard_as_python_constant()
+        cell = make_cell(value)
+        tx.output.side_effects.track_cell_existing(None, cell, cell_contents)
+        return cell
 
     def has_closure(self) -> bool:
         return self.closure is not None
