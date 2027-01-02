@@ -3104,9 +3104,6 @@ def fallback_handler(kernel, add_to_fallback_set=True):
         fallbacks.add(kernel)
 
     def handler(*args, **kwargs):
-        if _contains_symtype((args, kwargs)):
-            args, kwargs = pytree.tree_map(_sym_to_expr, (args, kwargs))
-
         def wrap_tensors(x):
             return x.wrap_for_lowering() if isinstance(x, ir.IRNode) else x
 
@@ -8317,13 +8314,13 @@ fallback_pow_tensor_scalar = fallback_handler(
 )
 
 
-@register_lowering(aten.pow, broadcast=True)
+@register_lowering(aten.pow, broadcast=True, symint_args=True)
 def pow(a, b):
     if isinstance(b, float) and b.is_integer():
         return pow(a, int(b))
-    elif isinstance(b, float) and b == 0.5:
+    elif isinstance(b, (float, torch.SymFloat)) and statically_known_true(b == 0.5):
         return sqrt(a)
-    elif isinstance(b, int) and b == 1:
+    elif isinstance(b, (int, torch.SymInt)) and statically_known_true(b == 1):
         return clone(a)
 
     # Type promotion ensures all tensor arguments have the same type
@@ -8348,10 +8345,10 @@ def pow(a, b):
         )
 
     if isinstance(a, Number):
-        if a == 1:
+        if statically_known_true(a == 1):
             return full_like(b, 1)
 
-        if a == 2 and is_float_dtype(b.get_dtype()):
+        if is_float_dtype(b.get_dtype()) and statically_known_true(a == 2):
             return exp2(b)
 
     if is_integer_pow:
@@ -8429,7 +8426,7 @@ def mutate_to(changed, val, unsafe_alias=False, share_value=True):
     return changed
 
 
-@register_lowering(aten.fill_)
+@register_lowering(aten.fill_, symint_args=True)
 def fill_(x, fill_value):
     return mutate_to(x, full_like(x, fill_value))
 
@@ -9442,7 +9439,7 @@ register_op_dtype_propagation_rules(
 )
 
 
-@register_lowering(aten.remainder, broadcast=True)
+@register_lowering(aten.remainder, broadcast=True, symint_args=True)
 def remainder(a, b):
     a, b = promote_constants((a, b), round_scalar_constants=True)
     fn = ops_wrapper("remainder")

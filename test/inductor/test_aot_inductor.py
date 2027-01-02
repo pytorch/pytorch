@@ -7044,6 +7044,21 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             dynamic_shapes=dynamic_shapes,
         )
 
+    def test_integer_pow_symint_scalar(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                n = x.shape[0] - 3
+                return torch.pow(x, n), torch.pow(n, x)
+
+        def make_input(n):
+            return (torch.arange(n, device=self.device) % 3 + 1,)
+
+        self.check_model_with_multiple_inputs(
+            M(),
+            [make_input(7), make_input(5)],
+            dynamic_shapes=({0: torch.export.Dim("n", min=4, max=64)},),
+        )
+
     def test_proxy_executor_default_scalar_kwarg(self):
         # An op with a defaulted Scalar kwarg (sub.Tensor's `alpha`) routed through the AOT
         # ProxyExecutor under all-fallback. serialize_inputs omits the unprovided default,
