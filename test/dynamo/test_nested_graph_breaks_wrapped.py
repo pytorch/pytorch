@@ -61,10 +61,14 @@ try:
         test_numpy,
         test_recompiles,
         test_repros,
+        test_repros_autograd,
         test_repros_classes,
+        test_repros_containers,
         test_repros_dynamic_shapes,
+        test_repros_eval_frame,
         test_repros_models,
         test_repros_mutation,
+        test_repros_nn_module,
         test_repros_out,
         test_repros_weakref,
         test_sets,
@@ -125,10 +129,14 @@ except ImportError:
     import test_numpy
     import test_recompiles
     import test_repros
+    import test_repros_autograd
     import test_repros_classes
+    import test_repros_containers
     import test_repros_dynamic_shapes
+    import test_repros_eval_frame
     import test_repros_models
     import test_repros_mutation
+    import test_repros_nn_module
     import test_repros_out
     import test_repros_weakref
     import test_sets
@@ -222,6 +230,10 @@ tests = [
     test_repros_dynamic_shapes.ReproDynamicShapeTests,
     test_repros_classes.ReproClassTests,
     test_repros_weakref.ReproWeakrefTests,
+    test_repros_nn_module.ReproNNModuleTests,
+    test_repros_containers.ReproContainerTests,
+    test_repros_eval_frame.ReproEvalFrameTests,
+    test_repros_autograd.ReproAutogradTests,
     test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
 ]
