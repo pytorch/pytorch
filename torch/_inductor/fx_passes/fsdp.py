@@ -534,7 +534,12 @@ def pre_bucket_fsdp_collectives(
     rs_count_after = _count_fsdp(_find_reduce_scatters(gm.graph))
     ar_count_after = _count_fsdp(_find_all_reduces(gm.graph))
 
-    gpus_per_node = torch.cuda.device_count() if torch.cuda.is_available() else 8
+    gpus_per_node = (
+        device_count
+        if torch.accelerator.is_available()
+        and (device_count := torch.accelerator.device_count()) > 0
+        else 8
+    )
     nNodes = math.ceil(group_size / gpus_per_node) if group_size is not None else 1
 
     # Verbose: log per-collective sizes after bucketing
