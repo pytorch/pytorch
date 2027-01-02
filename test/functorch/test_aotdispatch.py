@@ -12036,6 +12036,9 @@ def forward(self, primals_1, tangents_1):
 
         mock_meta = SimpleNamespace(
             is_rng_op_functionalized=True,
+            num_mutated_inp_runtime_indices=0,
+            num_outputs=num_forward_returns,
+            num_intermediate_bases=0,
             num_forward_returns=num_forward_returns,
             num_outputs_rng_offset=1,
         )
