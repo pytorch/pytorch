@@ -944,6 +944,63 @@ def _graph_has_dynamic_shapes(gm: GraphModule) -> bool:
     return False
 
 
+def _check_lowerable(gm: Any, get_effect: Any) -> None:
+    import torch
+
+    # Validate up front: this layer dereferences ``gm.graph`` (the effectful-op scan
+    # below) before reaching inductor's own type-check, so a non-GraphModule would
+    # otherwise surface as an opaque AttributeError instead of this clear contract error.
+    if not isinstance(gm, torch.fx.GraphModule):
+        raise TypeError(
+            "aot_autograd.compile_to_python expects a post-AOTAutograd "
+            f"torch.fx.GraphModule, got {type(gm)}."
+        )
+
+    # Effectful ops thread effect tokens through a calling convention the standalone
+    # composition does not reproduce (and their with_effects HOP is non-cacheable);
+    # reject them up front with a concrete reason. Not supported yet. (Detected here
+    # too, not only in torch.compiler.precompile's capture-time guard, so direct callers of
+    # this lowering get the same clear failure rather than a silently-wrong artifact.)
+    # Scan recursively: a HOP (cond/while_loop/scan) carries its body as a child
+    # GraphModule referenced by a get_attr node (or passed directly as a node arg), so
+    # effects nested in such a subgraph would be missed by a top-level-only scan.
+    effectful = _find_effectful_op(gm, get_effect)
+    if effectful is not None:
+        raise NotImplementedError(
+            "aot_autograd.compile_to_python cannot lower this graph to standalone "
+            f"source: it contains an effectful op ({effectful}), which is not "
+            "supported yet."
+        )
+
+
+class _DenseGraphCapture:
+    """The capture-only inner compiler of compile_to_python's AOTAutograd pass: it keeps
+    the dense forward graph and returns a placeholder boxed callable in place of a
+    compiled one, around which AOTAutograd codegen's its runtime wrappers."""
+
+    def __init__(self) -> None:
+        self.gm: GraphModule | None = None
+        self.placeholder: Callable[..., Any] | None = None
+
+    def __call__(self, dense_gm, dense_inputs, **kwargs):
+        from .utils import make_boxed_func
+
+        if self.gm is not None:
+            raise NotImplementedError(
+                "aot_autograd.compile_to_python does not support a graph whose "
+                "AOTAutograd lowering emits more than one inner forward graph."
+            )
+        self.gm = dense_gm
+        # Retain the placeholder's IDENTITY: it is the authoritative inner call the
+        # runtime-wrapper chain closes over. The composer needs it to tell the inner
+        # call apart from the orchestration's own outer closure (both surface as a
+        # wrapper's inner-ref yet neither is a captured wrapper fn), which is what
+        # separates INNER wrappers from the OUTER dedup / synthetic-base wrappers.
+        placeholder = make_boxed_func(dense_gm.forward)
+        self.placeholder = placeholder
+        return placeholder
+
+
 def compile_to_python(
     gm: GraphModule,
     example_inputs: Sequence[Any],
@@ -973,32 +1030,7 @@ def compile_to_python(
     )
     from torch.fx.graph_module import _share_torchbind_and_process_group_on_deepcopy
 
-    from .utils import make_boxed_func
-
-    # Validate up front: this layer dereferences ``gm.graph`` (the effectful-op scan
-    # below) before reaching inductor's own type-check, so a non-GraphModule would
-    # otherwise surface as an opaque AttributeError instead of this clear contract error.
-    if not isinstance(gm, torch.fx.GraphModule):
-        raise TypeError(
-            "aot_autograd.compile_to_python expects a post-AOTAutograd "
-            f"torch.fx.GraphModule, got {type(gm)}."
-        )
-
-    # Effectful ops thread effect tokens through a calling convention the standalone
-    # composition does not reproduce (and their with_effects HOP is non-cacheable);
-    # reject them up front with a concrete reason. Not supported yet. (Detected here
-    # too, not only in torch.compiler.precompile's capture-time guard, so direct callers of
-    # this lowering get the same clear failure rather than a silently-wrong artifact.)
-    # Scan recursively: a HOP (cond/while_loop/scan) carries its body as a child
-    # GraphModule referenced by a get_attr node (or passed directly as a node arg), so
-    # effects nested in such a subgraph would be missed by a top-level-only scan.
-    effectful = _find_effectful_op(gm, _get_effect)
-    if effectful is not None:
-        raise NotImplementedError(
-            "aot_autograd.compile_to_python cannot lower this graph to standalone "
-            f"source: it contains an effectful op ({effectful}), which is not "
-            "supported yet."
-        )
+    _check_lowerable(gm, _get_effect)
 
     with _COMPILE_LOCK:
         # Run AOTAutograd ONCE to do two things: (1) produce the dense, decomposed,
@@ -1013,23 +1045,7 @@ def compile_to_python(
         # inner inductor ``call`` by object identity, so the placeholder is only a
         # compile-time token and never runs.
         captured: list[GeneratedSource] = []
-        dense: dict[str, Any] = {}
-
-        def _capture_inner_compile(dense_gm, dense_inputs, **kwargs):
-            if "gm" in dense:
-                raise NotImplementedError(
-                    "aot_autograd.compile_to_python does not support a graph whose "
-                    "AOTAutograd lowering emits more than one inner forward graph."
-                )
-            dense["gm"] = dense_gm
-            # Retain the placeholder's IDENTITY: it is the authoritative inner call the
-            # runtime-wrapper chain closes over. The composer needs it to tell the inner
-            # call apart from the orchestration's own outer closure (both surface as a
-            # wrapper's inner-ref yet neither is a captured wrapper fn), which is what
-            # separates INNER wrappers from the OUTER dedup / synthetic-base wrappers.
-            placeholder = make_boxed_func(dense_gm.forward)
-            dense["placeholder"] = placeholder
-            return placeholder
+        _capture_inner_compile = _DenseGraphCapture()
 
         # Drive inductor's own ``compile_fx`` (i.e. its exact AOTAutograd invocation --
         # decomposition table + aot config) but swap in the capture inner compiler so the
@@ -1066,17 +1082,17 @@ def compile_to_python(
                 inner_compile=_capture_inner_compile,  # pyrefly: ignore[bad-argument-type]
                 ignore_shape_env=_resolve_ignore_shape_env(shapes_mode),
             )
-        if "gm" not in dense:
+        if _capture_inner_compile.gm is None:
             raise RuntimeError(
                 "aot_autograd.compile_to_python: AOTAutograd never reached the inner "
                 "forward compiler, so no dense graph was captured."
             )
 
         inner_python, cache = _inductor_compile_to_python(
-            dense["gm"], example_inputs, options=options
+            _capture_inner_compile.gm, example_inputs, options=options
         )
         source = _compose_standalone_module(
-            inner_python, captured, dense["placeholder"]
+            inner_python, captured, _capture_inner_compile.placeholder
         )
     return source, cache
 
