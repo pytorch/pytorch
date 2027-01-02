@@ -141,6 +141,17 @@ def extract_bw_module(CompiledFunction: _AOTCompiledFunction) -> GraphModule:
         )
 
 
+def _num_placeholders(graph: torch.fx.Graph) -> int:
+    num_args = 0
+    for node in graph.nodes:
+        if node.op == "placeholder":
+            num_args += 1
+            continue
+        else:
+            break
+    return num_args
+
+
 # We lazily bind "functional backward" variants for PyTorch built-in autograd
 # nodes to this class. Example: torch._dynamo.compiled_autograd.ops.MulBackward0
 # Each "functional backward" is bound the first time the node's apply_with_saved
@@ -422,6 +433,109 @@ class AutogradCompilerInstance:
             payload_fn=lambda: compile_reasons,
         )
 
+    def _aot_backward_graph_args(
+        self,
+        bw_module: GraphModule,
+        ctx: torch.autograd.function.BackwardCFunction,
+        pgrads: "Proxy",
+        pbackward_state: "Proxy | None",
+    ) -> list[Any]:
+        # set up the proxy inputs to bw_module
+        # the calling convention is: [*symints, *args (primals and tangents), backward_state]
+        num_args = _num_placeholders(bw_module.graph)
+        pall_args = [
+            pgrads[i] for i in range(num_args - int(pbackward_state is not None))
+        ]
+        # replace the symints with our symints
+        symints = ctx._get_compiled_autograd_symints()  # type: ignore[attr-defined]
+        if len(symints) != len(ctx.symints):  # type: ignore[attr-defined]
+            raise AssertionError(
+                f"symints length mismatch: {len(symints)} vs {len(ctx.symints)}"  # type: ignore[attr-defined]
+            )
+        psymints = [self.to_proxy(e) for e in symints]
+        pall_args[: len(symints)] = psymints
+        # Add backward_state
+        if pbackward_state is not None:
+            pall_args.append(pbackward_state)
+        return pall_args
+
+    def _copy_paste_aot_backward_graph(
+        self, bw_module: GraphModule, aot_id: int, pall_args: list[Any]
+    ) -> list[torch.Tensor]:
+        # run over all nodes of the aot_backward graph.
+        # copy and paste them all into the compiled autograd graph.
+        args_idx = 0
+        # pyrefly: ignore [implicit-any]
+        value_remap = {}
+        poutputs: list[torch.fx.Proxy] | None = None
+
+        # names of nodes must appear only once in the fx.Graph
+        # dedup AOT backwards that appear multiple times
+        deduped_aot_id = str(aot_id)
+        if self.aot_id_counter[aot_id]:
+            deduped_aot_id += f"_{self.aot_id_counter[aot_id]}"
+        self.aot_id_counter[aot_id] += 1
+
+        def make_unique(node_name: str) -> str:
+            # make it both informative and unique
+            return f"aot{deduped_aot_id}_{node_name}"
+
+        for node in bw_module.graph.nodes:
+            if node.op == "placeholder":
+                ph = pall_args[args_idx].node
+                ph.name = make_unique(node.name)
+                value_remap[node] = ph
+                args_idx += 1
+            elif node.op == "output":
+                if len(node.args) != 1:
+                    raise AssertionError(
+                        f"Expected output node to have 1 arg, got {len(node.args)}"
+                    )
+                poutputs = [
+                    torch.fx.Proxy(value_remap[n], self.fx_tracer)
+                    if isinstance(n, torch.fx.Node)
+                    else n
+                    for n in node.args[0]
+                ]
+            elif node.op == "get_attr":
+                name = node.target
+                qualname = self.fx_tracer.get_fresh_qualname(name)
+                setattr(self.fx_tracer.root, qualname, getattr(bw_module, name))
+                result = self.fx_tracer.create_node("get_attr", qualname, (), {})
+                result.name = make_unique(node.name)
+                value_remap[node] = result
+            elif node.op == "call_function":
+                if node.target is torch.ops.aten.view.default:
+                    # this aot bwd graph is being lazily compiled
+                    # we must manually apply the view_to_reshape post grad pass
+                    # since it was already applied to the aot fwd, and baked into the gradients
+                    node.target = torch.ops.aten.reshape.default
+                result = self.fx_tracer.graph.node_copy(node, lambda n: value_remap[n])
+                result.name = make_unique(node.name)
+                value_remap[node] = result
+            elif node.op == "call_module":
+                name = node.target
+                qualname = self.fx_tracer.get_fresh_qualname(name)
+                setattr(self.fx_tracer.root, qualname, getattr(bw_module, name))
+                result = self.fx_tracer.graph.node_copy(node, lambda n: value_remap[n])
+                result.target = qualname
+                value_remap[node] = result
+            else:
+                raise AssertionError("shouldn't get here")
+
+        if poutputs is None:
+            raise AssertionError("No output node found in backward graph")
+
+        # In general we don't know what the shapes of the outputs are, so allocate
+        # some dummy sizes for them.
+        def dummy() -> torch.Tensor:
+            with disable_proxy_modes_tracing():
+                return torch.zeros(0, 0, 0, 0, 123)
+
+        outputs = [dummy() if isinstance(o, torch.fx.Proxy) else o for o in poutputs]
+        self.bind_objects_to_proxies(outputs, poutputs)
+        return outputs
+
     def proxy_call_aot_backward(
         self,
         pinputs: Sequence[Any],
@@ -502,116 +616,8 @@ class AutogradCompilerInstance:
             pbackward_state = self.hooks_proxy[maybe_backward_state_idx]  # type: ignore[index]
 
         # Copy-paste the AOT backward graph into the compiled autograd graph
-        def copy_paste_aot_backward_graph() -> list[torch.Tensor]:
-            def num_inputs(graph: torch.fx.Graph) -> int:
-                num_args = 0
-                for node in graph.nodes:
-                    if node.op == "placeholder":
-                        num_args += 1
-                        continue
-                    else:
-                        break
-                return num_args
-
-            # set up the proxy inputs to bw_module
-            # the calling convention is: [*symints, *args (primals and tangents), backward_state]
-            num_args = num_inputs(bw_module.graph)
-            pall_args = [
-                pgrads[i] for i in range(num_args - int(pbackward_state is not None))
-            ]
-            # replace the symints with our symints
-            symints = ctx._get_compiled_autograd_symints()  # type: ignore[attr-defined]
-            if len(symints) != len(ctx.symints):  # type: ignore[attr-defined]
-                raise AssertionError(
-                    f"symints length mismatch: {len(symints)} vs {len(ctx.symints)}"  # type: ignore[attr-defined]
-                )
-            psymints = [self.to_proxy(e) for e in symints]
-            pall_args[: len(symints)] = psymints
-            # Add backward_state
-            if pbackward_state is not None:
-                pall_args.append(pbackward_state)
-
-            # run over all nodes of the aot_backward graph.
-            # copy and paste them all into the compiled autograd graph.
-            args_idx = 0
-            # pyrefly: ignore [implicit-any]
-            value_remap = {}
-            poutputs: list[torch.fx.Proxy] | None = None
-
-            # names of nodes must appear only once in the fx.Graph
-            # dedup AOT backwards that appear multiple times
-            deduped_aot_id = str(aot_id)
-            if self.aot_id_counter[aot_id]:
-                deduped_aot_id += f"_{self.aot_id_counter[aot_id]}"
-            self.aot_id_counter[aot_id] += 1
-
-            def make_unique(node_name: str) -> str:
-                # make it both informative and unique
-                return f"aot{deduped_aot_id}_{node_name}"
-
-            for node in bw_module.graph.nodes:
-                if node.op == "placeholder":
-                    ph = pall_args[args_idx].node
-                    ph.name = make_unique(node.name)
-                    value_remap[node] = ph
-                    args_idx += 1
-                elif node.op == "output":
-                    if len(node.args) != 1:
-                        raise AssertionError(
-                            f"Expected output node to have 1 arg, got {len(node.args)}"
-                        )
-                    poutputs = [
-                        torch.fx.Proxy(value_remap[n], self.fx_tracer)
-                        if isinstance(n, torch.fx.Node)
-                        else n
-                        for n in node.args[0]
-                    ]
-                elif node.op == "get_attr":
-                    name = node.target
-                    qualname = self.fx_tracer.get_fresh_qualname(name)
-                    setattr(self.fx_tracer.root, qualname, getattr(bw_module, name))
-                    result = self.fx_tracer.create_node("get_attr", qualname, (), {})
-                    result.name = make_unique(node.name)
-                    value_remap[node] = result
-                elif node.op == "call_function":
-                    if node.target is torch.ops.aten.view.default:
-                        # this aot bwd graph is being lazily compiled
-                        # we must manually apply the view_to_reshape post grad pass
-                        # since it was already applied to the aot fwd, and baked into the gradients
-                        node.target = torch.ops.aten.reshape.default
-                    result = self.fx_tracer.graph.node_copy(
-                        node, lambda n: value_remap[n]
-                    )
-                    result.name = make_unique(node.name)
-                    value_remap[node] = result
-                elif node.op == "call_module":
-                    name = node.target
-                    qualname = self.fx_tracer.get_fresh_qualname(name)
-                    setattr(self.fx_tracer.root, qualname, getattr(bw_module, name))
-                    result = self.fx_tracer.graph.node_copy(
-                        node, lambda n: value_remap[n]
-                    )
-                    result.target = qualname
-                    value_remap[node] = result
-                else:
-                    raise AssertionError("shouldn't get here")
-
-            if poutputs is None:
-                raise AssertionError("No output node found in backward graph")
-
-            # In general we don't know what the shapes of the outputs are, so allocate
-            # some dummy sizes for them.
-            def dummy() -> torch.Tensor:
-                with disable_proxy_modes_tracing():
-                    return torch.zeros(0, 0, 0, 0, 123)
-
-            outputs = [
-                dummy() if isinstance(o, torch.fx.Proxy) else o for o in poutputs
-            ]
-            self.bind_objects_to_proxies(outputs, poutputs)
-            return outputs
-
-        outputs = copy_paste_aot_backward_graph()
+        pargs = self._aot_backward_graph_args(bw_module, ctx, pgrads, pbackward_state)
+        outputs = self._copy_paste_aot_backward_graph(bw_module, aot_id, pargs)
 
         if maybe_subclass_metadata is not None:
 
