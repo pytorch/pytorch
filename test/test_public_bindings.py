@@ -47,6 +47,18 @@ class TestPublicBindings(TestCase):
                 )
                 self.assertEqual(hasattr(torch.jit, name), IS_FBCODE)
 
+    def test_reexports_are_in_all(self):
+        # Type checkers treat names imported from a submodule as private unless
+        # they are in `__all__`.
+        for modname, names in {
+            "torch.distributed.checkpoint": ("FileSystemWriter", "load", "save"),
+            "torch.multiprocessing": ("ProcessContext", "spawn", "start_processes"),
+            "torch.package": ("PackageExporter", "PackageImporter"),
+        }.items():
+            with self.subTest(modname=modname):
+                mod = importlib.import_module(modname)
+                self.assertLessEqual(set(names), set(getattr(mod, "__all__", ())))
+
     def test_no_new_reexport_callables(self):
         """
         This test aims to stop the introduction of new re-exported callables into
