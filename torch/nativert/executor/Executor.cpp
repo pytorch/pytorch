@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <memory>
 
 #include <c10/util/Enumerate.h>
@@ -216,7 +217,8 @@ Executor::ExecutorFramePtr Executor::getExecutorFrameFromPool() {
 
 void Executor::clearStaleExecutionFrames() {
   LOG(INFO) << "Clearing stale execution frames";
-  if (!cleanupLock_.try_lock()) {
+  std::unique_lock<std::mutex> lock(cleanupLock_, std::try_to_lock);
+  if (!lock.owns_lock()) {
     // Another thread is already doing cleanup
     return;
   }
@@ -232,13 +234,12 @@ void Executor::clearStaleExecutionFrames() {
 
   // If number of active frames is less than the configured min, then transfer
   // the difference from inactive frames
-  size_t minFramesToKeep = std::min(
-      static_cast<size_t>(executorConfig_.minNumExecutionFrames), total);
-  size_t framesToTransfer =
-      (minFramesToKeep - activeFramesSize) > minFramesToKeep
-      ? static_cast<size_t>(0)
-      : minFramesToKeep - activeFramesSize;
-  ;
+  size_t configuredMin = static_cast<size_t>(
+      std::max<int64_t>(0, executorConfig_.minNumExecutionFrames));
+  size_t minFramesToKeep = std::min(configuredMin, total);
+  size_t framesToTransfer = activeFramesSize < minFramesToKeep
+      ? minFramesToKeep - activeFramesSize
+      : 0;
   for (size_t i = 0;
        i < framesToTransfer && inactiveExecutionFrames_.readIfNotEmpty(frame);
        ++i) {
@@ -255,18 +256,16 @@ void Executor::clearStaleExecutionFrames() {
     numExecutionFrames_ -= 1;
   }
 
-  // Move active frames to inactive so they are cleared next time if not used
-  // Check  newActiveFramesSize > 0 to guard against other threads adding
-  // frames to active queue during while loop
-  while (executionFrames_.readIfNotEmpty(frame) && newActiveFramesSize > 0) {
+  // Move active frames to inactive so they are cleared next time if not used.
+  // Check newActiveFramesSize > 0 before popping so we never pop and drop a
+  // frame without decrementing numExecutionFrames_ when the count reaches 0.
+  while (newActiveFramesSize > 0 && executionFrames_.readIfNotEmpty(frame)) {
     --newActiveFramesSize;
     inactiveExecutionFrames_.writeIfNotFull(std::move(frame));
   }
 
   LOG(INFO) << "Cleared " << numCleared << " out of " << total
             << " ExecutionFrame instances in the pool";
-
-  cleanupLock_.unlock();
 }
 
 void Executor::returnExecutorFrameToPool(
@@ -275,9 +274,8 @@ void Executor::returnExecutorFrameToPool(
   // TODO: consider moving cleanup to a dedicated thread so it does not impact
   // p99 latency
   if (executorConfig_.doExecutionFrameCleanup &&
-      lastClearedTimestamp_ +
-              executorConfig_.executionFramePoolCleanupIntervalSec <
-          getCurrentTimestampSeconds()) {
+      getCurrentTimestampSeconds() - lastClearedTimestamp_ >
+          executorConfig_.executionFramePoolCleanupIntervalSec) {
     clearStaleExecutionFrames();
   }
 
