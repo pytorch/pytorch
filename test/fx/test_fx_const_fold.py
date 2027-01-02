@@ -757,6 +757,40 @@ class TestConstFold(TestCase):
         )
         self.assertIsNone(mod_folded.const_subgraph_module)
 
+    def test_do_not_fold_impure_subgraph_after_pure_submodule(self):
+        """
+        A pure nested GraphModule must not short-circuit the impurity check:
+        impure ops appearing after it in the same subgraph must still prevent
+        constant folding.
+        """
+
+        class PureSubModule(torch.nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        # MixedSub contains a pure nested GraphModule followed by an in-place op.
+        mixed_graph = torch.fx.Graph()
+        x = mixed_graph.placeholder("x")
+        pure_call = mixed_graph.call_module("pure", (x,))
+        add_ = mixed_graph.call_function(torch.ops.aten.add_.Tensor, (pure_call, 1))
+        mixed_graph.output(add_)
+        mixed = torch.fx.GraphModule(
+            {"pure": torch.fx.symbolic_trace(PureSubModule())}, mixed_graph
+        )
+
+        parent_graph = torch.fx.Graph()
+        const_in = parent_graph.get_attr("c")
+        call_sub = parent_graph.call_module("sub", (const_in,))
+        parent_graph.output(call_sub)
+        parent = torch.fx.GraphModule(
+            {"sub": mixed, "c": torch.zeros(3)}, parent_graph
+        )
+
+        mod_folded: const_fold.FoldedGraphModule = const_fold.split_const_subgraphs(
+            parent, device_for_folded_attrs="cpu"
+        )
+        self.assertIsNone(mod_folded.const_subgraph_module)
+
     def test_skip_folding_node_fn_in_subgraph(self):
         """
         A call_module node can only be folded as a whole, so if its subgraph
