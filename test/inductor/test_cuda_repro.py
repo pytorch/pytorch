@@ -4141,6 +4141,164 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
             exact_stride=True,
         )
 
+    @unittest.skipUnless(HAS_GPU, "requires GPU")
+    @skipIfXpu(msg="Covers the cuDNN/MIOpen grad_weight layout prediction")
+    @with_tf32_off
+    @config.patch(force_layout_optimization=True)
+    def test_conv2d_backward_1x1_spatial_input_grad_weight_stride(self):
+        # A [N, C, 1, 1] input is both contiguous and channels_last. Layout
+        # optimization makes the weight channels_last for grad_input, which
+        # made fake convolution_backward predict a channels_last grad_weight,
+        # while cuDNN derives the grad_weight layout from the input (and, for
+        # transposed convs, grad_output) and returns it contiguous, failing the
+        # generated assert_size_stride.
+        def conv(x, w):
+            return F.conv2d(x, w, padding=1)
+
+        def conv_transpose(x, w):
+            return F.conv_transpose2d(x, w)
+
+        for fn in (conv, conv_transpose):
+            with self.subTest(fn=fn.__name__):
+                torch.manual_seed(0)
+                x0 = torch.randn(8, 64, 1, 1, device=self.device, requires_grad=True)
+                w0 = torch.randn(64, 64, 3, 3, device=self.device, requires_grad=True)
+                ref_grads = torch.autograd.grad(fn(x0, w0).sum(), (x0, w0))
+
+                x1 = x0.detach().clone().requires_grad_(True)
+                w1 = w0.detach().clone().requires_grad_(True)
+                torch._dynamo.reset()
+                out = torch.compile(fn, backend="inductor")(x1, w1)
+                compiled_grads = torch.autograd.grad(out.sum(), (x1, w1))
+
+                self.assertEqual(compiled_grads[0], ref_grads[0], atol=1e-4, rtol=1e-4)
+                self.assertEqual(
+                    compiled_grads[1],
+                    ref_grads[1],
+                    atol=1e-4,
+                    rtol=1e-4,
+                    exact_stride=True,
+                )
+
+    @unittest.skipUnless(HAS_GPU, "requires GPU")
+    @skipIfXpu(msg="Covers the cuDNN/MIOpen grad_weight layout prediction")
+    @with_tf32_off
+    def test_conv_transpose_backward_ambiguous_grad_output_grad_weight_stride(self):
+        # Transposed cuDNN/MIOpen backward keeps an ambiguous channels_last
+        # grad_output (e.g. [N, C, 1, 1]) channels_last and then returns a
+        # channels_last grad_weight, even when the input suggests
+        # contiguous_format. grad_output is ambiguous channels_last here
+        # because either the transposed conv's channels_last weight or the
+        # next conv's channels_last weight makes it so.
+        def conv_transpose2d(x, w):
+            return F.conv_transpose2d(x, w, padding=1)
+
+        def conv_transpose3d(x, w):
+            return F.conv_transpose3d(x, w, padding=1)
+
+        def conv_transpose2d_then_conv2d(x, w, w2):
+            return F.conv2d(F.conv_transpose2d(x, w, padding=1), w2, padding=1)
+
+        cl, cl3d, contig = (
+            torch.channels_last,
+            torch.channels_last_3d,
+            torch.contiguous_format,
+        )
+        cases = (
+            (conv_transpose2d, (8, 64, 1, 1), ((64, 64, 3, 3), cl)),
+            (conv_transpose3d, (8, 64, 1, 1, 1), ((64, 64, 3, 3, 3), cl3d)),
+            (
+                conv_transpose2d_then_conv2d,
+                (8, 64, 1, 1),
+                ((64, 64, 3, 3), contig),
+                ((64, 64, 3, 3), cl),
+            ),
+        )
+        for fn, input_shape, *weight_specs in cases:
+            with self.subTest(fn=fn.__name__):
+                torch.manual_seed(0)
+                inputs0 = [torch.randn(input_shape, device=self.device)]
+                for shape, mem_fmt in weight_specs:
+                    inputs0.append(
+                        torch.randn(shape, device=self.device).to(memory_format=mem_fmt)
+                    )
+                inputs0 = [t.requires_grad_(True) for t in inputs0]
+                out0 = fn(*inputs0)
+                grad_out = torch.randn_like(out0)
+                ref_grads = torch.autograd.grad(out0, inputs0, grad_out)
+
+                inputs1 = [t.detach().clone().requires_grad_(True) for t in inputs0]
+                torch._dynamo.reset()
+                out1 = torch.compile(fn, backend="inductor")(*inputs1)
+                compiled_grads = torch.autograd.grad(out1, inputs1, grad_out)
+
+                self.assertEqual(compiled_grads[0], ref_grads[0], atol=1e-4, rtol=1e-4)
+                for compiled, ref in zip(compiled_grads[1:], ref_grads[1:]):
+                    self.assertEqual(
+                        compiled, ref, atol=1e-4, rtol=1e-4, exact_stride=True
+                    )
+
+    @unittest.skipUnless(HAS_GPU, "requires GPU")
+    @skipIfXpu(msg="Covers the cuDNN/MIOpen grad_weight layout prediction")
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_conv_transpose_backward_unbacked_grad_output_stride(self):
+        # slice_scatter into a tensor with an unbacked size gives grad_output a
+        # hinted shape but an unbacked stride. Predicting the grad_weight
+        # layout must not guard on that stride.
+        def fn(x, w, n):
+            u = n.item()
+            torch._check(u >= 1)
+            y = F.conv_transpose2d(x, w, padding=1)
+            return torch.ops.aten.slice_scatter(
+                torch.zeros((1, 1, u, 1), device=x.device), y, dim=2, start=0, end=1
+            )
+
+        torch.manual_seed(0)
+        x = torch.randn(1, 1, 1, 1, device=self.device, requires_grad=True)
+        w = torch.randn(1, 1, 3, 3, device=self.device, requires_grad=True)
+        n = torch.tensor(5, device=self.device)
+        out = fn(x, w, n)
+        grad_out = torch.randn_like(out)
+        ref_grads = torch.autograd.grad(out, (x, w), grad_out)
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        compiled_grads = torch.autograd.grad(compiled(x, w, n), (x, w), grad_out)
+        self.assertEqual(compiled_grads, ref_grads, atol=1e-4, rtol=1e-4)
+
+    @unittest.skipUnless(HAS_GPU, "requires GPU")
+    @skipIfXpu(msg="Covers the cuDNN/MIOpen grad_weight layout prediction")
+    @torch.fx.experimental._config.patch(backed_size_oblivious=True)
+    @torch._dynamo.config.patch(error_on_recompile=True)
+    # On ROCm, the existing backend memory format check in fake conv guards on
+    # the batch size.
+    @xfailIfROCm
+    def test_conv_transpose_backward_no_batch_size_guard(self):
+        # Predicting the grad_weight layout of a transposed conv with a
+        # contiguous input and a channels_last weight must not guard on the
+        # batch size being > 1, so N = 1 reuses the graph compiled for a
+        # dynamic batch size, and grad_weight must still match eager's layout.
+        def fn(x, w):
+            return F.conv_transpose2d(x, w, padding=1)
+
+        w = torch.randn(16, 16, 3, 3, device=self.device)
+        w = w.to(memory_format=torch.channels_last).requires_grad_(True)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        for batch in (4, 1):
+            with self.subTest(batch=batch):
+                x = torch.randn(batch, 16, 4, 4, device=self.device, requires_grad=True)
+                if batch == 4:
+                    torch._dynamo.mark_dynamic(x, 0, min=1, max=1024)
+                ref_grads = torch.autograd.grad(fn(x, w).sum(), (x, w))
+                compiled_grads = torch.autograd.grad(compiled(x, w).sum(), (x, w))
+                self.assertEqual(compiled_grads[0], ref_grads[0], atol=1e-4, rtol=1e-4)
+                self.assertEqual(
+                    compiled_grads[1],
+                    ref_grads[1],
+                    atol=1e-4,
+                    rtol=1e-4,
+                    exact_stride=True,
+                )
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
