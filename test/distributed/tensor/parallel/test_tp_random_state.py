@@ -7,8 +7,12 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Replicate
 from torch.distributed.tensor.parallel.api import parallelize_module
 from torch.distributed.tensor.parallel.style import ColwiseParallel
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorTestBase,
@@ -18,6 +22,8 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 
 
 class TensorParallelRandomStateTests(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def get_tensor_slice(self, idx, n, large_tensor):
         shape = large_tensor.shape
         if shape[0] % n != 0:
@@ -38,13 +44,15 @@ class TensorParallelRandomStateTests(DTensorTestBase):
                     self.get_tensor_slice(other_rank, size, gathered_tensors),
                 )
 
+    @onlyAccelerator
     @with_comms
     @skip_if_lt_x_gpu(4)
-    def test_model_init(self):
+    def test_model_init(self, device):
+        device_type = torch.device(device).type
         dp_size = 2
         tp_size = self.world_size // dp_size
         mesh_2d = init_device_mesh(
-            self.device_type, (dp_size, tp_size), mesh_dim_names=("dp", "tp")
+            device_type, (dp_size, tp_size), mesh_dim_names=("dp", "tp")
         )
         dp_mesh = mesh_2d["dp"]
         tp_mesh = mesh_2d["tp"]
@@ -69,7 +77,7 @@ class TensorParallelRandomStateTests(DTensorTestBase):
             # in the following way:
             #   - within a tensor parallel group, the RNG is set with the same seed
             #   - across data parallel groups, the RNG is set with different seeds
-            torch.get_device_module(self.device_type).manual_seed(0)
+            torch.get_device_module(device_type).manual_seed(0)
 
             # disable/enable parallel RNG feature
             if random._rng_tracker:
@@ -77,7 +85,7 @@ class TensorParallelRandomStateTests(DTensorTestBase):
 
             self.assertTrue(model_tp.net1.weight.is_meta)
             # initialize the model's local shard
-            model_tp.to_empty(device=self.device_type)
+            model_tp.to_empty(device=device_type)
             model_tp.reset_parameters()
             # examine that the weights are initialized adhere to DP/TP
             for dtensor in [model_tp.net1.weight, model_tp.net2.weight]:
@@ -137,6 +145,13 @@ class TensorParallelRandomStateTests(DTensorTestBase):
 TensorParallelRandomStateTestsWithLocalTensor = create_local_tensor_test_class(
     TensorParallelRandomStateTests
 )
+instantiate_device_type_tests(TensorParallelRandomStateTests, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TensorParallelRandomStateTestsWithLocalTensor,
+    globals(),
+    allow_xpu=True,
+)
+
 
 if __name__ == "__main__":
     run_tests()
