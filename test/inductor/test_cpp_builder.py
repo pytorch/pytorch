@@ -14,7 +14,7 @@ from torch._dynamo.device_interface import (
     DeviceInterface,
     register_interface_for_device,
 )
-from torch._inductor import cpp_builder
+from torch._inductor import cpp_builder, utils as inductor_utils
 from torch._inductor.cpp_builder import get_cpp_torch_device_options
 from torch._inductor.test_case import run_tests, TestCase
 from torch.testing._internal.common_utils import (
@@ -337,6 +337,296 @@ class TestGetCppTorchDeviceOptionsWindows(TestCase):
         self.assertIn(" USE_ROCM", definitions)
         self.assertIn("torch_hip", libraries)
         self.assertIn("amdhip64", libraries)
+
+
+@instantiate_parametrized_tests
+class TestGetCppTorchDeviceOptionsRocmGfx1250(TestCase):
+    def _get_rocm_defs(
+        self,
+        *,
+        hip: str | None = "7.0.0",
+        aot_mode: bool = True,
+        emit_multi_arch: bool = False,
+        multi_arch_targets: list[str] | None = None,
+        env_rocm_arch: str = "",
+        arch_list: list[str] | None = None,
+        is_available: bool = True,
+        gcn_arch: str | None = "gfx1250",
+        props_side_effect: Exception | None = None,
+    ) -> tuple[list[str], mock.MagicMock]:
+        props_kwargs: dict[str, object] = (
+            {"side_effect": props_side_effect}
+            if props_side_effect is not None
+            else {"return_value": mock.Mock(gcnArchName=gcn_arch)}
+        )
+        env_patch = {"PYTORCH_ROCM_ARCH": env_rocm_arch}
+        inductor_utils.rocm_gfx_arch.cache_clear()
+        inductor_utils._rocm_native_device_arch_name.cache_clear()
+        try:
+            with (
+                mock.patch.object(torch.version, "hip", hip),
+                mock.patch.object(
+                    cpp_builder.config.aot_inductor,
+                    "emit_multi_arch_kernel",
+                    emit_multi_arch,
+                ),
+                mock.patch.object(
+                    cpp_builder.config.aot_inductor,
+                    "multi_arch_kernel_targets",
+                    multi_arch_targets or [],
+                ),
+                mock.patch.dict(os.environ, env_patch, clear=False),
+                mock.patch.object(
+                    torch.cuda, "get_arch_list", return_value=arch_list or []
+                ),
+                mock.patch.object(
+                    torch.cuda, "is_available", return_value=is_available
+                ),
+                mock.patch.object(torch.cuda, "device_count", return_value=1),
+                mock.patch.object(
+                    torch.cuda, "get_device_properties", **props_kwargs
+                ) as get_props,
+                mock.patch("torch.utils.cpp_extension.include_paths", return_value=[]),
+                mock.patch("torch.utils.cpp_extension.library_paths", return_value=[]),
+            ):
+                definitions, *_ = get_cpp_torch_device_options(
+                    "cuda", aot_mode=aot_mode
+                )
+        finally:
+            inductor_utils.rocm_gfx_arch.cache_clear()
+            inductor_utils._rocm_native_device_arch_name.cache_clear()
+        return definitions, get_props
+
+    @parametrize(
+        "kwargs,expect_define,expect_probe",
+        [
+            subtest(
+                ({"aot_mode": False, "gcn_arch": "gfx1250"}, False, False),
+                name="non_aot_skips_define_and_probe",
+            ),
+            subtest(
+                (
+                    {"gcn_arch": "gfx1250:sramecc+:xnack-"},
+                    True,
+                    True,
+                ),
+                name="single_arch_local_gfx1250",
+            ),
+            subtest(
+                ({"gcn_arch": "gfx1250-strict"}, True, True),
+                name="single_arch_local_gfx1250_strict",
+            ),
+            subtest(
+                (
+                    {"env_rocm_arch": "gfx942", "gcn_arch": "gfx1250"},
+                    True,
+                    True,
+                ),
+                name="single_arch_ignores_env_on_gfx1250_host",
+            ),
+            subtest(
+                (
+                    {"env_rocm_arch": "gfx1250", "gcn_arch": "gfx950"},
+                    False,
+                    True,
+                ),
+                name="single_arch_ignores_env_on_gfx950_host",
+            ),
+            subtest(
+                (
+                    {
+                        "emit_multi_arch": True,
+                        "multi_arch_targets": ["gfx950", "gfx1250"],
+                        "is_available": False,
+                    },
+                    True,
+                    False,
+                ),
+                name="multi_arch_targets_gfx1250_without_gpu",
+            ),
+            subtest(
+                (
+                    {
+                        "emit_multi_arch": True,
+                        "multi_arch_targets": ["gfx950"],
+                        "env_rocm_arch": "gfx1250",
+                        "gcn_arch": "gfx1250",
+                    },
+                    False,
+                    False,
+                ),
+                name="multi_arch_targets_precedence_over_env_and_host",
+            ),
+            subtest(
+                (
+                    {
+                        "emit_multi_arch": True,
+                        "env_rocm_arch": "gfx942;gfx1250:sramecc+",
+                        "is_available": False,
+                    },
+                    True,
+                    False,
+                ),
+                name="multi_arch_env_gfx1250_without_gpu",
+            ),
+            subtest(
+                (
+                    {
+                        "emit_multi_arch": True,
+                        "arch_list": ["gfx942", "gfx1250"],
+                        "is_available": False,
+                    },
+                    True,
+                    False,
+                ),
+                name="multi_arch_fallback_arch_list_gfx1250",
+            ),
+            subtest(
+                (
+                    {
+                        "emit_multi_arch": True,
+                        "arch_list": ["gfx942", "gfx950"],
+                        "is_available": False,
+                    },
+                    False,
+                    False,
+                ),
+                name="multi_arch_fallback_arch_list_non_gfx1250",
+            ),
+            subtest(
+                ({"gcn_arch": "gfx950:sramecc+:xnack-"}, False, True),
+                name="single_arch_local_gfx950_untouched",
+            ),
+            subtest(
+                ({"gcn_arch": None}, False, True),
+                name="single_arch_none_gcn_arch_skips_define",
+            ),
+            subtest(
+                ({"is_available": False}, False, False),
+                name="single_arch_unavailable_gpu",
+            ),
+            subtest(
+                ({"hip": None, "gcn_arch": "gfx1250"}, False, False),
+                name="cuda_non_rocm_untouched",
+            ),
+        ],
+    )
+    def test_aoti_rocm_gfx1250_definition_gating(
+        self,
+        kwargs: dict[str, object],
+        expect_define: bool,
+        expect_probe: bool,
+    ) -> None:
+        definitions, get_props = self._get_rocm_defs(**kwargs)
+        if expect_define:
+            self.assertIn(" AOTI_ROCM_GFX1250", definitions)
+        else:
+            self.assertNotIn(" AOTI_ROCM_GFX1250", definitions)
+
+        if expect_probe:
+            get_props.assert_called_once()
+        else:
+            get_props.assert_not_called()
+
+    def test_aoti_rocm_gfx1250_probe_exception_skips_define_and_logs(self) -> None:
+        err = RuntimeError("Cannot re-initialize CUDA in forked subprocess")
+        with self.assertLogs(cpp_builder.log, level="DEBUG") as cm:
+            definitions, get_props = self._get_rocm_defs(props_side_effect=err)
+        self.assertNotIn(" AOTI_ROCM_GFX1250", definitions)
+        get_props.assert_called_once()
+        self.assertTrue(
+            any("AOTI_ROCM_GFX1250" in line for line in cm.output), cm.output
+        )
+
+    @unittest.skipUnless(IS_LINUX, "Linux C++ preprocessor check")
+    def test_model_base_header_resolves_aoti_const_alignment(self) -> None:
+        compiler = shutil.which("g++") or shutil.which("clang++")
+        if compiler is None:
+            self.skipTest("No C++ compiler found on PATH")
+        candidates = [
+            os.path.join(
+                cpp_builder._TORCH_PATH,
+                "csrc",
+                "inductor",
+                "aoti_runtime",
+                "model_base.h",
+            ),
+            os.path.join(
+                cpp_builder._TORCH_PATH,
+                "include",
+                "torch",
+                "csrc",
+                "inductor",
+                "aoti_runtime",
+                "model_base.h",
+            ),
+        ]
+        header_path = next((p for p in candidates if os.path.isfile(p)), None)
+        if header_path is None:
+            self.skipTest("model_base.h not found beside torch package")
+
+        with open(header_path, encoding="utf-8") as f:
+            header_text = f.read()
+        start = header_text.index("#if !defined(AOTI_CONST_ALIGNMENT)")
+        end_marker = 'AOTI_CONST_ALIGNMENT must be a power of two >= 64");'
+        end = header_text.index(end_marker, start) + len(end_marker)
+        snippet = header_text[start:end] + "\n"
+        # Strip sanitizer preloads so external compiler processes do not leak-check.
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("LD_PRELOAD", "ASAN_OPTIONS", "LSAN_OPTIONS")
+        }
+
+        for flags, expected in (
+            (["-DUSE_ROCM", "-DAOTI_ROCM_GFX1250"], "#define AOTI_CONST_ALIGNMENT 256"),
+            (["-DUSE_ROCM"], "#define AOTI_CONST_ALIGNMENT 64"),
+            (["-DUSE_CUDA"], "#define AOTI_CONST_ALIGNMENT 64"),
+            (["-DAOTI_CONST_ALIGNMENT=128"], "#define AOTI_CONST_ALIGNMENT 128"),
+        ):
+            proc = subprocess.run(
+                [compiler, "-x", "c++", "-E", "-dM", *flags, "-"],
+                input=snippet,
+                text=True,
+                capture_output=True,
+                check=True,
+                env=clean_env,
+            )
+            self.assertIn(expected, proc.stdout.splitlines())
+
+        ok = subprocess.run(
+            [
+                compiler,
+                "-x",
+                "c++",
+                "-std=c++17",
+                "-fsyntax-only",
+                "-DAOTI_CONST_ALIGNMENT=128",
+                "-",
+            ],
+            input=snippet,
+            text=True,
+            capture_output=True,
+            env=clean_env,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        bad = subprocess.run(
+            [
+                compiler,
+                "-x",
+                "c++",
+                "-std=c++17",
+                "-fsyntax-only",
+                "-DAOTI_CONST_ALIGNMENT=96",
+                "-",
+            ],
+            input=snippet,
+            text=True,
+            capture_output=True,
+            env=clean_env,
+        )
+        self.assertNotEqual(bad.returncode, 0)
 
 
 class TestCppBuilder(TestCase):
