@@ -761,6 +761,33 @@ class TestSerialFileXdistWorkers(TestCase):
         self.assertEqual(retried, [])
 
 
+@skipIfTorchDynamo("tests run_test.py's scheduling, not the tests it runs")
+class TestParallelPool(TestCase):
+    """run_test.py starts its worker pool only if a file can run in parallel."""
+
+    @parametrize("serial", [True, False])
+    def test_starts_only_for_parallel_files(self, serial: bool) -> None:
+        run_test_module = importlib.import_module("run_test")
+        with unittest.mock.patch.object(sys, "argv", ["run_test.py"]):
+            options = run_test_module.parse_args()
+        options.upload_artifacts_while_running = False
+        tests = [run_test_module.ShardedTest("test_type_info", 1, 1)]
+        patch = functools.partial(unittest.mock.patch.object, run_test_module)
+        with (
+            unittest.mock.patch.dict(os.environ),
+            patch("must_serial", lambda _: serial),
+            patch("has_serial_tests", lambda _: False),
+            patch("run_test_module", return_value=None) as run_file,
+            patch("get_context") as get_context,
+        ):
+            run_test_module.run_tests(tests, "test", options, [])
+        self.assertEqual(run_file.called, serial)
+        self.assertEqual(get_context.called, not serial)
+
+
+instantiate_parametrized_tests(TestParallelPool)
+
+
 # gtest's JSON test list (--gtest_list_tests --gtest_output=json:<file>), with the
 # fields gtest_identities reads.
 _GTEST_LISTING = {
