@@ -169,6 +169,38 @@ def is_bound_tensor_method(value: object) -> bool:
     )
 
 
+def _real_value_of_source(tx: "InstructionTranslatorBase", source: "Source") -> Any:
+    """The value that source names in the frame's locals and globals. Raises
+    NotImplementedError if it can't be evaluated, is None, or customizes
+    attribute lookup."""
+    # For local source, we associate the real value. We use this real value
+    # for implementing getattr fallthrough on the variable tracker base class.
+
+    # Note - this scope construction is mirrored in guards
+    # A subsequent PR will introduce a util.
+    scope = {"L": tx.output.local_scope, "G": tx.output.global_scope}
+    try:
+        # We raise in case we get a typerror bug w/ SuperSource.
+        # SuperSource has bugs in it atm, and can produce code like
+        # eval("super(L['mod'].model.model.encoder.embed_positions.forward__class__,
+        # L['mod'].model.model.encoder.embed_positions)", scope)
+        # Which is incorrect, and violates the invariant that all sources should be eval()-able against the scope.
+        _input_associated_real_value = eval(source.name, scope)
+    except Exception as exc:
+        raise NotImplementedError from exc
+
+    if _input_associated_real_value is None:
+        raise NotImplementedError
+
+    if object_has_getattribute(_input_associated_real_value):
+        raise NotImplementedError
+
+    if get_custom_getattr(_input_associated_real_value):
+        raise NotImplementedError
+
+    return _input_associated_real_value
+
+
 # instead of using inspect.getattr_static, we directly lookup the appropriate
 # dicts. It is necessary to keep the torch._C.TensorBase first in the or
 # operation, because the second arg takes priority in or operation when there
@@ -544,63 +576,14 @@ class TensorVariable(VariableTracker):
         # (1) the tensor is a traceable tensor subclass
         # (2) We are getattr'ing an inner tensor from that subclass
         if not self.source and is_traceable_wrapper_subclass(fake_val):
-            attrs, _ctx = fake_val.__tensor_flatten__()
-            proxy = getattr(self.as_proxy(), name)
-            example_value = getattr(fake_val, name)
-            if name in attrs:
-                # attrs returned from tensor_flatten are always tensors or opaques
-                if not isinstance(example_value, (torch.Tensor, CustomClassBase)):
-                    raise AssertionError(
-                        f"Expected Tensor or CustomClassBase, got {type(example_value)}"
-                    )
-                from .builder import wrap_fx_proxy
-
-                return wrap_fx_proxy(tx=tx, proxy=proxy, example_value=example_value)
-            elif is_opaque_symbolic_type(type(example_value)):
-                fake_script_obj = torch._library.fake_class_registry.maybe_to_fake_obj(
-                    tx.output.fake_mode, example_value
-                )
-                return CustomClassObjectVariable.create(proxy, fake_script_obj, tx=tx)
-            elif isinstance(
-                example_value,
-                torch._library.fake_class_registry.FakeScriptObject,
-            ):
-                return CustomClassObjectVariable.create(proxy, example_value, tx=tx)
-            # any other attributes on the subclass (that are not methods)
-            # are assumed to be constant metadata. Opaque constant types are also
-            # constant metadata even if they are callable.
-            elif not callable(example_value) or is_opaque_constant_type(
-                type(example_value)
-            ):
-                return VariableTracker.build(tx, example_value)
+            result = self._traceable_subclass_attr(tx, name, fake_val)
+            if result is not None:
+                return result
 
         if not (self.source and self.source.subguards_allowed()):
             raise NotImplementedError
 
-        # For local source, we associate the real value. We use this real value
-        # for implementing getattr fallthrough on the variable tracker base class.
-
-        # Note - this scope construction is mirrored in guards
-        # A subsequent PR will introduce a util.
-        scope = {"L": tx.output.local_scope, "G": tx.output.global_scope}
-        try:
-            # We raise in case we get a typerror bug w/ SuperSource.
-            # SuperSource has bugs in it atm, and can produce code like
-            # eval("super(L['mod'].model.model.encoder.embed_positions.forward__class__,
-            # L['mod'].model.model.encoder.embed_positions)", scope)
-            # Which is incorrect, and violates the invariant that all sources should be eval()-able against the scope.
-            _input_associated_real_value = eval(self.source.name, scope)
-        except Exception as exc:
-            raise NotImplementedError from exc
-
-        if _input_associated_real_value is None:
-            raise NotImplementedError
-
-        if object_has_getattribute(_input_associated_real_value):
-            raise NotImplementedError
-
-        if get_custom_getattr(_input_associated_real_value):
-            raise NotImplementedError
+        _input_associated_real_value = _real_value_of_source(tx, self.source)
 
         try:
             real_value = getattr(_input_associated_real_value, name)
@@ -629,6 +612,42 @@ class TensorVariable(VariableTracker):
             self.source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
         )
         return VariableTracker.build(tx, real_value, attr_source)
+
+    def _traceable_subclass_attr(
+        self, tx: "InstructionTranslatorBase", name: str, fake_val: Any
+    ) -> VariableTracker | None:
+        """Attribute `name` of a source-less traceable wrapper subclass, or None
+        for a callable attribute that is not an opaque constant type."""
+        attrs, _ctx = fake_val.__tensor_flatten__()
+        proxy = getattr(self.as_proxy(), name)
+        example_value = getattr(fake_val, name)
+        if name in attrs:
+            # attrs returned from tensor_flatten are always tensors or opaques
+            if not isinstance(example_value, (torch.Tensor, CustomClassBase)):
+                raise AssertionError(
+                    f"Expected Tensor or CustomClassBase, got {type(example_value)}"
+                )
+            from .builder import wrap_fx_proxy
+
+            return wrap_fx_proxy(tx=tx, proxy=proxy, example_value=example_value)
+        elif is_opaque_symbolic_type(type(example_value)):
+            fake_script_obj = torch._library.fake_class_registry.maybe_to_fake_obj(
+                tx.output.fake_mode, example_value
+            )
+            return CustomClassObjectVariable.create(proxy, fake_script_obj, tx=tx)
+        elif isinstance(
+            example_value,
+            torch._library.fake_class_registry.FakeScriptObject,
+        ):
+            return CustomClassObjectVariable.create(proxy, example_value, tx=tx)
+        # any other attributes on the subclass (that are not methods)
+        # are assumed to be constant metadata. Opaque constant types are also
+        # constant metadata even if they are callable.
+        elif not callable(example_value) or is_opaque_constant_type(
+            type(example_value)
+        ):
+            return VariableTracker.build(tx, example_value)
+        return None
 
     def _view_attr(self, tx: "InstructionTranslatorBase", name: str) -> VariableTracker:
         """Trace a view attribute as a call to the aten op behind the C++ getter.
