@@ -5,6 +5,8 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfXPU,
     instantiate_device_type_tests,
+    tol,
+    toleranceOverride,
 )
 from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import run_tests
@@ -137,6 +139,24 @@ class TestLstmXpu(NNTestCase):
 
         self.assertTrue(torch._C._is_cow_tensor(xc))
         self.assertEqual(xc, xc_copy)
+
+    @toleranceOverride({torch.half: tol(atol=1e-3, rtol=1e-3)})
+    @dtypes(torch.float32, torch.half)
+    def test_lstm_train_mode_no_grad(self, device, dtype):
+        lstm = torch.nn.LSTM(4, 4).to(device, dtype)
+        self.assertTrue(lstm.training)
+        x = torch.randn(3, 2, 4, device=device, dtype=dtype)
+        with torch.no_grad():
+            out, (hn, cn) = lstm(x)
+            packed = torch.nn.utils.rnn.pack_padded_sequence(x, [3, 3])
+            pout, _ = lstm(packed)
+        lstm.eval()
+        with torch.no_grad():
+            ref, (rhn, rcn) = lstm(x)
+        self.assertEqual(out, ref)
+        self.assertEqual(hn, rhn)
+        self.assertEqual(cn, rcn)
+        self.assertEqual(pout.data, ref.flatten(0, 1))
 
 
 instantiate_device_type_tests(TestLstmXpu, globals(), only_for="xpu", allow_xpu=True)
