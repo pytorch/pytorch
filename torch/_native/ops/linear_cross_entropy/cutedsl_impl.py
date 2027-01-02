@@ -319,6 +319,12 @@ def _batch_chunked_kernel(
         torch.sum(term_buf, dim=0, out=loss)
     if compute_linear_bias_grad:
         grad_linear_bias.copy_(bias_grad_acc)
+    if reduction == "mean":
+        # Every target ignored (or every unmasked row zero-weighted): the
+        # mean over no rows is NaN, matching F.cross_entropy. The row
+        # scales are already zero (see _neg_weight_target), so the
+        # gradients stay zero. Device-side, so no host sync.
+        loss.copy_(torch.where(row_scale.sum() == 0, torch.nan, loss))
 
     return (
         loss.to(dtype),
