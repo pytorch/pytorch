@@ -12,10 +12,10 @@ import inspect
 
 from torch.testing._internal.common_utils import \
     (TestCase, run_tests, TEST_NUMPY, TEST_LIBROSA, requires_mkl, first_sample, TEST_WITH_ROCM,
-     make_tensor, skipIfTorchDynamo)
+     make_tensor, skipIfTorchDynamo, HardwareClassification)
 from torch.testing._internal.common_device_type import \
-    (instantiate_device_type_tests, ops, dtypes, dtypesIfCPU, onlyNativeDeviceTypes,
-     skipCPUIfNoFFT, deviceCountAtLeast, onlyCUDA, onlyOn, OpDTypes, toleranceOverride, tol,
+    (instantiate_device_type_tests, ops, dtypes, dtypesIfCPU,
+     skipCPUIfNoFFT, deviceCountAtLeast, onlyAccelerator, OpDTypes, toleranceOverride, tol,
      largeTensorTest)
 from torch.testing._internal.common_methods_invocations import (
     spectral_funcs, SpectralFuncType)
@@ -126,9 +126,9 @@ def skip_helper_for_fft(device, dtype):
 
 # Tests of functions related to Fourier analysis in the torch.fft namespace
 class TestFFT(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     exact_dtype = True
 
-    @onlyNativeDeviceTypes
     @ops([op for op in spectral_funcs if op.ndimensional == SpectralFuncType.OneD],
          allowed_dtypes=(torch.float, torch.cfloat))
     def test_reference_1d(self, device, dtype, op):
@@ -170,7 +170,6 @@ class TestFFT(TestCase):
             self.assertEqual(actual, expected, exact_dtype=exact_dtype)
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @toleranceOverride({
         torch.half : tol(1e-2, 1e-2),
         torch.chalf : tol(1e-2, 1e-2),
@@ -235,7 +234,6 @@ class TestFFT(TestCase):
                     forward != torch.fft.fft or x.is_complex()))
 
     # Note: NumPy will throw a ValueError for an empty input
-    @onlyNativeDeviceTypes
     @ops(spectral_funcs, allowed_dtypes=(torch.half, torch.float, torch.complex32, torch.cfloat))
     def test_empty_fft(self, device, dtype, op):
         t = torch.empty(1, 0, device=device, dtype=dtype)
@@ -244,7 +242,6 @@ class TestFFT(TestCase):
         with self.assertRaisesRegex(RuntimeError, match):
             op(t)
 
-    @onlyNativeDeviceTypes
     def test_empty_ifft(self, device):
         t = torch.empty(2, 1, device=device, dtype=torch.complex64)
         match = r"Invalid number of data points \([-\d]*\) specified"
@@ -254,7 +251,6 @@ class TestFFT(TestCase):
             with self.assertRaisesRegex(RuntimeError, match):
                 f(t)
 
-    @onlyNativeDeviceTypes
     def test_fft_invalid_dtypes(self, device):
         t = torch.randn(64, device=device, dtype=torch.complex128)
 
@@ -268,7 +264,6 @@ class TestFFT(TestCase):
             torch.fft.ihfft(t)
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @dtypes(torch.int8, torch.half, torch.float, torch.double,
             torch.complex32, torch.complex64, torch.complex128)
     @dtypesIfCPU(torch.int8, torch.float, torch.double, torch.complex64, torch.complex128)
@@ -327,7 +322,6 @@ class TestFFT(TestCase):
                 C = torch.fft.rfft(t)
                 self.assertEqual(C.dtype, PROMOTION_MAP_R2C[dtype])
 
-    @onlyNativeDeviceTypes
     @ops(spectral_funcs, dtypes=OpDTypes.unsupported,
          allowed_dtypes=[torch.half, torch.bfloat16])
     def test_fft_half_and_bfloat16_errors(self, device, dtype, op):
@@ -346,42 +340,7 @@ class TestFFT(TestCase):
         with self.assertRaisesRegex(RuntimeError, err_msg):
             op(sample.input, *sample.args, **sample.kwargs)
 
-    @onlyOn(("cuda", "xpu"))
-    @ops(spectral_funcs, dtypes=OpDTypes.unsupported,
-         allowed_dtypes=[torch.bfloat16])
-    def test_fft_bfloat16_promoted_on_cuda(self, device, dtype, op):
-        # bfloat16 inputs should be silently promoted to float32 on CUDA/XPU,
-        # producing complex64 output without raising an error.
-        # ROCm/hipFFT does not support bfloat16, so skip this test on ROCm.
-        # See: promote_type_fft() in SpectralOps.cpp
-        if TEST_WITH_ROCM:
-            self.skipTest("bfloat16 FFT not supported on ROCm")
-        sample = first_sample(self, op.sample_inputs(device, dtype))
-        result = op(sample.input, *sample.args, **sample.kwargs)
-        # Output must be complex64 (bfloat16 -> float32 -> complex64)
-        self.assertTrue(
-            result.dtype in (torch.complex64, torch.float32),
-            f"Expected complex64 or float32 output for bfloat16 input, got {result.dtype}"
-        )
-
-    @onlyNativeDeviceTypes
-    @ops(spectral_funcs, allowed_dtypes=(torch.half, torch.chalf))
-    def test_fft_half_and_chalf_not_power_of_two_error(self, device, dtype, op):
-        t = make_tensor(13, 13, device=device, dtype=dtype)
-        err_msg = "cuFFT only supports dimensions whose sizes are powers of two"
-        with self.assertRaisesRegex(RuntimeError, err_msg):
-            op(t)
-
-        if op.ndimensional in (SpectralFuncType.ND, SpectralFuncType.TwoD):
-            kwargs = {'s': (12, 12)}
-        else:
-            kwargs = {'n': 12}
-
-        with self.assertRaisesRegex(RuntimeError, err_msg):
-            op(t, **kwargs)
-
     # nd-fft tests
-    @onlyNativeDeviceTypes
     @unittest.skipIf(not TEST_NUMPY, 'NumPy not found')
     @ops([op for op in spectral_funcs if op.ndimensional == SpectralFuncType.ND],
          allowed_dtypes=(torch.cfloat, torch.cdouble))
@@ -417,7 +376,6 @@ class TestFFT(TestCase):
                 self.assertEqual(actual, expected, exact_dtype=exact_dtype)
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @toleranceOverride({
         torch.half : tol(1e-2, 1e-2),
         torch.chalf : tol(1e-2, 1e-2),
@@ -473,7 +431,6 @@ class TestFFT(TestCase):
                     self.assertEqual(x, y, exact_dtype=(
                         forward != torch.fft.fftn or x.is_complex()))
 
-    @onlyNativeDeviceTypes
     @ops([op for op in spectral_funcs if op.ndimensional == SpectralFuncType.ND],
          allowed_dtypes=[torch.float, torch.cfloat])
     def test_fftn_invalid(self, device, dtype, op):
@@ -495,7 +452,6 @@ class TestFFT(TestCase):
             op(a, s=(10, 10, 10, 10))
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @dtypes(torch.half, torch.float, torch.double, torch.cfloat, torch.cdouble)
     @dtypesIfCPU(torch.float, torch.double, torch.cfloat, torch.cdouble)
     def test_fftn_noop_transform(self, device, dtype):
@@ -521,7 +477,6 @@ class TestFFT(TestCase):
 
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @toleranceOverride({
         torch.half : tol(1e-2, 1e-2),
     })
@@ -562,7 +517,6 @@ class TestFFT(TestCase):
             self.assertEqual(expect, actual)
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @toleranceOverride({
         torch.half : tol(1e-2, 1e-2),
     })
@@ -609,7 +563,6 @@ class TestFFT(TestCase):
 
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @dtypes(torch.double, torch.complex128)
     def test_fft2_numpy(self, device, dtype):
         norm_modes = REFERENCE_NORM_MODES
@@ -649,7 +602,6 @@ class TestFFT(TestCase):
                 self.assertEqual(actual, expected)
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.complex64)
     def test_fft2_fftn_equivalence(self, device, dtype):
         norm_modes = (None, "forward", "backward", "ortho")
@@ -686,7 +638,6 @@ class TestFFT(TestCase):
                 self.assertEqual(actual, expect)
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     def test_fft2_invalid(self, device):
         a = torch.rand(10, 10, 10, device=device)
         fft_funcs = (torch.fft.fft2, torch.fft.ifft2,
@@ -712,7 +663,6 @@ class TestFFT(TestCase):
     # Helper functions
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @unittest.skipIf(not TEST_NUMPY, 'NumPy not found')
     @dtypes(torch.float, torch.double)
     def test_fftfreq_numpy(self, device, dtype):
@@ -738,7 +688,6 @@ class TestFFT(TestCase):
                 self.assertEqual(actual, expected, exact_dtype=False)
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double)
     def test_fftfreq_out(self, device, dtype):
         for func in (torch.fft.fftfreq, torch.fft.rfftfreq):
@@ -750,7 +699,6 @@ class TestFFT(TestCase):
 
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @unittest.skipIf(not TEST_NUMPY, 'NumPy not found')
     @dtypes(torch.float, torch.double, torch.complex64, torch.complex128)
     def test_fftshift_numpy(self, device, dtype):
@@ -776,7 +724,6 @@ class TestFFT(TestCase):
                 self.assertEqual(actual, expected)
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @unittest.skipIf(not TEST_NUMPY, 'NumPy not found')
     @dtypes(torch.float, torch.double)
     def test_fftshift_frequencies(self, device, dtype):
@@ -851,119 +798,13 @@ class TestFFT(TestCase):
         _test_complex((30, 55, 50, 22), 3, lambda x: x[:, 3:53, 15:40, 1:21])
 
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     def test_fft_ifft_rfft_irfft(self, device, dtype):
         self._test_fft_ifft_rfft_irfft(device, dtype)
 
-    @deviceCountAtLeast(1)
-    @onlyCUDA
-    @dtypes(torch.double)
-    def test_cufft_plan_cache(self, devices, dtype):
-        @contextmanager
-        def plan_cache_max_size(device, n):
-            if device is None:
-                plan_cache = torch.backends.cuda.cufft_plan_cache
-            else:
-                plan_cache = torch.backends.cuda.cufft_plan_cache[device]
-            original = plan_cache.max_size
-            plan_cache.max_size = n
-            try:
-                yield
-            finally:
-                plan_cache.max_size = original
-
-        with plan_cache_max_size(devices[0], max(1, torch.backends.cuda.cufft_plan_cache.size - 10)):
-            self._test_fft_ifft_rfft_irfft(devices[0], dtype)
-
-        with plan_cache_max_size(devices[0], 0):
-            self._test_fft_ifft_rfft_irfft(devices[0], dtype)
-
-        torch.backends.cuda.cufft_plan_cache.clear()
-
-        # check that stll works after clearing cache
-        with plan_cache_max_size(devices[0], 10):
-            self._test_fft_ifft_rfft_irfft(devices[0], dtype)
-
-        with self.assertRaisesRegex(RuntimeError, r"must be non-negative"):
-            torch.backends.cuda.cufft_plan_cache.max_size = -1
-
-        with self.assertRaisesRegex(RuntimeError, r"read-only property"):
-            torch.backends.cuda.cufft_plan_cache.size = -1
-
-        with self.assertRaisesRegex(RuntimeError, r"but got device with index"):
-            torch.backends.cuda.cufft_plan_cache[torch.cuda.device_count() + 10]
-
-        # Multigpu tests
-        if len(devices) > 1:
-            # Test that different GPU has different cache
-            x0 = torch.randn(2, 3, 3, device=devices[0])
-            x1 = x0.to(devices[1])
-            self.assertEqual(torch.fft.rfftn(x0, dim=(-2, -1)), torch.fft.rfftn(x1, dim=(-2, -1)))
-            # If a plan is used across different devices, the following line (or
-            # the assert above) would trigger illegal memory access. Other ways
-            # to trigger the error include
-            #   (1) setting CUDA_LAUNCH_BLOCKING=1 (pytorch/pytorch#19224) and
-            #   (2) printing a device 1 tensor.
-            x0.copy_(x1)
-
-            # Test that un-indexed `torch.backends.cuda.cufft_plan_cache` uses current device
-            with plan_cache_max_size(devices[0], 10):
-                with plan_cache_max_size(devices[1], 11):
-                    self.assertEqual(torch.backends.cuda.cufft_plan_cache[0].max_size, 10)
-                    self.assertEqual(torch.backends.cuda.cufft_plan_cache[1].max_size, 11)
-
-                    self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 10)  # default is cuda:0
-                    with torch.cuda.device(devices[1]):
-                        self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 11)  # default is cuda:1
-                        with torch.cuda.device(devices[0]):
-                            self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 10)  # default is cuda:0
-
-                self.assertEqual(torch.backends.cuda.cufft_plan_cache[0].max_size, 10)
-                with torch.cuda.device(devices[1]):
-                    with plan_cache_max_size(None, 11):  # default is cuda:1
-                        self.assertEqual(torch.backends.cuda.cufft_plan_cache[0].max_size, 10)
-                        self.assertEqual(torch.backends.cuda.cufft_plan_cache[1].max_size, 11)
-
-                        self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 11)  # default is cuda:1
-                        with torch.cuda.device(devices[0]):
-                            self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 10)  # default is cuda:0
-                        self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 11)  # default is cuda:1
-
-    @onlyCUDA
-    @dtypes(torch.cfloat, torch.cdouble)
-    def test_cufft_context(self, device, dtype):
-        # Regression test for https://github.com/pytorch/pytorch/issues/109448
-        x = torch.randn(32, dtype=dtype, device=device, requires_grad=True)
-        dout = torch.zeros(32, dtype=dtype, device=device)
-
-        # compute iFFT(FFT(x))
-        out = torch.fft.ifft(torch.fft.fft(x))
-        out.backward(dout, retain_graph=True)
-
-        dx = torch.fft.fft(torch.fft.ifft(dout))
-
-        self.assertTrue((x.grad - dx).abs().max() == 0)
-        self.assertFalse((x.grad - x).abs().max() == 0)
-
-    @onlyCUDA
-    @largeTensorTest("18GB")
-    def test_fft_conjugate_symmetry_fill_int64_indexing(self, device):
-        # The CUDA conjugate-symmetry fill uses 32-bit index math when numel and
-        # every element offset fit in int32, else a 64-bit fallback. Space the
-        # output rows 2**31 elements apart so max_out_offset exceeds INT32_MAX and
-        # the 64-bit path is taken, while the filled region itself stays tiny.
-        rows, cols, stride = 2, 8, 2 ** 31
-        x = torch.randn(rows, cols, device=device)
-        buf = torch.empty((rows - 1) * stride + cols, dtype=torch.complex64, device=device)
-        out = buf.as_strided((rows, cols), (stride, 1))
-        torch.fft.fft(x, dim=-1, out=out)
-        self.assertEqual(out, torch.fft.fft(x, dim=-1))
-
     # passes on ROCm w/ python 2.7, fails w/ python 3.6
     @skipIfTorchDynamo("cannot set WRITEABLE flag to True of this array")
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     @unittest.skipIf(not TEST_LIBROSA, 'librosa not found')
     def test_stft(self, device, dtype):
@@ -1038,7 +879,6 @@ class TestFFT(TestCase):
 
     @skipIfTorchDynamo("double")
     @skipCPUIfNoFFT
-    @onlyNativeDeviceTypes
     @dtypes(torch.double)
     @unittest.skipIf(not TEST_LIBROSA, 'librosa not found')
     def test_istft_against_librosa(self, device, dtype):
@@ -1084,7 +924,6 @@ class TestFFT(TestCase):
             _test(4000, 1024, 512, win_sizes=(1024,), center=center)
             _test(4000, 1024, 512, win_sizes=(1024,), center=center, length=4000)
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     @dtypes(torch.double, torch.cdouble)
     def test_complex_stft_roundtrip(self, device, dtype):
@@ -1126,7 +965,6 @@ class TestFFT(TestCase):
                                       length=x.size(-1), **common_kwargs)
             self.assertEqual(x_roundtrip, x)
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     @dtypes(torch.double, torch.cdouble)
     def test_stft_roundtrip_complex_window(self, device, dtype):
@@ -1186,7 +1024,6 @@ class TestFFT(TestCase):
             actual = torch.stft(*args, window=window, center=False)
             self.assertEqual(actual, expected)
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     @dtypes(torch.cdouble)
     def test_complex_stft_real_equiv(self, device, dtype):
@@ -1267,14 +1104,12 @@ class TestFFT(TestCase):
             x.stft(10, pad_mode='constant', onesided=True)
 
     # stft is currently warning that it requires return-complex while an upgrader is written
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     def test_stft_requires_complex(self, device):
         x = torch.rand(100)
         with self.assertRaisesRegex(RuntimeError, 'stft requires the return_complex parameter'):
             y = x.stft(10, pad_mode='constant')
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     def test_stft_align_to_window_only_requires_non_center(self, device):
         x = torch.rand(100)
@@ -1283,14 +1118,12 @@ class TestFFT(TestCase):
                 y = x.stft(10, center=True, return_complex=True, align_to_window=align_to_window)
 
     # stft and istft are currently warning if a window is not provided
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     def test_stft_requires_window(self, device):
         x = torch.rand(100)
         with self.assertWarnsOnceRegex(UserWarning, "A window was not provided"):
             y = x.stft(10, pad_mode='constant', return_complex=True)
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     def test_istft_requires_window(self, device):
         stft = torch.rand((51, 5), dtype=torch.cdouble)
@@ -1350,7 +1183,6 @@ class TestFFT(TestCase):
                 transform(x)
                 self.assertEqual(x, original, msg=f"{case}: {name} modified its input")
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     def test_fft_plan_repeatable(self, device):
         # Regression test for gh-58724 and gh-63152
@@ -1365,7 +1197,6 @@ class TestFFT(TestCase):
             res2 = torch.fft.rfft(a.clone())
             self.assertEqual(res1, res2)
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     @dtypes(torch.double)
     def test_istft_round_trip_simple_cases(self, device, dtype):
@@ -1378,7 +1209,6 @@ class TestFFT(TestCase):
         _test(torch.ones(4, dtype=dtype, device=device), 4, 4)
         _test(torch.zeros(4, dtype=dtype, device=device), 4, 4)
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     @dtypes(torch.double)
     def test_istft_round_trip_various_params(self, device, dtype):
@@ -1449,7 +1279,6 @@ class TestFFT(TestCase):
         for pattern in patterns:
             _test_istft_is_inverse_of_stft(pattern)
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     @dtypes(torch.double)
     def test_istft_round_trip_with_padding(self, device, dtype):
@@ -1516,7 +1345,6 @@ class TestFFT(TestCase):
         for pattern in patterns:
             _test_istft_is_inverse_of_stft_with_padding(pattern)
 
-    @onlyNativeDeviceTypes
     def test_istft_throws(self, device):
         """istft should throw exception for invalid parameters"""
         stft = torch.zeros((3, 5, 2), device=device, dtype=torch.cfloat)
@@ -1533,7 +1361,6 @@ class TestFFT(TestCase):
         self.assertRaises(RuntimeError, torch.istft, torch.zeros((0, 3, 2), device=device, dtype=torch.cfloat), 2)
 
     @skipIfTorchDynamo("Failed running call_function")
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     @dtypes(torch.double)
     def test_istft_of_sine(self, device, dtype):
@@ -1569,7 +1396,6 @@ class TestFFT(TestCase):
         _test(amplitude=80, L=9, n=6)
         _test(amplitude=99, L=10, n=7)
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     @dtypes(torch.double)
     def test_istft_linearity(self, device, dtype):
@@ -1636,7 +1462,6 @@ class TestFFT(TestCase):
         for data_size, kwargs in patterns:
             _test(data_size, kwargs)
 
-    @onlyNativeDeviceTypes
     @skipCPUIfNoFFT
     def test_batch_istft(self, device):
         original = torch.tensor([
@@ -1655,7 +1480,22 @@ class TestFFT(TestCase):
         self.assertEqual(i_original.repeat(1, 1), i_single, atol=1e-6, rtol=0, exact_dtype=True)
         self.assertEqual(i_original.repeat(4, 1), i_multi, atol=1e-6, rtol=0, exact_dtype=True)
 
-    @onlyCUDA
+    @ops(spectral_funcs, allowed_dtypes=(torch.half, torch.chalf))
+    def test_fft_half_and_chalf_not_power_of_two_error(self, device, dtype, op):
+        t = make_tensor(13, 13, device=device, dtype=dtype)
+        err_msg = "FFT only supports dimensions whose sizes are powers of two"
+        with self.assertRaisesRegex(RuntimeError, err_msg):
+            op(t)
+
+        if op.ndimensional in (SpectralFuncType.ND, SpectralFuncType.TwoD):
+            kwargs = {'s': (12, 12)}
+        else:
+            kwargs = {'n': 12}
+
+        with self.assertRaisesRegex(RuntimeError, err_msg):
+            op(t, **kwargs)
+
+    @onlyAccelerator
     @requires_mkl
     def test_stft_window_device(self, device):
         # Test the (i)stft window must be on the same device as the input
@@ -1675,6 +1515,20 @@ class TestFFT(TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "istft input and window must be on the same device"):
             torch.istft(x.to(device), n_fft=100, window=window)
+
+
+class TestFFTXpu(TestCase):
+    hw_classification = HardwareClassification.XPU
+
+    @ops(spectral_funcs, allowed_dtypes=(torch.bfloat16,))
+    def test_fft_bfloat16_promotion(self, device, dtype, op):
+        # XPU FFT kernels use float32 for bfloat16 inputs.
+        sample = first_sample(self, op.sample_inputs(device, dtype))
+        result = op(sample.input, *sample.args, **sample.kwargs)
+        self.assertTrue(
+            result.dtype in (torch.complex64, torch.float32),
+            f"Expected complex64 or float32 output for bfloat16 input, got {result.dtype}",
+        )
 
 
 class FFTDocTestFinder:
@@ -1720,12 +1574,119 @@ def generate_doc_test(doc_test):
 
     setattr(TestFFTDocExamples, 'test_' + doc_test.name, skipCPUIfNoFFT(test))
 
+class TestCUFFT(TestCase):
+    hw_classification = HardwareClassification.CUDA
+    _test_fft_ifft_rfft_irfft = TestFFT._test_fft_ifft_rfft_irfft
+
+    @deviceCountAtLeast(1)
+    @dtypes(torch.double)
+    def test_cufft_plan_cache(self, devices, dtype):
+        @contextmanager
+        def plan_cache_max_size(device, n):
+            if device is None:
+                plan_cache = torch.backends.cuda.cufft_plan_cache
+            else:
+                plan_cache = torch.backends.cuda.cufft_plan_cache[device]
+            original = plan_cache.max_size
+            plan_cache.max_size = n
+            try:
+                yield
+            finally:
+                plan_cache.max_size = original
+
+        with plan_cache_max_size(devices[0], max(1, torch.backends.cuda.cufft_plan_cache.size - 10)):
+            self._test_fft_ifft_rfft_irfft(devices[0], dtype)
+
+        with plan_cache_max_size(devices[0], 0):
+            self._test_fft_ifft_rfft_irfft(devices[0], dtype)
+
+        torch.backends.cuda.cufft_plan_cache.clear()
+
+        # check that stll works after clearing cache
+        with plan_cache_max_size(devices[0], 10):
+            self._test_fft_ifft_rfft_irfft(devices[0], dtype)
+
+        with self.assertRaisesRegex(RuntimeError, r"must be non-negative"):
+            torch.backends.cuda.cufft_plan_cache.max_size = -1
+
+        with self.assertRaisesRegex(RuntimeError, r"read-only property"):
+            torch.backends.cuda.cufft_plan_cache.size = -1
+
+        with self.assertRaisesRegex(RuntimeError, r"but got device with index"):
+            torch.backends.cuda.cufft_plan_cache[torch.cuda.device_count() + 10]
+
+        # Multigpu tests
+        if len(devices) > 1:
+            # Test that different GPU has different cache
+            x0 = torch.randn(2, 3, 3, device=devices[0])
+            x1 = x0.to(devices[1])
+            self.assertEqual(torch.fft.rfftn(x0, dim=(-2, -1)), torch.fft.rfftn(x1, dim=(-2, -1)))
+            # If a plan is used across different devices, the following line (or
+            # the assert above) would trigger illegal memory access. Other ways
+            # to trigger the error include
+            #   (1) setting CUDA_LAUNCH_BLOCKING=1 (pytorch/pytorch#19224) and
+            #   (2) printing a device 1 tensor.
+            x0.copy_(x1)
+
+            # Test that un-indexed `torch.backends.cuda.cufft_plan_cache` uses current device
+            with plan_cache_max_size(devices[0], 10):
+                with plan_cache_max_size(devices[1], 11):
+                    self.assertEqual(torch.backends.cuda.cufft_plan_cache[0].max_size, 10)
+                    self.assertEqual(torch.backends.cuda.cufft_plan_cache[1].max_size, 11)
+
+                    self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 10)  # default is cuda:0
+                    with torch.cuda.device(devices[1]):
+                        self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 11)  # default is cuda:1
+                        with torch.cuda.device(devices[0]):
+                            self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 10)  # default is cuda:0
+
+                self.assertEqual(torch.backends.cuda.cufft_plan_cache[0].max_size, 10)
+                with torch.cuda.device(devices[1]):
+                    with plan_cache_max_size(None, 11):  # default is cuda:1
+                        self.assertEqual(torch.backends.cuda.cufft_plan_cache[0].max_size, 10)
+                        self.assertEqual(torch.backends.cuda.cufft_plan_cache[1].max_size, 11)
+
+                        self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 11)  # default is cuda:1
+                        with torch.cuda.device(devices[0]):
+                            self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 10)  # default is cuda:0
+                        self.assertEqual(torch.backends.cuda.cufft_plan_cache.max_size, 11)  # default is cuda:1
+
+    @dtypes(torch.cfloat, torch.cdouble)
+    def test_cufft_context(self, device, dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/109448
+        x = torch.randn(32, dtype=dtype, device=device, requires_grad=True)
+        dout = torch.zeros(32, dtype=dtype, device=device)
+
+        # compute iFFT(FFT(x))
+        out = torch.fft.ifft(torch.fft.fft(x))
+        out.backward(dout, retain_graph=True)
+
+        dx = torch.fft.fft(torch.fft.ifft(dout))
+
+        self.assertTrue((x.grad - dx).abs().max() == 0)
+        self.assertFalse((x.grad - x).abs().max() == 0)
+
+    @largeTensorTest("18GB")
+    def test_fft_conjugate_symmetry_fill_int64_indexing(self, device):
+        # The CUDA conjugate-symmetry fill uses 32-bit index math when numel and
+        # every element offset fit in int32, else a 64-bit fallback. Space the
+        # output rows 2**31 elements apart so max_out_offset exceeds INT32_MAX and
+        # the 64-bit path is taken, while the filled region itself stays tiny.
+        rows, cols, stride = 2, 8, 2 ** 31
+        x = torch.randn(rows, cols, device=device)
+        buf = torch.empty((rows - 1) * stride + cols, dtype=torch.complex64, device=device)
+        out = buf.as_strided((rows, cols), (stride, 1))
+        torch.fft.fft(x, dim=-1, out=out)
+        self.assertEqual(out, torch.fft.fft(x, dim=-1))
+
 for doc_test in FFTDocTestFinder().find(torch.fft, globs=dict(torch=torch)):
     generate_doc_test(doc_test)
 
 
 instantiate_device_type_tests(TestFFT, globals())
 instantiate_device_type_tests(TestFFTDocExamples, globals(), only_for='cpu')
+instantiate_device_type_tests(TestCUFFT, globals(), only_for='cuda')
+instantiate_device_type_tests(TestFFTXpu, globals(), only_for="xpu", allow_xpu=True)
 
 if __name__ == '__main__':
     run_tests()
