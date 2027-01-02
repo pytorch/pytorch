@@ -1,5 +1,4 @@
 # Owner(s): ["module: dynamo"]
-import collections
 import collections.abc
 
 import torch
