@@ -2231,6 +2231,12 @@ def is_warn_always_enabled() -> builtins.bool:
 # equivalents. Their C++ equivalents are mentioned where applicable.
 
 
+_DEFAULT_CHECK_MESSAGE = (
+    "Expected cond to be True, but got False. (Could this error message be "
+    "improved? If so, please report an enhancement request to PyTorch.)"
+)
+
+
 def _check_with(
     error_type: type[BaseException],
     cond: builtins.bool | SymBool,
@@ -2257,11 +2263,7 @@ def _check_with(
         )
 
     if message is None:
-        message_evaluated = (
-            "Expected cond to be True, but got False. (Could this error "
-            "message be improved? If so, please report an enhancement request "
-            "to PyTorch.)"
-        )
+        message_evaluated = _DEFAULT_CHECK_MESSAGE
 
     else:
         # message may be a callable (deferred construction) or a plain

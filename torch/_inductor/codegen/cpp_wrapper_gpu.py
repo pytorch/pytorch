@@ -49,7 +49,7 @@ from ..utils import (
 from ..virtualized import V
 from .aoti_hipify_utils import maybe_hipify_code_wrapper
 from .common import get_device_op_overrides, TritonScratchWorkspace
-from .cpp_utils import cexpr, device_to_aten
+from .cpp_utils import cexpr, cpp_string_literal, device_to_aten
 from .cpp_wrapper_cpu import CppWrapperCpu
 from .multi_kernel import MultiKernelCall
 from .triton_utils import should_unwrap_unspec_arg
@@ -64,23 +64,6 @@ from .wrapper import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-
-_cpp_string_literal_escapes = {
-    "\\": "\\\\",
-    '"': '\\"',
-    "\n": "\\n",
-    "\t": "\\t",
-    "\r": "\\r",
-}
-_cpp_string_literal_pattern = re.compile(r'["\\\n\t\r]')
-
-
-def cpp_string_literal(s: str) -> str:
-    escaped = _cpp_string_literal_pattern.sub(
-        lambda match: _cpp_string_literal_escapes[match.group(0)], s
-    )
-    return f'"{escaped}"'
 
 
 def _launch_pdl_cpp_literal(triton_meta: TritonMeta | None) -> str:

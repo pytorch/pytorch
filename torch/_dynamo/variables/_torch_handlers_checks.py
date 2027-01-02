@@ -6,7 +6,8 @@ from typing import Any, TYPE_CHECKING
 
 import torch
 
-from .. import graph_break_hints, variables
+from .. import config, graph_break_hints, variables
+from ..bytecode_transformation import is_generator
 from ..exc import raise_observed_exception, raise_type_error, unimplemented
 from ..utils import proxy_args_kwargs
 from . import ConstantVariable
@@ -137,7 +138,7 @@ def check_impl(
         msg = (
             str(message_eager() if callable(message_eager) else message_eager)
             if message_eager is not None
-            else ("Expected cond to be True, but got False.")
+            else torch._DEFAULT_CHECK_MESSAGE
         )
         raise_observed_exception(error_type, tx, args=[msg])
 
@@ -241,8 +242,58 @@ def handle_check_tensor_all(
     if cond_vt is None:
         return check_impl(self, tx, None, message_vt, error_type)
 
-    scalar_vt = cond_vt.call_method(tx, "_is_all_true", [], {}).call_method(
-        tx, "item", [], {}
-    )
+    all_true_vt = cond_vt.call_method(tx, "_is_all_true", [], {})
+
+    message = None
+    if message_vt is not None:
+        message_vt = message_vt.realize()
+    if message_vt is None or message_vt.is_constant_none():
+        message = torch._DEFAULT_CHECK_MESSAGE
+    elif isinstance(message_vt, ConstantVariable):
+        if isinstance(message_vt.value, str):
+            message = message_vt.value
+
+    # _assert_async raises while the graph runs, so enclosing except blocks
+    # and __exit__ methods in the traced code would not see the error.
+    has_handler = False
+    frame_tx: InstructionTranslatorBase | None = tx
+    while frame_tx is not None:
+        # A generator's parent is its creator, not its consumer.
+        if frame_tx.current_instruction.exn_tab_entry is not None or is_generator(
+            frame_tx.f_code
+        ):
+            has_handler = True
+            break
+        frame_tx = frame_tx.parent
+
+    # _assert_async only raises RuntimeError. It replaces an empty message
+    # with its own text, and generated C++ truncates messages at a NUL.
+    # Mutations and grad mode changes are applied after the graph, so a
+    # failure would lose them. The CPU assert would also stop CUDA graphs from
+    # capturing the graph whole.
+    global_state = tx.output.tracing_context.global_context.global_state
+    _, entry_grad_enabled = global_state["grad_enabled"]
+    if (
+        not has_handler
+        and not tx.output.side_effects.has_externally_visible_mutations()
+        and not tx.output.root_tracer.has_input_mutation().has_mutation
+        and torch.is_grad_enabled() == entry_grad_enabled
+        and not tx.one_graph
+        and not config.capture_scalar_outputs
+        and not tx.output.cudagraphs_requested()
+        and error_type is RuntimeError
+        and message
+        and "\x00" not in message
+    ):
+        all_true_cpu_vt = all_true_vt.call_method(tx, "cpu", [], {})
+        tx.output.create_proxy(
+            "call_function",
+            torch._assert_async,
+            (all_true_cpu_vt.as_proxy(), message),
+            {},
+        )
+        return ConstantVariable.create(None)
+
+    scalar_vt = all_true_vt.call_method(tx, "item", [], {})
 
     return check_impl(self, tx, scalar_vt, message_vt, error_type)

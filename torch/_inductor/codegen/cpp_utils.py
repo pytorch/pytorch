@@ -3,6 +3,7 @@ import contextlib
 import dataclasses
 import functools
 import math
+import re
 import sys
 from collections import namedtuple
 from collections.abc import Callable, Sequence
@@ -89,6 +90,25 @@ LAYOUT_TO_ATEN = {
 
 # matches c10/core/DeviceType.h
 DEVICE_TO_INT = {"cpu": 0, "cuda": 1}
+
+
+_cpp_string_literal_escapes = {
+    "\\": "\\\\",
+    '"': '\\"',
+    # Kernel source is embedded in a Python r'''...''' string.
+    "'": "\\'",
+    "\n": "\\n",
+    "\t": "\\t",
+    "\r": "\\r",
+}
+_cpp_string_literal_pattern = re.compile(r"""["'\\\n\t\r]""")
+
+
+def cpp_string_literal(s: str) -> str:
+    escaped = _cpp_string_literal_pattern.sub(
+        lambda match: _cpp_string_literal_escapes[match.group(0)], s
+    )
+    return f'"{escaped}"'
 
 
 def device_to_aten(device_type: str) -> str:

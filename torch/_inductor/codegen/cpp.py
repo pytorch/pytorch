@@ -74,6 +74,7 @@ from .cpp_utils import (
     cexpr,
     cexpr_index,
     codegen_rand,
+    cpp_string_literal,
     CppCSEVariable,
     DTYPE_TO_CPP,
     get_promote_dtype,
@@ -2379,7 +2380,7 @@ class CppKernel(Kernel):
 
     def device_assert_async(self, cond, msg):
         self.compute.writeline(
-            f'({cond} ? 0 : (throw std::runtime_error("{msg}"), 0));'
+            f"({cond} ? 0 : (throw std::runtime_error({cpp_string_literal(msg)}), 0));"
         )
 
     def _gen_reduction_prefix(
