@@ -1591,16 +1591,19 @@ static PyObject* push_on_torch_dispatch_stack(
     if (maybe_mode_key_obj) {
       mode_key = py::cast<c10::impl::TorchDispatchModeKey>(maybe_mode_key_obj);
       check_no_cpp_fake_mode(mode_key.value());
+      // PyObject_TorchDispatchMode steals a reference to arg, and drops it if
+      // set_mode throws.
+      Py_INCREF(arg);
       c10::impl::TorchDispatchModeTLS::set_mode(
           std::make_shared<c10::impl::PyObject_TorchDispatchMode>(
               arg, getPyInterpreter()),
           mode_key.value());
     } else {
+      Py_INCREF(arg);
       c10::impl::TorchDispatchModeTLS::push_non_infra_mode_onto_stack(
           std::make_shared<c10::impl::PyObject_TorchDispatchMode>(
               arg, getPyInterpreter()));
     }
-    Py_INCREF(arg);
   }
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
