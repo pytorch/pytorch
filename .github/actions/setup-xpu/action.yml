@@ -43,10 +43,26 @@ runs:
         ngpu=$(timeout 30 xpu-smi discovery | grep -c -E 'Device Name' || true)
         msg="Please file an issue on pytorch/pytorch reporting the faulty runner. Include a link to the runner logs so the runner can be identified"
         if [[ $ngpu -eq 0 ]]; then
-          echo "Error: Failed to detect any GPUs on the runner"
-          echo "$msg"
-          exit 1
+          ntiles=$(timeout 10s clinfo -l 2>/dev/null | awk '/Platform/ {show=($0 ~ "Graphics")} show && /Device #/ {count++} END {print count+0}' || true)
+          if [[ $ntiles -eq 0 ]]; then
+            echo "Error: Failed to detect any GPUs or GPU tiles on the runner"
+            echo "$msg"
+            exit 1
+          fi
         fi
+
+    - name: Runner health check xpu-smi health, frequency and topology
+      if: always()
+      shell: bash
+      run: |
+        # Warn below the Max 1550's top frequency, so slow runners stand out
+        min_frequency=1600
+        args=(--min-frequency "${min_frequency}")
+        # Distributed tests need Xe Link between cards, see oneCCL's PCIe warning
+        if [[ "${TEST_CONFIG:-}" == distributed ]]; then
+          args+=(--require-xe-link)
+        fi
+        python3 .github/scripts/xpu_runner_health.py "${args[@]}"
 
     - name: Runner diskspace health check
       uses: pytorch/pytorch/.github/actions/diskspace-cleanup@main
@@ -92,6 +108,22 @@ runs:
         # Add render group for container creation.
         render_gid=`cat /etc/group | grep render | cut -d: -f3`
         echo "GPU_FLAG=--device=/dev/mem --device=/dev/dri --group-add video --group-add $render_gid -e ZE_AFFINITY_MASK" >> "${GITHUB_ENV}"
+
+    - name: XPU set NETWORK_FLAG
+      shell: bash
+      run: |
+        # oneCCL reads the Xe Link fabric topology through the host network
+        # namespace; without it every device pair is treated as PCIe.
+        NETWORK_FLAG=""
+        if [[ "${TEST_CONFIG:-}" == distributed ]]; then
+          # Containers on the same host now share 127.0.0.1, so give each its
+          # own sccache server, or test.sh's sccache --stop-server kills the
+          # other container's server and its compiles go to a server that
+          # cannot see this container's files
+          sccache_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+          NETWORK_FLAG="--network host -e SCCACHE_SERVER_PORT=${sccache_port}"
+        fi
+        echo "NETWORK_FLAG=${NETWORK_FLAG}" >> "${GITHUB_ENV}"
 
     - name: Login to ECR
       uses: pytorch/pytorch/.github/actions/ecr-login@main
