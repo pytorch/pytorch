@@ -1129,7 +1129,9 @@ static PyObject * THPVariable_bool_scalar(PyObject* self, PyObject* args) {
   return THPVariable_is_nonzero(self, args);
 }
 
-// Matches TensorArg::try_unpack and torch::detail::try_unpack_exact_scalar.
+// Matches the exact type set of TensorArg::try_unpack and
+// torch::detail::try_unpack_exact_scalar (int64-overflowing ints still enter
+// THPVariable_eq and fall back to PythonArgParser).
 static inline bool is_exact_tensor_or_scalar_fast_call(
     PyObject* self,
     PyObject* const* args,

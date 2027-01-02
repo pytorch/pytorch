@@ -41,7 +41,7 @@ from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     IS_FILESYSTEM_UTF8_ENCODING,
     skipIfCppFakeTensor,
     IS_SANDCASTLE, IS_FBCODE, IS_REMOTE_GPU, skipIfRocmArch, skipIfTorchInductor, load_tests, slowTest, slowTestIf,
-    skipIfCrossRef, TEST_WITH_CROSSREF, TEST_NUMPY, skipIfTorchDynamo, set_default_dtype,
+    skipIfCrossRef, TEST_WITH_CROSSREF, skipIfTorchDynamo, set_default_dtype,
     skipCUDAMemoryLeakCheckIf, BytesIOContext,
     skipIfRocm, skipIfNoSciPy, TemporaryFileName, TemporaryDirectoryName,
     wrapDeterministicFlagAPITest, DeterministicGuard, CudaSyncGuard,
@@ -9858,6 +9858,7 @@ class TestTorch(TestCase):
         # Interned, non-interned, str-subclass, and NumPy alias kwargs.
         self.assertEqual(torch.add(a, b, alpha=2), a + 2 * b)
         non_interned_out = "".join(["o", "u", "t"])
+        self.assertIsNot(sys.intern(non_interned_out), non_interned_out)
         self.assertIs(torch.add(a, b, **{non_interned_out: out}), out)
         self.assertEqual(out, a + b)
 
@@ -9934,6 +9935,36 @@ class TestTorch(TestCase):
         t += b
         self.assertEqual(t, a + b)
 
+    def _assert_fast_parse_on_off_and_hits(self, run_cases, hit_cases):
+        prev = torch._C._is_fast_parse_enabled()
+        check_hits = not TEST_WITH_TORCHDYNAMO and not torch._C._is_torch_function_mode_enabled()
+
+        def run(enabled):
+            torch._C._set_fast_parse_enabled(enabled)
+            if check_hits:
+                torch._C._set_fast_parse_hit_counting(True)
+            res = run_cases()
+            return res, torch._C._get_fast_parse_hits() if check_hits else 0
+
+        try:
+            res_on, hits_on = run(True)
+            res_off, hits_off = run(False)
+            self.assertFalse(torch._C._is_fast_parse_enabled())
+            if check_hits:
+                self.assertGreater(hits_on, 0)
+                self.assertEqual(hits_off, 0)
+                torch._C._set_fast_parse_enabled(True)
+                for label, fn, expected in hit_cases:
+                    with self.subTest(case=label):
+                        torch._C._set_fast_parse_hit_counting(True)
+                        fn()
+                        self.assertEqual(torch._C._get_fast_parse_hits(), expected)
+        finally:
+            if check_hits:
+                torch._C._set_fast_parse_hit_counting(False)
+            torch._C._set_fast_parse_enabled(prev)
+        self.assertEqual(res_on, res_off)
+
     def test_template_fast_path_edge_cases(self):
         a, b = torch.arange(6, dtype=torch.float32), torch.ones(6, dtype=torch.float32)
         t2, ones10, shape10 = [torch.ones(2, 2) for _ in range(10)], torch.ones(1), (1,) * 10
@@ -9975,21 +10006,36 @@ class TestTorch(TestCase):
             self.assertEqual(torch.add(a, b, alpha=torch.tensor(2)), a + 2 * b)
             return (r_add, r_alpha, r_cat0, r_catk, r_vdtype, r_z64)
 
-        prev = torch._C._is_fast_parse_enabled()
-        try:
-            torch._C._set_fast_parse_enabled(True)
-            res_on = run_cases()
-            torch._C._set_fast_parse_enabled(False)
-            self.assertFalse(torch._C._is_fast_parse_enabled())
-            res_off = run_cases()
-        finally:
-            torch._C._set_fast_parse_enabled(prev)
-        self.assertEqual(res_on, res_off)
         from torch._dynamo.source import ConstantSource
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        out, e_buf = torch.empty(6, dtype=torch.float32), torch.empty(2, 3, dtype=torch.float32)
+        d2, d3, dc, dm = torch.tensor(2), torch.tensor(3), torch.device("cpu"), torch.device("meta")
+        opts = dict(dtype=torch.float64, requires_grad=True, pin_memory=False, memory_format=torch.channels_last)
         se = ShapeEnv()
         s0 = se.create_symintnode(se.create_symbol(2, source=ConstantSource("s0")), hint=2)
-        self.assertEqual(torch.empty(s0, 3, device="meta").view(s0, 3).shape, (2, 3))
+        sym_out = []
+        self._assert_fast_parse_on_off_and_hits(
+            run_cases,
+            [
+                ("add", lambda: torch.add(a, b), 1), ("add_out", lambda: torch.add(a, b, out=out), 1),
+                ("cat_list", lambda: torch.cat([a, b]), 1), ("cat_dim", lambda: torch.cat(t2, dim=1), 1),
+                ("view_list", lambda: a.view([2, 3]), 1), ("view_size", lambda: a.view(torch.Size([2, 3])), 1),
+                ("view_varargs10", lambda: ones10.view(*shape10), 1), ("zeros", lambda: torch.zeros(2, 3), 1),
+                ("empty_cpu", lambda: torch.empty(2, 3, device="cpu"), 1),
+                ("empty_dev", lambda: torch.empty(2, 3, device=dc), 1),
+                ("empty_opts", lambda: torch.empty(2, 3, 2, 2, **opts), 1),
+                ("empty_like", lambda: torch.empty_like(a, device=dm), 1),
+                ("zeros_like", lambda: torch.zeros_like(a, device="cpu"), 1),
+                ("view_dtype", lambda: a.view(torch.int32), 0),
+                ("empty_out", lambda: torch.empty(2, 3, out=e_buf), 0),
+                ("view_0d", lambda: a.view(d2, d3), 0),
+                ("symint", lambda: sym_out.append(torch.empty(s0, 3, device="meta").view(s0, 3)), 0),
+            ],
+        )
+        if not sym_out:
+            sym_out.append(torch.empty(s0, 3, device="meta").view(s0, 3))
+        self.assertEqual(sym_out[0].shape, (2, 3))
 
     def test_scalar_fast_path_edge_cases(self):
         a = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
@@ -10001,12 +10047,15 @@ class TestTorch(TestCase):
 
         def run_cases():
             cond, b = a > 1, a * 2
+            pow_out = torch.empty(3, dtype=torch.float32)
+            self.assertIs(torch.pow(a, 2, out=pow_out), pow_out)
             pairs = [
                 (a + 1, [2.0, 3.0, 4.0]), (a + 1.5, [2.5, 3.5, 4.5]), (a * 2.0, [2.0, 4.0, 6.0]),
                 (a - 1, [0.0, 1.0, 2.0]), (a / 2.0, [0.5, 1.0, 1.5]),
                 (a.div(2, rounding_mode="trunc"), [0.0, 1.0, 1.0]), (a.add(1, alpha=2), [3.0, 4.0, 5.0]),
                 (torch.rsub(a, 5, 2), [3.0, 1.0, -1.0]), (torch.rsub(a, 5, alpha=2), [3.0, 1.0, -1.0]),
                 (torch.add(1, 2), 3), (torch.pow(a, 2), [1.0, 4.0, 9.0]), (torch.pow(2, a), [2.0, 4.0, 8.0]),
+                (pow_out, [1.0, 4.0, 9.0]), (torch.arange(1, 4), [1, 2, 3]), (a == b, [False, False, False]),
                 (torch.remainder(a, 2), [1.0, 0.0, 1.0]), (torch.where(cond, a, b), [2.0, 2.0, 3.0]),
                 (torch.where(cond, a, 0), [0.0, 2.0, 3.0]), (torch.where(cond, 0, a), [1.0, 0.0, 0.0]),
                 (torch.where(cond, 1, 0), [0, 1, 1]), (torch.linspace(0, 1, 5), [0.0, 0.25, 0.5, 0.75, 1.0]),
@@ -10047,53 +10096,32 @@ class TestTorch(TestCase):
             results.extend([t, out])
             return [(r, r.dtype, r.shape) for r in results]
 
-        prev = torch._C._is_fast_parse_enabled()
-        check_hits = not TEST_WITH_TORCHDYNAMO and not torch._C._is_torch_function_mode_enabled()
+        cond, b, out = a > 1, a * 2, torch.empty(3)
         try:
-            if check_hits:
-                torch._C._set_fast_parse_hit_counting(True)
-            torch._C._set_fast_parse_enabled(True)
-            res_on = run_cases()
-            hits_on = torch._C._get_fast_parse_hits()
-            if check_hits:
-                torch._C._set_fast_parse_hit_counting(True)
-            torch._C._set_fast_parse_enabled(False)
-            self.assertFalse(torch._C._is_fast_parse_enabled())
-            res_off = run_cases()
-            hits_off = torch._C._get_fast_parse_hits()
-            if check_hits:
-                self.assertGreater(hits_on, 0)
-                self.assertEqual(hits_off, 0)
-                torch._C._set_fast_parse_enabled(True)
-                cond, b, out = a > 1, a * 2, torch.empty(3)
-
-                def count(fn):
-                    torch._C._set_fast_parse_hit_counting(True)
-                    fn()
-                    return torch._C._get_fast_parse_hits()
-
-                for fn in (
-                    lambda: a + 1, lambda: torch.add(1, 2), lambda: torch.pow(a, 2),
-                    lambda: torch.pow(2, a), lambda: torch.pow(a, 2, out=out),
-                    lambda: torch.where(cond, a, b), lambda: torch.where(cond, a, 0),
-                    lambda: torch.where(cond, 0, a), lambda: torch.where(cond, 1, 0),
-                    lambda: a.eq(1), lambda: torch.arange(1, 4),
-                    lambda: torch.empty(2, 3, device="cpu"), lambda: torch.empty(2, 3, device="meta"),
-                    lambda: torch.empty(2, 3, device=torch.device("cpu")),
-                ):
-                    self.assertEqual(count(fn), 1)
-                # Under USE_NUMPY, __eq__ takes its shortcut (1) then THPVariable_eq's fast path (1).
-                eq_exp = 2 if TEST_NUMPY else 1
-                self.assertEqual((count(lambda: a == 1), count(lambda: a == b)), (eq_exp, eq_exp))
-                for fn in (
-                    lambda: a + MyInt(2), lambda: a + 1j, lambda: torch.add(1, MyInt(2)),
-                    lambda: torch.arange(1, 4, out=out), lambda: torch.empty(2, 3, device="cpu:0"),
-                ):
-                    self.assertEqual(count(fn), 0)
-        finally:
-            torch._C._set_fast_parse_hit_counting(False)
-            torch._C._set_fast_parse_enabled(prev)
-        self.assertEqual(res_on, res_off)
+            torch.from_numpy(np.zeros(1))
+            compiled_numpy = True
+        except RuntimeError:
+            compiled_numpy = False
+        # Under USE_NUMPY, __eq__ takes its shortcut (1) then THPVariable_eq's fast path (1).
+        eq_exp = 2 if compiled_numpy else 1
+        self._assert_fast_parse_on_off_and_hits(
+            run_cases,
+            [
+                ("add_int", lambda: a + 1, 1), ("add_scalars", lambda: torch.add(1, 2), 1),
+                ("pow_ts", lambda: torch.pow(a, 2), 1), ("pow_st", lambda: torch.pow(2, a), 1),
+                ("pow_out", lambda: torch.pow(a, 2, out=out), 1), ("where_ttt", lambda: torch.where(cond, a, b), 1),
+                ("where_tts", lambda: torch.where(cond, a, 0), 1), ("where_tst", lambda: torch.where(cond, 0, a), 1),
+                ("where_tss", lambda: torch.where(cond, 1, 0), 1), ("eq_method", lambda: a.eq(1), 1),
+                ("arange", lambda: torch.arange(1, 4), 1), ("empty_cpu", lambda: torch.empty(2, 3, device="cpu"), 1),
+                ("empty_meta", lambda: torch.empty(2, 3, device="meta"), 1),
+                ("empty_dev", lambda: torch.empty(2, 3, device=torch.device("cpu")), 1),
+                ("eq_scalar", lambda: a == 1, eq_exp), ("eq_tensor", lambda: a == b, eq_exp),
+                ("myint_add", lambda: a + MyInt(2), 0), ("complex_add", lambda: a + 1j, 0),
+                ("myint_scalars", lambda: torch.add(1, MyInt(2)), 0),
+                ("arange_out", lambda: torch.arange(1, 4, out=out), 0),
+                ("empty_cpu0", lambda: torch.empty(2, 3, device="cpu:0"), 0),
+            ],
+        )
 
     def test_pow_ipow_and_floordiv_c_dunders(self):
         # Verify these dunders are inherited directly from C TensorBase (not Python wrappers).

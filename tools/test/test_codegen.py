@@ -1003,6 +1003,7 @@ class TestEmitFastPath(unittest.TestCase):
         self.assertIn("TensorOrNumberArg, torch::fast_parse::TensorOrNumberArg", code)
         self.assertIn("kw_out", code)
         self.assertIn("!_fk1.defined()", code)
+        self.assertIn("        // aten::add.Tensor(", code)
         sv = "view(Tensor(a) self, SymInt[] size) -> Tensor(a)"
         g_view = SG.from_pairs(pair(sv, True), None)
         vcode = gpf.emit_fast_path([g_view], {}, method=True)
@@ -1020,8 +1021,18 @@ class TestEmitFastPath(unittest.TestCase):
         self.assertNotIn("TensorOrNumberArg", acode)
         eq_t = "eq.Tensor(Tensor self, Tensor other) -> Tensor"
         eq_s = "eq.Scalar(Tensor self, Scalar other) -> Tensor"
-        self.assertIn("TensorArg, torch::fast_parse::ScalarArg", emit(eq_t, eq_s))
-        self.assertNotIn("TensorArg, torch::fast_parse::TensorArg", emit(eq_s, eq_t))
+        eq_code, overlap_code = emit(eq_t, eq_s), emit(eq_s, eq_t)
+        self.assertIn("TensorArg, torch::fast_parse::TensorArg", eq_code)
+        self.assertIn("TensorArg, torch::fast_parse::ScalarArg", eq_code)
+        self.assertIn("TensorArg, torch::fast_parse::ScalarArg", overlap_code)
+        self.assertNotIn("TensorArg, torch::fast_parse::TensorArg", overlap_code)
+        # Scanning stops at Tensor[]/Tensor?[] where PythonArgParser raises rather than trying later overloads.
+        tlist_code = emit(
+            "foo.a(Tensor[] tensors, Tensor other) -> Tensor",
+            "foo.b(Tensor[] tensors, Scalar other) -> Tensor",
+        )
+        self.assertIn("TensorListArg, torch::fast_parse::TensorArg", tlist_code)
+        self.assertNotIn("TensorListArg, torch::fast_parse::ScalarArg", tlist_code)
         pow_code = emit(
             "pow.Tensor_Tensor(Tensor self, Tensor exponent) -> Tensor",
             "pow.Scalar(Scalar self, Tensor exponent) -> Tensor",
@@ -1034,40 +1045,54 @@ class TestEmitFastPath(unittest.TestCase):
         from pathlib import Path
 
         from torchgen.gen import parse_native_yaml
-        from torchgen.model import BaseTy, BaseType, Variant
+        from torchgen.model import BaseTy, BaseType, ListType, OptionalType
 
         gpf, root = gen_python_functions, Path(__file__).resolve().parents[2]
         hdr = (root / "torch/csrc/utils/python_arg_parser_fast.h").read_text()
         kws = set(re.findall(r"^TORCH_FAST_PARSE_KW\((\w+)\)", hdr, re.MULTILINE))
         self.assertEqual(gpf._FAST_KW_NAMES, kws)
         nat = f"{root}/aten/src/ATen/native"
+        dep = f"{root}/tools/autograd/deprecated.yaml"
         fns = parse_native_yaml(f"{nat}/native_functions.yaml", f"{nat}/tags.yaml")
+        py_fns = [f for f in fns.native_functions if gpf.should_generate_py_binding(f)]
         t_dt = BaseType(BaseTy.ScalarType)
         t_ten, t_sca = BaseType(BaseTy.Tensor), BaseType(BaseTy.Scalar)
+        t_opt_ten = OptionalType(t_ten)
         int_tys = (BaseType(BaseTy.SymInt), BaseType(BaseTy.int))
         dt_disj = (t_ten, t_sca, *int_tys)
-        emitted, multi = 0, 0
+        emitted, multi, deprecated_seen = 0, 0, 0
         fn_branches: dict[str, int] = {}
-        for m, v in ((False, Variant.function), (True, Variant.method)):
-            by_name: dict[str, list[SigPair]] = defaultdict(list)
-            for f in fns.native_functions:
-                if gpf.should_generate_py_binding(f) and v in f.variants:
-                    ps = signature(f, method=m)
-                    by_name[ps.name].append(SigPair(ps, f))
-            for name, pairs in by_name.items():
+        sigs = {m: gpf.load_signatures(py_fns, dep, method=m) for m in (False, True)}
+        for m, pred in (
+            *((False, p) for p in gpf._PY_FUNCTION_PREDICATES),
+            (True, gpf.is_py_variable_method),
+        ):
+            grouped = gpf.group_filter_overloads(sigs[m], pred)
+            for op_name, pairs in grouped.items():
+                if gpf.is_noarg(pairs):
+                    continue
+                _, structseq_typenames = gpf.emit_structseq_call(pairs)
                 groups = gpf.group_overloads(pairs)
-                code = gpf.emit_fast_path(groups, {}, method=m)
+                deprecated_seen += sum(1 for g in groups if g.signature.deprecated)
+                code = gpf.emit_fast_path(groups, structseq_typenames, method=m)
                 if not code:
                     continue
                 emitted += 1
+                name = str(op_name)
                 active = [g for g in groups if not g.signature.deprecated]
                 allow_num = name in gpf._ALLOW_NUMBERS_AS_TENSORS
                 branch_count = 0
                 for idx, g in enumerate(active):
                     br = gpf._try_emit_fast_path_branch(
-                        g, method=m, symint=True, allow_numbers=(idx == 0 and allow_num)
+                        g,
+                        method=m,
+                        symint=True,
+                        allow_numbers=(idx == 0 and allow_num),
                     )
-                    if not br or br not in code:
+                    indented = "\n".join(
+                        f"  {ln}" if ln else ln for ln in br.splitlines()
+                    )
+                    if not br or indented not in code:
                         continue
                     branch_count += 1
                     if idx == 0:
@@ -1086,26 +1111,37 @@ class TestEmitFastPath(unittest.TestCase):
                                 for a in ea
                                 if a.default is None and a.default_init is None
                             )
-                            ok = (
-                                not gpf._has_varargs_intlist(ea) and len(ea) < t_min
-                            ) or any(
-                                (ea[i].type == t_dt and ta[i].type in dt_disj)
-                                or (
+                            ok = not gpf._has_varargs_intlist(ea) and len(ea) < t_min
+                            for i in range(min(e_min, t_min)):
+                                if ok:
+                                    break
+                                et = ea[i].type
+                                et_u = et.elem if isinstance(et, OptionalType) else et
+                                if isinstance(et_u, ListType) and et_u.elem in (
+                                    t_ten,
+                                    t_opt_ten,
+                                ):
+                                    break
+                                ok = (et == t_dt and ta[i].type in dt_disj) or (
                                     not allow_num
-                                    and ea[i].type == t_ten
+                                    and et == t_ten
                                     and ta[i].type == t_sca
                                 )
-                                for i in range(min(e_min, t_min))
-                            )
                         self.assertTrue(
                             ok,
                             f"{name}({m=}): {g.signature.signature_str()} vs {e.signature.signature_str()}",
                         )
+                self.assertEqual(
+                    branch_count,
+                    code.count("record_fast_parse_hit()"),
+                    f"{name}({m=})",
+                )
                 if branch_count >= 2:
                     multi += 1
-                if not m:
+                if pred is gpf.is_py_torch_function:
                     fn_branches[name] = branch_count
-        self.assertGreater(emitted, 1300)
+        self.assertGreater(deprecated_seen, 0)
+        self.assertGreaterEqual(emitted, 1140)  # observed: 1151
         self.assertGreaterEqual(multi, 130)
         self.assertEqual(fn_branches.get("pow"), 3)
         self.assertEqual(fn_branches.get("where"), 5)

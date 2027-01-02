@@ -504,15 +504,23 @@ TORCH_PYTHON_API std::pair<py::tuple, py::object> materialize_fastcall_args(
     PyObject* kwnames,
     PyObject* self = nullptr);
 
-inline bool try_unpack_exact_scalar(PyObject* obj, at::Scalar& out) {
+inline bool try_unpack_exact_int64(PyObject* obj, int64_t& out) {
   if (PyLong_CheckExact(obj)) {
     int overflow = 0;
     long long val = PyLong_AsLongLongAndOverflow(obj, &overflow);
     if (C10_LIKELY(overflow == 0)) {
-      out = at::Scalar(static_cast<int64_t>(val));
+      out = static_cast<int64_t>(val);
       return true;
     }
-    return false;
+  }
+  return false;
+}
+
+inline bool try_unpack_exact_scalar(PyObject* obj, at::Scalar& out) {
+  int64_t val = 0;
+  if (try_unpack_exact_int64(obj, val)) {
+    out = at::Scalar(val);
+    return true;
   }
   if (PyFloat_CheckExact(obj)) {
     out = at::Scalar(PyFloat_AS_DOUBLE(obj));
