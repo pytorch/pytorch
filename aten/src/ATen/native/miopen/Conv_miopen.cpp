@@ -41,14 +41,14 @@ at::Tensor miopen_convolution(
 at::Tensor miopen_convolution_backward_input(
     IntArrayRef input_size, const at::Tensor& grad_output, const at::Tensor& weight,
     IntArrayRef padding, IntArrayRef stride, IntArrayRef dilation, int64_t groups,
-    bool benchmark, bool deterministic) {
+    bool benchmark, bool deterministic, at::MemoryFormat memory_format) {
   TORCH_CHECK(false, "miopen_convolution_backward_input: ATen not compiled with MIOpen support");
 }
 
 at::Tensor miopen_convolution_backward_weight(
     IntArrayRef weight_size, const at::Tensor& grad_output, const at::Tensor& input,
     IntArrayRef padding, IntArrayRef stride, IntArrayRef dilation, int64_t groups,
-    bool benchmark, bool deterministic) {
+    bool benchmark, bool deterministic, at::MemoryFormat memory_format) {
   TORCH_CHECK(false, "miopen_convolution_backward_weight: ATen not compiled with MIOpen support");
 }
 
@@ -60,7 +60,7 @@ at::Tensor miopen_convolution_backward_bias(
 std::tuple<at::Tensor,at::Tensor,at::Tensor> miopen_convolution_backward(
     const at::Tensor& input, const at::Tensor& grad_output, const at::Tensor& weight,
     IntArrayRef padding, IntArrayRef stride, IntArrayRef dilation, int64_t groups,
-    bool benchmark, bool deterministic, std::array<bool,3> output_mask) {
+    bool benchmark, bool deterministic, std::array<bool,3> output_mask, at::MemoryFormat memory_format) {
   TORCH_CHECK(false, "miopen_convolution_backward: ATen not compiled with MIOpen support");
 }
 
@@ -74,21 +74,21 @@ at::Tensor miopen_convolution_transpose(
 at::Tensor miopen_convolution_transpose_backward_input(
     const at::Tensor& grad_output, const at::Tensor& weight,
     IntArrayRef padding, IntArrayRef stride, IntArrayRef dilation,
-    int64_t groups, bool benchmark, bool deterministic) {
+    int64_t groups, bool benchmark, bool deterministic, at::MemoryFormat memory_format) {
   TORCH_CHECK(false, "miopen_convolution_transpose_backward: ATen not compiled with MIOpen support");
 }
 
 at::Tensor miopen_convolution_transpose_backward_weight(
     IntArrayRef weight_size, const at::Tensor& grad_output, const at::Tensor& input,
     IntArrayRef padding, IntArrayRef stride, IntArrayRef dilation, int64_t groups,
-    bool benchmark, bool deterministic) {
+    bool benchmark, bool deterministic, at::MemoryFormat memory_format) {
   TORCH_CHECK(false, "miopen_convolution_transpose_backward_weight: ATen not compiled with MIOpen support");
 }
 
 std::tuple<at::Tensor,at::Tensor,at::Tensor> miopen_convolution_transpose_backward(
     const at::Tensor& input, const at::Tensor& grad_output, const at::Tensor& weight,
     IntArrayRef padding, IntArrayRef output_padding, IntArrayRef stride, IntArrayRef dilation, int64_t groups,
-    bool benchmark, bool deterministic, std::array<bool,3> output_mask) {
+    bool benchmark, bool deterministic, std::array<bool,3> output_mask, at::MemoryFormat memory_format) {
   TORCH_CHECK(false, "miopen_convolution_transpose_backward: ATen not compiled with MIOpen support");
 }
 
@@ -116,7 +116,7 @@ at::Tensor miopen_depthwise_convolution_backward_weight(
 std::tuple<at::Tensor,at::Tensor,at::Tensor> miopen_depthwise_convolution_backward(
     const at::Tensor& input, const at::Tensor& grad_output, const at::Tensor& weight,
     IntArrayRef padding, IntArrayRef stride, IntArrayRef dilation, int64_t groups,
-    bool benchmark, bool deterministic, std::array<bool,3> output_mask) {
+    bool benchmark, bool deterministic, std::array<bool,3> output_mask, at::MemoryFormat memory_format) {
   TORCH_CHECK(false, "miopen_depthwise_convolution_backward: ATen not compiled with MIOpen support");
 }
 
@@ -690,6 +690,7 @@ static inline void split_batch_dim_to_32bit_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise,
     int64_t max_worksize,
     func_t func_indexing) {
@@ -709,6 +710,7 @@ static inline void split_batch_dim_to_32bit_out(
         groups,
         benchmark,
         deterministic,
+        memory_format,
         depthwise);
     return;
   }
@@ -738,6 +740,7 @@ static inline void split_batch_dim_to_32bit_out(
           groups,
           benchmark,
           deterministic,
+          memory_format,
           depthwise);
     }
     return;
@@ -753,6 +756,7 @@ static inline void split_batch_dim_to_32bit_out(
       groups,
       benchmark,
       deterministic,
+      memory_format,
       depthwise);
 }
 
@@ -855,13 +859,13 @@ void raw_miopen_convolution_forward_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   auto dataType = getMiopenDataType(input);
   miopenConvolutionMode_t c_mode = depthwise ? miopenDepthwise : miopenConvolution;
 
   ConvolutionArgs args{input, output, weight};
   args.handle = getMiopenHandle();
-  at::MemoryFormat memory_format = miopen_conv_suggest_memory_format(input, weight);
   setConvolutionParams(
       &args.params,
       args.handle,
@@ -938,6 +942,7 @@ void raw_miopen_convolution_forward_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   split_batch_dim_to_32bit_out(
       output,
@@ -949,6 +954,7 @@ void raw_miopen_convolution_forward_out(
       groups,
       benchmark,
       deterministic,
+      memory_format,
       depthwise,
       1024 * 1024 * 256,
       raw_miopen_convolution_forward_out_32bit);
@@ -965,11 +971,11 @@ void miopen_convolution_forward_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   checkAllSameType(c, {input, weight});
   checkAllSameGPU(c, {input, weight});
 
-  auto memory_format = output->suggest_memory_format();
   convolution_shape_check(
       c, input, weight, output, padding, stride, dilation, groups);
 
@@ -986,6 +992,7 @@ void miopen_convolution_forward_out(
       groups,
       benchmark,
       deterministic,
+      memory_format,
       depthwise);
 }
 
@@ -1025,7 +1032,8 @@ Tensor miopen_convolution(
       dilation,
       groups,
       benchmark,
-      deterministic);
+      deterministic,
+      memory_format);
   if (bias->defined()) {
     miopen_convolution_add_bias_(c, output, bias);
   }
@@ -1040,10 +1048,9 @@ Tensor miopen_convolution_transpose_backward_input(
     IntArrayRef dilation,
     int64_t groups,
     bool benchmark,
-    bool deterministic) {
+    bool deterministic,
+    at::MemoryFormat memory_format) {
   TensorArg grad_output{ grad_output_t,  "grad_output", 1 }, weight{weight_t, "weight", 2};
-  auto memory_format =
-    miopen_conv_suggest_memory_format(grad_output_t, weight_t);
   Tensor output_t = at::detail::empty_cuda(
       conv_output_size(
         grad_output_t.sizes(), weight_t.sizes(), padding, stride, dilation),
@@ -1063,7 +1070,8 @@ Tensor miopen_convolution_transpose_backward_input(
       dilation,
       groups,
       benchmark,
-      deterministic);
+      deterministic,
+      memory_format);
   return *output;
 }
 
@@ -1078,7 +1086,8 @@ Tensor miopen_convolution_transpose_backward_weight(
     IntArrayRef dilation,
     int64_t groups,
     bool benchmark,
-    bool deterministic);
+    bool deterministic,
+    at::MemoryFormat memory_format);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_convolution_transpose_backward(
     const at::Tensor& input,
@@ -1091,16 +1100,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_convolution_transpose_back
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    std::array<bool,3> output_mask) {
-  Tensor grad_output = grad_output_t.contiguous(input.suggest_memory_format());
+    std::array<bool,3> output_mask,
+    at::MemoryFormat memory_format) {
+  // grad_bias alone is a sum over grad_output and needs no copy.
+  Tensor grad_output = output_mask[0] || output_mask[1]
+      ? grad_output_t.contiguous(memory_format)
+      : grad_output_t;
 
   Tensor grad_input, grad_weight, grad_bias;
   if (grad_output.numel() == 0) {
     if (output_mask[0]) {
-      grad_input = at::zeros_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+      grad_input = at::zeros_like(input, memory_format);
     }
     if (output_mask[1]) {
-      grad_weight = at::zeros_like(weight, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+      grad_weight = at::zeros_like(weight, memory_format);
     }
     if (output_mask[2]) {
       grad_bias = at::zeros({weight.size(1) * groups}, grad_output.options());
@@ -1115,7 +1128,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_convolution_transpose_back
           dilation,
           groups,
           benchmark,
-          deterministic);
+          deterministic,
+          memory_format);
     }
     if (output_mask[1]) {
       grad_weight = miopen_convolution_transpose_backward_weight(
@@ -1127,7 +1141,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_convolution_transpose_back
           dilation,
           groups,
           benchmark,
-          deterministic);
+          deterministic,
+          memory_format);
     }
     if (output_mask[2]) {
       grad_bias = miopen_convolution_backward_bias(grad_output);
@@ -1155,14 +1170,13 @@ void raw_miopen_convolution_backward_input_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   auto dataType = getMiopenDataType(grad_output);
   miopenConvolutionMode_t c_mode = depthwise ? miopenDepthwise : miopenConvolution;
 
   ConvolutionArgs args{grad_input, grad_output, weight};
   args.handle = getMiopenHandle();
-  at::MemoryFormat memory_format =
-    miopen_conv_suggest_memory_format(grad_input, weight);
   setConvolutionParams(
       &args.params,
       args.handle,
@@ -1233,6 +1247,7 @@ void raw_miopen_convolution_backward_input_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   split_batch_dim_to_32bit_out(
       grad_input,
@@ -1244,6 +1259,7 @@ void raw_miopen_convolution_backward_input_out(
       groups,
       benchmark,
       deterministic,
+      memory_format,
       depthwise,
       1024 * 1024 * 128,
       raw_miopen_convolution_backward_input_out_32bit);
@@ -1260,11 +1276,11 @@ Tensor miopen_convolution_backward_input(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   checkAllSameType(c, {grad_output, weight});
   checkAllSameGPU(c, {grad_output, weight});
 
-  auto memory_format = miopen_conv_suggest_memory_format(*grad_output, *weight);
   Tensor grad_input_t = at::detail::empty_cuda(
       input_size, grad_output->options().memory_format(memory_format));
 
@@ -1289,6 +1305,7 @@ Tensor miopen_convolution_backward_input(
       groups,
       benchmark,
       deterministic,
+      memory_format,
       depthwise);
 
   return *grad_input;
@@ -1305,6 +1322,7 @@ Tensor miopen_convolution_backward_input(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   TensorArg grad_output{grad_output_t, "grad_output", 1},
       weight{weight_t, "weight", 2};
@@ -1319,6 +1337,7 @@ Tensor miopen_convolution_backward_input(
       groups,
       benchmark,
       deterministic,
+      memory_format,
       depthwise);
 }
 
@@ -1332,14 +1351,13 @@ void raw_miopen_convolution_backward_weight_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   auto dataType = getMiopenDataType(input);
   miopenConvolutionMode_t c_mode = depthwise ? miopenDepthwise : miopenConvolution;
 
   ConvolutionArgs args{input, grad_output, grad_weight};
   args.handle = getMiopenHandle();
-  at::MemoryFormat memory_format =
-    miopen_conv_suggest_memory_format(input, grad_weight);
   setConvolutionParams(
       &args.params,
       args.handle,
@@ -1410,6 +1428,7 @@ void raw_miopen_convolution_backward_weight_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   constexpr int64_t int_max = std::numeric_limits<int>::max();
   const int64_t ni = input.numel();
@@ -1427,6 +1446,7 @@ void raw_miopen_convolution_backward_weight_out(
         groups,
         benchmark,
         deterministic,
+        memory_format,
         depthwise);
     return;
   }
@@ -1464,6 +1484,7 @@ void raw_miopen_convolution_backward_weight_out(
           groups,
           benchmark,
           deterministic,
+          memory_format,
           depthwise);
       grad_weight_accumulator.add_(grad_weight_);
     }
@@ -1498,9 +1519,8 @@ Tensor miopen_convolution_backward_weight(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
-  auto memory_format = miopen_conv_suggest_memory_format(input_t, grad_output_t);
-
   Tensor grad_output_contig_t = grad_output_t.contiguous(memory_format);
   TensorArg grad_output_contig{grad_output_contig_t, "grad_output", 1};
 
@@ -1536,6 +1556,7 @@ Tensor miopen_convolution_backward_weight(
       groups,
       benchmark,
       deterministic,
+      memory_format,
       depthwise);
 
   return grad_weight_t;
@@ -1552,6 +1573,7 @@ Tensor miopen_convolution_backward_weight(
     int64_t groups,
     bool benchmark,
     bool deterministic,
+    at::MemoryFormat memory_format,
     bool depthwise=false) {
   return miopen_convolution_backward_weight(
       "miopen_convolution_backward_weight",
@@ -1564,6 +1586,7 @@ Tensor miopen_convolution_backward_weight(
       groups,
       benchmark,
       deterministic,
+      memory_format,
       depthwise);
 }
 
@@ -1577,16 +1600,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_convolution_backward(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    std::array<bool,3> output_mask) {
-  Tensor grad_output = grad_output_t.to(input.suggest_memory_format());
+    std::array<bool,3> output_mask,
+    at::MemoryFormat memory_format) {
+  // grad_bias alone is a sum over grad_output and needs no copy.
+  Tensor grad_output = output_mask[0] || output_mask[1]
+      ? grad_output_t.contiguous(memory_format)
+      : grad_output_t;
 
   Tensor grad_input, grad_weight, grad_bias;
   if (input.numel() == 0) {
     if (output_mask[0]) {
-      grad_input = at::empty_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+      grad_input = at::empty_like(input, memory_format);
     }
     if (output_mask[1]) {
-      grad_weight = at::zeros_like(weight, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+      grad_weight = at::zeros_like(weight, memory_format);
     }
     if (output_mask[2]) {
       grad_bias = at::zeros_like(grad_output_t, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
@@ -1602,7 +1629,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_convolution_backward(
           dilation,
           groups,
           benchmark,
-          deterministic);
+          deterministic,
+          memory_format);
     }
     if (output_mask[1]) {
       grad_weight = miopen_convolution_backward_weight(
@@ -1614,7 +1642,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_convolution_backward(
           dilation,
           groups,
           benchmark,
-          deterministic);
+          deterministic,
+          memory_format);
     }
     if (output_mask[2]) {
       grad_bias = miopen_convolution_backward_bias(grad_output);
@@ -1653,7 +1682,8 @@ Tensor miopen_convolution_transpose_forward(
       dilation,
       groups,
       benchmark,
-      deterministic);
+      deterministic,
+      miopen_conv_suggest_memory_format(*grad_output, *weight));
 }
 
 Tensor miopen_convolution_transpose_backward_weight(
@@ -1665,7 +1695,8 @@ Tensor miopen_convolution_transpose_backward_weight(
     IntArrayRef dilation,
     int64_t groups,
     bool benchmark,
-    bool deterministic) {
+    bool deterministic,
+    at::MemoryFormat memory_format) {
   return miopen_convolution_backward_weight(
       "miopen_convolution_backward_weight",
       weight_size,
@@ -1676,7 +1707,8 @@ Tensor miopen_convolution_transpose_backward_weight(
       dilation,
       groups,
       benchmark,
-      deterministic);
+      deterministic,
+      memory_format);
 }
 
 Tensor miopen_convolution_transpose(
@@ -1762,6 +1794,7 @@ Tensor miopen_depthwise_convolution(
       groups,
       benchmark,
       deterministic,
+      memory_format,
       true);
   if (bias->defined()) {
     miopen_convolution_add_bias_(c, output, bias);
@@ -1779,8 +1812,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_depthwise_convolution_back
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    std::array<bool,3> output_mask) {
-  Tensor grad_output = grad_output_t.to(input.suggest_memory_format());
+    std::array<bool,3> output_mask,
+    at::MemoryFormat memory_format) {
+  // grad_bias alone is a sum over grad_output and needs no copy.
+  Tensor grad_output = output_mask[0] || output_mask[1]
+      ? grad_output_t.contiguous(memory_format)
+      : grad_output_t;
 
   Tensor grad_input, grad_weight, grad_bias;
   if (output_mask[0]) {
@@ -1794,6 +1831,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_depthwise_convolution_back
         groups,
         benchmark,
         deterministic,
+        memory_format,
         true);
   }
   if (output_mask[1]) {
@@ -1807,6 +1845,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> miopen_depthwise_convolution_back
         groups,
         benchmark,
         deterministic,
+        memory_format,
         true);
   }
   if (output_mask[2]) {
@@ -1832,7 +1871,8 @@ void raw_miopen_convolution_add_relu_out(
     IntArrayRef dilation,
     int64_t groups,
     bool benchmark,
-    bool deterministic) {
+    bool deterministic,
+    at::MemoryFormat memory_format) {
   raw_miopen_convolution_forward_out(
       output,
       input,
@@ -1842,7 +1882,8 @@ void raw_miopen_convolution_add_relu_out(
       dilation,
       groups,
       benchmark,
-      deterministic);
+      deterministic,
+      memory_format);
   at::Tensor alpha_mul_z_add_bias =
       at::native::reshape_bias(input.dim(), bias).add(z, alpha);
   output.add_(alpha_mul_z_add_bias);
@@ -1908,7 +1949,8 @@ Tensor miopen_convolution_add_relu(
       dilation,
       groups,
       benchmark,
-      true); // deterministic
+      true, // deterministic
+      memory_format);
 
   return output_t;
 }
@@ -1957,7 +1999,8 @@ Tensor miopen_convolution_relu(
       dilation,
       groups,
       benchmark, // benchmark
-      true); // deterministic
+      true, // deterministic
+      memory_format);
 
   return output_t;
 }

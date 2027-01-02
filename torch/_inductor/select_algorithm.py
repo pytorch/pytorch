@@ -1106,9 +1106,13 @@ class TritonTemplateKernel(TritonKernel):
         template_args = f"""
             num_stages={self.num_stages},
             num_warps={self.num_warps},
-            num_ctas={self.num_ctas},
             triton_meta={self.triton_meta!r},
             inductor_meta={inductor_meta!r},
+        """
+
+        if self.num_ctas != 1:
+            template_args += f"""
+            num_ctas={self.num_ctas},
         """
 
         if HAS_WARP_SPEC:
@@ -1164,15 +1168,9 @@ class TritonTemplateKernel(TritonKernel):
             raise ValueError("No output node available")
         return self.args.output(self.output_node.get_name())
 
-    def _output_stride_expr(self, index):
-        if self.output_node is None:
-            raise ValueError("No output node available")
-        val = self.output_node.get_stride()
-        return texpr(self.rename_indexing(val[index]))
-
     def output_stride(self, index):
         """Get the stride of the output buffer at the given index."""
-        return self._output_stride_expr(index)
+        return self.stride(None, index)
 
     def def_kernel(self, *argnames):
         """
@@ -1271,11 +1269,6 @@ class TritonTemplateKernel(TritonKernel):
             val = self.named_input_nodes[name].get_size()[index]
         return texpr(self.rename_indexing(val))
 
-    def _index_expr(self, expr: str):
-        if self.index_dtype == "tl.int64":
-            return f"tl.full([], {expr}, dtype=INDEX_DTYPE)"
-        return expr
-
     def size(self, name: str | None, index: int):
         """
         Hook called from template code to get the size of an arg.
@@ -1283,9 +1276,16 @@ class TritonTemplateKernel(TritonKernel):
         Automatically wraps with tl.full([], ..., dtype=INDEX_DTYPE) when
         int64 indexing is needed to prevent overflow in size arithmetic.
         """
-        return self._index_expr(self._size_expr(name, index))
+        expr = self._size_expr(name, index)
+        if self.index_dtype == "tl.int64":
+            return f"tl.full([], {expr}, dtype=INDEX_DTYPE)"
+        return expr
 
-    def _stride_expr(self, name, index=None):
+    def stride(self, name, index=None):
+        """
+        Hook called from template code to get the stride of an arg.
+        Will add needed args to pass it in if it is dynamic.
+        """
         if name is None:
             val = self.output_node.get_stride()
         else:
@@ -1296,13 +1296,6 @@ class TritonTemplateKernel(TritonKernel):
         if isinstance(index, int):
             return texpr(self.rename_indexing(val[index]))
         return ", ".join([texpr(self.rename_indexing(i)) for i in val])
-
-    def stride(self, name, index=None):
-        """
-        Hook called from template code to get the stride of an arg.
-        Will add needed args to pass it in if it is dynamic.
-        """
-        return self._stride_expr(name, index)
 
     def tma_descriptor(
         self,
@@ -7504,25 +7497,17 @@ def _log_autotune_choices_stats(
                     return i
         return None
 
-    best_triton_pos = _first_backend_pos("triton")
-    if best_triton_pos is not None:
-        metadata["best_triton_pos"] = best_triton_pos
-        best_triton_kernel = sorted_choices[best_triton_pos]
-        if best_triton_pos != 0:
-            metadata["best_triton_time"] = timings[best_triton_kernel]
-            metadata["best_triton_kernel"] = best_triton_kernel.name
-            if best_triton_kernel.description:
-                metadata["best_triton_kernel_desc"] = best_triton_kernel.description
-
-    best_gluon_pos = _first_backend_pos("gluon")
-    if best_gluon_pos is not None:
-        metadata["best_gluon_pos"] = best_gluon_pos
-        best_gluon_kernel = sorted_choices[best_gluon_pos]
-        if best_gluon_pos != 0:
-            metadata["best_gluon_time"] = timings[best_gluon_kernel]
-            metadata["best_gluon_kernel"] = best_gluon_kernel.name
-            if best_gluon_kernel.description:
-                metadata["best_gluon_kernel_desc"] = best_gluon_kernel.description
+    for backend in ("triton", "gluon"):
+        best_pos = _first_backend_pos(backend)
+        if best_pos is None:
+            continue
+        metadata[f"best_{backend}_pos"] = best_pos
+        best_kernel = sorted_choices[best_pos]
+        if best_pos != 0:
+            metadata[f"best_{backend}_time"] = timings[best_kernel]
+            metadata[f"best_{backend}_kernel"] = best_kernel.name
+            if best_kernel.description:
+                metadata[f"best_{backend}_kernel_desc"] = best_kernel.description
 
     payload = json.dumps(metadata)
     get_chromium_event_logger().add_event_data(

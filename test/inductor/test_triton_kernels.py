@@ -5447,7 +5447,10 @@ def forward(self, arg0_1, arg1_1):
 
     @requires_gpu
     @parametrize("cpp_wrapper", [False, True])
-    def test_triton_kernel_autotune_config_ignores_num_ctas(self, cpp_wrapper):
+    @parametrize("autotune_at_compile_time", [False, True])
+    def test_triton_kernel_autotune_config_ignores_num_ctas(
+        self, cpp_wrapper, autotune_at_compile_time
+    ):
         add_kernel = triton.autotune(
             configs=[triton.Config({"BLOCK_SIZE": 128}, num_warps=4, num_ctas=2)],
             key=[],
@@ -5455,10 +5458,17 @@ def forward(self, arg0_1, arg1_1):
         f = _get_backend_options_fn(add_kernel)
 
         x = torch.randn(4, device=GPU_TYPE)
-        with inductor_config.patch(cpp_wrapper=cpp_wrapper):
+        with inductor_config.patch(
+            {
+                "cpp_wrapper": cpp_wrapper,
+                "triton.autotune_at_compile_time": autotune_at_compile_time,
+            }
+        ):
             out, codes = run_and_get_code(torch.compile(f, fullgraph=True), x, x)
         self.assertEqual(out, x + x)
-        self.assertNotIn("num_ctas", "\n".join(codes))
+        code = "\n".join(codes)
+        self.assertIn("add_kernel", code)
+        self.assertNotIn("num_ctas", code)
 
     @requires_gpu
     def test_triton_kernel_backend_options_preserved_in_fx_wrapper_hop(self):

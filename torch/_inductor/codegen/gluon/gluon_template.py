@@ -75,8 +75,7 @@ def _get_gluon_template_kernel_class():
             """
             Kernel class for Gluon templates.
 
-            Overrides jit_lines() to emit the @gluon.jit decorator
-            with the necessary imports.
+            Emits the @gluon.jit decorator and the imports it needs.
             """
 
             overrides = _GluonKernelOverrides  # type: ignore[assignment]
@@ -90,18 +89,12 @@ def _get_gluon_template_kernel_class():
             def _constexpr(self):
                 return "gl.constexpr"
 
-            def jit_lines(self):
-                import textwrap
-
-                parent_jit_lines = super().jit_lines()
-                parent_jit_lines = textwrap.dedent(parent_jit_lines)
+            @classmethod
+            def gen_common_triton_imports(cls):
                 return (
-                    """
-from triton.experimental import gluon
-from triton.experimental.gluon import language as gl
-
-"""
-                    + parent_jit_lines
+                    super().gen_common_triton_imports()
+                    + "from triton.experimental import gluon\n"
+                    + "from triton.experimental.gluon import language as gl\n"
                 )
 
             def size(self, name: str | None, index: int):
