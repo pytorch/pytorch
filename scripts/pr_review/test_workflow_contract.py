@@ -7949,30 +7949,22 @@ class TestStageAFanOut(unittest.TestCase):
     def test_sections_are_in_the_order_above_and_below_assume(self):
         self.assertEqual(list(self.sections()), ["Offline", "Fan-out", "Security"])
 
-    def test_fan_out_names_the_skill_reviewers(self):
-        listed = re.search(r"(\w+) reviewers \(([^)]*)\)", self.sections()["Fan-out"])
-        self.assertIsNotNone(
-            listed, "the Fan-out section no longer lists the reviewers"
-        )
-        names = [n.strip().lower() for n in re.split(r",\s*", listed.group(2))]
-        skill = re.findall(r"^- \*\*([^*]+?):?\*\*", self.skill_step(2), re.M)
-        self.assertEqual(
-            names,
-            [n.lower() for n in skill],
-            "the Fan-out section's reviewer list no longer matches SKILL.md Step 2; update both",
-        )
-        word = listed.group(1)
-        count = (
-            int(word)
-            if word.isdigit()
-            else {"three": 3, "four": 4, "five": 5, "six": 6}.get(word)
-        )
-        self.assertIsNotNone(
-            count, f"unknown reviewer count {word!r}; extend the table"
-        )
-        self.assertEqual(
-            count, len(names), "the Fan-out section's reviewer count is out of date"
-        )
+    def test_fan_out_selects_the_routed_review(self):
+        fan_out = self.sections()["Fan-out"]
+        self.assertIn("read ~/.claude/skills/pr-review/routed.md", fan_out)
+        self.assertNotIn("spawn its four reviewers", fan_out)
+        routed = PR_REVIEW_SKILL.with_name("routed.md")
+        self.assertTrue(routed.is_file(), "the Fan-out section names a missing routed.md")
+        text = routed.read_text()
+        # Every specialty the classifier may select has reviewer instructions, and
+        # the classifier's example returns exactly those keys.
+        asked = re.findall(r"^- `(\w+)`: Could|^- `(\w+)`: Does", text, re.M)
+        asked = [a or b for a, b in asked]
+        example = re.search(r"`(\{[^`]*\})`", text)
+        self.assertIsNotNone(example, "routed.md lost the classifier's example")
+        self.assertEqual(sorted(json.loads(example.group(1))), sorted(asked))
+        briefed = re.findall(r"^- `(\w+)`: (?!Could|Does)", text, re.M)
+        self.assertEqual(sorted(briefed), sorted([*asked, "directory_rules"]))
 
     def test_sub_agents_get_the_offline_and_security_rules(self):
         sections = self.sections()
