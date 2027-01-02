@@ -15319,6 +15319,17 @@ class TestConsistency(TestCaseMPS):
                 self._assert_random_op_match(mps_out, cpu_out)
                 continue
 
+            if op.name == "pca_lowrank":
+                # Singular vectors can differ by a complex phase. The samples
+                # have rank at most q, so the factors should reconstruct the input.
+                U, S, V = mps_out
+                self.assertEqual(cpu_out[1], S, atol=atol, rtol=rtol)
+                A = mps_sample.input @ mps_sample.args[0].mT
+                if mps_sample.kwargs["center"]:
+                    A = A - A.mean(dim=-2, keepdim=True)
+                self.assertEqual((U * S.unsqueeze(-2)) @ V.mH, A, atol=1e-5, rtol=1e-5)
+                continue
+
             if op.name in ("linalg.svd", "svd"):
                 # Singular vectors are only defined up to a per-mode sign (gauge):
                 # MPS's Jacobi solver and CPU LAPACK pick different but equally valid
