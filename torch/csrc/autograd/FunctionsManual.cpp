@@ -5790,17 +5790,20 @@ Tensor log1p_backward(const Tensor& grad, const Tensor& self) {
 }
 
 Tensor sinc_backward(const Tensor& grad, const Tensor& self) {
-  const auto opmath_dtype = at::toOpMathType(self.scalar_type());
-  const auto x =
-      self.scalar_type() == opmath_dtype ? self : self.to(opmath_dtype);
-  const auto x_pi = x * M_PI;
-  auto deriv = (x_pi.cos() - at::special_sinc(x)) / x;
-  if (self.scalar_type() != opmath_dtype) {
-    deriv = deriv.to(self.scalar_type());
-  }
-  auto out = grad * deriv.conj();
-  return at::where(
-      self == 0.0, at::scalar_tensor(0.0, grad.options()), out);
+  const auto x = self.to(at::toOpMathType(self.scalar_type()));
+  // sinc'(x) = (cos(pi * x) - sinc(x)) / x cancels near zero, so use the first
+  // two Taylor terms there. Each threshold keeps truncation below the error of
+  // the direct formula.
+  const double threshold =
+      at::toRealValueType(x.scalar_type()) == at::kDouble ? 1e-3 : 3e-2;
+  const auto is_small = x.abs() < threshold;
+  const auto safe_x = x.masked_fill(is_small, 1.0);
+  const auto direct =
+      ((safe_x * M_PI).cos() - at::special_sinc(safe_x)) / safe_x;
+  const auto taylor =
+      x * (-M_PI * M_PI / 3.0) * (1.0 - (x * M_PI).square() / 10.0);
+  const auto deriv = at::where(is_small, taylor, direct).to(self.scalar_type());
+  return grad * deriv.conj();
 }
 
 // Because the backward of pad(input, pads) is just pad(grad_output, [-p for p

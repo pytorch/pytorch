@@ -1229,6 +1229,21 @@ class TestUnaryUfuncs(TestCase):
         )
         gradcheck(torch.sinc, a)
 
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @dtypesIfMPS(torch.float16, torch.bfloat16, torch.float32)
+    def test_sinc_backward_extreme_values(self, device, dtype):
+        # x^2 * pi used to overflow in float16 for large x, giving a gradient of 0
+        # or NaN. These are even integers, where sinc'(x) = 1 / x.
+        x = torch.tensor([146.0, 21008.0], dtype=dtype, device=device, requires_grad=True)
+        torch.sinc(x).sum().backward()
+        self.assertEqual(x.grad, 1 / x.detach(), atol=0, rtol=2e-2)
+
+        # (cos(pi * x) - sinc(x)) / x loses all precision for tiny x, where
+        # sinc'(x) = -pi^2 * x / 3.
+        x = torch.tensor([0.0, 1e-7, -1e-5, 1e-3], dtype=dtype, device=device, requires_grad=True)
+        torch.sinc(x).sum().backward()
+        self.assertEqual(x.grad, x.detach() * (-math.pi**2 / 3), atol=1e-6, rtol=2e-2)
+
     # The order-1 Bessel gradients are indeterminate at x = 0 as written: 0/0 for
     # j1/i1 (limit 1/2) and (-inf) - (-inf) for y1 (limit +inf). OpInfo sample
     # generation does not reliably emit exact zeros, and y1's domain floors samples
