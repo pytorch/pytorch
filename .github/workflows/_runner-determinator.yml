@@ -153,12 +153,27 @@ jobs:
           hash="$(git -C pr-head rev-parse HEAD:.ci/docker)"
           echo "ci-docker-hash=${hash}" >> "$GITHUB_OUTPUT"
 
-          # The trusted images (pytorch/trusted/ci-image) hold every .ci/docker
-          # tree main and release/* have built. Use them on main and release; on
-          # nightly and v* tags, which nothing builds images from but whose tree
-          # is always one main or release already built; and on PRs that don't
-          # change .ci/docker since their merge-base. PRs that do change it use
-          # their own images in pytorch/ci-image.
+          # Prints the HTTP status of an anonymous GHCR manifest lookup, or nothing
+          # when the lookup itself fails.
+          ghcr_manifest_code() {
+            local repo="$1" tag="$2" token code
+            if token="$(curl -sf --max-time 10 "https://ghcr.io/token?scope=repository:${repo}:pull" | jq -r '.token // empty')" &&
+              [[ -n "${token}" ]] &&
+              code="$(curl -s -I -o /dev/null -w '%{http_code}' --max-time 10 \
+                -H "Authorization: Bearer ${token}" \
+                -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+                "https://ghcr.io/v2/${repo}/manifests/${tag}")"; then
+              printf '%s' "${code}"
+            fi
+          }
+
+          # Only main and release/* builds can write the trusted images
+          # (pytorch/trusted/ci-image). Use them on main and release; on nightly
+          # and v* tags, which nothing builds images from but whose tree is always
+          # one main or release already built; and on PRs whose .ci/docker tree is
+          # there, or will be because they don't change it since their merge-base.
+          # PRs whose tree is only in pytorch/ci-image use that instead: their own
+          # images, or a main or release tree the trusted images don't hold.
           prefix=""
           if [[ "${TRUSTED_REF}" == "true" ]]; then
             prefix="trusted/"
@@ -170,17 +185,21 @@ jobs:
             # Python or compiler version, so it rarely changes; keep it in sync
             # with the docker-builds.yml matrix.
             ghcr_tag="pytorch-linux-jammy-linter-${hash}"
-            ghcr_code=""
-            if ghcr_token="$(curl -sf --max-time 10 "https://ghcr.io/token?scope=repository:pytorch/trusted/ci-image:pull" | jq -r .token)"; then
-              ghcr_code="$(curl -s -I -o /dev/null -w '%{http_code}' --max-time 10 \
-                -H "Authorization: Bearer ${ghcr_token}" \
-                -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
-                "https://ghcr.io/v2/pytorch/trusted/ci-image/manifests/${ghcr_tag}")" || ghcr_code=""
+            trusted_code="$(ghcr_manifest_code pytorch/trusted/ci-image "${ghcr_tag}")"
+
+            # PR runs can write pytorch/ci-image, so don't look there for branch
+            # pushes such as viable/strict.
+            is_pr_run=""
+            if [[ -n "${PR_NUMBER:-}" || "${GITHUB_REF}" =~ ^refs/tags/ciflow/[^/]+/[0-9]+$ ]]; then
+              is_pr_run=1
             fi
 
-            if [[ "${ghcr_code}" == "200" ]]; then
+            if [[ "${trusted_code}" == "200" ]]; then
               prefix="trusted/"
               reason="ghcr.io/pytorch/trusted/ci-image:${ghcr_tag} exists"
+            elif [[ -n "${is_pr_run}" && "${trusted_code}" == "404" ]] &&
+              [[ "$(ghcr_manifest_code pytorch/ci-image "${ghcr_tag}")" == "200" ]]; then
+              reason="ghcr.io/pytorch/ci-image:${ghcr_tag} exists, but not in trusted/"
             else
               # Not built yet, e.g. main's docker-builds is still running: compare
               # with main, or the release branch a PR targets. ciflow tag pushes
