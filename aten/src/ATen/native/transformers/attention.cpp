@@ -981,13 +981,30 @@ std::tuple<Tensor, Tensor> _scaled_dot_product_attention_math(
   auto attn_mask = attn_mask_;
   // Naive, composite implementation defined here.
 
+  // Avoid materializing a scaled copy of K for eager CPU inference. Keep
+  // split scaling for AD (dQ can overflow before rescaling), for scales
+  // that amplify Q or underflow in float, and for tracing modes that
+  // match the decomposed graph.
+  const auto can_scale_query_only = [](const Tensor& t) {
+    return !at::isTensorSubclassLike(t) && !t.is_nested() &&
+        !(at::GradMode::is_enabled() && t.requires_grad()) &&
+        !t._fw_grad(/*level=*/0).defined();
+  };
+  const bool scale_query_only = query_.is_cpu() &&
+      query_acc.scalar_type() == at::kFloat &&
+      (!scale || *scale == 0.0 ||
+       (std::abs(*scale) >= std::numeric_limits<float>::min() &&
+        std::abs(*scale) <= 1.0)) &&
+      can_scale_query_only(query_) &&
+      can_scale_query_only(key) && can_scale_query_only(value) &&
+      (!attn_mask || can_scale_query_only(*attn_mask));
+
   // Scale q, k before matmul for stability see https://tinyurl.com/sudb9s96 for
   // math
   bool is_negative_scaling = scale.has_value() && scale.value() < 0.0;
-  const auto scaling_factor =
-      sdp::calculate_scale(
-          query_acc, is_negative_scaling ? std::abs(scale.value()) : scale)
-          .sqrt();
+  const auto magnitude = sdp::calculate_scale(
+      query_acc, is_negative_scaling ? std::abs(scale.value()) : scale);
+  const auto scaling_factor = scale_query_only ? magnitude : magnitude.sqrt();
 
   const auto query = query_acc *
       (is_negative_scaling ? c10::SymFloat(0.0) - scaling_factor
@@ -1011,7 +1028,8 @@ std::tuple<Tensor, Tensor> _scaled_dot_product_attention_math(
 
     // MQA/GQA handling
     auto [key_expanded, value_expanded] = pre_process_group_query_attention_input(query, key_acc, value_acc, enable_gqa);
-    auto attn = at::matmul(query, key_expanded.transpose(-2, -1) * scaling_factor);
+    auto key_t = key_expanded.transpose(-2, -1);
+    auto attn = at::matmul(query, scale_query_only ? key_t : key_t * scaling_factor);
     if (attn_mask.has_value()) {
       if (at::areAnyTensorSubclassLike({attn, *attn_mask})) {
         attn = attn.add(*attn_mask);
