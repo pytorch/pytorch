@@ -113,6 +113,7 @@ from .tiling import (
 from .triton_compat import (
     ASTSource,
     autograd_profiler,
+    CompilationError,
     CompiledKernel,
     Config,
     GPUTarget,
@@ -1216,13 +1217,26 @@ class CachingAutotuner(KernelInterface):
 
         compile_results = []
         exc_msg = ""
+        compilation_error = None
         for c in self.configs:
             try:
                 compile_results.append(self._precompile_config(c))
-            except _CONFIG_COMPILE_ERRORS as e:
+            except (*_CONFIG_COMPILE_ERRORS, CompilationError) as e:
                 exc_msg = f"{type(e).__name__}: {e}"
+                if isinstance(e, CompilationError):
+                    log.debug("Triton config %s failed to compile: %s", c, e)
+                    if compilation_error is None:
+                        compilation_error = e
         if len(compile_results) == 0:
+            # Callers match on CompilationError (e.g. the triton#2151
+            # workaround in scheduler.py), so keep its type.
+            if compilation_error is not None:
+                try:
+                    raise compilation_error
+                finally:
+                    compilation_error = None  # break the traceback cycle
             raise NoTritonConfigsError(f"No valid triton configs. {exc_msg}")
+        compilation_error = None  # don't keep the exception and its frames alive
         self.compile_results = compile_results
         self.configs = None
 
