@@ -29,7 +29,14 @@ import sympy
 
 import torch
 from torch._prims_common import dtype_to_type, is_integer_dtype
-from torch.utils._sympy.functions import FloorDiv, Max, Min, ModularIndexing, Where
+from torch.utils._sympy.functions import (
+    FloorDiv,
+    Max,
+    Min,
+    ModularIndexing,
+    PythonMod,
+    Where,
+)
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
 
 from .ops_handler import DefaultHandler
@@ -335,7 +342,7 @@ class IndexPropagation(DefaultHandler):
 
     def to_dtype(self, x: Any, dtype: torch.dtype, *args: Any, **kwargs: Any) -> Any:
         # A narrowing integer cast wraps the values the target dtype cannot
-        # hold, so only an index whose values all fit stays an expression.
+        # hold: keep the index an expression, wrapped as the cast does.
         if (
             isinstance(x, IndexPropVar)
             and x.is_symbolic
@@ -349,7 +356,8 @@ class IndexPropagation(DefaultHandler):
                 self.statically_true(dst.min <= expr)
                 and self.statically_true(expr <= dst.max)
             ):
-                return self.fallback("to_dtype", (x, dtype, *args), kwargs)
+                wrapped = PythonMod(expr - dst.min, 2**dst.bits) + dst.min
+                return IndexPropVar.new_symbolic(TypedExpr(wrapped, dtype))
         return self._default("to_dtype", (x, dtype, *args), kwargs)
 
     def statically_true(self, e):

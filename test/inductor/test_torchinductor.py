@@ -2527,14 +2527,14 @@ class CommonTemplate:
 
     def test_index_propagation_narrowing_cast(self):
         # A cast to a narrower integer dtype wraps: 128..299 as int8 is
-        # -128..43, which reads from the end of the table.
+        # -128..43, which reads from the end of the table. Indexing x itself
+        # needs a runtime bounds check when its size is dynamic.
         def fn(x):
             table = torch.arange(300, device=x.device).to(x.dtype).cos()
             i = torch.arange(x.size(0), device=x.device)
-            return (
-                x + table[i.to(torch.int8).to(torch.int64)],
-                x + table[(i - 8).to(torch.uint8).to(torch.int64)],
-            )
+            j = i.to(torch.int8).to(torch.int64)
+            k = (i - 8).to(torch.uint8).to(torch.int64)
+            return x + table[j], x + table[k], x[j], x[k]
 
         self.common(fn, (torch.randn(300),))
 
