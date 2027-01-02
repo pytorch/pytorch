@@ -16237,6 +16237,35 @@ class TestMetalLibrary(TestCaseMPS):
         with self.assertRaisesRegex(ValueError, f"Dispatch grid {grid} exceeds 2\\^32 - 1 threads along one axis"):
             lib.full(torch.zeros(4, device="mps"), threads=threads)
 
+    def test_metal_philox4x32_10(self):
+        # Random123 Philox4x32-10 known-answer vectors (counter, key, expected output).
+        # https://github.com/DEShawResearch/random123/blob/9545ff6413f258be2f04c1d319d99aaef7521150/tests/kat_vectors#L27-L29
+        vectors = [
+            ([0] * 4, [0] * 2, [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8]),
+            ([0xFFFFFFFF] * 4, [0xFFFFFFFF] * 2, [0x408F276D, 0x41C83B0E, 0xA20BC7C6, 0x6D5451FD]),
+            (
+                [0x243F6A88, 0x85A308D3, 0x13198A2E, 0x03707344],
+                [0xA4093822, 0x299F31D0],
+                [0xD16CFE09, 0x94FDCCEB, 0x5001E420, 0x24126EA1],
+            ),
+        ]
+        lib = torch.mps.compile_shader("""
+            #include <c10/metal/random.h>
+            kernel void philox(device uint4* out, constant uint4& counter, constant uint2& key) {
+              out[0] = c10::metal::philox4::multiple_rounds(counter, key, 10);
+            }
+        """)
+        out = torch.empty(4, dtype=torch.uint32, device="mps")
+        for counter, key, expected in vectors:
+            with self.subTest(counter=counter, key=key):
+                lib.philox(
+                    out,
+                    torch.tensor(counter, dtype=torch.uint32, device="mps"),
+                    torch.tensor(key, dtype=torch.uint32, device="mps"),
+                    threads=1,
+                )
+                self.assertEqual(out.cpu().tolist(), expected)
+
     def test_metal_randn(self):
         lib = torch.mps.compile_shader("""
             #include <c10/metal/random.h>
