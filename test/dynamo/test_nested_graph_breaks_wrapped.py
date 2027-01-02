@@ -30,6 +30,7 @@ try:
         test_exceptions,
         test_functions,
         test_functions_descriptors,
+        test_functions_dict,
         test_functions_iter,
         test_functions_math,
         test_functions_methods,
@@ -93,6 +94,7 @@ except ImportError:
     import test_exceptions
     import test_functions
     import test_functions_descriptors
+    import test_functions_dict
     import test_functions_iter
     import test_functions_math
     import test_functions_methods
@@ -189,6 +191,7 @@ tests = [
     test_functions_iter.FunctionIterTests,
     test_functions_descriptors.FunctionDescriptorTests,
     test_functions_methods.FunctionMethodTests,
+    test_functions_dict.FunctionDictTests,
     test_global.TestGlobals,
     test_guards.GuardTests,
     test_hooks.HooksTests,
