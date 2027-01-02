@@ -1201,12 +1201,15 @@ class FunctionalizedRngRuntimeWrapper(InductorWrapper):
         *,
         fw_metadata: ViewAndMutationMeta,
     ) -> None:
-        if config.functionalize_rng_ops:
+        # Must not be called when flat_args already carry (seed, offset)
+        # (e.g. inference graphs with functionalization enabled, where Stage 1
+        # create_functionalized_rng_ops_wrapper appended them during tracing).
+        if fw_metadata.is_rng_op_functionalized:
             # Update example inputs for the fw_compiler
             fake_mode = detect_fake_mode()
             if fake_mode is None:
                 raise AssertionError(
-                    "fake_mode must not be None when functionalize_rng_ops is True"
+                    "fake_mode must not be None when is_rng_op_functionalized is True"
                 )
             seed, offset = CUDARngStateHelper.get_torch_state_as_tuple(fake_mode)
             flat_args.extend([seed, offset])
