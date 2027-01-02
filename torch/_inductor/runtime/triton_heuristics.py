@@ -1515,6 +1515,7 @@ class CachingAutotuner(KernelInterface):
         if len(self.launchers) == len(self.compile_results):
             return
 
+        self._cached_launcher = None
         from torch._dynamo.device_interface import DeviceGuard
 
         device_interface = self.get_device_interface()
@@ -2261,6 +2262,7 @@ class CachingAutotuner(KernelInterface):
             close()
 
     def _release_static_launchers_except(self, keep_launcher: LauncherType) -> None:
+        self._cached_launcher = None
         for launcher in self.launchers:
             if launcher is not keep_launcher:
                 self._close_static_launcher(launcher)
