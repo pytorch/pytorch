@@ -1883,6 +1883,44 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         out.sum().backward()
         self.assertEqual(m.weight_g.grad, torch.zeros_like(m.weight_g))
 
+    @parametrize_test("dtype", [torch.float32, torch.float64, torch.bfloat16, torch.float16])
+    @parametrize_test("dim", [0, 1])
+    def test_weight_norm_non_contiguous(self, dtype, dim):
+        # Regression test for #211512. _weight_norm_interface on CPU indexes raw
+        # pointers linearly, so non-contiguous v/g (and norm allocated with
+        # g.strides()) produced wrong results or out-of-bounds accesses.
+        M, N = 4, 6
+        g_size = M if dim == 0 else N
+
+        v_base = torch.randn(N, M, dtype=dtype)
+        v_nc = v_base.t()  # shape (M, N), non-contiguous
+        self.assertFalse(v_nc.is_contiguous())
+
+        g_base = torch.randn(2 * g_size, dtype=dtype)
+        g_nc = g_base[::2]  # shape (g_size,), stride 2
+        self.assertFalse(g_nc.is_contiguous())
+
+        v_c = v_nc.contiguous()
+        g_c = g_nc.contiguous()
+
+        # Forward matches contiguous reference and outputs are contiguous
+        w_nc, norm_nc = torch._weight_norm_interface(v_nc, g_nc, dim)
+        w_c, norm_c = torch._weight_norm_interface(v_c, g_c, dim)
+        self.assertTrue(w_nc.is_contiguous())
+        self.assertTrue(norm_nc.is_contiguous())
+        self.assertEqual(w_nc, w_c)
+        self.assertEqual(norm_nc, norm_c)
+
+        # Expanded (0-stride) g should also produce correct contiguous outputs
+        g_exp = torch.randn(1, dtype=dtype).expand(g_size)
+        self.assertFalse(g_exp.is_contiguous())
+        w_exp, norm_exp = torch._weight_norm_interface(v_nc, g_exp, dim)
+        w_exp_ref, norm_exp_ref = torch._weight_norm_interface(v_c, g_exp.contiguous(), dim)
+        self.assertTrue(w_exp.is_contiguous())
+        self.assertTrue(norm_exp.is_contiguous())
+        self.assertEqual(w_exp, w_exp_ref)
+        self.assertEqual(norm_exp, norm_exp_ref)
+
     def test_parameterlistdict_setting_attributes(self):
         with warnings.catch_warnings(record=True) as w:
             mod = nn.ParameterList(map(nn.Parameter, [torch.rand(2), torch.rand(2)]))
