@@ -2142,14 +2142,18 @@ def histogramdd(
     density: bool | None = None,
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     # have to normalize manually because `sample` interpretation differs
-    # for a list of lists and a 2D array
+    # for a 1D list, a list of coordinate arrays, and a 2D array
     if normed is not None:
         raise ValueError("normed argument is deprecated, use density= instead")
 
     from ._normalizations import normalize_array_like, normalize_seq_array_like
 
     if isinstance(sample, (list, tuple)):
-        sample = normalize_array_like(sample).T
+        sample = normalize_array_like(sample)
+        if sample.ndim == 1:
+            sample = sample[:, None]
+        else:
+            sample = sample.T
     else:
         sample = normalize_array_like(sample)
 
@@ -2172,15 +2176,20 @@ def histogramdd(
 
     dd_range: list[float] | tuple[float, ...] | None
     w_kwd: dict[str, torch.Tensor]
-    if weights is not None:
-        # range=... is required : interleave min and max values per dimension
+    if range is not None:
+        dd_range = range.flatten().tolist()
+    elif weights is not None:
+        # interleave the sample min and max values per dimension
         mm = sample.aminmax(dim=0)
         edges = torch.cat(mm).reshape(2, -1).T.flatten()
         dd_range = tuple(edges.tolist())
+    else:
+        dd_range = None
+
+    if weights is not None:
         weights = _util.cast_if_needed(weights, sample.dtype)
         w_kwd = {"weight": weights}
     else:
-        dd_range = range.flatten().tolist() if range is not None else None
         w_kwd = {}
 
     # torch.histogramdd accepts an int/sequence of bins and an optional range.
