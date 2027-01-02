@@ -923,9 +923,17 @@ def return_and_correct_aliasing(func, args, kwargs, out):
     schema_info = get_alias_info(func)
 
     def get_arg_from_alias(output_alias, schema_info, args, kwargs):
-        new_args, new_kwargs = torch.fx.operator_schemas.normalize_function(  # type: ignore[misc]
+        normalized = torch.fx.operator_schemas.normalize_function(  # type: ignore[misc]
             func, args=args, kwargs=kwargs
         )
+        if normalized is None:
+            # normalize_function returns None when it cannot map the call to a
+            # schema (e.g. out= overloads with generic signatures). Keep the
+            # original arguments so functionalization can still correct the
+            # output aliasing instead of crashing on an unconditional unpack.
+            new_args, new_kwargs = args, kwargs or {}
+        else:
+            new_args, new_kwargs = normalized
 
         arg_indices = [
             i for i, a in enumerate(schema_info.args) if output_alias in a.alias_set
