@@ -496,9 +496,7 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
         cases = [(torch.float32, torch.float8_e8m0fnu, "to_nearest_even")]
         if cc < 100:
             cases.append((torch.float32, torch.float8_e8m0fnu, "toward_positive"))
-        # FIXME: from sm_89 with ptxas 13, but Triton 3.9 compiles sm_89 with
-        # ptxas 12.9 (see ptx_cvt.CVT).
-        if cc < 90:
+        if cc < 89 or ptx_cvt.triton_ptx_version(cc) < 90:
             cases.append((torch.float32, torch.float8_e5m2, "toward_zero"))
         for src, dst, mode in cases:
             with self.subTest(dst=dst, mode=mode):
@@ -541,9 +539,7 @@ class TestRoundedConversionInductorCUDAOnly(_RoundedConversionTestMixin, TestCas
             ]
         else:
             expectations.append((f32, f16, "toward_zero", r"cvt\.rz\.f16\.f32", None))
-        # FIXME: from sm_89 with ptxas 13, but Triton 3.9 compiles sm_89 with
-        # ptxas 12.9 (see ptx_cvt.CVT).
-        if cc >= 90:
+        if cc >= 89 and ptx_cvt.triton_ptx_version(cc) >= 90:
             rn_e4m3 = r"cvt\.rn\.satfinite\.e4m3x2\.f32" + PACKED
             rn_e5m2 = r"cvt\.rn\.satfinite\.e5m2x2\.f32" + PACKED
             expectations += [

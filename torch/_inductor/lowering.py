@@ -300,20 +300,24 @@ def decode_dtype(dtype: int | torch.dtype) -> torch.dtype:
     return dtype
 
 
-def is_integer_type(x: object) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int]:
+def is_integer_type(
+    x: object,
+) -> TypeGuard[TensorBox | IRNode | sympy.Expr | int | torch.SymInt | torch.SymBool]:
     if isinstance(x, (TensorBox, IRNode)):
         return is_integer_dtype(x.get_dtype()) or is_boolean_dtype(x.get_dtype())
     elif isinstance(x, sympy.Expr):
         return x.is_integer is True  # type: ignore[attr-defined]
     else:
-        return isinstance(x, int)
+        return isinstance(x, (int, torch.SymInt, torch.SymBool))
 
 
-def is_boolean_type(x: object) -> TypeGuard[TensorBox | IRNode | bool]:
+def is_boolean_type(
+    x: object,
+) -> TypeGuard[TensorBox | IRNode | bool | torch.SymBool]:
     if isinstance(x, (TensorBox, IRNode)):
         return is_boolean_dtype(x.get_dtype())
     else:
-        return isinstance(x, bool)
+        return isinstance(x, (bool, torch.SymBool))
 
 
 def get_promoted_dtype(
@@ -383,6 +387,9 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     to Triton. Realized zero-dimensional CPU buffers can instead be registered
     by the scheduler and unwrapped by `should_unwrap_unspec_arg`. Immutable
     tensor constants are already safe: codegen loads a copy on the kernel's device.
+
+    A nested lowering can see a CPU scalar already broadcast to [1]. Keep
+    that view so codegen can still recognize the underlying scalar.
     """
     cur_device = x.get_device()
     if not isinstance(x.data, ir.ReinterpretView):
@@ -417,6 +424,10 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
         and cur_device != device
         and (len(size) == 0 or (len(size) == 1 and size[0] == 1))
     ):
+        # A 0-dim view can have a different storage offset from its backing
+        # buffer, so it still needs the copy.
+        if len(size) == 1 and V.graph.is_zero_dim_cpu_buffer(x.data.get_name()):
+            return x
         return TensorBox(ir.StorageBox(ir.DeviceCopy.create(x, cur_device, False)))
     return x
 
@@ -777,16 +788,14 @@ def promote_constants(
                 )
             )
         elif isinstance(x, (sympy.Basic, *SymTypes)):
-            out.append(
-                ExpandView.create(
-                    IndexingConstant(
-                        index=_sym_to_expr(x),
-                        dtype=tensor_dtype,
-                        device=ex.get_device_or_error(),
-                    ),
-                    list(ex.get_size()),
-                )
+            const = IndexingConstant(
+                index=_sym_to_expr(x),
+                dtype=tensor_dtype,
+                device=ex.get_device_or_error(),
             )
+            if should_round_scalar:
+                const = make_pointwise(lambda c: c, force_output_cast=True)(const)
+            out.append(ExpandView.create(const, list(ex.get_size())))
         else:
             out.append(x)
 
@@ -4925,12 +4934,13 @@ def _full(fill_value, device, dtype, size):
         def inner_fn(index):
             return ops.constant(value, dtype)
 
-    elif isinstance(value, sympy.Basic):
+    elif isinstance(value, (sympy.Basic, *SymTypes)):
+        expr = _sym_to_expr(value)
 
         def inner_fn(index):
             if dtype in (torch.int32, torch.int64):
-                return ops.index_expr(value, dtype)
-            return ops.value_expr(value, dtype)
+                return ops.index_expr(expr, dtype)
+            return ops.value_expr(expr, dtype)
 
     else:
         if len(value.get_size()) != 0:
@@ -4968,12 +4978,7 @@ def tensor_constructor(fill_value):
         dtype = dtype or torch.get_default_dtype()
         if len(size) == 1 and isinstance(size[0], (list, tuple, torch.Size)):
             size = tuple(size[0])
-        # See https://github.com/pytorch/pytorch/issues/118102
-        # All sizes at lowering time should be sympy.Symbol, not SymInt!
-        for s in size:
-            if isinstance(s, torch.SymInt):
-                raise AssertionError("expected: not isinstance(s, torch.SymInt)")
-        size = [sympy.expand(s) for s in size]
+        size = [sympy.expand(_sym_to_expr(s)) for s in size]
         full_pointwise = _full(fill_value, decode_device(device), dtype, size)
 
         if pin_memory:
@@ -5127,7 +5132,7 @@ def copy_strided(x, stride):
     return ir.ExternKernel.require_stride_order(x, stride_order)
 
 
-@register_lowering([torch.full, aten.full])
+@register_lowering([torch.full, aten.full], symint_args=True)
 def full(size, fill_value, **kwargs):
     if kwargs.get("dtype") is None:
         raise AssertionError("dtype should be handled by decomposition")
@@ -5464,12 +5469,20 @@ def _unsafe_index_put_(self, indices, values, accumulate=False):
 
 
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
+    """Lower an index_put into a Scatter that writes values into self in place.
+
+    With may_realize, values that read self are realized first, unless every
+    index is a view of a randperm and values reads self only at the element
+    being written (see ir.reads_only_where_it_writes).
+    """
+    check_values_reads = False
     if may_realize:
 
         def indice_slice_from_randperm(indice):
             # Refer to: https://github.com/pytorch/pytorch/pull/139366#discussion_r1825424660
-            # For this specific pattern, indices is unique as coming from torch.randperm.
-            # However, as the content of the indices is unknown, we have to check this specific pattern.
+            # The content of the indices is unknown, so look for this specific pattern:
+            # a plain slice of torch.randperm has no duplicates. Other views of it are
+            # accepted too, and a stride-0 expand or overlapping as_strided does repeat.
             if isinstance(indice, TensorBox) and isinstance(indice.data, ir.BaseView):
                 indice = indice.data.unwrap_view()
                 return (
@@ -5480,15 +5493,18 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
                 )
             return False
 
-        if ir.try_get_name(self) in values.get_read_names() and not all(
-            indice_slice_from_randperm(indice) for indice in indices
-        ):
+        if ir.try_get_name(self) in values.get_read_names():
             # Fix issue: https://github.com/pytorch/pytorch/issues/138908
             # When self and values have memory overlapping, indices may
             # contain duplicate values, potentially causing incorrect results since
             # the load of `values` might contain modified value from the store of `self`.
             # To address this, store values in a temporary buffer in such cases.
-            values.realize()
+            # Without duplicates, values can still read an element that another
+            # index writes; that is checked once the scatter is known.
+            if all(indice_slice_from_randperm(indice) for indice in indices):
+                check_values_reads = True
+            else:
+                values.realize()
 
     # Dispatch to masked fill for single boolean index with single value
     if (
@@ -5565,6 +5581,10 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
     # see expand()
     values = expand(values, expected_vals_size, graph_fanout=True)
     # all guards are set above during broadcast_tensors and expand
+    if check_values_reads and not ir.reads_only_where_it_writes(
+        self, values.make_loader(), expected_vals_size, inner_fn
+    ):
+        values.realize()
 
     device = self.get_device()
     if device is None:
@@ -8472,7 +8492,7 @@ def _floor_div_floating(a, b):
     return make_pointwise(fn)(a, b, nan, neg_one, zero)
 
 
-@register_lowering(aten.div, broadcast=True)
+@register_lowering(aten.div, broadcast=True, symint_args=True)
 def div_mode(a, b, rounding_mode=None):
     both_integer = is_integer_type(a) and is_integer_type(b)
     both_boolean = is_boolean_type(a) and is_boolean_type(b)
@@ -8498,7 +8518,7 @@ def div_mode(a, b, rounding_mode=None):
     return div(a, b)
 
 
-@register_lowering([aten.mul], broadcast=True)
+@register_lowering([aten.mul], broadcast=True, symint_args=True)
 def mul(a, b):
     both_bool = is_boolean_type(a) and is_boolean_type(b)
     if both_bool:
@@ -8577,6 +8597,7 @@ register_pointwise_op("truediv")
     [aten.true_divide, aten.div.Tensor],
     broadcast=True,
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+    symint_args=True,
 )
 def div(a, b):
     a, b = promote_constants(
@@ -8585,7 +8606,7 @@ def div(a, b):
     return div_prim(a, b)
 
 
-@register_lowering([aten.fmod, prims.fmod], broadcast=True)
+@register_lowering([aten.fmod, prims.fmod], broadcast=True, symint_args=True)
 def fmod(a, b):
     is_integral = is_boolean_type(a) or is_integer_type(a)
 
@@ -9446,12 +9467,12 @@ def signbit(x):
 
 register_lowering(aten._neg_view)(neg)
 
-register_pointwise(aten.le, override_return_dtype=torch.bool)
-register_pointwise(aten.lt, override_return_dtype=torch.bool)
-register_pointwise(aten.ge, override_return_dtype=torch.bool)
-gt = register_pointwise(aten.gt, override_return_dtype=torch.bool)
-register_pointwise(aten.eq, override_return_dtype=torch.bool)
-register_pointwise(aten.ne, override_return_dtype=torch.bool)
+register_pointwise(aten.le, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.lt, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.ge, override_return_dtype=torch.bool, symint_args=True)
+gt = register_pointwise(aten.gt, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.eq, override_return_dtype=torch.bool, symint_args=True)
+register_pointwise(aten.ne, override_return_dtype=torch.bool, symint_args=True)
 
 register_pointwise_numeric(aten.cosh)
 register_pointwise_numeric(aten.sinh)
@@ -10283,7 +10304,7 @@ def with_effects(token, op, *args, **kwargs):
     """
     from torch._higher_order_ops.effects import _get_effect, _get_schema
 
-    # Get effect type
+    # See Note [Custom op registrations in cache keys]
     effect_type = _get_effect(op)
     if effect_type is None and op is torch.ops.higher_order.invoke_subgraph:
         from torch._guards import InvokeSubgraphCache, TracingContext
