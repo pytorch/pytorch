@@ -384,6 +384,14 @@ class _PaddedConv(Function):
     @staticmethod
     # pyrefly: ignore [bad-override]
     def backward(ctx, grad_output: Tensor):
+        dev_type = grad_output.device.type
+        if (
+            torch._C._is_any_autocast_enabled()
+            and torch.amp.autocast_mode.is_autocast_available(dev_type)
+            and torch.is_autocast_enabled(dev_type)
+        ):
+            with torch.autocast(dev_type, enabled=False):
+                return _PaddedConv.backward(ctx, grad_output)
         input, weight = ctx.saved_tensors
         need_in, need_w, need_b = ctx.needs_input_grad[:3]
         grad_bias = (

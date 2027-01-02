@@ -112,6 +112,12 @@ class _ConvNd(Module):
             or input.is_complex()
             or weight.is_complex()
             or (bias is not None and bias.is_complex())
+            or (
+                self.padding_mode == "replicate"
+                and torch.are_deterministic_algorithms_enabled()
+                and (input.is_cuda or input.is_xpu)
+            )
+            or any(p < 0 for p in self._reversed_padding_repeated_twice)
             or input.ndim not in (weight.ndim, weight.ndim - 1)
         ):
             return None

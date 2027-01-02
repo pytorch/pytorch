@@ -4287,6 +4287,18 @@ class TestConvolutionNNDevice(NNTestCase):
         with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
             out_mut.sum().backward()
 
+        # Replicate padding stays deterministic on CUDA/XPU (matches F.pad)
+        if padding_mode == "replicate" and torch.device(device).type in ("cuda", "xpu"):
+            prev_det = torch.are_deterministic_algorithms_enabled()
+            prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+            torch.use_deterministic_algorithms(True)
+            try:
+                x_det = x.clone().requires_grad_(True)
+                conv(x_det).sum().backward()
+                self.assertIsNotNone(x_det.grad)
+            finally:
+                torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+
     @dtypes(torch.float64)
     @parametrize_test("padding_mode", ["reflect", "replicate", "circular"])
     def test_conv2d_nonzero_padding_mode_gradgrad_and_vmap(
@@ -4368,9 +4380,10 @@ class TestConvolutionNNDevice(NNTestCase):
                 F.pad(x_ref, (1, 1, 1, 1), mode=padding_mode), w_ref, b_ref, 1, 0
             )
             y_new = conv(x_new)
+            go = make_tensor(y_ref.shape, device=device, dtype=y_ref.dtype)
+            y_ref.backward(go)
+            y_new.backward(go)
         self.assertEqual(y_new.dtype, y_ref.dtype)
-        y_ref.sum().backward()
-        y_new.sum().backward()
         self.assertEqual(y_new, y_ref, atol=1e-2, rtol=1e-2)
         self.assertEqual(x_new.grad, x_ref.grad, atol=2e-2, rtol=2e-2)
         self.assertEqual(conv.weight.grad, w_ref.grad, atol=2e-2, rtol=2e-2)
