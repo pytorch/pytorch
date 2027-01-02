@@ -464,6 +464,23 @@ class TestExportAPIDynamo(common_utils.TestCase):
         onnx_testing.assert_onnx_program(onnx_program)
 
 
+class TestSoftplusTorchScript(common_utils.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_threshold_switches_to_linear_branch(self):
+        import onnx
+        from onnx.reference import ReferenceEvaluator
+
+        x = torch.tensor([-1.0, 0.25, 0.5, 1.0, 3.0])
+        model = torch.nn.Softplus(beta=2.0, threshold=1.0)
+        output = io.BytesIO()
+        torch.onnx.export(model, (x,), output, input_names=["x"], dynamo=False)
+        (actual,) = ReferenceEvaluator(onnx.load_from_string(output.getvalue())).run(
+            None, {"x": x.numpy()}
+        )
+        self.assertEqual(torch.from_numpy(actual), model(x))
+
+
 class TestCustomTranslationTable(common_utils.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
