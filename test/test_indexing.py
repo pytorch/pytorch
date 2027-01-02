@@ -2305,11 +2305,10 @@ class TestIndexingDevice(TestCase):
 
     @expectedFailureMPS  # See https://github.com/pytorch/pytorch/issues/161029
     def test_index_add_deterministic(self, device: torch.device) -> None:
-        for dim in range(3):
+        for dim, alpha in product(range(3), (1, random.random() + 1)):
             x, index, src = self._prepare_data_for_index_copy_and_add_deterministic(
                 dim, device
             )
-            alpha = random.random() + 1
             # on CPU it should be deterministic regardless of the deterministic mode
             with DeterministicGuard(True):
                 y0 = torch.index_add(x, dim, index, src, alpha=alpha)
@@ -2628,6 +2627,36 @@ class TestIndexingDevice(TestCase):
 
 class TestIndexingCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    # Deterministic CUDA index_add_ passes `source` straight to index_put_ for
+    # unit alpha; check it skips `source * alpha` and still matches bitwise.
+    @skipIfTorchDynamo("profiles eager ATen dispatch")
+    @dtypes(torch.float32, torch.bfloat16, torch.int64)
+    def test_index_add_deterministic_unit_alpha(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        base = make_tensor((8, 16), device=device, dtype=dtype)
+        src = make_tensor((32, 16), device=device, dtype=dtype)
+        idx = torch.randint(0, 8, (32,), device=device)
+        cases = [(1, False), (2, True)]
+        if dtype.is_floating_point:
+            cases.append((1.0, False))
+        with DeterministicGuard(True):
+            for alpha, expect_mul in cases:
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CPU],
+                    record_shapes=True,
+                ) as prof:
+                    out = base.clone().index_add_(0, idx, src, alpha=alpha)
+                ran_mul = any(
+                    e.name == "aten::mul"
+                    and e.input_shapes
+                    and e.input_shapes[0] == list(src.shape)
+                    for e in prof.events()
+                )
+                self.assertEqual(ran_mul, expect_mul, msg=f"alpha={alpha!r}")
+                ref = base.clone().index_put_((idx,), src * alpha, accumulate=True)
+                self.assertEqual(out, ref, atol=0, rtol=0)
 
     def _skip_unless_sorted_index_add_arch(self):
         if not evaluate_gfx_arch_within(["gfx942", "gfx950"]):
