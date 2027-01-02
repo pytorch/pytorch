@@ -1446,10 +1446,15 @@ def aot_dispatch_subclass(
         def inner_fw_only(*args: Any) -> Any:
             return call_and_expect_output_descs(fw_only, args)
 
-        # Intentionally omit fw_out_subclass_metas: fw_only returns only user
-        # outputs (without mutated inputs or intermediate bases), whereas
-        # meta.subclass_fw_graph_out_meta includes all forward graph outputs.
-        return inner_fn(inner_fw_only, primals, use_trace_joint=False)
+        start = meta.num_mutated_inp_runtime_indices
+        return inner_fn(
+            inner_fw_only,
+            primals,
+            use_trace_joint=False,
+            fw_out_subclass_metas=meta.subclass_fw_graph_out_meta[
+                start : start + meta.num_outputs
+            ],
+        )
 
     if is_joint_structure:
         primals_wrapped: list[FxValue] = typing.cast(list[FxValue], args[0])

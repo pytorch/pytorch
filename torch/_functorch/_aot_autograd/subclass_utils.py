@@ -311,6 +311,24 @@ def _filter_by_symint_placeholders(
     ]
 
 
+def _size_stride_symints(
+    t: Tensor | TraceableWrapperSubclass,
+    meta: PlainTensorMeta | SubclassCreationMeta | None,
+) -> tuple[Sequence[tuple[int, IntLikeType]], Sequence[tuple[int, IntLikeType]]]:
+    if meta is None:
+        return enumerate_filter_symints(t.size()), enumerate_filter_symints(t.stride())
+    if isinstance(meta, PlainTensorMeta):
+        sizes: Sequence[bool] = meta.size_symbol_placeholders
+        strides: Sequence[bool] = meta.stride_symbol_placeholders
+    else:
+        sizes = compute_symint_placeholders(meta.outer_size)
+        strides = compute_symint_placeholders(meta.outer_stride)
+    return (
+        _filter_by_symint_placeholders(t.size(), sizes, "size"),
+        _filter_by_symint_placeholders(t.stride(), strides, "stride"),
+    )
+
+
 # Intended to make it easier to define function that is
 # either (AOTInput -> AOTInput) or (AOTOutput -> AOTOutput)
 # but not the other combos
@@ -381,26 +399,13 @@ def unwrap_tensor_subclasses(
                     desc, (SubclassGetAttrAOTInput, SubclassGetAttrAOTOutput)
                 )
             ):
-                if subclass_meta is not None:
-                    if not isinstance(subclass_meta, PlainTensorMeta):
-                        raise AssertionError(
-                            f"expected PlainTensorMeta, got {type(subclass_meta)}"
-                        )
-                    sizes: Sequence[tuple[int, IntLikeType]] = (
-                        _filter_by_symint_placeholders(
-                            t.size(), subclass_meta.size_symbol_placeholders, "size"
-                        )
+                if subclass_meta is not None and not isinstance(
+                    subclass_meta, PlainTensorMeta
+                ):
+                    raise AssertionError(
+                        f"expected PlainTensorMeta, got {type(subclass_meta)}"
                     )
-                    strides: Sequence[tuple[int, IntLikeType]] = (
-                        _filter_by_symint_placeholders(
-                            t.stride(),
-                            subclass_meta.stride_symbol_placeholders,
-                            "stride",
-                        )
-                    )
-                else:
-                    sizes = enumerate_filter_symints(t.size())
-                    strides = enumerate_filter_symints(t.stride())
+                sizes, strides = _size_stride_symints(t, subclass_meta)
                 out[0].extend(s for _, s in sizes)
                 out[0].extend(s for _, s in strides)
                 if isinstance(desc, AOTInput):
@@ -445,24 +450,7 @@ def unwrap_tensor_subclasses(
             flatten_subclass(inner_value, n_desc, inner_meta, out=out)
 
         if append_symints:
-            if subclass_meta is not None:
-                outer_sizes: Sequence[tuple[int, IntLikeType]] = (
-                    _filter_by_symint_placeholders(
-                        t.size(),
-                        compute_symint_placeholders(subclass_meta.outer_size),
-                        "size",
-                    )
-                )
-                outer_strides: Sequence[tuple[int, IntLikeType]] = (
-                    _filter_by_symint_placeholders(
-                        t.stride(),
-                        compute_symint_placeholders(subclass_meta.outer_stride),
-                        "stride",
-                    )
-                )
-            else:
-                outer_sizes = enumerate_filter_symints(t.size())
-                outer_strides = enumerate_filter_symints(t.stride())
+            outer_sizes, outer_strides = _size_stride_symints(t, subclass_meta)
             out[0].extend(s for _, s in outer_sizes)
             out[0].extend(s for _, s in outer_strides)
             out[1].extend(SubclassSize(desc, i) for i, _ in outer_sizes)
@@ -508,18 +496,9 @@ def runtime_unwrap_tensor_subclasses(
         if not is_traceable_wrapper_subclass(x):
             out.append(x)
             if append_symints and isinstance(subclass_meta, PlainTensorMeta):
-                out.extend(
-                    r
-                    for _, r in _filter_by_symint_placeholders(
-                        x.size(), subclass_meta.size_symbol_placeholders, "size"
-                    )
-                )
-                out.extend(
-                    r
-                    for _, r in _filter_by_symint_placeholders(
-                        x.stride(), subclass_meta.stride_symbol_placeholders, "stride"
-                    )
-                )
+                sizes, strides = _size_stride_symints(x, subclass_meta)
+                out.extend(s for _, s in sizes)
+                out.extend(s for _, s in strides)
             return out
 
         if not isinstance(x, Tensor):
@@ -543,22 +522,9 @@ def runtime_unwrap_tensor_subclasses(
                     )
 
         if append_symints:
-            out.extend(
-                r
-                for _, r in _filter_by_symint_placeholders(
-                    x.size(),
-                    compute_symint_placeholders(subclass_meta.outer_size),
-                    "size",
-                )
-            )
-            out.extend(
-                r
-                for _, r in _filter_by_symint_placeholders(
-                    x.stride(),
-                    compute_symint_placeholders(subclass_meta.outer_stride),
-                    "stride",
-                )
-            )
+            sizes, strides = _size_stride_symints(x, subclass_meta)
+            out.extend(s for _, s in sizes)
+            out.extend(s for _, s in strides)
         return out
 
     xs_inner: list[int | Tensor | SymInt | CustomClassBase] = []
