@@ -5,6 +5,7 @@
 #include <torch/csrc/distributed/c10d/nccl2/WorkNCCL.hpp>
 
 #include <ATen/core/ivalue.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -111,8 +112,12 @@ void WorkNCCL::InputTensorShelf::appendCopy(InputTensorShelf& other) {
 }
 
 void WorkNCCL::InputTensorShelf::clear() {
-  std::lock_guard<std::mutex> lock(mutex);
-  tensors.clear();
+  // Dropping a Python-backed tensor can acquire the GIL.
+  std::vector<at::Tensor> released;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    released.swap(tensors);
+  }
 }
 
 WorkNCCL::State::State(
@@ -520,6 +525,54 @@ uint64_t WorkNCCL::getSequencenumber() const {
   return state_->seq;
 }
 
+void WorkNCCL::releaseInPlaceAllReduceInput() {
+  if (c10d::allow_inflight_collective_as_graph_input()) {
+    return;
+  }
+
+  auto* allocator = c10::cuda::CUDACachingAllocator::get();
+  if (allocator->name() != "native" || !allocator->isEnabled()) {
+    return;
+  }
+
+  // The value Future owns the same TensorImpl. The watchdog tracks the
+  // shelf and the Work state, but has no reference to that Future.
+  at::Tensor released;
+  {
+    std::lock_guard<std::mutex> lock(inputTensors_->mutex);
+    auto& inputs = inputTensors_->tensors;
+    if (inputs.size() != 1 || outputs_.size() != 1) {
+      return;
+    }
+    const auto& input = inputs.front();
+    if (!input.defined() || !input.is_same(outputs_.front()) ||
+        input.unsafeGetTensorImpl()->is_python_dispatch() ||
+        input.device() != state_->stream.device() || !input.has_storage()) {
+      return;
+    }
+    const auto& storage = input.storage();
+    if (storage.allocator() != allocator ||
+        storage.data_ptr().get_deleter() != allocator->raw_deleter()) {
+      return;
+    }
+    const auto allocation =
+        allocator->allocation_stream_info(storage.data_ptr().get());
+    if (!allocation || allocation->private_pool ||
+        allocation->capture_id != 0) {
+      return;
+    }
+    const auto current = status();
+    if (current == WorkStatus::ERROR || current == WorkStatus::TIMEDOUT) {
+      return;
+    }
+    if (allocation->stream != state_->stream.unwrap()) {
+      allocator->recordStream(storage.data_ptr(), state_->stream);
+    }
+    released = std::move(inputs.front());
+    inputs.pop_back();
+  }
+}
+
 c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   if (future_) {
     return future_;
@@ -548,8 +601,20 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   // come after those writes: consumers are ordered after them when they wait
   // on the future, and the caller's stream is not blocked here (DDP calls
   // getFuture() right after launching each bucket's allreduce).
-  at::cuda::CUDAStreamGuard guard(outputsStream_.value_or(state_->stream));
-  future_->markCompleted(c10::IValue(outputs_));
+  const auto stream = state_->stream;
+  const auto caller = at::cuda::getCurrentCUDAStream(stream.device_index());
+  {
+    at::cuda::CUDAStreamGuard guard(outputsStream_.value_or(stream));
+    future_->markCompleted(c10::IValue(outputs_));
+  }
+  if (inPlaceAllReduce_ && !outputsStream_ && !future_->hasError() &&
+      c10::cuda::captureStatusMayInitCtx(caller) ==
+          c10::cuda::CaptureStatus::None &&
+      (caller == stream ||
+       c10::cuda::captureStatusMayInitCtx(stream) ==
+           c10::cuda::CaptureStatus::None)) {
+    releaseInPlaceAllReduceInput();
+  }
   return future_;
 }
 

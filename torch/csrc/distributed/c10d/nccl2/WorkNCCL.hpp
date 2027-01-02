@@ -211,6 +211,7 @@ class WorkNCCL : public c10d::Work {
   // Make the current stream wait on the work's end event (the c10d "wait"
   // semantics for CUDA work: order subsequent current-stream ops after this).
   void synchronizeInternal();
+  void releaseInPlaceAllReduceInput();
 
   std::shared_ptr<State> state_;
   std::shared_ptr<InputTensorShelf> inputTensors_;
@@ -218,6 +219,7 @@ class WorkNCCL : public c10d::Work {
   std::optional<at::RecordFunction> recordFunction_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
   std::optional<at::cuda::CUDAStream> outputsStream_;
+  bool inPlaceAllReduce_{false};
 };
 
 class WorkNCCLQueue {
