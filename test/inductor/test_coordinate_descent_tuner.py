@@ -1188,6 +1188,169 @@ class TestCoordinateDescentTunerDevice(TestCase):
         for meta_min_rblock in observed_min_rblocks:
             self.assertEqual(meta_min_rblock, min_rblock)
 
+    @config.patch({"force_disable_caches": True})
+    def test_autotune_hides_scratch_ops_from_ignored_dispatch_mode(self, device):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class OpLog(TorchDispatchMode):
+            @classmethod
+            def ignore_compile_internals(cls):
+                return True
+
+            def __init__(self):
+                super().__init__()
+                self.ops = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        def fn(x):
+            return (x.sin() * x).sum(-1)
+
+        x = torch.randn(64, 4096, device=device)
+        ref = fn(x)
+        torch._dynamo.reset()
+        counters.clear()
+
+        compiled = torch.compile(fn, backend="inductor")
+        log0 = OpLog()
+        with log0:
+            out0 = compiled(x)
+        self.assertGreater(counters["inductor"]["coordesc_tuning_bench"], 0)
+        self.assertEqual(out0, ref)
+        self.assertEqual(
+            [op for op in log0.ops if op.startswith("aten.")],
+            [],
+            f"unexpected scratch ops seen on tuning call: {log0.ops}",
+        )
+
+    @config.patch({"force_disable_caches": True})
+    def test_sac_recompute_autotune_does_not_fail(self, device):
+        from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
+        from torch.utils.checkpoint import (
+            _CachedTorchDispatchMode,
+            checkpoint,
+            CheckpointPolicy,
+            create_selective_checkpoint_contexts,
+        )
+
+        def block_fn(x):
+            return (x.sin() * x).sum(-1)
+
+        # Part A: kernel tuned during SAC recompute under _CachedTorchDispatchMode.
+        torch._dynamo.reset()
+        counters.clear()
+        compiled = torch.compile(block_fn, backend="inductor")
+
+        def policy_recompute(ctx, func, *args, **kwargs):
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        def block(x):
+            return compiled(x)
+
+        orig_run = CachingAutotuner.run
+        fwd_tuners = []
+        capturing_fwd = True
+        tuned_under_cached_mode = False
+
+        def spy_run(tuner, *args, **kwargs):
+            nonlocal tuned_under_cached_mode
+            if capturing_fwd:
+                fwd_tuners.append(tuner)
+                return orig_run(tuner, *args, **kwargs)
+            in_cached_mode = any(
+                isinstance(m, _CachedTorchDispatchMode)
+                for m in _get_current_dispatch_mode_stack()
+            )
+            before = counters["inductor"]["coordesc_tuning_bench"]
+            result = orig_run(tuner, *args, **kwargs)
+            if in_cached_mode and counters["inductor"]["coordesc_tuning_bench"] > before:
+                tuned_under_cached_mode = True
+            return result
+
+        x = torch.randn(64, 4096, device=device, requires_grad=True)
+        with mock.patch.object(CachingAutotuner, "run", spy_run):
+            # Warm up outside checkpoint so SAC forward records no scratch ops.
+            compiled(x)
+            capturing_fwd = False
+            self.assertTrue(fwd_tuners, "expected forward CachingAutotuner")
+            out = checkpoint(
+                block,
+                x,
+                use_reentrant=False,
+                context_fn=lambda: create_selective_checkpoint_contexts(
+                    policy_recompute
+                ),
+            )
+            # Force the forward tuner to re-tune during SAC recompute.
+            for tuner in fwd_tuners:
+                tuner._cached_launcher = None
+                tuner.launchers[0].config.found_by_coordesc = False
+                tuner.coordesc_tuner.cached_benchmark_results.clear()
+            counters.clear()
+            out.sum().backward()
+        self.assertTrue(tuned_under_cached_mode)
+        self.assertEqual(x.grad, x.cos() * x + x.sin())
+
+        # Part B: kernel first tuned during SAC forward does not pass scratch ops to policy.
+        torch._dynamo.reset()
+        counters.clear()
+        compiled2 = torch.compile(block_fn, backend="inductor")
+        policy_ops = []
+
+        def block2(x):
+            return compiled2(x)
+
+        def policy_record(ctx, func, *args, **kwargs):
+            policy_ops.append(str(func))
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        x2 = torch.randn(64, 4096, device=device, requires_grad=True)
+        checkpoint(
+            block2,
+            x2,
+            use_reentrant=False,
+            context_fn=lambda: create_selective_checkpoint_contexts(policy_record),
+        )
+        self.assertGreater(counters["inductor"]["coordesc_tuning_bench"], 0)
+        self.assertEqual(
+            [op for op in policy_ops if op.startswith("aten.")],
+            [],
+            f"unexpected scratch ops passed to SAC policy: {policy_ops}",
+        )
+
+    @config.patch({"force_disable_caches": True})
+    def test_debug_mode_record_torchfunction_backward_autotune(self, device):
+        from torch.utils._debug_mode import DebugMode
+
+        def fn(x):
+            return (x.sin() * x).sum(-1)
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="inductor")
+        x1 = torch.randn(64, 4096, device=device, requires_grad=True)
+        out1 = compiled(x1)
+        counters.clear()
+        with DebugMode(record_torchfunction=True) as dm_tune:
+            out1.sum().backward()
+        tune_benches = counters["inductor"]["coordesc_tuning_bench"]
+
+        x2 = torch.randn(64, 4096, device=device, requires_grad=True)
+        out2 = compiled(x2)
+        counters.clear()
+        with DebugMode(record_torchfunction=True) as dm_cached:
+            out2.sum().backward()
+        cached_benches = counters["inductor"]["coordesc_tuning_bench"]
+
+        self.assertGreater(tune_benches, 0)
+        self.assertEqual(cached_benches, 0)
+        self.assertEqual(x1.grad, x1.cos() * x1 + x1.sin())
+        self.assertTrue(dm_tune.debug_string())
+        self.assertEqual(dm_tune.debug_string(), dm_cached.debug_string())
+        self.assertNotIn("empty", dm_tune.debug_string())
+        self.assertNotIn("zero_", dm_tune.debug_string())
+
 
 instantiate_device_type_tests(
     TestCoordinateDescentTunerDevice, globals(), allow_xpu=True, except_for="cpu"

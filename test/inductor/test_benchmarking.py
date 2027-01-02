@@ -1651,6 +1651,82 @@ class TestTritonBenchmarkingContext(TestCase):
         self.assertEqual(seen_active, [True])
         self.assertFalse(collector.active)
 
+    def test_benchmark_cpu_and_do_bench_using_profiling_hide_ignored_modes(self):
+        from torch._inductor import utils as inductor_utils
+        from torch.utils._python_dispatch import (
+            _get_current_dispatch_mode_stack,
+            TorchDispatchMode,
+        )
+
+        class RecordingMode(TorchDispatchMode):
+            def __init__(self, ignore):
+                self._ignore = ignore
+                self.ops = []
+
+            def ignore_compile_internals(self):
+                return self._ignore
+
+            def __enter__(self):
+                torch._C._push_on_torch_function_stack(self)
+                try:
+                    return super().__enter__()
+                except BaseException:
+                    torch._C._pop_torch_function_stack()
+                    raise
+
+            def __exit__(self, *args):
+                try:
+                    super().__exit__(*args)
+                finally:
+                    torch._C._pop_torch_function_stack()
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                self.ops.append(("fn", getattr(func, "__name__", str(func))))
+                return func(*args, **(kwargs or {}))
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.ops.append(("dispatch", str(func)))
+                return func(*args, **(kwargs or {}))
+
+        def fake_do_bench_using_profiling(fn, warmup, rep, is_vetted_benchmarking):
+            fn()
+            return 1.0
+
+        def work():
+            torch.empty((2,)).zero_()
+
+        ignored = RecordingMode(ignore=True)
+        kept = RecordingMode(ignore=False)
+        with ignored, kept:
+            before_dispatch = _get_current_dispatch_mode_stack()
+            before_fn_len = torch._C._len_torch_function_stack()
+            Benchmarker().benchmark_cpu(work, warmup=0, rep=1)
+            self.assertEqual(_get_current_dispatch_mode_stack(), before_dispatch)
+            self.assertEqual(torch._C._len_torch_function_stack(), before_fn_len)
+        self.assertEqual(ignored.ops, [])
+        self.assertTrue(any(kind == "fn" for kind, _ in kept.ops))
+        self.assertTrue(any(kind == "dispatch" for kind, _ in kept.ops))
+
+        ignored.ops.clear()
+        kept.ops.clear()
+        with (
+            patch.object(
+                inductor_utils,
+                "_do_bench_using_profiling",
+                side_effect=fake_do_bench_using_profiling,
+            ),
+            ignored,
+            kept,
+        ):
+            before_dispatch = _get_current_dispatch_mode_stack()
+            before_fn_len = torch._C._len_torch_function_stack()
+            inductor_utils.do_bench_using_profiling(work)
+            self.assertEqual(_get_current_dispatch_mode_stack(), before_dispatch)
+            self.assertEqual(torch._C._len_torch_function_stack(), before_fn_len)
+        self.assertEqual(ignored.ops, [])
+        self.assertTrue(any(kind == "fn" for kind, _ in kept.ops))
+        self.assertTrue(any(kind == "dispatch" for kind, _ in kept.ops))
+
     def test_import_error_falls_back_to_nullcontext(self):
         with (
             self._patch_compile_iq(collector=None),

@@ -299,9 +299,6 @@ class DebugMode(TorchDispatchMode):
         return True
 
     def _record_call(self, call) -> None:
-        if _utils._IN_INDUCTOR_BENCHMARK:
-            return
-
         if str(call).startswith("profiler::_record_function"):
             return
 
@@ -830,19 +827,6 @@ class DebugMode(TorchDispatchMode):
             if hash_inputs:
                 _utils._TRITON_INPUT_HASH_FN = _old_input_hfn  # type: ignore[assignment]
             _utils._TRITON_OUTPUT_HASH_FN = _old_output_hfn
-
-    @staticmethod
-    @contextlib.contextmanager
-    def _benchmarking_inductor():
-        """
-        Context manager for disabling logging during inductor benchmarking,
-        so logs don't contain all kernels launched from autotuning.
-        """
-        try:
-            _utils._IN_INDUCTOR_BENCHMARK = True
-            yield
-        finally:
-            _utils._IN_INDUCTOR_BENCHMARK = False
 
     @property
     def logs(self):

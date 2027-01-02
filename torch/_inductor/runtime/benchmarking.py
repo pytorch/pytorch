@@ -17,7 +17,7 @@ import torch._inductor.config as inductor_config
 import torch.utils._pytree as pytree
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters
-from torch.utils._debug_mode import DebugMode
+from torch.utils._python_dispatch import _disable_compile_internal_modes
 from torch.utils._triton import has_triton, triton_compile_iq_collect_enabled
 
 
@@ -191,20 +191,29 @@ def _triton_benchmarking_context() -> Callable[
     return contextlib.nullcontext
 
 
+@contextlib.contextmanager
+def _benchmarking_context() -> Iterator[None]:
+    """Run benchmarking inside both the compile_iq collector context and
+    `_disable_compile_internal_modes()`."""
+    with _triton_benchmarking_context()(), _disable_compile_internal_modes():
+        yield
+
+
 def time_and_count(
     fn: Callable[Concatenate[Any, P], T],
 ) -> Callable[Concatenate[Any, P], T]:
     """
-    Wraps `fn` to increment the appropriate dynamo counters and to run it inside the
-    compile_iq benchmarking context (see `_triton_benchmarking_context`), so fbtriton's
-    collector skips the candidate launches it makes. It is expected that `fn` is a method
-    of `Benchmarker` or one of its subclasses; typing limitations prevent us from
+    Wraps `fn` to increment the appropriate dynamo counters and run it inside
+    `_benchmarking_context()` (see `_triton_benchmarking_context` and
+    `_disable_compile_internal_modes`). It is expected that `fn` is a method of
+    `Benchmarker` or one of its subclasses; typing limitations prevent us from
     declaring this directly.
 
-    NOTE: A new benchmarking entry point that is not wrapped with this decorator (or
-    does not enter `_triton_benchmarking_context()()` itself, as
-    `torch._inductor.utils.do_bench_using_profiling` does) leaks its candidate launches
-    into compile_iq collection.
+    NOTE: A new benchmarking entry point that is not wrapped with this decorator
+    (or does not enter `_benchmarking_context()` itself, as
+    `torch._inductor.utils.do_bench_using_profiling` does) leaks candidate
+    launches into compile_iq collection and scratch ATen ops into active
+    non-infra `ignore_compile_internals()` modes.
 
     NOTE: If you're tempted to add a dynamo_timed call here, this function can be
     called enough that the dynamo_timed overhead is not negligible.
@@ -214,7 +223,7 @@ def time_and_count(
     def wrapper(self: Any, *args: P.args, **kwargs: P.kwargs) -> T:
         fn_qual_name = f"{self.__class__.__name__}.{fn.__name__}"
         counters["inductor"][f"benchmarking.{fn_qual_name}"] += 1
-        with _triton_benchmarking_context()():
+        with _benchmarking_context():
             return fn(self, *args, **kwargs)
 
     return wrapper
@@ -298,6 +307,10 @@ class Benchmarker:
 
         Returns:
         - The runtime of `fn(*fn_args, **fn_kwargs)`, in milliseconds.
+
+        Note: like all `@time_and_count`-decorated `Benchmarker` methods, the
+        entire call runs inside `_benchmarking_context()` (see
+        `_disable_compile_internal_modes()` for which modes are hidden).
         """
         inferred_device: torch.device | None = None
         if device is not None:
@@ -335,21 +348,19 @@ class Benchmarker:
         warmup = kwargs.pop("warmup", inductor_config.inductor_default_autotune_warmup)
         rep = kwargs.pop("rep", inductor_config.inductor_default_autotune_rep)
 
-        # Surfacing all kernels during autotuning is super noisy; filtering these out.
-        with DebugMode._benchmarking_inductor():
-            # First, try a registered device-specific benchmarker
-            benchmark_fn: Callable[..., Any] | None = _BENCHMARK_DISPATCH.get(
-                inferred_device.type
-            )
-            if benchmark_fn is not None:
-                return benchmark_fn(self, _callable, warmup=warmup, rep=rep, **kwargs)
+        # First, try a registered device-specific benchmarker
+        benchmark_fn: Callable[..., Any] | None = _BENCHMARK_DISPATCH.get(
+            inferred_device.type
+        )
+        if benchmark_fn is not None:
+            return benchmark_fn(self, _callable, warmup=warmup, rep=rep, **kwargs)
 
-            # Backward-compatible default:
-            # - CPU  -> CPU benchmark path
-            # - else -> GPU benchmark path (legacy behavior retained for non-CPU)
-            if inferred_device == torch.device("cpu"):
-                return self.benchmark_cpu(_callable, warmup=warmup, rep=rep, **kwargs)
-            return self.benchmark_gpu(_callable, warmup=warmup, rep=rep, **kwargs)
+        # Backward-compatible default:
+        # - CPU  -> CPU benchmark path
+        # - else -> GPU benchmark path (legacy behavior retained for non-CPU)
+        if inferred_device == torch.device("cpu"):
+            return self.benchmark_cpu(_callable, warmup=warmup, rep=rep, **kwargs)
+        return self.benchmark_gpu(_callable, warmup=warmup, rep=rep, **kwargs)
 
     @time_and_count
     def benchmark_cpu(

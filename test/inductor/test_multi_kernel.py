@@ -93,12 +93,12 @@ def make_cpp_wrapper_test(orig_test, **extra_args):
     return fn
 
 
-def _benchmark_lock_call(events):
+def _benchmark_lock_call(events, *, clone_args=None, device_type="cuda"):
     def kernel(index):
         return SimpleNamespace(
-            clone_args=lambda *args, **kwargs: (args, kwargs),
+            clone_args=clone_args or (lambda *args, **kwargs: (args, kwargs)),
             run=lambda *args, **kwargs: events.append(f"run_{index}"),
-            device_props=SimpleNamespace(type="cuda"),
+            device_props=SimpleNamespace(type=device_type),
         )
 
     multi_kernel_call = object.__new__(MultiKernelCall)
@@ -277,6 +277,65 @@ class MultiKernelTestGeneric(TestCase):
             set_gpu_benchmark_lock_context(previous)
 
         self.assertEqual(events, ["lock_enter", "lock_exit"])
+
+    def test_benchmark_sub_kernels_disables_ignored_dispatch_modes(self):
+        from torch.utils._python_dispatch import (
+            _get_current_dispatch_mode_stack,
+            TorchDispatchMode,
+        )
+
+        class RecordingMode(TorchDispatchMode):
+            def __init__(self, ignore, *, push_fn_stack=False):
+                self._ignore = ignore
+                self._push_fn_stack = push_fn_stack
+                self.ops = []
+
+            def ignore_compile_internals(self):
+                return self._ignore
+
+            def __enter__(self):
+                if self._push_fn_stack:
+                    torch._C._push_on_torch_function_stack(self)
+                return super().__enter__()
+
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                if self._push_fn_stack:
+                    torch._C._pop_torch_function_stack()
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                self.ops.append(f"fn:{getattr(func, '__name__', func)}")
+                return func(*args, **(kwargs or {}))
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        def clone_args(*args, **kwargs):
+            self.assertFalse(torch.is_grad_enabled())
+            torch.empty((2,)).zero_()
+            return args, kwargs
+
+        multi_kernel_call = _benchmark_lock_call(
+            [], clone_args=clone_args, device_type="cpu"
+        )
+
+        ignored_mode = RecordingMode(ignore=True, push_fn_stack=True)
+        kept_mode = RecordingMode(ignore=False)
+        x = torch.zeros((2,), requires_grad=True)
+        with ignored_mode, kept_mode:
+            before_stack = _get_current_dispatch_mode_stack()
+            before_fn_len = torch._C._len_torch_function_stack()
+            timings = multi_kernel_call.benchmark_sub_kernels(x)
+            self.assertEqual(_get_current_dispatch_mode_stack(), before_stack)
+            self.assertEqual(torch._C._len_torch_function_stack(), before_fn_len)
+            self.assertTrue(torch.is_grad_enabled())
+
+        self.assertEqual(len(timings), 2)
+        self.assertTrue(all(t >= 0.0 for t in timings))
+        self.assertEqual(ignored_mode.ops, [])
+        self.assertIn("aten.empty.memory_format", kept_mode.ops)
+        self.assertIn("aten.zero_.default", kept_mode.ops)
 
 
 class MultiKernelTestOnlyCuda(TestCase):

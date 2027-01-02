@@ -43,6 +43,7 @@ from torch._prims_common import compute_required_storage_length
 from torch.utils import _pytree as pytree
 from torch.utils._debug_mode import get_active_debug_mode
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._python_dispatch import _disable_compile_internal_modes
 from torch.utils._triton import get_triton_version, has_triton_stable_tma_api
 
 from ..triton_bundler import TritonBundler
@@ -806,6 +807,17 @@ def _resolve_load_device(device: int | None, device_type: str) -> int | None:
     from torch._dynamo.device_interface import get_interface_for_device
 
     return get_interface_for_device(device_type.replace("hip", "cuda")).current_device()
+
+
+@contextlib.contextmanager
+def _autotune_context():
+    """Hide compile-internal modes and disable grad during autotuning/benchmarking.
+
+    Disabling grad prevents scratch clones and zeroing from attaching to autograd
+    (and also covers post-tuning ``reset_to_zero_args`` on live buffers).
+    """
+    with _disable_compile_internal_modes(), torch.no_grad():
+        yield
 
 
 class CachingAutotuner(KernelInterface):
@@ -2364,6 +2376,7 @@ class CachingAutotuner(KernelInterface):
             # configs are benchmarked through its launchers.
             self.precompile()
         with (
+            _autotune_context(),
             dynamo_timed(
                 "CachingAutotuner.benchmark_all_configs",
                 log_pt2_compile_event=True,
@@ -3192,6 +3205,21 @@ class CachingAutotuner(KernelInterface):
             self._debug_call = None
             debug_call.finalize(self.get_device_interface())
 
+    def _needs_combo_autotune(self) -> bool:
+        return bool(
+            self.inductor_meta.get("combo_tuning_groups")
+            and not getattr(
+                self.launchers[0].config, "found_by_combo_autotune", False
+            )
+        )
+
+    def _needs_coordesc_tune(self) -> bool:
+        return bool(
+            self._should_coordesc_tune
+            and self.inductor_meta.get("coordinate_descent_tuning", False)
+            and not getattr(self.launchers[0].config, "found_by_coordesc", False)
+        )
+
     def run(
         self,
         *args,
@@ -3259,46 +3287,51 @@ class CachingAutotuner(KernelInterface):
             ) is not DEFER:
                 return result
 
-        if len(self.launchers) != 1:
-            if len(self.launchers) == 0:
-                start_time = time.time_ns()
-                self.precompile()
-                self.precompile_time_taken_ns = time.time_ns() - start_time
-            if len(self.launchers) > 1:
-                for plugin in self._active_plugins():
-                    if (
-                        result := plugin.pre_autotune(
-                            self, *args, stream=stream, **kwargs
-                        )
-                    ) is not DEFER:
-                        return result
-                # Re-check: a plugin may have mutated launchers down to one.
+        if len(self.launchers) == 0:
+            start_time = time.time_ns()
+            self.precompile()
+            self.precompile_time_taken_ns = time.time_ns() - start_time
+        if len(self.launchers) > 1:
+            for plugin in self._active_plugins():
+                if (
+                    result := plugin.pre_autotune(
+                        self, *args, stream=stream, **kwargs
+                    )
+                ) is not DEFER:
+                    return result
+
+        if (
+            len(self.launchers) > 1
+            or self._needs_combo_autotune()
+            or self._needs_coordesc_tune()
+        ):
+            with _autotune_context():
                 if len(self.launchers) > 1:
                     self.autotune_to_one_config(*args, **kwargs)
 
-        if self.inductor_meta.get("combo_tuning_groups") and not getattr(
-            self.launchers[0].config, "found_by_combo_autotune", False
-        ):
-            with dynamo_timed(
-                "CachingAutotuner.combo_sequential_autotune",
-                log_pt2_compile_event=False,
-                metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
-                dynamo_compile_column_us="runtime_triton_autotune_time_us",
-                compile_id=self.compile_id,
-                is_backward=self.is_backward,
-                log_waitcounter=True,
-                waitcounter_name_override="triton_autotuner",
-            ):
-                self.launchers = [
-                    self._combo_sequential_autotune(self.launchers[0], *args, **kwargs)
-                ]
+                if self._needs_combo_autotune():
+                    with dynamo_timed(
+                        "CachingAutotuner.combo_sequential_autotune",
+                        log_pt2_compile_event=False,
+                        metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
+                        dynamo_compile_column_us="runtime_triton_autotune_time_us",
+                        compile_id=self.compile_id,
+                        is_backward=self.is_backward,
+                        log_waitcounter=True,
+                        waitcounter_name_override="triton_autotuner",
+                    ):
+                        self.launchers = [
+                            self._combo_sequential_autotune(
+                                self.launchers[0], *args, **kwargs
+                            )
+                        ]
 
-        if not getattr(
-            self.launchers[0].config, "found_by_coordesc", False
-        ) and self.inductor_meta.get("coordinate_descent_tuning", False):
-            self.launchers = [
-                self.coordinate_descent_tuning(self.launchers[0], *args, **kwargs)
-            ]
+                if self._needs_coordesc_tune():
+                    self.launchers = [
+                        self.coordinate_descent_tuning(
+                            self.launchers[0], *args, **kwargs
+                        )
+                    ]
 
         (launcher,) = self.launchers
         # Ensure the final launcher is marked as a winner for bundle filtering.
@@ -4385,14 +4418,17 @@ class DebugAutotuner(CachingAutotuner):
         return self.inductor_meta.get("kernel_name") or self.fn.__name__
 
     def _measure_bandwidth(self, launcher, kernel_name, /, *args, **kwargs):
-        ms = self.bench(launcher, *args, with_profiler=self.with_profiler, **kwargs)
-        # bench zeroes the reset_to_zero args and launches into them. Zero them again
-        # for the real launch, as benchmark_all_configs does after autotuning. Unlike
-        # cloning and restoring around bench, this also zeroes a non-zero buffer when
-        # tuning did not run (1 config or cache hit), but passing a non-zero buffer to
-        # reset_to_zero already violates Triton's contract and diverges across autotune
-        # cache hits and misses.
-        self.reset_to_zero_args(*args, **kwargs)
+        with _autotune_context():
+            ms = self.bench(
+                launcher, *args, with_profiler=self.with_profiler, **kwargs
+            )
+            # bench zeroes the reset_to_zero args and launches into them. Zero them again
+            # for the real launch, as benchmark_all_configs does after autotuning. Unlike
+            # cloning and restoring around bench, this also zeroes a non-zero buffer when
+            # tuning did not run (1 config or cache hit), but passing a non-zero buffer to
+            # reset_to_zero already violates Triton's contract and diverges across autotune
+            # cache hits and misses.
+            self.reset_to_zero_args(*args, **kwargs)
         num_in_out_ptrs = len(
             [
                 arg_name

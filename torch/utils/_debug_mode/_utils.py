@@ -25,9 +25,6 @@ if TYPE_CHECKING:
 
 REDISTRIBUTE_FUNC = "redistribute_input"
 
-# Tracks if we're in inductor benchmarking, and temporarily disables logging
-# (for ignoring autotuning kernel launches which don't affect the user-facing result)
-_IN_INDUCTOR_BENCHMARK: bool = False
 # For record_outputs, log_tensor_hashes hooks for triton kernels.
 # Stores kernel outputs in call.record["output"]
 _RECORD_TRITON_OUTPUTS: bool = False
