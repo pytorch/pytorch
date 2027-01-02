@@ -255,6 +255,16 @@ class RegionActivationMemoryBudgetTests(torch._dynamo.test_case.TestCase):
             cfn(x).backward()
 
 
+def get_act_mem(f):
+    out = f()
+    out.backward()
+    start_mem = torch.cuda.memory_stats()["requested_bytes.all.current"]
+    out = f()
+    act_mem = torch.cuda.memory_stats()["requested_bytes.all.current"] - start_mem
+    out.backward()
+    return act_mem
+
+
 @unittest.skipIf(not TEST_CUDA, "requires CUDA")
 class RegionActivationMemoryBudgetCUDAOnlyTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.CUDA
@@ -282,17 +292,6 @@ class RegionActivationMemoryBudgetCUDAOnlyTests(torch._dynamo.test_case.TestCase
                     for linear in self.linears:
                         x = linear(x).relu()
                     return x.sum()
-
-        def get_act_mem(f):
-            out = f()
-            out.backward()
-            start_mem = torch.cuda.memory_stats()["requested_bytes.all.current"]
-            out = f()
-            act_mem = (
-                torch.cuda.memory_stats()["requested_bytes.all.current"] - start_mem
-            )
-            out.backward()
-            return act_mem
 
         x = torch.randn(N, N, device="cuda")
 
@@ -334,17 +333,6 @@ class RegionActivationMemoryBudgetCUDAOnlyTests(torch._dynamo.test_case.TestCase
                     for linear in self.linears_b:
                         x = linear(x).relu()
                     return x.sum()
-
-        def get_act_mem(f):
-            out = f()
-            out.backward()
-            start_mem = torch.cuda.memory_stats()["requested_bytes.all.current"]
-            out = f()
-            act_mem = (
-                torch.cuda.memory_stats()["requested_bytes.all.current"] - start_mem
-            )
-            out.backward()
-            return act_mem
 
         x = torch.randn(N, N, device="cuda")
 
@@ -399,17 +387,6 @@ class RegionActivationMemoryBudgetCUDAOnlyTests(torch._dynamo.test_case.TestCase
                     return region(x).sum()
 
             return fn
-
-        def get_act_mem(f):
-            out = f()
-            out.backward()
-            start_mem = torch.cuda.memory_stats()["requested_bytes.all.current"]
-            out = f()
-            act_mem = (
-                torch.cuda.memory_stats()["requested_bytes.all.current"] - start_mem
-            )
-            out.backward()
-            return act_mem
 
         x = torch.randn(N, N, device="cuda")
 
