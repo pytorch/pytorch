@@ -6893,6 +6893,12 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             # there will be a resume function here
             return f(x)
 
+        opt_outer = torch.compile(outer, backend="eager")
+        x = torch.rand(2, 3)
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            for _ in range(5):
+                self.assertEqual(opt_outer(x, True), outer(x, True))
+
     def test_error_on_recompile(self):
         @torch.compile(backend="eager")
         def fn(a, b):
