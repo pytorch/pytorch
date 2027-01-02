@@ -222,7 +222,7 @@ void InputBuffer::validate_direct_accumulation(
       " and is now being accessed on thread ",
       current_thread);
 
-  if (at::accelerator::isAccelerator(device.type())) {
+  if (has_accelerator_stream(device.type())) {
     TORCH_INTERNAL_ASSERT(
         pos < opt_accum_streams.size() && opt_accum_streams[pos] &&
         pos < ready_streams.size() && ready_streams[pos]);
@@ -360,7 +360,7 @@ void InputBuffer::add(
   }
   const auto device = var.device();
   const auto device_type = device.type();
-  bool is_accelerator = at::accelerator::isAccelerator(device.type());
+  bool is_accelerator = has_accelerator_stream(device.type());
   //
   // Non-accelerator case
   //

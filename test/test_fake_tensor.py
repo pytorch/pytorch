@@ -299,6 +299,41 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                     self=inputs, tensor1=inputs, tensor2=inputs, scalars=scalars
                 )
 
+    @unittest.skipIf(torch.xpu._is_compiled(), "requires build without XPU")
+    def test_storage_on_backend_not_linked_in(self):
+        # Under fake mode the device guard no longer raises for an unlinked
+        # in-tree backend, so the missing allocator must raise instead of being
+        # used.
+        with FakeTensorMode():
+            with self.assertRaisesRegex(
+                RuntimeError, "no allocator registered for xpu"
+            ):
+                torch.UntypedStorage(4, device="xpu")
+
+    def test_device_guard_and_backward_on_backend_not_linked_in(self):
+        if torch._functorch.config.fake_tensor_propagate_real_tensors:
+            self.skipTest("propagate_real_tensors requires real accelerator tensors")
+        # CUDA and XPU are mutually exclusive in-tree builds, so at least one
+        # is always unlinked.
+        dev = "xpu" if not torch.xpu._is_compiled() else "cuda"
+        with FakeTensorMode():
+            # Index >= kFakeGuardImplMaxDevices (8) must not hit an internal
+            # assert in FakeGuardImpl::exchangeDevice/setDevice.
+            x = torch.empty(4, device=f"{dev}:8")
+            self.assertEqual(x[0].device, torch.device(f"{dev}:8"))
+            x.copy_(x)
+
+            # Single-root and multi-root eager backward must route to the CPU
+            # ready queue without hitting autograd ready-queue/stream asserts.
+            for suffix in ("", ":8"):
+                t = torch.randn(2, device=f"{dev}{suffix}", requires_grad=True)
+                torch.autograd.backward([(t * 2).sum(), (t * 3).sum()])
+                self.assertEqual(t.grad.device, t.device)
+
+                t2 = torch.randn(2, device=f"{dev}{suffix}", requires_grad=True)
+                (t2 * 2).sum().backward()
+                self.assertEqual(t2.grad.device, t2.device)
+
     @skipIfTorchDynamo("Dynamo wraps a MagicMock(spec=Tensor) local as a tensor")
     def test_fake_check_on_tensor_lookalike(self):
         # These pass isinstance(obj, Tensor) through __class__ but are not Tensors

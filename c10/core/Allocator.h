@@ -305,6 +305,9 @@ struct C10_API InefficientStdFunctionContext {
  */
 C10_API void SetAllocator(DeviceType t, Allocator* alloc, uint8_t priority = 0);
 C10_API Allocator* GetAllocator(const DeviceType& t);
+// Like GetAllocator, but returns nullptr instead of asserting (in debug builds)
+// when no allocator is set for `t`.
+C10_API Allocator* TryGetAllocator(const DeviceType& t);
 
 template <DeviceType t>
 struct AllocatorRegisterer {

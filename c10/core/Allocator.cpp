@@ -52,8 +52,12 @@ void SetAllocator(at::DeviceType t, at::Allocator* alloc, uint8_t priority) {
   }
 }
 
+at::Allocator* TryGetAllocator(const at::DeviceType& t) {
+  return allocator_array[static_cast<int>(t)];
+}
+
 at::Allocator* GetAllocator(const at::DeviceType& t) {
-  auto* alloc = allocator_array[static_cast<int>(t)];
+  auto* alloc = TryGetAllocator(t);
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(alloc, "Allocator for ", t, " is not set.");
   return alloc;
 }

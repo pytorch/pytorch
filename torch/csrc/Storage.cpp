@@ -151,7 +151,7 @@ static PyObject* THPStorage_pynew(
       case at::DeviceType::PrivateUse1:
       case at::DeviceType::MAIA:
       case at::DeviceType::MTIA:
-        allocator = c10::GetAllocator(device.type());
+        allocator = c10::TryGetAllocator(device.type());
         break;
       default:
         // NOLINTEND(bugprone-branch-clone)
@@ -163,6 +163,14 @@ static PyObject* THPStorage_pynew(
     }
 
     device_guard.reset_device(device);
+    // Under fake mode the guard above succeeds even for a backend that is not
+    // linked in (see Note [Fake guard for unlinked device types]).
+    TORCH_CHECK(
+        allocator,
+        THPStorageStr,
+        "(): no allocator registered for ",
+        device.type(),
+        ", so this device type cannot hold storage in this build");
   } else {
     allocator = c10::GetDefaultCPUAllocator();
   }

@@ -11,10 +11,23 @@
 #include <utility>
 #include <vector>
 
+#include <ATen/DeviceAccelerator.h>
 #include <c10/core/Stream.h>
+#include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <torch/csrc/autograd/variable.h>
 
 namespace torch::autograd {
+
+// True when `device_type` is an accelerator with a registered device guard
+// (i.e. linked or loaded in this process). Unlinked backends under
+// FakeTensorMode are never stored in device_guard_impl_registry (see Note
+// [Fake guard for unlinked device types]), so they have no accelerator streams
+// or events. InputBuffer::add, InputBuffer::validate_direct_accumulation, and
+// Engine::evaluate_function must all agree on this predicate.
+inline bool has_accelerator_stream(c10::DeviceType device_type) {
+  return at::accelerator::isAccelerator(device_type) &&
+      c10::impl::hasDeviceGuardImpl(device_type);
+}
 
 // Detect and handle stale non-capturing stream references during CUDA graph
 // capture. Autograd nodes snapshot the current stream at construction time.
