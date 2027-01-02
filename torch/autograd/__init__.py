@@ -294,10 +294,10 @@ def backward(
 
     .. note::
 
-        When ``inputs`` are provided and a given input is not a leaf,
-        the current implementation will call its grad_fn (even though it is not strictly needed to get these gradients).
-        It is an implementation detail on which the user should not rely.
-        See https://github.com/pytorch/pytorch/pull/60521#issuecomment-867061780 for more details.
+        When ``inputs`` are provided and a given input is not a leaf, its grad_fn
+        is not executed, unless it is also needed to compute the gradient of another
+        input. Hooks registered on that grad_fn Node therefore do not run, while hooks
+        registered on the input Tensor itself still do.
 
     Args:
         tensors (Sequence[Tensor] or Tensor or Sequence[GradientEdge] or GradientEdge): Tensors of which
@@ -308,9 +308,12 @@ def backward(
             ones that don't require grad. If a None value would be acceptable for all
             grad_tensors, then this argument is optional.
         retain_graph (bool, optional): If ``False``, the graph used to compute the grad
-            will be freed. Note that in nearly all cases setting this option to ``True``
-            is not needed and often can be worked around in a much more efficient
-            way. Defaults to the value of ``create_graph``.
+            will be freed. When a non-leaf input's ``grad_fn`` is skipped,
+            ``retain_graph=False`` does not free its saved tensors; they are kept alive
+            until that node is no longer referenced. Note that in nearly all cases
+            setting this option to ``True`` is not needed and often can be worked
+            around in a much more efficient way. Defaults to the value of
+            ``create_graph``.
         create_graph (bool, optional): If ``True``, graph of the derivative will
             be constructed, allowing to compute higher order derivative products.
             Defaults to ``False``.
