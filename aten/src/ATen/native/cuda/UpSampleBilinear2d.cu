@@ -1,7 +1,12 @@
 // Adapted from interp.cpp from Caffe util by Pauline Luc
 // Originally developed by George Papandreou
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <cmath>
 #include <cstdint>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <c10/util/TypeCast.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/AccumulateType.h>
 #include <ATen/ceil_div.h>
@@ -1608,6 +1613,144 @@ static void upsample_gen2d_aa_out_cuda_template(
   }
 }
 
+template <typename scalar_t, typename accscalar_t>
+struct AAFilterAxis {
+  int input_size;
+  accscalar_t scale;
+  accscalar_t support;
+  PackedTensorAccessor64<int, 2> spans;
+  PackedTensorAccessor64<scalar_t, 2> weights;
+};
+
+// Share the forward filter spans and normalized weights across all N*C planes.
+template <typename scalar_t, typename accscalar_t, typename InterpFilter>
+__global__ void aa_weights(
+    AAFilterAxis<scalar_t, accscalar_t> height,
+    AAFilterAxis<scalar_t, accscalar_t> width) {
+  auto& [input_size, scale, support, spans, weights] =
+      blockIdx.y == 0 ? height : width;
+  const int64_t out =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (out >= weights.size(0)) {
+    return;
+  }
+  int start, size;
+  accscalar_t center;
+  upsample_antialias::_compute_weights_span(
+      out, input_size, scale, support, start, size, center);
+  // At large coordinates rounding can widen a span beyond the filter width.
+  size = min(size, static_cast<int>(weights.size(1)));
+  spans[0][out] = start;
+  spans[1][out] = start + size;
+  upsample_antialias::_compute_weights<scalar_t, accscalar_t>(
+      weights[out].data(), scale, weights.size(1),
+      InterpFilter(), start - center, size);
+}
+
+// The half-open spans have monotone endpoints. Search the actual rounded
+// ends rather than inverting the scale (which can be zero with align_corners).
+__device__ int first_aa_output(const int* ends, int count, int input) {
+  int lo = 0;
+  while (lo < count) {
+    const int mid = lo + (count - lo) / 2;
+    if (ends[mid] <= input) {
+      lo = mid + 1;
+    } else {
+      count = mid;
+    }
+  }
+  return lo;
+}
+
+template <typename scalar_t, typename accscalar_t>
+__global__ void upsample_gen2d_aa_backward_gather(
+    int64_t numel,
+    PackedTensorAccessor64<scalar_t, 4> grad_input,
+    PackedTensorAccessor64<const scalar_t, 4> grad_output,
+    PackedTensorAccessor64<const int, 2> ys,
+    PackedTensorAccessor64<const scalar_t, 2> wy,
+    PackedTensorAccessor64<const int, 2> xs,
+    PackedTensorAccessor64<const scalar_t, 2> wx) {
+  const int width = grad_input.size(3);
+  const int height = grad_input.size(2);
+  // One writer per input element reduces contributions in row-major order.
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < numel; i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    const int x = i % width;
+    const int y = (i / width) % height;
+    const int64_t plane = i / width / height;
+    const int64_t n = plane / grad_input.size(1);
+    const int64_t c = plane % grad_input.size(1);
+    const int y0 = first_aa_output(ys[1].data(), wy.size(0), y);
+    const int x0 = first_aa_output(xs[1].data(), wx.size(0), x);
+    accscalar_t sum = 0;
+    for (int oy = y0; oy < wy.size(0) && ys[0][oy] <= y; ++oy) {
+      const accscalar_t w = wy[oy][y - ys[0][oy]];
+      for (int ox = x0; ox < wx.size(0) && xs[0][ox] <= x; ++ox) {
+        sum += w * wx[ox][x - xs[0][ox]] * grad_output[n][c][oy][ox];
+      }
+    }
+    grad_input[n][c][y][x] = static_cast<scalar_t>(sum);
+  }
+}
+
+template <typename InterpFilter>
+static void upsample_gen2d_aa_backward_deterministic(
+    const Tensor& grad_input,
+    const Tensor& grad_output,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  // An explicit scale can change the filter weights even if the size rounds down
+  // to the input size. With align_corners, only the sizes determine the mapping.
+  if (grad_input.sizes() == grad_output.sizes() &&
+      (align_corners ||
+       (scales_h.value_or(1.0) == 1.0 && scales_w.value_or(1.0) == 1.0))) {
+    grad_input.copy_(grad_output);
+    return;
+  }
+  constexpr int threads = 256;
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::Half, at::ScalarType::BFloat16, grad_output.scalar_type(),
+      "upsample_gen2d_aa_backward_gather", [&] {
+        using accscalar_t = at::acc_type<scalar_t, true>;
+        auto axis = [&](int dim, std::optional<double> factor) {
+          const int in = c10::checked_convert<int>(grad_input.size(dim), "int");
+          const int out = c10::checked_convert<int>(grad_output.size(dim), "int");
+          const auto scale = area_pixel_compute_scale<accscalar_t>(
+              in, out, align_corners, factor);
+          const auto support =
+              InterpFilter::size * accscalar_t(0.5) * std::max(scale, accscalar_t(1));
+          const int pitch = static_cast<int>(
+              std::min<double>(in, 2 * std::ceil(support) + 1));
+          auto spans = at::empty({2, out}, grad_input.options().dtype(at::kInt));
+          auto weights = at::empty({out, pitch}, grad_input.options());
+          AAFilterAxis<scalar_t, accscalar_t> params{
+              in, scale, support, spans.packed_accessor64<int, 2>(),
+              weights.packed_accessor64<scalar_t, 2>()};
+          return std::make_tuple(spans, weights, params);
+        };
+        const auto [ys, wy, height] = axis(2, scales_h);
+        const auto [xs, wx, width] = axis(3, scales_w);
+        const dim3 grid(
+            gather_num_blocks(std::max(wy.size(0), wx.size(0)), threads), 2);
+        aa_weights<scalar_t, accscalar_t, InterpFilter>
+            <<<grid, threads, 0, stream>>>(height, width);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        const auto numel = grad_input.numel();
+        upsample_gen2d_aa_backward_gather<scalar_t, accscalar_t>
+            <<<gather_num_blocks(numel, threads), threads, 0, stream>>>(
+                numel, grad_input.packed_accessor64<scalar_t, 4>(),
+                grad_output.packed_accessor64<const scalar_t, 4>(),
+                ys.template packed_accessor64<const int, 2>(),
+                wy.template packed_accessor64<const scalar_t, 2>(),
+                xs.template packed_accessor64<const int, 2>(),
+                wx.template packed_accessor64<const scalar_t, 2>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      });
+}
+
 // In the code below interp_filter_t distinguishes between bilinear and bicubic interpolations
 // InterpFilter as BilinearFilterFunctor <--> bilinear
 // InterpFilter as BicubicFilterFunctor <--> bicubic
@@ -1631,6 +1774,15 @@ static void upsample_gen2d_aa_backward_out_cuda_template(
   // grid.z == 0, which fails with "invalid argument".
   if (grad_input.numel() == 0) {
     return;
+  }
+
+  // See Note [Enabling Deterministic Operations]
+  if constexpr (
+      std::is_same_v<InterpFilter, upsample_antialias::BilinearFilterFunctor>) {
+    if (globalContext().deterministicAlgorithms()) {
+      return upsample_gen2d_aa_backward_deterministic<InterpFilter>(
+          grad_input, grad_output_, align_corners, scales_h, scales_w);
+    }
   }
 
   int output_height = output_size[0];
@@ -1749,9 +1901,6 @@ TORCH_IMPL_FUNC(_upsample_bilinear2d_aa_backward_out_cuda) (
     std::optional<double> scales_h,
     std::optional<double> scales_w,
     const Tensor& grad_input) {
-  // See Note [Writing Nondeterministic Operations]
-  // Nondeterministic because of atomicAdd usage
-  globalContext().alertNotDeterministic("upsample_bilinear2d_aa_backward_out_cuda");
   upsample_gen2d_aa_backward_out_cuda_template<upsample_antialias::BilinearFilterFunctor>(
       grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
 }
