@@ -946,16 +946,22 @@ class FileSystemReader(StorageReader):
         filename = f"{_metadata_fn}" if rank is None else f"__{rank}{_metadata_fn}"
         return cast(Path, self.fs.concat_path(self.path, filename))
 
+    def _load_metadata(self, path: str | os.PathLike, /) -> Metadata:
+        """Read and deserialize checkpoint metadata at ``path`` without mutating ``storage_meta``."""
+        with self.fs.create_stream(path, "rb") as metadata_file:
+            return pickle.load(metadata_file)
+
     # Implementing the abstract function in StorageReader
     def read_metadata(self, *args: Any, **kwargs: Any) -> Metadata:
         rank = kwargs.get("rank")
         path = self._get_metadata_path(rank)
-        with self.fs.create_stream(path, "rb") as metadata_file:
-            metadata = pickle.load(metadata_file)
+        metadata = self._load_metadata(path)
 
-        if getattr(metadata, "storage_meta", None) is None:
-            metadata.storage_meta = StorageMeta()
-        metadata.storage_meta.load_id = self.load_id
+        storage_meta = getattr(metadata, "storage_meta", None)
+        if storage_meta is None:
+            storage_meta = StorageMeta()
+            metadata.storage_meta = storage_meta
+        storage_meta.load_id = self.load_id
 
         return metadata
 
