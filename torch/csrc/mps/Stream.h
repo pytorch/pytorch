@@ -15,7 +15,3 @@ struct THPMPSStream : THPStream {
 extern PyObject* THPMPSStreamClass;
 
 void THPMPSStream_init(PyObject* module);
-
-inline bool THPMPSStream_Check(PyObject* obj) {
-  return THPMPSStreamClass && PyObject_IsInstance(obj, THPMPSStreamClass);
-}

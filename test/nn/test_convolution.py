@@ -12,6 +12,7 @@ import torch.backends.cudnn as cudnn
 import torch.nn as nn
 import torch.nn.functional as F
 from torch._prims_common import suggest_memory_format
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import ROCM_VERSION, tf32_on_and_off
 from torch.testing._internal.common_device_type import (
@@ -4630,6 +4631,59 @@ class TestConvolutionNNCUDA(NNTestCase):
                 (grad_weight,) = torch.autograd.grad(output, weight, grad_output)
                 self.assertEqual(output, expected)
                 self.assertEqual(grad_weight, expected_grad)
+
+    @onlyCUDA
+    @skipCUDAIfNoCudnn
+    @torch.backends.miopen.flags(immediate=True)
+    @parametrize_test("dim", [2, 3])
+    @parametrize_test("transposed", [False, True])
+    def test_conv_backward_grads_follow_backend_memory_format(
+        self, device, dim, transposed
+    ):
+        # Inputs with size-1 spatial dims (e.g. [8, 16, 1, 1]) are both contiguous
+        # and channels_last, so their strides alone don't say which layout the
+        # gradients should have. Eager and fake propagation must agree.
+        cl = torch.channels_last if dim == 2 else torch.channels_last_3d
+        ones = (1,) * dim
+        x = torch.randn(8, 16, *ones, device=device, dtype=torch.float)
+        w = torch.randn(16, 16, *(3,) * dim, device=device, dtype=torch.float)
+        grad = torch.randn(8, 16, *ones, device=device, dtype=torch.float)
+        if transposed:
+            # A contiguous weight with an ambiguous channels_last grad_output.
+            grad = grad.to(memory_format=cl)
+            expected_fmt = torch.contiguous_format
+        else:
+            w = w.to(memory_format=cl)
+            expected_fmt = cl
+        args = ([1] * dim, [1] * dim, [1] * dim, transposed, [0] * dim, 1)
+        mask = [True, True, False]
+        atol, rtol = (5e-5, 1e-5) if TEST_WITH_ROCM else (None, None)
+
+        backends = torch._C._ConvBackend
+        if TEST_WITH_ROCM:
+            expected = backends.MiopenTranspose if transposed else backends.Miopen
+        else:
+            expected = backends.CudnnTranspose if transposed else backends.Cudnn
+        with cudnn.flags(enabled=True, allow_tf32=False):
+            backend = torch._C._select_conv_backend(x, w, None, *args)
+            self.assertEqual(backend, expected)
+            fmt = torch._C._conv_determine_backend_memory_format(x, w, backend)
+            self.assertEqual(fmt, expected_fmt)
+            grads = torch.ops.aten.convolution_backward(grad, x, w, None, *args, mask)
+            with FakeTensorMode() as mode:
+                fakes = [mode.from_tensor(t) for t in (grad, x, w)]
+                fake_grads = torch.ops.aten.convolution_backward(
+                    *fakes, None, *args, mask
+                )
+        cpu = [t.cpu() for t in (grad, x, w)]
+        ref_grads = torch.ops.aten.convolution_backward(*cpu, None, *args, mask)
+        for got, ref, fake, t in zip(grads[:2], ref_grads[:2], fake_grads[:2], (x, w)):
+            expected_stride = torch.empty_like(t, memory_format=fmt).stride()
+            self.assertEqual(got.stride(), expected_stride)
+            self.assertEqual(fake.stride(), expected_stride)
+            # MIOpen may pick an fp32 algorithm (e.g. Winograd) whose error
+            # exceeds the default tolerance.
+            self.assertEqual(got, ref, atol=atol, rtol=rtol)
 
     @onlyCUDA
     @skipCUDAIfNoCudnn

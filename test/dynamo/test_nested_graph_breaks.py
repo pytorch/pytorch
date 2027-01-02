@@ -1,8 +1,10 @@
 # Owner(s): ["module: dynamo"]
 import abc
 import contextlib
+import dis
 import itertools
 import operator
+import types
 import unittest
 
 import torch
@@ -199,6 +201,33 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled(x, events), expected)
         self.assertEqual(events, eager_events)
         self.assertEqual(len(attempts), count)
+
+    def test_checks_a_function_once_per_inlined_call(self):
+        from unittest.mock import patch
+
+        from torch._dynamo.variables import UserFunctionVariable
+
+        def inner(x):
+            x = x + 1
+            x = x + 2
+            return x + 3
+
+        def outer(x):
+            x = inner(x)
+            return inner(x)
+
+        checked = []
+        check = UserFunctionVariable.should_allow_nested_graph_breaks
+
+        def counting_check(fn):
+            checked.append(fn.get_name())
+            return check(fn)
+
+        with patch.object(
+            UserFunctionVariable, "should_allow_nested_graph_breaks", counting_check
+        ):
+            torch.compile(outer, backend="eager")(torch.ones(1))
+        self.assertEqual(checked, ["inner", "inner"])
 
     @torch._dynamo.config.patch(trace_autograd_ops=False)
     def test_requires_grad_restart_before_backward(self):
@@ -1182,6 +1211,44 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
             self.assertTrue(
                 any(name in key for key in torch._dynamo.utils.counters["resumes"])
             )
+
+    @torch._dynamo.config.patch(nested_graph_breaks=True)
+    def test_return_after_graph_break_nested_no_swap_1(self):
+        # CPython never emits SWAP 1 and asserts oparg >= 2 on it.
+        @torch.compiler.disable
+        def f1(x):
+            return x + 1
+
+        def f2(x):
+            return f1(x * 2)
+
+        def f3(x):
+            y = f2(x)
+            return y - 3
+
+        codes = []
+
+        def hook(old_code, new_code):
+            codes.extend((old_code, new_code))
+
+        def swap_args(code):
+            for inst in dis.get_instructions(code):
+                if inst.opname == "SWAP":
+                    yield inst.arg
+            for const in code.co_consts:
+                if isinstance(const, types.CodeType):
+                    yield from swap_args(const)
+
+        handle = torch._dynamo.convert_frame.register_bytecode_hook(hook)
+        self.addCleanup(handle.remove)
+        opt_fn = torch.compile(f3, backend="eager")
+        x = torch.ones(4)
+        for _ in range(2):
+            self.assertEqual(opt_fn(x), f3(x))
+        resumes = torch._dynamo.utils.counters["resumes"]
+        self.assertTrue(any("resume_in_f3" in key for key in resumes))
+        self.assertTrue(codes)
+        self.assertNotIn(1, [arg for code in codes for arg in swap_args(code)])
 
     def test_disable_nested_graph_breaks(self):
         global f1, f2, f3, f4, f5

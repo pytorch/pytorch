@@ -10,7 +10,7 @@ import os
 import sys
 import textwrap
 from itertools import chain, count
-from typing import Any, Literal, TYPE_CHECKING
+from typing import Any, cast, Literal, TYPE_CHECKING
 
 import sympy
 
@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 
     from ..graph import GraphLowering
     from ..runtime.hints import TritonMeta
+    from ..runtime.triton_heuristics import InductorMeta
 
     # At most, the list nesting can go one layer deep.
     _OUTPUT_ARGS_TYPE = list[str | None | list[str | None]]
@@ -88,6 +89,28 @@ class DualWrapperCodeLine(WrapperLine):
         code.splice_aot(self.aot_code)
 
 
+# Mirror the scalar ABI of triton.backends.cpu.driver.ty_to_cpp, not tensor
+# storage types (e.g., i1 uses int32_t and fp16 uses float). Qualify integer
+# typedefs because a kernel parameter can shadow them in the C++ wrapper.
+_TRITON_CPU_SCALAR_TY_TO_CPP: dict[str, str] = {
+    "i1": "::int32_t",
+    "i8": "::int8_t",
+    "i16": "::int16_t",
+    "i32": "::int32_t",
+    "i64": "::int64_t",
+    "u1": "::uint32_t",
+    "u8": "::uint8_t",
+    "u16": "::uint16_t",
+    "u32": "::uint32_t",
+    "u64": "::uint64_t",
+    "fp16": "float",
+    "bf16": "float",
+    "fp32": "float",
+    "f32": "float",
+    "fp64": "double",
+}
+
+
 @dataclasses.dataclass
 class DeferredCpuTritonCallWrapper:
     """CPU counterpart of DeferredTritonCallWrapper in cpp_wrapper_gpu.py.
@@ -105,63 +128,59 @@ class DeferredCpuTritonCallWrapper:
     triton_meta: TritonMeta | None = None
     inductor_meta: dict[str, Any] | None = None
 
-    def _get_cpp_param_type(self, name: str, arg_type: Any) -> str:
+    def _get_cpp_param_type(
+        self, name: str, arg_type: Any, signature: dict[str, Any] | None = None
+    ) -> str:
         if isinstance(arg_type, torch_dtype):
             return f"const {name}_type_& {name}"
-        elif issubclass(arg_type, (SymbolicCallArg, sympy.Expr, int)):
-            return f"int64_t {name}"
-        elif arg_type is float:
+        # Check float signature types before sympy.Expr so unbacked float
+        # symbols (e.g. `x * y.item()`, where arg_type is sympy.Symbol) stay
+        # floating-point instead of being truncated to int64_t.
+        sig_ty = signature.get(name) if signature else None
+        if sig_ty == "fp64":
+            return f"double {name}"
+        if sig_ty in ("fp32", "f32", "fp16", "bf16") or arg_type is float:
             return f"float {name}"
-        elif arg_type is bool:
+        if issubclass(arg_type, (SymbolicCallArg, sympy.Expr, int)):
+            return f"int64_t {name}"
+        if arg_type is bool:
             return f"bool {name}"
-        else:
-            raise ValueError(
-                f"Unexpected arg type {arg_type} for CPU triton wrapper arg '{name}'"
-            )
-
-    def _resolve_arg_names(
-        self,
-    ) -> tuple[list[str], list[str], list[str]]:
-        """Return (wrapper_arg_names, kernel_arg_names, grid_arg_names).
-
-        Wrapper args exclude *declared* constexpr (the call site doesn't pass
-        them); kernel args additionally exclude *value-specialized* constexpr
-        (baked into the binary). Grid args are appended for `run_from_nativert`.
-        """
-        from torch._inductor.codecache import CpuTritonKernelCache
-
-        info = CpuTritonKernelCache.get(self.kernel_name)
-        if info is None:
-            raise AssertionError(
-                f"CpuTritonKernelCache not populated for {self.kernel_name}"
-            )
-        signature = info["signature"]
-        declared_constexpr_names = OrderedSet(
-            (self.inductor_meta or {}).get("declared_constexpr_names", [])
+        raise ValueError(
+            f"Unexpected arg type {arg_type} for CPU triton wrapper arg '{name}'"
         )
-        wrapper_arg_names = [
-            name for name in signature if name not in declared_constexpr_names
-        ]
-        kernel_arg_names = [name for name, ty in signature.items() if ty != "constexpr"]
-        grid_arg_names = list((self.inductor_meta or {}).get("extra_launcher_args", []))
-        return wrapper_arg_names + grid_arg_names, kernel_arg_names, grid_arg_names
+
+    def _resolve_wrapper_args(
+        self,
+        info: dict[str, Any],
+    ) -> tuple[list[str], list[Any], dict[str, Any]]:
+        """Return (def_args, arg_types, inductor_meta) for the C++ wrapper.
+
+        Mirrors `DeferredTritonCallWrapper.generate` in `cpp_wrapper_gpu.py`:
+        `def_args` comes directly from the compiled Triton launcher so both
+        user-defined and Inductor-generated CPU Triton kernels (e.g., `XBLOCK`
+        config kwargs, optional `None` args, `extra_launcher_args`) match
+        `self.arg_types`.
+        """
+        return list(info["def_args"]), list(self.arg_types), info["inductor_meta"]
 
     def _write_wrapper_signature(
         self,
         prefix: IndentedBuffer,
         wrapper_arg_names: list[str],
+        arg_types: list[Any],
+        signature: dict[str, Any],
     ) -> None:
         # `cubin_dir_` name reused from GPU so the same AOTI runtime member feeds both.
-        if len(wrapper_arg_names) != len(self.arg_types):
+        if len(wrapper_arg_names) != len(arg_types):
             raise AssertionError(
                 (
                     wrapper_arg_names,
-                    self.arg_types,
+                    arg_types,
                 )
             )
         template_types = [
             f"typename {name}_type_"
-            for name, arg_type in zip(wrapper_arg_names, self.arg_types)
+            for name, arg_type in zip(wrapper_arg_names, arg_types)
             if isinstance(arg_type, torch_dtype)
         ]
         if V.graph.aot_mode:
@@ -170,8 +189,8 @@ class DeferredCpuTritonCallWrapper:
             prefix.writeline(f"template <{', '.join(template_types)}>")
 
         param_lines = [
-            self._get_cpp_param_type(name, arg_type)
-            for name, arg_type in zip(wrapper_arg_names, self.arg_types)
+            self._get_cpp_param_type(name, arg_type, signature)
+            for name, arg_type in zip(wrapper_arg_names, arg_types)
         ]
         if V.graph.aot_mode:
             param_lines.append("kernels_type_& kernels_")
@@ -185,6 +204,29 @@ class DeferredCpuTritonCallWrapper:
                 comma = "," if i < len(param_lines) - 1 else ""
                 prefix.writeline(f"{param}{comma}")
         prefix.writeline("){")
+
+    def _generate_grid(
+        self,
+        prefix: IndentedBuffer,
+        inductor_meta: dict[str, Any],
+        info: dict[str, Any],
+        local: str,
+    ) -> None:
+        from ..runtime.triton_heuristics import GridExpr
+
+        grid = GridExpr.from_meta(
+            cast("InductorMeta", inductor_meta), info["config"], mode="cpp"
+        )
+        for line in grid.prefix:
+            prefix.writeline(line)
+        prefix.splice(
+            f"""\
+            uint32_t {local}grid_0 = static_cast<uint32_t>({grid.x_grid});
+            uint32_t {local}grid_1 = static_cast<uint32_t>({grid.y_grid});
+            uint32_t {local}grid_2 = static_cast<uint32_t>({grid.z_grid});
+            if ({local}grid_0 == 0 || {local}grid_1 == 0 || {local}grid_2 == 0) return;
+            """
+        )
 
     def _generate_load_kernel(
         self,
@@ -212,43 +254,76 @@ class DeferredCpuTritonCallWrapper:
             }}
             """)
 
+    def _emit_scalar_arg_local(
+        self,
+        wrapper: CppWrapperCpu,
+        prefix: IndentedBuffer,
+        idx: int,
+        name: str,
+        ty: str,
+        arg_type: Any,
+        local: str,
+    ) -> str:
+        """Emit a C++ local holding the exact Triton ABI scalar for `name`."""
+        cpp_ty = _TRITON_CPU_SCALAR_TY_TO_CPP.get(ty)
+        local_name = f"{local}arg_{idx}"
+        if isinstance(arg_type, torch_dtype):
+            # 0-d CPU tensor unwrapped to a scalar in Triton's signature by
+            # `should_unwrap_unspec_arg`: extract the scalar from the tensor
+            # handle rather than casting the handle itself.
+            item_var = f"{local}item_{idx}"
+            wrapper.codegen_tensor_item(
+                arg_type, name, item_var, indented_buffer=prefix
+            )
+            if cpp_ty is not None:
+                prefix.writeline(
+                    f"{cpp_ty} {local_name} = static_cast<{cpp_ty}>({item_var});"
+                )
+                return local_name
+            return item_var
+        if cpp_ty is not None:
+            prefix.writeline(f"{cpp_ty} {local_name} = static_cast<{cpp_ty}>({name});")
+            return local_name
+        return name
+
     def _generate_launch(
         self,
+        wrapper: CppWrapperCpu,
         prefix: IndentedBuffer,
-        kernel_arg_names: list[str],
-        grid_arg_names: list[str],
+        wrapper_arg_names: list[str],
+        arg_types: list[Any],
         signature: dict[str, Any],
+        local: str,
         num_cpu_threads: int = 1,
     ) -> None:
         # The launcher uses literal `args[i]` indices over the *original*
-        # signature, so constexpr slots must be padded (nullptr) to keep
-        # non-constexpr args at the expected positions.
+        # signature, so constexpr and omitted (`None`) slots must be padded
+        # with nullptr to keep live args at the expected positions.
         kernel_member = f"kernels_.{self.kernel_name}_kernel_fn"
         launcher_member = f"kernels_.{self.kernel_name}_launcher_fn"
+        arg_type_map = dict(zip(wrapper_arg_names, arg_types))
 
         args_array_entries: list[str] = []
-        for name, ty in signature.items():
-            if ty == "constexpr":
+        for idx, (name, ty) in enumerate(signature.items()):
+            if ty == "constexpr" or name not in arg_type_map:
                 args_array_entries.append("nullptr")
             elif isinstance(ty, str) and ty.startswith("*"):
                 args_array_entries.append(f"{name}.data_ptr()")
             else:
-                args_array_entries.append(f"&{name}")
+                local_name = self._emit_scalar_arg_local(
+                    wrapper, prefix, idx, name, ty, arg_type_map[name], local
+                )
+                args_array_entries.append(f"&{local_name}")
         args_arr_str = ", ".join(args_array_entries)
 
-        # Grid args are int64_t in the wrapper but the launcher ABI is uint32_t.
-        grid_x = grid_arg_names[0] if len(grid_arg_names) > 0 else "1"
-        grid_y = grid_arg_names[1] if len(grid_arg_names) > 1 else "1"
-        grid_z = grid_arg_names[2] if len(grid_arg_names) > 2 else "1"
-
         prefix.splice(f"""
-            void* args_arr[] = {{ {args_arr_str} }};
+            void* {local}args_arr[] = {{ {args_arr_str} }};
             {launcher_member}(
-                static_cast<uint32_t>({grid_x}),
-                static_cast<uint32_t>({grid_y}),
-                static_cast<uint32_t>({grid_z}),
+                {local}grid_0,
+                {local}grid_1,
+                {local}grid_2,
                 /*num_cpu_threads=*/{num_cpu_threads},
-                args_arr,
+                {local}args_arr,
                 {kernel_member});
             """)
 
@@ -266,11 +341,18 @@ class DeferredCpuTritonCallWrapper:
 
         signature = info["signature"]
         num_cpu_threads = info["num_cpu_threads"]
-        wrapper_arg_names, kernel_arg_names, grid_arg_names = self._resolve_arg_names()
+        wrapper_arg_names, arg_types, inductor_meta = self._resolve_wrapper_args(info)
+
+        # User kernel parameters keep their names in the wrapper. Reserve a
+        # disjoint prefix for all locals, including tensor item temporaries.
+        local = "triton_"
+        while any(name.startswith(local) for name in wrapper_arg_names):
+            local = "aoti_" + local
 
         prefix = wrapper.prefix
-        self._write_wrapper_signature(prefix, wrapper_arg_names)
+        self._write_wrapper_signature(prefix, wrapper_arg_names, arg_types, signature)
         with prefix.indent():
+            self._generate_grid(prefix, inductor_meta, info, local)
             self._generate_load_kernel(
                 prefix,
                 info["kernel_so_path"],
@@ -278,10 +360,12 @@ class DeferredCpuTritonCallWrapper:
                 info["kernel_symbol"],
             )
             self._generate_launch(
+                wrapper,
                 prefix,
-                kernel_arg_names,
-                grid_arg_names,
+                wrapper_arg_names,
+                arg_types,
                 signature,
+                local,
                 num_cpu_threads=num_cpu_threads,
             )
         prefix.writeline("}")
@@ -395,6 +479,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
         super().__init__()
 
+        self.record_call_sites = (
+            config.trace.provenance_profiler_markers
+            and config.effective_provenance_tracking_level() != 0
+            and V.graph.aot_mode
+            and not V.graph.is_const_graph
+        )
         self.declare = "auto "
         self.declare_maybe_reference = "decltype(auto) "
         self.ending = ";"
@@ -1062,8 +1152,6 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
     def _write_aoti_entry_point_signature(self):
         """Emit the AOTI entry point: run_impl method and _const_run_impl."""
-        self.codegen_additional_funcs()
-
         if V.graph.const_module:
             # In dual-wrapper-mode, the const graph's JIT output is emitted separately,
             # while its AOTI body is spliced below into the main AOTI source.
@@ -1138,6 +1226,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
         JIT: inductor_entry_impl free function.
         Dual-wrapper-mode: both signatures, to their respective buffers.
         """
+        self.codegen_additional_funcs()
         if V.graph.aot_mode:
             self._write_aoti_entry_point_signature()
         self._write_jit_entry_point_signature()
@@ -1776,8 +1865,40 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_item_{dtype_str}({tensor}, &{scalar}));"
             )
 
+    @staticmethod
+    def output_aliases_constant(output: str, output_buffer: ir.IRNode) -> bool:
+        # NOTE(return_constant): When an output is or aliases a model constant,
+        # we must return a clone rather than releasing the handle, because
+        # constants are owned by the model container (or an external owner),
+        # shared across model instances and reused across runs, so ownership
+        # cannot pass to the caller.
+        #
+        # IR views of a constant already resolve to its name, but fallback view
+        # ops (e.g. under fallback_by_default) alias their input without an IR
+        # view in between. Unlike borrow_escaping_buffers, this only follows
+        # direct alias edges (get_inputs_that_alias_output) so constants passed
+        # to non-aliasing subgraphs are not needlessly cloned.
+        if output in V.graph.constants:
+            return True
+        name = output_buffer.maybe_get_name()
+        if not name:
+            return False
+        seen: OrderedSet[str] = OrderedSet()
+        pending = [name]
+        while pending:
+            cur = pending.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in V.graph.constants:
+                return True
+            buf = V.graph.try_get_buffer(cur)
+            if isinstance(buf, ir.Buffer):
+                pending.extend(buf.get_inputs_that_alias_output())
+        return False
+
     def generate_return(self, output_refs: list[str]):
-        cst_names = V.graph.constants.keys()
+        self._end_call_site_record()
         output2idx: dict[str, int] = {}
 
         # If any output ref represents an rvalue tensor, materialize it to an lvalue
@@ -1792,17 +1913,8 @@ class CppWrapperCpu(PythonWrapperCodegen):
             if output == "nullptr":
                 continue
 
-            is_constant_buffer = output in cst_names
             output_buffer = V.graph.graph_outputs[idx]
-            if isinstance(output_buffer, ir.BaseView):
-                output_storage = output_buffer.unwrap_view()
-                if not isinstance(output_storage, (ir.BaseView, ir.MutableBox)):
-                    raise AssertionError(
-                        f"expected output_storage to be BaseView or MutableBox, "
-                        f"got {type(output_storage)}"
-                    )
-                if isinstance(output_storage.data, ir.ConstantBuffer):
-                    is_constant_buffer = True
+            is_constant_buffer = self.output_aliases_constant(output, output_buffer)
 
             if isinstance(output_buffer, ir.ShapeAsConstantBuffer):
                 # Need to wrap scalar into tensor as the main function returns a vector of tensors
@@ -4831,6 +4943,26 @@ if (!custom_op_wrapper) {
     def scatter_fallback_kernel_name(self, kernel_name: str) -> str:
         # TODO: consider remove "_out" and add missing inplace variants to fallback_ops.py
         return kernel_name.replace("__", "_") + "_out"
+
+    def generate_wrapper_call_locals(self) -> None:
+        if self.record_call_sites:
+            self.wrapper_call.writeline(
+                "RAIIAtenRecordFunctionHandle call_site_record_;"
+            )
+
+    def _end_call_site_record(self) -> None:
+        # Keep output copies out of the last call site's record.
+        if self.record_call_sites:
+            self.wrapper_call.writeline("call_site_record_.reset();")
+
+    def write_provenance_profiler_marker(self, marker: str) -> None:
+        if not self.record_call_sites:
+            return
+        # Move-assignment would start the new record before ending the old one.
+        self.writeline("call_site_record_.reset();")
+        self.writeline(
+            f'call_site_record_ = RAIIAtenRecordFunctionHandle("{marker}", nullptr);'
+        )
 
     def write_record_function_handle(
         self,

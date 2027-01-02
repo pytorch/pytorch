@@ -28,6 +28,7 @@ from torch.distributed.pipelining._p2p import (
     _directed_edge_split_rounds,
     _physical_edge_matchings,
     _PP_EDGE_GROUP_CACHE,
+    _PP_EDGE_GROUPS,
     _preconnect_shared_p2p_edges,
     _stage_rank_assignment,
 )
@@ -2719,6 +2720,25 @@ class TestSchedulePlan(TestCase):
                     schedule.pipeline_order, group_size, num_stages, num_microbatches
                 )
 
+    @parametrize("ScheduleClass", [Schedule1F1B, ScheduleGPipe])
+    def test_pipeline_order_for_single_stage_schedules(self, ScheduleClass):
+        for group_size, num_microbatches in [(2, 4), (3, 3), (4, 8), (4, 9)]:
+            with self.subTest(group_size=group_size, num_microbatches=num_microbatches):
+                stage = MockPipelineStage(group_size=group_size, num_stages=group_size)
+                schedule = ScheduleClass(stage, num_microbatches)
+                for rank, actions in schedule.pipeline_order.items():
+                    forwards = [
+                        a.microbatch_index
+                        for a in actions
+                        if a is not None and a.computation_type == F
+                    ]
+                    self.assertEqual(
+                        forwards, list(range(num_microbatches)), f"rank {rank}"
+                    )
+                _validate_schedule(
+                    schedule.pipeline_order, group_size, group_size, num_microbatches
+                )
+
 
 instantiate_parametrized_tests(TestSchedulePlan)
 
@@ -4023,8 +4043,7 @@ instantiate_parametrized_tests(TestScheduleLowering)
 
 
 class TestBatchP2P(TestCase):
-    """Tests that _batch_p2p dispatches homogeneous ops individually to avoid
-    head-of-line blocking, while still batching mixed ops for deadlock avoidance."""
+    """Dispatch on shared process groups and directed pipeline edges."""
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -4084,6 +4103,30 @@ class TestBatchP2P(TestCase):
                 p.tensor, group=p.group, tag=p.tag, group_src=p.group_peer
             )
 
+    @parametrize("num_ops", [1, 2])
+    @parametrize("op_name", ["isend", "irecv"])
+    @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.isend")
+    def test_same_peer_homogeneous_ops(
+        self, mock_isend, mock_irecv, mock_batch, op_name, num_ops
+    ):
+        op = mock_isend if op_name == "isend" else mock_irecv
+        group = MagicMock()
+        ops = [self._make_p2p_op(op, group_peer=1, group=group) for _ in range(num_ops)]
+
+        _batch_p2p(ops)
+        mock_batch.assert_not_called()
+        self.assertEqual(op.call_count, num_ops)
+
+        op.reset_mock()
+        _PP_EDGE_GROUPS.add(group)
+        self.addCleanup(_PP_EDGE_GROUPS.discard, group)
+        mock_batch.return_value = [MagicMock()]
+        self.assertEqual(_batch_p2p(ops), mock_batch.return_value)
+        mock_batch.assert_called_once_with(ops)
+        op.assert_not_called()
+
     @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
     @patch("torch.distributed.pipelining.schedules.dist.irecv")
     @patch("torch.distributed.pipelining.schedules.dist.isend")
@@ -4129,6 +4172,9 @@ class TestBatchP2P(TestCase):
         mock_isend.assert_not_called()
         mock_irecv.assert_not_called()
         self.assertEqual(len(result), 4)
+
+
+instantiate_parametrized_tests(TestBatchP2P)
 
 
 if __name__ == "__main__":
