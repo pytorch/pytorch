@@ -211,6 +211,37 @@ class LazyCacheTests(TestCase):
         self.assertIs(values[0], obj)
         self.assertEqual(counter.frame_count, 1)
 
+    @parametrize("raises", (False, True))
+    def test_realize_does_not_access_dunder_class(self, raises):
+        from torch._dynamo import variables
+        from torch._dynamo.symbolic_convert import InstructionTranslator
+
+        calls = []
+
+        class Cache:
+            @property
+            def __class__(self):
+                calls.append("hook")
+                if raises:
+                    raise RuntimeError("class-hook")
+                return LazySymNodeFormatString
+
+        value = Cache()
+        cache = LazyCache(value, ConstantSource("value"))
+        # Isolate the type check in realize() from classification in the builders.
+        with (
+            mock.patch.object(
+                InstructionTranslator, "current_tx", return_value=object()
+            ),
+            mock.patch.object(variables.builder, "VariableBuilder") as builder,
+            mock.patch.object(variables.builder.SourcelessBuilder, "create") as create,
+        ):
+            cache.realize()
+
+        self.assertEqual(calls, [])
+        builder.return_value.assert_called_once_with(value)
+        create.assert_not_called()
+
     def test_init_source(self):
         value = object()
         source = ConstantSource("value")
