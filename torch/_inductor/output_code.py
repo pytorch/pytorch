@@ -26,13 +26,14 @@ import dataclasses
 import json
 import logging
 import os
+import threading
 from functools import partial
-from typing import Any, cast, Protocol, TYPE_CHECKING, TypeAlias
+from typing import Any, cast, ClassVar, Protocol, TYPE_CHECKING, TypeAlias
 
 import torch
 from torch._custom_class_base import CustomClassBase
 from torch._dynamo.utils import counters, get_runtime_metrics_context
-from torch._guards import compile_context, CompileContext
+from torch._guards import CompileContext
 from torch._higher_order_ops.wrap import inductor_compiled_code
 from torch._inductor.cudagraph_utils import (
     BoxedDeviceIndex,
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
 
     from torch._inductor import metrics
     from torch._inductor.graph import GraphLowering
+    from torch._inductor.runtime.autotune_cache import _AutotuneCacheBundlerImpl
     from torch._library.fake_class_registry import FakeScriptObject
     from torch.export.pt2_archive._package_weights import Weights
 
@@ -658,6 +660,10 @@ class CompiledFxGraph(OutputCode):
     _compile_context: CompileContext | None = dataclasses.field(
         default=None, init=False, repr=False, compare=False
     )
+    _autotune_cache_bundler: _AutotuneCacheBundlerImpl | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _autotune_cache_claim_lock: ClassVar[threading.Lock] = threading.Lock()
     # Metadata-stripped copy of the FX graph for fake tensor propagation.
     # Running this graph under FakeTensorMode re-derives output shapes
     # (including aliasing) from the input shapes.
@@ -881,27 +887,23 @@ class CompiledFxGraph(OutputCode):
             del self.compiled_fn_runner.partitions
 
     def _set_compile_context_for_autotune_cache(self) -> None:
-        compile_context_for_autotune_cache = CompileContext.try_get()
-        self._compile_context = (
-            compile_context_for_autotune_cache
-            if AutotuneCacheBundler.has_active_compile(
-                compile_context_for_autotune_cache
-            )
-            else None
-        )
+        ctx = CompileContext.try_get()
+        bundler = AutotuneCacheBundler.take(ctx)
+        self._autotune_cache_bundler = bundler
+        self._compile_context = ctx if bundler is not None else None
 
     def __call__(self, inputs: Sequence[Any]) -> Any:
         if self.current_callable is None:
             raise AssertionError("self.current_callable must not be None")
 
         # Autotune cache writes happen during the first call
-        if (ctx := self._compile_context) is not None:
-            self._compile_context = None
-            with compile_context(ctx):
-                try:
+        if self._autotune_cache_bundler is not None:
+            with self._autotune_cache_claim_lock:
+                bundler, ctx = self._autotune_cache_bundler, self._compile_context
+                self._autotune_cache_bundler = self._compile_context = None
+            if bundler is not None:
+                with AutotuneCacheBundler.collect(bundler, ctx):
                     return self(inputs)
-                finally:
-                    AutotuneCacheBundler.end_compile()
 
         if (
             torch._inductor.debug.RECORD_GRAPH_EXECUTION
@@ -1124,6 +1126,7 @@ class CompiledFxGraph(OutputCode):
         # TODO: This could be better if we're ever able to serialize compiled
         # models to disk.
         self._compile_context = None
+        self._autotune_cache_bundler = None
         self.current_callable = None
         self.recursively_apply_fns = None
         self.compiled_fn_runner = None
