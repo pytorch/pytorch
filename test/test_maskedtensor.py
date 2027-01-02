@@ -291,6 +291,17 @@ class TestBasicsDevice(TestCase):
             _compare_mt_t(dense_mt, dense_data)
             _compare_mt_t(mt.grad.to_dense(), dense_data.grad)
 
+    def test_to_dense_strided_backward(self, device):
+        data = torch.tensor([1.0, 2.0, 3.0], device=device, requires_grad=True)
+        mask = torch.tensor([True, False, True], device=device)
+        mt = masked_tensor(data, mask, requires_grad=True)
+
+        mt.to_dense().sum().backward()
+
+        self.assertIsNotNone(mt.grad)
+        self.assertEqual(mt.grad.get_mask(), mask)
+        self.assertEqual(mt.grad.get_data(), torch.ones_like(data))
+
     def test_to_dense_and_sparse_coo(self, device):
         for sample in _generate_sample_data(device=device, layout=torch.strided):
             data = sample.input
