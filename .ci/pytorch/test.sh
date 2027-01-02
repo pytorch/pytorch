@@ -405,7 +405,17 @@ if [[ "$BUILD_ENVIRONMENT" == *asan* ]]; then
     #(cd test && ! get_exit_code python -c "import torch; torch._C._crash_if_csrc_ubsan(0)")
     (cd test && ! get_exit_code python -c "import torch; torch._C._crash_if_vptr_ubsan()")
     (cd test && ! get_exit_code python -c "import torch; torch._C._crash_if_aten_asan(3)")
+
+    # Dump core on ASAN reports from here on (not for the expected crashes above).
+    # ASAN disables core dumps on 64-bit by default and exits without one unless
+    # abort_on_error is set; madvise(DONTDUMP) keeps the shadow memory out of the core.
+    if [[ "${PYTORCH_TEST_RERUN_DISABLED_TESTS}" != "1" && "${CONTINUE_THROUGH_ERROR}" != "1" ]]; then
+      export ASAN_OPTIONS="${ASAN_OPTIONS}:disable_coredump=0:use_madv_dontdump=1:abort_on_error=1"
+      ulimit -c unlimited || echo "Could not raise core size limit: $(ulimit -c)"
+      echo "core_pattern: $(cat /proc/sys/kernel/core_pattern), core limit: $(ulimit -c)"
+    fi
 fi
+
 
 if [[ "$BUILD_ENVIRONMENT" == *-tsan* ]]; then
     # Switch to TSan-instrumented CPython so that all subsequent python
@@ -551,6 +561,15 @@ PY
 }
 
 test_python_shard() {
+  # DO NOT MERGE: every ASAN shard runs all test_linalg pieces (#210964);
+  # odd shards deselect the test whose scipy reference overflows in OpenBLAS.
+  if [[ "$BUILD_ENVIRONMENT" == *asan* ]]; then
+    if (( SHARD_NUMBER % 2 == 1 )); then
+      export PYTEST_ADDOPTS="-k 'not test_triangular_solve_batched_broadcasting'"
+    fi
+    set -- 1
+    local NUM_TEST_SHARDS=1
+  fi
   if [[ -z "$NUM_TEST_SHARDS" ]]; then
     echo "NUM_TEST_SHARDS must be defined to run a Python test shard"
     exit 1
