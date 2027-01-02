@@ -13,6 +13,9 @@ from tools.linter.adapters.generated_shims_version_linter import (
     parse_fallback_ops,
 )
 
+from torchgen.gen_aoti_c_shim import gen_declaration_and_definition
+from torchgen.model import FunctionSchema
+
 
 class TestParseFallbackOps(unittest.TestCase):
     def test_basic_two_dicts(self):
@@ -68,7 +71,9 @@ inductor_fallback_ops = {}
 aten_shimified_ops = {}
 """
 
-    def _check(self, current_src, base_src, current_version=(2, 13, 0)):
+    def _check(
+        self, current_src, base_src, current_version=(2, 13, 0), base_header=None
+    ):
         """Helper: write current_src to a temp file, run check_file with mocks."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
             f.write(current_src)
@@ -77,7 +82,9 @@ aten_shimified_ops = {}
 
         with patch(
             "tools.linter.adapters.generated_shims_version_linter._read_at_merge_base",
-            return_value=base_src,
+            side_effect=lambda filename: (
+                base_header if filename.endswith(".h") else base_src
+            ),
         ):
             with patch(
                 "tools.linter.adapters.generated_shims_version_linter.get_current_version",
@@ -221,6 +228,110 @@ aten_shimified_ops = {
         self.assertEqual(msgs[0].name, "op-version-modified")
         self.assertIn("TORCH_VERSION_2_10_0", msgs[0].description)
         self.assertIn("TORCH_VERSION_2_11_0", msgs[0].description)
+
+    def test_since_by_device_checked_per_device(self):
+        # A shipped op gains a cpu kernel (current version: ok) and an xpu one (old version).
+        base = """
+inductor_fallback_ops = {
+    "aten.shipped.default": {"since": "TORCH_VERSION_2_11_0"},
+}
+aten_shimified_ops = {}
+"""
+        current = """
+inductor_fallback_ops = {
+    "aten.shipped.default": {
+        "since": "TORCH_VERSION_2_11_0",
+        "since_by_device": {
+            "cpu": "TORCH_VERSION_2_13_0",
+            "xpu": "TORCH_VERSION_2_12_0",
+        },
+    },
+}
+aten_shimified_ops = {}
+"""
+        msgs = self._check(current, base, current_version=(2, 13, 0))
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].name, "wrong-version-on-new-op")
+        self.assertIn("'aten.shipped.default' on xpu", msgs[0].description)
+
+        # Once shipped, a device's version must not change either.
+        msgs = self._check(current.replace("2_13_0", "2_14_0"), current)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].name, "op-version-modified")
+        self.assertIn("'aten.shipped.default' on cpu", msgs[0].description)
+
+    def test_since_by_device_on_shipped_shim(self):
+        # Both headers mocked with the cuda shim: 2.13 on cuda would hide it from 2.11.
+        base = """
+inductor_fallback_ops = {
+    "aten.mm.dtype_out": {"since": "TORCH_VERSION_2_11_0"},
+}
+aten_shimified_ops = {}
+"""
+        current = """
+inductor_fallback_ops = {
+    "aten.mm.dtype_out": {
+        "since": "TORCH_VERSION_2_11_0",
+        "since_by_device": {
+            "cpu": "TORCH_VERSION_2_13_0",
+            "cuda": "TORCH_VERSION_2_13_0",
+        },
+    },
+}
+aten_shimified_ops = {}
+"""
+        header = "AOTI_TORCH_EXPORT AOTITorchError aoti_torch_cuda_mm_dtype_out(AtenTensorHandle out);"
+        msgs = self._check(current, base, base_header=header)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0].name, "since-by-device-on-shipped-shim")
+        self.assertIn("'aten.mm.dtype_out' on cuda", msgs[0].description)
+
+    def test_since_by_device_entry_removed(self):
+        # Removing a shipped device entry would move its shims back to the op's 2.11 guard.
+        base = """
+inductor_fallback_ops = {
+    "aten.shipped.default": {
+        "since": "TORCH_VERSION_2_11_0",
+        "since_by_device": {"cpu": "TORCH_VERSION_2_13_0"},
+    },
+}
+aten_shimified_ops = {}
+"""
+        for current in (
+            base.replace('{"cpu": "TORCH_VERSION_2_13_0"}', "{}"),
+            base.replace('"since_by_device": {"cpu": "TORCH_VERSION_2_13_0"},', ""),
+        ):
+            with self.subTest(current=current):
+                msgs = self._check(current, base)
+                self.assertEqual(len(msgs), 1)
+                self.assertEqual(msgs[0].name, "op-version-modified")
+                self.assertIn("'aten.shipped.default' on cpu", msgs[0].description)
+
+
+class TestSinceByDeviceInTorchgen(unittest.TestCase):
+    def test_malformed_since_by_device_raises(self):
+        # A string value or an unknown device ("CPU") would silently keep the op's older guard.
+        schema = FunctionSchema.parse(
+            "mm.dtype_out(Tensor self, Tensor mat2, ScalarType out_dtype, *, Tensor(a!) out) -> Tensor(a!)"
+        )
+        malformed_values: list[str | dict[str, list[str] | str]] = [
+            "TORCH_VERSION_2_13_0",
+            {"CPU": "TORCH_VERSION_2_13_0"},
+        ]
+        for since_by_device in malformed_values:
+            op_metadata: dict[str, dict[str, list[str] | str] | str] = {
+                "since": "TORCH_VERSION_2_11_0",
+                "since_by_device": since_by_device,
+            }
+            with (
+                self.subTest(since_by_device=since_by_device),
+                self.assertRaisesRegex(
+                    AssertionError, "since_by_device for mm_dtype_out must be a dict"
+                ),
+            ):
+                gen_declaration_and_definition(
+                    schema, "cpu", "at::cpu::mm_dtype_out", op_metadata
+                )
 
 
 if __name__ == "__main__":

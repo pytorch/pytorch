@@ -306,14 +306,18 @@ declaration_definition_cache: dict[tuple[str, str, str, bool], tuple[str, str]] 
 
 _TORCH_VERSION_PATTERN = re.compile(r"^TORCH_VERSION_\d+_\d+_\d+$")
 
+# The c_shim_<device>.h files that read inductor_fallback_ops (gen.py's aoti_backends).
+_SINCE_BY_DEVICE_KEYS = ("cpu", "cuda", "mps", "xpu")
+
 
 def _get_earliest_torch_version_for_op_variant(
     op_metadata: dict[str, str | dict[str, list[str] | str]],
     op_version: int,
+    device: str,
 ) -> str | None:
     """
     Return the TORCH_VERSION_X_Y_Z macro string at which the given op variant became
-    available, or None if the variant is ungated.
+    available on `device`, or None if the variant is ungated.
 
     op_metadata contains the entry for an op in a dictionary like aten_shimified_ops
     in torchgen/aoti/fallback_ops.py
@@ -321,19 +325,36 @@ def _get_earliest_torch_version_for_op_variant(
     op_version is the integer extracted from a "vN" key in `op_metadata`. The base op
     has op_version == 1 and reads from a top-level "since" key; later variants read
     "since" from their own dict-form entry {"new_args": [...], "since": "..."}.
+    A "since_by_device" entry for `device` is a floor for every variant:
+
+        {"since": "TORCH_VERSION_2_11_0", "since_by_device": {"cpu": "TORCH_VERSION_2_17_0"}}
+        device "cuda" -> "TORCH_VERSION_2_11_0"
+        device "cpu"  -> "TORCH_VERSION_2_17_0"
     """
     if op_version == 1:
         since = op_metadata.get("since")
     else:
         variant = op_metadata.get(f"v{op_version}")
         since = variant.get("since") if isinstance(variant, dict) else None
-    if since is None:
-        return None
-    if not isinstance(since, str) or not _TORCH_VERSION_PATTERN.match(since):
-        raise AssertionError(
-            f"`since` value {since!r} is not of the form TORCH_VERSION_X_Y_Z"
-        )
-    return since
+    since_by_device = op_metadata.get("since_by_device")
+    device_since = (
+        since_by_device.get(device) if isinstance(since_by_device, dict) else None
+    )
+
+    versions: list[str] = []
+    for version in (since, device_since):
+        if version is None:
+            continue
+        if not isinstance(version, str) or not _TORCH_VERSION_PATTERN.match(version):
+            raise AssertionError(
+                f"`since` value {version!r} is not of the form TORCH_VERSION_X_Y_Z"
+            )
+        versions.append(version)
+    return max(
+        versions,
+        key=lambda version: tuple(int(part) for part in version.split("_")[2:]),
+        default=None,
+    )
 
 
 def gen_declaration_and_definition(
@@ -352,11 +373,22 @@ def gen_declaration_and_definition(
 
     # Check the validity of op_metadata. Each "vN" entry is a dict
     # {"new_args": [...], "since": "TORCH_VERSION_X_Y_Z"} where "since" is optional;
-    # op_metadata may also carry a top-level "since" key that would version-gate v1.
+    # op_metadata may also carry a top-level "since" key that would version-gate v1,
+    # and a "since_by_device" key that version-gates every variant on one device.
     indexed_op_metadata: dict[int, list[str]] = {1: []}
     for ver_str, payload in sorted(op_metadata.items()):
         # since will get processed later per op
         if ver_str == "since":
+            continue
+        if ver_str == "since_by_device":
+            # A typo such as "CPU" would silently keep that device's older guard.
+            if not isinstance(payload, dict) or any(
+                device_key not in _SINCE_BY_DEVICE_KEYS for device_key in payload
+            ):
+                raise AssertionError(
+                    f"since_by_device for {base_name} must be a dict keyed by "
+                    f"{_SINCE_BY_DEVICE_KEYS}, but got {payload!r}"
+                )
             continue
         if not ver_str.startswith("v"):
             raise AssertionError(
@@ -436,7 +468,7 @@ def gen_declaration_and_definition(
         )
         skipped_args.update(new_args)
         decl = f"AOTI_TORCH_EXPORT {declaration};"
-        since = _get_earliest_torch_version_for_op_variant(op_metadata, ver_id)
+        since = _get_earliest_torch_version_for_op_variant(op_metadata, ver_id, device)
         if since is not None:
             decl = (
                 f"#if TORCH_FEATURE_VERSION >= {since}\n"

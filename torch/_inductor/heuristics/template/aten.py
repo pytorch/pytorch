@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 # These are all labeled as device type None to indicate that they
 # are valid for all device types
 @register_template_heuristic(aten_mm.uid, None)
+@register_template_heuristic(aten_mm_dtype.uid, "cpu")
 @register_template_heuristic(aten_mm_dtype.uid, "cuda")
 @register_template_heuristic(aten_mm_dtype.uid, "xpu")
 @register_template_heuristic(aten__fp8_mm.uid, None)
@@ -37,7 +38,8 @@ if TYPE_CHECKING:
 @register_template_heuristic(aten__int_mm.uid, None)
 @register_template_heuristic(aten_bmm.uid, None)
 @register_template_heuristic(aten_mm_plus_mm.uid, None)
-# bmm dtype is only valid on cuda
+# The out_dtype overloads have CPU, CUDA and XPU kernels only.
+@register_template_heuristic(aten_bmm_dtype.uid, "cpu")
 @register_template_heuristic(aten_bmm_dtype.uid, "cuda")
 @register_template_heuristic(aten_bmm_dtype.uid, "xpu")
 class ATenConfigHeuristics(TemplateConfigHeuristics):
@@ -60,6 +62,7 @@ class ATenConfigHeuristics(TemplateConfigHeuristics):
 # None here indicates that this is valid for all device types on that op
 # Note (None, op) takes precedence over (device_type, None)
 @register_template_heuristic(aten_addmm.uid, None, op_name="addmm")
+@register_template_heuristic(aten_addmm_dtype.uid, "cpu", op_name="addmm")
 @register_template_heuristic(aten_addmm_dtype.uid, "cuda", op_name="addmm")
 @register_template_heuristic(aten_addmm_dtype.uid, "xpu", op_name="addmm")
 @register_template_heuristic(aten_baddbmm.uid, None, op_name="baddbmm")

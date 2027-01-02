@@ -239,7 +239,7 @@ mkldnn_gemm(
 // introduce heuristic to validate dispatch to MKLDNN
 // (m * n * k <= 16 * 16 * 16)
   bool bf16_usable = use_mkldnn_bf16_matmul();
-  if (!bf16_usable) {
+  if (!bf16_usable || alpha == 0.0f) {
     return false;
   }
 
@@ -271,7 +271,7 @@ mkldnn_gemm(
     // matmul_forward will query onednn expect format of output
     // if given output format is not expected, matmul_forward will re-init an output buffer
     // under this case, we need copy the re-inited buffer back to given buffer
-    mkldnn::MkldnnMemory real_output = make_ideep_tensor<float>({n,m}, idtype, c_strides, c_data);
+    mkldnn::MkldnnMemory real_output = make_ideep_tensor<float>({n,m}, dnnl::memory::data_type::f32, c_strides, c_data);
     c.reorder_to(real_output);
   }
 

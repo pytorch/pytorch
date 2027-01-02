@@ -237,3 +237,5 @@ aoti_torch_mps_fill_Tensor: TORCH_VERSION_2_17_0
 aoti_torch_xpu_fill_Tensor: TORCH_VERSION_2_17_0
 torch_is_fw_grad_mode_enabled: TORCH_VERSION_2_17_0
 torch_set_fw_grad_mode_enabled: TORCH_VERSION_2_17_0
+aoti_torch_cpu_bmm_dtype_out: TORCH_VERSION_2_17_0
+aoti_torch_cpu_mm_dtype_out: TORCH_VERSION_2_17_0
