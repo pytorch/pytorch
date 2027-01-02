@@ -94,7 +94,7 @@ using GroupedGemmMultipleDSplit = ck::tensor_operation::device::DeviceGroupedGem
 >;
 
 template <typename ALayout, typename BLayout, typename DataType>
-void launch_grouped_bgemm_ck_impl_dispatch(
+bool launch_grouped_bgemm_ck_impl_dispatch(
     const at::Tensor& mat_a,
     const at::Tensor& mat_b,
     const std::optional<at::Tensor>& offs,
@@ -431,7 +431,7 @@ void launch_grouped_bgemm_ck_impl_dispatch(
     // If all groups were skipped (e.g., all K=0 in 2D-2D case), return early.
     // Output is already pre-initialized to zeros which is the correct result.
     if (p_a_ptrs.size() == 0) {
-        return;
+        return true;
     }
 
     // Initialize d_ptrs with the correct size
@@ -446,9 +446,14 @@ void launch_grouped_bgemm_ck_impl_dispatch(
        }
     }
 
-    auto run_gemm = [](auto& gemm_instance, auto& argument) {
-        TORCH_INTERNAL_ASSERT(gemm_instance.IsSupportedArgument(argument),
-            "CK Group GEMM: argument unsupported (shape/strides/type config)");
+    auto run_gemm = [](auto& gemm_instance, auto& argument) -> bool {
+        // Not every shape/layout is served by this CK kernel specialization
+        // (e.g. a 2D x 2D grouped GEMM whose per-group K is not a multiple of 8,
+        // or mixes groups with K <= 32 and K > 32).  Return false instead of
+        // asserting so the caller can fall back to the default grouped GEMM.
+        if (!gemm_instance.IsSupportedArgument(argument)) {
+            return false;
+        }
         size_t arg_buf_size = gemm_instance.GetDeviceKernelArgSize(&argument);
         size_t ws_size = gemm_instance.GetWorkSpaceSize(&argument);
 
@@ -463,6 +468,7 @@ void launch_grouped_bgemm_ck_impl_dispatch(
         invoker.Run(argument, {stream});
         c10::cuda::CUDACachingAllocator::raw_delete(gemm_arg_buf);
         c10::cuda::CUDACachingAllocator::raw_delete(ws_buf);
+        return true;
     };
 
     if (all_K_equal) {
@@ -472,7 +478,7 @@ void launch_grouped_bgemm_ck_impl_dispatch(
             p_a_ptrs, p_b_ptrs, d_ptrs, p_e_ptrs,
             gemm_descs, PassThrough{}, PassThrough{}, PassThrough{}
         );
-        run_gemm(gemm_instance, argument);
+        return run_gemm(gemm_instance, argument);
     } else {
         using DeviceOp = GroupedGemmMultipleDSplit<ALayout, BLayout, DataType>;
         static DeviceOp gemm_instance;
@@ -480,11 +486,11 @@ void launch_grouped_bgemm_ck_impl_dispatch(
             p_a_ptrs, p_b_ptrs, d_ptrs, p_e_ptrs,
             gemm_descs, PassThrough{}, PassThrough{}, PassThrough{}
         );
-        run_gemm(gemm_instance, argument);
+        return run_gemm(gemm_instance, argument);
     }
 }
 
-void group_gemm_ck(
+bool group_gemm_ck(
     const at::Tensor& input_a,
     const at::Tensor& input_b_colmajor,
     const std::optional<at::Tensor>& offs,
@@ -514,35 +520,35 @@ void group_gemm_ck(
     if (mat_a.dtype() == at::kBFloat16) {
         // bf16 path
         if (a_row_major && b_row_major) {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::BF16>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::BF16>(mat_a, mat_b, offs, out);
         } else if (a_row_major && !b_row_major) {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::BF16>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::BF16>(mat_a, mat_b, offs, out);
         } else if (!a_row_major && b_row_major) {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::BF16>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::BF16>(mat_a, mat_b, offs, out);
         } else {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::BF16>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::BF16>(mat_a, mat_b, offs, out);
         }
     } else if (mat_a.dtype() == at::kHalf) {
         // fp16 path
         if (a_row_major && b_row_major) {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::F16>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::F16>(mat_a, mat_b, offs, out);
         } else if (a_row_major && !b_row_major) {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::F16>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::F16>(mat_a, mat_b, offs, out);
         } else if (!a_row_major && b_row_major) {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::F16>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::F16>(mat_a, mat_b, offs, out);
         } else {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::F16>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::F16>(mat_a, mat_b, offs, out);
         }
     } else if (mat_a.dtype() == at::kFloat) {
         // fp32 path
         if (a_row_major && b_row_major) {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::F32>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::F32>(mat_a, mat_b, offs, out);
         } else if (a_row_major && !b_row_major) {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::F32>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::RowMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::F32>(mat_a, mat_b, offs, out);
         } else if (!a_row_major && b_row_major) {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::F32>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::RowMajor, CkTypes::F32>(mat_a, mat_b, offs, out);
         } else {
-            launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::F32>(mat_a, mat_b, offs, out);
+            return launch_grouped_bgemm_ck_impl_dispatch<ck::tensor_layout::gemm::ColumnMajor, ck::tensor_layout::gemm::ColumnMajor, CkTypes::F32>(mat_a, mat_b, offs, out);
         }
     } else {
         TORCH_CHECK(false, "CK Group GEMM: Unsupported mat_a dtype");
