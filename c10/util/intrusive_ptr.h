@@ -1094,7 +1094,10 @@ class weak_intrusive_ptr final {
    * the raw pointer retains ownership.
    */
   [[nodiscard]] static weak_intrusive_ptr reclaim_copy(TTarget* owning_ptr) {
-    auto ret = reclaim(owning_ptr);
+    TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
+        owning_ptr == NullType::singleton() || owning_ptr->weakcount() > 0,
+        "weak_intrusive_ptr: Can only weak_intrusive_ptr::reclaim_copy() owning pointers.");
+    auto ret = weak_intrusive_ptr(owning_ptr);
     ret.retain_();
     return ret;
   }

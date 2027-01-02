@@ -3538,6 +3538,82 @@ TEST(WeakIntrusivePtrTest, givenStackObject_whenReclaimed_thenCrashes) {
 #endif
 }
 
+TEST(WeakIntrusivePtrTest, givenStrongOnlyPtr_whenReclaimCopy_thenRetainsWeakRef) {
+  bool resourcesReleased = false;
+  bool wasDestructed = false;
+  {
+    intrusive_ptr<DestructableMock> strong =
+        make_intrusive<DestructableMock>(&resourcesReleased, &wasDestructed);
+    EXPECT_EQ(strong.use_count(), 1u);
+    EXPECT_EQ(strong.weak_use_count(), 1u);
+    {
+      weak_intrusive_ptr<DestructableMock> weak =
+          weak_intrusive_ptr<DestructableMock>::reclaim_copy(strong.get());
+      EXPECT_EQ(strong.use_count(), 1u);
+      EXPECT_EQ(strong.weak_use_count(), 2u);
+      intrusive_ptr<DestructableMock> locked = weak.lock();
+      EXPECT_EQ(locked.get(), strong.get());
+      EXPECT_EQ(strong.use_count(), 2u);
+    }
+    EXPECT_EQ(strong.use_count(), 1u);
+    EXPECT_EQ(strong.weak_use_count(), 1u);
+    EXPECT_FALSE(resourcesReleased);
+    EXPECT_FALSE(wasDestructed);
+  }
+  EXPECT_FALSE(resourcesReleased);
+  EXPECT_TRUE(wasDestructed);
+}
+
+TEST(WeakIntrusivePtrTest, givenWeakPtr_whenReclaimCopy_thenRetainsWeakRef) {
+  bool resourcesReleased = false;
+  bool wasDestructed = false;
+  {
+    intrusive_ptr<DestructableMock> strong =
+        make_intrusive<DestructableMock>(&resourcesReleased, &wasDestructed);
+    weak_intrusive_ptr<DestructableMock> weak1(strong);
+    EXPECT_EQ(weak1.weak_use_count(), 2u);
+    {
+      weak_intrusive_ptr<DestructableMock> weak2 =
+          weak_intrusive_ptr<DestructableMock>::reclaim_copy(
+              weak1._unsafe_get_target());
+      EXPECT_EQ(weak1.weak_use_count(), 3u);
+      EXPECT_FALSE(weak2.expired());
+    }
+    EXPECT_EQ(weak1.weak_use_count(), 2u);
+    strong.reset();
+    EXPECT_TRUE(resourcesReleased);
+    EXPECT_FALSE(wasDestructed);
+    {
+      weak_intrusive_ptr<DestructableMock> expired_copy =
+          weak_intrusive_ptr<DestructableMock>::reclaim_copy(
+              weak1._unsafe_get_target());
+      EXPECT_EQ(weak1.weak_use_count(), 2u);
+      EXPECT_TRUE(expired_copy.expired());
+    }
+    EXPECT_EQ(weak1.weak_use_count(), 1u);
+    EXPECT_FALSE(wasDestructed);
+  }
+  EXPECT_TRUE(resourcesReleased);
+  EXPECT_TRUE(wasDestructed);
+}
+
+TEST(WeakIntrusivePtrTest, givenNullPtr_whenReclaimCopy_thenReturnsNull) {
+  weak_intrusive_ptr<SomeClass> weak =
+      weak_intrusive_ptr<SomeClass>::reclaim_copy(nullptr);
+  EXPECT_EQ(weak._unsafe_get_target(), nullptr);
+}
+
+TEST(WeakIntrusivePtrTest, givenStackObject_whenReclaimCopy_thenCrashes) {
+  SomeClass obj;
+  weak_intrusive_ptr<SomeClass> ptr = make_invalid_weak<SomeClass>();
+#ifdef NDEBUG
+  // NOLINTNEXTLINE(cppcoreguidelines-avoid-goto,hicpp-avoid-goto)
+  EXPECT_NO_THROW(ptr = weak_intrusive_ptr<SomeClass>::reclaim_copy(&obj));
+#else
+  EXPECT_ANY_THROW(ptr = weak_intrusive_ptr<SomeClass>::reclaim_copy(&obj));
+#endif
+}
+
 TEST(
     WeakIntrusivePtrTest,
     givenObjectWithWeakReferenceToSelf_whenDestroyed_thenDoesNotCrash) {
