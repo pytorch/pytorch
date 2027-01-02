@@ -62,6 +62,13 @@ class DTensorInitOpsTest(DTensorContinuousTestBase):
 class DTensorConstructorTest(DTensorContinuousTestBase):
     world_size = 4
 
+    @maybe_run_for_local_tensor
+    def _check_local_storage(self, local_tensor):
+        self.assertEqual(
+            local_tensor.untyped_storage().nbytes(),
+            local_tensor.numel() * local_tensor.element_size(),
+        )
+
     def _run_init_op(self, init_op, dist_init_op, eq_op, *args, **kwargs):
         # 1d mesh test
         device_mesh = self.build_device_mesh()
@@ -212,6 +219,27 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
                     placements=placements,
                 )
 
+        for s, e, n, dt in [
+            (-5, 7, 11, torch.int64),
+            (-1, 9, 31, torch.int64),
+            (10, -1, 9, torch.int32),
+            (1.9, 6.9, 9, torch.int64),
+            (0, 15, 9, torch.uint8),
+            (-20, 20, 9, torch.int8),
+            (-5, 7, 1, torch.int64),
+            (-5, 7, 0, torch.int64),
+        ]:
+            expected = torch.linspace(s, e, n, dtype=dt, device=self.device_type)
+            replicated = linspace(
+                s, e, n, dtype=dt, device_mesh=mesh, placements=[Replicate()]
+            )
+            sharded = linspace(
+                s, e, n, dtype=dt, device_mesh=mesh, placements=[Shard(0)]
+            )
+            self.assertEqual(replicated.full_tensor(), expected)
+            self.assertEqual(sharded.full_tensor(), expected)
+            self._check_local_storage(sharded.to_local())
+
     @with_comms
     def test_logspace(self):
         mesh = self.build_device_mesh()
@@ -273,6 +301,40 @@ class DTensorConstructorTest(DTensorContinuousTestBase):
                     device_mesh=mesh,
                     placements=placements,
                 )
+
+        for s, e, n, base, dt in [
+            (0, 5, 9, 2.0, torch.int64),
+            (-1, 9, 31, 10.0, torch.int64),
+            (5, 0, 9, 2.0, torch.int32),
+            (0.9, 5.9, 9, 2.0, torch.int64),
+            (0, 6, 9, 2.0, torch.uint8),
+            (0, 5, 1, 2.0, torch.int64),
+            (0, 5, 0, 2.0, torch.int64),
+        ]:
+            expected = torch.logspace(
+                s, e, n, base=base, dtype=dt, device=self.device_type
+            )
+            replicated = logspace(
+                s,
+                e,
+                n,
+                base=base,
+                dtype=dt,
+                device_mesh=mesh,
+                placements=[Replicate()],
+            )
+            sharded = logspace(
+                s,
+                e,
+                n,
+                base=base,
+                dtype=dt,
+                device_mesh=mesh,
+                placements=[Shard(0)],
+            )
+            self.assertEqual(replicated.full_tensor(), expected)
+            self.assertEqual(sharded.full_tensor(), expected)
+            self._check_local_storage(sharded.to_local())
 
     @with_comms
     def test_zeros(self):
