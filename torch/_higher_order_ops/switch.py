@@ -1,4 +1,3 @@
-import contextlib
 import functools
 import logging
 import warnings
@@ -13,6 +12,7 @@ from torch._functorch.utils import exposed_in
 from torch._higher_order_ops.utils import (
     _fake_mode_handler,
     _maybe_compile_and_run_fn,
+    _maybe_ignore_fresh_unbacked_symbols,
     _maybe_run_with_interpreter,
     check_input_alias_and_mutation_return_outputs,
     create_bw_fn,
@@ -349,15 +349,7 @@ def inner(mode, index, branches, operands):
 
 @switch_op.py_impl(FakeTensorMode)
 def switch_fake_tensor_mode(mode, index, branches, operands):
-    # Ignore here, because if you've gotten here but you're not manually
-    # tracing the inner graphs, that means that you intend to reuse the graph
-    # directly.  Which means the old unbacked symbol bindings are appropriate.
-    # This strategy will not work if unbacked symbols can escape.
-    ignore_fresh_unbacked = contextlib.nullcontext()
-    if mode.shape_env:
-        ignore_fresh_unbacked = mode.shape_env.ignore_fresh_unbacked_symbols()
-
-    with mode, ignore_fresh_unbacked:
+    with mode, _maybe_ignore_fresh_unbacked_symbols(mode):
         flat_branch_outs, branch_out_spec = zip(
             *[pytree.tree_flatten(branch(*operands)) for branch in branches]
         )

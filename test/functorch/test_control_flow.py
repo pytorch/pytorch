@@ -4944,6 +4944,17 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
     return (getitem_1,)""",
         )
 
+    def test_while_loop_fake_tensor_without_shape_env(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode(shape_env=None) as mode:
+            x = torch.ones(2, 3)
+            (out,) = torch.while_loop(lambda t: t.sum() < 10, lambda t: (t + 1,), (x,))
+
+        self.assertIs(maybe_get_fake_mode(out), mode)
+        self.assertEqual(out.shape, x.shape)
+        self.assertEqual(out.dtype, x.dtype)
+
     def test_while_loop_op_mismatch_in_meta(self):
         class Mod(torch.nn.Module):
             def forward(self, c, a, b):
