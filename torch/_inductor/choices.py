@@ -580,7 +580,15 @@ class InductorChoices:
         groups: list[sympy.Expr],
         kernel_kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        """Hook to change the kwargs passed to TritonKernel, used to apply fixed configurations"""
+        """Hook to change the kwargs passed to TritonKernel, used to apply fixed configurations
+
+        A mix-order kernel that codegen may column-chunk (Note [Column-chunked
+        mix-order kernels] in codegen/simd.py) comes here first with
+        ``override_persistent_reduction=False`` and
+        ``override_cooperative_reduction=False``. If the kernel built from the
+        returned kwargs is still column-chunked and has a fixed config, the hook is
+        called a second time, with the kwargs of the persistent kernel
+        (``override_persistent_reduction=True``)."""
         return kernel_kwargs
 
     def extra_kernel_configs(self, kernel: KernelDescriptor) -> Sequence[KernelConfig]:
