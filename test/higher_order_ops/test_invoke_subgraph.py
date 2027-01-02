@@ -1350,6 +1350,23 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(ref[1], res[1])
 
     @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_view_output_offset(self):
+        # The region returns a view at an offset, whose data pointer already
+        # includes it: the outer kernel must not add the offset again.
+        @nested_compile_region
+        def gn(x):
+            return (x * 2)[1:]
+
+        def fn(x):
+            return gn(x) + 1
+
+        for cols in (4, 3):
+            x = torch.randn(10, cols)
+            torch._dynamo.reset()
+            res = torch.compile(fn, backend="inductor", fullgraph=True)(x)
+            self.assertEqual(res, fn(x))
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
     @inductor_config.patch("fx_graph_cache", False)
     def test_view_to_reshape(self):
         @nested_compile_region
