@@ -113,9 +113,12 @@ def _get_total_norm(
                 ]
             )
 
-    total_norm = torch.linalg.vector_norm(
-        torch.stack([norm.to(first_device) for norm in norms]), norm_type, dtype=dtype
-    )
+    if len(norms) == 1 and norm_type == 2.0 and dtype is None:
+        total_norm = norms[0]
+    else:
+        total_norm = torch.linalg.vector_norm(
+            torch.stack([norm.to(first_device) for norm in norms]), norm_type, dtype=dtype
+        )
 
     if error_if_nonfinite and torch.logical_or(total_norm.isnan(), total_norm.isinf()):
         raise RuntimeError(
