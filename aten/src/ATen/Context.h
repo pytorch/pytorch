@@ -285,6 +285,9 @@ class TORCH_API Context {
 
   at::BlasBackend blasDefaultBackend();
   at::BlasBackend blasPreferredBackend();
+  bool isBlasPreferredBackendDefault() const {
+    return blas_preferred_backend == at::BlasBackend::Default;
+  }
   void setBlasPreferredBackend(at::BlasBackend /*b*/);
 
   at::ROCmFABackend getROCmFAPreferredBackend();

@@ -34,6 +34,7 @@ To run a specific test:
     pytest test/inductor/test_torchinductor_opinfo_properties.py -k "silu and eager"
 """
 
+import contextlib
 import os
 import sys
 import unittest
@@ -43,6 +44,7 @@ import pytest
 import torch
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_inductor_cache
+from torch.testing._internal.common_cuda import blas_library_context
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
@@ -957,38 +959,6 @@ class TestOpInfoProperties(TestCase):
 
         fn = op.get_op()
 
-        # Disable split-k accumulation in GEMM to ensure batch-invariant results.
-        # Split-k can produce different rounding based on how work is partitioned.
-        # Disabling split-k requires the cuBLASLt backend, so we set it first.
-        # CUDA-only on purpose: ROCM_BATCH_INVARIANCE_XFAILS already expects
-        # nn.functional.linear to stay non-batch-invariant on ROCm, so applying
-        # hipBLASLt knobs there could XPASS those (strict) xfails.
-        prev_blas_library = None
-        prev_fp16 = None
-        prev_bf16 = None
-        if device_type == "cuda" and torch.version.hip is None:
-            prev_blas_library = torch.backends.cuda.preferred_blas_library()
-            torch.backends.cuda.preferred_blas_library("cublaslt")
-
-            # We need to save both the reduced precision and split_k settings.
-            prev_fp16 = (
-                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
-                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction_split_k,
-            )
-            prev_bf16 = (
-                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
-                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
-            )
-            # Disable both reduced precision and split-k
-            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
-                False,
-                False,
-            )
-            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
-                False,
-                False,
-            )
-
         def run_test():
             tested_any = False
 
@@ -1056,19 +1026,42 @@ class TestOpInfoProperties(TestCase):
             if not tested_any:
                 self.skipTest("No suitable samples found for batch invariance test")
 
-        try:
-            self._run_with_expected_failure(
-                device_type, op.name, backend, "batch_invariance", dtype, run_test
-            )
-        finally:
-            if prev_fp16 is not None:
-                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
-                    prev_fp16
+        # Disable split-k accumulation in GEMM to ensure batch-invariant results.
+        # Split-k can produce different rounding based on how work is partitioned.
+        # Disabling split-k requires the cuBLASLt backend, so we set it first.
+        # CUDA-only on purpose: ROCM_BATCH_INVARIANCE_XFAILS already expects
+        # nn.functional.linear to stay non-batch-invariant on ROCm, so applying
+        # hipBLASLt knobs there could XPASS those (strict) xfails.
+        use_cublaslt = device_type == "cuda" and torch.version.hip is None
+        with (
+            blas_library_context("cublaslt")
+            if use_cublaslt
+            else contextlib.nullcontext()
+        ):
+            matmul = torch.backends.cuda.matmul
+            prev_fp16 = None
+            prev_bf16 = None
+            if use_cublaslt:
+                # We need to save both the reduced precision and split_k settings.
+                prev_fp16 = (
+                    matmul.allow_fp16_reduced_precision_reduction,
+                    matmul.allow_fp16_reduced_precision_reduction_split_k,
                 )
-                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
-                    prev_bf16
+                prev_bf16 = (
+                    matmul.allow_bf16_reduced_precision_reduction,
+                    matmul.allow_bf16_reduced_precision_reduction_split_k,
                 )
-                torch.backends.cuda.preferred_blas_library(prev_blas_library)
+                # Disable both reduced precision and split-k
+                matmul.allow_fp16_reduced_precision_reduction = (False, False)
+                matmul.allow_bf16_reduced_precision_reduction = (False, False)
+            try:
+                self._run_with_expected_failure(
+                    device_type, op.name, backend, "batch_invariance", dtype, run_test
+                )
+            finally:
+                if prev_fp16 is not None:
+                    matmul.allow_fp16_reduced_precision_reduction = prev_fp16
+                    matmul.allow_bf16_reduced_precision_reduction = prev_bf16
 
     # =========================================================================
     # Run-to-Run Determinism Tests
