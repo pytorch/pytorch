@@ -203,6 +203,29 @@ def create_derivative(
         a.nctype.remove_const_ref() for a in cpp_arguments(f)
     ]
 
+    # An unused input with a gradient name is harmless.
+    gradient_names = {"grad", "grads", *available_named_gradients}
+    for arg in arguments:
+        name = arg.name
+        if not isinstance(name, str) or name not in gradient_names:
+            continue
+        if not re.search(IDENT_REGEX.format(name), formula):
+            continue
+        rename = "Rename the input"
+        if name == "grad":
+            meaning = "the output gradient (grads[0])"
+        elif name == "grads":
+            meaning = "the list of output gradients"
+        else:
+            output = name.removeprefix("grad_")
+            meaning = f"the gradient of output {output}"
+            rename += f" or output {output}"
+        raise RuntimeError(
+            f"The derivative formula for {', '.join(var_names)} of {f.func.name} "
+            f"references an input argument named {name} which also denotes {meaning}. "
+            f"{rename} in native_functions.yaml, taking care to preserve the public API."
+        )
+
     return_names = tuple(n if n != "self" else "result" for n in cpp.return_names(f))
     return_types = tuple(
         cpp.return_type(r, symint=True).remove_const_ref() for r in f.func.returns

@@ -86,6 +86,8 @@
 #
 #   - Any of the input arguments, tensor or non-tensor, including
 #     argument names that only appear in Declarations.yaml, e.g. 'output'.
+#     A backward formula cannot reference an input named 'grad', 'grads',
+#     or 'grad_{name}' for a differentiable output named 'name'.
 #
 #   - 'result', representing the result of evaluating the forward
 #     expression for ATen native function declarations. If the forward
