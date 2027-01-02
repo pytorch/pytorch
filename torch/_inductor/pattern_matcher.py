@@ -2042,6 +2042,8 @@ def register_replacement(
     skip_duplicates: bool = False,
     pattern_name: str | None = None,
     get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = select_decomp_table,
+    *,
+    precheck: Callable[[Match], bool] | None = None,
 ) -> bool:
     """
     Create a replacement rule based on example functions that get traced
@@ -2055,6 +2057,10 @@ def register_replacement(
         trace_fn: fwd_only or joint_fwd_bwd
         pass_dict: dict of passes to register to
         extra_check: additional check to run on match(using real shapes)
+        precheck: read-only check on the unvalidated coarse match, before tracing.
+            ``match.kwargs`` contains flattened bindings, not the structured
+            arguments seen by ``extra_check``. Return False only for a definite
+            rejection; otherwise return True to continue validation.
     """
     argnames_static = [*inspect.signature(search_fn).parameters.keys()]
 
@@ -2087,6 +2093,9 @@ def register_replacement(
 
         Recheck the match with the correct shapes.
         """
+        if precheck is not None and not precheck(match):
+            return False
+
         structured_match_kwargs = _unflatten_match_kwargs(
             match.kwargs, initial_arg_info
         )
@@ -2419,6 +2428,8 @@ def gen_register_replacement(
     exclusive_arg_names: Sequence[str] = (),
     skip_duplicates: bool = False,
     get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] = select_decomp_table,
+    *,
+    precheck: Callable[[Match], bool] | None = None,
 ) -> None:
     # Make sure the example_inputs is materialized.
     example_inputs = tuple(example_inputs)
@@ -2462,6 +2473,7 @@ def gen_register_replacement(
         skip_duplicates=skip_duplicates,
         pattern_name=unique_name,
         get_decomp_fn=get_decomp_fn,
+        precheck=precheck,
     )
 
 

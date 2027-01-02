@@ -107,6 +107,28 @@ def _pad_pass_measured(device: torch.device) -> bool:
     return interface.supports_pad_mm(device)
 
 
+def _pad_mm_supported_inputs(mat1: Tensor, mat2: Tensor) -> bool:
+    return (
+        check_device(mat1, mat2)
+        and _pad_pass_measured(mat1.device)
+        and check_dtype(mat1, mat2)
+    )
+
+
+def _pad_mm_device_precheck(match: Match) -> bool:
+    if not torch._inductor.config.shape_padding:
+        return False
+
+    mat1 = match.kwargs.get("mat1")
+    mat2 = match.kwargs.get("mat2")
+    if not (isinstance(mat1, torch.fx.Node) and isinstance(mat2, torch.fx.Node)):
+        return True
+    a, b = mat1.meta.get("val"), mat2.meta.get("val")
+    if not (isinstance(a, Tensor) and isinstance(b, Tensor)):
+        return True
+    return _pad_mm_supported_inputs(a, b)
+
+
 def _bf16_large_k_needs_pad(device: torch.device) -> bool:
     """
     Large-K bf16 matmuls regress without padding on XPU and on NVIDIA GPUs
@@ -160,21 +182,10 @@ def can_pad(
                 raise RuntimeError("not expected size")
         return False
 
-    # Basic safety checks
     if not torch._inductor.config.shape_padding:
         return False
 
-    if not check_device(mat1, mat2):
-        return False
-
-    # Only backends whose interface declares supports_pad_mm reach the rest of
-    # the pass: an unmeasured backend is never padded. In deterministic mode it
-    # is rejected here too, so _should_pad never realizes the operands just to
-    # drop them at the autoheuristic gate.
-    if not _pad_pass_measured(mat1.device):
-        return False
-
-    if not check_dtype(mat1, mat2):
+    if not _pad_mm_supported_inputs(mat1, mat2):
         return False
 
     # For padding to be vaible each tensor should have at least one static dim.
@@ -1107,6 +1118,7 @@ def _pad_mm_init(device: str) -> None:
             extra_check=extra_check,
             scalar_workaround=workaround,
             skip_duplicates=True,
+            precheck=_pad_mm_device_precheck,
         )
 
         gen_register_replacement(
@@ -1121,4 +1133,5 @@ def _pad_mm_init(device: str) -> None:
             extra_check=extra_check,
             scalar_workaround=workaround,
             skip_duplicates=True,
+            precheck=_pad_mm_device_precheck,
         )
