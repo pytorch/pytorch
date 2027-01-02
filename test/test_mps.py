@@ -11685,6 +11685,46 @@ class TestConv3dChannelsLast3dMPS(NNTestCase):
 
 
 class TestLinalgMPS(TestCaseMPS):
+    @dtypes(torch.float32)
+    @parametrize("batch,m,n,transpose,tail,ks", [
+        (2, 16, 16, False, float("nan"), (16384, 32766, 32767, 32768, 32766)),
+        (2, 128, 128, False, 2.0, (32767, 40000, 32767)),
+        (1, 992, 240, True, float("nan"), (56852,)),
+    ])
+    def test_bmm_large_k_views(self, device, dtype, batch, m, n, transpose, tail, ks):
+        # Revisit the first K after a different split to exercise graph cache reuse.
+        for k in ks:
+            if transpose:
+                lhs = torch.full((batch, k + 128, m), tail, device=device, dtype=dtype)[:, :k].fill_(1).mT
+            else:
+                lhs = torch.ones(batch, m, k, device=device, dtype=dtype)
+            rhs = torch.full((batch, k + 129, n), tail, device=device, dtype=dtype)[:, 1:k + 1]
+            rhs.fill_(1)
+            expected = torch.full((batch, m, n), k, dtype=dtype)
+            if batch > 1:
+                rhs[1].neg_()
+                expected[1].neg_()
+            self.assertEqual(torch.bmm(lhs, rhs).cpu(), expected, atol=0, rtol=0)
+            if batch > 1:
+                out = torch.empty((batch, n, m), device=device, dtype=dtype).mT
+                torch.bmm(lhs, rhs, out=out)
+                self.assertEqual(out.cpu(), expected, atol=0, rtol=0)
+
+    @dtypes(torch.float32)
+    def test_bmm_large_k_accuracy_and_grad(self, device, dtype):
+        k = 40000
+        a = torch.randn(2, 16, k, dtype=dtype) / k**0.5
+        b = torch.randn(2, k, 16, dtype=dtype)
+        x, y = a.to(device).requires_grad_(), b.to(device).requires_grad_()
+        actual = torch.bmm(x, y)
+        ref = torch.bmm(a.requires_grad_(), b.requires_grad_())
+        grad = torch.randn_like(ref)
+        actual.backward(grad.to(device))
+        ref.backward(grad)
+        self.assertEqual(actual.cpu(), ref, atol=5e-5, rtol=5e-5)
+        self.assertEqual(x.grad.cpu(), a.grad, atol=5e-5, rtol=5e-5)
+        self.assertEqual(y.grad.cpu(), b.grad, atol=5e-5, rtol=5e-5)
+
     @dtypes(torch.float32, torch.float16, torch.bfloat16)
     @parametrize("m,cols_per_core,nsimd,tile_cols,kernel_rows", [
         (2, 16, 16, 32, 2),
