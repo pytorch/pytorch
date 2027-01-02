@@ -171,6 +171,7 @@ if typing.TYPE_CHECKING:
     from torch.utils.weak import WeakIdKeyDictionary
 
     from .backends.registry import CompilerFn
+    from .metrics_context import MetricsContext
     from .output_graph import OutputGraph
     from .package import CompilePackage
     from .repro.after_dynamo import WrapBackendDebug
@@ -1964,6 +1965,109 @@ def _frame_compile_metrics(
     }
 
 
+def _record_recompile_reason(
+    metrics_context: MetricsContext,
+    cache_size: CacheSizeRelevantForFrame,
+    cache_entries_for_reasons: list[CacheEntry],
+    frame: DynamoFrameType | None,
+    compiler_fn: CompilerFn,
+) -> str | None:
+    """Find out why the frame recompiles, if it does, and record it and the
+    recompile user contexts in the compile metrics."""
+    # Check recompilations
+    recompile_reason: str | None = None
+    if is_recompilation(cache_size) and frame:
+        reasons = get_and_maybe_log_recompilation_reasons(
+            cache_entries_for_reasons, frame, innermost_backend(compiler_fn)
+        )
+        recompile_reason = (
+            "Unable to find recompilation reasons" if not reasons else reasons[0]
+        )
+    metrics_context.update_outer(
+        {
+            "recompile_reason": recompile_reason,
+            "inline_inbuilt_nn_modules_candidate": False,
+        }
+    )
+
+    recompile_user_contexts = get_hook_for_recompile_user_context()
+    if recompile_user_contexts:
+        # cap each user context to N chars for data retention purposes. N=256
+        # is chosen to be large enough to capture the most important info.
+        user_contexts_msg = {
+            user_context()[:256] for user_context in recompile_user_contexts
+        }
+        metrics_context.set("recompile_user_contexts", user_contexts_msg)
+    return recompile_reason
+
+
+def _record_compile_success(
+    code: CodeType,
+    tracer_output: DynamoTracerOutput | None,
+    recompile_reason: str | None,
+) -> None:
+    # NB: We only put_code_state in success case.  Success case here
+    # does include graph breaks; specifically, if a graph break still
+    # resulted in a partially compiled graph, we WILL return here.  An
+    # Unsupported exception will only bubble to the top level if we
+    # are unable to compile the frame at all.  In this case, there's
+    # no point in uploading the code state, because we will always
+    # fail exactly the same way even without the update.  (It's useful
+    # to upload for graph break though, because this can prevent
+    # extra graph break compilations.)
+    put_code_state()
+    if (
+        tracer_output
+        and (output_graph := tracer_output.output_graph)
+        and output_graph.has_outputs()
+    ):
+        log_frame_dynamic_whitelist(code)
+        if recompile_reason and "size mismatch at index" in recompile_reason:
+            _log_size_mismatch_recompile()
+
+
+def _cleanup_failed_tracer_outputs(
+    state: _CompileState, error_tracer_output: DynamoTracerOutput | None
+) -> None:
+    tracer_output_for_cleanup = state.tracer_output_for_cleanup
+    if tracer_output_for_cleanup is not None:
+        tracer_output_for_cleanup._cleanup_output_graph()
+    if (
+        error_tracer_output is not None
+        and error_tracer_output is not tracer_output_for_cleanup
+    ):
+        error_tracer_output._cleanup_output_graph()
+    state.tracer_output_for_cleanup = None
+
+
+def _drop_frame_locals(tracer_output: DynamoTracerOutput | None) -> OutputGraph | None:
+    output = None
+    if tracer_output:
+        output = tracer_output.output_graph
+    if output:
+        # pyrefly: ignore [implicit-any]
+        output.local_scope = {}
+        # tracer should already be None, keep an extra check here just in case.
+        if tracer := output.root_tx:
+            # pyrefly: ignore [implicit-any]
+            tracer.f_locals = {}
+    return output
+
+
+def _clear_guards_and_weakrefs(
+    tracer_output: DynamoTracerOutput | None, compiler_fn: CompilerFn
+) -> None:
+    # Cleanup guards unless if in export, which will return guards
+    if (
+        tracer_output is not None
+        and tracer_output.output_graph is not None
+        and not tracer_output.output_graph.export
+    ):
+        tracer_output.output_graph.tracing_context.guards_context.dynamo_guards.clear()
+
+    clear_compile_context_weakrefs(tracer_output, compiler_fn)
+
+
 def _compile(
     code: CodeType,
     globals: dict[str, object],
@@ -2024,31 +2128,9 @@ def _compile(
         else:
             distributed_state = None
 
-        # Check recompilations
-        recompile_reason: str | None = None
-        if is_recompilation(cache_size) and frame:
-            reasons = get_and_maybe_log_recompilation_reasons(
-                cache_entries_for_reasons, frame, innermost_backend(compiler_fn)
-            )
-            recompile_reason = (
-                "Unable to find recompilation reasons" if not reasons else reasons[0]
-            )
-        metrics_context.update_outer(
-            {
-                "recompile_reason": recompile_reason,
-                "inline_inbuilt_nn_modules_candidate": False,
-            }
+        recompile_reason = _record_recompile_reason(
+            metrics_context, cache_size, cache_entries_for_reasons, frame, compiler_fn
         )
-
-        recompile_user_contexts = get_hook_for_recompile_user_context()
-        if recompile_user_contexts:
-            # cap each user context to N chars for data retention purposes. N=256
-            # is chosen to be large enough to capture the most important info.
-            user_contexts_msg = {
-                user_context()[:256] for user_context in recompile_user_contexts
-            }
-            metrics_context.set("recompile_user_contexts", user_contexts_msg)
-
         exceeded, limit_type = exceeds_recompile_limit(cache_size, compile_id)
         if exceeded:
             _raise_recompile_limit_hit(code, limit_type, recompile_reason, one_graph)
@@ -2109,41 +2191,14 @@ def _compile(
         )
         try:
             guarded_code, tracer_output = compile_inner(state)
-
-            # NB: We only put_code_state in success case.  Success case here
-            # does include graph breaks; specifically, if a graph break still
-            # resulted in a partially compiled graph, we WILL return here.  An
-            # Unsupported exception will only bubble to the top level if we
-            # are unable to compile the frame at all.  In this case, there's
-            # no point in uploading the code state, because we will always
-            # fail exactly the same way even without the update.  (It's useful
-            # to upload for graph break though, because this can prevent
-            # extra graph break compilations.)
-            put_code_state()
-            if (
-                tracer_output
-                and (output_graph := tracer_output.output_graph)
-                and output_graph.has_outputs()
-            ):
-                log_frame_dynamic_whitelist(code)
-                if recompile_reason and "size mismatch at index" in recompile_reason:
-                    _log_size_mismatch_recompile()
-
+            _record_compile_success(code, tracer_output, recompile_reason)
             clear_compile_context_weakrefs(tracer_output, compiler_fn)
             return guarded_code
         except Exception as e:
             _record_compile_failure(failure, e, code, frame, export, compile_id)
             error_tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
-            tracer_output_for_cleanup = state.tracer_output_for_cleanup
-            tracer_output = tracer_output_for_cleanup or error_tracer_output
-            if tracer_output_for_cleanup is not None:
-                tracer_output_for_cleanup._cleanup_output_graph()
-            if (
-                error_tracer_output is not None
-                and error_tracer_output is not tracer_output_for_cleanup
-            ):
-                error_tracer_output._cleanup_output_graph()
-            state.tracer_output_for_cleanup = None
+            tracer_output = state.tracer_output_for_cleanup or error_tracer_output
+            _cleanup_failed_tracer_outputs(state, error_tracer_output)
             if isinstance(
                 e,
                 (
@@ -2177,17 +2232,7 @@ def _compile(
             # dynamo_compile table, and we will not have telemetry.
             # Be extra careful when making changes here!
 
-            output = None
-            if tracer_output:
-                output = tracer_output.output_graph
-            if output:
-                # pyrefly: ignore [implicit-any]
-                output.local_scope = {}
-                # tracer should already be None, keep an extra check here just in case.
-                if tracer := output.root_tx:
-                    # pyrefly: ignore [implicit-any]
-                    tracer.f_locals = {}
-
+            output = _drop_frame_locals(tracer_output)
             metrics = _frame_compile_metrics(
                 code,
                 cache_size,
@@ -2216,16 +2261,8 @@ def _compile(
                     else _get_error_on_graph_break()
                 )
 
-            # Cleanup guards unless if in export, which will return guards
             # Make sure to do this after collecting metrics
-            if (
-                tracer_output is not None
-                and tracer_output.output_graph is not None
-                and not tracer_output.output_graph.export
-            ):
-                tracer_output.output_graph.tracing_context.guards_context.dynamo_guards.clear()
-
-            clear_compile_context_weakrefs(tracer_output, compiler_fn)
+            _clear_guards_and_weakrefs(tracer_output, compiler_fn)
 
             # Collect only after dropping this frame's references to the tracing state.
             # Collected while still referenced, the OutputGraph / SideEffects cycle (which
@@ -2233,7 +2270,7 @@ def _compile(
             # into the oldest generation, which gc.collect(1) never scans again, so it
             # pins those tensors until a full collection.
             if torch._dynamo.config.run_gc_after_compile:
-                tracer_output = output = output_graph = tracer = None
+                tracer_output = output = None
                 with dynamo_timed("gc", dynamo_compile_column_us="gc_time_us"):
                     log.info("run_gc_after_compile: running gc")
                     gc.collect(1)
