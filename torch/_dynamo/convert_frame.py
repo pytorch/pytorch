@@ -2320,30 +2320,7 @@ class ConvertFrame:
             counters["frames"]["ok"] += 1
             return result
         except Exception as e:
-            # Do not allow errors to be suppressed if we're tracing a resume function prologue
-            if isinstance(e, ResumePrologueTracingError):
-                raise
-
-            error_on_graph_break = (
-                self._inner_convert._box.error_on_graph_break is not None
-            )
-            if error_on_graph_break is None:
-                raise AssertionError("error_on_graph_break must not be None") from None
-            if self._inner_convert._box.error_on_graph_break:
-                # NOTE we _might_ have to wrap the current in a custom exception
-                # in order to correctly bubble up to the top-level compile wrapper in
-                # eval_frame.py. But re-raising seems to work for now because exceptions from tracing
-                # a nested call that results in a top-level frame compile will be handled by the caller
-                # as an observed exception - we don't expect that exception to be suppressed.
-                raise
-
-            from torch._precompile import PrecompileError
-
-            # no_compilation() violations must surface even under
-            # suppress_errors, including one Inductor raised inside a backend.
-            if isinstance(e, PrecompileError) or isinstance(
-                getattr(e, "inner_exception", None), PrecompileError
-            ):
+            if self._never_suppressed(e):
                 raise
 
             # These two exception types are "soft" failure, in the sense that
@@ -2358,13 +2335,6 @@ class ConvertFrame:
             # to me (ezyang, Aug 2023) so I kept it, but maybe at some point
             # someone wanted these to also get suppressed.  If so, you'll
             # need to make these exceptions not get wrapped
-
-            # We intentionally don't want to suppress error here.
-            if isinstance(
-                e, (UncapturedHigherOrderOpError, CompileOnOneRankUnsupported)
-            ):
-                raise
-
             soft_fail = isinstance(e, (Unsupported, UserError))
             code = frame.f_code
             # Log soft failure that was not already logged by symbolic_convert.
@@ -2408,42 +2378,81 @@ class ConvertFrame:
             if not config.suppress_errors and not soft_fail:
                 raise
 
-            package = self._inner_convert._package
-            if (
-                package is not None
-                and isinstance(e, (Unsupported, UserError))
-                and e.frame_exec_strategy is None
-                and e.apply_to_code
-            ):
-                # Dynamo gave up on the frame and skips it from now on, so a load
-                # runs it eagerly too. A recompile limit hit sets RUN_ONLY instead
-                # and stays a coverage gap. These are exactly the soft failures
-                # Dynamo skips the frame for whatever suppress_errors says.
-                package.record_eager_fallback(code)
+            return self._suppress_error(e, frame, soft_fail)
 
-            # Suppress the error.  NB: It's very important to do the
-            # suppression logging HERE, where the actual suppression
-            # happens. Previously it was somewhere else and so it was
-            # possible to accidentally not log at all.
-            record_filename = getattr(e, "record_filename", None)
-            code = frame.f_code
-            error_msg = format_error_msg(e, code, record_filename, frame)
+    def _never_suppressed(self, e: Exception) -> bool:
+        """Whether `__call__` must re-raise `e` even if it is a soft failure
+        or `config.suppress_errors` is set."""
+        # Do not allow errors to be suppressed if we're tracing a resume function prologue
+        if isinstance(e, ResumePrologueTracingError):
+            return True
 
-            if soft_fail:
-                log.info(error_msg, exc_info=True)
-            else:
-                log.warning(error_msg, exc_info=True)
+        error_on_graph_break = self._inner_convert._box.error_on_graph_break is not None
+        if error_on_graph_break is None:
+            raise AssertionError("error_on_graph_break must not be None") from None
+        if self._inner_convert._box.error_on_graph_break:
+            # NOTE we _might_ have to wrap the current in a custom exception
+            # in order to correctly bubble up to the top-level compile wrapper in
+            # eval_frame.py. But re-raising seems to work for now because exceptions from tracing
+            # a nested call that results in a top-level frame compile will be handled by the caller
+            # as an observed exception - we don't expect that exception to be suppressed.
+            return True
 
-            # Check if the exception overrides the default frame execution behavior.
-            if isinstance(e, exc.TorchDynamoException) and (
-                e.frame_exec_strategy is not None or not e.apply_to_code
-            ):
-                return ConvertFrameReturn(
-                    frame_exec_strategy=e.frame_exec_strategy
-                    or FrameExecStrategy(FrameAction.SKIP, FrameAction.DEFAULT),
-                    apply_to_code=e.apply_to_code,
-                    skip_reason="compilation failed with exception-directed frame execution",
-                )
+        from torch._precompile import PrecompileError
+
+        # no_compilation() violations must surface even under
+        # suppress_errors, including one Inductor raised inside a backend.
+        if isinstance(e, PrecompileError) or isinstance(
+            getattr(e, "inner_exception", None), PrecompileError
+        ):
+            return True
+
+        # We intentionally don't want to suppress error here.
+        return isinstance(
+            e, (UncapturedHigherOrderOpError, CompileOnOneRankUnsupported)
+        )
+
+    def _suppress_error(
+        self, e: Exception, frame: DynamoFrameType, soft_fail: bool
+    ) -> ConvertFrameReturn:
+        """Log the compile error `e` that `__call__` suppresses and return how
+        to run the frame instead."""
+        code = frame.f_code
+        package = self._inner_convert._package
+        if (
+            package is not None
+            and isinstance(e, (Unsupported, UserError))
+            and e.frame_exec_strategy is None
+            and e.apply_to_code
+        ):
+            # Dynamo gave up on the frame and skips it from now on, so a load
+            # runs it eagerly too. A recompile limit hit sets RUN_ONLY instead
+            # and stays a coverage gap. These are exactly the soft failures
+            # Dynamo skips the frame for whatever suppress_errors says.
+            package.record_eager_fallback(code)
+
+        # Suppress the error.  NB: It's very important to do the
+        # suppression logging HERE, where the actual suppression
+        # happens. Previously it was somewhere else and so it was
+        # possible to accidentally not log at all.
+        record_filename = getattr(e, "record_filename", None)
+        error_msg = format_error_msg(e, code, record_filename, frame)
+
+        if soft_fail:
+            log.info(error_msg, exc_info=e)
+        else:
+            log.warning(error_msg, exc_info=e)
+
+        # Check if the exception overrides the default frame execution behavior.
+        if isinstance(e, exc.TorchDynamoException) and (
+            e.frame_exec_strategy is not None or not e.apply_to_code
+        ):
+            return ConvertFrameReturn(
+                frame_exec_strategy=e.frame_exec_strategy
+                or FrameExecStrategy(FrameAction.SKIP, FrameAction.DEFAULT),
+                apply_to_code=e.apply_to_code,
+                skip_reason="compilation failed with exception-directed frame execution",
+            )
 
         return ConvertFrameReturn(
             skip_reason="an error was suppressed during compilation"
