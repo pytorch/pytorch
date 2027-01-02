@@ -141,7 +141,18 @@ def _force_gm_signature_match(ep_guards_code: list[str], signature):
                 for g in new_guards_code
             ]
 
-    return new_guards_code
+    # Handle case where signatures may differ in var kwargs:
+    # replace L['<name>']['<key>'] with L['<key>']
+    def flatten_var_kwarg(m):
+        base, key = m.groups()
+        if base not in signature.parameters and key in signature.parameters:
+            return f"L['{key}']"
+        return m.group(0)
+
+    return [
+        re.sub(r"L\['([^']+)'\]\['([^']+)'\]", flatten_var_kwarg, g)
+        for g in new_guards_code
+    ]
 
 
 def _convert_guards_code_to_fn(
