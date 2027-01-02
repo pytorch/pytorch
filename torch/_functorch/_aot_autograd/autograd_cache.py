@@ -251,6 +251,82 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
     return False
 
 
+_SAFE_TORCH_MODULES = ("torch.functional", "torch.nn.functional")
+_SAFE_TORCH_FUNCTIONS = (
+    "torch.Size",
+    "torch.Tensor",
+    "torch.sym_int",
+    "torch._sym_sqrt",
+    "torch.sym_float",
+    "torch.sym_sum",
+    "torch.autograd.grad",
+    "torch.distributed.tensor._api.from_local",
+    # Autocast/inference_mode regions inside a compiled function trace these
+    # _enter_*/_exit_* nodes into the graph. Their args are hashed into the
+    # cache key; autocast's dtype=None resolves to the ambient autocast
+    # dtype, which _record_runtime_state also keys on. See #191106.
+    "torch.amp.autocast_mode._enter_autocast",
+    "torch.amp.autocast_mode._exit_autocast",
+    "torch.autograd.grad_mode._enter_inference_mode",
+    "torch.autograd.grad_mode._exit_inference_mode",
+    # torch.tensor(data) with a data-dependent scalar in `data` traces a raw
+    # torch._refs.tensor node instead of decomposing. Its behavior is fully
+    # determined by its args (the data list), which are in the graph and
+    # hashed into the cache key. See #191106.
+    "torch._refs.tensor",
+)
+_SAFE_NON_TORCH_FUNCTIONS = (
+    "einops.einops.rearrange",
+    "einops.einops.repeat",
+)
+
+
+def _is_public_torch_api(target: Callable[..., Any]) -> bool:
+    # Don't blindly allow private functions in the torch namespace
+    is_private = target.__name__.startswith("_")
+
+    return getattr(target, "__module__", None) in _SAFE_TORCH_MODULES and not is_private
+
+
+def _is_safe_torch_function(target: Callable[..., Any]) -> bool:
+    """Allowlisted torch functions"""
+    function_name = f"{target.__module__}.{target.__name__}"
+    # Allow torch.autograd.function.FunctionCtx if custom autograd functions are allowed
+    if function_name == "torch.autograd.function.FunctionCtx":
+        return torch._functorch.config.autograd_cache_allow_custom_autograd_functions
+
+    # Functions in torch_non_c_binding_in_graph_functions
+    # are guaranteed to be cache safe.
+    # See NOTE: [Cacheability of in-graph torch functions]
+    return (
+        function_name in torch_non_c_binding_in_graph_functions
+        or function_name in _SAFE_TORCH_FUNCTIONS
+        or function_name in torch._inductor.config.unsafe_marked_cacheable_functions
+    )
+
+
+def _is_cacheable_function(target: Callable[..., Any]) -> bool:
+    if isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
+        return True
+    if is_safe_numpy_wrapper(target):
+        return True
+    if _is_public_torch_api(target):
+        return True
+    # Technically, FXGraphCache._check_for_hop already checks this,
+    # but better to error earlier anyway
+    if isinstance(target, torch._ops.HigherOrderOperator):
+        return target.cacheable()
+    is_builtin_fun_or_type = type(target).__name__ == "builtin_function_or_method"
+    if is_builtin_fun_or_type:
+        return True
+    if _is_safe_torch_function(target):
+        return True
+    function_name = f"{target.__module__}.{target.__name__}"
+    if function_name in _SAFE_NON_TORCH_FUNCTIONS:
+        return True
+    return False
+
+
 def check_node_safe(node: Node) -> None:
     """
     Checks that the node only uses supported operators. We are starting with very
@@ -270,86 +346,6 @@ def check_node_safe(node: Node) -> None:
 
     The test suite test_aot_autograd_cache_pickler.py::AOTAutogradCachePicklerTests tries its best to fully cover/specify this behavior.
     """
-    SAFE_TORCH_MODULES = ("torch.functional", "torch.nn.functional")
-    SAFE_TORCH_FUNCTIONS = (
-        "torch.Size",
-        "torch.Tensor",
-        "torch.sym_int",
-        "torch._sym_sqrt",
-        "torch.sym_float",
-        "torch.sym_sum",
-        "torch.autograd.grad",
-        "torch.distributed.tensor._api.from_local",
-        # Autocast/inference_mode regions inside a compiled function trace these
-        # _enter_*/_exit_* nodes into the graph. Their args are hashed into the
-        # cache key; autocast's dtype=None resolves to the ambient autocast
-        # dtype, which _record_runtime_state also keys on. See #191106.
-        "torch.amp.autocast_mode._enter_autocast",
-        "torch.amp.autocast_mode._exit_autocast",
-        "torch.autograd.grad_mode._enter_inference_mode",
-        "torch.autograd.grad_mode._exit_inference_mode",
-        # torch.tensor(data) with a data-dependent scalar in `data` traces a raw
-        # torch._refs.tensor node instead of decomposing. Its behavior is fully
-        # determined by its args (the data list), which are in the graph and
-        # hashed into the cache key. See #191106.
-        "torch._refs.tensor",
-    )
-    SAFE_NON_TORCH_FUNCTIONS = (
-        "einops.einops.rearrange",
-        "einops.einops.repeat",
-    )
-
-    def is_public_torch_api(target: Callable[..., Any]) -> bool:
-        # Don't blindly allow private functions in the torch namespace
-        is_private = target.__name__.startswith("_")
-
-        return (
-            getattr(target, "__module__", None) in SAFE_TORCH_MODULES and not is_private
-        )
-
-    def is_safe_torch_function(target: Callable[..., Any]) -> bool:
-        """Allowlisted torch functions"""
-        function_name = f"{target.__module__}.{target.__name__}"
-        # Allow torch.autograd.function.FunctionCtx if custom autograd functions are allowed
-        if function_name == "torch.autograd.function.FunctionCtx":
-            return (
-                torch._functorch.config.autograd_cache_allow_custom_autograd_functions
-            )
-
-        # Functions in torch_non_c_binding_in_graph_functions
-        # are guaranteed to be cache safe.
-        # See NOTE: [Cacheability of in-graph torch functions]
-        return (
-            function_name in torch_non_c_binding_in_graph_functions
-            or function_name in SAFE_TORCH_FUNCTIONS
-            or function_name in torch._inductor.config.unsafe_marked_cacheable_functions
-        )
-
-    def is_cacheable_function(target: Callable[..., Any]) -> bool:
-        if isinstance(target, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
-            return True
-        if is_safe_numpy_wrapper(target):
-            return True
-        if is_public_torch_api(target):
-            return True
-        # Technically, FXGraphCache._check_for_hop already checks this,
-        # but better to error earlier anyway
-        if isinstance(target, torch._ops.HigherOrderOperator):
-            return target.cacheable()
-        is_builtin_fun_or_type = type(target).__name__ == "builtin_function_or_method"
-        if is_builtin_fun_or_type:
-            return True
-        if is_safe_torch_function(target):
-            return True
-        function_name = f"{target.__module__}.{target.__name__}"
-        if function_name in SAFE_NON_TORCH_FUNCTIONS:
-            return True
-        return False
-
-    def is_tensor(target: Node) -> bool:
-        # Tensors always have example values in meta field
-        return "example_value" in target.meta
-
     # I'd love to use a match statement here, but it wasn't introduced until py3.10
     if node.op == "call_function":
         if node.meta and node.meta.get("is_wrapped", False):
@@ -362,7 +358,7 @@ def check_node_safe(node: Node) -> None:
             raise AssertionError(
                 f"expected node.target to not be a string, got {node.target}"
             )
-        if not is_cacheable_function(node.target):
+        if not _is_cacheable_function(node.target):
             module = getattr(node.target, "__module__", None)
             name = getattr(node.target, "__name__", None)
             raise BypassAOTAutogradCache(
@@ -376,7 +372,8 @@ def check_node_safe(node: Node) -> None:
             raise AssertionError(
                 f"expected method_target to be Node, got {type(method_target)}"
             )
-        if not is_tensor(method_target):
+        # Tensors always have example values in meta field
+        if "example_value" not in method_target.meta:
             # Node.__str__ is just the node name, so name the method separately.
             try:
                 receiver = method_target.format_node()
@@ -1221,6 +1218,73 @@ class AOTAutogradCacheArtifact(CacheArtifact):
         return "aot_autograd"
 
 
+# Helper function to unwrap all the wrappers we added during aotdispatch
+# They get reapplied on cache load
+def _unwrap_output_code(obj: object) -> OutputCode:
+    while hasattr(obj, "__wrapped__"):
+        obj = obj.__wrapped__
+    if not isinstance(obj, OutputCode):
+        raise AssertionError(f"expected OutputCode, got {type(obj)}")
+    return obj
+
+
+def _bundle_compiled_graphs(
+    compiled_fw_func: OutputCode,
+    compiled_bw_func: OutputCode | None,
+    backward_state_indices: list[int] | None,
+    num_symints_saved_for_bw: int | None,
+) -> tuple[BundledCompiledForward[Any], BundledCompiledBackward[Any] | None]:
+    """The forward and backward of a BundledAOTAutogradResult: the OutputCodes themselves."""
+    compiled_fw_graph = _unwrap_output_code(compiled_fw_func)
+    bundled_compiled_forward = BundledCompiledForward(compiled_fw_graph)
+    bundled_compiled_backward = None
+    if compiled_bw_func is not None:
+        if backward_state_indices is None:
+            raise AssertionError("backward_state_indices must not be None")
+        if num_symints_saved_for_bw is None:
+            raise AssertionError("num_symints_saved_for_bw must not be None")
+        compiled_bw_graph = _unwrap_output_code(compiled_bw_func)
+        bundled_compiled_backward = BundledCompiledBackward(
+            compiled_bw_graph, backward_state_indices, num_symints_saved_for_bw
+        )
+    return bundled_compiled_forward, bundled_compiled_backward
+
+
+def _fx_graph_cache_compiled_graphs(
+    compiled_fw_func: OutputCode,
+    compiled_bw_func: OutputCode | None,
+    backward_state_indices: list[int] | None,
+    num_symints_saved_for_bw: int | None,
+) -> tuple[CompiledForward, CompiledBackward | None]:
+    """The forward and backward of an AOTAutogradResult: their FXGraphCache keys."""
+    fw_key = getattr(compiled_fw_func, "_fx_graph_cache_key", None)
+    fw_debug_lines = getattr(compiled_fw_func, "_fx_graph_cache_debug_lines", [])
+
+    if fw_key is None:
+        raise AssertionError("fw_key must not be None")
+    compiled_forward = CompiledForward(
+        fx_graph_cache_info=(fw_key, fw_debug_lines),
+        fx_graph_guard_expr=getattr(compiled_fw_func, "guards_expr", None),
+    )
+    compiled_backward = None
+    if compiled_bw_func is not None:
+        bw_key = getattr(compiled_bw_func, "_fx_graph_cache_key", None)
+        bw_debug_lines = getattr(compiled_bw_func, "_fx_graph_cache_debug_lines", [])
+        if bw_key is None:
+            raise AssertionError("bw_key must not be None")
+        if backward_state_indices is None:
+            raise AssertionError("backward_state_indices must not be None")
+        if num_symints_saved_for_bw is None:
+            raise AssertionError("num_symints_saved_for_bw must not be None")
+        compiled_backward = CompiledBackward(
+            fx_graph_cache_info=(bw_key, bw_debug_lines),
+            fx_graph_guard_expr=getattr(compiled_bw_func, "guards_expr", None),
+            backward_state_indices=backward_state_indices,
+            num_symints_saved_for_bw_=num_symints_saved_for_bw,
+        )
+    return compiled_forward, compiled_backward
+
+
 class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
     """
     Caches the results of running AOTAutograd. This class mostly handles the save and load logic, whereas
@@ -1777,31 +1841,15 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
         min_cut_info_str: str | None,
     ) -> GenericAOTAutogradResult[Any, Any]:
         if should_bundle_autograd_cache():
-            # Helper function to unwrap all the wrappers we added during aotdispatch
-            # They get reapplied on cache load
-            def unwrap_output_code(obj: object) -> OutputCode:
-                while hasattr(obj, "__wrapped__"):
-                    obj = obj.__wrapped__
-                if not isinstance(obj, OutputCode):
-                    raise AssertionError(f"expected OutputCode, got {type(obj)}")
-                return obj
-
-            compiled_fw_graph = unwrap_output_code(compiled_fw_func)
-            bundled_compiled_forward = BundledCompiledForward(compiled_fw_graph)
-            bundled_compiled_backward = None
-            if compiled_bw_func is not None:
-                if backward_state_indices is None:
-                    raise AssertionError("backward_state_indices must not be None")
-                if num_symints_saved_for_bw is None:
-                    raise AssertionError("num_symints_saved_for_bw must not be None")
-                compiled_bw_graph = unwrap_output_code(compiled_bw_func)
-                bundled_compiled_backward = BundledCompiledBackward(
-                    compiled_bw_graph, backward_state_indices, num_symints_saved_for_bw
-                )
-
+            compiled_forward, compiled_backward = _bundle_compiled_graphs(
+                compiled_fw_func,
+                compiled_bw_func,
+                backward_state_indices,
+                num_symints_saved_for_bw,
+            )
             return BundledAOTAutogradResult(
-                compiled_fw=bundled_compiled_forward,
-                compiled_bw=bundled_compiled_backward,
+                compiled_fw=compiled_forward,
+                compiled_bw=compiled_backward,
                 aot_joint_graph_str=aot_joint_graph_str,
                 aot_forward_graph_str=aot_forward_graph_str,
                 aot_backward_graph_str=aot_backward_graph_str,
@@ -1819,36 +1867,12 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             )
 
         else:
-            fw_key = getattr(compiled_fw_func, "_fx_graph_cache_key", None)
-            fw_debug_lines = getattr(
-                compiled_fw_func, "_fx_graph_cache_debug_lines", []
+            compiled_forward, compiled_backward = _fx_graph_cache_compiled_graphs(
+                compiled_fw_func,
+                compiled_bw_func,
+                backward_state_indices,
+                num_symints_saved_for_bw,
             )
-
-            if fw_key is None:
-                raise AssertionError("fw_key must not be None")
-            compiled_forward = CompiledForward(
-                fx_graph_cache_info=(fw_key, fw_debug_lines),
-                fx_graph_guard_expr=getattr(compiled_fw_func, "guards_expr", None),
-            )
-            compiled_backward = None
-            if compiled_bw_func is not None:
-                bw_key = getattr(compiled_bw_func, "_fx_graph_cache_key", None)
-                bw_debug_lines = getattr(
-                    compiled_bw_func, "_fx_graph_cache_debug_lines", []
-                )
-                if bw_key is None:
-                    raise AssertionError("bw_key must not be None")
-                if backward_state_indices is None:
-                    raise AssertionError("backward_state_indices must not be None")
-                if num_symints_saved_for_bw is None:
-                    raise AssertionError("num_symints_saved_for_bw must not be None")
-                compiled_backward = CompiledBackward(
-                    fx_graph_cache_info=(bw_key, bw_debug_lines),
-                    fx_graph_guard_expr=getattr(compiled_bw_func, "guards_expr", None),
-                    backward_state_indices=backward_state_indices,
-                    num_symints_saved_for_bw_=num_symints_saved_for_bw,
-                )
-
             return AOTAutogradResult(
                 compiled_fw=compiled_forward,
                 compiled_bw=compiled_backward,
