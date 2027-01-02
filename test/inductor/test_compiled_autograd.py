@@ -31,6 +31,7 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.overrides import BaseTorchFunctionMode
+from torch.testing._internal.common_device_type import DeviceTypeTestBase
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_S390X,
@@ -5409,10 +5410,10 @@ def lookup_backend(test_name):
         return "inductor"
 
 
-def wrap_test_class(orig_cls):
+def wrap_test_class(orig_cls, device_suffix=""):
     dct = orig_cls.__dict__.copy()
-    for name in list(dct.keys()):
-        fn = dct[name]
+    for attr, fn in orig_cls.__dict__.items():
+        name = attr.removesuffix(device_suffix)
         if not callable(fn) or name in skipped_tests:
             continue
         elif (
@@ -5420,7 +5421,7 @@ def wrap_test_class(orig_cls):
             or name in xfail_by_backend["ca_eager"]
             or name in xfail_divergence_from_eager
         ):
-            dct[name] = unittest.expectedFailure
+            dct[attr] = unittest.expectedFailure
         elif name.startswith("test_"):
             backend = lookup_backend(name)
             if not HAS_GPU_AND_TRITON and backend == "inductor":
@@ -5433,7 +5434,7 @@ def wrap_test_class(orig_cls):
                 functools.partial(compiled_autograd._enable, compiler_fn),
                 test_contexts.get(name, contextlib.nullcontext),
             ]
-            dct[name] = make_wrapped(fn, ctx_fns)
+            dct[attr] = make_wrapped(fn, ctx_fns)
 
     # Without a GPU the inductor-backend tests are left unwrapped (see above), so
     # only GPU jobs run them under compiled autograd. Inheriting a GENERIC label
@@ -5835,9 +5836,18 @@ ActivationCheckpointingTestsWithCompiledAutograd = wrap_test_class(
 
 if torch.distributed.is_available() and HAS_GPU_AND_TRITON:
     test_dtensor = load_test_module("distributed/tensor/test_dtensor_compile")
-    TestDTensorCompileWithCompiledAutograd = wrap_test_class(
-        test_dtensor.TestDTensorCompile
-    )
+    base = test_dtensor._DTensorCompileBase
+    for name, cls in vars(test_dtensor).items():
+        if not isinstance(cls, type) or cls is base or not issubclass(cls, base):
+            continue
+        suffix = ""
+        if issubclass(cls, DeviceTypeTestBase):
+            if cls._resolved_device_type() != GPU_TYPE:
+                continue
+            # The compiled autograd policies use the original test names.
+            suffix = f"_{GPU_TYPE}"
+        globals()[name + "WithCompiledAutograd"] = wrap_test_class(cls, suffix)
+    del cls, base
 
 instantiate_parametrized_tests(TestCompiledAutograd)
 
