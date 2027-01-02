@@ -12,13 +12,16 @@ import torch.fx as fx
 from torch._dynamo.utils import counters, is_node_meta_valid
 from torch._logging import trace_structured
 from torch._subclasses.fake_tensor import extract_tensor_metadata
-from torch.fx.experimental.proxy_tensor import is_sym_node
 from torch.fx.experimental.symbolic_shapes import (
     statically_known_false,
     statically_known_true,
 )
 
-from .utils import _is_tangent
+from ._partitioner_utils import (
+    _find_saved_tensors_vc_bw_insert_before,
+    _find_saved_tensors_vc_fw_insert_idx,
+    _splice_saved_vc_output_meta,
+)
 
 
 if TYPE_CHECKING:
@@ -27,17 +30,6 @@ if TYPE_CHECKING:
 
 # The partitioner's passes all log under its name.
 log: logging.Logger = logging.getLogger("torch._functorch.partitioners")
-
-
-def find_first_sym_node(
-    fwd_module_outputs: list[fx.Node] | tuple[fx.Node, ...],
-) -> int:
-    idx = len(fwd_module_outputs)
-    for i in range(len(fwd_module_outputs) - 1, -1, -1):
-        if not is_sym_node(fwd_module_outputs[i]):
-            idx = i + 1
-            break
-    return idx
 
 
 def _insert_call_after(
@@ -62,17 +54,20 @@ def calculate_quantization_scaling(
     max: float = 57344.0,
     min: float = 1e-12,
     position: int = 0,
+    *,
+    insert_after: torch.fx.Node | None = None,
 ) -> torch.fx.Node:
     convert = torch.ops.prims.convert_element_type.default
+    cur = _insert_call_after(
+        graph, insert_after or node, torch.ops.aten.abs.default, (node,)
+    )
     calls: list[tuple[torch._ops.OpOverload, tuple[Any, ...]]] = [
-        (torch.ops.aten.abs.default, ()),
         (torch.ops.aten.amax.default, ([-1], True)),
         (convert, (torch.float64,)),
         (torch.ops.aten.clamp_min.default, (min,)),
         (torch.ops.aten.reciprocal.default, ()),
         (torch.ops.aten.mul.Tensor, (max,)),
     ]
-    cur = node
     for target, args in calls:
         cur = _insert_call_after(graph, cur, target, (cur, *args))
     name = f"fp8_scale_pos_{position}_{node.name}"
@@ -180,8 +175,9 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
     quant_type = get_quant_type()
     clamp_min, clamp_max = calculate_range(quant_type)
     position_to_quant = dict()
+    placeholders = list(graph.find_nodes(op="placeholder"))
+    last_placeholder = placeholders[-1] if placeholders else None
     tensor_scale_nodes: list[fx.Node] = []
-    sym_scale_nodes: list[fx.Node] = []
     convert = torch.ops.prims.convert_element_type.default
     for position, node in enumerate(fwd_outputs):
         # Don't quantize user-visible forward outputs. A tensor may appear as
@@ -194,30 +190,34 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
             continue
         # check if the activation node is the node saved for quantization
         if node.meta.get("saved_for_quantization", False):
+            insert_after = (
+                last_placeholder
+                if node.op == "placeholder" and last_placeholder is not None
+                else node
+            )
             # case: use scaling
             if torch._inductor.config.post_grad_fusion_options[
                 "activation_quantization_aten_pass"
             ].get("use_scaling", True):
                 # calculating the scale
                 scale_node = calculate_quantization_scaling(
-                    graph, node, clamp_max, 1e-12, position
+                    graph, node, clamp_max, 1e-12, position, insert_after=insert_after
                 )
 
                 # converting to fp8
                 quant_node = perform_quantization(
                     graph, node, scale_node, quant_type, clamp_min, clamp_max, position
                 )
-                if not is_sym_node(scale_node):
-                    tensor_scale_nodes.append(scale_node)
-                else:
-                    sym_scale_nodes.append(scale_node)
+                tensor_scale_nodes.append(scale_node)
             else:
                 # case: do not use scaling
                 name = f"fp8_quant_pos_{position}_{node.name}"
                 quant_node = _insert_call_after(
-                    graph, node, convert, (node, quant_type), name
+                    graph, insert_after, convert, (node, quant_type), name
                 )
 
+            if node.meta.get("saved_tensor_with_no_vc_check", False):
+                quant_node.meta["saved_tensor_with_no_vc_check"] = True
             position_to_quant[position] = quant_node
 
     # Use position-based lookup for building output
@@ -225,14 +225,13 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
     output_updated_args = [
         position_to_quant.get(i, node) for i, node in enumerate(fwd_outputs)
     ]
-    # add the scale nodes to the output find the first sym_node in the output
-    # pyrefly: ignore [bad-argument-type]
-    idx = find_first_sym_node(output_updated_args)
-    scale_nodes = tensor_scale_nodes + sym_scale_nodes
-    if scale_nodes:
+    idx = _find_saved_tensors_vc_fw_insert_idx(output_updated_args, num_fwd_outputs)
+    if tensor_scale_nodes:
+        prev_len = len(output_updated_args)
         output_updated_args = (
-            output_updated_args[:idx] + scale_nodes + output_updated_args[idx:]
+            output_updated_args[:idx] + tensor_scale_nodes + output_updated_args[idx:]
         )
+        _splice_saved_vc_output_meta(output, prev_len, idx, len(tensor_scale_nodes))
 
     output.update_arg(0, tuple(output_updated_args))
     counters["inductor"]["activation_quantization_fwd_aten_pass"] += 1
@@ -240,10 +239,14 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
 
 def quantize_activation_bw(graph: torch.fx.Graph) -> None:
     bw_inputs = [node for node in graph.nodes if node.op == "placeholder"]
+    if not bw_inputs:
+        counters["inductor"]["activation_quantization_bwd_aten_pass"] += 1
+        return
     convert = torch.ops.prims.convert_element_type.default
-    activation_node = None
+    insert_after = bw_inputs[-1]
     for node in bw_inputs:
         if node.meta.get("saved_for_quantization", False):
+            activation_node = None
             node.meta.pop("saved_for_quantization")
             dequant_type = node.meta.pop("dequant_type")
             # dequantize the node
@@ -256,7 +259,7 @@ def quantize_activation_bw(graph: torch.fx.Graph) -> None:
                     bwd_input for bwd_input in bw_inputs if bwd_input.name == scale_name
                 )
                 activation_node = _insert_call_after(
-                    graph, scale_node, convert, (node, dequant_type)
+                    graph, insert_after, convert, (node, dequant_type)
                 )
                 divided_node = _insert_call_after(
                     graph,
@@ -270,8 +273,9 @@ def quantize_activation_bw(graph: torch.fx.Graph) -> None:
             else:
                 name = "dequant_" + str(node.name)
                 dequant_node = _insert_call_after(
-                    graph, node, convert, (node, dequant_type), name
+                    graph, insert_after, convert, (node, dequant_type), name
                 )
+            insert_after = dequant_node
             # find the users of the node and replace them with the new node except the dequant_node
             for user in list(node.users.keys()):
                 if user != dequant_node and user != activation_node:
@@ -340,22 +344,15 @@ def perform_fp8_activation_quantization(
     if torch._inductor.config.post_grad_fusion_options[
         "activation_quantization_aten_pass"
     ].get("use_scaling", True):
-        quant_bwd_module_inputs = list(bwd_module.graph.find_nodes(op="placeholder"))
-        # update the corresponding bwd input nodes find the last non-tangent node
-        bwd_input_loc = quant_bwd_module_inputs[-1]
-        for bw_input in reversed(quant_bwd_module_inputs):
-            if not _is_tangent(bw_input):
-                bwd_input_loc = bw_input
-                break
+        insert_target = _find_saved_tensors_vc_bw_insert_before(bwd_module.graph)
 
         scaled_fwd_module_outputs = fwd_module.graph.find_nodes(op="output")[0].args[0]
         for fwd_node in scaled_fwd_module_outputs:
             if "fp8_scale_" in fwd_node.name:
                 # fwd node is a scale node
-                with bwd_module.graph.inserting_after(bwd_input_loc):
+                with bwd_module.graph.inserting_before(insert_target):
                     scale_bwd_input = bwd_module.graph.placeholder(name=fwd_node.name)
                 scale_bwd_input.meta.update(fwd_node.meta)
-                bwd_input_loc = scale_bwd_input
 
     quantize_activation_bw(bwd_module.graph)
 

@@ -23,8 +23,7 @@ import torch.fx
 import torch.utils._pytree as pytree
 from torch._dynamo.utils import counters
 from torch._functorch._aot_autograd.descriptors import (
-    SavedForBackwardsAOTOutput,
-    SavedForBackwardsNoVcCheckAOTOutput,
+    SAVED_FOR_BACKWARDS_OUTPUT_DESC_TYPES,
 )
 from torch._higher_order_ops.associative_scan import associative_scan_op
 from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_mutation
@@ -151,10 +150,6 @@ foreach_ops = OrderedSet[torch._ops.OpOverload](
 inplace_foreach_ops = OrderedSet[torch._ops.OpOverload]()
 inplaceable_foreach_ops: dict[torch._ops.OpOverload, torch._ops.OpOverload] = {}
 quantized_decomposed = torch.ops.quantized_decomposed
-_SAVED_FOR_BACKWARDS_OUTPUT_DESC_TYPES = (
-    SavedForBackwardsAOTOutput,
-    SavedForBackwardsNoVcCheckAOTOutput,
-)
 
 
 def cur_node_has_non_foreach_users() -> bool:
@@ -862,7 +857,7 @@ def _has_saved_lowp_output_use(node: torch.fx.Node | None) -> bool:
         output_values = pytree.tree_leaves(user.args[0])
         for output_value, desc in zip(output_values, descs):
             if output_value is node and isinstance(
-                desc, _SAVED_FOR_BACKWARDS_OUTPUT_DESC_TYPES
+                desc, SAVED_FOR_BACKWARDS_OUTPUT_DESC_TYPES
             ):
                 return True
 
