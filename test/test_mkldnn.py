@@ -935,6 +935,12 @@ class TestMkldnn(TestCase):
 
             self.assertEqual(y1, y2.to_dense())
 
+    @parametrize("output_size", [1, (2, 3)])
+    def test_adaptive_avg_pool2d_invalid_rank(self, output_size):
+        x = torch.ones(1, 2, 3, 4, 6).to_mkldnn()
+        with self.assertRaisesRegex(ValueError, "Expected 3D or 4D tensor"):
+            torch.nn.AdaptiveAvgPool2d(output_size)(x)
+
     def test_adaptive_avg_pool2d(self):
         N = torch.randint(3, 10, (1,)).item()
         C = torch.randint(3, 10, (1,)).item()
