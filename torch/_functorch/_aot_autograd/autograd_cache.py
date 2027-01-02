@@ -1285,6 +1285,104 @@ def _fx_graph_cache_compiled_graphs(
     return compiled_forward, compiled_backward
 
 
+@dataclasses.dataclass
+class _CacheLoadReport:
+    """
+    What one AOTAutogradCache.try_load found (key, hit, miss or bypass, when that
+    was decided, cache_info), and the steps that report it in counters, log lines
+    and the events emitted at the end.
+    """
+
+    cache_info: dict[str, Any]
+    cache_event_time: int
+    cache_key: str | None = None
+    cache_state: str | None = None
+
+    def record_bypass(self, e: Exception, remote: bool) -> None:
+        self.cache_key = None
+        counters["aot_autograd"]["autograd_cache_bypass"] += 1
+        log.info("Bypassing autograd cache due to: %s", e)
+        self.cache_state = "bypass"
+        self.cache_event_time = time.time_ns()
+        self.cache_info["cache_bypass_reason"] = str(e)
+        self.cache_info["cache_bypass_exception_type"] = type(e).__name__
+        self.cache_info["cache_bypass_traceback"] = traceback.format_exc().split("\n")
+        # TODO: this gets logged implicitly by cache_bypass_reason,
+        # and here we explicitly log it into tlparse.
+        # We may want to log this as an extra column in Scuba, though.
+        self.cache_info["cache_bypass_hard_exception"] = not isinstance(
+            e, BypassAOTAutogradCache
+        )
+        if remote:
+            log_cache_bypass("bypass_aot_autograd", str(e))
+        if config.strict_autograd_cache or torch._dynamo.config.strict_precompile:
+            raise e
+
+    def record_hit(self, entry: GenericAOTAutogradResult[Any, Any]) -> None:
+        counters["aot_autograd"]["autograd_cache_hit"] += 1
+        self.cache_state = "hit"
+        self.cache_event_time = time.time_ns()
+        forward_time_saved = entry.forward_time_taken_ns // 1e6
+        backward_time_saved = entry.backward_time_taken_ns // 1e6
+        self.cache_info.update(
+            {
+                "forward_time_saved_ms": forward_time_saved,
+                "backward_time_saved_ms": backward_time_saved,
+                "time_saved_ms": forward_time_saved + backward_time_saved,
+            }
+        )
+        time_saved_ns = entry.forward_time_taken_ns + entry.backward_time_taken_ns
+        # TODO: should we use the same field for remote cache time saved for both
+        # FXGraphCache and AOTAutogradCache?
+        # get_metrics_context().increment(...)
+        if (
+            ephemeral_increase := add_ephemeral_timeout_increase_for_distributed(
+                time_saved_ns
+            )
+        ) != 0:
+            self.cache_info["ephemeral_timeout_increase"] = ephemeral_increase
+
+    def record_miss(self) -> None:
+        log.info("AOTAutograd cache miss for key %s", self.cache_key)
+        counters["aot_autograd"]["autograd_cache_miss"] += 1
+        self.cache_state = "miss"
+        self.cache_event_time = time.time_ns()
+
+    def emit(self, debug_lines: list[str], local: bool, remote: bool) -> None:
+        self.cache_info.update(
+            {
+                "key": self.cache_key,
+                "cache_state": self.cache_state,
+                "components": debug_lines,
+            }
+        )
+        if chromium_event_log_active():
+            CompileEventLogger.instant(
+                f"autograd_cache_{self.cache_state}",
+                metadata=self.cache_info,
+                time_ns=self.cache_event_time,
+            )
+            CompileEventLogger.try_add_pt2_compile(
+                "backend_compile",
+                cache_state=self.cache_state,
+                cache_event_time=self.cache_event_time,
+                key=self.cache_info.get("key"),
+                components=self.cache_info.get("components"),
+                cache_bypass_reason=self.cache_info.get("cache_bypass_reason"),
+                remote_cache_enabled=remote,
+                local_cache_enabled=local,
+            )
+
+        torch._logging.trace_structured(
+            "artifact",
+            metadata_fn=lambda: {
+                "name": f"aotautograd_cache_{self.cache_state}",
+                "encoding": "json",
+            },
+            payload_fn=lambda: json.dumps(self.cache_info),
+        )
+
+
 class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
     """
     Caches the results of running AOTAutograd. This class mostly handles the save and load logic, whereas
@@ -1345,11 +1443,8 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
         cache metadata needed to save the eventual compile result.
         """
         compiled_fn = None
-        cache_info: dict[str, Any] = {}
-        cache_key = None
+        report = _CacheLoadReport(cache_info={}, cache_event_time=time.time_ns())
         debug_lines: list[str] = []
-        cache_event_time = time.time_ns()
-        cache_state = None
         result: tuple[GenericAOTAutogradResult[Any, Any], bytes] | None = None
 
         # Most often this is BypassAOTAutogradCache, but
@@ -1361,41 +1456,20 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
         # that doesn't actually have a `.graph` on it. Instead
         # of checking every single case, we safely catch the exception
         # in those cases.
-        def record_bypass(e: Exception) -> None:
-            nonlocal cache_key, cache_state, cache_event_time
-            cache_key = None
-            counters["aot_autograd"]["autograd_cache_bypass"] += 1
-            log.info("Bypassing autograd cache due to: %s", e)
-            cache_state = "bypass"
-            cache_event_time = time.time_ns()
-            cache_info["cache_bypass_reason"] = str(e)
-            cache_info["cache_bypass_exception_type"] = type(e).__name__
-            cache_info["cache_bypass_traceback"] = traceback.format_exc().split("\n")
-            # TODO: this gets logged implicitly by cache_bypass_reason,
-            # and here we explicitly log it into tlparse.
-            # We may want to log this as an extra column in Scuba, though.
-            cache_info["cache_bypass_hard_exception"] = not isinstance(
-                e, BypassAOTAutogradCache
-            )
-            if remote:
-                log_cache_bypass("bypass_aot_autograd", str(e))
-            if config.strict_autograd_cache or torch._dynamo.config.strict_precompile:
-                raise e
-
         try:
-            cache_key, debug_lines = autograd_cache_key(
+            report.cache_key, debug_lines = autograd_cache_key(
                 mod, args, aot_config, compiler_config_extra, act_input_paths
             )
             if resolve_compiled_graph_wrapper() is None:
                 result = AOTAutogradCache._lookup(
-                    cache_key, local, remote, args, cache_info, aot_config
+                    report.cache_key, local, remote, args, report.cache_info, aot_config
                 )
             else:
-                cache_info["cache_status_detailed"] = (
+                report.cache_info["cache_status_detailed"] = (
                     "skipped: compiled_graph_wrapper is set"
                 )
         except Exception as e:
-            record_bypass(e)
+            report.record_bypass(e, remote)
 
         # Outside the try so bypassing ranks reach it too, and before the load rather
         # than after: the load ends in _check_guards, which installs the entry's guards
@@ -1407,26 +1481,16 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
 
         if result is not None:
             (entry, pickled_content) = result
-            try:
-                fx_config = create_fx_config(compiler_config_extra, compile_region_name)
-                if compiler_config_extra is not None:
-                    fx_config["graph_id"] = compiler_config_extra.graph_id
-                compiled_fn = entry.wrap_post_compile(args, aot_config, fx_config)
-                # Make the compiled_fn serializable, where the serialize function just
-                # makes a copy of the original entry before post compile via the pickled content
-                compiled_fn = SerializableCompiledFunction(
-                    compiled_fn, lambda: pickle.loads(pickled_content)
-                )
-            # Count missing the FXGraphCache as a miss not a bypass, which is what
-            # leaving cache_state unset gets us from the tail below.
-            except FXGraphCacheMiss as e:
-                if (
-                    config.strict_autograd_cache
-                    or torch._dynamo.config.strict_precompile
-                ):
-                    raise e
-            except Exception as e:
-                record_bypass(e)
+            compiled_fn = AOTAutogradCache._load_entry(
+                entry,
+                pickled_content,
+                args,
+                aot_config,
+                compiler_config_extra,
+                compile_region_name,
+                report,
+                remote,
+            )
 
             # Unanimous above, so every rank reaches this backstop. It catches the one
             # asymmetry the first sync cannot see: an entry that loaded here but whose
@@ -1444,104 +1508,88 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             # cache_info, is deliberately left alone: it describes what the lookup found,
             # which is true either way.
             if compiled_fn is not None:
-                log.info("AOTAutograd cache hit for key %s", cache_key)
-                # The trace path emits this guard during graph capture, which a
-                # cache hit skips.
-                meta = entry.runtime_metadata
-                bw_mutated = (
-                    meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw
+                log.info("AOTAutograd cache hit for key %s", report.cache_key)
+                AOTAutogradCache._add_storage_overlap_guard_on_hit(
+                    entry.runtime_metadata, aot_config, args
                 )
-                if _use_storage_overlap_partition_guard():
-                    if any(i.mutates_data for i in meta.input_info):
-                        add_input_mutation_storage_overlap_partition_guard(
-                            aot_config, args
-                        )
-                    elif bw_mutated:
-                        # As on the trace path, inputs mutated only in the
-                        # backward get no guard when unbacked sizes make the
-                        # overlap undecidable.
-                        with contextlib.suppress(GuardOnDataDependentSymNode):
-                            add_input_mutation_storage_overlap_partition_guard(
-                                aot_config, args
-                            )
+                report.record_hit(entry)
 
-                counters["aot_autograd"]["autograd_cache_hit"] += 1
-                cache_state = "hit"
-                cache_event_time = time.time_ns()
-                forward_time_saved = entry.forward_time_taken_ns // 1e6
-                backward_time_saved = entry.backward_time_taken_ns // 1e6
-                cache_info.update(
-                    {
-                        "forward_time_saved_ms": forward_time_saved,
-                        "backward_time_saved_ms": backward_time_saved,
-                        "time_saved_ms": forward_time_saved + backward_time_saved,
-                    }
-                )
-                time_saved_ns = (
-                    entry.forward_time_taken_ns + entry.backward_time_taken_ns
-                )
-                # TODO: should we use the same field for remote cache time saved for both
-                # FXGraphCache and AOTAutogradCache?
-                # get_metrics_context().increment(...)
-                if (
-                    ephemeral_increase
-                    := add_ephemeral_timeout_increase_for_distributed(time_saved_ns)
-                ) != 0:
-                    cache_info["ephemeral_timeout_increase"] = ephemeral_increase
-
-        if compiled_fn is None and cache_state is None:
-            log.info("AOTAutograd cache miss for key %s", cache_key)
-            counters["aot_autograd"]["autograd_cache_miss"] += 1
-            cache_state = "miss"
-            cache_event_time = time.time_ns()
+        if compiled_fn is None and report.cache_state is None:
+            report.record_miss()
 
         if compiled_fn is None:
-            # Set the cache key so we can save a cache result later
-            symints = AOTAutogradCache._filter_backed_symints(args)
-            if cache_key is not None:
-                aot_config = dataclasses.replace(
-                    aot_config,
-                    cache_info=AOTAutogradCacheInfo(
-                        cache_key,
-                        time.time_ns(),
-                        forward_symints=symints,
-                    ),
-                )
-
-        cache_info.update(
-            {
-                "key": cache_key,
-                "cache_state": cache_state,
-                "components": debug_lines,
-            }
-        )
-        if chromium_event_log_active():
-            CompileEventLogger.instant(
-                f"autograd_cache_{cache_state}",
-                metadata=cache_info,
-                time_ns=cache_event_time,
-            )
-            CompileEventLogger.try_add_pt2_compile(
-                "backend_compile",
-                cache_state=cache_state,
-                cache_event_time=cache_event_time,
-                key=cache_info.get("key"),
-                components=cache_info.get("components"),
-                cache_bypass_reason=cache_info.get("cache_bypass_reason"),
-                remote_cache_enabled=remote,
-                local_cache_enabled=local,
+            aot_config = AOTAutogradCache._with_cache_info_for_save(
+                aot_config, report.cache_key, args
             )
 
-        torch._logging.trace_structured(
-            "artifact",
-            metadata_fn=lambda: {
-                "name": f"aotautograd_cache_{cache_state}",
-                "encoding": "json",
-            },
-            payload_fn=lambda: json.dumps(cache_info),
-        )
-
+        report.emit(debug_lines, local, remote)
         return compiled_fn, aot_config
+
+    @staticmethod
+    def _load_entry(
+        entry: GenericAOTAutogradResult[Any, Any],
+        pickled_content: bytes,
+        args: list[Any],
+        aot_config: AOTConfig,
+        compiler_config_extra: CompilerConfigExtra | None,
+        compile_region_name: str | None,
+        report: _CacheLoadReport,
+        remote: bool,
+    ) -> Callable[..., Any] | None:
+        """Build the runtime function of a cache hit, or return None if that fails."""
+        compiled_fn = None
+        try:
+            fx_config = create_fx_config(compiler_config_extra, compile_region_name)
+            if compiler_config_extra is not None:
+                fx_config["graph_id"] = compiler_config_extra.graph_id
+            compiled_fn = entry.wrap_post_compile(args, aot_config, fx_config)
+            # Make the compiled_fn serializable, where the serialize function just
+            # makes a copy of the original entry before post compile via the pickled content
+            compiled_fn = SerializableCompiledFunction(
+                compiled_fn, lambda: pickle.loads(pickled_content)
+            )
+        # Count missing the FXGraphCache as a miss not a bypass, which is what
+        # leaving cache_state unset gets us from the tail of try_load.
+        except FXGraphCacheMiss as e:
+            if config.strict_autograd_cache or torch._dynamo.config.strict_precompile:
+                raise e
+        except Exception as e:
+            report.record_bypass(e, remote)
+        return compiled_fn
+
+    @staticmethod
+    def _with_cache_info_for_save(
+        aot_config: AOTConfig, cache_key: str | None, args: list[Any]
+    ) -> AOTConfig:
+        # Set the cache key so we can save a cache result later
+        symints = AOTAutogradCache._filter_backed_symints(args)
+        if cache_key is not None:
+            aot_config = dataclasses.replace(
+                aot_config,
+                cache_info=AOTAutogradCacheInfo(
+                    cache_key,
+                    time.time_ns(),
+                    forward_symints=symints,
+                ),
+            )
+        return aot_config
+
+    @staticmethod
+    def _add_storage_overlap_guard_on_hit(
+        meta: ViewAndMutationMeta, aot_config: AOTConfig, args: list[Any]
+    ) -> None:
+        # The trace path emits this guard during graph capture, which a
+        # cache hit skips.
+        bw_mutated = meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw
+        if _use_storage_overlap_partition_guard():
+            if any(i.mutates_data for i in meta.input_info):
+                add_input_mutation_storage_overlap_partition_guard(aot_config, args)
+            elif bw_mutated:
+                # As on the trace path, inputs mutated only in the
+                # backward get no guard when unbacked sizes make the
+                # overlap undecidable.
+                with contextlib.suppress(GuardOnDataDependentSymNode):
+                    add_input_mutation_storage_overlap_partition_guard(aot_config, args)
 
     @classmethod
     def generate_guards_expression(
