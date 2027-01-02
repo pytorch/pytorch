@@ -2826,6 +2826,8 @@ PyObject* initModule() {
     return torch::fast_parse::g_fast_parse_enabled.load(
         std::memory_order_relaxed);
   });
+  // Enabling hit counting resets the counter to 0; _get_fast_parse_hits()
+  // returns -1 while counting is disabled.
   py_module.def("_set_fast_parse_hit_counting", [](bool enabled) {
     torch::fast_parse::g_fast_parse_hits.store(
         enabled ? 0 : -1, std::memory_order_relaxed);
