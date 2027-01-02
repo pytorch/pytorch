@@ -856,6 +856,11 @@ def _min_max_extremum_mask(fwd_input: torch.Tensor, fwd_output: torch.Tensor):
     return (fwd_input == fwd_output) | (fwd_input.isnan() & fwd_output.isnan())
 
 
+def _min_max_grad_for_sum(grad: torch.Tensor) -> torch.Tensor:
+    # A protection helper. The sum can overflow fp16 even when the gradient after splitting ties fits.
+    return grad.float() if grad.dtype == torch.float16 else grad
+
+
 def all_reduce_backward(ctx, grad_output: torch.Tensor):
     """
     Backward for all_reduce: all_reduce with same reduce_op.
@@ -878,8 +883,9 @@ def all_reduce_backward(ctx, grad_output: torch.Tensor):
     grad_reduce_op = (
         "sum" if _is_min_max(reduce_op) or _is_product(reduce_op) else reduce_op
     )
+    grad = _min_max_grad_for_sum(grad_output) if _is_min_max(reduce_op) else grad_output
     output = torch.ops._c10d_functional.all_reduce(
-        grad_output.contiguous(),
+        grad.contiguous(),
         grad_reduce_op,
         group_name,
         config=ctx.config,
@@ -904,7 +910,7 @@ def all_reduce_backward(ctx, grad_output: torch.Tensor):
                 config=ctx.config,
             )
         )
-        scaled = (output / tie_count).to(output.dtype)
+        scaled = (output / tie_count).to(grad_output.dtype)
         output = torch.ops.aten.where.ScalarOther(mask, scaled, 0)
     if _is_product(reduce_op):
         (output,) = _product_backward(
@@ -1231,8 +1237,13 @@ def all_reduce_coalesced_backward(ctx, grad_outputs: list[torch.Tensor]):
     grad_reduce_op = (
         "sum" if _is_min_max(reduce_op) or _is_product(reduce_op) else reduce_op
     )
+    grads = (
+        [_min_max_grad_for_sum(g) for g in grad_outputs]
+        if _is_min_max(reduce_op)
+        else grad_outputs
+    )
     grad_inputs = torch.ops._c10d_functional.all_reduce_coalesced(
-        [grad_output.contiguous() for grad_output in grad_outputs],
+        [g.contiguous() for g in grads],
         grad_reduce_op,
         group_name,
         config=ctx.config,
@@ -1263,8 +1274,10 @@ def all_reduce_coalesced_backward(ctx, grad_outputs: list[torch.Tensor]):
             )
         )
         grad_inputs = [
-            torch.ops.aten.where.ScalarOther(mask, (g / count).to(g.dtype), 0)
-            for g, mask, count in zip(grad_inputs, masks, tie_counts)
+            torch.ops.aten.where.ScalarOther(mask, (g / count).to(orig.dtype), 0)
+            for g, mask, count, orig in zip(
+                grad_inputs, masks, tie_counts, grad_outputs
+            )
         ]
     if _is_product(reduce_op):
         grad_inputs = _product_backward(
