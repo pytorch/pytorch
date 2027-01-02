@@ -39,21 +39,23 @@ using conv_transpose_backward_fn = std::tuple<at::Tensor,at::Tensor,at::Tensor>(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, at::IntArrayRef, at::IntArrayRef,
     at::IntArrayRef, at::IntArrayRef, int64_t, std::array<bool,3>);
 
-// cuDNN backward (2-output, carries benchmark/deterministic/allow_tf32).
+// cuDNN backward (2-output, carries benchmark/deterministic/allow_tf32). The trailing
+// memory format is the backend memory format; both gradients are produced in it.
 using cudnn_convolution_backward_fn = std::tuple<at::Tensor,at::Tensor>(*)(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, at::IntArrayRef, at::IntArrayRef,
-    at::IntArrayRef, int64_t, bool, bool, bool, std::array<bool,2>);
+    at::IntArrayRef, int64_t, bool, bool, bool, std::array<bool,2>, at::MemoryFormat);
 using cudnn_convolution_transpose_backward_fn = std::tuple<at::Tensor,at::Tensor>(*)(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, at::IntArrayRef, at::IntArrayRef,
-    at::IntArrayRef, at::IntArrayRef, int64_t, bool, bool, bool, std::array<bool,2>);
+    at::IntArrayRef, at::IntArrayRef, int64_t, bool, bool, bool, std::array<bool,2>, at::MemoryFormat);
 
-// MIOpen backward (3-output, carries benchmark/deterministic).
+// MIOpen backward (3-output, carries benchmark/deterministic). The trailing memory format is
+// the backend memory format; grad_input and grad_weight are produced in it, grad_bias is not.
 using miopen_convolution_backward_fn = std::tuple<at::Tensor,at::Tensor,at::Tensor>(*)(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, at::IntArrayRef, at::IntArrayRef,
-    at::IntArrayRef, int64_t, bool, bool, std::array<bool,3>);
+    at::IntArrayRef, int64_t, bool, bool, std::array<bool,3>, at::MemoryFormat);
 using miopen_convolution_transpose_backward_fn = std::tuple<at::Tensor,at::Tensor,at::Tensor>(*)(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, at::IntArrayRef, at::IntArrayRef,
-    at::IntArrayRef, at::IntArrayRef, int64_t, bool, bool, std::array<bool,3>);
+    at::IntArrayRef, at::IntArrayRef, int64_t, bool, bool, std::array<bool,3>, at::MemoryFormat);
 
 // MKLDNN forward transpose (not a backward).
 using mkldnn_convolution_transpose_fn = Tensor(*)(const Tensor&, const Tensor&, const std::optional<Tensor>&,

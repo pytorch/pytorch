@@ -90,6 +90,7 @@ from torch.utils._sympy.functions import (
 )
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
+from torch.utils._triton import get_triton_version
 
 from . import config, dependencies
 from .codegen.common import (
@@ -110,7 +111,13 @@ from .dependencies import (
 )
 from .fx_utils import get_node_storage
 from .loop_body import LoopBody
-from .ops_handler import OpCounterCSE, OpCountResult, ReductionType, StoreMode
+from .ops_handler import (
+    OpCounterCSE,
+    OpCountResult,
+    ReductionType,
+    SimpleCSEHandler,
+    StoreMode,
+)
 from .runtime.benchmarking import benchmarker
 from .runtime.hints import DeviceProperties, ReductionHint
 from .sizevars import is_range_bound
@@ -159,16 +166,6 @@ if TYPE_CHECKING:
 
 else:
     CUTLASSTemplate: TypeAlias = object
-
-
-try:
-    import triton
-
-    triton_version = triton.__version__
-    has_triton = True
-except ImportError:
-    triton_version = None
-    has_triton = False
 
 
 _P = ParamSpec("_P")
@@ -3730,8 +3727,7 @@ class Scan(Loops):
         scan_type = Scan
         if num_splits > 1:
             triton_supports_split = (
-                # pyrefly: ignore [unsupported-operation]
-                torch.version.hip is None or (has_triton and triton_version >= "3.3.0")
+                torch.version.hip is None or get_triton_version() >= (3, 3)
             )
             supports_split = (
                 triton_supports_split
@@ -6078,6 +6074,40 @@ class NoneLayout(OutputSpec):
         return self.device
 
 
+def reads_only_where_it_writes(
+    dst: IRNode | TensorBox,
+    loader: Callable[[Sequence[Expr]], OpsValue],
+    ranges: Sequence[Expr],
+    output_indexer: Callable[[Sequence[Expr]], Sequence[Expr]] = lambda i: i,
+) -> bool:
+    """
+    Whether a kernel that stores loader(index) into dst at output_indexer(index),
+    for index over ranges, reads dst's buffer only at the element it writes:
+    x + y does, x + x.flip(0) does not. This is the same index rule that
+    Scheduler.fusable_weak_dep applies to a read and a later in-place write of
+    the same buffer. It compares one element's reads with that element's write,
+    so for a scatter the caller must also know that no two elements write the
+    same position.
+    """
+    name = dst.get_name()
+
+    def body(index: Sequence[Expr]) -> None:
+        # Tracing names every load anew. CSE gives the index tensor loads in
+        # loader and output_indexer one name, so x[idx] matches a write to x[idx].
+        with V.set_ops_handler(SimpleCSEHandler(V.get_ops_handler())):
+            value, write_index = loader(index), output_indexer(index)
+        ops.store(name, dst.make_indexer()(write_index), value)
+
+    with allow_accessing_flexible_strides():
+        read_writes = extract_read_writes(body, ranges)
+    (write,) = read_writes.writes
+    return all(
+        isinstance(read, dependencies.MemoryDep) and read.index == write.index
+        for read in read_writes.reads
+        if read.name == name
+    )
+
+
 class MutationLayoutSHOULDREMOVE(Layout):
     """Layout for an operation that writes into an existing tensor or view.
 
@@ -6133,32 +6163,6 @@ class MutationLayoutSHOULDREMOVE(Layout):
             raise AssertionError("Expected isinstance(layout, Layout)")
         return layout
 
-    @staticmethod
-    def _reads_only_where_it_writes(node: Pointwise, dst: IRNode) -> bool:
-        """
-        Whether the kernel that computes node, storing straight into dst's
-        buffer, reads that buffer only at the element it writes: x + y does,
-        x + x.flip(0) does not. This is the same index rule that
-        Scheduler.fusable_weak_dep applies to a read and a later in-place write
-        of the same buffer.
-        """
-        name = dst.get_name()
-        if name not in node.get_read_names():
-            return True
-        with allow_accessing_flexible_strides():
-            loader, indexer = node.make_loader(), dst.make_indexer()
-
-            def body(index: Sequence[Expr]) -> None:
-                ops.store(name, indexer(index), loader(index))
-
-            read_writes = extract_read_writes(body, node.get_size())
-        (write,) = read_writes.writes
-        return all(
-            isinstance(read, dependencies.MemoryDep) and read.index == write.index
-            for read in read_writes.reads
-            if read.name == name
-        )
-
     @classmethod
     def realize_into(
         cls, src: IRNode, dst: IRNode, unsafe_alias: bool = False
@@ -6189,7 +6193,9 @@ class MutationLayoutSHOULDREMOVE(Layout):
                 loops = loops.data
             if not (
                 isinstance(loops, Pointwise)
-                and cls._reads_only_where_it_writes(loops, dst)
+                and reads_only_where_it_writes(
+                    dst, loops.make_loader(), loops.get_size()
+                )
             ):
                 src.realize()
                 unsafe_alias = False
@@ -11139,6 +11145,7 @@ class FallbackKernel(ExternKernelAlloc):
         cls, kernel: torch._ops.OpOverload, *args: Any, **kwargs: Any
     ) -> None:
         """Realize symm_mem args as comm buffers based on registry metadata."""
+        # See Note [Custom op registrations in cache keys]
         from torch._library.simple_registry import singleton
 
         qualname = kernel.__qualname__
@@ -11430,17 +11437,12 @@ class FallbackKernel(ExternKernelAlloc):
             and isinstance(example_output, torch.Tensor)
         ):
             from torch._library._out_variant import (
-                _is_functional,
                 get_out_arg_names,
-                lookup_manual_out_variant,
-                to_out_variant,
+                resolve_out_variant,
             )
 
-            out_op = None
-            if _is_functional(kernel._schema):
-                out_op = to_out_variant(kernel)
-            if out_op is None:
-                out_op = lookup_manual_out_variant(kernel)
+            # See Note [Custom op registrations in cache keys]
+            out_op = resolve_out_variant(kernel)
 
             if out_op is not None and len(get_out_arg_names(out_op)) == 1:
                 layout = cls.tensor_to_layout(example_output)
@@ -13046,6 +13048,7 @@ class EffectfulKernel(FallbackKernel):
 
         from torch._higher_order_ops.effects import _get_effect
 
+        # See Note [Custom op registrations in cache keys]
         effect_type = _get_effect(kernel)
         if effect_type is None:
             raise AssertionError("Expected effect_type is not None")
