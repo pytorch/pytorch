@@ -135,6 +135,18 @@ class DebuggerState:
         return self.code_info.breakpoints
 
 
+@dataclass
+class _FrameView:
+    """Tracked frames of one prompt, outermost first, and the one being inspected."""
+
+    frames: list[DebuggerState]
+    index: int
+
+    @property
+    def state(self) -> DebuggerState:
+        return self.frames[self.index]
+
+
 class _DebugContext:
     """Internal debug context that manages the debugging session."""
 
@@ -430,13 +442,259 @@ class _DebugContext:
         eval_locals["__stack__"] = self._get_stack_for_eval(state, is_current_frame)
         return eval_locals
 
+    def _do_step(self, state: DebuggerState, arg: str) -> bool:
+        """Handle 's [n]'. Returns whether to resume execution."""
+        state.step_mode = True
+        self._stop_at_new_code = True
+        # Parse optional count argument (e.g., "s 3" to step 3 times)
+        if arg:
+            try:
+                count = int(arg)
+                state.step_count = count - 1  # -1 because we're about to execute one
+            except ValueError:
+                print(f"Invalid count: {arg}")
+                return False
+        else:
+            state.step_count = 0
+        return True
+
+    def _do_next(
+        self, state: DebuggerState, view_state: DebuggerState, arg: str
+    ) -> bool:
+        """Handle 'n [n]'. Returns whether to resume execution."""
+        self._next_in_frame = view_state.frame
+        if arg:
+            try:
+                count = int(arg)
+                self._next_count = count - 1
+            except ValueError:
+                print(f"Invalid count: {arg}")
+                return False
+        else:
+            self._next_count = 0
+        state.step_mode = False
+        self._stop_at_new_code = False
+        return True
+
+    def _do_continue(self, state: DebuggerState) -> None:
+        state.step_mode = False
+        self._stop_at_new_code = False
+        self._stop_after_return = False
+
+    def _do_return(self, state: DebuggerState) -> None:
+        self._return_from_frame = state.frame
+        state.step_mode = False
+        self._stop_at_new_code = False
+
+    def _do_up(self, view: _FrameView, arg: str) -> None:
+        count = 1
+        if arg:
+            try:
+                count = int(arg)
+            except ValueError:
+                print(f"Invalid count: {arg}")
+                return
+        new_index = view.index - count
+        if new_index < 0:
+            new_index = 0
+            print("Oldest tracked frame")
+        view.index = new_index
+        print(f"> {view.state.code.co_name}")
+        self._print_context(view.state)
+
+    def _do_down(self, view: _FrameView, arg: str) -> None:
+        count = 1
+        if arg:
+            try:
+                count = int(arg)
+            except ValueError:
+                print(f"Invalid count: {arg}")
+                return
+        max_index = len(view.frames) - 1
+        new_index = view.index + count
+        if new_index > max_index:
+            new_index = max_index
+            print("Newest tracked frame")
+        view.index = new_index
+        print(f"> {view.state.code.co_name}")
+        self._print_context(view.state)
+
+    def _do_where(self, view: _FrameView) -> None:
+        for i, fs in enumerate(view.frames):
+            marker = ">" if i == view.index else " "
+            idx = fs.offset_to_index.get(fs.current_offset, -1)
+            inst = fs.offset_to_inst.get(fs.current_offset)
+            inst_str = inst.opname if inst else "<unknown>"
+            print(f"  {marker} [{i}] {fs.code.co_name} instruction {idx} ({inst_str})")
+
+    def _do_verbose(self) -> None:
+        self._verbose = not self._verbose
+        status = "enabled" if self._verbose else "disabled"
+        print(f"Verbose mode {status}.")
+
+    def _do_list(self, view_state: DebuggerState, arg: str) -> None:
+        # Like pdb:
+        # - 'l' continues from last position (or centers on current if first time)
+        # - 'l .' centers on current instruction
+        # - 'l N' lists 11 instructions starting at N
+        # - 'l first, last' lists range (if last < first, last is a count)
+        num_lines = 11  # pdb default
+        start: int | None = None
+        end: int | None = None
+
+        if arg == ".":
+            # Reset to current instruction
+            view_state.list_index = None
+        elif arg:
+            # Check for range syntax: "first, last" or "first,last"
+            if "," in arg:
+                parts = arg.split(",", 1)
+                try:
+                    first = int(parts[0].strip())
+                    second = int(parts[1].strip())
+                    if second < first:
+                        # second is a count
+                        start = first
+                        end = first + second
+                    else:
+                        start = first
+                        end = second + 1  # inclusive
+                except ValueError:
+                    print(f"Invalid range: {arg}")
+                    return
+            else:
+                # Single number: start at that instruction
+                try:
+                    start = int(arg)
+                    end = start + num_lines
+                except ValueError:
+                    print(f"Invalid argument: {arg}")
+                    return
+
+        if start is None:
+            if view_state.list_index is None:
+                # Center on current instruction
+                current_idx = view_state.offset_to_index.get(
+                    view_state.current_offset, 0
+                )
+                start = max(0, current_idx - num_lines // 2)
+            else:
+                start = view_state.list_index
+            end = start + num_lines
+
+        if end is None:
+            raise AssertionError("end must be set before listing instructions")
+        end = min(len(view_state.instructions), end)
+        if start >= len(view_state.instructions):
+            print("(End of bytecode)")
+        else:
+            print(self._format_header(view_state))
+            for i in range(start, end):
+                inst = view_state.instructions[i]
+                if inst.offset is not None:
+                    print(self._format_instruction(view_state, inst.offset))
+            print()
+            view_state.list_index = end
+
+    def _do_break(self, view_state: DebuggerState, arg: str) -> None:
+        if arg:
+            try:
+                index = int(arg)
+                num_instructions = len(view_state.instructions)
+                if index < 0 or index >= num_instructions:
+                    print(
+                        f"Invalid instruction number: {index} "
+                        f"(must be 0-{num_instructions - 1})"
+                    )
+                else:
+                    view_state.breakpoints.add(index)
+                    print(f"Breakpoint set at instruction {index}")
+            except ValueError:
+                print(f"Invalid instruction number: {arg}")
+        else:
+            print("\nBreakpoints:")
+            if not view_state.breakpoints:
+                print("  (none)")
+            else:
+                for bp_index in sorted(view_state.breakpoints):
+                    if bp_index < len(view_state.instructions):
+                        inst = view_state.instructions[bp_index]
+                        if inst.offset is not None:
+                            print(
+                                f"  {self._format_instruction(view_state, inst.offset, mark_current=False)}"
+                            )
+            print()
+
+    def _do_clear(self, view_state: DebuggerState, arg: str) -> None:
+        if arg:
+            try:
+                index = int(arg)
+                num_instructions = len(view_state.instructions)
+                if index < 0 or index >= num_instructions:
+                    print(
+                        f"Invalid instruction number: {index} "
+                        f"(must be 0-{num_instructions - 1})"
+                    )
+                elif index in view_state.breakpoints:
+                    view_state.breakpoints.discard(index)
+                    print(f"Breakpoint cleared at instruction {index}")
+                else:
+                    print(f"No breakpoint at instruction {index}")
+            except ValueError:
+                print(f"Invalid instruction number: {arg}")
+
+    def _do_print(self, view: _FrameView, arg: str) -> None:
+        view_state = view.state
+        if arg:
+            try:
+                is_current = view_state is view.frames[-1]
+                frame_globals = view_state.frame.f_globals
+                eval_locals = self._build_eval_locals(
+                    view_state, is_current_frame=is_current
+                )
+                result = eval(arg, frame_globals, eval_locals)
+                print(f"{arg} = {result!r}")
+            except Exception as e:
+                print(f"Error evaluating '{arg}': {e}")
+        else:
+            print("Usage: p <expression>")
+
+    def _run_python(self, view: _FrameView, cmd: str) -> None:
+        """Run a line that is not a command as Python code (like pdb)."""
+        view_state = view.state
+        is_current = view_state is view.frames[-1]
+        frame_globals = view_state.frame.f_globals
+        eval_locals = self._build_eval_locals(view_state, is_current_frame=is_current)
+
+        try:
+            # First try as expression (eval)
+            result = eval(cmd, frame_globals, eval_locals)
+            if result is not None:
+                print(repr(result))
+        except SyntaxError:
+            # If not a valid expression, try as statement (exec)
+            try:
+                keys_before = set(eval_locals.keys())
+                ids_before = {k: id(v) for k, v in eval_locals.items()}
+                exec(cmd, frame_globals, eval_locals)
+                # Capture any new or modified variables into user_locals
+                for key in eval_locals:
+                    is_new = key not in keys_before
+                    is_user_var = key in view_state.user_locals
+                    is_modified = id(eval_locals[key]) != ids_before.get(key)
+                    if (is_new or is_user_var or is_modified) and key != "__stack__":
+                        view_state.user_locals[key] = eval_locals[key]
+            except Exception as e:
+                print(f"*** {type(e).__name__}: {e}")
+        except Exception as e:
+            print(f"*** {type(e).__name__}: {e}")
+
     def _interactive_prompt(self, state: DebuggerState) -> None:
         """Interactive prompt during debugging."""
         frame_stack = self._build_tracked_frame_stack(state)
-        view_index = len(frame_stack) - 1
-        view_state = frame_stack[view_index]
+        view = _FrameView(frame_stack, len(frame_stack) - 1)
 
-        self._print_context(view_state)
+        self._print_context(view.state)
 
         while True:
             try:
@@ -456,278 +714,50 @@ class _DebugContext:
             arg = parts[1] if len(parts) > 1 else ""
 
             if action in ("s", "step"):
-                state.step_mode = True
-                self._stop_at_new_code = True
-                # Parse optional count argument (e.g., "s 3" to step 3 times)
-                if arg:
-                    try:
-                        count = int(arg)
-                        state.step_count = (
-                            count - 1
-                        )  # -1 because we're about to execute one
-                    except ValueError:
-                        print(f"Invalid count: {arg}")
-                        continue
-                else:
-                    state.step_count = 0
-                return
-
+                if self._do_step(state, arg):
+                    return
             elif action in ("n", "next"):
-                self._next_in_frame = view_state.frame
-                if arg:
-                    try:
-                        count = int(arg)
-                        self._next_count = count - 1
-                    except ValueError:
-                        print(f"Invalid count: {arg}")
-                        continue
-                else:
-                    self._next_count = 0
-                state.step_mode = False
-                self._stop_at_new_code = False
-                return
-
+                if self._do_next(state, view.state, arg):
+                    return
             elif action in ("c", "cont", "continue"):
-                state.step_mode = False
-                self._stop_at_new_code = False
-                self._stop_after_return = False
+                self._do_continue(state)
                 return
-
             elif action in ("r", "return"):
-                self._return_from_frame = state.frame
-                state.step_mode = False
-                self._stop_at_new_code = False
+                self._do_return(state)
                 return
-
             elif action in ("u", "up"):
-                count = 1
-                if arg:
-                    try:
-                        count = int(arg)
-                    except ValueError:
-                        print(f"Invalid count: {arg}")
-                        continue
-                new_index = view_index - count
-                if new_index < 0:
-                    new_index = 0
-                    print("Oldest tracked frame")
-                view_index = new_index
-                view_state = frame_stack[view_index]
-                print(f"> {view_state.code.co_name}")
-                self._print_context(view_state)
-
+                self._do_up(view, arg)
             elif action in ("d", "down"):
-                count = 1
-                if arg:
-                    try:
-                        count = int(arg)
-                    except ValueError:
-                        print(f"Invalid count: {arg}")
-                        continue
-                max_index = len(frame_stack) - 1
-                new_index = view_index + count
-                if new_index > max_index:
-                    new_index = max_index
-                    print("Newest tracked frame")
-                view_index = new_index
-                view_state = frame_stack[view_index]
-                print(f"> {view_state.code.co_name}")
-                self._print_context(view_state)
-
+                self._do_down(view, arg)
             elif action in ("bt", "w", "where"):
-                for i, fs in enumerate(frame_stack):
-                    marker = ">" if i == view_index else " "
-                    idx = fs.offset_to_index.get(fs.current_offset, -1)
-                    inst = fs.offset_to_inst.get(fs.current_offset)
-                    inst_str = inst.opname if inst else "<unknown>"
-                    print(
-                        f"  {marker} [{i}] {fs.code.co_name} instruction {idx} ({inst_str})"
-                    )
-
+                self._do_where(view)
             elif action in ("v", "verbose"):
-                self._verbose = not self._verbose
-                status = "enabled" if self._verbose else "disabled"
-                print(f"Verbose mode {status}.")
-
+                self._do_verbose()
             elif action in ("l", "list"):
-                # Like pdb:
-                # - 'l' continues from last position (or centers on current if first time)
-                # - 'l .' centers on current instruction
-                # - 'l N' lists 11 instructions starting at N
-                # - 'l first, last' lists range (if last < first, last is a count)
-                num_lines = 11  # pdb default
-                start: int | None = None
-                end: int | None = None
-
-                if arg == ".":
-                    # Reset to current instruction
-                    view_state.list_index = None
-                elif arg:
-                    # Check for range syntax: "first, last" or "first,last"
-                    if "," in arg:
-                        parts = arg.split(",", 1)
-                        try:
-                            first = int(parts[0].strip())
-                            second = int(parts[1].strip())
-                            if second < first:
-                                # second is a count
-                                start = first
-                                end = first + second
-                            else:
-                                start = first
-                                end = second + 1  # inclusive
-                        except ValueError:
-                            print(f"Invalid range: {arg}")
-                            continue
-                    else:
-                        # Single number: start at that instruction
-                        try:
-                            start = int(arg)
-                            end = start + num_lines
-                        except ValueError:
-                            print(f"Invalid argument: {arg}")
-                            continue
-
-                if start is None:
-                    if view_state.list_index is None:
-                        # Center on current instruction
-                        current_idx = view_state.offset_to_index.get(
-                            view_state.current_offset, 0
-                        )
-                        start = max(0, current_idx - num_lines // 2)
-                    else:
-                        start = view_state.list_index
-                    end = start + num_lines
-
-                if end is None:
-                    raise AssertionError("end must be set before listing instructions")
-                end = min(len(view_state.instructions), end)
-                if start >= len(view_state.instructions):
-                    print("(End of bytecode)")
-                else:
-                    print(self._format_header(view_state))
-                    for i in range(start, end):
-                        inst = view_state.instructions[i]
-                        if inst.offset is not None:
-                            print(self._format_instruction(view_state, inst.offset))
-                    print()
-                    view_state.list_index = end
-
+                self._do_list(view.state, arg)
             elif action == "ll":
-                self._disassemble(view_state)
-
+                self._disassemble(view.state)
             elif action == "locals":
-                self._print_locals(view_state)
-
+                self._print_locals(view.state)
             elif action == "globals":
-                self._print_globals(view_state, arg if arg else None)
-
+                self._print_globals(view.state, arg if arg else None)
             elif action == "stack":
-                is_current = view_state is frame_stack[-1]
-                self._print_stack(view_state, is_current_frame=is_current)
-
+                is_current = view.state is view.frames[-1]
+                self._print_stack(view.state, is_current_frame=is_current)
             elif action == "b":
-                if arg:
-                    try:
-                        index = int(arg)
-                        num_instructions = len(view_state.instructions)
-                        if index < 0 or index >= num_instructions:
-                            print(
-                                f"Invalid instruction number: {index} "
-                                f"(must be 0-{num_instructions - 1})"
-                            )
-                        else:
-                            view_state.breakpoints.add(index)
-                            print(f"Breakpoint set at instruction {index}")
-                    except ValueError:
-                        print(f"Invalid instruction number: {arg}")
-                else:
-                    print("\nBreakpoints:")
-                    if not view_state.breakpoints:
-                        print("  (none)")
-                    else:
-                        for bp_index in sorted(view_state.breakpoints):
-                            if bp_index < len(view_state.instructions):
-                                inst = view_state.instructions[bp_index]
-                                if inst.offset is not None:
-                                    print(
-                                        f"  {self._format_instruction(view_state, inst.offset, mark_current=False)}"
-                                    )
-                    print()
-
+                self._do_break(view.state, arg)
             elif action == "cl":
-                if arg:
-                    try:
-                        index = int(arg)
-                        num_instructions = len(view_state.instructions)
-                        if index < 0 or index >= num_instructions:
-                            print(
-                                f"Invalid instruction number: {index} "
-                                f"(must be 0-{num_instructions - 1})"
-                            )
-                        elif index in view_state.breakpoints:
-                            view_state.breakpoints.discard(index)
-                            print(f"Breakpoint cleared at instruction {index}")
-                        else:
-                            print(f"No breakpoint at instruction {index}")
-                    except ValueError:
-                        print(f"Invalid instruction number: {arg}")
-
+                self._do_clear(view.state, arg)
             elif action == "p":
-                if arg:
-                    try:
-                        is_current = view_state is frame_stack[-1]
-                        frame_globals = view_state.frame.f_globals
-                        eval_locals = self._build_eval_locals(
-                            view_state, is_current_frame=is_current
-                        )
-                        result = eval(arg, frame_globals, eval_locals)
-                        print(f"{arg} = {result!r}")
-                    except Exception as e:
-                        print(f"Error evaluating '{arg}': {e}")
-                else:
-                    print("Usage: p <expression>")
-
+                self._do_print(view, arg)
             elif action in ("h", "help", "?"):
                 self._print_help()
-
             elif action in ("q", "quit", "exit"):
                 print("Exiting debugger.")
                 self._quitting = True
                 raise KeyboardInterrupt
-
             else:
-                # Try to execute as Python code (like pdb)
-                is_current = view_state is frame_stack[-1]
-                frame_globals = view_state.frame.f_globals
-                eval_locals = self._build_eval_locals(
-                    view_state, is_current_frame=is_current
-                )
-
-                try:
-                    # First try as expression (eval)
-                    result = eval(cmd, frame_globals, eval_locals)
-                    if result is not None:
-                        print(repr(result))
-                except SyntaxError:
-                    # If not a valid expression, try as statement (exec)
-                    try:
-                        keys_before = set(eval_locals.keys())
-                        ids_before = {k: id(v) for k, v in eval_locals.items()}
-                        exec(cmd, frame_globals, eval_locals)
-                        # Capture any new or modified variables into user_locals
-                        for key in eval_locals:
-                            is_new = key not in keys_before
-                            is_user_var = key in view_state.user_locals
-                            is_modified = id(eval_locals[key]) != ids_before.get(key)
-                            if (
-                                is_new or is_user_var or is_modified
-                            ) and key != "__stack__":
-                                view_state.user_locals[key] = eval_locals[key]
-                    except Exception as e:
-                        print(f"*** {type(e).__name__}: {e}")
-                except Exception as e:
-                    print(f"*** {type(e).__name__}: {e}")
+                self._run_python(view, cmd)
 
     def _handle_instruction(
         self, code: types.CodeType, offset: int, frame: types.FrameType | None = None
