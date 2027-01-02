@@ -1928,6 +1928,34 @@ class TensorVariable(VariableTracker):
     ) -> VariableTracker:
         if value is None:
             raise_type_error(tx, "Tensor does not support deleting items")
+
+        from .builder import SourcelessBuilder, VariableBuilder
+        from .torch_function import (
+            _is_attr_overridden,
+            can_dispatch_torch_function,
+            dispatch_torch_function,
+            TensorWithTFOverrideVariable,
+        )
+
+        empty_kwargs: dict[str, VariableTracker] = {}
+        static_attr = all_tensor_attrs.get("__setitem__", None)
+        if static_attr is not None and can_dispatch_torch_function(
+            tx, (self, key, value), empty_kwargs
+        ):
+            if isinstance(
+                self, TensorWithTFOverrideVariable
+            ) and _is_attr_overridden(tx, self, "__setitem__"):
+                self._unimplemented_overridden_method("__setitem__")
+            if self.source and self.source.subguards_allowed():
+                func_var = VariableBuilder(
+                    tx,
+                    AttrSource(AttrSource(self.source, "__class__"), "__setitem__"),
+                )(static_attr)
+            else:
+                func_var = SourcelessBuilder.create(tx, torch.Tensor.__setitem__)
+            dispatch_torch_function(tx, func_var, (self, key, value), empty_kwargs)
+            return ConstantVariable.create(None)
+
         return self.method___setitem__(tx, key, value)
 
     def method___setitem__(

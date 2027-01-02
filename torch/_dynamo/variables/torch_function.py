@@ -30,7 +30,7 @@ import inspect
 import operator
 from collections.abc import Generator, Iterable
 from types import TracebackType
-from typing import Any, TYPE_CHECKING
+from typing import NoReturn, Any, TYPE_CHECKING
 
 import torch._C
 import torch.utils._pytree as pytree
@@ -431,8 +431,10 @@ def _flatten_vts(vts: Iterable[VariableTracker]) -> list[VariableTracker]:
             vt.realize()
 
         if vt.is_realized():
-            if isinstance(vt, ListVariable):
-                vts.extend(vt.items)
+            if isinstance(vt, (ListVariable, TupleVariable)):
+                if isinstance(vt, UserDefinedObjectVariable):
+                    output.append(vt)
+                vts.extendleft(reversed(vt.items))
                 continue
             elif isinstance(vt, ConstDictVariable):
                 vts.extend(vt.items.values())
@@ -770,6 +772,18 @@ class TensorWithTFOverrideVariable(TensorVariable):
             is_subclass_dispatch=True,
         )
 
+    def _unimplemented_overridden_method(self, name: str) -> NoReturn:
+        unimplemented(
+            gb_type="Tensor subclass overridden method call",
+            context=f"{name}",
+            explanation="`torch.compile` currently can't trace this",
+            hints=[
+                f"Avoid calling {name} of tensor subclass in torch.compile region",
+                f"Renaming method `{name}` of type {self.class_type}",
+                *graph_break_hints.SUPPORTABLE,
+            ],
+        )
+
     def call_method(
         self,
         tx: "InstructionTranslatorBase",
@@ -784,16 +798,7 @@ class TensorWithTFOverrideVariable(TensorVariable):
             import torch
 
             if _is_attr_overridden(tx, self, name):
-                unimplemented(
-                    gb_type="Tensor subclass overridden method call",
-                    context=f"{name}",
-                    explanation="`torch.compile` currently can't trace this",
-                    hints=[
-                        f"Avoid calling {name} of tensor subclass in torch.compile region",
-                        f"Renaming method `{name}` of type {self.class_type}",
-                        *graph_break_hints.SUPPORTABLE,
-                    ],
-                )
+                self._unimplemented_overridden_method(name)
 
             # [Note: __torch_function__] Currently we only support methods that are defined on tensor
             # we will graph break in other cases this will need a bigger overhaul of extracting methods/comparing them for equality

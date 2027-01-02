@@ -1509,6 +1509,228 @@ class SetDelItemTests(torch._dynamo.test_case.TestCase):
         result = self._compile(fn, torch.arange(3.0))
         self.assertIn("Tensor does not support deleting items", result)
 
+    def test_tensor_setitem_torch_function_subclass(self):
+        class ReplaceWithSevenTensor(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.__setitem__:
+                    with torch._C.DisableTorchFunctionSubclass():
+                        x, key, value = args
+                        torch.Tensor.__setitem__(x, key, value * 0 + 7)
+                        return 123
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        def fn_created(t):
+            x = t.clone().as_subclass(ReplaceWithSevenTensor)
+            x[0] = 1.0
+            ret = operator.setitem(x, slice(1, 3), 2.0)
+            return x, ret
+
+        def fn_input(x):
+            x[0] = 1.0
+            return x
+
+        for backend in ("eager", "aot_eager"):
+            torch._dynamo.reset()
+            t = torch.zeros(4)
+            expected, expected_ret = fn_created(t)
+            compiled, compiled_ret = torch.compile(
+                fn_created, backend=backend, fullgraph=True
+            )(t)
+            self.assertEqual(compiled, expected)
+            self.assertIsNone(expected_ret)
+            self.assertIsNone(compiled_ret)
+
+            torch._dynamo.reset()
+            x_ref = torch.zeros(3).as_subclass(ReplaceWithSevenTensor)
+            x_cmp = torch.zeros(3).as_subclass(ReplaceWithSevenTensor)
+            self.assertEqual(
+                torch.compile(fn_input, backend=backend, fullgraph=True)(x_cmp),
+                fn_input(x_ref),
+            )
+
+        # Verify super().__torch_function__ passthrough runs once (not 0x or 2x).
+        class AddOneOnSetItemTensor(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                kwargs = kwargs or {}
+                if func is torch.Tensor.__setitem__:
+                    x, key, value = args
+                    args = (x, key, value + 1.0)
+                return super().__torch_function__(func, types, args, kwargs)
+
+        def fn_super(t):
+            x = t.clone().as_subclass(AddOneOnSetItemTensor)
+            x[0] = 1.0
+            return x
+
+        for backend in ("eager", "aot_eager"):
+            torch._dynamo.reset()
+            t = torch.zeros(3)
+            out = torch.compile(fn_super, backend=backend, fullgraph=True)(t)
+            self.assertEqual(out, fn_super(t))
+            self.assertEqual(out[0].item(), 2.0)
+
+    def test_tensor_setitem_torch_function_subclass_arg_and_tuple_key(self):
+        class InterceptTensor(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.__setitem__:
+                    with torch._C.DisableTorchFunctionSubclass():
+                        x, key, value = args
+                        return torch.Tensor.__setitem__(x, key, value * 0 + 9)
+                if func is torch.Tensor.__getitem__:
+                    with torch._C.DisableTorchFunctionSubclass():
+                        x, key = args
+                        return torch.Tensor.__getitem__(x, key) + 5
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        class SubA(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.__setitem__:
+                    with torch._C.DisableTorchFunctionSubclass():
+                        x, key, value = args
+                        return torch.Tensor.__setitem__(x, key, value * 0 + 11)
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        class SubB(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.__setitem__:
+                    with torch._C.DisableTorchFunctionSubclass():
+                        x, key, value = args
+                        return torch.Tensor.__setitem__(x, key, value * 0 + 22)
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        def fn_sub_val(x, val):
+            y = x.clone()
+            y[0] = val
+            return y
+
+        def fn_sub_key(x, idx):
+            y = x.clone()
+            y[idx] = 1.0
+            return y
+
+        def fn_sub_tuple_key(x, idx):
+            y = x.clone()
+            y[idx, 0] = 1.0
+            return y, y[idx, 0]
+
+        def fn_sub_tuple_precedence(x, idx_a, val_b):
+            y = x.clone()
+            y[idx_a, 0] = val_b
+            return y
+
+        for backend in ("eager", "aot_eager"):
+            torch._dynamo.reset()
+            x1 = torch.zeros(3)
+            v = torch.tensor(1.0).as_subclass(InterceptTensor)
+            self.assertEqual(
+                torch.compile(fn_sub_val, backend=backend, fullgraph=True)(x1, v),
+                fn_sub_val(x1, v),
+            )
+
+            torch._dynamo.reset()
+            idx = torch.tensor([0, 2]).as_subclass(InterceptTensor)
+            self.assertEqual(
+                torch.compile(fn_sub_key, backend=backend, fullgraph=True)(x1, idx),
+                fn_sub_key(x1, idx),
+            )
+
+            torch._dynamo.reset()
+            x2 = torch.zeros(4, 2)
+            self.assertEqual(
+                torch.compile(fn_sub_tuple_key, backend=backend, fullgraph=True)(
+                    x2, idx
+                ),
+                fn_sub_tuple_key(x2, idx),
+            )
+
+            # Left-to-right overload precedence: SubA in tuple key precedes SubB value.
+            torch._dynamo.reset()
+            idx_a = torch.tensor([0, 2]).as_subclass(SubA)
+            val_b = torch.tensor(1.0).as_subclass(SubB)
+            expected_prec = fn_sub_tuple_precedence(x2, idx_a, val_b)
+            compiled_prec = torch.compile(
+                fn_sub_tuple_precedence, backend=backend, fullgraph=True
+            )(x2, idx_a, val_b)
+            self.assertEqual(compiled_prec, expected_prec)
+            self.assertEqual(compiled_prec[0, 0].item(), 11.0)
+
+    def test_tensor_setitem_torch_function_mode(self):
+        class ReplaceWithFiveMode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                kwargs = kwargs or {}
+                if func is torch.Tensor.__setitem__:
+                    x, key, value = args
+                    return func(x, key, value * 0 + 5)
+                return func(*args, **kwargs)
+
+        def fn(t):
+            with ReplaceWithFiveMode():
+                x = t.clone()
+                x[0] = 1.0
+                operator.setitem(x, 2, 3.0)
+                return x
+
+        for backend in ("eager", "aot_eager"):
+            torch._dynamo.reset()
+            t = torch.zeros(4)
+            self.assertEqual(
+                torch.compile(fn, backend=backend, fullgraph=True)(t), fn(t)
+            )
+
+    def test_tensor_setitem_overridden_with_torch_function(self):
+        class CustomSetItemWithTF(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value * 0 + 9)
+
+        def fn(x):
+            x[0] = 1.0
+            return x
+
+        torch._dynamo.reset()
+        x_fg = torch.zeros(3).as_subclass(CustomSetItemWithTF)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Tensor subclass overridden method call"
+        ):
+            torch.compile(fn, backend="aot_eager", fullgraph=True)(x_fg)
+
+        torch._dynamo.reset()
+        x_ref = torch.zeros(3).as_subclass(CustomSetItemWithTF)
+        x_cmp = torch.zeros(3).as_subclass(CustomSetItemWithTF)
+        self.assertEqual(
+            torch.compile(fn, backend="aot_eager")(x_cmp), fn(x_ref)
+        )
+
+    def test_tensor_delitem_subclass_skips_torch_function(self):
+        calls = []
+
+        class RecordingTensor(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.__setitem__:
+                    calls.append(func)
+                return super().__torch_function__(func, types, args, kwargs or {})
+
+        def fn(x):
+            try:
+                del x[0]
+                return "no error"
+            except TypeError as e:
+                return str(e)
+
+        x = torch.zeros(3).as_subclass(RecordingTensor)
+        result = self._compile(fn, x)
+        self.assertIn("Tensor does not support deleting items", result)
+        self.assertEqual(calls, [])
+
     def test_numpy_setitem_sequence_rhs(self):
         # Regression: numpy setitem with a Python sequence RHS. numpy broadcasts
         # the sequence; the tensor setitem path rejects it ("can't assign a
