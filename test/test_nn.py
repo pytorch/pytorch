@@ -9504,9 +9504,7 @@ class TestNNDeviceType(NNTestCase):
 
                 self.assertEqual(a_cuda.grad, a_cpu.grad)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @largeTensorTest("12GB")
     def test_upsamplingNearest2d_backward_hip_grid_limit(self, device):
@@ -11191,9 +11189,7 @@ class TestNNDeviceType(NNTestCase):
                 else:
                     self.assertIsNone(grad_input)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16)
     def test_grid_sample_2d_backward_rocm_masked_taps(self, device, dtype):
@@ -11438,9 +11434,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out_ref, out)
 
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @skipIfRocmVersionLessThan((10, 0))
     @dtypes(torch.float16, torch.float32)
@@ -12407,9 +12401,7 @@ class TestNNDeviceType(NNTestCase):
                 f"instead of one 2D backward kernel: {kernels}")
         return result, backward.pop()
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @parametrize_test("channel_lane", ["on", "off"])
     def test_grid_sample_2d_backward_rocm_grad_input_memory_format(self, device, channel_lane):
@@ -12465,9 +12457,7 @@ class TestNNDeviceType(NNTestCase):
                         self.assertEqual(traced.stride(), actual.stride())
                         self.assertEqual(traced.shape, actual.shape)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @largeTensorTest("12GB")
     def test_grid_sample_2d_backward_rocm_launch_fallback_memory_format(self, device):
@@ -12540,9 +12530,7 @@ class TestNNDeviceType(NNTestCase):
             cases.append((desc, grad_output, inp, grid))
         return cases
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @dtypes(torch.float, torch.double)
     @parametrize_test("channel_lane", ["on", "off"])
@@ -12600,9 +12588,7 @@ class TestNNDeviceType(NNTestCase):
                 cases.append((f"C={channels} {fmt} mode={mode}", grad_output, inp, grid, mode))
         return cases
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.bfloat16)
     @parametrize_test("channel_lane", ["on", "off"])
@@ -12627,9 +12613,7 @@ class TestNNDeviceType(NNTestCase):
                 self.assertEqual(actual.cpu().double(), expected,
                                  atol=8 * rounds * magnitude, rtol=0)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @dtypes(torch.half, torch.float)
     @parametrize_test("channel_lane", ["on", "off"])
@@ -12649,9 +12633,7 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(grad_grid, torch.zeros_like(grad_grid),
                              msg=f"nearest grid gradient must be zero (W={width})")
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     def test_grid_sample_2d_backward_rejects_wrong_rank(self, device):
         # Direct backward calls must reach the grid_sampler() shape checks,
@@ -12685,9 +12667,7 @@ class TestNNDeviceType(NNTestCase):
                     self.assertRaisesRegex(RuntimeError, r"grid_sampler\(\): expected .*" + message):
                 bw(grad_output, inp, grid, 0, 0, False, mask)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @parametrize_test("channel_lane", ["on", "off"])
     def test_grid_sample_2d_backward_rocm_routes(self, device, channel_lane):
@@ -12735,9 +12715,7 @@ class TestNNDeviceType(NNTestCase):
         # Make sure the force-on fixtures actually include channel launches.
         self.assertEqual(channel_routes > 0, enabled)
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @parametrize_test("channel_lane", ["on", "off"])
     def test_grid_sample_2d_backward_rocm_channel_lane_policy(self, device, channel_lane):
@@ -12830,9 +12808,7 @@ class TestNNDeviceType(NNTestCase):
             self.skipTest(f"copy and value checks passed; {len(unchecked)} kernel checks "
                           "need GPU kernel events (Kineto)")
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     def test_grid_sample_2d_backward_rocm_channel_lane_override(self, device):
         # PYTORCH_ROCM_GRID_SAMPLER_CHANNEL_LANE is read on each call that
@@ -12890,9 +12866,7 @@ class TestNNDeviceType(NNTestCase):
         out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True)
         self.assertEqual(out.strip().splitlines()[-1], "1")
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     @parametrize_test("channel_lane", ["on", "off"])
     def test_grid_sample_2d_backward_rocm_channel_lane_checks_grad_output(self, device, channel_lane):
@@ -12935,9 +12909,7 @@ class TestNNDeviceType(NNTestCase):
                                                      padding_mode=padding_mode, align_corners=False)
             self.assertEqual(sample, torch.zeros([1, 1, 1, 2], device=device, dtype=dtype))
 
-    @skipMPS
-    @onlyAccelerator
-    @skipXPU
+    @onlyCUDA
     @skipCUDAIfNotRocm
     def test_bfloat16_ops_with_packed_constants(self, device):
         # On gfx1250, a packed BF16 instruction can read an inline 1.0 as zero
