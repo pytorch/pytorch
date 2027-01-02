@@ -52,6 +52,12 @@ class PreservesZeros(SymPyOps, DefaultHandler):
     def indirect_indexing(self, *args: object, **kwargs: object) -> sympy.Expr:
         return construct_symbol(next(self.count), torch.int32)
 
+    def index_expr(self, value: sympy.Expr, dtype: torch.dtype) -> TypedExpr:
+        result = SymPyOps.index_expr(value, dtype)
+        if result is not NotImplemented:
+            return result
+        return TypedExpr(construct_symbol(next(self.count), dtype), dtype)
+
     def to_dtype(
         self,
         value: TypedExpr,
