@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any, NamedTuple, TYPE_CHECKING
 from typing_extensions import ParamSpec, TypeVar
 
@@ -25,7 +26,7 @@ from torch.autograd.forward_ad import _set_fwd_grad_enabled
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from torch._functorch.pyfunctorch import FuncTorchInterpreter, VmapInterpreter
 
@@ -876,7 +877,24 @@ class AutogradFunctionApply(HigherOrderOperator):
 
                 if saved_values is None:
                     raise AssertionError("saved_values must not be None")
-                return torch.fx.Interpreter(bwd).run(*grad, *saved_values)
+                import torch.fx.traceback as fx_traceback
+
+                partitioner_tag = fx_traceback.get_current_meta().get("partitioner_tag")
+
+                class BackwardInterpreter(torch.fx.Interpreter):
+                    @contextmanager
+                    def _set_current_node(self, node: torch.fx.Node) -> Iterator[None]:
+                        with super()._set_current_node(node):
+                            # Replaying subgraph metadata replaces the outer metadata.
+                            # Keep the AOT backward tag without losing annotations or
+                            # provenance, or mutating the original subgraph's metadata.
+                            if partitioner_tag is not None:
+                                fx_traceback.get_current_meta()["partitioner_tag"] = (
+                                    partitioner_tag
+                                )
+                            yield
+
+                return BackwardInterpreter(bwd).run(*grad, *saved_values)
 
         return ApplyTemplate.apply(*fwd_args)
 
