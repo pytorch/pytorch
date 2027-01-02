@@ -1058,7 +1058,11 @@ class Optimizer:
                     for k, v in value.items()
                 }
                 return cast(_T, casted)
-            elif isinstance(value, Iterable):
+            elif isinstance(value, Iterable) and not isinstance(
+                value, (str, bytes, bytearray)
+            ):
+                # str/bytes are Iterable but must be treated as scalars: rebuilding
+                # them as type(value)(generator) would stringify the generator.
                 # pyrefly: ignore [bad-instantiation]
                 rebuilt = type(value)(
                     # pyrefly: ignore [bad-argument-count]
