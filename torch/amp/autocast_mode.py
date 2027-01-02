@@ -418,24 +418,6 @@ class autocast:
         device_supported_dtypes = [torch.bfloat16, torch.float16]
 
         self.custom_backend_name = torch._C._get_privateuse1_backend_name()
-        if self.device == self.custom_backend_name:
-            necessary_funcs = [
-                "get_amp_supported_dtype",
-            ]
-            message = f"Tried to use AMP with the `{self.custom_backend_name}` backend, but the backend has not "
-            message += "registered a module or the module misses some necessary funcs. The backend should register "
-            message += "a module by `torch._register_device_module`, and the module must have these funcs: \n"
-            message += "`get_amp_supported_dtype() -> List[torch.dtype]`. \n"
-
-            if not hasattr(torch, self.custom_backend_name):
-                raise AssertionError(message)
-            self.custom_device_mod = getattr(torch, self.custom_backend_name)
-            for func in necessary_funcs:
-                if not hasattr(self.custom_device_mod, func):
-                    raise AssertionError(
-                        message + f"But the func `{func}` is missing. \n"
-                    )
-            device_supported_dtypes = self.custom_device_mod.get_amp_supported_dtype()
 
         self._cache_enabled = (
             torch.is_autocast_cache_enabled()
@@ -449,6 +431,27 @@ class autocast:
             else self.device.upper()
         )
         if enabled:
+            if self.device == self.custom_backend_name:
+                necessary_funcs = [
+                    "get_amp_supported_dtype",
+                ]
+                message = f"Tried to use AMP with the `{self.custom_backend_name}` backend, but the backend has not "
+                message += "registered a module or the module misses some necessary funcs. The backend should register "
+                message += "a module by `torch._register_device_module`, and the module must have these funcs: \n"
+                message += "`get_amp_supported_dtype() -> List[torch.dtype]`. \n"
+
+                if not hasattr(torch, self.custom_backend_name):
+                    raise AssertionError(message)
+                self.custom_device_mod = getattr(torch, self.custom_backend_name)
+                for func in necessary_funcs:
+                    if not hasattr(self.custom_device_mod, func):
+                        raise AssertionError(
+                            message + f"But the func `{func}` is missing. \n"
+                        )
+                device_supported_dtypes = (
+                    self.custom_device_mod.get_amp_supported_dtype()
+                )
+
             # Special case for CUDA AMP and bfloat16 support
             if self.device == "cuda":
                 if torch.cuda.amp.common.amp_definitely_not_available():
