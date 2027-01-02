@@ -2399,6 +2399,75 @@ def forward(self, x_1):
         self.assertEqual(out_ref[0], out_test_cpp[0])
         self.assertEqual(out_ref[1], out_test_cpp[1])
 
+    def test_python_functionalization_aliasing_and_mutable_prims(self):
+        import torch._prims as prims
+        import torch._refs
+
+        def _graph_ops(fx_g):
+            return {
+                node.target for node in fx_g.graph.nodes if node.op == "call_function"
+            }
+
+        # 1. Aliasing view prim emitted by torch._refs.broadcast_to lowers via
+        # impl_aten to aten.expand.default instead of hitting the
+        # functionalizeFallback alias-annotation error.
+        x = torch.randn(3)
+
+        def f_bcast(t):
+            return torch._refs.broadcast_to(t, (2, 3)).clone()
+
+        fx_bcast = make_fx(dispatch_functionalize(f_bcast))(x)
+        self.assertEqual(fx_bcast(x), f_bcast(x))
+        bcast_ops = _graph_ops(fx_bcast)
+        self.assertIn(torch.ops.aten.expand.default, bcast_ops)
+        self.assertNotIn(torch.ops.prims.broadcast_in_dim.default, bcast_ops)
+
+        # 2. View prim + in-place mutation and mutable prim (prims.copy_to)
+        # lower via impl_aten and functionalize cleanly.
+        def f_prims(t):
+            v = prims.transpose(t, [1, 0])
+            out = torch.empty_like(v)
+            prims.copy_to(out, v)
+            out.mul_(-1.0)
+            return prims.transpose(out, [1, 0])
+
+        x2 = torch.randn(2, 3)
+        fx_prims = make_fx(dispatch_functionalize(f_prims))(x2)
+        self.assertEqual(fx_prims(x2), -x2)
+        prims_ops = _graph_ops(fx_prims)
+        self.assertIn(torch.ops.aten.permute.default, prims_ops)
+        self.assertIn(torch.ops.aten.copy.default, prims_ops)
+        self.assertIn(torch.ops.aten.mul.Tensor, prims_ops)
+        for forbidden in (
+            torch.ops.aten.copy_.default,
+            torch.ops.aten.mul_.Tensor,
+            torch.ops.prims.copy_to.default,
+            torch.ops.prims.transpose.default,
+        ):
+            self.assertNotIn(forbidden, prims_ops)
+
+        # 3. View prim directly mutated in-place preserves alias tracking.
+        def f_view_mut(t):
+            out = t.clone()
+            v = prims.transpose(out, [1, 0])
+            v.add_(1.0)
+            return out
+
+        fx_view_mut = make_fx(dispatch_functionalize(f_view_mut))(x2)
+        self.assertEqual(fx_view_mut(x2), x2 + 1.0)
+        view_mut_ops = _graph_ops(fx_view_mut)
+        self.assertIn(torch.ops.aten.add.Tensor, view_mut_ops)
+        self.assertNotIn(torch.ops.aten.add_.Tensor, view_mut_ops)
+        self.assertNotIn(torch.ops.prims.transpose.default, view_mut_ops)
+
+        # 4. Non-aliasing pure prims are unaffected and remain prims.*.
+        def f_pure_prim(a, b):
+            return prims.add(a, b)
+
+        fx_pure = make_fx(dispatch_functionalize(f_pure_prim))(x, x)
+        self.assertEqual(fx_pure(x, x), x + x)
+        self.assertIn(torch.ops.prims.add.default, _graph_ops(fx_pure))
+
     def test_python_functionalization_conj(self):
         def f(x):
             y = x.clone().conj()
