@@ -6813,6 +6813,22 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         inputs = (torch.tensor([3.14], dtype=torch.float, device=self.device),)
         self.check_model(Model(), inputs)
 
+    def test_symfloat_item_in_kernel(self):
+        # A float .item() value feeding a generated kernel must reach it as a
+        # float, not truncated to an integer on the way through the wrapper.
+        class Model(torch.nn.Module):
+            def forward(self, x, y, z, s):
+                v = s.item()
+                return torch.addcmul(x, y, z, value=v), torch.addcdiv(x, y, z, value=v)
+
+        inputs = (
+            torch.randn(64, device=self.device),
+            torch.randn(64, device=self.device),
+            torch.rand(64, device=self.device) + 0.5,
+            torch.tensor(0.25, device=self.device),
+        )
+        self.check_model(Model(), inputs)
+
     def test_constant_original_fqn_and_dtype(self):
         class FooBarModule(torch.nn.Module):
             def __init__(self) -> None:
