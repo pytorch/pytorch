@@ -3060,6 +3060,54 @@ class TestPatternMatcher(TestCase):
         # float8 keeps the guard: it has no type promotion.
         check(fp8_softmax, True, fp8_softmax_ref)
 
+    @inductor_config.patch(fx_graph_cache=False, emulate_precision_casts=True)
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_scaled_softmax_emulate_precision_casts(self, dtype):
+        # Under emulate_precision_casts=True, fp16/bf16 scaled softmax must
+        # preserve eager intermediate rounding/overflow instead of rewriting
+        # scale(x) - amax(scale(x)) to scale(x - amax(x)).
+        x_val = 10000.0 if dtype == torch.float16 else 1e38
+
+        def mul_softmax(x):
+            return F.softmax(x * 8.0, dim=-1)
+
+        def div_softmax(x):
+            return F.softmax(x / 0.125, dim=-1)
+
+        num_where = 0
+
+        def count_where(graph):
+            nonlocal num_where
+            num_where += sum(n.target is aten.where.self for n in graph.nodes)
+
+        devices = ["cpu"]
+        if HAS_GPU and (dtype != torch.bfloat16 or PLATFORM_SUPPORTS_BF16):
+            devices.append(GPU_TYPE)
+
+        for device in devices:
+            x = torch.tensor([[x_val, x_val]], dtype=dtype, device=device)
+            for fn in (mul_softmax, div_softmax):
+                torch._dynamo.reset()
+                num_where = 0
+                expected = fn(x)
+                actual = torch.compile(
+                    fn, options={"joint_custom_post_pass": count_where}
+                )(x)
+                self.assertTrue(torch.isnan(expected).all().item())
+                self.assertTrue(torch.isnan(actual).all().item())
+                self.assertEqual(num_where, 0)
+
+        # float32 has no low-precision cast to emulate and still matches.
+        x_f32 = torch.randn(4, 8, dtype=torch.float32, device=GPU_TYPE)
+        torch._dynamo.reset()
+        num_where = 0
+        expected = div_softmax(x_f32)
+        actual = torch.compile(
+            div_softmax, options={"joint_custom_post_pass": count_where}
+        )(x_f32)
+        torch.testing.assert_close(actual, expected)
+        self.assertGreater(num_where, 0)
+
     def test_mutation_op_matching(self):
         def check(type, func_name, args, kwargs, expect=True):
             if type not in ["call_function", "call_method"]:
