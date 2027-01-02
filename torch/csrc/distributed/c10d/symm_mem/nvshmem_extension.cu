@@ -28,7 +28,11 @@
 // Some NVSHMEM device APIs do not compile on older SM archs
 #ifndef _NVSHMEM_DEVICELIB_SUPPORTED
 // Only include host APIs. See nvshmem.h for details.
-#  define NVSHMEM_HOSTLIB_ONLY
+#  if NVSHMEM_VENDOR_VERSION >= 30901
+#    define NVSHMEM_DEVICE_DECLARATIONS_ONLY
+#  else
+#    define NVSHMEM_HOSTLIB_ONLY
+#  endif
 #endif  // Must be done before nvshmem.h is included
 
 #include <nvshmem.h>

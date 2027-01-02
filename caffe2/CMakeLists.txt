@@ -1059,6 +1059,11 @@ elseif(USE_CUDA)
       NAMES nvshmem.h
       HINTS $ENV{NVSHMEM_HOME}/include ${NVSHMEM_PY_DIR}/include
       DOC "The location of NVSHMEM headers.")
+    if(NVSHMEM_INCLUDE_DIR)
+      # Toolkit header symlinks may omit or retain stale NVSHMEM subdirectories.
+      get_filename_component(NVSHMEM_HEADER "${NVSHMEM_INCLUDE_DIR}/nvshmem.h" REALPATH)
+      get_filename_component(NVSHMEM_INCLUDE_DIR "${NVSHMEM_HEADER}" DIRECTORY)
+    endif()
     message(STATUS "NVSHMEM_HOST_LIB:  '${NVSHMEM_HOST_LIB}'")
     message(STATUS "NVSHMEM_DEVICE_LIB:  '${NVSHMEM_DEVICE_LIB}'")
     message(STATUS "NVSHMEM_INCLUDE_DIR:  '${NVSHMEM_INCLUDE_DIR}'")

@@ -17,15 +17,9 @@
 #include <mutex>
 #include <utility>
 
-// Starting from NVSHMEM 3.3.9, nvshmem_host.h exists so that we can cleanly
-// include only the nvshmem host library headers:
-// #include <nvshmem_host.h>
-// It translates into the following two lines:
 #if !defined(USE_ROCM)
-#include <host/nvshmem_api.h>
-#include <host/nvshmemx_api.h>
+#include <torch/csrc/distributed/c10d/symm_mem/nvshmem_compat.hpp>
 #endif
-// For maximum compatibility, we use the "host/" style for now.
 
 namespace c10d {
 namespace symmetric_memory {
