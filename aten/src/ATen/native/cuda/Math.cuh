@@ -227,12 +227,42 @@ const auto lcm_string = jiterator_stringify(
 /*
  * For licensing information, please refer to the cpu implementation located in "ATen/native/Math.h".
  */
-// [C++ Standard Reference: Gamma Function] https://en.cppreference.com/w/cpp/numeric/math/tgamma
-const auto digamma_string = jiterator_stringify(
+// Reflection term -pi / tan(pi * x) of digamma for negative non-integer x.
+#ifdef USE_ROCM
+// Runs in the working type, since FP64 is slow on some AMD GPUs. tan(pi * x) has
+// period 1 in x, so use the signed distance r to the nearest integer, which is exact
+// and lies in [-0.5, 0.5]. A fractional part in (-1, 0) would put pi * r next to -pi
+// just above a negative integer, where rounding pi * r in the working precision
+// dominates tan(pi * r).
+const auto digamma_reflection_string = jiterator_stringify(
   template <typename T>
-  T digamma(T x) {
+  T digamma_reflection(T x) {
+    static constexpr T PI = 3.14159265358979323846;
+    const T r = x - rint(x);
+    return - PI / tan(PI * r);
+  }
+);
+#else
+const auto digamma_reflection_string = jiterator_stringify(
+  template <typename T>
+  T digamma_reflection(T x) {
     static constexpr double PI_f64 = 3.14159265358979323846;
 
+    // Extracts the fractional part of x as r, since tan(pi * r) is more numerically
+    // accurate than tan(pi * x). While these operations are mathematically equivalent
+    // since both x and r are in radians and tan() has a periodicity of pi, in practice
+    // the computation of pi * x is a source of error (when |x| > 1).
+    double q, r;
+    r = modf(static_cast<double>(x), &q);
+    return - PI_f64 / tan(PI_f64 * r);
+  }
+);
+#endif // USE_ROCM
+
+// [C++ Standard Reference: Gamma Function] https://en.cppreference.com/w/cpp/numeric/math/tgamma
+const auto digamma_string = digamma_reflection_string + jiterator_stringify(
+  template <typename T>
+  T digamma(T x) {
     // Short-circuits if x is +/- 0 and returns -/+ ∞ per the C++ standard
     if (x == 0) {
       return copysign(POS_INFINITY, -x);
@@ -247,13 +277,7 @@ const auto digamma_string = jiterator_stringify(
         return NAN;
       }
 
-      // Extracts the fractional part of x as r, since tan(pi * r) is more numerically
-      // accurate than tan(pi * x). While these operations are mathematically equivalent
-      // since both x and r are in radians and tan() has a periodicity of pi, in practice
-      // the computation of pi * x is a source of error (when |x| > 1).
-      double q, r;
-      r = modf(static_cast<double>(x), &q);
-      result = - PI_f64 / tan(PI_f64 * r);
+      result = digamma_reflection(x);
       x = 1 - x;
     }
 
@@ -3072,7 +3096,11 @@ template <typename scalar_t>
 static inline C10_HOST_DEVICE scalar_t calc_digamma(scalar_t in) {
   // [C++ Standard Reference: Gamma Function] https://en.cppreference.com/w/cpp/numeric/math/tgamma
   using accscalar_t = at::acc_type<scalar_t, /*is_cuda=*/true>;
+#ifdef USE_ROCM
+  static constexpr accscalar_t PI = 3.14159265358979323846;
+#else
   static constexpr double PI_f64 = 3.14159265358979323846;
+#endif
   constexpr accscalar_t PSI_10 = 2.25175258906672110764;
   static constexpr accscalar_t A[] = {
       8.33333333333333333333E-2,
@@ -3099,6 +3127,11 @@ static inline C10_HOST_DEVICE scalar_t calc_digamma(scalar_t in) {
       // If the argument is a negative integer, NaN is returned
       return static_cast<scalar_t>(NAN);
     }
+#ifdef USE_ROCM
+    // See digamma_reflection_string for why ROCm uses the working type and rint.
+    const accscalar_t r = x - ::rint(x);
+    result = - PI / ::tan(PI * r);
+#else
     // Extracts the fractional part of x as r, since tan(pi * r) is more numerically
     // accurate than tan(pi * x). While these operations are mathematically equivalent
     // since both x and r are in radians and tan() has a periodicity of pi, in practice
@@ -3106,6 +3139,7 @@ static inline C10_HOST_DEVICE scalar_t calc_digamma(scalar_t in) {
     double q, r;
     r = ::modf(static_cast<double>(x), &q);
     result = static_cast<accscalar_t>(- PI_f64 / ::tan(PI_f64 * r));
+#endif
     x = 1 - x;
   }
 

@@ -22,9 +22,9 @@ from torch.testing._internal.common_device_type import (
     expectedFailureMPSComplex,
     instantiate_device_type_tests,
     largeTensorTest,
-    onlyAccelerator,
     ops,
     precisionOverride,
+    skipCPUIf,
 )
 from torch.testing._internal.common_dtype import (
     all_types_and_complex_and,
@@ -692,6 +692,21 @@ class TestUnaryUfuncs(TestCase):
             device=device,
         )
         self.compare_with_numpy(torch.digamma, scipy.special.digamma, tensor)
+
+    @dtypes(torch.float, torch.half, torch.bfloat16)
+    def test_digamma_near_negative_integers(self, device, dtype):
+        # The reflection term -pi / tan(pi * r) is ill-conditioned next to a pole, so
+        # check values a few ULPs away from negative integers on both sides.
+        int_dtype = torch.int32 if dtype == torch.float else torch.int16
+        poles = -torch.tensor([1, 2, 5, 10, 100, 1000], dtype=torch.int32)
+        bits = poles.to(dtype).view(int_dtype).unsqueeze(1)
+        steps = torch.tensor([1, 2, 3, 10, 100], dtype=int_dtype)
+        x = (bits + torch.cat([-steps, steps])).view(dtype)
+        # In 16-bit dtypes some of these neighbors are themselves integers (poles)
+        x = x[x != x.trunc()]
+        expected = torch.digamma(x.double()).to(dtype)
+        rtol = 2e-6 if dtype == torch.float else torch.finfo(dtype).eps
+        self.assertEqual(torch.digamma(x.to(device)), expected, rtol=rtol, atol=0)
 
     @dtypes(*floating_types_and(torch.half))
     def test_frexp(self, device, dtype):
@@ -1635,7 +1650,6 @@ class TestUnaryUfuncs(TestCase):
             self.assertGreater(math.copysign(1.0, v), 0.0)
 
     # TODO: update to compare against NumPy by rationalizing with OpInfo
-    @onlyAccelerator
     @dtypes(torch.float, torch.double)
     def test_abs_zero(self, device, dtype):
         # Both abs(0.0) and abs(-0.0) should result in 0.0
@@ -1643,7 +1657,6 @@ class TestUnaryUfuncs(TestCase):
         for num in abs_zeros:
             self.assertGreater(math.copysign(1.0, num), 0.0)
 
-    @onlyAccelerator
     @dtypes(torch.bool, torch.int8)
     def test_narrow_dtypes(self, device, dtype):
         x_int = torch.randint(2, (8 * 1024,), device=device, dtype=torch.int)
@@ -1711,7 +1724,7 @@ class TestUnaryUfuncs(TestCase):
         self.assertEqual(1, len(z))
         self.assertEqual(torch.empty(0, dtype=torch.long), z[0])
 
-    @onlyAccelerator
+    @skipCPUIf(True, "large 8GB tensor test is slow on CPU")
     @dtypes(torch.int8)
     @largeTensorTest("8GB")
     def test_nonzero_large(self, device, dtype):
