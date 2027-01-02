@@ -238,6 +238,15 @@ struct TORCH_API FunctionalTensorWrapper : public c10::TensorImpl {
 
   ~FunctionalTensorWrapper() override = default;
 
+  // See Note [release_resources in tensor wrappers] in
+  // ATen/functorch/TensorWrapper.h. view_metas_ is cleared too, because
+  // ViewMeta subclasses can own tensor arguments.
+  void release_resources() override {
+    TensorImpl::release_resources();
+    value_ = Tensor();
+    view_metas_.clear();
+  }
+
   // FunctionalTensorWrapper overrides all custom size/stride function,
   // so that if the inner tensor has a custom implementation
   // we make sure to call that implementation.
