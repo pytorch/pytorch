@@ -183,8 +183,22 @@ if(NOT __AOTRITON_INCLUDED)
     # TheRock vendors liblzma; its prefix lets pkg_search_module find liblzma.pc.
     # The RPATH lets non-wheel builds load it; repair_wheel.py rewrites it for wheels.
     if(EXISTS "${ROCM_PATH}/lib/rocm_sysdeps/lib/pkgconfig")
+      set(__AOTRITON_CMAKE_PREFIX_PATH "${ROCM_PATH}/lib/rocm_sysdeps")
+      if(ROCM_SDK_EXECUTABLE AND ROCM_SDK_PATH STREQUAL ROCM_PATH)
+        execute_process(
+          COMMAND "${ROCM_SDK_EXECUTABLE}" path --cmake --sysdeps
+          RESULT_VARIABLE __AOTRITON_SDK_RESULT
+          OUTPUT_VARIABLE __AOTRITON_SDK_PREFIX_PATH
+          OUTPUT_STRIP_TRAILING_WHITESPACE
+          ERROR_QUIET
+        )
+        if(__AOTRITON_SDK_RESULT STREQUAL "0" AND NOT __AOTRITON_SDK_PREFIX_PATH STREQUAL "")
+          # Keep both prefixes together through ExternalProject's argument list.
+          string(REPLACE ";" "|" __AOTRITON_CMAKE_PREFIX_PATH "${__AOTRITON_SDK_PREFIX_PATH}")
+        endif()
+      endif()
       list(APPEND __AOTRITON_ROCM_ARGS
-        "-DCMAKE_PREFIX_PATH=${ROCM_PATH}/lib/rocm_sysdeps"
+        "-DCMAKE_PREFIX_PATH=${__AOTRITON_CMAKE_PREFIX_PATH}"
         "-DCMAKE_INSTALL_RPATH=${ROCM_PATH}/lib/rocm_sysdeps/lib")
     endif()
 
@@ -194,6 +208,7 @@ if(NOT __AOTRITON_INCLUDED)
       GIT_TAG ${__AOTRITON_CI_COMMIT}
       ${__AOTRITON_PATCH_COMMAND}
       PREFIX ${__AOTRITON_EXTERN_PREFIX}
+      LIST_SEPARATOR "|"
       CMAKE_CACHE_ARGS
       -DAOTRITON_TARGET_ARCH:STRING=${PYTORCH_ROCM_ARCH}
       -DCMAKE_INSTALL_PREFIX:FILEPATH=${__AOTRITON_INSTALL_DIR}
