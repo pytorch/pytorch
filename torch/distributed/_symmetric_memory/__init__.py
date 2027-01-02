@@ -818,11 +818,17 @@ def _fused_all_gather_matmul_impl(
         )
 
         def row_wise_sharded_consumer(shard: list[torch.Tensor], rank: int) -> None:
+            # The row-wise scaled_mm kernels (CUTLASS/cuBLASLt/hipBLASLt) require
+            # 16-byte aligned scale pointers. The gathered per-rank slice can
+            # start at an offset that is not a multiple of four rows.
+            scale_a = shard[1]
+            if scale_a.data_ptr() % 16 != 0:
+                scale_a = scale_a.clone()
             for idx, (B, kwargs) in enumerate(zip(Bs, kwargs_list)):
                 mm_out_op(
                     shard[0],
                     B,
-                    scale_a=shard[1],
+                    scale_a=scale_a,
                     **kwargs,
                     out=output_shards[idx][rank],
                 )
@@ -840,6 +846,12 @@ def _fused_all_gather_matmul_impl(
         A_scale_shards = (
             A_scale.movedim(gather_dim, 0).flatten(0, -2).chunk(group.size())
         )
+        # The row-wise scaled_mm kernels (CUTLASS/cuBLASLt/hipBLASLt) require
+        # scales to be aligned to 16 bytes. When we slice them we might break
+        # this and need to reallocate them.
+        A_scale_shards = [
+            t if t.data_ptr() % 16 == 0 else t.clone() for t in A_scale_shards
+        ]
 
         def row_wise_replicated_consumer(shard: torch.Tensor, rank: int) -> None:
             for idx, (B, kwargs) in enumerate(zip(Bs, kwargs_list)):
