@@ -149,6 +149,25 @@ if sys.version_info < (3, 13):
     _MUTABLE_GETATTRIBUTES += (SimpleNamespace.__getattribute__,)
 
 
+def _translator_chain_live_values(tx: "InstructionTranslatorBase") -> list[Any]:
+    # gather stack/symbolic_locals for all tx's up the chain
+    init_live_vars = []
+    cur_tx: InstructionTranslatorBase | None = tx
+    while cur_tx is not None:
+        init_live_vars.extend([cur_tx.stack, cur_tx.symbolic_locals])
+        if cur_tx.parent is not None:
+            # for non-root tx'es, also keep the cells/freevars alive so they get codegen'd properly
+            # TODO see if we could prune dead cells - cell pruning information needs to be forwarded
+            # to the resume function creation as well.
+            if cur_tx.post_prune_cell_and_freevars is None:
+                raise AssertionError(
+                    "post_prune_cell_and_freevars is None for non-root tx"
+                )
+            init_live_vars.append(cur_tx.post_prune_cell_and_freevars)
+        cur_tx = cur_tx.parent
+    return init_live_vars
+
+
 class SideEffects:
     """
     Maintain records of mutations and provide methods to apply them during code generation.
@@ -1077,6 +1096,77 @@ class SideEffects:
         return self.id_to_variable[id(name)]
 
     def prune_dead_object_new(self, tx: "InstructionTranslatorBase") -> None:
+        pre_existing_vars = [
+            var
+            for var in self.id_to_variable.values()
+            if not isinstance(var.mutation_type, AttributeMutationNew)
+        ]
+
+        # The only live side effects come from returns (tx.stack), any intermediates
+        # during a graph break (tx.symbolic_locals), and mutation on pre-existing variables.
+        # Recursively visit Variables and see if any of them have been mutated.
+        init_live_vars = _translator_chain_live_values(tx)
+        gen_reachable_new = self._new_objects_reachable_from_generators(tx)
+        live_new_objects = self._live_new_objects(
+            # TODO track from all possible sources.
+            init_live_vars
+            + [
+                pre_existing_vars,
+                tx.output.backward_state,
+                self.tensor_hooks,
+            ],
+        )
+
+        def is_live(var: VariableTracker) -> bool:
+            if isinstance(var.mutation_type, AttributeMutationNew):
+                return var in live_new_objects
+            return True
+
+        # NB: cell variable handling is tricky.
+        # cell variables must stay alive if any NestedUserFunctionVariable
+        # are live. "visit"-ing the NestedUserFunctionVariable visits
+        # the .closures field, from which we will see if we need to keep
+        # any mutations to cell variables alive.
+
+        self.id_to_variable = {
+            k: v for k, v in self.id_to_variable.items() if is_live(v)
+        }
+        self.store_attr_mutations = {
+            k: v
+            for k, v in self.store_attr_mutations.items()
+            if is_live(k) or k in gen_reachable_new
+        }
+        self.attr_mutation_kinds = {
+            k: v
+            for k, v in self.attr_mutation_kinds.items()
+            if is_live(k) or k in gen_reachable_new
+        }
+
+    def _new_objects_reachable_from_generators(
+        self, tx: "InstructionTranslatorBase"
+    ) -> set[VariableTracker]:
+        # Generators tracked for close-on-exit have their close() called in
+        # compile_subgraph after pruning.
+        gen_reachable_new: set[VariableTracker] = set()
+
+        def visit_gen(var: VariableTracker) -> None:
+            if isinstance(var.mutation_type, AttributeMutationNew):
+                gen_reachable_new.add(var)
+
+        # Pass side_effects so the walk follows store_attr_mutations, and share
+        # one cache across all generators to dedup shared subiterators.
+        gen_visit_cache: dict[int, Any] = {}
+        for gen in tx.output.local_generators:
+            gen_tracer = gen.inline_tracer
+            VariableTracker.visit(
+                visit_gen,
+                [gen_tracer.stack, gen_tracer.symbolic_locals],
+                gen_visit_cache,
+                self,
+            )
+        return gen_reachable_new
+
+    def _live_new_objects(self, live_values: list[Any]) -> set[VariableTracker]:
         # Avoid VT cycles from e.g., recursive function.
         visited: set[VariableTracker] = set()
         live_new_objects: set[VariableTracker] = set()
@@ -1099,90 +1189,12 @@ class SideEffects:
                     if not variables.ConstantVariable.is_literal(name):
                         visit(self.id_to_variable[id(name)])  # noqa: F821
 
-        def is_live(var: VariableTracker) -> bool:
-            if isinstance(var.mutation_type, AttributeMutationNew):
-                return var in live_new_objects
-            return True
-
-        pre_existing_vars = [
-            var
-            for var in self.id_to_variable.values()
-            if not isinstance(var.mutation_type, AttributeMutationNew)
-        ]
-
-        # The only live side effects come from returns (tx.stack), any intermediates
-        # during a graph break (tx.symbolic_locals), and mutation on pre-existing variables.
-        # Recursively visit Variables and see if any of them have been mutated.
-        init_live_vars = []
-        # gather stack/symbolic_locals for all tx's up the chain
-        cur_tx: InstructionTranslatorBase | None = tx
-        while cur_tx is not None:
-            init_live_vars.extend([cur_tx.stack, cur_tx.symbolic_locals])
-            if cur_tx.parent is not None:
-                # for non-root tx'es, also keep the cells/freevars alive so they get codegen'd properly
-                # TODO see if we could prune dead cells - cell pruning information needs to be forwarded
-                # to the resume function creation as well.
-                if cur_tx.post_prune_cell_and_freevars is None:
-                    raise AssertionError(
-                        "post_prune_cell_and_freevars is None for non-root tx"
-                    )
-                init_live_vars.append(cur_tx.post_prune_cell_and_freevars)
-            cur_tx = cur_tx.parent
-
-        # Generators tracked for close-on-exit have their close() called in
-        # compile_subgraph after pruning.
-        gen_reachable_new: set[VariableTracker] = set()
-
-        def visit_gen(var: VariableTracker) -> None:
-            if isinstance(var.mutation_type, AttributeMutationNew):
-                gen_reachable_new.add(var)
-
-        # Pass side_effects so the walk follows store_attr_mutations, and share
-        # one cache across all generators to dedup shared subiterators.
-        gen_visit_cache: dict[int, Any] = {}
-        for gen in tx.output.local_generators:
-            gen_tracer = gen.inline_tracer
-            VariableTracker.visit(
-                visit_gen,
-                [gen_tracer.stack, gen_tracer.symbolic_locals],
-                gen_visit_cache,
-                self,
-            )
-
-        VariableTracker.visit(
-            visit,
-            # TODO track from all possible sources.
-            init_live_vars
-            + [
-                pre_existing_vars,
-                tx.output.backward_state,
-                self.tensor_hooks,
-            ],
-        )
+        VariableTracker.visit(visit, live_values)
         # Manually release the self-referential function, which indirectly
         # captures certain `VariableTracker` and affects parts of PT test/logic
         # that are sensitive to when certain objects get released.
         del visit
-
-        # NB: cell variable handling is tricky.
-        # cell variables must stay alive if any NestedUserFunctionVariable
-        # are live. "visit"-ing the NestedUserFunctionVariable visits
-        # the .closures field, from which we will see if we need to keep
-        # any mutations to cell variables alive.
-
-        self.id_to_variable = {
-            k: v for k, v in self.id_to_variable.items() if is_live(v)
-        }
-        self.store_attr_mutations = {
-            k: v
-            for k, v in self.store_attr_mutations.items()
-            if is_live(k) or k in gen_reachable_new
-        }
-        self.attr_mutation_kinds = {
-            k: v
-            for k, v in self.attr_mutation_kinds.items()
-            if is_live(k) or k in gen_reachable_new
-        }
+        return live_new_objects
 
     def mutation(self, var: VariableTracker) -> None:
         if var in self.ignore_mutation_on_these_variables:
