@@ -13,7 +13,8 @@
 #include <ATen/ops/_weight_norm_interface_backward_native.h>
 #include <ATen/ops/_weight_norm_interface_native.h>
 #include <ATen/ops/_weight_norm_native.h>
-#include <ATen/ops/empty_strided.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/ops/norm_except_dim.h>
 #include <ATen/ops/norm_except_dim_native.h>
 #endif
@@ -51,13 +52,15 @@ std::tuple<Tensor,Tensor> weight_norm_cpu(
     const Tensor& v,
     const Tensor& g,
     int64_t dim) {
-  auto w = at::empty_like(v, at::MemoryFormat::Contiguous);
+  auto v_contig = v.contiguous();
+  auto g_contig = g.contiguous();
+  auto w = at::empty_like(v_contig, at::MemoryFormat::Contiguous);
 
   // align with cuda behavior, keep norm in 'Float' when g is 'BFloat16'/'Half'
-  const auto dtype = (g.scalar_type() == at::ScalarType::BFloat16 || g.scalar_type() == at::ScalarType::Half) ?
-      at::ScalarType::Float : g.scalar_type();
-  auto norm = at::empty_strided(g.sizes(), g.strides(), g.options().dtype(dtype));
-  weight_norm_stub(kCPU, w, norm, v, g, dim);
+  const auto dtype = (g_contig.scalar_type() == at::ScalarType::BFloat16 || g_contig.scalar_type() == at::ScalarType::Half) ?
+      at::ScalarType::Float : g_contig.scalar_type();
+  auto norm = at::empty(g_contig.sizes(), g_contig.options().dtype(dtype));
+  weight_norm_stub(kCPU, w, norm, v_contig, g_contig, dim);
 
   return std::tuple<Tensor, Tensor>{std::move(w), std::move(norm)};
 }
