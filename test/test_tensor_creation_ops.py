@@ -2764,6 +2764,15 @@ class TestTensorCreation(TestCase):
         for _ in range(50):
             self._test_signal_windows_functions('kaiser', dtype, device, beta=random.random() * 30)
 
+    def test_signal_windows_general_cosine_coefficients(self, device):
+        with self.assertRaisesRegex(TypeError, "Coefficients must be a list/tuple"):
+            torch.signal.windows.general_cosine(0, a=123)
+        with self.assertRaisesRegex(ValueError, "Coefficients cannot be empty"):
+            torch.signal.windows.general_cosine(1, a=[])
+        expected = torch.signal.windows.general_cosine(4, a=[0.5, 0.5], device=device)
+        actual = torch.signal.windows.general_cosine(4, a=np.array([0.5, 0.5]), device=device)
+        self.assertEqual(actual, expected)
+
     def test_tensor_factories_empty(self, device):
         # ensure we can create empty tensors from each factory function
         shapes = [(5, 0, 1), (0,), (0, 0, 1, 0, 2, 0, 0)]
