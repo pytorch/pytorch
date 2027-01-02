@@ -131,13 +131,14 @@ inline void initGlobalDevicePoolState() {
   for (const auto i : c10::irange(gDevicePool.devices.size())) {
     const auto& device = gDevicePool.devices[i];
     TORCH_CHECK(
-        device->ext_oneapi_index_within_platform() == i,
+        C10_XPU_CHECK(device->ext_oneapi_index_within_platform()) == i,
         "Device index within platform does not match the expected index.");
-    auto architecture = device->get_info<syclex::info::device::architecture>();
+    auto architecture =
+        C10_XPU_CHECK(device->get_info<syclex::info::device::architecture>());
     if (architecture < syclex::architecture::intel_gpu_acm_g10) {
       TORCH_WARN(
           "The detected GPU (",
-          device->get_info<sycl::info::device::name>(),
+          C10_XPU_CHECK(device->get_info<sycl::info::device::name>()),
           ") is not officially supported by PyTorch XPU. Running workloads on this device may result in unexpected behavior.\n",
           "For stable and fully supported execution, please use GPUs based on Intel Arc (Alchemist) series or newer.\n",
           "Refer to the hardware prerequisites for more information: ",
@@ -148,8 +149,8 @@ inline void initGlobalDevicePoolState() {
   // The default context is utilized for each Intel GPU device, allowing the
   // retrieval of the context from any GPU device.
   const auto& platform = gDevicePool.devices[0]->get_platform();
-  gDevicePool.context =
-      std::make_unique<sycl::context>(platform.khr_get_default_context());
+  gDevicePool.context = std::make_unique<sycl::context>(
+      C10_XPU_CHECK(platform.khr_get_default_context()));
 }
 
 inline void initDevicePoolCallOnce() {
@@ -167,11 +168,12 @@ void initDeviceProperties(DeviceProp* device_prop, DeviceIndex device) {
 
   // Initialize the device properties associated with the specific device.
 #define ASSIGN_DEVICE_PROP(property) \
-  device_prop->property = raw_device.get_info<device::property>();
+  device_prop->property =            \
+      C10_XPU_CHECK(raw_device.get_info<device::property>());
 
 #define ASSIGN_EXT_DEVICE_PROP(property, aspect_tag, default_value)            \
   device_prop->property = raw_device.has(sycl::aspect::ext_intel_##aspect_tag) \
-      ? raw_device.get_info<intel::info::device::property>()                   \
+      ? C10_XPU_CHECK(raw_device.get_info<intel::info::device::property>())    \
       : default_value;
 
 #define ASSIGN_DEVICE_ASPECT(member) \
@@ -185,13 +187,13 @@ void initDeviceProperties(DeviceProp* device_prop, DeviceIndex device) {
       raw_device.ext_oneapi_supports_cl_extension("cl_intel_" #member);
 
 #define ASSIGN_EXP_DEVICE_PROP(property) \
-  device_prop->property =                \
-      raw_device.get_info<oneapi::experimental::info::device::property>();
+  device_prop->property = C10_XPU_CHECK( \
+      raw_device.get_info<oneapi::experimental::info::device::property>());
 
   AT_FORALL_XPU_DEVICE_PROPERTIES(ASSIGN_DEVICE_PROP);
 
   device_prop->platform_name =
-      raw_device.get_info<device::platform>().get_info<platform::name>();
+      C10_XPU_CHECK(raw_device.get_platform().get_info<platform::name>());
 
   AT_FORALL_XPU_EXT_DEVICE_PROPERTIES(ASSIGN_EXT_DEVICE_PROP);
 
@@ -232,12 +234,13 @@ void get_device_properties(DeviceProp* device_prop, DeviceIndex device) {
 DeviceIndex get_device_idx_from_pointer(void* ptr) {
   initDevicePoolCallOnce();
   TORCH_CHECK(ptr, "ptr is an invalid pointer.");
-  auto type = sycl::get_pointer_type(ptr, get_device_context());
+  auto type = C10_XPU_CHECK(sycl::get_pointer_type(ptr, get_device_context()));
   TORCH_CHECK(type != sycl::usm::alloc::unknown, "ptr is not a USM pointer.");
 
-  sycl::device raw_device = sycl::get_pointer_device(ptr, get_device_context());
+  sycl::device raw_device =
+      C10_XPU_CHECK(sycl::get_pointer_device(ptr, get_device_context()));
   return static_cast<DeviceIndex>(
-      raw_device.ext_oneapi_index_within_platform());
+      C10_XPU_CHECK(raw_device.ext_oneapi_index_within_platform()));
 }
 
 DeviceIndex device_count() {
@@ -285,7 +288,7 @@ void device_synchronize(c10::DeviceIndex device) {
     device = c10::xpu::current_device();
   }
   check_device_index(device);
-  get_raw_device(device).ext_oneapi_wait_and_throw();
+  C10_XPU_CHECK(get_raw_device(device).ext_oneapi_wait_and_throw());
   const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
   if (C10_UNLIKELY(interp)) {
     (*interp)->trace_gpu_device_synchronization(c10::kXPU);
@@ -318,8 +321,8 @@ void register_host_memory(void* ptr, size_t size) {
       (size % page_size) == 0,
       "size must be a multiple of the system page size.");
 
-  sycl::ext::oneapi::experimental::register_host_memory(
-      ptr, size, get_device_context());
+  C10_XPU_CHECK(sycl::ext::oneapi::experimental::register_host_memory(
+      ptr, size, get_device_context()));
 #else
   TORCH_CHECK_NOT_IMPLEMENTED(
       false,
@@ -337,8 +340,8 @@ void unregister_host_memory(void* ptr) {
       "Requires the ext_oneapi_register_host_memory extension, "
       "which is not supported on this device. ",
       "Please upgrade to a newer driver.");
-  sycl::ext::oneapi::experimental::unregister_host_memory(
-      ptr, get_device_context());
+  C10_XPU_CHECK(sycl::ext::oneapi::experimental::unregister_host_memory(
+      ptr, get_device_context()));
 #else
   TORCH_CHECK_NOT_IMPLEMENTED(
       false,

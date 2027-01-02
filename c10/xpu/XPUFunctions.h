@@ -3,6 +3,7 @@
 #include <c10/core/Device.h>
 #include <c10/core/impl/GPUTrace.h>
 #include <c10/xpu/XPUDeviceProp.h>
+#include <c10/xpu/XPUException.h>
 #include <c10/xpu/XPUMacros.h>
 
 // The naming convention used here matches the naming convention of torch.xpu
@@ -56,8 +57,8 @@ inline void memcpy_and_sync(
         c10::kXPU, reinterpret_cast<uintptr_t>(&queue));
   }
 
-  queue.memcpy(dst, src, nbytes);
-  queue.wait_and_throw();
+  C10_XPU_CHECK(queue.memcpy(dst, src, nbytes));
+  C10_XPU_CHECK(queue.wait_and_throw());
 }
 
 // Registers the host memory range [ptr, ptr + size) as a USM host
