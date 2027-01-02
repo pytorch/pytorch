@@ -333,6 +333,25 @@ class IndexPropagation(DefaultHandler):
 
         return self.propagate_sympy(name, args, kwargs)
 
+    def to_dtype(self, x: Any, dtype: torch.dtype, *args: Any, **kwargs: Any) -> Any:
+        # A narrowing integer cast wraps the values the target dtype cannot
+        # hold, so only an index whose values all fit stays an expression.
+        if (
+            isinstance(x, IndexPropVar)
+            and x.is_symbolic
+            and is_integer_dtype(dtype)
+            and is_integer_dtype(x.value.dtype)
+        ):
+            src, dst = torch.iinfo(x.value.dtype), torch.iinfo(dtype)
+            narrowing = dst.min > src.min or dst.max < src.max
+            expr = x.value.expr
+            if narrowing and not (
+                self.statically_true(dst.min <= expr)
+                and self.statically_true(expr <= dst.max)
+            ):
+                return self.fallback("to_dtype", (x, dtype, *args), kwargs)
+        return self._default("to_dtype", (x, dtype, *args), kwargs)
+
     def statically_true(self, e):
         """
         Given some iter_ranges, return a function that given an expression, returns whether

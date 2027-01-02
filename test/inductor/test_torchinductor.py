@@ -2525,6 +2525,19 @@ class CommonTemplate:
         expect = reflection_pad_left(x, 3)
         self.assertEqual(expect, actual)
 
+    def test_index_propagation_narrowing_cast(self):
+        # A cast to a narrower integer dtype wraps: 128..299 as int8 is
+        # -128..43, which reads from the end of the table.
+        def fn(x):
+            table = torch.arange(300, device=x.device).to(x.dtype).cos()
+            i = torch.arange(x.size(0), device=x.device)
+            return (
+                x + table[i.to(torch.int8).to(torch.int64)],
+                x + table[(i - 8).to(torch.uint8).to(torch.int64)],
+            )
+
+        self.common(fn, (torch.randn(300),))
+
     def test_index_propagation_device_assert_masked(self):
         def fn(a):
             idx = torch.arange(a.size(0), device=a.device)
