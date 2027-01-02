@@ -3528,6 +3528,19 @@ class CppVecKernel(CppKernel):
                         raise AssertionError('expected reduction_type == "sum"')
                     result_vec = f"{acc_vec} + {masked_acc_vec}"
                 next_value = f"{vec_reduce_all_func}([]({vec}& x, {vec}& y) {reduce_all_body}, {result_vec})"
+                if (
+                    self._get_num_vectors(vec_dtype) == 1
+                    and self.tiling_factor * vec_dtype.itemsize * 8
+                    < self.vec_isa.bit_width()
+                ):
+                    # 8- and 16-bit types load only `tiling_factor` lanes (see
+                    # _get_vec_load_line); the other lanes hold zeros, which are
+                    # wrong for min, prod and signed max. Reduce the loaded lanes only.
+                    next_value = (
+                        f"at::vec::vec_reduce_all<{DTYPE_TO_CPP[vec_dtype]}>("
+                        f"[]({vec}& x, {vec}& y) {reduce_all_body}, {result_vec}, "
+                        f"{self.tiling_factor})"
+                    )
 
             self.reduction_suffix.writeline(
                 f"{acc} = {reduction_combine(reduction_type, acc, next_value, src_dtype=src_dtype)};"
