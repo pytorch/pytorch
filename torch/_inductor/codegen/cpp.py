@@ -4061,15 +4061,12 @@ class CppTile2DKernel(CppVecKernel):
             )
             # vector store inside the kernel inner loop
             storebuf = f"{tile_var} + {cexpr_index(inner * self.num_elems)}"
-            if self.tail_size or V.graph.get_dtype(name) in DTYPE_LOWP_FP + [
-                torch.uint8,
-                torch.int8,
-                torch.float8_e4m3fn,
-                torch.float8_e5m2,
-            ]:
-                line = f"{value}.store({storebuf}, {cexpr_index(self.num_elems)});"
-            else:
+            # Same rule as CppVecKernel._get_store_line: the vector may have more
+            # lanes than tiling_factor, and a full store would overrun the tile.
+            if V.graph.get_dtype(name) == torch.float and self.tail_size is None:
                 line = f"{value}.store({storebuf});"
+            else:
+                line = f"{value}.store({storebuf}, {cexpr_index(self.num_elems)});"
             self.stores.writeline(DeferredLine(name, line))
         else:
             # the parallel atomic_add path re-applies transform_indexing via ops.index_expr
