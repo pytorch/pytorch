@@ -504,7 +504,10 @@ def _single_tensor_adam(
             if amsgrad:
                 # Maintains the maximum of all 2nd moment running avg. till now
                 if differentiable:
+                    # maximum saves both inputs for backward, and both states are
+                    # updated in place: one below, the other in the next step.
                     max_exp_avg_sq = max_exp_avg_sqs[i].clone()
+                    exp_avg_sq = exp_avg_sq.clone()
                 else:
                     max_exp_avg_sq = max_exp_avg_sqs[i]
 

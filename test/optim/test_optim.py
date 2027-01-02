@@ -24,6 +24,7 @@ from torch.testing._internal.common_utils import (
     gradcheck,
     HardwareClassification,
     load_tests,
+    set_default_dtype,
     skipIfTorchDynamo,
     TestCase,
 )
@@ -281,20 +282,23 @@ class TestDifferentiableOptimizer(TestCase):
         # and so they shouldn't require gradients.
         state["step"] = torch.tensor(10.0, requires_grad=False, dtype=torch.float64)
         state["eta"] = torch.tensor(0.9, requires_grad=False, dtype=torch.float64)
-        state["mu"] = torch.tensor(1.0, requires_grad=False, dtype=torch.float64)
         state["ax"] = torch.rand(10, requires_grad=True, dtype=torch.float64)
 
-        gradcheck(
-            _diff_fn,
-            (
-                p,
-                grad,
-                state,
-                ASGD,
-                {"lr": 0.9, "differentiable": True},
-                *state.values(),
-            ),
-        )
+        # The averaging of ax starts when mu != 1.
+        for mu in (1.0, 0.5):
+            state["mu"] = torch.tensor(mu, requires_grad=False, dtype=torch.float64)
+            with self.subTest(mu=mu):
+                gradcheck(
+                    _diff_fn,
+                    (
+                        p,
+                        grad,
+                        state,
+                        ASGD,
+                        {"lr": 0.9, "differentiable": True},
+                        *state.values(),
+                    ),
+                )
 
     def test_rprop(self):
         state = {}
@@ -415,6 +419,86 @@ class TestDifferentiableOptimizer(TestCase):
                 *state.values(),
             ),
         )
+
+    def test_adagrad_differentiable_lr(self):
+        params = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        grad = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
+        lr = torch.tensor(0.001, requires_grad=True, dtype=torch.float64)
+
+        state = {}
+        state["step"] = torch.tensor(10.0, requires_grad=False, dtype=torch.float64)
+        state["sum"] = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        kwargs: dict[str, Any] = {
+            "lr": lr,
+            "lr_decay": 0.1,
+            "weight_decay": 0.1,
+            "differentiable": True,
+        }
+
+        gradcheck(
+            _multistep_backprop_diff_hyperparams_fn,
+            (
+                params,
+                grad,
+                state,
+                Adagrad,
+                kwargs,  # includes lr
+                *state.values(),
+                *kwargs.values(),
+            ),
+        )
+
+    # ASGD creates eta and mu in the default dtype, and gradcheck needs float64.
+    @set_default_dtype(torch.float64)
+    def test_asgd_differentiable_lr(self):
+        params = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        grad = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
+        lr = torch.tensor(0.001, requires_grad=True, dtype=torch.float64)
+        kwargs: dict[str, Any] = {
+            "lr": lr,
+            "lambd": 0.1,
+            "weight_decay": 0.1,
+            "differentiable": True,
+        }
+
+        gradcheck(
+            _multistep_backprop_diff_hyperparams_fn,
+            (
+                params,
+                grad,
+                {},  # lr initializes the state
+                ASGD,
+                kwargs,  # includes lr
+                *kwargs.values(),
+            ),
+        )
+
+    def test_rprop_differentiable_lr(self):
+        params = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        grad = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
+        lr = torch.tensor(0.001, requires_grad=True, dtype=torch.float64)
+        kwargs: dict[str, Any] = {"lr": lr, "differentiable": True}
+
+        gradcheck(
+            _multistep_backprop_diff_hyperparams_fn,
+            (
+                params,
+                grad,
+                {},  # lr initializes the state
+                Rprop,
+                kwargs,  # includes lr
+                *kwargs.values(),
+            ),
+        )
+
+        def complex_step(lr):
+            p = torch.view_as_complex(params.reshape(5, 2).clone())
+            p.grad = torch.view_as_complex(grad.reshape(5, 2))
+            Rprop([p], lr=lr, differentiable=True).step()
+            return p
+
+        gradcheck(complex_step, (lr,))
+        self.assertEqual(complex_step(lr), complex_step(lr.item()))
 
     def test_adam_differentiable_lr(self):
         params = torch.rand(10, requires_grad=True, dtype=torch.float64)
@@ -551,6 +635,35 @@ class TestDifferentiableOptimizer(TestCase):
                 *kwargs.values(),
             ),
         )
+
+    def test_adam_adamw_differentiable_amsgrad(self):
+        params = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        grad = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
+        lr = torch.tensor(0.001, requires_grad=True, dtype=torch.float64)
+
+        state = {}
+        state["step"] = torch.tensor(10.0, requires_grad=False, dtype=torch.float64)
+        state["exp_avg"] = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        state["exp_avg_sq"] = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        state["max_exp_avg_sq"] = torch.rand(
+            10, requires_grad=True, dtype=torch.float64
+        )
+        kwargs: dict[str, Any] = {"lr": lr, "amsgrad": True, "differentiable": True}
+
+        for optim_cls in (Adam, AdamW):
+            with self.subTest(optim_cls=optim_cls):
+                gradcheck(
+                    _multistep_backprop_diff_hyperparams_fn,
+                    (
+                        params,
+                        grad,
+                        state,
+                        optim_cls,
+                        kwargs,  # includes lr
+                        *state.values(),
+                        *kwargs.values(),
+                    ),
+                )
 
     def test_adamw_differentiable_lr(self):
         params = torch.rand(10, requires_grad=True, dtype=torch.float64)

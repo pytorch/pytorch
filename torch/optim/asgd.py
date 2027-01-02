@@ -105,15 +105,12 @@ class ASGD(Optimizer):
                     state["step"] = torch.zeros(
                         (), device=p.device, dtype=_get_scalar_dtype()
                     )
-                    state["eta"] = (
-                        torch.as_tensor(
-                            _to_scalar(group["lr"]),
-                            device=p.device,
-                            dtype=_get_scalar_dtype(),
-                        )
-                        .clone()
-                        .detach()
-                    )
+                    eta = torch.as_tensor(
+                        _to_scalar(group["lr"]),
+                        device=p.device,
+                        dtype=_get_scalar_dtype(),
+                    ).clone()
+                    state["eta"] = eta if group["differentiable"] else eta.detach()
                     state["mu"] = torch.ones(
                         (), device=p.device, dtype=_get_scalar_dtype()
                     )
@@ -251,10 +248,15 @@ def _single_tensor_asgd(
         # update step
         step_t += 1
 
+        if differentiable:
+            # eta and mu are saved for backward, and step_t too if lr requires grad.
+            # The states are updated in place.
+            eta, mu, step_t = eta.clone(), mu.clone(), step_t.clone()
+
         if weight_decay != 0:
             grad = grad.add(param, alpha=weight_decay)
 
-        if capturable:
+        if capturable or (differentiable and eta.requires_grad):
             param.mul_(1 - lambd * eta)
             param.addcmul_(grad, eta, value=-1)  # update parameter
         else:
@@ -269,14 +271,14 @@ def _single_tensor_asgd(
             ax.copy_(param)
 
         if capturable:
-            eta.copy_(lr / ((1 + lambd * lr * step_t) ** alpha))
-            mu.copy_(1 / torch.maximum(step_t - t0, torch.ones_like(step_t)))
+            etas[i].copy_(lr / ((1 + lambd * lr * step_t) ** alpha))
+            mus[i].copy_(1 / torch.maximum(step_t - t0, torch.ones_like(step_t)))
         else:
             step = _get_value(step_t)
             new_eta = torch.as_tensor(lr / ((1 + lambd * lr * step) ** alpha))
-            eta.copy_(new_eta)
+            etas[i].copy_(new_eta)
             new_mu = torch.as_tensor(1 / max(1, step - t0))
-            mu.copy_(new_mu)
+            mus[i].copy_(new_mu)
 
 
 def _multi_tensor_asgd(
