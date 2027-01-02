@@ -5,11 +5,17 @@ from torch._dynamo.testing import make_test_cls_with_patches
 
 
 try:
-    from . import test_export, test_export_assume_constant, test_export_constraints
+    from . import (
+        test_export,
+        test_export_assume_constant,
+        test_export_constraints,
+        test_export_metadata,
+    )
 except ImportError:
     import test_export
     import test_export_assume_constant
     import test_export_constraints
+    import test_export_metadata
 
 
 test_classes = {}
@@ -39,6 +45,7 @@ tests = [
     test_export.ExportTests,
     test_export_assume_constant.ExportAssumeConstantTests,
     test_export_constraints.ExportConstraintTests,
+    test_export_metadata.ExportMetadataTests,
 ]
 for test in tests:
     make_dynamic_cls(test)
