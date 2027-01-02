@@ -537,29 +537,7 @@ def create_aot_state(
     # This is the main entry point.
     # TODO: Chillee argues that dynamo itself should pass in fake tensors to
     # the list of arguments when compiling; at the moment we do not do this
-
-    decompositions: dict[Any, Any] = {
-        **cast(
-            "Mapping[OperatorBase, Callable[..., Any]]",
-            aot_autograd_decompositions,
-        ),
-        **cast(
-            "Mapping[OperatorBase, Callable[..., Any]]",
-            aot_config.decompositions or {},
-        ),
-    }
-
-    if config.functionalize_rng_ops:
-        # Update the decompositions with functionalized random decompositions
-        decompositions = {
-            **rng_decompositions,
-            **decompositions,
-        }
-
-    aot_config = dataclasses.replace(
-        aot_config,
-        decompositions=cast("dict[OperatorBase, Callable[..., Any]]", decompositions),
-    )
+    aot_config = _aot_config_with_decompositions(aot_config)
 
     # Check flat_args to see if they're already fake.  If so, use that fake
     # mode instead.
@@ -585,20 +563,85 @@ def create_aot_state(
         torch._dynamo.utils._disable_saved_tensors_hooks_during_tracing()
     )
 
+    fw_metadata, req_subclass_dispatch, needs_autograd = _collect_fw_metadata(
+        flat_fn, fake_flat_args, flat_args_descs, aot_config
+    )
+
+    if fw_metadata.num_intermediate_bases > 0:
+        if req_subclass_dispatch:
+            raise AssertionError(f"""\
+torch.compile is currently being used with tensor subclass inputs.
+We are attempting to a compile a graph with two graph outputs
+that alias one another, specifically output indices:
+
+    {[i for i, x in enumerate(fw_metadata.output_info) if x.output_type == OutputType.alias_of_intermediate]}
+
+ANY output aliasing (even for regular tensors) is currently unsupported if
+there are any subclass outputs. If you run into this, please file a github
+issue""")
+
+    if aot_config.is_export:
+        _check_aot_export_restrictions(fw_metadata, aot_config, req_subclass_dispatch)
+
+    return AOTState(
+        needs_autograd=needs_autograd,
+        flat_args=_dup_fake_script_obj(fake_flat_args),
+        flat_args_descs=flat_args_descs,
+        fw_metadata=fw_metadata,
+        # Packaging this just for later use
+        aot_config=aot_config,
+        stack=stack,
+        fake_mode=fake_mode,
+    )
+
+
+def _aot_config_with_decompositions(aot_config: AOTConfig) -> AOTConfig:
+    decompositions: dict[Any, Any] = {
+        **cast(
+            "Mapping[OperatorBase, Callable[..., Any]]",
+            aot_autograd_decompositions,
+        ),
+        **cast(
+            "Mapping[OperatorBase, Callable[..., Any]]",
+            aot_config.decompositions or {},
+        ),
+    }
+
+    if config.functionalize_rng_ops:
+        # Update the decompositions with functionalized random decompositions
+        decompositions = {
+            **rng_decompositions,
+            **decompositions,
+        }
+
+    return dataclasses.replace(
+        aot_config,
+        decompositions=cast("dict[OperatorBase, Callable[..., Any]]", decompositions),
+    )
+
+
+# Tracing may mutate the states the fake script object,
+# so we need to duplicate the fake script objects so that subsequent tracing
+# won't be affected.
+def _dup_fake_script_obj(fake_flat_args: FakifiedFlatArgs) -> list[Any]:
     from torch._library.fake_class_registry import FakeScriptObject, maybe_to_fake_obj
     from torch._library.opaque_object import is_custom_class
 
-    # Tracing may mutate the states the fake script object,
-    # so we need to duplicate the fake script objects so that subsequent tracing
-    # won't be affected.
-    def _dup_fake_script_obj(fake_flat_args: FakifiedFlatArgs) -> list[Any]:
-        return [
-            maybe_to_fake_obj(detect_fake_mode(fake_flat_args), arg.real_obj)
-            if isinstance(arg, FakeScriptObject) or is_custom_class(type(arg))
-            else arg
-            for arg in fake_flat_args
-        ]
+    return [
+        maybe_to_fake_obj(detect_fake_mode(fake_flat_args), arg.real_obj)
+        if isinstance(arg, FakeScriptObject) or is_custom_class(type(arg))
+        else arg
+        for arg in fake_flat_args
+    ]
 
+
+def _collect_fw_metadata(
+    flat_fn: Callable[_P, _R],
+    fake_flat_args: FakifiedFlatArgs,
+    flat_args_descs: list[AOTInput],
+    aot_config: AOTConfig,
+) -> tuple[ViewAndMutationMeta, bool, bool]:
+    """Returns (fw_metadata, req_subclass_dispatch, needs_autograd)."""
     needs_autograd = any(
         x.requires_grad for x in fake_flat_args if isinstance(x, Tensor)
     )
@@ -668,85 +711,68 @@ def create_aot_state(
                 # so we actually have an inference graph.
                 needs_autograd = False
 
-    if fw_metadata.num_intermediate_bases > 0:
-        if req_subclass_dispatch:
-            raise AssertionError(f"""\
-torch.compile is currently being used with tensor subclass inputs.
-We are attempting to a compile a graph with two graph outputs
-that alias one another, specifically output indices:
+    return fw_metadata, req_subclass_dispatch, needs_autograd
 
-    {[i for i, x in enumerate(fw_metadata.output_info) if x.output_type == OutputType.alias_of_intermediate]}
 
-ANY output aliasing (even for regular tensors) is currently unsupported if
-there are any subclass outputs. If you run into this, please file a github
-issue""")
-
-    if aot_config.is_export:
-        # aot_export: ban input metadata mutations for now to keep shared code paths simpler.
-        # Keeping .resize_() in the graph will require some work
-        # Allowing it but keeping the graph functional will require some calling convention changes.
-        metadata_mutated = [
-            i for i, x in enumerate(fw_metadata.input_info) if x.mutates_metadata
-        ]
-        if metadata_mutated:
-            hint = _log_export_error_fw_metadata(
-                "aot_export_metadata_mutation_fw_metadata", fw_metadata
-            )
-            raise RuntimeError(
-                f"""\
+def _check_aot_export_restrictions(
+    fw_metadata: ViewAndMutationMeta,
+    aot_config: AOTConfig,
+    req_subclass_dispatch: bool,
+) -> None:
+    # aot_export: ban input metadata mutations for now to keep shared code paths simpler.
+    # Keeping .resize_() in the graph will require some work
+    # Allowing it but keeping the graph functional will require some calling convention changes.
+    metadata_mutated = [
+        i for i, x in enumerate(fw_metadata.input_info) if x.mutates_metadata
+    ]
+    if metadata_mutated:
+        hint = _log_export_error_fw_metadata(
+            "aot_export_metadata_mutation_fw_metadata", fw_metadata
+        )
+        raise RuntimeError(
+            f"""\
 Found an input that received a metadata mutation, through e.g. a call to `.resize_()` or `.transpose_()`.
 This is currently banned in the aot_export workflow. If you need this functionality, please file a github issue.
 
 Inputs that received a metadata mutation (by flat input index): {metadata_mutated}
 {hint}"""
-            )
-        # In export, banning data mutations on inputs that require grad for now.
-        # This should be rare, and is tricky to get right. When we trace the backward,
-        # we currently trace with autograd.grad instead of .backward(), which makes it difficult
-        # to ensure that we run autograd all the way through the input **before** it saw the mutation.
-        grad_mutated = [
-            i
-            for i, x in enumerate(fw_metadata.input_info)
-            if x.requires_grad and x.mutates_data
-        ]
-        if grad_mutated and aot_config.export_trace_joint:
-            hint = _log_export_error_fw_metadata(
-                "aot_export_requires_grad_mutation_fw_metadata", fw_metadata
-            )
-            raise RuntimeError(
-                f"""\
+        )
+    # In export, banning data mutations on inputs that require grad for now.
+    # This should be rare, and is tricky to get right. When we trace the backward,
+    # we currently trace with autograd.grad instead of .backward(), which makes it difficult
+    # to ensure that we run autograd all the way through the input **before** it saw the mutation.
+    grad_mutated = [
+        i
+        for i, x in enumerate(fw_metadata.input_info)
+        if x.requires_grad and x.mutates_data
+    ]
+    if grad_mutated and aot_config.export_trace_joint:
+        hint = _log_export_error_fw_metadata(
+            "aot_export_requires_grad_mutation_fw_metadata", fw_metadata
+        )
+        raise RuntimeError(
+            f"""\
 Found a graph input that requires gradients, and received a mutation.
 This is currently banned in the aot_export workflow. If you need this functionality, please file a github issue.
 
 Inputs that require gradients and received a mutation (by flat input index): {grad_mutated}
 {hint}"""
-            )
-        if req_subclass_dispatch:
-            raise RuntimeError(
-                """\
+        )
+    if req_subclass_dispatch:
+        raise RuntimeError(
+            """\
 aot_export is not currently supported with traceable tensor subclass.
 If you need this feature, please comment on <CREATE_ISSUE_LINK>"""
-            )
+        )
 
-        # Need to decide on a strategy for functionalized RNG: toggling via global config seems bad,
-        # and turning it on will require a non-trivial calling convention change for any export runtime.
-        if config.functionalize_rng_ops:
-            raise RuntimeError(
-                """\
+    # Need to decide on a strategy for functionalized RNG: toggling via global config seems bad,
+    # and turning it on will require a non-trivial calling convention change for any export runtime.
+    if config.functionalize_rng_ops:
+        raise RuntimeError(
+            """\
 Functionalized RNG is not currently supported in the aot_export workflow. Please file a github issue,
 or otherwise set torch._functorch.config.functionalize_rng_ops = False."""
-            )
-
-    return AOTState(
-        needs_autograd=needs_autograd,
-        flat_args=_dup_fake_script_obj(fake_flat_args),
-        flat_args_descs=flat_args_descs,
-        fw_metadata=fw_metadata,
-        # Packaging this just for later use
-        aot_config=aot_config,
-        stack=stack,
-        fake_mode=fake_mode,
-    )
+        )
 
 
 def aot_function(
