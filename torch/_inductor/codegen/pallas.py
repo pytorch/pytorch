@@ -3120,6 +3120,8 @@ class PallasKernel(SIMDKernel):
         # mode can be None (set), "atomic_add" (accumulate), etc.
         if mode is not None and mode != "atomic_add":
             raise Unsupported(f"pallas store mode '{mode}' not supported")
+        if mode == "atomic_add" and V.graph.get_mutation_view_dtype(name) is not None:
+            raise Unsupported("pallas atomic_add through a dtype view not supported")
         out = self.args.output(name)
         self.store_buffer_names.add(name)
 

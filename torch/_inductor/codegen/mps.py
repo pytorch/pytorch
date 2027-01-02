@@ -733,7 +733,10 @@ class MetalKernel(SIMDKernel):
     ) -> None:
         var = self.args.output(name)
         index = self.prepare_indexing(index)
-        dtype_str = self.dtype_to_str(V.graph.get_dtype(name))
+        dtype = V.graph.get_dtype(name)
+        if mode == "atomic_add":
+            dtype = V.graph.get_mutation_view_dtype(name) or dtype
+        dtype_str = self.dtype_to_str(dtype)
         cast_val = f"static_cast<{dtype_str}>({value})"
         if mode is None:
             line = f"{var}[{self.index_to_str(index)}] = {cast_val};"

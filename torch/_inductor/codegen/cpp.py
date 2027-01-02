@@ -2355,8 +2355,14 @@ class CppKernel(Kernel):
         csevar.update_on_args("load", (self, name, index), {})
         return csevar
 
-    def _use_parallel_atomic_add(self):
-        return config.cpp.dynamic_threads or self.num_threads != 1
+    def _use_atomic_add(self, name):
+        # The non-atomic paths (+= and the vectorized accu_store) add in the storage
+        # dtype, so an add through a dtype view needs the helper even on one thread.
+        return (
+            config.cpp.dynamic_threads
+            or self.num_threads != 1
+            or V.graph.get_mutation_view_dtype(name) is not None
+        )
 
     def store(self, name, index, value, mode=None):
         if "buf" not in name:
@@ -2366,12 +2372,15 @@ class CppKernel(Kernel):
         if mode is None:
             line = f"{var}[{cexpr_index(index)}] = {value};"
         elif mode == "atomic_add":
-            if not self._use_parallel_atomic_add():
+            if not self._use_atomic_add(name):
                 line = f"{var}[{cexpr_index(index)}] += {value};"
             else:
-                dtype = V.graph.get_dtype(name)
+                view_dtype = V.graph.get_mutation_view_dtype(name)
+                dtype = view_dtype or V.graph.get_dtype(name)
                 # mirroring static_cast<float>(...) in load:
                 value = f"static_cast<{DTYPE_TO_CPP[dtype]}>({value})"
+                if view_dtype is not None:
+                    var = f"reinterpret_cast<{DTYPE_TO_CPP[dtype]}*>({var})"
                 line = f"atomic_add(&{var}[{cexpr_index(index)}], {value});"
         else:
             raise NotImplementedError(f"store mode={mode}")
@@ -3245,7 +3254,7 @@ class CppVecKernel(CppKernel):
             code = self._get_store_line(value, var, index, dtype)
             self.stores.splice(code.map(lambda x: DeferredLine(name, x)))
         elif mode == "atomic_add":
-            if not self._use_parallel_atomic_add():
+            if not self._use_atomic_add(name):
                 code = self._get_store_line(
                     f"{value}",
                     var,
@@ -3255,9 +3264,13 @@ class CppVecKernel(CppKernel):
                 )
                 self.stores.splice(code.map(lambda x: DeferredLine(name, x)))
             else:
+                view_dtype = V.graph.get_mutation_view_dtype(name)
+                dtype = view_dtype or V.graph.get_dtype(name)
                 n_src = self._get_num_vectors(dtype)
                 n_idx = self._get_num_vectors(torch.int64)
                 cdtype = DTYPE_TO_CPP[dtype]
+                if view_dtype is not None:
+                    var = f"reinterpret_cast<{cdtype}*>({var})"
                 # ops.index_expr re-applies subclass index transforms, so a caller
                 # that already transformed must pass the untransformed index
                 index = ops.index_expr(index, torch.int64).value
@@ -4055,7 +4068,12 @@ class CppTile2DKernel(CppVecKernel):
 
         inner = self.inner_itervar()
         index = self.rename_indexing(index)
-        if self.need_vec_transpose(index):
+        # transpose_mxn adds in the storage dtype, so an add through a dtype view
+        # goes through the atomic_add helper instead
+        is_dtype_view_add = (
+            mode == "atomic_add" and V.graph.get_mutation_view_dtype(name) is not None
+        )
+        if not is_dtype_view_add and self.need_vec_transpose(index):
             tile_var = self.gen_transposed_tile_load_store(
                 name, var, index, is_store=True, store_mode=mode
             )
@@ -4073,7 +4091,7 @@ class CppTile2DKernel(CppVecKernel):
             self.stores.writeline(DeferredLine(name, line))
         else:
             # the parallel atomic_add path re-applies transform_indexing via ops.index_expr
-            vec_atomic_add = mode == "atomic_add" and self._use_parallel_atomic_add()
+            vec_atomic_add = mode == "atomic_add" and self._use_atomic_add(name)
             new_index = index if vec_atomic_add else self.transform_indexing(index)
             super().store(name, new_index, value, mode)
 
@@ -4461,7 +4479,14 @@ class CppKernelProxy(CppKernel):
             def get_input_dtype(node: torch.fx.Node) -> torch.dtype | None:
                 """Get input dtype for nodes that may consumes lowp fp dt"""
                 if node.target == "store":
-                    return V.graph.get_dtype(node.args[1])  # type: ignore[arg-type]
+                    _, name, _, _, mode = node.args
+                    if mode == "atomic_add":
+                        # adds through a dtype view happen in the view's dtype
+                        # pyrefly: ignore [bad-argument-type]
+                        view_dtype = V.graph.get_mutation_view_dtype(name)
+                        if view_dtype is not None:
+                            return view_dtype
+                    return V.graph.get_dtype(name)  # type: ignore[arg-type]
                 elif node.target == "to_dtype_bitcast":
                     return node.args[-1]  # type: ignore[return-value]
                 elif node.target == "to_dtype":
@@ -4542,14 +4567,13 @@ class CppKernelProxy(CppKernel):
                     _node.target == "store"
                     and (dt := get_input_dtype(_node)) in DTYPE_LOWP_FP
                 ):
-                    ops, name, _, value_var, _ = _node.args
+                    ops, _, _, value_var, _ = _node.args
                     # pyrefly: ignore [bad-argument-type]
                     if is_lowp_fp_source_no_promote(value_var, dt):
                         continue
-                    dtype = V.graph.get_dtype(name)
                     with sub_graph.inserting_before(_node):
                         to_type_node = sub_graph.call_method(
-                            "to_dtype", args=(ops, value_var, dtype)
+                            "to_dtype", args=(ops, value_var, dt)
                         )
                         _node.replace_input_with(value_var, to_type_node)
                         # pyrefly: ignore [bad-assignment]
