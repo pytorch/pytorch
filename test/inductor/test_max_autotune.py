@@ -101,6 +101,7 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
+    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     _static_skip_if,
@@ -6768,15 +6769,8 @@ class TestMaxAutotunePrecompile(TestCase):
             V.set_debug_handler(old_debug_handler)
 
 
-@instantiate_parametrized_tests
 class TestMaxAutotuneSubproc(TestCase):
-    def _create_buffer(self, name, shape):
-        return Buffer(
-            name=name,
-            layout=FixedLayout(
-                torch.device(f"{GPU_TYPE}:0"), dtype=torch.float32, size=shape
-            ),
-        )
+    hw_classification = HardwareClassification.GENERIC
 
     def test_async_autotuner_skips_unscheduled_choices(self):
         inputs_key = "inputs"
@@ -6835,8 +6829,18 @@ class TestMaxAutotuneSubproc(TestCase):
         ):
             self.assertEqual({}, AsyncAutotuner.get_results([fresh], inputs_key))
 
-    @skipIfXpu(msg="XPU not support multiprocessing tensor reduction")
-    def test_benchmark_choice_in_subproc(self):
+
+class TestMaxAutotuneSubprocAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _create_buffer(self, name, shape, device):
+        return Buffer(
+            name=name,
+            layout=FixedLayout(torch.device(device), dtype=torch.float32, size=shape),
+        )
+
+    @skipXPUIf(True, "XPU not support multiprocessing tensor reduction")
+    def test_benchmark_choice_in_subproc(self, device):
         gm = make_fx(
             lambda: torch.zeros(2, 3)
         )()  # a dummy graph to construct the GraphLowering
@@ -6844,12 +6848,12 @@ class TestMaxAutotuneSubproc(TestCase):
 
         # the graph handler is needed to create benchmark example value below
         with V.set_graph_handler(graph):
-            buf1 = self._create_buffer("mat1", (2, 3))
-            buf2 = self._create_buffer("mat2", (3, 2))
-            buf3 = self._create_buffer("mat3", (2, 3))
-            buf4 = self._create_buffer("mat4", (3, 2))
+            buf1 = self._create_buffer("mat1", (2, 3), device)
+            buf2 = self._create_buffer("mat2", (3, 2), device)
+            buf3 = self._create_buffer("mat3", (2, 3), device)
+            buf4 = self._create_buffer("mat4", (3, 2), device)
 
-            layout = FixedLayout(torch.device(f"{GPU_TYPE}:0"), torch.float32, (2, 2))
+            layout = FixedLayout(torch.device(device), torch.float32, (2, 2))
 
             mat1 = AlgorithmSelectorCache.benchmark_example_value(buf1)
             mat2 = AlgorithmSelectorCache.benchmark_example_value(buf2)
@@ -6874,8 +6878,8 @@ class TestMaxAutotuneSubproc(TestCase):
             self.assertEqual(0, child.exitcode)
             print(f"timings is {timings}, out {out}, expected_out {expected_out}")
 
-    @skipIfXpu(msg="XPU not support multiprocessing tensor reduction")
-    def test_benchmark_choice_fail_in_subproc(self):
+    @skipXPUIf(True, "XPU not support multiprocessing tensor reduction")
+    def test_benchmark_choice_fail_in_subproc(self, device):
         gm = make_fx(
             lambda: torch.zeros(2, 3)
         )()  # a dummy graph to construct the GraphLowering
@@ -6883,12 +6887,12 @@ class TestMaxAutotuneSubproc(TestCase):
 
         # the graph handler is needed to create benchmark example value below
         with V.set_graph_handler(graph):
-            buf1 = self._create_buffer("mat1", (2, 3))
-            buf2 = self._create_buffer("mat2", (3, 2))
-            buf3 = self._create_buffer("mat3", (2, 3))
-            buf4 = self._create_buffer("mat4", (3, 2))
+            buf1 = self._create_buffer("mat1", (2, 3), device)
+            buf2 = self._create_buffer("mat2", (3, 2), device)
+            buf3 = self._create_buffer("mat3", (2, 3), device)
+            buf4 = self._create_buffer("mat4", (3, 2), device)
 
-            layout = FixedLayout(torch.device(f"{GPU_TYPE}:0"), torch.float32, (2, 2))
+            layout = FixedLayout(torch.device(device), torch.float32, (2, 2))
 
             mat1 = AlgorithmSelectorCache.benchmark_example_value(buf1)
             mat2 = AlgorithmSelectorCache.benchmark_example_value(buf2)
@@ -6913,7 +6917,9 @@ class TestMaxAutotuneSubproc(TestCase):
 
     @parametrize("autotune_in_subproc", (True, False))
     @parametrize("autotune_multi_device", (True, False))
-    def test_max_autotune_mm_plus_mm(self, autotune_in_subproc, autotune_multi_device):
+    def test_max_autotune_mm_plus_mm(
+        self, device, autotune_in_subproc, autotune_multi_device
+    ):
         """
         This crash previously due to a triton issue: https://github.com/triton-lang/triton/issues/1298 .
         With autotuning in subprocess, we don't crash anymore.
@@ -6923,10 +6929,10 @@ class TestMaxAutotuneSubproc(TestCase):
         def mm_plus_mm(a, b, c, d):
             return a @ b + c @ d
 
-        a = torch.randn(m, k).to(GPU_TYPE)
-        b = torch.randn(k, n).to(GPU_TYPE)
-        c = torch.randn(m, k).to(GPU_TYPE)
-        d = torch.randn(k, n).to(GPU_TYPE)
+        a = torch.randn(m, k).to(device)
+        b = torch.randn(k, n).to(device)
+        c = torch.randn(m, k).to(device)
+        d = torch.randn(k, n).to(device)
 
         with config.patch(
             {
@@ -6938,7 +6944,7 @@ class TestMaxAutotuneSubproc(TestCase):
             torch.compile(mm_plus_mm)(a, b, c, d)
 
     @parametrize("dynamic", (False, True))
-    def test_max_autotune_regular_mm(self, dynamic: bool):
+    def test_max_autotune_regular_mm(self, device, dynamic: bool):
         """
         Make sure autotuning mm in sub processes work without crashes.
         """
@@ -6947,13 +6953,13 @@ class TestMaxAutotuneSubproc(TestCase):
             a = torch.sin(a)
             return a @ b
 
-        a = torch.randn(100, 10).to(GPU_TYPE)
-        b = torch.randn(10, 100).to(GPU_TYPE)
+        a = torch.randn(100, 10).to(device)
+        b = torch.randn(10, 100).to(device)
 
         with config.patch({"max_autotune": True, "autotune_in_subproc": True}):
             torch.compile(mm, dynamic=dynamic)(a, b)
 
-    def test_max_autotune_profiler_benchmarker_smoke(self):
+    def test_max_autotune_profiler_benchmarker_smoke(self, device):
         """
         Smoke test that a simple max-autotune matmul runs with profiler
         benchmarker selection enabled through config patching, and records
@@ -6963,8 +6969,8 @@ class TestMaxAutotuneSubproc(TestCase):
         def mm(a, b):
             return a @ b
 
-        a = torch.randn(64, 32).to(GPU_TYPE)
-        b = torch.randn(32, 64).to(GPU_TYPE)
+        a = torch.randn(64, 32).to(device)
+        b = torch.randn(32, 64).to(device)
 
         import torch._inductor.runtime.benchmarking as inductor_benchmarking
 
@@ -7000,19 +7006,20 @@ class TestMaxAutotuneSubproc(TestCase):
 
     @parametrize("search_space", ("DEFAULT", "EXHAUSTIVE"))
     @parametrize("dynamic", (False, True))
-    def test_max_autotune_addmm(self, search_space, dynamic=False):
+    def test_max_autotune_addmm(self, device, search_space, dynamic=False):
         """
         Make sure autotuning addmm in sub processes work without crashes.
         """
 
-        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+        if torch.device(device).type == "cuda":
+            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
 
         def addmm(x, a, b):
             return torch.addmm(x, a, b)
 
-        x = torch.randn(100).to(GPU_TYPE)
-        a = torch.randn(100, 10).to(GPU_TYPE)
-        b = torch.randn(10, 100).to(GPU_TYPE)
+        x = torch.randn(100).to(device)
+        a = torch.randn(100, 10).to(device)
+        b = torch.randn(10, 100).to(device)
         with config.patch(
             {
                 "max_autotune": True,
@@ -7024,7 +7031,7 @@ class TestMaxAutotuneSubproc(TestCase):
             Y = addmm(x, a, b)
             torch.testing.assert_close(Y_compiled, Y, atol=1e-2, rtol=1e-2)
 
-    def test_triton_template_with_epilogues_and_dynamic_shape(self):
+    def test_triton_template_with_epilogues_and_dynamic_shape(self, device):
         def fn(
             x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor, mul: torch.Tensor
         ) -> torch.Tensor:
@@ -7040,8 +7047,8 @@ class TestMaxAutotuneSubproc(TestCase):
         M1 = 8
         K = 4
         N = 3
-        w = torch.rand(N, K).to(GPU_TYPE).half()
-        b = torch.rand(N).to(GPU_TYPE).half()
+        w = torch.rand(N, K).to(device).half()
+        b = torch.rand(N).to(device).half()
 
         with config.patch(
             {
@@ -7054,14 +7061,14 @@ class TestMaxAutotuneSubproc(TestCase):
                 fn, fullgraph=True, dynamic=True, mode="max-autotune-no-cudagraphs"
             )
 
-            x0 = torch.rand(K, M0).to(GPU_TYPE).half()
-            mul0 = torch.rand(M0, N).to(GPU_TYPE).half()
+            x0 = torch.rand(K, M0).to(device).half()
+            mul0 = torch.rand(M0, N).to(device).half()
             y0 = compiled_fn(x0, w, b, mul0)
             y0_expected = fn(x0, w, b, mul0)
             torch.testing.assert_close(y0, y0_expected)
 
-            x1 = torch.rand(K, M1).to(GPU_TYPE).half()
-            mul1 = torch.rand(M1, N).to(GPU_TYPE).half()
+            x1 = torch.rand(K, M1).to(device).half()
+            mul1 = torch.rand(M1, N).to(device).half()
             y1 = compiled_fn(x1, w, b, mul1)
             y1_expected = fn(x1, w, b, mul1)
             torch.testing.assert_close(y1, y1_expected)
@@ -7378,6 +7385,8 @@ class TestTuningProcessCUDA(TestCase):
 
 
 class TestTuningProcessPool(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     # Use only one device/subprocess so we test the process restarts
     # and is usable after a crash.
     def assert_path_in_dir(self, path, expected_dir):
@@ -7538,56 +7547,30 @@ class TestTuningProcessPool(TestCase):
 
         tuning_pool.shutdown()
 
-    @config.patch({"autotune_multi_device": True})
-    def test_tuning_pool_multiple_devices(self):
-        # Adapt the test to the available devices (and whether the backend-specific
-        # visible devices env var
-        # is already set in the environment); use a subset of the available devices
-        # to ensure only the subset are visible to the sub-processes.
-        # Narrow the variable get_device_list reads first (HIP_VISIBLE_DEVICES on ROCm).
-        env_vars = _visible_devices_env_vars(GPU_TYPE)
-        visible_devices_env_var = next(
-            (v for v in env_vars if os.environ.get(v)), env_vars[0]
-        )
-        if os.environ.get(visible_devices_env_var):
-            visible_devices = os.environ[visible_devices_env_var].split(",")
-        else:
-            device_interface = get_interface_for_device(GPU_TYPE)
-            visible_devices = [str(d) for d in range(device_interface.device_count())]
-
-        selected_visible_devices = ",".join(visible_devices[-2:])
-        with unittest.mock.patch.dict(
-            os.environ, {visible_devices_env_var: selected_visible_devices}
-        ):
-            tuning_pool = TuningProcessPool()
-
-        choice1 = _TestTritonTemplateCaller(_TestBenchmarkRequest(3.14))
-        choice2 = _TestTritonTemplateCaller(_TestBenchmarkRequest(2.718))
-
-        timings = tuning_pool.benchmark([choice1, choice2])
-        self.assertEqual(timings[choice1], choice1.bmreq.result)
-        self.assertEqual(timings[choice2], choice2.bmreq.result)
-
-        tuning_pool.shutdown()
-
     def test_get_visible_devices_env_var(self):
         self.assertEqual(get_visible_devices_env_var("cuda"), "CUDA_VISIBLE_DEVICES")
         self.assertEqual(get_visible_devices_env_var("xpu"), "ZE_AFFINITY_MASK")
 
     @config.patch({"autotune_multi_device": True})
     def test_get_device_list_with_affinity_mask(self):
-        env_var = get_visible_devices_env_var(GPU_TYPE)
-        env_value = "1,3"
-
-        with (
-            mock.patch(
-                "torch._inductor.autotune_process.get_interface_for_device"
-            ) as get_interface_mock,
-            unittest.mock.patch.dict(os.environ, {env_var: env_value}, clear=False),
+        for gpu_type, env_var in (
+            ("cuda", "CUDA_VISIBLE_DEVICES"),
+            ("xpu", "ZE_AFFINITY_MASK"),
         ):
-            os.environ.pop("HIP_VISIBLE_DEVICES", None)
-            get_interface_mock.return_value.device_count.return_value = 4
-            self.assertEqual(TuningProcessPool.get_device_list(), [1, 3])
+            with (
+                self.subTest(gpu_type=gpu_type),
+                mock.patch(
+                    "torch._inductor.autotune_process.get_interface_for_device"
+                ) as get_interface_mock,
+                mock.patch(
+                    "torch._inductor.autotune_process.get_gpu_type",
+                    return_value=gpu_type,
+                ),
+                unittest.mock.patch.dict(os.environ, {env_var: "1,3"}, clear=False),
+            ):
+                os.environ.pop("HIP_VISIBLE_DEVICES", None)
+                get_interface_mock.return_value.device_count.return_value = 4
+                self.assertEqual(TuningProcessPool.get_device_list(), [1, 3])
 
     @config.patch({"autotune_multi_device": True})
     def test_get_device_list_prefers_hip_visible_devices_on_rocm(self):
@@ -7814,7 +7797,53 @@ class TestTuningProcessPool(TestCase):
         # Verify they were cleared
         self.assertEqual(len(cache.feedback_saver_fns), 0)
 
-    def test_feedback_saver_integration(self):
+
+class TestTuningProcessPoolAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @config.patch({"autotune_multi_device": True})
+    def test_tuning_pool_multiple_devices(self, device):
+        # Adapt the test to the available devices (and whether the backend-specific
+        # visible devices env var
+        # is already set in the environment); use a subset of the available devices
+        # to ensure only the subset are visible to the sub-processes.
+        # Narrow the variable get_device_list reads first (HIP_VISIBLE_DEVICES on ROCm).
+        device_type = torch.device(device).type
+        try:
+            env_vars = _visible_devices_env_vars(device_type)
+        except ValueError:
+            self.skipTest(f"Visible devices env vars are not defined for {device_type}")
+        visible_devices_env_var = next(
+            (v for v in env_vars if os.environ.get(v)), env_vars[0]
+        )
+        if os.environ.get(visible_devices_env_var):
+            visible_devices = os.environ[visible_devices_env_var].split(",")
+        else:
+            device_interface = get_interface_for_device(device_type)
+            visible_devices = [str(d) for d in range(device_interface.device_count())]
+
+        selected_visible_devices = ",".join(visible_devices[-2:])
+        with (
+            mock.patch(
+                "torch._inductor.autotune_process.get_gpu_type",
+                return_value=device_type,
+            ),
+            unittest.mock.patch.dict(
+                os.environ, {visible_devices_env_var: selected_visible_devices}
+            ),
+        ):
+            tuning_pool = TuningProcessPool()
+
+        choice1 = _TestTritonTemplateCaller(_TestBenchmarkRequest(3.14))
+        choice2 = _TestTritonTemplateCaller(_TestBenchmarkRequest(2.718))
+
+        timings = tuning_pool.benchmark([choice1, choice2])
+        self.assertEqual(timings[choice1], choice1.bmreq.result)
+        self.assertEqual(timings[choice2], choice2.bmreq.result)
+
+        tuning_pool.shutdown()
+
+    def test_feedback_saver_integration(self, device):
         """Test that feedback savers are actually called during autotuning."""
         # Clear any existing feedback savers
         clear_feedback_savers()
@@ -7841,8 +7870,8 @@ class TestTuningProcessPool(TestCase):
         def mm(a, b):
             return a @ b
 
-        a = torch.randn(32, 32, device=GPU_TYPE)
-        b = torch.randn(32, 32, device=GPU_TYPE)
+        a = torch.randn(32, 32, device=device)
+        b = torch.randn(32, 32, device=device)
 
         with config.patch(
             {
@@ -10332,6 +10361,8 @@ class TestTDMConfigDenseAndGeneric(TestCase):
 
 
 class TestTensorDescriptorCompatibility(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_tdm_generic_descriptor_checker_preserves_backend_dtype_policy(self):
         from torch._inductor.codegen.triton import TMACompatibilityChecker
 
@@ -10731,6 +10762,8 @@ for _async_test_name in unittest.defaultTestLoader.getTestCaseNames(
 )
 @instantiate_parametrized_tests
 class TestTDMEndToEnd(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def _compile_and_get_code(self, fn, *args):
         with config.patch(
             {
@@ -10903,6 +10936,18 @@ instantiate_device_type_tests(
 )
 instantiate_device_type_tests(
     TestMaxAutotuneRemoteCache,
+    globals(),
+    except_for="cpu",
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestMaxAutotuneSubprocAccelerator,
+    globals(),
+    except_for="cpu",
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestTuningProcessPoolAccelerator,
     globals(),
     except_for="cpu",
     allow_xpu=True,
