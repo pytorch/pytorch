@@ -3276,12 +3276,10 @@ def use_triton_xpu_bmm_template(mat1: IRNode, mat2: IRNode, *, layout: Layout) -
     return _xpu_descriptor_operands_compatible((mat1, mat2), rank=3)
 
 
-def xpu_descriptor_store_compatible(layout: Layout) -> bool:
-    """Whether the XPU mm/bmm templates can write this output through a tensor
-    descriptor (unit inner stride, 16-byte aligned outer strides and offset).
-
-    Operand admission does not imply this: with a column-major mat2 nothing
-    constrains N, so the output row pitch can be unaligned.
+def _xpu_descriptor_store_conditions(layout: Layout) -> list[sympy.Expr] | None:
+    """Symbolic layout conditions (unit inner stride, 16-byte aligned outer strides
+    and storage offset) for storing a rank-2 or rank-3 output through an XPU tensor
+    descriptor, or None if rejected on hints.
 
     Rank 3 is the batched bmm output `[B, M, N]`, which the bmm template stores
     through a rank-3 descriptor with a batch block of 1. There every non-innermost
@@ -3293,17 +3291,30 @@ def xpu_descriptor_store_compatible(layout: Layout) -> bool:
     sizevars = V.graph.sizevars
     strides = layout.stride
     if len(strides) not in (2, 3):
-        return False
+        return None
     if sizevars.replace_backed_symbols_with_hints(strides[-1]) != 1:
-        return False
+        return None
     itemsize = layout.dtype.itemsize
     conditions: list[sympy.Expr] = [sympy.Eq(strides[-1], 1)]
     byte_pitches = [stride * itemsize for stride in strides[:-1]]
     for nbytes in (*byte_pitches, layout.offset * itemsize):
         if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
-            return False
+            return None
         conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
-    return _commit_xpu_descriptor_conditions(conditions, [layout.size])
+    return conditions
+
+
+def xpu_descriptor_store_compatible(layout: Layout) -> bool:
+    """Whether the XPU mm/bmm templates can write this output through a tensor
+    descriptor (unit inner stride, 16-byte aligned outer strides and offset).
+
+    Operand admission does not imply this: with a column-major mat2 nothing
+    constrains N, so the output row pitch can be unaligned.
+    """
+    conditions = _xpu_descriptor_store_conditions(layout)
+    return conditions is not None and _commit_xpu_descriptor_conditions(
+        conditions, [layout.size]
+    )
 
 
 def use_triton_tma_template(

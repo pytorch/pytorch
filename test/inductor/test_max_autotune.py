@@ -1175,7 +1175,7 @@ class TestMaxAutotune(TestCase):
                     "max_autotune": True,
                     "max_autotune_gemm_backends": "TRITON",
                     "benchmark_template_fusion": False,
-                    "test_configs.autotune_choice_desc_regex": "GROUP_M=[2-9]",
+                    "test_configs.autotune_choice_desc_regex": "GROUP_M=[2-9].*TMA_STORE=False",
                 }
             ),
         ):
@@ -1183,6 +1183,126 @@ class TestMaxAutotune(TestCase):
 
         FileCheck().check_count("def triton_", 1, exactly=True).run(code[0])
         self.assertEqual(out, grouped_mm(a, b, offs, c), atol=2e-1, rtol=2e-2)
+
+    @fresh_cache()
+    @requires_xpu
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("b_k_major", (False, True))
+    @parametrize("epilogue", ("none", "relu", "add", "add_ptr", "add_discontig"))
+    def test_max_autotune_xpu_grouped_mm_descriptor_store(
+        self, b_k_major: bool, epilogue: str
+    ):
+        from torch.xpu._utils import XPUArch
+
+        # M=4096 is a multiple of max_block("x") (4096), so with ragged groups
+        # ending mid-tile this also verifies that constant-mask elision never
+        # drops `xmask = xindex < m_end_offset` on pointer epilogue loads.
+        if epilogue == "add_ptr":
+            sizes = torch.tensor(
+                [1000, 1100, 900, 1096], dtype=torch.int32, device=GPU_TYPE
+            )
+        else:
+            sizes = torch.tensor(
+                [100, 0, 257, 3, 280], dtype=torch.int32, device=GPU_TYPE
+            )
+        offs = sizes.cumsum(0, dtype=torch.int32)
+        G, M, N, K = len(sizes), int(offs[-1]), 256, 520
+        a = torch.randn(M, K, dtype=torch.bfloat16, device=GPU_TYPE)
+        if b_k_major:
+            b = torch.randn(G, N, K, dtype=torch.bfloat16, device=GPU_TYPE).mT
+        else:
+            b = torch.randn(G, K, N, dtype=torch.bfloat16, device=GPU_TYPE)
+        c: torch.Tensor | None = None
+        if epilogue in ("add", "add_ptr"):
+            c = torch.randn(M, N, dtype=torch.bfloat16, device=GPU_TYPE)
+        elif epilogue == "add_discontig":
+            # Reshaping a discontiguous [5, 128, N] view folds xoffset into
+            # xoffset // 128, exercising shape_override's pointer-load fallback.
+            c = torch.randn(5, 136, N, dtype=torch.bfloat16, device=GPU_TYPE)[
+                :, :128, :
+            ]
+
+        def grouped_mm(a, b, offs, c):
+            out = torch._grouped_mm(a, b, offs=offs)
+            if epilogue == "relu":
+                return out.relu()
+            if epilogue in ("add", "add_ptr"):
+                return out + c
+            if epilogue == "add_discontig":
+                return out + c.reshape(M, N)
+            return out
+
+        # The template is gated to Xe2+; force it so pre-Xe2 XPU CI runners cover it.
+        patch_cfg: dict[str, object] = {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "benchmark_template_fusion": False,
+            "test_configs.autotune_choice_desc_regex": "TMA_STORE=True",
+        }
+        if epilogue != "add_ptr":
+            patch_cfg["triton.use_tensor_descriptor"] = True
+        with (
+            mock.patch("torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2),
+            config.patch(patch_cfg),
+        ):
+            out, code = run_and_get_code(torch.compile(grouped_mm), a, b, offs, c)
+
+        FileCheck().check_count("def triton_", 1, exactly=True).run(code[0])
+        if epilogue == "add":
+            FileCheck().check("make_tensor_descriptor(in_ptr").check_same(
+                f"shape=[m_end_offset, {N}]"
+            ).check_same(".load(").run(code[0])
+        elif epilogue in ("add_ptr", "add_discontig"):
+            self.assertNotIn("make_tensor_descriptor(in_ptr", code[0])
+            FileCheck().check("xmask = xindex < m_end_offset").check(
+                "tl.load(in_ptr"
+            ).check_same("xmask").run(code[0])
+        FileCheck().check("make_tensor_descriptor(out_ptr").check_same(
+            f"shape=[m_end_offset, {N}]"
+        ).check_same(".store(").run(code[0])
+        self.assertEqual(out, grouped_mm(a, b, offs, c), atol=2e-1, rtol=2e-2)
+
+    @fresh_cache()
+    @requires_xpu
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("single_row", (False, True))
+    def test_max_autotune_xpu_grouped_mm_no_descriptor_store(self, single_row: bool):
+        from torch.xpu._utils import XPUArch
+
+        if single_row:
+            # A single output row drops out of the store index.
+            offs = torch.tensor([1, 1], dtype=torch.int32, device=GPU_TYPE)
+            a = torch.randn(1, 64, dtype=torch.bfloat16, device=GPU_TYPE)
+            b = torch.randn(2, 64, 256, dtype=torch.bfloat16, device=GPU_TYPE)
+        else:
+            # K-major B is descriptor-loadable, while the 14-byte output row pitch
+            # rules out the descriptor store.
+            offs = torch.tensor([100, 100, 357], dtype=torch.int32, device=GPU_TYPE)
+            a = torch.randn(357, 64, dtype=torch.bfloat16, device=GPU_TYPE)
+            b = torch.randn(3, 7, 64, dtype=torch.bfloat16, device=GPU_TYPE).mT
+        names: list[str] = []
+        descriptions: list[str] = []
+
+        def record_choices(choices):
+            names.extend(choice.name for choice in choices)
+            descriptions.extend(choice.description for choice in choices)
+            return choices
+
+        add_preprocessing_fn(record_choices)
+        try:
+            with (
+                mock.patch("torch.xpu._utils.get_xpu_arch", return_value=XPUArch.Xe2),
+                config.patch(
+                    {"max_autotune": True, "max_autotune_gemm_backends": "TRITON"}
+                ),
+            ):
+                out = torch.compile(torch._grouped_mm)(a, b, offs=offs)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+
+        self.assertTrue(any("triton_grouped_mm" in name for name in names))
+        self.assertFalse([d for d in descriptions if "TMA_STORE=True" in d])
+        self.assertEqual(out, torch._grouped_mm(a, b, offs=offs), atol=2e-1, rtol=2e-2)
 
     @fresh_cache()
     @requires_xpu
