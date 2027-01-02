@@ -849,19 +849,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # during tracing.
         owner = self.pending_setattr_owner(tx, name)
         if owner is not None:
-            value = tx.output.side_effects.load_attr(owner, name)
-            # The store sits in owner.__dict__, so a descriptor is bound to this
-            # class, as in step 4 below.
-            if isinstance(
-                value, (variables.StaticMethodVariable, variables.ClassMethodVariable)
-            ):
-                return value.tp_descr_get_impl(tx, self, self)
-            if isinstance(value, UserDefinedVariable) and (
-                mro_lookup(value.python_type(), "__get__") is not NO_SUCH_SUBOBJ
-            ):
-                none = variables.ConstantVariable.create(None)
-                return value.call_method(tx, "__get__", [none, self], {})
-            return value
+            return self.load_pending_cls_attr(tx, name, owner)
 
         # Step 3-5: Class MRO lookup.
         cls_attr = self.lookup_cls_mro_attr(name)
@@ -872,6 +860,35 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # Step 5: Plain attribute.
             return self.resolve_cls_plain_attr(tx, name, cls_attr, source)
 
+        # Step 6-7: Metaclass attribute, metaclass __getattr__, AttributeError.
+        return self.resolve_meta_attr(tx, name, meta_attr, source)
+
+    def load_pending_cls_attr(
+        self, tx: "InstructionTranslatorBase", name: str, owner: VariableTracker
+    ) -> VariableTracker:
+        """Load `name` stored by a pending setattr on owner, this class or a base."""
+        value = tx.output.side_effects.load_attr(owner, name)
+        # The store sits in owner.__dict__, so a descriptor is bound to this
+        # class, as in step 4 of tp_getattro_impl.
+        if isinstance(
+            value, (variables.StaticMethodVariable, variables.ClassMethodVariable)
+        ):
+            return value.tp_descr_get_impl(tx, self, self)
+        if isinstance(value, UserDefinedVariable) and (
+            mro_lookup(value.python_type(), "__get__") is not NO_SUCH_SUBOBJ
+        ):
+            none = variables.ConstantVariable.create(None)
+            return value.call_method(tx, "__get__", [none, self], {})
+        return value
+
+    def resolve_meta_attr(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        meta_attr: object,
+        source: Source | None,
+    ) -> VariableTracker:
+        """Steps 6-7 of tp_getattro_impl, for a name that cls.__mro__ does not have."""
         # Step 6: Metaclass non-data descriptor or plain attr.
         # For C-level descriptors with proper VTs, invoke tp_descr_get to
         # produce a bound method. For everything else, defer to GetAttrVariable
@@ -1003,6 +1020,37 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return self
         return VariableTracker.build(tx, objclass)
 
+    def cls_descriptor_source(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> Source | None:
+        """Source of the descriptor in the class __dict__, found by walking the MRO.
+
+        AttrSource(cls, name) would trigger the descriptor protocol and skip
+        past the descriptor (e.g. the staticmethod or classmethod wrapper).
+        """
+        return (
+            self.get_source_by_walking_mro(tx, name)
+            if self.source is not None
+            else None
+        )
+
+    def tensor_descriptor_factory(
+        self,
+        tx: "InstructionTranslatorBase",
+        cls_attr: "staticmethod[..., Any] | classmethod[Any, ..., Any]",
+        source: Source,
+    ) -> VariableTracker | None:
+        """Triton's TensorDescriptor.from_tensor, bound at trace time."""
+        from torch.utils._triton import has_triton_tensor_descriptor_host_tma
+
+        if has_triton_tensor_descriptor_host_tma():
+            from triton.tools.tensor_descriptor import TensorDescriptor
+
+            if issubclass(self.value, TensorDescriptor):
+                factory = cls_attr.__get__(None, self.value)
+                return VariableTracker.build(tx, factory, source)
+        return None
+
     def resolve_cls_descriptor(
         self,
         tx: "InstructionTranslatorBase",
@@ -1018,24 +1066,12 @@ class UserDefinedClassVariable(UserDefinedVariable):
             and name == "from_tensor"
             and isinstance(cls_attr, (staticmethod, classmethod))
         ):
-            from torch.utils._triton import has_triton_tensor_descriptor_host_tma
-
-            if has_triton_tensor_descriptor_host_tma():
-                from triton.tools.tensor_descriptor import TensorDescriptor
-
-                if issubclass(self.value, TensorDescriptor):
-                    factory = cls_attr.__get__(None, self.value)
-                    return VariableTracker.build(tx, factory, source)
+            factory_vt = self.tensor_descriptor_factory(tx, cls_attr, source)
+            if factory_vt is not None:
+                return factory_vt
 
         if isinstance(cls_attr, staticmethod):
-            # Source points to the descriptor in the class __dict__ via MRO
-            # walk, not via AttrSource(cls, name) which would trigger the
-            # descriptor protocol and skip past the staticmethod wrapper.
-            descriptor_source = (
-                self.get_source_by_walking_mro(tx, name)
-                if self.source is not None
-                else None
-            )
+            descriptor_source = self.cls_descriptor_source(tx, name)
             sm_vt = variables.StaticMethodVariable.from_descriptor(
                 tx, cls_attr, source=descriptor_source
             )
@@ -1045,14 +1081,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if isinstance(cls_attr.__func__, property):
                 fget_vt = VariableTracker.build(tx, cls_attr.__func__.fget)
                 return fget_vt.call_function(tx, [self], {})
-            # Source points to the descriptor in the class __dict__ via MRO
-            # walk, not via AttrSource(cls, name) which would trigger the
-            # descriptor protocol and skip past the classmethod wrapper.
-            descriptor_source = (
-                self.get_source_by_walking_mro(tx, name)
-                if self.source is not None
-                else None
-            )
+            descriptor_source = self.cls_descriptor_source(tx, name)
             cm_vt = variables.ClassMethodVariable.from_descriptor(
                 tx, cls_attr, name, source=descriptor_source
             )
@@ -1065,31 +1094,19 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # property_descr_get with obj=NULL returns self.
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1662-L1663
         if isinstance(cls_attr, property):
-            descriptor_source = (
-                self.get_source_by_walking_mro(tx, name)
-                if self.source is not None
-                else None
-            )
+            descriptor_source = self.cls_descriptor_source(tx, name)
             return variables.PropertyVariable.create(cls_attr, descriptor_source)
 
         # member_get with obj=NULL returns self.
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L162-L164
         if isinstance(cls_attr, types.MemberDescriptorType):
-            descriptor_source = (
-                self.get_source_by_walking_mro(tx, name)
-                if self.source is not None
-                else None
-            )
+            descriptor_source = self.cls_descriptor_source(tx, name)
             return variables.MemberDescriptorVariable.create(
                 cls_attr, descriptor_source
             )
 
         if is_namedtuple_field(cls_attr):
-            descriptor_source = (
-                self.get_source_by_walking_mro(tx, name)
-                if self.source is not None
-                else None
-            )
+            descriptor_source = self.cls_descriptor_source(tx, name)
             tg_vt = variables.TupleGetterVariable.create(cls_attr, descriptor_source)
             return tg_vt.tp_descr_get_impl(tx, None, self)
 
@@ -3662,9 +3679,25 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 raise
             handle_observed_exception(tx)
 
+        # Step 5b-7: dynamic fallback, __getattr__, AttributeError.
+        return self.generic_getattr_fallback(tx, name, type_attr, source)
+
+    def generic_getattr_fallback(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        type_attr: object,
+        source: Source | None,
+    ) -> VariableTracker:
+        """Steps 5b-7 of generic_getattr.
+
+        Reached when neither the type MRO nor the instance __dict__ gave a
+        value, or when a descriptor raised AttributeError and the class has
+        __getattr__.
+        """
         # Step 5b: Dynamic fallback for attributes that exist on the live
         # object but aren't visible to the static MRO walk or instance
-        # __dict__ check above.  This covers objects with custom storage
+        # __dict__ check in generic_getattr.  This covers objects with custom storage
         # backends (e.g. threading.local uses a per-thread dict not
         # accessible via obj.__dict__) and C extensions that store data
         # outside the normal Python object layout.
