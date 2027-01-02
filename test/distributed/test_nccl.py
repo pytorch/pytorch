@@ -40,6 +40,7 @@ from torch.testing._internal.common_symmem import (
 )
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_WINDOWS,
     lazy_skip_if,
@@ -111,6 +112,8 @@ broadcast_dtypes = (
 
 
 class TestNCCL(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     @skip_but_pass_in_sandcastle_if(IS_WINDOWS, "NCCL doesn't support Windows")
     def test_unique_id(self, device):
         uid = nccl.unique_id()
@@ -357,6 +360,8 @@ def _nccl_pad_op_launches(group, device) -> dict:
 @skip_if_rccl_lt_2_30_4
 @skip_if_rccl_symmem_not_compiled
 class NCCLSymmetricMemoryTest(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CUDA
+
     @property
     def device(self) -> torch.device:
         return torch.device("cuda", self.local_rank)
@@ -1664,6 +1669,8 @@ class NCCLSymmetricMemoryNccl2Test(MultiProcContinuousTest):
     on an nccl2 group raised "NCCL host communicator for group ... not found".
     """
 
+    hw_classification = HardwareClassification.CUDA
+
     backend_name = "nccl2"
 
     @property
@@ -1747,6 +1754,8 @@ class NCCLSymmetricMemoryNccl2Test(MultiProcContinuousTest):
 
 
 class NCCLSymmetricMemoryNcclLazyTest(NCCLSymmetricMemoryNccl2Test):
+    hw_classification = HardwareClassification.CUDA
+
     backend_name = "nccl-lazy"
 
 
@@ -1815,6 +1824,8 @@ class SymmMemCftHandleTest(MultiProcessTestCase):
     device-side `ncclCft` put/get/red family, so the handle only means anything
     for the group it was rendezvoused with.
     """
+
+    hw_classification = HardwareClassification.CUDA
 
     def setUp(self) -> None:
         super().setUp()
@@ -1924,6 +1935,8 @@ class SymmMemCftHandleTest(MultiProcessTestCase):
 @skip_if_rccl_symmem_not_compiled
 class NCCLSymmetricMemoryLifecycleTest(MultiProcessTestCase):
     """ROCm process-group teardown with retained symmetric-memory handles."""
+
+    hw_classification = HardwareClassification.CUDA
 
     def setUp(self) -> None:
         super().setUp()
@@ -2159,6 +2172,8 @@ class NCCLSymmetricMemoryCapabilityGateTest(MultiProcessTestCase):
     never taken. These spawn workers with NCCL_CUMEM_ENABLE=0.
     """
 
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self) -> None:
         super().setUp()
         # RCCL auto-enables cuMem on gfx1250 when NCCL_CUMEM_ENABLE is unset, so
@@ -2260,6 +2275,8 @@ class NCCLSymmetricMemorySubgroupTest(MultiProcessTestCase):
     does support, so the blanket skip is not hiding a broken subgroup path.
     """
 
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self) -> None:
         super().setUp()
         patch_env(self, NCCL_CUMEM_ENABLE="1", NCCL_WIN_ENABLE="1")
@@ -2321,6 +2338,8 @@ class NCCLOneSidedOpHandleTypeTest(MultiProcessTestCase):
     process-global and cannot be changed once used.
     """
 
+    hw_classification = HardwareClassification.CUDA
+
     def setUp(self) -> None:
         super().setUp()
         self._spawn_processes()
@@ -2370,6 +2389,8 @@ class NCCLOneSidedOpHandleTypeTest(MultiProcessTestCase):
 @skip_if_rccl_lt_2_30_4
 @skip_if_rccl_symmem_not_compiled
 class NCCLSymmetricMemoryRestartTest(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CUDA
+
     @property
     def device(self) -> torch.device:
         return torch.device("cuda", self.local_rank)
