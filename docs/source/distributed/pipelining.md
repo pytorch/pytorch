@@ -579,6 +579,107 @@ They do not change compute order, `RESHARD` placement, residency episodes, or
 collective counts. Applications should benchmark an explicit tuple when stage
 costs differ materially from the balanced model.
 
+### Controlling FSDP Resharding and Gradient Reduction
+
+By default, an FSDP-wrapped stage keeps its parameters unsharded, and its
+gradients unreduced in the reduce dtype, from its first microbatch until its
+final `REDUCE_GRAD`. Runtime schedules can reshard a whole stage's parameters
+earlier when it leaves the `max_active_stages` window, but its unreduced
+gradients remain until `REDUCE_GRAD`. Each FSDP module's construction-time
+`reshard_after_forward` still applies to forward. This minimizes FSDP
+communication. But each device then holds the unsharded parameters of every
+FSDP group on its resident stages and the unreduced gradients of every FSDP
+group on the stages that have started their backward, and a larger FSDP degree
+does not reduce that memory. With bf16 parameters and fp32 reduction, this is
+2 bytes per parameter of the resident stages plus 4 bytes per parameter of the
+stages with unreduced gradients, divided by the tensor-parallel degree.
+
+Pass a `torch.distributed.pipelining.FSDPPolicy` as `fsdp_policy` to
+trade more FSDP collectives for less memory. Each FSDP parameter group is one
+unit of the policy. A `fully_shard` call creates one group, or one per mesh
+when its `shard_placement_fn` selects several meshes, and a
+`fully_shard([a, b])` group spans both modules. Per group, with `m`
+microbatches:
+
+| `reshard` | `reduce` | Unsharded parameters | Unreduced gradients | All-gathers per step | Reduce-scatters per step |
+| --- | --- | --- | --- | --- | --- |
+| `"schedule"` | `"step"` | All groups of the resident stages | All groups | 1 | 1 |
+| `"schedule"` | `"microbatch"` | All groups of the resident stages | About 2 groups | 1 | `m` |
+| `"layer"` | `"step"` | About 2 groups | All groups | `2m` | 1 |
+| `"layer"` | `"microbatch"` | About 2 groups | About 2 groups | `2m` | `m` |
+
+The "about 2 groups" terms are the group that computes and the group whose
+all-gather or reduce-scatter overlaps with it, with FSDP's default prefetching.
+They assume that each group's post-backward hook runs as the group finishes its
+backward. A group whose inputs do not require gradients, such as a branch fed
+directly by the first stage's inputs, keeps its unsharded parameters and
+gradients until the backward of the microbatch finishes, so several such
+groups add up. The counts are for a group that runs one forward and one
+backward per microbatch, with no separate backward inside `loss_fn`. The
+all-gather counts
+assume `reshard_after_forward=False` for `"schedule"`, and runtime schedules
+whose `max_active_stages` window holds all of the rank's stages. Under
+`"layer"`, runtime schedules emit no `UNSHARD` or `RESHARD` actions, so
+`max_active_stages` and `unshard_lookahead` do not apply.
+
+```python
+from torch.distributed.pipelining import FSDPPolicy, Schedule1F1B
+
+schedule = Schedule1F1B(
+    stage,
+    n_microbatches=8,
+    loss_fn=loss_fn,
+    fsdp_policy=FSDPPolicy(reshard="layer", reduce="microbatch"),
+)
+```
+
+The policy sets the FSDP flags for the stage backward of each microbatch. A
+backward that `loss_fn` runs itself, for example in a chunked loss, manages its
+own FSDP settings.
+
+Start with `reduce="microbatch"`, which frees the gradient accumulators. Add
+`reshard="layer"` for the lowest parameter memory. Non-default policies require
+one full backward per stage and microbatch. Schedules that split the backward
+into input and weight passes (`ScheduleInterleavedZeroBubble`,
+`ScheduleZBVZeroBubble`, and `ScheduleDualPipeV`), stages with a `dw_builder`,
+and the compute-only executor of `PipelineScheduleMulti` itself accept only the
+default and raise `ValueError` for other policies.
+`reshard="layer"` also requires sharded parameters, so groups that only
+replicate them, such as `replicate()` modules, raise `ValueError`. Non-default
+policies apply through the stage module's FSDP state, so the stage module must
+be an FSDP root. A stage module that contains FSDP modules but is not one
+itself also raises `ValueError`. Apply `fully_shard` to the stage module as
+well.
+
+`reduce="microbatch"` changes how gradients accumulate. With `reduce="step"`,
+unreduced gradients accumulate unsharded in the reduce dtype
+(`MixedPrecisionPolicy.reduce_dtype` when set). With `reduce="microbatch"`, each
+reduce-scatter runs in the reduce dtype, but the running sum is held in the
+sharded gradient's dtype, so a narrower sharded gradient dtype increases
+rounding error and can overflow. Post-accumulate-grad hooks on the sharded
+parameters run once per microbatch instead of once per step. A hook that
+modifies parameters, for example an optimizer step in backward, must wait until
+every microbatch whose forward has run has finished its backward, since FSDP
+does not support modifying parameters between forward and backward.
+
+`reduce="microbatch"` also changes the order of gradient reductions. Each rank
+reduces in its own backward order, so every data-parallel rank must reduce the
+same groups in the same order. Each reduce-scatter includes only the parameters
+that received a gradient, so a parameter that some ranks do not use in a
+microbatch, such as an MoE expert that receives no tokens, needs
+`set_reduce_scatter_unused_params(True)` on its FSDP module. A group that some
+ranks do not use in a microbatch is not supported. At each stage's final
+gradient reduction, the data-parallel ranks all-gather a hash of the groups and
+parameters they reduced, in packing order, one small all-gather per reduction
+process group. At the end of `step()`, with one host synchronization, the ranks
+of each reduction process group whose hashes differ raise `RuntimeError`, after
+post-accumulate-grad hooks have run on the reduced gradients. This diagnostic
+catches mismatched reductions that complete; a mismatch that changes the number,
+size or dtype of the reductions can instead hang or fail in the collective. The
+check does not run during graph capture, e.g. with
+CUDA graphs, so captured steps and their replays are not checked. The default
+policy reduces all groups in a fixed order at the end of the step instead.
+
 ## Logging
 
 You can turn on additional logging using the `TORCH_LOGS` environment variable from [torch.\_logging](https://pytorch.org/docs/main/logging.html#module-torch._logging):
@@ -748,6 +849,10 @@ pipeline rank.
 ```{eval-rst}
 .. autoclass:: PipelineScheduleMulti
   :members:
+```
+
+```{eval-rst}
+.. autoclass:: torch.distributed.pipelining.FSDPPolicy
 ```
 
 ```{eval-rst}
