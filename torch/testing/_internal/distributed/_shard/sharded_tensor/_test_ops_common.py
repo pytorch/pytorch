@@ -17,27 +17,28 @@ from torch.distributed._shard.sharding_spec._internals import (
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 
-def _placement(rank):
-    if device_type == "cpu":
+def _placement(rank, dt=None):
+    dt = device_type if dt is None else dt
+    if dt == "cpu":
         return f"rank:{rank}/cpu"
-    return f"rank:{rank}/{device_type}:{rank}"
+    return f"rank:{rank}/{dt}:{rank}"
 
 
-def generate_chunk_sharding_specs_for_test(sharding_dim):
+def generate_chunk_sharding_specs_for_test(sharding_dim, device_type=None):
     return [
         ChunkShardingSpec(
             dim=sharding_dim,
-            placements=[_placement(0), _placement(1), _placement(2), _placement(3)],
+            placements=[_placement(r, device_type) for r in (0, 1, 2, 3)],
         ),
         # Test different ordering. (Case 1)
         ChunkShardingSpec(
             dim=sharding_dim,
-            placements=[_placement(2), _placement(3), _placement(0), _placement(1)],
+            placements=[_placement(r, device_type) for r in (2, 3, 0, 1)],
         ),
         # Test different ordering. (Case 2)
         ChunkShardingSpec(
             dim=sharding_dim,
-            placements=[_placement(3), _placement(0), _placement(1), _placement(2)],
+            placements=[_placement(r, device_type) for r in (3, 0, 1, 2)],
         ),
     ]
 
