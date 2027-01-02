@@ -3,6 +3,7 @@ import contextlib
 import copy
 import itertools
 import unittest
+from types import SimpleNamespace
 
 import torch
 from torch._dynamo import config as dynamo_config
@@ -1949,6 +1950,71 @@ class TestDynamicPatternMatcher(TestPatternMatcherBase):
         )
 
 
+class TestWoqInt8packCapabilityGate(TestCase):
+    """WOQ int8pack matchers gate on the backend's dispatcher kernel."""
+
+    @staticmethod
+    def _meta(dtype, device_type, size=None):
+        val = SimpleNamespace(dtype=dtype, device=torch.device(device_type))
+        if size is not None:
+            val.size = lambda: size
+            val.numel = lambda: sum(size)
+        return SimpleNamespace(meta={"val": val})
+
+    def test_default_kernels_match_previous_allowlist(self):
+        from torch._inductor.fx_passes.quantization import _supports_woq_int8pack_mm
+
+        self.assertTrue(_supports_woq_int8pack_mm("cpu"))
+        for device_type, is_available in (
+            ("cuda", torch.cuda.is_available),
+            ("xpu", torch.xpu.is_available),
+        ):
+            if is_available():
+                self.assertTrue(_supports_woq_int8pack_mm(device_type))
+        self.assertFalse(_supports_woq_int8pack_mm("not_a_device_type"))
+
+    def test_extra_check_follows_real_kernel_registration(self):
+        from torch._inductor.fx_passes import quantization
+
+        woq_match = SimpleNamespace(
+            kwargs={
+                "x": self._meta(torch.bfloat16, "privateuseone"),
+                "weight": self._meta(torch.int8, "privateuseone"),
+                "scales": self._meta(torch.bfloat16, "privateuseone"),
+            }
+        )
+        concat_match = SimpleNamespace(
+            kwargs={
+                "x": self._meta(torch.bfloat16, "privateuseone"),
+                "w1": self._meta(torch.int8, "privateuseone", (12, 256)),
+                "w2": self._meta(torch.int8, "privateuseone", (12, 256)),
+                "w3": self._meta(torch.int8, "privateuseone", (12, 256)),
+                "scales": self._meta(torch.bfloat16, "privateuseone", (36,)),
+            }
+        )
+        woq_check = quantization._is_valid_woq_optimization_pattern()
+        concat_check = (
+            quantization._is_valid_concat_linear_int8_woq_optimization_pattern()
+        )
+
+        with config.patch("cpp.enable_concat_linear", True):
+            self.assertFalse(woq_check(woq_match))
+            self.assertFalse(concat_check(concat_match))
+
+            with torch.library._scoped_library("aten", "IMPL") as lib:
+                lib.impl(
+                    "_weight_int8pack_mm",
+                    lambda *args, **kwargs: None,
+                    "PrivateUse1",
+                )
+                self.assertTrue(woq_check(woq_match))
+                self.assertTrue(concat_check(concat_match))
+
+            self.assertFalse(woq_check(woq_match))
+            self.assertFalse(concat_check(concat_match))
+
+
+instantiate_parametrized_tests(TestWoqInt8packCapabilityGate)
 instantiate_device_type_tests(
     TestPatternMatcherGeneric, globals(), allow_xpu=True, only_for=("cpu", "xpu")
 )

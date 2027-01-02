@@ -808,6 +808,27 @@ def estimate_nccl_collective_runtime(node: ir.IRNode) -> float:
     )
 
 
+def _get_collective_device(args: Any, kwargs: Any) -> torch.device | None:
+    """Return the device of the collective's input tensors, if known.
+
+    The collective's process group backend is resolved from the tensor device,
+    not from a hardcoded accelerator name, so CPU collectives on an accelerator
+    host and out-of-tree backends both route to their own backend.
+    """
+    device: torch.device | None = None
+
+    def record_device(inp: torch.fx.Node) -> None:
+        nonlocal device
+        if device is not None:
+            return
+        val = inp.meta.get("val", None)
+        if isinstance(val, torch.Tensor):
+            device = val.device
+
+    pytree.tree_map_only(torch.fx.Node, record_device, (args, kwargs))
+    return device
+
+
 def estimate_fx_collective_size(fx_node: torch.fx.Node) -> int:
     """Estimate the size of a collective operation in bytes, including inputs and outputs."""
     input_bytes = None
@@ -922,7 +943,10 @@ def estimate_nccl_collective_runtime_from_fx_node(
             # nccl estimator requires real process group
             return None
 
-        device = torch.device("cuda")
+        device = _get_collective_device(args, kwargs)
+        if device is None:
+            # No tensor metadata to identify the backend; use the analytical model.
+            return None
         try:
             backend = pg._get_backend(device)
         except RuntimeError:
