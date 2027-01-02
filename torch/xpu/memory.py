@@ -89,6 +89,50 @@ def caching_allocator_delete(mem_ptr: int) -> None:
     torch._C._xpu_xpuCachingAllocator_raw_delete(mem_ptr)
 
 
+def caching_allocator_enable(value: bool = True) -> None:
+    r"""Enable or disable the XPU caching allocator. On by default.
+
+    Args:
+        value (bool, optional): If ``True``, enables the caching allocator.
+            If ``False``, disables it so each allocation goes directly to
+            ``sycl::aligned_alloc_device``. Default: ``True``.
+
+    .. note::
+        - If ``PYTORCH_NO_XPU_MEMORY_CACHING=1`` is set in the environment,
+          caching stays disabled and ``caching_allocator_enable(True)`` has
+          no effect.
+        - XPU graph capture is not supported while the caching allocator is
+          disabled.
+        - Memory allocated with :func:`~torch.xpu.caching_allocator_alloc`
+          while caching is disabled must be freed with
+          :func:`~torch.xpu.caching_allocator_delete` while caching is still
+          disabled.
+    """
+    if _is_compiled():
+        torch._C._xpu_xpuCachingAllocator_enable(value)
+
+
+@contextlib.contextmanager
+def caching_allocator_disabled():
+    r"""Context manager that temporarily disables the XPU caching allocator.
+
+    Restores the previous enabled state on exit. See
+    :func:`~torch.xpu.caching_allocator_enable` for details and limitations
+    (including ``PYTORCH_NO_XPU_MEMORY_CACHING``, graph capture, and
+    :func:`~torch.xpu.caching_allocator_alloc` /
+    :func:`~torch.xpu.caching_allocator_delete` lifetime rules).
+    """
+    if not _is_compiled():
+        yield
+        return
+    prev = torch._C._xpu_xpuCachingAllocator_is_enabled()
+    caching_allocator_enable(False)
+    try:
+        yield
+    finally:
+        caching_allocator_enable(prev)
+
+
 def reset_peak_memory_stats(device: Device = None) -> None:
     r"""Reset the "peak" stats tracked by the XPU memory allocator.
 
@@ -738,6 +782,8 @@ __all__ = [
     "XPUPluggableAllocator",
     "caching_allocator_alloc",
     "caching_allocator_delete",
+    "caching_allocator_disabled",
+    "caching_allocator_enable",
     "change_current_allocator",
     "empty_cache",
     "get_per_process_memory_fraction",

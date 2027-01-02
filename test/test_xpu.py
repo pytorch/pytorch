@@ -47,6 +47,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     serialTest,
+    skipIfCachingAllocatorDisabled,
     skipIfCppFakeTensor,
     subtest,
     suppress_warnings,
@@ -1134,6 +1135,102 @@ print(torch.xpu.is_initialized())
             torch.xpu.memory_stats()["active_bytes.all.current"], prev_active_current
         )
         self.assertEqual(torch.xpu.memory_stats()["active_bytes.all.freed"], 1024)
+
+    @skipIfCachingAllocatorDisabled
+    def test_caching_allocator_enable(self):
+        def requested_bytes(size, stream=None):
+            start = torch.xpu.memory_stats()["requested_bytes.all.allocated"]
+            ptr = torch.xpu.caching_allocator_alloc(size, stream=stream)
+            finish = torch.xpu.memory_stats()["requested_bytes.all.allocated"]
+            torch.xpu.caching_allocator_delete(ptr)
+            return finish - start
+
+        torch.xpu.init()
+        size = 1024 * 1024
+        non_default_stream = torch.xpu.Stream()
+        self.assertTrue(torch._C._xpu_xpuCachingAllocator_is_enabled())
+
+        torch.xpu.caching_allocator_enable(False)
+        try:
+            self.assertFalse(torch._C._xpu_xpuCachingAllocator_is_enabled())
+            self.assertEqual(requested_bytes(size), 0)
+            self.assertEqual(requested_bytes(size, stream=non_default_stream), 0)
+        finally:
+            torch.xpu.caching_allocator_enable(True)
+        self.assertTrue(torch._C._xpu_xpuCachingAllocator_is_enabled())
+
+        cached_ptr = torch.xpu.caching_allocator_alloc(size)
+        active_before_free = torch.xpu.memory_stats()["active_bytes.all.current"]
+        with torch.xpu.caching_allocator_disabled():
+            self.assertFalse(torch._C._xpu_xpuCachingAllocator_is_enabled())
+            # Deleting a cached pointer while caching is disabled must still
+            # return it to the caching allocator rather than calling sycl::free.
+            torch.xpu.caching_allocator_delete(cached_ptr)
+            self.assertLess(
+                torch.xpu.memory_stats()["active_bytes.all.current"],
+                active_before_free,
+            )
+            self.assertEqual(requested_bytes(size), 0)
+            self.assertEqual(requested_bytes(size, stream=non_default_stream), 0)
+            prev_allocated = torch.xpu.memory_allocated()
+            a = torch.ones(size, device="xpu")
+            self.assertEqual((a + 1).sum().item(), 2 * size)
+            self.assertEqual(torch.xpu.memory_allocated(), prev_allocated)
+            del a
+        self.assertTrue(torch._C._xpu_xpuCachingAllocator_is_enabled())
+        self.assertEqual(requested_bytes(size), size)
+
+    def test_caching_allocator_disabled_graph_capture(self):
+        with torch.xpu.caching_allocator_disabled():
+            s = torch.xpu.Stream()
+            g = torch.xpu.XPUGraph()
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "XPU graph capture requires the XPU caching allocator, but it is disabled.",
+            ):
+                with torch.xpu.graph(g, stream=s):
+                    _ = torch.ones(1024, device="xpu")
+            x = torch.ones(1024, device="xpu")
+            self.assertEqual(x.sum().item(), 1024)
+
+    def test_caching_allocator_disabled_oom(self):
+        with torch.xpu.caching_allocator_disabled():
+            with self.assertRaises(torch.OutOfMemoryError):
+                torch.empty(1024 * 1024 * 1024 * 1024, device="xpu")
+
+    def test_caching_allocator_disabled_before_init(self):
+        script = """
+import torch
+with torch.xpu.caching_allocator_disabled():
+    assert not torch.xpu.is_initialized()
+    a = torch.ones(1024, device="xpu")
+    assert torch.xpu.memory_reserved() == 0, torch.xpu.memory_reserved()
+    del a
+assert torch._C._xpu_xpuCachingAllocator_is_enabled()
+"""
+        env = {
+            k: v for k, v in os.environ.items() if k != "PYTORCH_NO_XPU_MEMORY_CACHING"
+        }
+        subprocess.check_output([sys.executable, "-c", script], env=env)
+
+    def test_no_xpu_memory_caching_env(self):
+        script = """
+import torch
+assert not torch._C._xpu_xpuCachingAllocator_is_enabled()
+torch.xpu.caching_allocator_enable(True)
+assert not torch._C._xpu_xpuCachingAllocator_is_enabled()
+a = torch.ones(1024, device="xpu")
+b = torch.empty(0, device="xpu")
+ptr = torch.xpu.caching_allocator_alloc(1024)
+assert (a * 2).sum().item() == 2048
+torch.xpu.caching_allocator_delete(ptr)
+del a, b
+torch.xpu.synchronize()
+assert torch.xpu.memory_reserved() == 0, torch.xpu.memory_reserved()
+assert torch.xpu.memory_stats()["allocation.all.allocated"] == 0
+"""
+        env = dict(os.environ, PYTORCH_NO_XPU_MEMORY_CACHING="1")
+        subprocess.check_output([sys.executable, "-c", script], env=env)
 
     @unittest.skipIf(not TEST_MULTIXPU, "only one GPU detected")
     def test_device_memory_allocated(self):
