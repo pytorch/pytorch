@@ -275,6 +275,10 @@ class PostGradBatchLinearFusion(BatchFusion):
         return batch_key
 
     def fuse(self, graph: torch.fx.GraphModule, subset: list[torch.fx.Node]):
+        """
+        Replace the subset's mm/addmm nodes with slices of one bmm, plus an add
+        of each bias. A returned bias-free slice gets its own contiguous copy.
+        """
         batch_inputs = []
         batch_weights = []
         batch_biases = []
@@ -316,6 +320,7 @@ class PostGradBatchLinearFusion(BatchFusion):
             fused_bmm.meta["val"] = aten.bmm(
                 fused_inputs_meta_val, fused_weights_meta_val
             )
+        visible_outputs = BatchLinearLHSFusion._user_visible_outputs(subset[0].graph)
         for i, original_mm in enumerate(batch_nodes):
             has_bias = False
             with graph.inserting_after(fused_bmm):  # type: ignore[operator]
@@ -352,6 +357,17 @@ class PostGradBatchLinearFusion(BatchFusion):
                             batch_biases_meta[i]["val"], new_mm.meta["val"]
                         )
             new_mm_cont = new_bias_add if has_bias else new_mm  # type: ignore[possibly-undefined]
+            if not has_bias and BatchLinearLHSFusion._reaches_user_visible_output(
+                original_mm, original_mm.graph, visible_outputs
+            ):
+                # Returned as is, the bmm slice would share storage with the
+                # other returned members, where eager returns separate tensors.
+                with graph.inserting_after(new_mm):  # type: ignore[operator]
+                    new_mm_cont = graph.call_function(  # type: ignore[operator]
+                        aten.clone.default,
+                        args=(new_mm,),
+                        kwargs={"memory_format": torch.contiguous_format},
+                    )
             original_mm.replace_all_uses_with(new_mm_cont)
             new_mm_cont.meta.update(original_mm.meta)
             graph.erase_node(original_mm)  # type: ignore[operator]
