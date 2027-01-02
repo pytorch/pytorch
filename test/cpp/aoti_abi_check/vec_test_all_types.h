@@ -9,6 +9,7 @@
 #include <float.h>
 #include <gtest/gtest.h>
 #include <math.h>
+#include <torch/headeronly/util/MathConstants.h>
 #include <torch/headeronly/util/bit_cast.h>
 #include <torch/headeronly/util/irange.h>
 #include <algorithm>
@@ -1249,6 +1250,26 @@ std::enable_if_t<is_complex<Complex<T>>::value, Complex<T>> local_log2(
 }
 
 template <typename T>
+T local_lgamma(T x) {
+#if defined(_WIN32) && \
+    (defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512))
+  // UCRT lgamma loses accuracy near negative poles. DEFAULT uses UCRT
+  // itself, so only use reflection when testing a vector implementation.
+  // https://developercommunity.visualstudio.com/t/UCRT-lgammadouble-loses-accuracy-one-U/11190697
+  if (x < -1) {
+    const double r = std::remainder(static_cast<double>(x), 1.0);
+    // UCRT errors exceeded the test tolerance up to ~0.0015 from -6.
+    if (r != 0 && std::abs(r) < 0.002) {
+      constexpr double pi = torch::headeronly::pi<double>;
+      return static_cast<T>(
+          std::log(pi / std::abs(std::sin(pi * r))) - std::lgamma(1.0 - x));
+    }
+  }
+#endif
+  return std::lgamma(x);
+}
+
+template <typename T>
 std::enable_if_t<!is_complex<T>::value, T> local_abs(T x) {
   return std::abs(x);
 }
@@ -1506,6 +1527,32 @@ test_vec::VecMask<T, N> generate_vec_mask(int seed) {
   ValueGen<uint64_t> generator(0, (1ULL << size) - 1, seed);
   auto bitmask = generator.get();
   return create_vec_mask<T, N>(bitmask);
+}
+
+template <typename T>
+TestingCase<T> createLGammaTestCase() {
+  using UVT = UvalueType<T>;
+  UVT tolerance = getDefaultTolerance<UVT>();
+  // double: 2e+305  float: 4e+36 (https://sleef.org/purec.xhtml#eg)
+  UVT maxCorrect = std::is_same_v<UVT, float> ? (UVT)4e+36 : (UVT)2e+305;
+  auto builder = TestingCase<T>::getBuilder();
+#if defined(_WIN32) && \
+    (defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512))
+  // Independent 90-digit mpmath references for two UCRT failures.
+  if constexpr (std::is_same_v<UVT, float>) {
+    builder.addCustom({{std::nextafter(-53.0f, 0.0f)}, -147.85446f});
+  } else {
+    builder.addCustom({{std::nextafter(-100.0, 0.0)}, -331.85460524980596});
+  }
+#endif
+  return builder
+      .addDomain(
+          CheckWithinDomains<UVT>{{{(UVT)-100, (UVT)0}}, true, tolerance})
+      .addDomain(
+          CheckWithinDomains<UVT>{{{(UVT)0, (UVT)1000}}, true, tolerance})
+      .addDomain(
+          CheckWithinDomains<UVT>{{{(UVT)1000, maxCorrect}}, true, tolerance})
+      .setTestSeed(TestSeed());
 }
 
 template <typename T>
