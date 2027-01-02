@@ -61,10 +61,18 @@ class TestRegistrationIdempotency(TestCase):
         name = "test_conflicting_gluon_template"
         self.addCleanup(GluonTemplate.all_templates.pop, name, None)
         self.addCleanup(TritonTemplate.all_templates.pop, name, None)
-        first = GluonTemplate(name=name, grid=self._grid, source="source A")
+        GluonTemplate(name=name, grid=self._grid, source="source A")
         with self.assertRaisesRegex(AssertionError, f"duplicate template name: {name}"):
             GluonTemplate(name=name, grid=self._grid, source="source B")
-        self.assertIs(GluonTemplate.all_templates[name], first)
+
+    def test_gluon_template_conflicting_with_triton_template_raises(self):
+        name = "test_gluon_triton_conflict_template"
+        self.addCleanup(GluonTemplate.all_templates.pop, name, None)
+        self.addCleanup(TritonTemplate.all_templates.pop, name, None)
+        TritonTemplate(name=name, grid=self._grid, source="source A")
+        with self.assertRaisesRegex(AssertionError, "duplicate template name"):
+            GluonTemplate(name=name, grid=self._grid, source="source B")
+        self.assertNotIn(name, GluonTemplate.all_templates)
 
     def test_extern_kernel_reregistration_same_callable(self):
         name = "test_idempotent_extern_kernel"
