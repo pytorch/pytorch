@@ -111,7 +111,7 @@ from .bytecode_transformation import (
     unique_id_unbound_in,
 )
 from .codegen import PyCodegen
-from .current_scope_id import enter_new_scope
+from .current_scope_id import current_scope_id, enter_new_scope
 from .device_interface import get_interface_for_device
 from .exc import (
     BackendCompilerFailed,
@@ -1789,6 +1789,7 @@ class OutputGraph(OutputGraphCommon):
         description: str | None = None,
     ) -> Generator["SubgraphTracer", None, None]:
         new_scope_ctx = enter_new_scope()
+        tracer: SubgraphTracer | None = None
         try:
             if prior_tracer:
                 # Lineage MUST stay preserved
@@ -1808,10 +1809,22 @@ class OutputGraph(OutputGraphCommon):
                     description=description,
                 )
             )
+            tracer.scope_id = current_scope_id()
             self.tracers.append(tracer)
             yield tracer
         finally:
             new_scope_ctx.__exit__(None, None, None)
+            if (
+                tracer is not None
+                and tracer.parent is not None
+                and tracer.parent.parent is not None
+            ):
+                tracer.parent.traced_sources.update(tracer.traced_sources)
+                child_min = tracer.min_sourceless_mutable_read_scope
+                if child_min is not None and child_min < tracer.parent.scope_id:
+                    parent_min = tracer.parent.min_sourceless_mutable_read_scope
+                    if parent_min is None or child_min < parent_min:
+                        tracer.parent.min_sourceless_mutable_read_scope = child_min
             self.tracers.pop()
 
     @property
