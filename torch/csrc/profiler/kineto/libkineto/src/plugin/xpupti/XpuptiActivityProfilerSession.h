@@ -17,12 +17,15 @@
 #include "XpuptiProfilerMacros.h"
 #include "libkineto.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -86,7 +89,14 @@ class XpuptiActivityProfilerSession
  private:
   void checkTimestampOrder(const ITraceActivity* act1);
   void removeCorrelatedPtiActivities(const ITraceActivity* act1);
+  static constexpr std::string_view kOutsideWindowError =
+      "TraceActivity outside of profiling window: ";
   bool outOfRange(const ITraceActivity* act);
+  // A record of the call that launched device work under its correlation id:
+  // the runtime call, or the Level Zero call, which is the only one for work
+  // submitted to Level Zero directly.
+  static bool isLaunch(ActivityType type);
+  void reportErrors();
   int64_t getMappedQueueId(uint64_t sycl_queue_id);
   const ITraceActivity* linkedActivity(
       int32_t correlationId,
@@ -156,6 +166,68 @@ class XpuptiActivityProfilerSession
       libkineto::GenericTraceActivity*>
       userAnnotationsByStream_;
   std::vector<std::string> errors_;
+
+  // Trace records outside the profiling window, and the time they span.
+  struct DroppedRecords {
+    int64_t records = 0;
+    int64_t deviceWork = 0;
+    int64_t start = std::numeric_limits<int64_t>::max();
+    int64_t end = std::numeric_limits<int64_t>::min();
+
+    void add(int64_t recordStart, int64_t recordEnd, bool onDevice) {
+      records++;
+      deviceWork += onDevice;
+      start = std::min(start, recordStart);
+      end = std::max(end, recordEnd);
+    }
+  };
+  // Where a record outside the profiling window came from. Ordered by weight:
+  // of two records of one launch, the lower phase wins.
+  enum class Phase : uint8_t { ProfiledSteps, Warmup, AfterWindow };
+  // Trace records checked against the profiling window (PTI's own overhead
+  // records not included), and those outside it: recorded during warmup,
+  // belonging to the profiled steps yet outside the window, or recorded after
+  // the window ended, before the plugin stopped collecting.
+  struct WindowCounts {
+    int64_t records = 0;
+    int64_t deviceWork = 0;
+    DroppedRecords warmup;
+    DroppedRecords misplaced;
+    DroppedRecords afterWindow;
+
+    DroppedRecords& of(Phase phase) {
+      switch (phase) {
+        case Phase::Warmup:
+          return warmup;
+        case Phase::AfterWindow:
+          return afterWindow;
+        case Phase::ProfiledSteps:
+          break;
+      }
+      return misplaced;
+    }
+  };
+  // Dropped device work is sorted by its launch, which may come later in the
+  // trace, so it waits for reportErrors().
+  struct DroppedDeviceWork {
+    int64_t correlationId;
+    int64_t start;
+    int64_t end;
+    bool startedBeforeWindow;
+  };
+  // What processTrace() gathers for the report of one trace.
+  struct TraceReport {
+    WindowCounts counts;
+    std::vector<DroppedDeviceWork> droppedDeviceWork;
+    // Launch records outside the window, by correlation id. The launches kept
+    // inside it are in traceBuffer_.
+    std::unordered_map<int64_t, Phase> droppedLaunches;
+    // Device work counted as warmup only by its device time: no launch record
+    // says where it was launched.
+    int64_t unlaunchedWarmup = 0;
+    size_t firstError = 0;
+  };
+  TraceReport report_;
 
   libkineto::getLinkedActivityCallback cpuActivity_;
 

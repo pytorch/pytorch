@@ -3,7 +3,10 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from collections import defaultdict
 
@@ -100,6 +103,104 @@ class XpuProfilerTest(TestCase):
             self.assertTrue("xpu_runtime" in count_cats)
             self.assertTrue("xpu_driver" in count_cats)
             self.assertTrue("kernel" in count_cats)
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_warmup_records_are_dropped_quietly(self):
+        # PTI already records during warmup, and Kineto drops those records as
+        # outside the profiling window. That is expected: it is only a debug
+        # note, never a warning or an error. Kineto logs to stderr, so the
+        # trace is taken in a subprocess whose stderr goes to a file.
+        script = textwrap.dedent(
+            """
+            import os
+            import sys
+            import time
+
+            log_path = sys.argv[1]
+            with open(log_path, "w") as log:
+                os.dup2(log.fileno(), 2)
+
+            import torch
+
+
+            def logged(text):
+                with open(log_path) as log:
+                    return text in log.read()
+
+
+            t = torch.empty(1000, dtype=torch.int, device="xpu")
+            xpu_events = []
+            if sys.argv[2:] == ["wait-for-config"]:
+                # Kineto applies the config file on a thread it starts with the
+                # first profile, and says so in the log once it has.
+                xpu_only = [torch.profiler.ProfilerActivity.XPU]
+                with torch.profiler.profile(activities=xpu_only):
+                    pass
+                deadline = time.monotonic() + 120
+                while not logged("Detected base config change"):
+                    if time.monotonic() > deadline:
+                        sys.exit("Kineto did not apply KINETO_CONFIG")
+                    time.sleep(0.05)
+
+            def ready(p):
+                xpu = torch.profiler.DeviceType.XPU
+                xpu_events.append(sum(e.device_type == xpu for e in p.events()))
+
+            schedule = torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1)
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.XPU],
+                schedule=schedule,
+                on_trace_ready=ready,
+            ) as p:
+                for _ in range(2):
+                    t.zero_()
+                    torch.xpu.synchronize()
+                    p.step()
+            print(xpu_events[0])
+            """
+        )
+
+        def run(*args, **env):
+            with tempfile.TemporaryDirectory() as tmp:
+                log_path = os.path.join(tmp, "stderr.log")
+                result = subprocess.run(
+                    [sys.executable, "-c", script, log_path, *args],
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, **env},
+                    # A hung child must fail this test, not the whole shard.
+                    timeout=300,
+                )
+                log = ""
+                if os.path.exists(log_path):
+                    with open(log_path) as f:
+                        log = f.read()
+            self.assertEqual(result.returncode, 0, result.stderr + log)
+            self.assertGreater(int(result.stdout.split()[-1]), 0)
+            # The plugin's report on records outside the window.
+            return [
+                line
+                for line in log.splitlines()
+                if "XPU trace records" in line and "profiling window" in line
+            ]
+
+        reports = run(KINETO_LOG_LEVEL="1")
+        self.assertEqual(reports, [])
+
+        # With VLOG on, the debug note shows that the warmup records were seen.
+        # Closed before the child starts: on Windows an open temporary file
+        # cannot be opened again.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "kineto.conf")
+            with open(config, "w") as f:
+                f.write("VERBOSE_LOG_LEVEL=0\n")
+            reports = run("wait-for-config", KINETO_LOG_LEVEL="0", KINETO_CONFIG=config)
+        warmup = [line for line in reports if "came from warmup" in line]
+        self.assertEqual(len(warmup), 1, reports)
+        # Records from after the window ended are a debug note too.
+        for line in reports:
+            if line not in warmup:
+                self.assertIn("came after the profiled steps", line, reports)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler_overhead(self):
