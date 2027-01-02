@@ -2671,6 +2671,47 @@ class TestOperatorsDevice(TestCase):
                 ):
                     vjp(f, torch.randn_like(without_grad))
 
+    @ops(
+        [op for op in autograd_function_db if op.supports_forward_ad],
+        allowed_dtypes=(torch.float64,),
+    )
+    @skipOps(
+        {
+            # ScaleGrad loses the derivative of the incoming tangent itself.
+            xfail("ScaleGradGenVmapAutogradFunction"),
+            # Nested forward AD loses derivatives through saved tensors (#197867).
+            xfail("CubeGenVmapAutogradFunction"),
+            xfail("MulGenVmapAutogradFunction"),
+            xfail("NumpyCubeAutogradFunction"),
+            xfail("NumpyExpMarkDirtyAutogradFunction"),
+            xfail("NumpyMulAutogradFunction"),
+        }
+    )
+    def test_jacfwdjacfwd(self, device, dtype, op):
+        def check_sample(sample):
+            fn, primals = normalize_op_input_output(op, sample)
+
+            tangents = tree_map(torch.randn_like, primals)
+
+            # A curved path gives even linear Functions a nonzero second
+            # derivative. Keep the direction fixed across all evaluations.
+            def shifted(t):
+                scale = t + 0.5 * t.square()
+                return fn(*(x + scale * v for x, v in zip(primals, tangents)))
+
+            # Some jvp rules intentionally differ from the forward (e.g.
+            # ScaleGradGenVmap), so finite-difference the first jacfwd.
+            first = torch.func.jacfwd(shifted)
+            t = torch.zeros((), device=device, dtype=dtype)
+            eps = 1e-5
+            expected = tree_map(
+                lambda a, b: (a - b) / (2 * eps), first(t + eps), first(t - eps)
+            )
+            self.assertEqual(torch.func.jacfwd(first)(t), expected)
+
+        for sample in op.sample_inputs(device, dtype, requires_grad=True):
+            check_sample(sample)
+
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
     # NOTE: [three-transform testing]
     # We only test the autograd_function_db tests here.
