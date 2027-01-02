@@ -1713,6 +1713,17 @@ class TestAutograd(TestCase):
         # so that would be ((1 - 2) / 5 + 0.5) * 10 = 3
         self.assertEqual(torch.tensor([3.0, 3.0, 3.0]), tensor.grad)
 
+    def test_hook_result_class_lookup_error(self):
+        class InvalidResult:
+            @property
+            def __class__(self):
+                raise RuntimeError("class lookup failed")
+
+        x = torch.ones(2, requires_grad=True)
+        x.register_hook(lambda grad: InvalidResult())
+        with self.assertRaisesRegex(RuntimeError, "class lookup failed"):
+            x.sum().backward()
+
     def test_hook_with_no_name(self):
         # Create a hook that do not have a __name__ attribute
         class MyHookClass:
