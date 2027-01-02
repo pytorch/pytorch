@@ -95,6 +95,7 @@ from ._aot_autograd._partitioner_rng import (
     thread_graphsafe_rng_from_hops,
 )
 from ._aot_autograd._partitioner_utils import (
+    _debug_validate_partitioned_saved_outputs,
     _has_tag_is_backward,
     _has_tag_is_forward,
     _has_tag_must_be_in_backward,
@@ -685,6 +686,9 @@ def default_partition(
     fw_module = thread_graphsafe_rng_from_hops(fw_module, is_backward=False)
     if len(node_info.required_bw_nodes) > 0:
         bw_module = thread_graphsafe_rng_from_hops(bw_module, is_backward=True)
+
+    if config.debug_assert:
+        _debug_validate_partitioned_saved_outputs(fw_module, bw_module, num_fwd_outputs)
 
     return fw_module, bw_module
 
@@ -1585,6 +1589,8 @@ def min_cut_rematerialization_partition(
             counts.items(), key=operator.itemgetter(1), reverse=True
         )
         log.info("Count of Ops Rematerialized: %s", rematerialized_ops)
+    if config.debug_assert:
+        _debug_validate_partitioned_saved_outputs(fw_module, bw_module, num_fwd_outputs)
     return fw_module, bw_module
 
 

@@ -1891,6 +1891,277 @@ class TestAOTAutogradLayouts(TestCase):
                         is_inference=False,
                     )
 
+    def test_debug_validate_partitioned_saved_outputs(self):
+        from torch._functorch._aot_autograd._partitioner_utils import (
+            _debug_validate_partitioned_saved_outputs,
+        )
+        from torch._library.fake_class_registry import FakeScriptObject
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        s0 = shape_env.create_unbacked_symint()
+        s1 = shape_env.create_unbacked_symint()
+        opq_val = FakeScriptObject(object(), "dummy_opaque", None)
+        opq_val2 = FakeScriptObject(object(), "dummy_opaque2", None)
+
+        meta_by_name = {
+            "vc": {"val": torch.empty(2, dtype=torch.float32)},
+            "vc_same_rank": {"val": torch.empty(3, dtype=torch.float32)},
+            "vc2": {"val": torch.empty(2, 2, dtype=torch.float16)},
+            "no_vc": {
+                "saved_tensor_with_no_vc_check": True,
+                "val": torch.empty(2, dtype=torch.float32),
+            },
+            "opq": {"val": opq_val},
+            "opq2": {"val": opq_val2},
+            "sym": {"val": s0},
+            "sym2": {"val": s1},
+        }
+
+        def make_fw_bw(fw_order, bw_order, descs=None, extra_bw_ph=None):
+            fw_g = fx.Graph()
+            fw_user = fw_g.placeholder("user_out")
+            fw_saved = []
+            for name in fw_order:
+                n = fw_g.placeholder(name)
+                n.meta.update(meta_by_name[name])
+                fw_saved.append(n)
+            out_n = fw_g.output((fw_user, *fw_saved))
+            if descs is not None:
+                out_n.meta["desc"] = descs
+
+            bw_g = fx.Graph()
+            bw_ps = []
+            for name in bw_order:
+                p = bw_g.placeholder(name)
+                p.meta.update(meta_by_name[name])
+                bw_ps.append(p)
+            if extra_bw_ph is not None:
+                bw_g.placeholder(extra_bw_ph)
+            bw_g.placeholder("tangents_1")
+            bw_g.output((bw_ps[0],))
+            return fx.GraphModule({}, fw_g), fx.GraphModule({}, bw_g)
+
+        valid_descs = [
+            PlainAOTOutput(0),
+            SavedForBackwardsAOTOutput(0),
+            SavedForBackwardsNoVcCheckAOTOutput(1),
+            SavedForBackwardsAOTOutput(2),
+            SavedForBackwardsAOTOutput(3),
+        ]
+        fw_ok, bw_ok = make_fw_bw(
+            ("vc", "no_vc", "opq", "sym"),
+            ("sym", "vc", "no_vc", "opq"),
+            descs=valid_descs,
+        )
+        _debug_validate_partitioned_saved_outputs(fw_ok, bw_ok, num_fwd_outputs=1)
+
+        with self.subTest("fw_out_of_order"):
+            fw_m, bw_m = make_fw_bw(
+                ("no_vc", "vc", "opq", "sym"), ("sym", "vc", "no_vc", "opq")
+            )
+            with self.assertRaisesRegex(
+                AssertionError,
+                r"FwOut\.SAVED_TENSORS_NO_VC, expected FwOut\.SAVED_TENSORS_VC",
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("bw_segment_mismatch"):
+            fw_m, bw_m = make_fw_bw(
+                ("vc", "no_vc", "opq", "sym"), ("sym", "no_vc", "vc", "opq")
+            )
+            with self.assertRaisesRegex(
+                AssertionError,
+                r"backward placeholder 1.*BwIn\.SAVED_TENSORS_NO_VC.*BwIn\.SAVED_TENSORS_VC",
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("missing_bw_saved_placeholder"):
+            fw_m, bw_m = make_fw_bw(("vc", "vc2", "sym"), ("sym", "vc"))
+            with self.assertRaisesRegex(
+                AssertionError,
+                r"tangents_1.*BwIn\.SAVED_TENSORS_VC.*missing saved backward input",
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("extra_bw_saved_placeholder"):
+            fw_m, bw_m = make_fw_bw(
+                ("vc", "sym"), ("sym", "vc"), extra_bw_ph="extra_saved"
+            )
+            with self.assertRaisesRegex(
+                AssertionError, r"extra_saved.*extra saved input"
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("within_segment_tensor_swap"):
+            fw_m, bw_m = make_fw_bw(("vc", "vc2", "sym"), ("sym", "vc2", "vc"))
+            with self.assertRaisesRegex(
+                AssertionError, r"saved tensor mismatch at BwIn\.SAVED_TENSORS_VC\[0\]"
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("same_dtype_rank_diff_shape_swap"):
+            fw_m, bw_m = make_fw_bw(
+                ("vc", "vc_same_rank", "sym"), ("sym", "vc_same_rank", "vc")
+            )
+            with self.assertRaisesRegex(
+                AssertionError,
+                r"saved tensor mismatch at BwIn\.SAVED_TENSORS_VC\[0\].*\(2,\).*\(3,\)",
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("swapped_saved_symints"):
+            fw_m, bw_m = make_fw_bw(("vc", "sym", "sym2"), ("sym2", "sym", "vc"))
+            with self.assertRaisesRegex(
+                AssertionError, r"saved SymInt mismatch at BwIn\.SAVED_SYMINTS\[0\]"
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("swapped_saved_opaque"):
+            fw_m, bw_m = make_fw_bw(("vc", "opq", "opq2"), ("vc", "opq2", "opq"))
+            with self.assertRaisesRegex(
+                AssertionError, r"saved opaque mismatch at BwIn\.SAVED_OPAQUE\[0\]"
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("wrong_desc_length"):
+            fw_m, bw_m = make_fw_bw(
+                ("vc", "no_vc", "opq", "sym"),
+                ("sym", "vc", "no_vc", "opq"),
+                descs=valid_descs[:-1],
+            )
+            with self.assertRaisesRegex(
+                AssertionError, r"output desc length \(4\) != output count \(5\)"
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("wrong_desc_idx"):
+            bad_idx_descs = list(valid_descs)
+            bad_idx_descs[2] = SavedForBackwardsNoVcCheckAOTOutput(5)
+            fw_m, bw_m = make_fw_bw(
+                ("vc", "no_vc", "opq", "sym"),
+                ("sym", "vc", "no_vc", "opq"),
+                descs=bad_idx_descs,
+            )
+            with self.assertRaisesRegex(
+                AssertionError,
+                r"saved desc\[1\] is SavedForBackwardsNoVcCheckAOTOutput\(idx=5\), "
+                r"expected SavedForBackwardsNoVcCheckAOTOutput\(idx=1\)",
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+        with self.subTest("wrong_desc_class"):
+            bad_cls_descs = list(valid_descs)
+            bad_cls_descs[2] = SavedForBackwardsAOTOutput(1)
+            fw_m, bw_m = make_fw_bw(
+                ("vc", "no_vc", "opq", "sym"),
+                ("sym", "vc", "no_vc", "opq"),
+                descs=bad_cls_descs,
+            )
+            with self.assertRaisesRegex(
+                AssertionError,
+                r"saved desc\[1\] is SavedForBackwardsAOTOutput\(idx=1\), "
+                r"expected SavedForBackwardsNoVcCheckAOTOutput\(idx=1\)",
+            ):
+                _debug_validate_partitioned_saved_outputs(fw_m, bw_m, num_fwd_outputs=1)
+
+    @skipIfTorchDynamo(
+        "Invokes torch.compile directly with built-in partitioners to verify validator wiring"
+    )
+    def test_builtin_partitioners_validate_saved_outputs_under_debug_assert(self):
+        from unittest.mock import patch
+
+        from torch._functorch import partitioners as part_mod
+
+        class _StashNoVcFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                # Distinct compute-heavy ops so both default_partition and min_cut
+                # save both the VC tensor and the no-vc-check stashed tensor, plus
+                # a SymInt from the dynamic input shape used in backward.
+                stashed = torch.mm(x, x)
+                saved = torch.mm(x, x + 1.0)
+                ctx.stashed = stashed
+                ctx.n = x.shape[0]
+                ctx.save_for_backward(saved)
+                return (stashed + saved).sin()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (saved,) = ctx.saved_tensors
+                return (torch.mm(grad, ctx.stashed) + grad * saved) / ctx.n
+
+        def fn(x):
+            return _StashNoVcFn.apply(x)
+
+        for name, part_fn in (
+            ("default_partition", part_mod.default_partition),
+            (
+                "min_cut_rematerialization_partition",
+                part_mod.min_cut_rematerialization_partition,
+            ),
+        ):
+            seen_descs: list[list[object]] = []
+            seen_fw_last_val: list[object] = []
+            seen_bw_first_val: list[object] = []
+
+            def spy_fw(gm, example_inputs):
+                out_n = next(reversed(gm.graph.find_nodes(op="output")))
+                seen_descs.append(list(out_n.meta.get("desc", [])))
+                seen_fw_last_val.append(out_n.args[0][-1].meta.get("val"))
+                return gm
+
+            def spy_bw(gm, example_inputs):
+                first_ph = next(iter(gm.graph.find_nodes(op="placeholder")))
+                seen_bw_first_val.append(first_ph.meta.get("val"))
+                return gm
+
+            with (
+                self.subTest(partitioner=name),
+                functorch_config.patch(debug_assert=True),
+                patch.object(
+                    part_mod,
+                    "_debug_validate_partitioned_saved_outputs",
+                    wraps=part_mod._debug_validate_partitioned_saved_outputs,
+                ) as spy_validate,
+            ):
+                x0 = torch.randn(4, 4)
+                x = x0.clone().requires_grad_(True)
+                xe = x0.clone().requires_grad_(True)
+                cf = torch.compile(
+                    fn,
+                    backend=aot_autograd(
+                        fw_compiler=spy_fw,
+                        bw_compiler=spy_bw,
+                        partition_fn=part_fn,
+                    ),
+                    dynamic=True,
+                    fullgraph=True,
+                )
+                out = cf(x)
+                out.sum().backward()
+                oute = fn(xe)
+                oute.sum().backward()
+                self.assertEqual(out, oute)
+                self.assertEqual(x.grad, xe.grad)
+                self.assertEqual(spy_validate.call_count, 1)
+                self.assertEqual(len(seen_descs), 1)
+                vc_idxs = [
+                    i
+                    for i, d in enumerate(seen_descs[0])
+                    if type(d) is SavedForBackwardsAOTOutput
+                ]
+                no_vc_idxs = [
+                    i
+                    for i, d in enumerate(seen_descs[0])
+                    if type(d) is SavedForBackwardsNoVcCheckAOTOutput
+                ]
+                self.assertTrue(vc_idxs, f"missing VC desc in {seen_descs[0]}")
+                self.assertTrue(no_vc_idxs, f"missing no-vc desc in {seen_descs[0]}")
+                self.assertLess(vc_idxs[0], no_vc_idxs[0])
+                self.assertIsInstance(seen_fw_last_val[0], torch.SymInt)
+                self.assertIsInstance(seen_bw_first_val[0], torch.SymInt)
+
 
 def _make_arity_spy_compiler():
     seen_arities: list[tuple[int, int]] = []

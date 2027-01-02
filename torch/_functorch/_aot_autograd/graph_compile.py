@@ -101,6 +101,7 @@ from .layouts import (
     compiled_bw_out_layout,
     compiled_fw_in_layout,
     compiled_fw_out_layout,
+    ForwardOutputLayout,
     FwIn,
     FwOut,
 )
@@ -1197,6 +1198,38 @@ _SAVED_FW_OUT_SEGMENTS = (
     FwOut.SAVED_SYMINTS,
 )
 
+_SAVED_FW_OUT_DESC_CLS: dict[
+    FwOut, type[SavedForBackwardsAOTOutput | SavedForBackwardsNoVcCheckAOTOutput]
+] = {
+    FwOut.SAVED_TENSORS_VC: SavedForBackwardsAOTOutput,
+    FwOut.SAVED_TENSORS_NO_VC: SavedForBackwardsNoVcCheckAOTOutput,
+    FwOut.SAVED_OPAQUE: SavedForBackwardsAOTOutput,
+    FwOut.SAVED_SYMINTS: SavedForBackwardsAOTOutput,
+}
+
+
+def _unwrap_output_desc(desc: object) -> object:
+    unwrapped = desc
+    while isinstance(unwrapped, _SUBCLASS_OUTPUT_WRAPPERS):
+        unwrapped = unwrapped.base
+    return unwrapped
+
+
+def _validate_saved_fw_segment_order(
+    fw_layout: ForwardOutputLayout,
+    outputs: Sequence[Any],
+    *,
+    context: str,
+) -> None:
+    for seg in _SAVED_FW_OUT_SEGMENTS:
+        for i, out in zip(fw_layout[seg].indices(), fw_layout.extract(seg, outputs)):
+            actual = _classify_saved_for_bw_node(out)
+            if actual is not seg:
+                raise AssertionError(
+                    f"{context} {i} ({out!r}) classified as "
+                    f"FwOut.{actual.name}, expected FwOut.{seg.name} ({fw_layout!r})"
+                )
+
 
 def _debug_validate_fw_output_descriptors(
     fw_module: torch.fx.GraphModule,
@@ -1209,14 +1242,7 @@ def _debug_validate_fw_output_descriptors(
     output_node = next(reversed(fw_module.graph.find_nodes(op="output")))
     outputs = output_node.args[0]
     fw_layout.check_len(outputs)
-    for seg in _SAVED_FW_OUT_SEGMENTS:
-        for out in fw_layout.extract(seg, outputs):
-            actual = _classify_saved_for_bw_node(out)
-            if actual is not seg:
-                raise AssertionError(
-                    f"Saved forward output {out!r} classified as FwOut.{actual.name}, "
-                    f"expected FwOut.{seg.name}"
-                )
+    _validate_saved_fw_segment_order(fw_layout, outputs, context="Forward output")
     descs = output_node.meta.get("desc")
     if descs is None:
         return
@@ -1230,9 +1256,7 @@ def _debug_validate_fw_output_descriptors(
         for desc in fw_layout.extract(seg, descs):
             if desc is None:
                 continue
-            unwrapped = desc
-            while isinstance(unwrapped, _SUBCLASS_OUTPUT_WRAPPERS):
-                unwrapped = unwrapped.base
+            unwrapped = _unwrap_output_desc(desc)
             if not isinstance(unwrapped, expected):
                 raise AssertionError(
                     f"Descriptor {desc!r} (unwrapped: {unwrapped!r}) in "
