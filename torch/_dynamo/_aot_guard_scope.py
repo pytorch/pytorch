@@ -3,8 +3,9 @@ Which dict an ``aot_compile`` artifact's global guards resolve names against.
 
 ``_GuardScope`` names the three possibilities. ``_resolve_guard_scope`` finds the
 live namespace of a module's ``forward`` (or why there is none to use), and
-``_guard_source_globals`` / ``_recorded_guard_globals`` are the global names the
-kept guards certify and read.
+``_guard_source_globals`` / ``_recorded_guard_globals`` /
+``_check_time_guard_globals`` are the global names the kept guards certify,
+serialize, and read at check time.
 """
 
 import enum
@@ -78,17 +79,35 @@ def _guard_source_globals(output_graph: "OutputGraphGuardsState") -> set[str]:
 
 
 def _recorded_guard_globals(guards_state: "GuardsState") -> set[str]:
-    """Every global name the kept guards read at check time."""
-    # Wider than their originating_sources: the serialized global_scope is the
-    # serializer's own record of the names the kept guards resolve, so it also
-    # carries a DUPLICATE_INPUT's source_b and a cpp-form SHAPE_ENV guard's
-    # shape_env_sources. A SHAPE_ENV guard installed as a Python lambda reads
-    # its G['NAME'] operands from the same scope, and none of them reaches
-    # global_scope -- shape_env_sources is filled from the cpp code parts alone
-    # -- so they are recovered from the lambda's own text.
-    # A filter that drops SHAPE_ENV drops them too: the builder records
-    # shape_code_parts on the save pass only, which runs over the kept guards.
+    """Every global name recorded in the serialized guard state.
+
+    Includes ``output_graph.global_scope`` (kept-guard roots, ``DUPLICATE_INPUT``
+    ``source_b``, cpp-form ``SHAPE_ENV`` ``shape_env_sources``, build-time
+    ``guard_on_key_order`` entries, and the unconditionally serialized builtins
+    key) plus any ``G['NAME']`` operands from Python-fallback shape guards.
+    """
+    # A SHAPE_ENV guard installed as a Python lambda reads its G['NAME']
+    # operands from the same scope, and none of them reaches global_scope --
+    # shape_env_sources is filled from the cpp code parts alone -- so they are
+    # recovered from the lambda's own text. A filter that drops SHAPE_ENV drops
+    # them too: the builder records shape_code_parts on the save pass only,
+    # which runs over the kept guards.
     names = set(guards_state.output_graph.global_scope)
+    shape_code_parts = guards_state.shape_code_parts
+    if shape_code_parts is not None and shape_code_parts.python_fallback:
+        for expr in shape_code_parts.python_code_parts.exprs:
+            names.update(_SHAPE_GUARD_GLOBAL_RE.findall(expr))
+    return names
+
+
+def _check_time_guard_globals(guards_state: "GuardsState") -> set[str]:
+    """Global names read by kept guards at check time.
+
+    Unlike ``_recorded_guard_globals``, excludes names serialized solely for
+    build-time ``guard_on_key_order`` lookups and the unconditionally
+    serialized ``builtins_key`` unless a kept guard actually roots at it.
+    """
+    names = set(guards_state.check_time_guard_globals)
     shape_code_parts = guards_state.shape_code_parts
     if shape_code_parts is not None and shape_code_parts.python_fallback:
         for expr in shape_code_parts.python_code_parts.exprs:

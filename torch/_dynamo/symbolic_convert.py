@@ -135,6 +135,7 @@ from .funcname_cache import get_funcname
 from .guards import GuardBuilder, install_guard, strip_local_scope
 from .output_graph import (
     CodeOptions,
+    DynamoTracerOutput,
     GraphCompileReason,
     OutputGraph,
     StackLocalsMetadata,
@@ -4649,37 +4650,47 @@ class InstructionTranslator(InstructionTranslatorBase):
             package=package,
         )
 
-        self._throw_if_in_functorch()
+        try:
+            self._throw_if_in_functorch()
 
-        # as soon as we create the tracing context we should keep it active, so any calls
-        # into dynamo apis can rely on finding it
-        with tracing(self.output.tracing_context), self.set_current_tx():
-            self.one_graph: bool = one_graph
-            self.export = export
-            if self.export:
-                if not self.one_graph:
-                    raise AssertionError(
-                        "Export without one graph - something has gone wrong."
+            # as soon as we create the tracing context we should keep it active, so any calls
+            # into dynamo apis can rely on finding it
+            with tracing(self.output.tracing_context), self.set_current_tx():
+                self.one_graph: bool = one_graph
+                self.export = export
+                if self.export:
+                    if not self.one_graph:
+                        raise AssertionError(
+                            "Export without one graph - something has gone wrong."
+                        )
+
+                self._setup_symbolic_locals(f_code, f_locals, closure, export)
+
+                self.symbolic_torch_function_state = SymbolicTorchFunctionState(
+                    torch_function_mode_stack,
+                    skip_next=False,
+                )
+
+                self.symbolic_stream_state = SymbolicStreamState()
+
+                if export:
+                    # export gets confused if we never realize unused inputs
+                    # in export mode just eagerly realize everything
+                    self.symbolic_locals = variables.LazyVariableTracker.realize_all(
+                        self.symbolic_locals
                     )
-
-            self._setup_symbolic_locals(f_code, f_locals, closure, export)
-
-            self.symbolic_torch_function_state = SymbolicTorchFunctionState(
-                torch_function_mode_stack,
-                skip_next=False,
-            )
-
-            self.symbolic_stream_state = SymbolicStreamState()
-
-            if export:
-                # export gets confused if we never realize unused inputs
-                # in export mode just eagerly realize everything
-                self.symbolic_locals = variables.LazyVariableTracker.realize_all(
-                    self.symbolic_locals
-                )
-                self.symbolic_cellvars = variables.LazyVariableTracker.realize_all(
-                    self.symbolic_cellvars
-                )
+                    self.symbolic_cellvars = variables.LazyVariableTracker.realize_all(
+                        self.symbolic_cellvars
+                    )
+        except Exception:
+            # OutputGraph.__init__ already installed __builtins_dict___N and
+            # realize_all may have fakified earlier inputs. trace_frame's
+            # cleanup only runs once InstructionTranslator(...) returns.
+            self.output.compiler_trace_stack.close()
+            self.output.call_cleanup_hooks()
+            DynamoTracerOutput(self, error=True)._cleanup_output_graph()
+            self.f_locals = {}
+            raise
 
     def _setup_symbolic_locals(
         self,

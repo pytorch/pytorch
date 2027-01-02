@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import datetime
 import functools
+import gc
 import importlib
 import inspect
 import io
@@ -756,6 +757,25 @@ def keep_builtin_guards(guard_entries):
         )
         for g in guard_entries
     ]
+
+
+class _ReloadSubclassTensor(torch.Tensor):
+    SCALE = 3
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if kwargs is None:
+            kwargs = {}
+        with torch._C.DisableTorchFunctionSubclass():
+            if func is torch.sin:
+                return torch.cos(*args, **kwargs) * types[0].SCALE
+            return func(*args, **kwargs)
+
+
+class _WrappedSubclassTensor(torch.Tensor):
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        return super().__torch_function__(func, types, args, kwargs or {})
 
 
 class RepeatInterleaveModule(torch.nn.Module):
@@ -3765,7 +3785,7 @@ from user code:
         data = model._save_aot_compiled_module()
         torch._dynamo.reset()
         self._hide_leaked_dynamo_globals()
-        # The capture's own hook never reaches CleanupManager on this path, so
+        # _hide_leaked_dynamo_globals disowned the capture's hook above, so
         # stand in for a live compile that installed the key.
         hook = CleanupHook.create(globals(), key, _UNNAMED_SCOPE_NS)
         reloaded = AOTCompiledModel.deserialize(UnnamedScopeModule(), data)
@@ -6171,9 +6191,8 @@ from user code:
             # time and strip the name from whoever owns it by then.
             torch._dynamo.reset()
             for name in [k for k in list(g) if k.startswith("__builtins_dict__")]:
-                # Disown before deleting, as the other deleting sites here do:
-                # a capture takes ownership of the name even when, as with
-                # aot_compile, it registers no hook that could fire.
+                # Disown before deleting so any lingering hook cannot later pop
+                # a replacement binding installed under the same name.
                 CleanupHook.disown(g, name)
                 del g[name]
             before = set(CleanupManager.instance.values)
@@ -6183,20 +6202,30 @@ from user code:
                 result = action()
             return result, set(CleanupManager.instance.values) - before
 
-        # aot_compile registers no hook with CleanupManager, so this capture's
-        # ownership of the name can only ever be superseded, never fired.
         compiled_fn, capture_entries = with_a_fresh_counter(
             lambda: torch.compile(
                 target, fullgraph=True, backend="eager", options=options
             ).aot_compile(((x,), {}))
         )
-        self.assertEqual(capture_entries, set())
         guards_state = load_guards_state(compiled_fn._artifacts.guards_state)
         builtins_key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
+        capture_hook_names = {
+            h.name for i in capture_entries for h in CleanupManager.instance.values[i]
+        }
+        self.assertIn(builtins_key, capture_hook_names)
+        self.assertFalse(
+            any(
+                bytecode_transformation.is_compiled_fn_name(n)
+                for n in capture_hook_names
+            )
+        )
         kept = [str(guard) for guard in guards_state.output_graph.guards]
         self.assertEqual(any(builtins_key in k for k in kept), guard_reads_builtins)
         compiled_fn.save_compiled_function(self.path())
         del compiled_fn
+        for idx in capture_entries:
+            if idx in CleanupManager.instance.values:
+                CleanupManager.instance._remove_id(idx)
 
         def compile_live():
             live = torch.compile(target, fullgraph=True, backend="eager")
@@ -6231,6 +6260,462 @@ from user code:
                 bytecode_transformation, "_unique_id_counter", itertools.count()
             ):
                 self.assertEqual(compile_live()(x), expected)
+
+    def test_aot_compile_cleanup_lifetime_and_shutdown(self):
+        import subprocess
+        import textwrap
+
+        def fn(x):
+            if isinstance(x, torch.Tensor):
+                return x.sin() + 1
+            return x
+
+        x = torch.ones(3)
+        g = globals()
+
+        def compile_and_check_live():
+            compiled = torch.compile(
+                fn,
+                fullgraph=True,
+                backend="aot_eager",
+                options={"guard_filter_fn": keep_builtin_guards},
+            ).aot_compile(((x,), {}))
+            guards_state = load_guards_state(compiled._artifacts.guards_state)
+            key = guards_state.output_graph.name_of_builtins_dict_key_in_fglobals
+            self.assertIn(key, g)
+            gc.collect()
+            self.assertIn(key, g)
+            self.assertEqual(compiled(x), fn(x))
+            return key
+
+        builtins_key = compile_and_check_live()
+        gc.collect()
+        self.assertNotIn(builtins_key, g)
+
+        # Deterministic check that CleanupHook.__call__ tolerates interpreter
+        # shutdown when _cleanup_owners has already been cleared to None.
+        scope: dict[str, object] = {}
+        hook = CleanupHook.create(scope, "__test_shutdown_global__", object())
+        self.addCleanup(CleanupHook.disown, scope, "__test_shutdown_global__")
+        with patch.object(torch._dynamo.utils, "_cleanup_owners", None):
+            hook()
+
+        # Real interpreter exit with an aot_compile callable kept alive must not
+        # emit an ignored AttributeError from CleanupHook.__call__.
+        script = textwrap.dedent(
+            """
+            import gc
+            import torch
+
+            def fn(x):
+                return x.sin() + 1
+
+            x = torch.ones(3)
+            compiled = torch.compile(
+                fn, fullgraph=True, backend="aot_eager"
+            ).aot_compile(((x,), {}))
+            gc.collect()
+            torch.testing.assert_close(compiled(x), fn(x))
+            """
+        )
+        script_path = self.path() + "_shutdown.py"
+        with open(script_path, "w") as f:
+            f.write(script)
+        result = subprocess.run(
+            [sys.executable, script_path],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        self.assertNotIn("Exception ignored", result.stderr)
+        self.assertNotIn("AttributeError", result.stderr)
+
+    def test_aot_compile_in_process_reload_disowns_check_time_globals(self):
+        from torch._dynamo.utils import _cleanup_owners
+
+        self._hide_leaked_dynamo_globals()
+        g = globals()
+
+        # 1. ___unnamed_scope_* specialized only on a constant (absent from
+        # used_globals): reloading in place drops the original capture whose
+        # CleanupHook must be disowned by _seed_guard_scope.
+        ns = {"SCALE": 2}
+        exec("def helper(x): return x * SCALE", ns)
+        helper = ns["helper"]
+
+        class ConstantUnnamedScopeMod(torch.nn.Module):
+            def forward(self, x):
+                return helper(x) + 1
+
+        x = torch.randn(3, 3)
+        mod = torch.compile(
+            ConstantUnnamedScopeMod(),
+            fullgraph=True,
+            backend="eager",
+            options={"guard_filter_fn": keep_global_guards},
+        )
+        mod._aot_compile([ModelInput((x,), {}, [])])
+        (cap_u,) = mod.forward.compiled_results
+        gs_u = load_guards_state(cap_u._artifacts.guards_state)
+        (u_key,) = [
+            k
+            for k in gs_u.output_graph.global_scope
+            if k.startswith("___unnamed_scope_")
+        ]
+        self.assertNotIn(u_key, cap_u._artifacts.runtime_env.used_globals)
+        self.assertIn((id(g), u_key), _cleanup_owners)
+        data = mod._save_aot_compiled_module()
+        del cap_u, gs_u
+        mod._load_aot_compiled_module(data)
+        self.assertNotIn((id(g), u_key), _cleanup_owners)
+        self.assertIn(u_key, g)
+        self.assertEqual(mod(x), x * 2 + 1)
+
+        # 2. import_sources alias bound via install_global_by_id under the
+        # default guard_filter_fn (pre-bound canonical alias forces the
+        # install_global_by_id branch in import_source).
+        mod_name = "_aot_compile_reload_dyn_mod"
+        alias_name = f"__import_{mod_name}"
+        dyn_mod = types.ModuleType(mod_name)
+        dyn_mod.t = torch.randn(4, 3)
+        torch._dynamo.mark_dynamic(dyn_mod.t, 0, min=2)
+        sys.modules[mod_name] = dyn_mod
+        self.addCleanup(sys.modules.pop, mod_name, None)
+        g[alias_name] = object()
+        self.addCleanup(g.pop, alias_name, None)
+
+        class DynamicAliasMod(torch.nn.Module):
+            def forward(self, x):
+                import _aot_compile_reload_dyn_mod as dm
+
+                return x + dm.t.sum(0)
+
+        x_alias = torch.randn(3)
+        mod_alias = torch.compile(DynamicAliasMod(), fullgraph=True, backend="eager")
+        mod_alias._aot_compile([ModelInput((x_alias,), {}, [])])
+        (cap_a,) = mod_alias.forward.compiled_results
+        gs_a = load_guards_state(cap_a._artifacts.guards_state)
+        (a_key,) = [
+            k
+            for k in cap_a._artifacts.runtime_env.import_sources
+            if k.startswith(f"{alias_name}_")
+        ]
+        self.assertTrue(
+            any(a_key in expr for expr in gs_a.shape_code_parts.python_code_parts.exprs)
+        )
+        self.assertIn((id(g), a_key), _cleanup_owners)
+        data_alias = mod_alias._save_aot_compiled_module()
+        del cap_a, gs_a
+        mod_alias._load_aot_compiled_module(data_alias)
+        self.assertNotIn((id(g), a_key), _cleanup_owners)
+        self.assertIn(a_key, g)
+        self.assertEqual(mod_alias(x_alias), x_alias + dyn_mod.t.sum(0))
+
+        # 3. Other install_global* guard roots: _<id>_c<n> from type(x) on a
+        # torch.Tensor, and __subclass_* via load_compiled_function(f_globals=).
+        class TensorTypeMod(torch.nn.Module):
+            def forward(self, x):
+                t = type(x)
+                return x + (1 if hasattr(t, "sin") else 0)
+
+        mod_type = torch.compile(
+            TensorTypeMod(),
+            fullgraph=True,
+            backend="eager",
+            options={"guard_filter_fn": keep_global_guards},
+        )
+        mod_type._aot_compile([ModelInput((x,), {}, [])])
+        (cap_t,) = mod_type.forward.compiled_results
+        gs_t = load_guards_state(cap_t._artifacts.guards_state)
+        (t_key,) = [
+            k
+            for k in gs_t.output_graph.global_scope
+            if k.startswith("_") and not k.startswith("__")
+        ]
+        self.assertIn((id(g), t_key), _cleanup_owners)
+        data_type = mod_type._save_aot_compiled_module()
+        del cap_t, gs_t
+        mod_type._load_aot_compiled_module(data_type)
+        self.assertNotIn((id(g), t_key), _cleanup_owners)
+        self.assertIn(t_key, g)
+        self.assertEqual(mod_type(x), x + 1)
+
+        def fn_sub(t):
+            return torch.sin(t)
+
+        x_sub = torch.randn(3, 3).as_subclass(_ReloadSubclassTensor)
+        compiled_sub = torch.compile(
+            fn_sub,
+            fullgraph=True,
+            backend="eager",
+            options={"guard_filter_fn": keep_global_guards},
+        ).aot_compile(((x_sub,), {}))
+        gs_sub = load_guards_state(compiled_sub._artifacts.guards_state)
+        (sub_key,) = [
+            k for k in gs_sub.output_graph.global_scope if k.startswith("__subclass_")
+        ]
+        self.assertIn((id(g), sub_key), _cleanup_owners)
+        sub_path = self.path() + "_subclass"
+        compiled_sub.save_compiled_function(sub_path)
+        with open(sub_path, "rb") as f:
+            loaded_sub = torch.compiler.load_compiled_function(
+                f, f_globals=fn_sub.__globals__
+            )
+        del compiled_sub, gs_sub
+        gc.collect()
+        self.assertNotIn((id(g), sub_key), _cleanup_owners)
+        self.assertIn(sub_key, g)
+        self.assertEqual(loaded_sub(x_sub), fn_sub(x_sub))
+
+        # 4. A global recorded solely for build-time guard_on_key_order (no
+        # check-time guard under the default filter) must neither be disowned
+        # nor re-seeded into the live namespace on subsequent reloads.
+        ns_ko = {"D": {"a": torch.ones(4), "b": torch.ones(4) * 2}}
+        exec(
+            "def helper_ko(x):\n"
+            "    out = x\n"
+            "    for k in D:\n"
+            "        out = out + D[k]\n"
+            "    return out\n",
+            ns_ko,
+        )
+        helper_ko = ns_ko["helper_ko"]
+
+        class KeyOrderUnnamedScopeMod(torch.nn.Module):
+            def forward(self, x):
+                return helper_ko(x)
+
+        x_ko = torch.randn(4)
+        mod_ko = torch.compile(
+            KeyOrderUnnamedScopeMod(), fullgraph=True, backend="eager"
+        )
+        mod_ko._aot_compile([ModelInput((x_ko,), {}, [])])
+        (cap_ko,) = mod_ko.forward.compiled_results
+        gs_ko = load_guards_state(cap_ko._artifacts.guards_state)
+        ko_unnamed = [
+            k
+            for k in gs_ko.output_graph.global_scope
+            if k.startswith("___unnamed_scope_")
+        ]
+        self.assertEqual(len(ko_unnamed), 1)
+        ko_key = ko_unnamed[0]
+        data_ko = mod_ko._save_aot_compiled_module()
+        del cap_ko, gs_ko
+        self.assertIn((id(g), ko_key), _cleanup_owners)
+        mod_ko._load_aot_compiled_module(data_ko)
+        gc.collect()
+        self.assertNotIn((id(g), ko_key), _cleanup_owners)
+        self.assertNotIn(ko_key, g)
+        self.assertEqual(mod_ko(x_ko), x_ko + 3.0)
+        # Second reload after ko_key has been cleaned up must not seed it back.
+        mod_ko._load_aot_compiled_module(data_ko)
+        self.assertNotIn(ko_key, g)
+        self.assertEqual(mod_ko(x_ko), x_ko + 3.0)
+
+    def test_aot_compile_drop_before_load_reseeds_synthetic_globals(self):
+        from torch._dynamo.utils import _cleanup_owners
+
+        self._hide_leaked_dynamo_globals()
+        g = globals()
+
+        # 1. __subclass_* in bytecode external_refs (_WrappedSubclassTensor,
+        # which rewraps outputs via LOAD_GLOBAL __subclass_*) under both the
+        # default guard filter and keep_global_guards: dropping the original
+        # capture pops __subclass_* from fn.__globals__ before reload.
+        def fn_sub(t):
+            return torch.sin(t)
+
+        x_wrapped = _WrappedSubclassTensor(torch.randn(3, 3))
+        for label, options in (
+            ("default", {}),
+            ("keep_global_guards", {"guard_filter_fn": keep_global_guards}),
+        ):
+            compiled_sub = torch.compile(
+                fn_sub, fullgraph=True, backend="eager", options=options
+            ).aot_compile(((x_wrapped,), {}))
+            (sub_key,) = [
+                k
+                for k in compiled_sub._artifacts.runtime_env.external_refs
+                if k.startswith("__subclass_")
+            ]
+            self.assertIn(sub_key, g)
+            self.assertIn((id(g), sub_key), _cleanup_owners)
+            sub_path = f"{self.path()}_drop_sub_{label}"
+            compiled_sub.save_compiled_function(sub_path)
+            del compiled_sub
+            gc.collect()
+            self.assertNotIn(sub_key, g)
+            self.assertNotIn((id(g), sub_key), _cleanup_owners)
+
+            with open(sub_path, "rb") as f:
+                loaded_sub = torch.compiler.load_compiled_function(
+                    f, f_globals=fn_sub.__globals__
+                )
+            self.addCleanup(g.pop, sub_key, None)
+            out_sub = loaded_sub(x_wrapped)
+            self.assertIs(type(out_sub), _WrappedSubclassTensor)
+            self.assertEqual(out_sub, fn_sub(x_wrapped))
+
+        # 2. __subclass_* guarded at check time without appearing in
+        # external_refs (_ReloadSubclassTensor returns a plain Tensor): popped
+        # on collection before reload, then re-seeded from global_scope.
+        x_guard_sub = torch.randn(3, 3).as_subclass(_ReloadSubclassTensor)
+        compiled_gsub = torch.compile(
+            fn_sub,
+            fullgraph=True,
+            backend="eager",
+            options={"guard_filter_fn": keep_global_guards},
+        ).aot_compile(((x_guard_sub,), {}))
+        gs_gsub = load_guards_state(compiled_gsub._artifacts.guards_state)
+        (gsub_key,) = [
+            k for k in gs_gsub.output_graph.global_scope if k.startswith("__subclass_")
+        ]
+        self.assertNotIn(gsub_key, compiled_gsub._artifacts.runtime_env.external_refs)
+        self.assertIn(gsub_key, g)
+        gsub_path = self.path() + "_drop_guard_sub"
+        compiled_gsub.save_compiled_function(gsub_path)
+        del compiled_gsub, gs_gsub
+        gc.collect()
+        self.assertNotIn(gsub_key, g)
+
+        with open(gsub_path, "rb") as f:
+            loaded_gsub = torch.compiler.load_compiled_function(
+                f, f_globals=fn_sub.__globals__
+            )
+        self.addCleanup(g.pop, gsub_key, None)
+        self.assertIn(gsub_key, g)
+        self.assertEqual(loaded_gsub(x_guard_sub), fn_sub(x_guard_sub))
+
+        # 3. _<id>_c<n> from type(x) on a torch.Tensor under keep_global_guards:
+        # popped on collection before load_compiled_function runs, then
+        # re-seeded from the serialized guard scope.
+        def fn_type(x):
+            t = type(x)
+            return x + (1 if hasattr(t, "sin") else 0)
+
+        x = torch.randn(3, 3)
+        compiled_type = torch.compile(
+            fn_type,
+            fullgraph=True,
+            backend="eager",
+            options={"guard_filter_fn": keep_global_guards},
+        ).aot_compile(((x,), {}))
+        gs_type = load_guards_state(compiled_type._artifacts.guards_state)
+        (t_key,) = [
+            k
+            for k in gs_type.output_graph.global_scope
+            if k.startswith("_") and not k.startswith("__")
+        ]
+        self.assertIn(t_key, g)
+        type_path = self.path() + "_drop_type"
+        compiled_type.save_compiled_function(type_path)
+        del compiled_type, gs_type
+        gc.collect()
+        self.assertNotIn(t_key, g)
+
+        with open(type_path, "rb") as f:
+            loaded_type = torch.compiler.load_compiled_function(
+                f, f_globals=fn_type.__globals__
+            )
+        self.addCleanup(g.pop, t_key, None)
+        self.assertIn(t_key, g)
+        self.assertEqual(loaded_type(x), x + 1)
+
+        # 4. Constant-only ___unnamed_scope_* reachable from a SUPPLIED scope
+        # (via calls_into_an_unnamed_scope -> ns_pool_fn): popped on collection
+        # before reload, then re-bound to the live namespace dict via
+        # unnamed_scope_sources (so mutations to that namespace still fail the
+        # guard rather than reading a frozen snapshot).
+        x_u = torch.randn(4, 8)
+        compiled_u = compile_with_guard_filter(
+            calls_into_an_unnamed_scope, keep_global_guards
+        ).aot_compile(((x_u,), {}))
+        gs_u = load_guards_state(compiled_u._artifacts.guards_state)
+        (u_key,) = [
+            k
+            for k in gs_u.output_graph.global_scope
+            if k.startswith("___unnamed_scope_")
+        ]
+        self.assertNotIn(u_key, compiled_u._artifacts.runtime_env.used_globals)
+        self.assertIn(u_key, g)
+        u_path = self.path() + "_drop_unnamed_live"
+        compiled_u.save_compiled_function(u_path)
+        del compiled_u, gs_u
+        gc.collect()
+        self.assertNotIn(u_key, g)
+
+        with open(u_path, "rb") as f:
+            loaded_u = torch.compiler.load_compiled_function(
+                f, f_globals=calls_into_an_unnamed_scope.__globals__
+            )
+        self.addCleanup(g.pop, u_key, None)
+        self.assertIs(g[u_key], _UNNAMED_SCOPE_NS)
+        self.assertEqual(loaded_u(x_u), calls_into_an_unnamed_scope(x_u))
+        saved_pool = _UNNAMED_SCOPE_NS["AOT_NS_POOL_MODE"]
+        self.addCleanup(_UNNAMED_SCOPE_NS.__setitem__, "AOT_NS_POOL_MODE", saved_pool)
+        _UNNAMED_SCOPE_NS["AOT_NS_POOL_MODE"] = "mean"
+        with self.assertRaisesRegex(RuntimeError, "GuardManager check failed"):
+            loaded_u(x_u)
+        _UNNAMED_SCOPE_NS["AOT_NS_POOL_MODE"] = saved_pool
+
+        # 5. A failing import_module during _seed_guard_scope must not drop an
+        # existing CleanupHook's ownership in guard_scope.
+        mod_name = "_aot_compile_failed_import_mod"
+        dyn_mod = types.ModuleType(mod_name)
+        dyn_mod.t = torch.randn(4, 3)
+        torch._dynamo.mark_dynamic(dyn_mod.t, 0, min=2)
+        sys.modules[mod_name] = dyn_mod
+        self.addCleanup(sys.modules.pop, mod_name, None)
+
+        def fn_imp(x):
+            import _aot_compile_failed_import_mod as dm
+
+            if isinstance(x, torch.Tensor):
+                return x + dm.t.sum(0)
+            return x
+
+        x_imp = torch.randn(3)
+        compiled_imp = torch.compile(
+            fn_imp,
+            fullgraph=True,
+            backend="eager",
+            options={"guard_filter_fn": keep_builtin_guards},
+        ).aot_compile(((x_imp,), {}))
+        imp_path = self.path() + "_failed_import"
+        compiled_imp.save_compiled_function(imp_path)
+        gs_imp = load_guards_state(compiled_imp._artifacts.guards_state)
+        (imp_alias,) = [
+            k
+            for k in compiled_imp._artifacts.runtime_env.import_sources
+            if mod_name in k
+        ]
+        target_scope: dict[str, object] = {}
+        # Register a CleanupHook for a check-time global (builtins_key) on
+        # target_scope while leaving imp_alias missing so import_module runs.
+        b_key = gs_imp.output_graph.name_of_builtins_dict_key_in_fglobals
+        self.assertIsNotNone(b_key)
+        self.assertIn(b_key, gs_imp.check_time_guard_globals)
+        hook = CleanupHook.create(target_scope, b_key, builtins.__dict__)
+        self.addCleanup(CleanupHook.disown, target_scope, b_key)
+        self.assertIn((id(target_scope), b_key), _cleanup_owners)
+        self.assertNotIn(imp_alias, target_scope)
+
+        sys.modules.pop(mod_name, None)
+        with (
+            open(imp_path, "rb") as f,
+            self.assertRaisesRegex(ModuleNotFoundError, mod_name),
+        ):
+            AOTCompiledFunction.deserialize(f.read(), guard_globals=target_scope)
+        # Ownership was preserved because import_module failed before disown.
+        self.assertIn((id(target_scope), b_key), _cleanup_owners)
+        hook()
+        self.assertNotIn(b_key, target_scope)
 
     @parametrize("prebound", ("builtins_key", "__builtins__"))
     def test_load_keeps_a_prebound_builtins_scope(self, prebound):

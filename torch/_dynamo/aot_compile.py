@@ -33,6 +33,7 @@ from ._aot_guard_failures import (
     _unwrapped_raise,
 )
 from ._aot_guard_scope import (
+    _check_time_guard_globals,
     _guard_source_globals,
     _GuardScope,
     _module_namespace_name,
@@ -611,10 +612,11 @@ class AOTCompiledFunction:
         if self._artifacts.guard_manager is None:
             guards_state = load_guards_state(self._artifacts.guards_state)
             output_graph = guards_state.output_graph
-            # The wide set: every name the kept guards read, which also gates the
-            # seeding below. Enough to arm the pick, but not to decide what it
-            # takes -- see _guard_source_globals. The builtins dict key rides
-            # along whether or not a guard reads it, so it is not evidence.
+            # The wide set: every global recorded in the guard state (seeding
+            # below narrows to _check_time_guard_globals). Enough to arm the
+            # pick, but not to decide what it takes -- see
+            # _guard_source_globals. The builtins dict key rides along whether
+            # or not a guard reads it, so it is not evidence.
             builtins_key = output_graph.name_of_builtins_dict_key_in_fglobals or ""
             recorded_globals = _recorded_guard_globals(guards_state) - {builtins_key}
             # Dynamo's own __import_* aliases are not user globals: a rebuilt
@@ -684,38 +686,33 @@ class AOTCompiledFunction:
     def _seed_guard_scope(
         self, guard_scope: dict[str, Any], guards_state: "GuardsState"
     ) -> None:
-        # Dynamo mints __import_* aliases, a __builtins_dict___N key and the
-        # ___unnamed_scope_<id>_c<n> key of an inlined frame's globals into the
-        # TRACING process's globals and roots guards at them; a process that only
-        # loads never traced. Each name is gated on the artifact showing a kept
-        # guard reads it -- the aliases and the unnamed-scope key on every name
-        # the kept guards read, the builtins key on the deserialized guards' own
-        # roots -- because this writes into a scope that may be a user module's live
+        # Dynamo mints __import_* aliases, a __builtins_dict___N key and other
+        # synthetic installed globals (___unnamed_scope_<id>_c<n>, _<id>_c<n>,
+        # __subclass_*) into the TRACING process's globals and roots guards at
+        # them; a process that only loads -- or that collected the original
+        # capture before reloading -- lacks those bindings. Each name is gated
+        # on the artifact showing a kept guard actually reads it at check time
+        # because this writes into a scope that may be a user module's live
         # namespace and installs no CleanupHook. A binding this process already
         # had is left alone: a wrong binding fails the guard rather than passing
-        # it. The one value replaced is one this load itself put there, in the
-        # builtins branch below.
+        # it. User globals (not in installed_globals) are never seeded. The one
+        # value replaced is one this load itself put there, in the builtins
+        # branch below.
         from .output_graph import get_builtins_dict
-        from .source import get_global_source_name
+        from .package import _Missing
         from .utils import CleanupHook
 
         output_graph = guards_state.output_graph
-        # A scope lacking any name the kept guards read fails with a KeyError on
-        # G[...], whichever channel reads it, so that whole set gates the aliases
-        # and the unnamed-scope key: the same set the arming in __post_init__
-        # starts from, before it subtracts the aliases, which a seeding must
-        # not. Only a caller-supplied scope can be missing one --
-        # forward_callable imports every recorded alias and spreads used_globals.
-        guarded_globals = _recorded_guard_globals(guards_state)
-        # That set cannot gate the builtins key -- the serializer writes it into
-        # global_scope whether or not a guard reads it -- so match the
-        # deserialized guards' own roots instead. The wider channels never root
-        # at this key: load_builtin_from_argval is the only site that mints a
-        # source under it, and only for a callable builtin.
+        # A scope lacking any name the kept guards read at check time fails with
+        # a KeyError on G[...], whichever channel reads it, so check_time_globals
+        # gates both disowning and seeding (aliases, synthetic installed
+        # globals, and builtins_key). Excluding guard_on_key_order-only entries
+        # (read only at guard-build time from the serialized scope) and an
+        # unguarded builtins_key avoids leaking unused entries into a live
+        # namespace.
+        check_time_globals = _check_time_guard_globals(guards_state)
         builtins_key = output_graph.name_of_builtins_dict_key_in_fglobals
-        sources = [guard.originating_source for guard in output_graph.guards]
-        roots = {get_global_source_name(source) for source in sources}
-        seeds_builtins = bool(builtins_key) and builtins_key in roots
+        seeds_builtins = bool(builtins_key) and builtins_key in check_time_globals
         # The scopes the key is seeded into. Two dicts can hold the recording it
         # replaces, and only on the default path are they one: the guard scope,
         # which the deserialized guard tree reads, and fn.__globals__, which the
@@ -755,62 +752,100 @@ class AOTCompiledFunction:
                         f"{where}['__builtins__'] must be a dict or a module, got "
                         f"{type(bound).__name__}"
                     )
-        # No disown for an alias: import_source and _Installation.bind
-        # bind one by plain dict assignment, and only install_global_unsafe
-        # creates a CleanupHook, never for an alias.
-        for alias, module_name in self._artifacts.runtime_env.import_sources.items():
-            if alias in guarded_globals and alias not in guard_scope:
-                guard_scope[alias] = importlib.import_module(module_name)
-        # The unnamed-scope key embeds id() of a dict in the tracing process, so
-        # no live scope carries it. Where the graph lifted a value read through
-        # that dict, used_globals recorded the dict under the key, and that
-        # recording is what the rebuilt scope hands the guard, so a supplied
-        # scope is handed the same object; a key used_globals lacks names a
-        # namespace the graph only specialized on, and there is nothing to bind.
-        # install_global_by_id binds through install_global_unsafe, so a compile
-        # in this process may still own a leftover it left here; disowned as the
-        # builtins key is below, whether or not this load binds it, so the hook
-        # cannot delete a binding these guards read once its code is collected.
+        # Resolve missing import_sources before disowning or mutating
+        # guard_scope so a failing import leaves caller state untouched.
+        imports_to_seed = {
+            alias: importlib.import_module(module_name)
+            for alias, module_name in self._artifacts.runtime_env.import_sources.items()
+            if alias in check_time_globals and alias not in guard_scope
+        }
+        # Any kept guard's check-time global may still be owned in this process
+        # by an earlier capture's CleanupHook -- including import_source aliases
+        # bound via install_global_by_id, unnamed scopes absent from
+        # used_globals, other install_global* guard roots (e.g. _<id>_c<n>,
+        # __subclass_*), and builtins_key when seeds_builtins holds. Disown them
+        # here (after __builtins__ validation and module imports) so collecting
+        # the prior capture cannot delete a binding these guards read, while
+        # leaving unguarded builtins_key and guard_on_key_order-only entries
+        # owned by their creator.
+        for name in check_time_globals:
+            CleanupHook.disown(guard_scope, name)
+        guard_scope.update(imports_to_seed)
+        if seeds_builtins and builtins_key is not None:
+            # builtins_key was already disowned above when seeds_builtins holds.
+            # The dict this key resolves to has to be the LIVE builtins: the guard
+            # rooted here is an ID_MATCH on a builtin, so a snapshot goes on passing
+            # after that builtin is rebound. That is what this load binds when the
+            # scope has no __builtins__; a caller who pre-binds one chooses the dict
+            # the guard watches. Two bindings reach a snapshot, and the
+            # second is this load's own -- when the generated bytecode reads this key,
+            # get_runtime_env records a pickle-filtered COPY of the tracing builtins
+            # under it and forward_callable spreads that copy into fn.__globals__,
+            # which on the default path IS the guard scope. Re-derive over that
+            # recording; a binding from anywhere else is a value this process chose and
+            # stays.
+            # Re-deriving it also decides what the bytecode subscripts, since that
+            # recording exists only because the bytecode reads this key, and it is
+            # filtered for picklability alone: a builtin the tracing process had and
+            # this one lacks stops being readable -- a kept guard on that name reports
+            # it, and without one the bytecode raises KeyError.
+            # Each dict is derived from its OWN __builtins__, so a guard-only scope
+            # cannot rewire what the bytecode resolves.
+            for scope, _ in scopes:
+                if builtins_key in scope and (
+                    snapshot is None or scope[builtins_key] is not snapshot
+                ):
+                    continue
+                # forward_callable builds fn.__globals__ as a plain dict, so unlike an
+                # exec'd module namespace it carries no __builtins__ to derive from.
+                if "__builtins__" not in scope:
+                    scope["__builtins__"] = builtins.__dict__
+                scope[builtins_key] = get_builtins_dict(scope)
+        # Synthetic globals installed via OutputGraph.install_global* (such as
+        # ___unnamed_scope_<id>_c<n>, _<id>_c<n>, and __subclass_*) embed
+        # tracing-process ids or are popped when the original capture is
+        # collected, so a live scope may lack them. Seeded after builtins_key
+        # above, which an unnamed_scope_sources entry can be rooted at:
+        # - For ___unnamed_scope_*, use used_globals when the graph lifted a
+        #   value from it, or resolve the live namespace through
+        #   unnamed_scope_sources on a SUPPLIED scope (never seeding a frozen
+        #   dict snapshot on RECONSTRUCTED scopes).
+        # - For other installed synthetic globals (e.g. _<id>_c<n> and
+        #   __subclass_*), seed from used_globals first, else from the
+        #   serialized guard scope.
+        # User globals (absent from installed_globals) are never seeded so a
+        # missing user global still fails the guard.
         used_globals = self._artifacts.runtime_env.used_globals
-        for name in guarded_globals:
-            if name.startswith(_UNNAMED_SCOPE_PREFIX) and name in used_globals:
-                CleanupHook.disown(guard_scope, name)
-                if name not in guard_scope:
-                    guard_scope[name] = used_globals[name]
-        if not seeds_builtins or builtins_key is None:
-            return
-        # A pre-reset compile's CleanupHook may still own this name even when we
-        # leave its value alone; drop it so it can't delete the binding once
-        # collected.
-        CleanupHook.disown(guard_scope, builtins_key)
-        # The dict this key resolves to has to be the LIVE builtins: the guard
-        # rooted here is an ID_MATCH on a builtin, so a snapshot goes on passing
-        # after that builtin is rebound. That is what this load binds when the
-        # scope has no __builtins__; a caller who pre-binds one chooses the dict
-        # the guard watches. Two bindings reach a snapshot, and the
-        # second is this load's own -- when the generated bytecode reads this key,
-        # get_runtime_env records a pickle-filtered COPY of the tracing builtins
-        # under it and forward_callable spreads that copy into fn.__globals__,
-        # which on the default path IS the guard scope. Re-derive over that
-        # recording; a binding from anywhere else is a value this process chose and
-        # stays.
-        # Re-deriving it also decides what the bytecode subscripts, since that
-        # recording exists only because the bytecode reads this key, and it is
-        # filtered for picklability alone: a builtin the tracing process had and
-        # this one lacks stops being readable -- a kept guard on that name reports
-        # it, and without one the bytecode raises KeyError.
-        # Each dict is derived from its OWN __builtins__, so a guard-only scope
-        # cannot rewire what the bytecode resolves.
-        for scope, _ in scopes:
-            if builtins_key in scope and (
-                snapshot is None or scope[builtins_key] is not snapshot
-            ):
+        installed_globals = output_graph.installed_globals
+        closure_vars = None
+        for name in check_time_globals:
+            if name == builtins_key or name in guard_scope:
                 continue
-            # forward_callable builds fn.__globals__ as a plain dict, so unlike an
-            # exec'd module namespace it carries no __builtins__ to derive from.
-            if "__builtins__" not in scope:
-                scope["__builtins__"] = builtins.__dict__
-            scope[builtins_key] = get_builtins_dict(scope)
+            if name.startswith(_UNNAMED_SCOPE_PREFIX):
+                if name in used_globals:
+                    guard_scope[name] = used_globals[name]
+                elif (
+                    self._guard_scope is _GuardScope.SUPPLIED
+                    and (source := output_graph.unnamed_scope_sources.get(name))
+                    is not None
+                ):
+                    if closure_vars is None:
+                        closure_vars = torch._dynamo.guards._get_closure_vars()
+                    try:
+                        namespace = source.get_value(
+                            {"G": guard_scope}, closure_vars, {}
+                        )
+                    except Exception:
+                        continue
+                    if isinstance(namespace, dict):
+                        guard_scope[name] = namespace
+            elif name in installed_globals:
+                if name in used_globals:
+                    guard_scope[name] = used_globals[name]
+                elif name in output_graph.global_scope:
+                    value = output_graph.global_scope[name]
+                    if not isinstance(value, _Missing):
+                        guard_scope[name] = value
 
     def _missing_global_hint(self, *, forward: str | None = None) -> str:
         """Advice for a guard that failed on a global its scope does not define,
