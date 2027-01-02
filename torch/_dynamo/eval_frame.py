@@ -1462,6 +1462,24 @@ class _TorchDynamoContext:
                     dynamo_tls.skip_reasons = None
                 _maybe_set_eval_frame(prior)
 
+        self._set_wrapper_attributes(
+            compile_wrapper, fn, get_compiler_config, aot_compile
+        )
+
+        # If the function is called using torch._dynamo.optimize decorator, we
+        # should prevent any type of skipping.
+        if callback not in (None, False):
+            _always_optimize(fn)
+
+        return compile_wrapper
+
+    def _set_wrapper_attributes(
+        self,
+        compile_wrapper: Callable[..., Any],
+        fn: Callable[..., Any],
+        get_compiler_config: Callable[[], CompilerConfig | None],
+        aot_compile: Callable[..., Any],
+    ) -> None:
         # hooks to properly handle inlining
         if self.error_on_graph_break is not None:
             compile_wrapper._torchdynamo_inline = (  # type: ignore[attr-defined]
@@ -1486,13 +1504,6 @@ class _TorchDynamoContext:
         compile_wrapper.get_compiler_config = get_compiler_config  # type: ignore[attr-defined]
         if torch._dynamo.config.enable_aot_compile:
             compile_wrapper.aot_compile = aot_compile  # type: ignore[attr-defined]
-
-        # If the function is called using torch._dynamo.optimize decorator, we
-        # should prevent any type of skipping.
-        if callback not in (None, False):
-            _always_optimize(fn)
-
-        return compile_wrapper
 
     def _compile_class(self, cls_obj: type[Any]) -> type[Any]:
         call = cls_obj.__call__
@@ -2279,6 +2290,106 @@ class _ExportCapture:
     graph_captured_input: tuple[Any, ...] | None = None
     graph_captured_result: tuple[torch.Tensor, ...] | None = None
 
+    def record_guards(self, guards: _guards.GuardsSet) -> None:
+        if self.out_guards is not None:
+            raise AssertionError("whole graph export entails exactly one guard export")
+        self.out_guards = guards
+
+    def record_graph(
+        self, gm: torch.fx.GraphModule, inner_example_inputs: list[Any]
+    ) -> None:
+        if self.graph is not None:
+            raise AssertionError(
+                "Tried to emit a second graph during export. Tracing through 'f' must produce a single graph."
+            )
+        self.graph = gm
+
+        # NB: do NOT pass inner_example_inputs here, we are detecting the
+        # Dynamo allocated fake mode, which should be DISTINCT from a
+        # potential outer ambient fake mode which the user provided.
+        # example_inputs is always the user specified inputs, so they
+        # would have the wrong fake mode attached to them
+        self.fake_mode = _guards.detect_fake_mode()
+        self.example_inputs = inner_example_inputs
+
+    def record_graph_call(self, graph_inputs: tuple[Any, ...]) -> Any:
+        """Records the inputs of a call of the captured graph and runs the graph on fake copies of them."""
+        self.graph_captured_input = graph_inputs
+        graph = self.graph
+        if graph is None:
+            raise AssertionError("graph must not be None in result_capturing_wrapper")
+
+        named_parameters = dict(graph.named_parameters(remove_duplicate=False))
+        named_buffers = dict(graph.named_buffers(remove_duplicate=False))
+
+        ambient_fake_mode = _guards.detect_fake_mode(graph_inputs) or self.fake_mode
+
+        # We reran fake tensor propagation, but we didn't do
+        # anything with the resulting unbacked SymInts.  Drop them
+        # from the pending list.
+        # NB: this is wrong if graph_captured_result has
+        # data-dependent output size!
+        ignore_fresh_unbacked = null_context()
+        if ambient_fake_mode is None:
+            raise AssertionError("ambient_fake_mode must not be None")
+        if shape_env := ambient_fake_mode.shape_env:
+            ignore_fresh_unbacked = shape_env.ignore_fresh_unbacked_symbols()  # type: ignore[assignment]
+
+        with (
+            ambient_fake_mode,
+            enable_python_dispatcher(),
+            ignore_fresh_unbacked,
+        ):
+            params_and_buffers = {
+                **named_parameters,
+                **named_buffers,
+            }
+            fake_params_buffers = {}
+
+            for name, value in params_and_buffers.items():
+                fake_params_buffers[name] = ambient_fake_mode.from_tensor(
+                    value, static_shapes=True
+                )
+
+            from torch._export.non_strict_utils import key_path_to_source, KeyPath
+
+            def fakify_with_ambient(
+                path: KeyPath, t: torch.Tensor | _IntWrapper | Any
+            ) -> Any:
+                if isinstance(t, torch.Tensor):
+                    # pyrefly: ignore [missing-attribute]
+                    return ambient_fake_mode.from_tensor(t, static_shapes=True)
+                elif isinstance(t, _IntWrapper):
+                    if (
+                        t.dynamism is not None
+                        and isinstance(t.dynamism, _DimHint)
+                        and t.dynamism.type
+                        in (
+                            _DimHintType.DYNAMIC,
+                            _DimHintType.AUTO,
+                        )
+                    ):  # type: ignore[union-attr]
+                        source = key_path_to_source(path)
+                        symint = ambient_fake_mode.shape_env.create_unspecified_symint_and_symbol(  # type: ignore[union-attr]
+                            t.val, source, DimDynamic.DYNAMIC
+                        )
+                        return symint
+                    else:
+                        return t.val
+                else:
+                    return t
+
+            fake_graph_inputs = pytree.tree_map_with_path(
+                fakify_with_ambient, graph_inputs
+            )
+            self.graph_captured_result = torch.func.functional_call(
+                graph,
+                fake_params_buffers,  # type: ignore[arg-type]
+                fake_graph_inputs,  # type: ignore[arg-type]
+            )
+
+        return self.graph_captured_result
+
 
 def _solve_export_dim_constraints(
     fake_mode: FakeTensorMode | CppFakeTensorMode | None,
@@ -2548,112 +2659,15 @@ def export(
         result_traced = None
 
         def guard_export_print(guards: _guards.GuardsSet) -> None:
-            if capture.out_guards is not None:
-                raise AssertionError(
-                    "whole graph export entails exactly one guard export"
-                )
-            capture.out_guards = guards
+            capture.record_guards(guards)
 
         def dynamo_normalization_capturing_compiler(
             gm: torch.fx.GraphModule, inner_example_inputs: list[Any]
         ) -> Callable[..., Any]:
-            if capture.graph is not None:
-                raise AssertionError(
-                    "Tried to emit a second graph during export. Tracing through 'f' must produce a single graph."
-                )
-            capture.graph = gm
-
-            # NB: do NOT pass inner_example_inputs here, we are detecting the
-            # Dynamo allocated fake mode, which should be DISTINCT from a
-            # potential outer ambient fake mode which the user provided.
-            # example_inputs is always the user specified inputs, so they
-            # would have the wrong fake mode attached to them
-            capture.fake_mode = _guards.detect_fake_mode()
-            capture.example_inputs = inner_example_inputs
+            capture.record_graph(gm, inner_example_inputs)
 
             def result_capturing_wrapper(*graph_inputs: Any) -> Any:
-                capture.graph_captured_input = graph_inputs
-                graph = capture.graph
-                if graph is None:
-                    raise AssertionError(
-                        "graph must not be None in result_capturing_wrapper"
-                    )
-
-                named_parameters = dict(graph.named_parameters(remove_duplicate=False))
-                named_buffers = dict(graph.named_buffers(remove_duplicate=False))
-
-                ambient_fake_mode = (
-                    _guards.detect_fake_mode(graph_inputs) or capture.fake_mode
-                )
-
-                # We reran fake tensor propagation, but we didn't do
-                # anything with the resulting unbacked SymInts.  Drop them
-                # from the pending list.
-                # NB: this is wrong if graph_captured_result has
-                # data-dependent output size!
-                ignore_fresh_unbacked = null_context()
-                if ambient_fake_mode is None:
-                    raise AssertionError("ambient_fake_mode must not be None")
-                if shape_env := ambient_fake_mode.shape_env:
-                    ignore_fresh_unbacked = shape_env.ignore_fresh_unbacked_symbols()  # type: ignore[assignment]
-
-                with (
-                    ambient_fake_mode,
-                    enable_python_dispatcher(),
-                    ignore_fresh_unbacked,
-                ):
-                    params_and_buffers = {
-                        **named_parameters,
-                        **named_buffers,
-                    }
-                    fake_params_buffers = {}
-
-                    for name, value in params_and_buffers.items():
-                        fake_params_buffers[name] = ambient_fake_mode.from_tensor(
-                            value, static_shapes=True
-                        )
-
-                    from torch._export.non_strict_utils import (
-                        key_path_to_source,
-                        KeyPath,
-                    )
-
-                    def fakify_with_ambient(
-                        path: KeyPath, t: torch.Tensor | _IntWrapper | Any
-                    ) -> Any:
-                        if isinstance(t, torch.Tensor):
-                            # pyrefly: ignore [missing-attribute]
-                            return ambient_fake_mode.from_tensor(t, static_shapes=True)
-                        elif isinstance(t, _IntWrapper):
-                            if (
-                                t.dynamism is not None
-                                and isinstance(t.dynamism, _DimHint)
-                                and t.dynamism.type
-                                in (
-                                    _DimHintType.DYNAMIC,
-                                    _DimHintType.AUTO,
-                                )
-                            ):  # type: ignore[union-attr]
-                                source = key_path_to_source(path)
-                                symint = ambient_fake_mode.shape_env.create_unspecified_symint_and_symbol(  # type: ignore[union-attr]
-                                    t.val, source, DimDynamic.DYNAMIC
-                                )
-                                return symint
-                            else:
-                                return t.val
-                        else:
-                            return t
-
-                    fake_graph_inputs = pytree.tree_map_with_path(
-                        fakify_with_ambient, graph_inputs
-                    )
-                    capture.graph_captured_result = torch.func.functional_call(
-                        graph,
-                        fake_params_buffers,  # type: ignore[arg-type]
-                        fake_graph_inputs,  # type: ignore[arg-type]
-                    )
-
-                return capture.graph_captured_result
+                return capture.record_graph_call(graph_inputs)
 
             return result_capturing_wrapper
 
