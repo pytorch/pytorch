@@ -169,6 +169,38 @@ def is_bound_tensor_method(value: object) -> bool:
     )
 
 
+def _real_value_of_source(tx: "InstructionTranslatorBase", source: "Source") -> Any:
+    """The value that source names in the frame's locals and globals. Raises
+    NotImplementedError if it can't be evaluated, is None, or customizes
+    attribute lookup."""
+    # For local source, we associate the real value. We use this real value
+    # for implementing getattr fallthrough on the variable tracker base class.
+
+    # Note - this scope construction is mirrored in guards
+    # A subsequent PR will introduce a util.
+    scope = {"L": tx.output.local_scope, "G": tx.output.global_scope}
+    try:
+        # We raise in case we get a typerror bug w/ SuperSource.
+        # SuperSource has bugs in it atm, and can produce code like
+        # eval("super(L['mod'].model.model.encoder.embed_positions.forward__class__,
+        # L['mod'].model.model.encoder.embed_positions)", scope)
+        # Which is incorrect, and violates the invariant that all sources should be eval()-able against the scope.
+        _input_associated_real_value = eval(source.name, scope)
+    except Exception as exc:
+        raise NotImplementedError from exc
+
+    if _input_associated_real_value is None:
+        raise NotImplementedError
+
+    if object_has_getattribute(_input_associated_real_value):
+        raise NotImplementedError
+
+    if get_custom_getattr(_input_associated_real_value):
+        raise NotImplementedError
+
+    return _input_associated_real_value
+
+
 # instead of using inspect.getattr_static, we directly lookup the appropriate
 # dicts. It is necessary to keep the torch._C.TensorBase first in the or
 # operation, because the second arg takes priority in or operation when there
@@ -544,63 +576,14 @@ class TensorVariable(VariableTracker):
         # (1) the tensor is a traceable tensor subclass
         # (2) We are getattr'ing an inner tensor from that subclass
         if not self.source and is_traceable_wrapper_subclass(fake_val):
-            attrs, _ctx = fake_val.__tensor_flatten__()
-            proxy = getattr(self.as_proxy(), name)
-            example_value = getattr(fake_val, name)
-            if name in attrs:
-                # attrs returned from tensor_flatten are always tensors or opaques
-                if not isinstance(example_value, (torch.Tensor, CustomClassBase)):
-                    raise AssertionError(
-                        f"Expected Tensor or CustomClassBase, got {type(example_value)}"
-                    )
-                from .builder import wrap_fx_proxy
-
-                return wrap_fx_proxy(tx=tx, proxy=proxy, example_value=example_value)
-            elif is_opaque_symbolic_type(type(example_value)):
-                fake_script_obj = torch._library.fake_class_registry.maybe_to_fake_obj(
-                    tx.output.fake_mode, example_value
-                )
-                return CustomClassObjectVariable.create(proxy, fake_script_obj, tx=tx)
-            elif isinstance(
-                example_value,
-                torch._library.fake_class_registry.FakeScriptObject,
-            ):
-                return CustomClassObjectVariable.create(proxy, example_value, tx=tx)
-            # any other attributes on the subclass (that are not methods)
-            # are assumed to be constant metadata. Opaque constant types are also
-            # constant metadata even if they are callable.
-            elif not callable(example_value) or is_opaque_constant_type(
-                type(example_value)
-            ):
-                return VariableTracker.build(tx, example_value)
+            result = self._traceable_subclass_attr(tx, name, fake_val)
+            if result is not None:
+                return result
 
         if not (self.source and self.source.subguards_allowed()):
             raise NotImplementedError
 
-        # For local source, we associate the real value. We use this real value
-        # for implementing getattr fallthrough on the variable tracker base class.
-
-        # Note - this scope construction is mirrored in guards
-        # A subsequent PR will introduce a util.
-        scope = {"L": tx.output.local_scope, "G": tx.output.global_scope}
-        try:
-            # We raise in case we get a typerror bug w/ SuperSource.
-            # SuperSource has bugs in it atm, and can produce code like
-            # eval("super(L['mod'].model.model.encoder.embed_positions.forward__class__,
-            # L['mod'].model.model.encoder.embed_positions)", scope)
-            # Which is incorrect, and violates the invariant that all sources should be eval()-able against the scope.
-            _input_associated_real_value = eval(self.source.name, scope)
-        except Exception as exc:
-            raise NotImplementedError from exc
-
-        if _input_associated_real_value is None:
-            raise NotImplementedError
-
-        if object_has_getattribute(_input_associated_real_value):
-            raise NotImplementedError
-
-        if get_custom_getattr(_input_associated_real_value):
-            raise NotImplementedError
+        _input_associated_real_value = _real_value_of_source(tx, self.source)
 
         try:
             real_value = getattr(_input_associated_real_value, name)
@@ -629,6 +612,42 @@ class TensorVariable(VariableTracker):
             self.source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
         )
         return VariableTracker.build(tx, real_value, attr_source)
+
+    def _traceable_subclass_attr(
+        self, tx: "InstructionTranslatorBase", name: str, fake_val: Any
+    ) -> VariableTracker | None:
+        """Attribute `name` of a source-less traceable wrapper subclass, or None
+        for a callable attribute that is not an opaque constant type."""
+        attrs, _ctx = fake_val.__tensor_flatten__()
+        proxy = getattr(self.as_proxy(), name)
+        example_value = getattr(fake_val, name)
+        if name in attrs:
+            # attrs returned from tensor_flatten are always tensors or opaques
+            if not isinstance(example_value, (torch.Tensor, CustomClassBase)):
+                raise AssertionError(
+                    f"Expected Tensor or CustomClassBase, got {type(example_value)}"
+                )
+            from .builder import wrap_fx_proxy
+
+            return wrap_fx_proxy(tx=tx, proxy=proxy, example_value=example_value)
+        elif is_opaque_symbolic_type(type(example_value)):
+            fake_script_obj = torch._library.fake_class_registry.maybe_to_fake_obj(
+                tx.output.fake_mode, example_value
+            )
+            return CustomClassObjectVariable.create(proxy, fake_script_obj, tx=tx)
+        elif isinstance(
+            example_value,
+            torch._library.fake_class_registry.FakeScriptObject,
+        ):
+            return CustomClassObjectVariable.create(proxy, example_value, tx=tx)
+        # any other attributes on the subclass (that are not methods)
+        # are assumed to be constant metadata. Opaque constant types are also
+        # constant metadata even if they are callable.
+        elif not callable(example_value) or is_opaque_constant_type(
+            type(example_value)
+        ):
+            return VariableTracker.build(tx, example_value)
+        return None
 
     def _view_attr(self, tx: "InstructionTranslatorBase", name: str) -> VariableTracker:
         """Trace a view attribute as a call to the aten op behind the C++ getter.
@@ -866,20 +885,7 @@ class TensorVariable(VariableTracker):
             )
 
         if self.is_strict_mode(tx):
-            if name in self._strict_mode_banned_ops():
-                unimplemented(
-                    gb_type="Strict mode banned op",
-                    context=f"tp_getattro_impl {self} {name}",
-                    explanation=f"Getattr invocation '{name}' in strict mode is not supported.",
-                    hints=[
-                        f"Remove `{name}` from the list of banned ops by "
-                        "setting `torch._dynamo.config._autograd_backward_strict_mode_banned_ops`.",
-                    ],
-                )
-            elif name in self._strict_mode_conditional_banned_ops():
-                raise UnknownPropertiesDuringBackwardTrace(
-                    f"Unknown property {name} during speculating backward, dynamo will insert contiguous call ahead and speculate it again"
-                )
+            self._check_strict_mode_getattr(name)
 
         handler = getattr(self, f"method_attr_{name}", None)
         result = handler(tx) if handler is not None else None
@@ -922,61 +928,13 @@ class TensorVariable(VariableTracker):
                 and torch.Tag.inplace_view in getattr(fn, fn.overloads()[0]).tags
                 and self.graph_input_source(tx) is not None
             ):
-                # Delay the graph break to the actual call of unsqueeze_/resize_/resize_as_ etc.
-                # A source-less alias may share the input's fake tensor yet be another
-                # tensor in eager (e.g. after as_subclass): rebuild the call on it.
-                src = None if self.source is None else AttrSource(self.source, name)
-                method = variables.GetAttrVariable(self, name) if src is None else None
-                return variables.misc.DelayGraphBreakVariable(
-                    source=src,
-                    callable_var=method,
-                    msg="Getting an inplace view on a graph input is not supported",
-                    hints=[
-                        "Avoid mutating a graph input's tensor metadata with in-place view ops. "
-                        "If the mutation is only needed inside the compiled region, replace the in-place call "
-                        "with an out-of-place view, for example `x = x.transpose(1, 2)` instead of "
-                        "`x.transpose_(1, 2)`.",
-                        "If you need to mutate the input tensor's metadata, move the in-place view call outside "
-                        "`torch.compile`.",
-                    ],
-                )
+                return self._delay_inplace_view_graph_break(name)
 
         # For attributes (not methods) that were not caught in the special handling above,
         # (e.g. tensor.real), we handle these generically, assuming that the output type is
         # a tensor.
         if result is None and name != "grad":
-
-            def try_generic_attr_handling() -> VariableTracker | None:
-                from .builder import wrap_fx_proxy
-
-                static_attr = all_tensor_attrs.get(name, None)
-                if static_attr is None:
-                    return None
-
-                # Make sure this is an attribute, not a method.
-                # type(torch.Tensor.H) should be "getset_descriptor"
-                # This is a because of CPython implementation, see THPVariableType:
-                # these attributes are implemented under tp_getset, which appear
-                # as `getset_descriptor`s, (compared to, say, methods which appear
-                # as `method_descriptor`s)
-                if type(static_attr) is not types.GetSetDescriptorType:
-                    return None
-
-                # Create the node on the current tracer, not on the tracer that
-                # owns the base proxy. Otherwise, inside a higher order op, the
-                # node lands in the parent graph and has to be lifted back in as
-                # a subgraph input.
-                proxy = tx.output.current_tracer.create_proxy(
-                    "call_function", getattr, (self.as_proxy(), name), {}
-                )
-                if self.source is not None:
-                    return wrap_fx_proxy(
-                        tx=tx, proxy=proxy, source=AttrSource(self.source, name)
-                    )
-                else:
-                    return wrap_fx_proxy(tx=tx, proxy=proxy)
-
-            result = try_generic_attr_handling()
+            result = self._getset_descriptor_attr(tx, name)
 
         if result is None:
             result = self.dynamic_getattr(tx, name)
@@ -984,6 +942,76 @@ class TensorVariable(VariableTracker):
         if result is None:
             raise NotImplementedError
         return result
+
+    def _check_strict_mode_getattr(self, name: str) -> None:
+        if name in self._strict_mode_banned_ops():
+            unimplemented(
+                gb_type="Strict mode banned op",
+                context=f"tp_getattro_impl {self} {name}",
+                explanation=f"Getattr invocation '{name}' in strict mode is not supported.",
+                hints=[
+                    f"Remove `{name}` from the list of banned ops by "
+                    "setting `torch._dynamo.config._autograd_backward_strict_mode_banned_ops`.",
+                ],
+            )
+        elif name in self._strict_mode_conditional_banned_ops():
+            raise UnknownPropertiesDuringBackwardTrace(
+                f"Unknown property {name} during speculating backward, dynamo will insert contiguous call ahead and speculate it again"
+            )
+
+    def _delay_inplace_view_graph_break(self, name: str) -> VariableTracker:
+        # Delay the graph break to the actual call of unsqueeze_/resize_/resize_as_ etc.
+        # A source-less alias may share the input's fake tensor yet be another
+        # tensor in eager (e.g. after as_subclass): rebuild the call on it.
+        src = None if self.source is None else AttrSource(self.source, name)
+        method = variables.GetAttrVariable(self, name) if src is None else None
+        return variables.misc.DelayGraphBreakVariable(
+            source=src,
+            callable_var=method,
+            msg="Getting an inplace view on a graph input is not supported",
+            hints=[
+                "Avoid mutating a graph input's tensor metadata with in-place view ops. "
+                "If the mutation is only needed inside the compiled region, replace the in-place call "
+                "with an out-of-place view, for example `x = x.transpose(1, 2)` instead of "
+                "`x.transpose_(1, 2)`.",
+                "If you need to mutate the input tensor's metadata, move the in-place view call outside "
+                "`torch.compile`.",
+            ],
+        )
+
+    def _getset_descriptor_attr(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker | None:
+        """A tp_getset attribute of Tensor (e.g. x.real) traced as a getattr
+        node, or None if name is not one."""
+        from .builder import wrap_fx_proxy
+
+        static_attr = all_tensor_attrs.get(name, None)
+        if static_attr is None:
+            return None
+
+        # Make sure this is an attribute, not a method.
+        # type(torch.Tensor.H) should be "getset_descriptor"
+        # This is a because of CPython implementation, see THPVariableType:
+        # these attributes are implemented under tp_getset, which appear
+        # as `getset_descriptor`s, (compared to, say, methods which appear
+        # as `method_descriptor`s)
+        if type(static_attr) is not types.GetSetDescriptorType:
+            return None
+
+        # Create the node on the current tracer, not on the tracer that
+        # owns the base proxy. Otherwise, inside a higher order op, the
+        # node lands in the parent graph and has to be lifted back in as
+        # a subgraph input.
+        proxy = tx.output.current_tracer.create_proxy(
+            "call_function", getattr, (self.as_proxy(), name), {}
+        )
+        if self.source is not None:
+            return wrap_fx_proxy(
+                tx=tx, proxy=proxy, source=AttrSource(self.source, name)
+            )
+        else:
+            return wrap_fx_proxy(tx=tx, proxy=proxy)
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase", idxes: Sequence[int] | None = None
