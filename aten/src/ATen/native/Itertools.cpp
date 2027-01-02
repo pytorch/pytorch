@@ -60,6 +60,8 @@ Tensor _triu_mask(c10::SymInt n, int64_t dims, bool diagonal, TensorOptions opt)
 namespace at::native {
 
 Tensor cartesian_prod(TensorList tensors) {
+  TORCH_CHECK(
+      !tensors.empty(), "cartesian_prod expects a non-empty TensorList");
   for(const Tensor &t : tensors) {
     TORCH_CHECK(t.dim() == 1, "Expect a 1D vector, but got shape ", t.sizes());
   }
