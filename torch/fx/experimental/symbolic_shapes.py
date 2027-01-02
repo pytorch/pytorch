@@ -1585,6 +1585,8 @@ def compute_unbacked_bindings(
     symbol_to_path = _free_unbacked_symbols_with_path(
         example_value, (), shape_env=shape_env, pending=pending, simplify=False
     )
+    if not peek:
+        shape_env.unbound_item_symbols.difference_update(symbol_to_path)
 
     pending -= ignorable
     if not peek and pending:
@@ -4502,6 +4504,9 @@ class ShapeEnv:
         # These are symbols which we'd like to process as pending, but if
         # they're missing then it's okay too.
         self.ignorable_fresh_unbacked_symbols: list[sympy.Symbol] = []
+        # Cached item() results created while ignoring fresh symbols may
+        # still need a binding when the same tensor is read again.
+        self.unbound_item_symbols: set[sympy.Symbol] = set()
 
         # Version counter used to invalidate cached values
         self._var_to_range_version_counter = 0
@@ -4768,6 +4773,7 @@ class ShapeEnv:
             elif key in (
                 "symbol_guard_counter",
                 "pending_fresh_unbacked_symbols",
+                "unbound_item_symbols",
                 "fake_tensor_cache",
             ):
                 # Skip this for comparisons
