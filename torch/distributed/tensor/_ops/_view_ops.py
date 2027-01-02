@@ -559,11 +559,19 @@ def _view_groups_loop(from_size: Shape, to_size: Shape, is_empty: bool) -> DimMa
                     break
 
         if len(to_group_shape) > 0:
+            # Zero-size input dims are left out of a reshape group, but one that
+            # maps to a single output dim of the same size is just forwarded, so
+            # that a shard on it is kept.
+            is_forward = (
+                len(from_group_dim) == 1
+                and len(to_group_shape) == 1
+                and guard_or_false(f == t)
+            )
             flattened = Flatten.new(
                 tuple(
                     InputDim(fi)
                     for fi in from_group_dim
-                    if guard_or_true(from_size[fi] >= 1)
+                    if is_forward or guard_or_true(from_size[fi] >= 1)
                 )
             )
             result_pp += [
