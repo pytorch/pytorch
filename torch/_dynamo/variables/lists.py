@@ -48,6 +48,7 @@ from ..utils import (
     check_positional,
     cmp_name_to_op_mapping,
     guard_if_dyn,
+    is_symbolic_or_constant_comparison,
     istype,
     iter_contains,
     no_keywords,
@@ -237,7 +238,12 @@ def _seq_richcompare(
         return ConstantVariable.create(True)
 
     sym_eq_acc = None
-    for a, b in zip(left, right):
+    for index, (a, b) in enumerate(zip(left, right)):
+        if sym_eq_acc is not None and not is_symbolic_or_constant_comparison(a, b):
+            if not guard_if_dyn(sym_eq_acc):
+                return ConstantVariable.create(cmp_op is operator.ne)
+            sym_eq_acc = None
+
         # CPython uses PyObject_RichCompareBool per element, which has
         # an identity shortcut before the full do_richcompare dispatch.
         eq_result = generic_richcompare_bool(tx, a, b, "__eq__")
@@ -246,7 +252,13 @@ def _seq_richcompare(
                 if cmp_op in (operator.eq, operator.ne):
                     return ConstantVariable.create(cmp_op is operator.ne)
                 return generic_richcompare(tx, a, b, op)
-        elif eq_result.is_symnode_like():
+        elif eq_result.is_symnode_like() and not (
+            (cmp_op not in (operator.eq, operator.ne) or index + 1 < len(left))
+            and isinstance(eq_result, SymNodeVariable)
+            and torch.fx.experimental.symbolic_shapes.has_free_unbacked_symbols(
+                eq_result.sym_num
+            )
+        ):
             if cmp_op not in (operator.eq, operator.ne):
                 # Ordering requires branching on element equality, which
                 # can't be expressed as a single symbolic expression.
@@ -267,6 +279,8 @@ def _seq_richcompare(
                 )
                 sym_eq_acc = SymNodeVariable.create(tx, proxy, sym_num=None)
         else:
+            # Ordering and non-final equalities control which comparisons
+            # run next. An unbacked result cannot be guarded or evaluated early.
             unimplemented(
                 gb_type="list_richcompare_nonconst",
                 context=f"element comparison produced {type(eq_result).__name__}",
@@ -278,7 +292,7 @@ def _seq_richcompare(
         if cmp_op is operator.ne:
             proxy = tx.output.create_proxy(
                 "call_function",
-                operator.not_,
+                torch.sym_not,
                 (sym_eq_acc.as_proxy(),),
                 {},
             )
