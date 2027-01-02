@@ -1427,7 +1427,10 @@ def flex_gemm_lowering(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     body_gemm_op = flex_gemm_body_gemm_op(gemm_op, gemm_kwargs)
     backend = resolve_flex_gemm_backend(body_gemm_op, args, kernel_options)
     if body_gemm_op is torch.ops.aten._scaled_mm_v2.default and backend != "QUACK":
-        raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
+        # XPU fuses FP8 scaled-mm epilogues through the Triton template.
+        mat_a = args[0]
+        if backend != "TRITON" or mat_a.get_device_or_error().type != "xpu":
+            raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
     if backend == "NVGEMM" and gemm_op in FLEX_GEMM_OP_SPECS:
         mat1 = args[FLEX_GEMM_OP_SPECS[gemm_op].mat1_index]
         if isinstance(mat1, TensorBox) and is_bf16x9_matmul(
