@@ -5651,6 +5651,14 @@ for dtype, tol in {tols}.items():
         with self.assertRaisesRegex(RuntimeError, "expected all tensors to have the same dtype"):
             torch.ops.aten.huber_loss_backward(torch.ones_like(x), x, t, 1, 1.0)
 
+    def test_smooth_l1_loss_backward_zero_beta(self):
+        # beta=0 divides by beta only where input != target
+        x = torch.randn(100_000, dtype=torch.float16)
+        x_mps = x.to("mps")
+        grad = torch.ops.aten.smooth_l1_loss_backward(torch.ones((), dtype=x.dtype, device="mps"), x_mps, x_mps, 1, 0.0)
+        ref = torch.ops.aten.smooth_l1_loss_backward(torch.ones(()), x.float(), x.float(), 1, 0.0)
+        self.assertEqual(grad.cpu(), ref.half(), atol=0, rtol=0)
+
     @parametrize("in_dtype", [torch.float16, torch.bfloat16])
     def test_batch_norm_mixed_dtype_backward(self, in_dtype):
         # Regression test for https://github.com/pytorch/pytorch/issues/154887
