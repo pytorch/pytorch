@@ -337,6 +337,12 @@ def do_mma(a, b, accumulator):
                     b_ptrs += BLOCK_K
 {%- endif %}
 
+{%- if TMA_STORE | default(False) and M_IS_VARYING and USE_TMA_LOAD and not SCALED %}
+                # The output descriptor ends at the group's last row, so the 2D block store
+                # drops the next group's rows. See Note [store_output shape_override].
+                {{store_output(("m_offset", "n_offset"), "accumulator", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True, shape_override=("m_end_offset", None))}}
+{%- else %}
+
                 offs_am = tile_m_idx * BLOCK_M + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)
                 offs_bn = tile_n_idx * BLOCK_N + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
 {%- if SCALED %}
@@ -382,6 +388,7 @@ def do_mma(a, b, accumulator):
                 {{store_output(("idx_m", "idx_n"), "c", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
 {%- else %}
                 {{store_output(("g", "idx_m", "idx_n"), "c", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
+{%- endif %}
 {%- endif %}
 {%- if TILE_BARRIER | default(False) %}
                 # Without SLM staging nothing else keeps a work-group's warps on the same

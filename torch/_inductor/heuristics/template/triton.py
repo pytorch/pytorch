@@ -51,11 +51,14 @@ from ...runtime.hints import DeviceProperties
 from ...runtime.runtime_utils import next_power_of_2
 from ...runtime.triton_compat import tl
 from ...utils import (
+    _commit_xpu_descriptor_conditions,
+    _descriptor_max_offset,
     _descriptor_shape_fits_in_int32,
     _rocm_version_tuple,
     _TDM_DIRECT_PATH_RELATIVE_POLICY_BYTES,
     _TDM_MIN_INNERMOST_REQUEST_BYTES,
     _tma_descriptor_max_offset_fits_in_int32,
+    _xpu_descriptor_store_conditions,
     clear_on_fresh_cache,
     commit_tdm_operand_layout,
     get_backend_num_stages,
@@ -92,7 +95,7 @@ if TYPE_CHECKING:
 
     from triton import Config as TritonConfig
 
-    from ...ir import IRNode
+    from ...ir import IRNode, Layout
     from ...utils import _IntLike
     from .params import KernelTemplateParams
 
@@ -5596,6 +5599,29 @@ class XPUBaddbmmNonPersistentBMMTemplateConfigHeuristic(
     descriptor_store = False
 
 
+def _use_xpu_grouped_mm_descriptor_store(
+    layout: Layout, a_is_2d: bool, b_is_2d: bool
+) -> bool:
+    """Whether a ragged-M grouped GEMM can store its output tiles through a
+    descriptor ending at each group's last row: XPU masked pointer stores bound
+    by a runtime group size cannot lower to 2D block stores, but a descriptor
+    store can, letting the hardware drop rows past the group. A single output row
+    drops out of the store index and leaves a 1D descriptor for the 2D tile. Each
+    group's descriptor starts at row 0, so the whole output's max offset must fit
+    in int32, as for the operand descriptors."""
+    if (
+        not a_is_2d
+        or b_is_2d
+        or V.graph.sizevars.statically_known_equals(layout.size[-2], 1)
+    ):
+        return False
+    conditions = _xpu_descriptor_store_conditions(layout)
+    max_offset = _descriptor_max_offset(layout.size, layout.stride)
+    return conditions is not None and _commit_xpu_descriptor_conditions(
+        conditions, [[*layout.size, max_offset]]
+    )
+
+
 @register_template_heuristic(triton_grouped_mm_template.uid, "xpu")
 class XPUGroupedMMTemplateConfigHeuristic(
     GemmMaxAutotuneTemplateConfigHeuristics, XPUConfigHeuristic
@@ -5685,6 +5711,9 @@ class XPUGroupedMMTemplateConfigHeuristic(
             "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": False,
             "TILE_BARRIER": True,
         }
+        # Each tile also gets a config that stores through per-group descriptors.
+        layout = kernel_inputs.output_layout()
+        use_desc_store = _use_xpu_grouped_mm_descriptor_store(layout, a_is_2d, b_is_2d)
         g = kernel_inputs.num_groups()
         m, n, k = kernel_inputs.mnk_symbolic()
         static_gmn = not has_free_symbols((g, m, n))
@@ -5714,16 +5743,20 @@ class XPUGroupedMMTemplateConfigHeuristic(
                 if c.block_m >= 128
                 else 1
             )
-            yield {
-                **template_kwargs,
-                "BLOCK_M": c.block_m,
-                "BLOCK_N": c.block_n,
-                "BLOCK_K": c.block_k,
-                "GROUP_M": group_m,
-                "NUM_SMS": programs,
-                "num_stages": c.num_stages,
-                "num_warps": c.num_warps,
-            }
+            for desc_store in (False, True) if use_desc_store else (False,):
+                yield {
+                    **template_kwargs,
+                    "BLOCK_M": c.block_m,
+                    "BLOCK_N": c.block_n,
+                    "BLOCK_K": c.block_k,
+                    "GROUP_M": group_m,
+                    "NUM_SMS": programs,
+                    "num_stages": c.num_stages,
+                    "num_warps": c.num_warps,
+                    # tma_store only sets kernel.tma_store; the jinja reads TMA_STORE.
+                    "tma_store": desc_store,
+                    "TMA_STORE": desc_store,
+                }
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")
