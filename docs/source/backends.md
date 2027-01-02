@@ -169,6 +169,10 @@ These backends include:
 ```
 
 ```{eval-rst}
+.. autofunction:: torch.backends.cuda.enable_flash_sdp
+```
+
+```{eval-rst}
 .. autofunction:: torch.backends.cuda.flash_sdp_enabled
 ```
 
@@ -181,15 +185,11 @@ These backends include:
 ```
 
 ```{eval-rst}
-.. autofunction:: torch.backends.cuda.enable_flash_sdp
+.. autofunction:: torch.backends.cuda.enable_math_sdp
 ```
 
 ```{eval-rst}
 .. autofunction:: torch.backends.cuda.math_sdp_enabled
-```
-
-```{eval-rst}
-.. autofunction:: torch.backends.cuda.enable_math_sdp
 ```
 
 ```{eval-rst}
@@ -201,11 +201,11 @@ These backends include:
 ```
 
 ```{eval-rst}
-.. autofunction:: torch.backends.cuda.cudnn_sdp_enabled
+.. autofunction:: torch.backends.cuda.enable_cudnn_sdp
 ```
 
 ```{eval-rst}
-.. autofunction:: torch.backends.cuda.enable_cudnn_sdp
+.. autofunction:: torch.backends.cuda.cudnn_sdp_enabled
 ```
 
 ```{eval-rst}
