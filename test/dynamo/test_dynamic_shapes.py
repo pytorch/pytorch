@@ -43,14 +43,18 @@ try:
         test_misc_copy,
         test_misc_descriptors,
         test_misc_dynamic_sources,
+        test_misc_getattr,
         test_misc_global_state,
         test_misc_grad,
         test_misc_isinstance,
+        test_misc_iterators,
         test_misc_mark_dynamic,
         test_misc_setattr,
         test_misc_shape_env,
+        test_misc_sizes,
         test_misc_torch_check,
         test_misc_unbacked,
+        test_misc_user_classes,
         test_modules,
         test_namedtuples,
         test_numpy,
@@ -99,14 +103,18 @@ except ImportError:
     import test_misc_copy
     import test_misc_descriptors
     import test_misc_dynamic_sources
+    import test_misc_getattr
     import test_misc_global_state
     import test_misc_grad
     import test_misc_isinstance
+    import test_misc_iterators
     import test_misc_mark_dynamic
     import test_misc_setattr
     import test_misc_shape_env
+    import test_misc_sizes
     import test_misc_torch_check
     import test_misc_unbacked
+    import test_misc_user_classes
 
     import test_modules
     import test_namedtuples
@@ -191,6 +199,10 @@ tests = [
     test_misc_grad.GradTests,
     test_misc_unbacked.UnbackedTests,
     test_misc_cache_entries.CacheEntryTests,
+    test_misc_sizes.SizeTests,
+    test_misc_iterators.IteratorTests,
+    test_misc_user_classes.UserClassTests,
+    test_misc_getattr.GetattrTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
