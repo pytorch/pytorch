@@ -839,9 +839,13 @@ class AffineTransform(Transform):
             result = torch.full_like(x, math.log(abs(scale)))
         else:
             result = torch.abs(scale).log()
+            if self.event_dim:
+                # A scale that broadcasts over the event dims counts once per
+                # event element, so expand it before summing.
+                result = result.expand(torch.broadcast_shapes(result.shape, shape))
         if self.event_dim:
             result_size = result.size()[: -self.event_dim] + (-1,)
-            result = result.view(result_size).sum(-1)
+            result = result.reshape(result_size).sum(-1)
             shape = shape[: -self.event_dim]
         return result.expand(shape)
 
