@@ -1815,6 +1815,19 @@ TORCH_IMPL_FUNC(linalg_cholesky_ex_out)(const Tensor& A,
   }
   const auto cpu = A.device() == kCPU;
 
+#if defined(__APPLE__)
+  // Accelerate's dpotrf(uplo='U') corrupts the heap for float64 matrices at
+  // ~1450+ rows (https://github.com/pytorch/pytorch/issues/208544). The lower
+  // factorization is unaffected and its transpose is the upper factor.
+  if (cpu && upper && A.scalar_type() == at::kDouble) {
+    auto [lower, lower_info] =
+        at::linalg_cholesky_ex(A, /*upper=*/false, check_errors);
+    at::triu_out(const_cast<Tensor&>(L), lower.mT);
+    info.copy_(lower_info);
+    return;
+  }
+#endif
+
   // We can perform this optimisation just on CPU as it fails for MAGMA
   // due to some bug
   if (cpu) {
