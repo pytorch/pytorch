@@ -1,10 +1,15 @@
 # Owner(s): ["module: dynamo"]
+from unittest.mock import patch
+
 import torch
 import torch._dynamo.test_case
+from torch._dynamo.testing import extract_graph
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
+    requires_accelerator,
 )
 
 
@@ -656,6 +661,705 @@ class TestStreamsControlDepsGeneric(torch._dynamo.test_case.TestCase):
         self.assertEqual(ctrl.args[0].count(prior_work), 1)
         self.assertIs(following_work.args[0].args[0], ctrl)
         graph.lint()
+
+
+@requires_accelerator
+class TestStreamsControlDeps(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_control_deps_wrapping_record_event(self, device) -> None:
+        """Test wrapping record_event with control_deps on a two-stream graph.
+
+        The producer stream has work before the record_event, so control_deps
+        should capture those same-stream nodes as dependencies.
+        """
+
+        def fn(x) -> torch.Tensor:
+            s1 = torch.Stream(device=device)
+            s2 = torch.Stream(device=device)
+            e = torch.Event(device=device)
+
+            with s1:
+                y = x + 1
+                z = y * 2
+                e.record()
+
+            with s2:
+                e.wait()
+                w = z + 3
+
+            return w
+
+        inp = (torch.ones(2, 2, device=device),)
+        (
+            _,
+            _,
+            fw_graphs,
+            _,
+        ) = extract_graph(fn, *inp)
+
+        gm = fw_graphs[0]
+        graph = gm.graph
+
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        # record_event has same-stream deps, and wait_event gets a
+        # cross-event dependency on the record's control_deps node.
+        control_deps_nodes = list(
+            graph.find_nodes(op="call_function", target=control_deps)
+        )
+        self.assertEqual(len(control_deps_nodes), 2)
+        record_ctrl_node = control_deps_nodes[0]
+
+        # Verify getitem nodes were created for pass-through dependencies
+        getitem_nodes = [
+            n
+            for n in graph.nodes
+            if n.op == "call_function"
+            and n.target == operator.getitem
+            and n.args[0] is record_ctrl_node
+        ]
+        self.assertGreaterEqual(len(getitem_nodes), 1)
+
+        # Verify the wait's control_deps depends on the record's control_deps
+        wait_ctrl_node = control_deps_nodes[1]
+        self.assertIn(record_ctrl_node, wait_ctrl_node.args[0])
+
+    def test_control_deps_wrapping_wait_event(self, device) -> None:
+        """Test wrapping wait_event with control_deps on a two-stream graph.
+
+        The consumer stream has the wait_event, and there should be same-stream
+        nodes before it that become dependencies.
+        """
+
+        def fn(x) -> torch.Tensor:
+            s1 = torch.Stream(device=device)
+            s2 = torch.Stream(device=device)
+            e = torch.Event(device=device)
+
+            with s1:
+                y = x + 1
+                e.record()
+
+            with s2:
+                a = x * 3
+                e.wait()
+                z = y * a
+
+            return z
+
+        inp = (torch.ones(2, 2, device=device),)
+        (
+            _,
+            _,
+            fw_graphs,
+            _,
+        ) = extract_graph(fn, *inp)
+
+        gm = fw_graphs[0]
+        graph = gm.graph
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        # Both record_event (deps: [y]) and wait_event (deps: [a]) have
+        # same-stream deps, so both get wrapped.
+        control_deps_nodes = list(
+            graph.find_nodes(op="call_function", target=control_deps)
+        )
+        self.assertEqual(len(control_deps_nodes), 2)
+
+    def test_control_deps_multiple_waiters_thread_latest_passthrough(
+        self, device
+    ) -> None:
+        consumer1 = torch.Stream(device=device)
+        consumer2 = torch.Stream(device=device)
+        fork = torch.Event(device=device)
+        join1 = torch.Event(device=device)
+        join2 = torch.Event(device=device)
+
+        def fn(x) -> torch.Tensor:
+            default_stream = torch.accelerator.current_stream(device)
+            y = x + 1
+            fork.record(default_stream)
+
+            with consumer1:
+                fork.wait()
+                out1 = y * 2
+                join1.record()
+
+            with consumer2:
+                fork.wait()
+                out2 = y * 3
+                join2.record()
+
+            default_stream.wait_event(join1)
+            default_stream.wait_event(join2)
+            return out1 + out2
+
+        _, _, fw_graphs, _ = extract_graph(fn, torch.ones(2, 2, device=device))
+        gm = fw_graphs[0]
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        import operator
+
+        wait_ctrls = []
+        for ctrl in gm.graph.find_nodes(op="call_function", target=control_deps):
+            subgraph = getattr(gm, ctrl.args[1].target)
+            waits = subgraph.graph.find_nodes(
+                op="call_function", target=torch.ops.streams.wait_event.default
+            )
+            if waits:
+                wait_ctrls.append((waits[0].args[0], ctrl))
+
+        event_ids = [event_id for event_id, _ in wait_ctrls]
+        fork_waits = [
+            ctrl for event_id, ctrl in wait_ctrls if event_ids.count(event_id) == 2
+        ]
+        muls = gm.graph.find_nodes(op="call_function", target=torch.ops.aten.mul.Tensor)
+
+        self.assertEqual(len(fork_waits), 2)
+        self.assertEqual(len(muls), 2)
+        self.assertIs(muls[1].args[0].target, operator.getitem)
+        self.assertIs(muls[1].args[0].args[0], fork_waits[1])
+        gm.graph.lint()
+
+    @parametrize("sync_kind", ("wait_stream", "full_barrier"))
+    def test_intervening_sync_updates_event_passthrough(
+        self, device, sync_kind
+    ) -> None:
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        intervening_stream = torch.Stream(device=device)
+        consumer_stream = torch.Stream(device=device)
+        fork = torch.Event(device=device)
+        intervening_event = torch.Event(device=device)
+
+        def fn(x) -> torch.Tensor:
+            default_stream = torch.accelerator.current_stream(device)
+            y = x + 1
+            fork.record(default_stream)
+
+            if sync_kind == "wait_stream":
+                intervening_stream.wait_stream(default_stream)
+            else:
+                default_stream.synchronize()
+                intervening_event.record(intervening_stream)
+
+            with consumer_stream:
+                fork.wait()
+                return y * 2
+
+        _, _, fw_graphs, _ = extract_graph(fn, torch.ones(2, 2, device=device))
+        gm = fw_graphs[0]
+        wrap_all_sync_nodes_with_control_deps(gm)
+        event_waits = []
+        for ctrl in gm.graph.find_nodes(op="call_function", target=control_deps):
+            subgraph = getattr(gm, ctrl.args[1].target)
+            waits = subgraph.graph.find_nodes(
+                op="call_function", target=torch.ops.streams.wait_event.default
+            )
+            if waits:
+                event_waits.append(ctrl)
+
+        consumers = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.mul.Tensor
+        )
+        self.assertEqual(len(event_waits), 1)
+        self.assertEqual(len(consumers), 1)
+        self.assertIs(consumers[0].args[0].target, operator.getitem)
+        self.assertIs(consumers[0].args[0].args[0], event_waits[0])
+        gm.graph.lint()
+
+    def test_control_deps_prevents_invalid_reordering(self, device) -> None:
+        """
+        Test that control_deps creates proper data dependencies that prevent invalid reordering.
+
+        This test:
+        1. Creates a two-stream graph with control_deps wrapping
+        2. Manually moves a node to violate the ordering
+        3. Verifies graph.lint() catches the invalid ordering
+        """
+
+        def fn(x) -> torch.Tensor:
+            s1 = torch.Stream(device=device)
+            s2 = torch.Stream(device=device)
+            e = torch.Event(device=device)
+
+            with s1:
+                y = x + 1
+                z = y * 2
+                e.record()
+
+            with s2:
+                e.wait()
+                w = z + 3
+
+            return w
+
+        inp = (torch.ones(2, 2, device=device),)
+        (
+            _,
+            _,
+            fw_graphs,
+            _,
+        ) = extract_graph(fn, *inp)
+
+        gm = fw_graphs[0]
+        graph = gm.graph
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        control_deps_node = next(
+            iter(graph.find_nodes(op="call_function", target=control_deps))
+        )
+
+        # Find add_1 (the node after the sync that uses getitem output)
+        add_1_node = next(n for n in graph.nodes if n.name == "add_1")
+
+        # Verify valid ordering: control_deps before add_1
+        original_order = [n.name for n in graph.nodes if n.op == "call_function"]
+        self.assertLess(
+            original_order.index("control_deps"),
+            original_order.index("add_1"),
+            "control_deps should be before add_1 in valid ordering",
+        )
+
+        graph.lint()  # Should not raise
+
+        # Manually move add_1 BEFORE control_deps (violates dependency)
+        control_deps_node.prepend(add_1_node)
+
+        # Verify the order is now wrong (add_1 comes before control_deps)
+        violated_order = [n.name for n in graph.nodes if n.op == "call_function"]
+        self.assertLess(
+            violated_order.index("add_1"),
+            violated_order.index("control_deps"),
+            "add_1 should be before control_deps after manual move (violating order)",
+        )
+
+        # graph.lint() should catch the invalid ordering
+        with self.assertRaises(RuntimeError):
+            graph.lint()
+
+    def test_cross_event_deps_multiple_events(self, device) -> None:
+        """Stress test: multiple events across three streams.
+
+        Verifies that each wait_event's control_deps node depends on exactly
+        the matching record_event's control_deps node (by event index), not
+        on some other event's node.
+
+        Graph layout:
+          s1: x+1 -> record(e1) -> x+5 -> record(e2)
+          s2: wait(e1) -> x*3
+          s3: wait(e2) -> x*7
+        """
+
+        def fn(x) -> torch.Tensor:
+            s1 = torch.Stream(device=device)
+            s2 = torch.Stream(device=device)
+            s3 = torch.Stream(device=device)
+            e1 = torch.Event(device=device)
+            e2 = torch.Event(device=device)
+
+            with s1:
+                y = x + 1
+                e1.record()
+                z = x + 5
+                e2.record()
+
+            with s2:
+                e1.wait()
+                a = x * 3
+
+            with s3:
+                e2.wait()
+                b = x * 7
+
+            return a + b + y + z
+
+        inp = (torch.ones(2, 2, device=device),)
+        # Patch out wrapping so we get the raw graph to manually wrap below.
+        with patch(
+            "torch._functorch._aot_autograd.graph_capture.wrap_all_sync_nodes_with_control_deps"
+        ):
+            (
+                _,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+
+        gm = fw_graphs[0]
+        graph = gm.graph
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        # Capture event indices before wrapping so we can verify correspondence.
+        # Each sync node has args (event_index, stream_index).
+        record_event_indices = []
+        wait_event_indices = []
+        for node in graph.nodes:
+            if node.op != "call_function":
+                continue
+            if node.target is torch.ops.streams.record_event.default:
+                record_event_indices.append(node.args[0])
+            elif node.target is torch.ops.streams.wait_event.default:
+                wait_event_indices.append(node.args[0])
+
+        self.assertEqual(len(record_event_indices), 2)
+        self.assertEqual(len(wait_event_indices), 2)
+        # Each wait corresponds to exactly one record by event index
+        self.assertEqual(set(record_event_indices), set(wait_event_indices))
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        # 2 records + 2 waits = 4 control_deps nodes. Each record has
+        # same-stream deps, and each wait gets a cross-event dep.
+        ctrl_nodes = list(graph.find_nodes(op="call_function", target=control_deps))
+        self.assertEqual(len(ctrl_nodes), 4)
+
+        # Graph order follows program order: both records (s1 block) before
+        # both waits (s2, s3 blocks).
+        record_e1_ctrl = ctrl_nodes[0]
+        record_e2_ctrl = ctrl_nodes[1]
+        wait_e1_ctrl = ctrl_nodes[2]
+        wait_e2_ctrl = ctrl_nodes[3]
+
+        # wait(e1) depends on record(e1), not record(e2)
+        self.assertIn(record_e1_ctrl, wait_e1_ctrl.args[0])
+        self.assertNotIn(record_e2_ctrl, wait_e1_ctrl.args[0])
+
+        # wait(e2) depends on record(e2), not record(e1)
+        self.assertIn(record_e2_ctrl, wait_e2_ctrl.args[0])
+        self.assertNotIn(record_e1_ctrl, wait_e2_ctrl.args[0])
+
+        graph.lint()
+
+    def test_cross_event_deps_event_reuse(self, device) -> None:
+        """Test that reusing an event updates the cross-event dependency.
+
+        When the same event is recorded twice with work in between, the wait
+        should depend on the LAST record's control_deps node (matching stream
+        semantics where record() overwrites the event).
+        """
+
+        def fn(x) -> torch.Tensor:
+            s1 = torch.Stream(device=device)
+            s2 = torch.Stream(device=device)
+            e = torch.Event(device=device)
+
+            with s1:
+                y = x + 1
+                e.record()  # first record
+                z = y * 2
+                e.record()  # second record, reuses same event
+
+            with s2:
+                e.wait()
+                w = x + 3
+
+            return w + z
+
+        inp = (torch.ones(2, 2, device=device),)
+        (
+            _,
+            _,
+            fw_graphs,
+            _,
+        ) = extract_graph(fn, *inp)
+
+        gm = fw_graphs[0]
+        graph = gm.graph
+
+        from torch._functorch._aot_autograd.streams import (
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        ctrl_nodes = list(graph.find_nodes(op="call_function", target=control_deps))
+        # 2 records + 1 wait = 3 control_deps nodes
+        self.assertEqual(len(ctrl_nodes), 3)
+
+        record1_ctrl = ctrl_nodes[0]
+        record2_ctrl = ctrl_nodes[1]
+        wait_ctrl = ctrl_nodes[2]
+
+        # The wait depends on the SECOND record (last write wins), not the first
+        self.assertIn(record2_ctrl, wait_ctrl.args[0])
+        self.assertNotIn(record1_ctrl, wait_ctrl.args[0])
+
+        graph.lint()
+
+    def test_control_deps_wrapping_synchronize_event(self, device) -> None:
+        """Test that synchronize_event threads recorded ops' values through.
+
+        After record_event wraps ops in control_deps and produces getitem
+        pass-throughs, synchronize_event must also thread those through so
+        that subsequent consumers depend on the synchronize.
+        """
+
+        def fn(x) -> torch.Tensor:
+            e = torch.Event(device=device)
+            y = x + 1
+            e.record()
+            e.synchronize()
+            # z uses y which was produced before the record — its value must
+            # be threaded through both record and synchronize control_deps.
+            z = y * 2
+            return z
+
+        inp = (torch.ones(2, 2, device=device),)
+        # Patch out wrapping so we get the raw graph to manually wrap below.
+        with patch(
+            "torch._functorch._aot_autograd.graph_capture.wrap_all_sync_nodes_with_control_deps"
+        ):
+            (
+                _,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+
+        gm = fw_graphs[0]
+        graph = gm.graph
+
+        import operator
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        # extract_graph doesn't annotate streams, so set stream metadata on
+        # compute nodes to match the record_event's stream index.
+        record_node = next(
+            n
+            for n in graph.nodes
+            if n.op == "call_function"
+            and n.target is torch.ops.streams.record_event.default
+        )
+        stream_idx = record_node.args[1]
+        for n in graph.nodes:
+            if (
+                n.op == "call_function"
+                and "val" in n.meta
+                and n.target
+                not in (
+                    torch.ops.streams.record_event.default,
+                    torch.ops.streams.synchronize_event.default,
+                )
+            ):
+                set_stream(n, stream_idx)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        ctrl_nodes = list(graph.find_nodes(op="call_function", target=control_deps))
+        # record_event + synchronize_event = 2 control_deps nodes
+        self.assertEqual(len(ctrl_nodes), 2)
+        record_ctrl = ctrl_nodes[0]
+        sync_ctrl = ctrl_nodes[1]
+
+        # synchronize_event's control_deps should depend on record's ctrl
+        self.assertIn(record_ctrl, sync_ctrl.args[0])
+
+        # The record should thread through the add (y = x + 1)
+        record_getitems = [
+            n
+            for n in graph.nodes
+            if n.op == "call_function"
+            and n.target == operator.getitem
+            and n.args[0] is record_ctrl
+        ]
+        self.assertGreaterEqual(len(record_getitems), 1)
+
+        # Those getitems should be passed through synchronize's control_deps
+        # as additional args (the passthrough deps)
+        sync_passthrough_args = sync_ctrl.args[2:]  # skip (deps_tuple, subgraph)
+        for getitem in record_getitems:
+            self.assertIn(
+                getitem,
+                sync_passthrough_args,
+                "record_event's getitem should be threaded through synchronize_event",
+            )
+
+        # The mul (z = y * 2) should consume a getitem from synchronize's
+        # control_deps, not directly from record's.
+        sync_getitems = [
+            n
+            for n in graph.nodes
+            if n.op == "call_function"
+            and n.target == operator.getitem
+            and n.args[0] is sync_ctrl
+        ]
+        self.assertGreaterEqual(len(sync_getitems), 1)
+
+        # Find the mul node and verify it uses a sync getitem
+        mul_nodes = [
+            n
+            for n in graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.mul.Tensor
+        ]
+        self.assertEqual(len(mul_nodes), 1)
+        mul_args = set(mul_nodes[0].args)
+        self.assertTrue(
+            mul_args & set(sync_getitems),
+            "mul should depend on synchronize_event's getitem, not record_event's",
+        )
+
+    def test_external_event_synchronize_threads_inputs(self, device) -> None:
+        """When the event was recorded externally, synchronize threads graph inputs through."""
+
+        def fn(x):
+            e = torch.Event(device=device)
+            y = x + 1
+            e.record()
+            e.synchronize()
+            z = y * 2
+            return z
+
+        inp = (torch.ones(2, 2, device=device),)
+        # Patch out wrapping so we get the raw graph to manually wrap below.
+        with patch(
+            "torch._functorch._aot_autograd.graph_capture.wrap_all_sync_nodes_with_control_deps"
+        ):
+            (
+                _,
+                _,
+                fw_graphs,
+                _,
+            ) = extract_graph(fn, *inp)
+
+        gm = fw_graphs[0]
+        graph = gm.graph
+
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+
+        # Remove the record_event to simulate an externally-recorded event.
+        record_node = next(
+            n
+            for n in graph.nodes
+            if n.op == "call_function"
+            and n.target is torch.ops.streams.record_event.default
+        )
+        stream_idx = record_node.args[1]
+        graph.erase_node(record_node)
+
+        # Set stream metadata on compute nodes.
+        for n in graph.nodes:
+            if (
+                n.op == "call_function"
+                and "val" in n.meta
+                and n.target is not torch.ops.streams.synchronize_event.default
+            ):
+                set_stream(n, stream_idx)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+        gm.recompile()
+
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        ctrl_nodes = list(graph.find_nodes(op="call_function", target=control_deps))
+        self.assertEqual(len(ctrl_nodes), 1)
+        ctrl = ctrl_nodes[0]
+        add = graph.find_nodes(op="call_function", target=torch.ops.aten.add.Tensor)[0]
+        mul = graph.find_nodes(op="call_function", target=torch.ops.aten.mul.Tensor)[0]
+        self.assertIn(add, ctrl.args[0])
+        self.assertIs(mul.args[0].args[0], ctrl)
+
+        graph.lint()
+
+    def test_same_stream_record_ordering(self, device) -> None:
+        """Two record_events on one stream must be ordered relative to each other.
+
+        The second record's per-stream work was reset by the first, so without
+        an explicit edge it is emitted bare (no control_deps) and can float above
+        the compute, capturing nothing -- the same 'bare side-effectful sync
+        floats' bug as an unanchored synchronize_stream. Each record must depend
+        on the prior sync on its own stream, so the second record's control_deps
+        depends on the first record's control_deps node.
+        """
+
+        def fn(x) -> torch.Tensor:
+            s = torch.Stream(device=device)
+            e1 = torch.Event(device=device)
+            e2 = torch.Event(device=device)
+            e3 = torch.Event(device=device)
+            with s:
+                a = x + 1
+                e1.record()
+                e2.record()  # deps reset by e1 -> would be bare without the fix
+                e3.record()
+            return a
+
+        inp = (torch.ones(2, 2, device=device),)
+        # extract_graph already runs wrap_all_sync_nodes_with_control_deps, so
+        # assert on its output directly (re-running the pass would wrap the bare
+        # e2 a second time and mask the bug).
+        (
+            _,
+            _,
+            fw_graphs,
+            _,
+        ) = extract_graph(fn, *inp)
+
+        graph = fw_graphs[0].graph
+
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        # All records must be wrapped -- e2/e3 must not be left bare nodes.
+        ctrl_nodes = list(graph.find_nodes(op="call_function", target=control_deps))
+        self.assertEqual(len(ctrl_nodes), 3)
+        record1_ctrl, record2_ctrl, record3_ctrl = ctrl_nodes
+
+        # Each record depends only on its immediate predecessor, keeping the
+        # per-stream sync ordering a linear chain rather than its full history.
+        self.assertIn(record1_ctrl, record2_ctrl.args[0])
+        self.assertIn(record2_ctrl, record3_ctrl.args[0])
+        self.assertNotIn(record1_ctrl, record3_ctrl.args[0])
+
+        graph.lint()
+
+
+instantiate_device_type_tests(
+    TestStreamsControlDeps, globals(), allow_xpu=True, except_for=("cpu",)
+)
 
 
 if __name__ == "__main__":
