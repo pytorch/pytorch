@@ -79,6 +79,25 @@ class QuantizedHuggingFaceStorageReader(HuggingFaceStorageReader):
         for fqn, tensor_metadata in metadata.state_dict_metadata.items():
             # Only process TensorStorageMetadata which has size attribute.
             if isinstance(tensor_metadata, TensorStorageMetadata):
+                # An FP8 weight without its block scale would otherwise be
+                # loaded unscaled, so fail instead of silently corrupting it.
+                if (
+                    fqn.endswith(".weight")
+                    and tensor_metadata.properties.dtype
+                    in (
+                        torch.float8_e4m3fn,
+                        torch.float8_e5m2,
+                        torch.float8_e4m3fnuz,
+                        torch.float8_e5m2fnuz,
+                    )
+                    and fqn not in self._weight_scale_mapping
+                ):
+                    raise ValueError(
+                        f"FP8 weight {fqn!r} is missing its block scale "
+                        f"{fqn + '_scale_inv'!r}; refusing to load it without "
+                        "dequantization."
+                    )
+
                 # Check if this is a MXFP4 quantized tensor that needs shape correction.
                 if fqn.endswith("_blocks"):
                     # Save the quantized tensor shapes for lookup when dequantization.
