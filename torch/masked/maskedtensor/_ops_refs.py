@@ -48,39 +48,46 @@ def _check_args_kwargs_length(
 class _MaskedContiguous(torch.autograd.Function):
     @staticmethod
     # pyrefly: ignore [bad-override]
-    def forward(ctx, input):
+    def forward(ctx, input, memory_format=torch.contiguous_format):
         if not is_masked_tensor(input):
             raise ValueError("MaskedContiguous forward: input must be a MaskedTensor.")
 
-        if input.is_contiguous():
+        if input.is_contiguous(memory_format=memory_format):
             return input
 
         data = input.get_data()
         mask = input.get_mask()
 
-        return MaskedTensor(data.contiguous(), mask.contiguous())
+        return MaskedTensor(
+            data.contiguous(memory_format=memory_format),
+            mask.contiguous(memory_format=memory_format),
+        )
 
     @staticmethod
     # pyrefly: ignore [bad-override]
     def backward(ctx, grad_output):
-        return grad_output
+        return grad_output, None
 
 
 class _MaskedToDense(torch.autograd.Function):
     @staticmethod
     # pyrefly: ignore [bad-override]
-    def forward(ctx, input):
+    def forward(ctx, input, dtype=None):
         if not is_masked_tensor(input):
             raise ValueError("MaskedToDense forward: input must be a MaskedTensor.")
 
-        if input.layout == torch.strided:
-            return input
-
         ctx.layout = input.layout
-        data = input.get_data()
-        mask = input.get_mask()
-
-        return MaskedTensor(data.to_dense(), mask.to_dense())
+        if input.layout == torch.strided:
+            if dtype is None or input.dtype == dtype:
+                return input
+            data = input.get_data()
+            mask = input.get_mask()
+        else:
+            data = input.get_data().to_dense()
+            mask = input.get_mask().to_dense()
+        if dtype is not None:
+            data = data.to(dtype)
+        return MaskedTensor(data, mask)
 
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -88,11 +95,11 @@ class _MaskedToDense(torch.autograd.Function):
         layout = ctx.layout
 
         if layout == torch.sparse_coo:
-            return grad_output.to_sparse_coo()
+            return grad_output.to_sparse_coo(), None
         elif layout == torch.sparse_csr:
-            return grad_output.to_sparse_csr()
+            return grad_output.to_sparse_csr(), None
         elif layout == torch.strided:
-            return grad_output.to_dense()
+            return grad_output.to_dense(), None
         raise ValueError(f"to_dense: Unsupported input layout: {layout}")
 
 
@@ -221,12 +228,15 @@ def _function_where(func, *args, **kwargs):
 
 @register_function_func([torch.Tensor.contiguous])
 def _function_contiguous(func, *args, **kwargs):
-    return _MaskedContiguous.apply(args[0])
+    return _MaskedContiguous.apply(
+        args[0], kwargs.get("memory_format", torch.contiguous_format)
+    )
 
 
 @register_function_func([torch.Tensor.to_dense])
 def _function_to_dense(func, *args, **kwargs):
-    return _MaskedToDense.apply(args[0])
+    dtype = kwargs.get("dtype", args[1] if len(args) > 1 else None)
+    return _MaskedToDense.apply(args[0], dtype)
 
 
 @register_function_func([torch.Tensor.to_sparse])
@@ -330,7 +340,9 @@ def is_non_overlapping_and_dense(func, *args, **kwargs):
 def contiguous(func, *args, **kwargs):
     if _get_data(args[0]).is_sparse:
         raise ValueError("MaskedTensors with sparse data do not have contiguous")
-    return _MaskedContiguous.apply(args[0])
+    return _MaskedContiguous.apply(
+        args[0], kwargs.get("memory_format", torch.contiguous_format)
+    )
 
 
 @register_dispatch_func([torch.ops.aten.new_empty_strided])
