@@ -100,7 +100,7 @@ class SGD(Optimizer):
                     has_sparse_grad = True
 
                 if group["momentum"] != 0:
-                    state = self.state[p]
+                    state = self.state.get(p, {})
                     momentum_buffer_list.append(state.get("momentum_buffer"))
 
         return has_sparse_grad
@@ -149,8 +149,8 @@ class SGD(Optimizer):
                 for p, momentum_buffer in zip(
                     params, momentum_buffer_list, strict=True
                 ):
-                    state = self.state[p]
-                    state["momentum_buffer"] = momentum_buffer
+                    if momentum_buffer is not None:
+                        self.state[p]["momentum_buffer"] = momentum_buffer
 
         return loss
 
@@ -505,12 +505,42 @@ def _fused_sgd(
     )
 
     no_momentum_buffer = momentum == 0
+    missing = [i for i, t in enumerate(momentum_buffer_list) if t is None]
+    if not no_momentum_buffer and 0 < len(missing) < len(params):
+        # Params whose first gradient arrived after the others still need a
+        # first step, while the rest take a regular one.
+        present = [i for i, t in enumerate(momentum_buffer_list) if t is not None]
+        for indices in (present, missing):
+            sub_buffers = [momentum_buffer_list[i] for i in indices]
+            _fused_sgd(
+                [params[i] for i in indices],
+                [grads[i] for i in indices],
+                sub_buffers,
+                grad_scale,
+                found_inf,
+                weight_decay=weight_decay,
+                momentum=momentum,
+                lr=lr,
+                dampening=dampening,
+                nesterov=nesterov,
+                maximize=maximize,
+                has_sparse_grad=has_sparse_grad,
+            )
+            for i, buffer in zip(indices, sub_buffers, strict=True):
+                momentum_buffer_list[i] = buffer
+        return
     is_first_step = (
         all(t is None for t in momentum_buffer_list) and not no_momentum_buffer
     )
     if is_first_step:
+        # The kernel writes nothing when found_inf == 1, so a skipped first step leaves
+        # these zeros, and the next step computes momentum * 0 + (1 - dampening) * g.
+        # That equals the first-step buffer g only without dampening; with dampening,
+        # leave the state empty instead, as the non-fused paths do for a skipped step.
+        if dampening != 0 and found_inf is not None and found_inf.item() == 1:
+            return
         for i, g in enumerate(grads):
-            momentum_buffer_list[i] = torch.empty_like(g)
+            momentum_buffer_list[i] = torch.zeros_like(g)
     grouped_tensors = Optimizer._group_tensors_by_device_and_dtype(
         [params, grads, momentum_buffer_list],  # type: ignore[list-item]
         with_indices=False,

@@ -149,6 +149,25 @@ if sys.version_info < (3, 13):
     _MUTABLE_GETATTRIBUTES += (SimpleNamespace.__getattribute__,)
 
 
+def _translator_chain_live_values(tx: "InstructionTranslatorBase") -> list[Any]:
+    # gather stack/symbolic_locals for all tx's up the chain
+    init_live_vars = []
+    cur_tx: InstructionTranslatorBase | None = tx
+    while cur_tx is not None:
+        init_live_vars.extend([cur_tx.stack, cur_tx.symbolic_locals])
+        if cur_tx.parent is not None:
+            # for non-root tx'es, also keep the cells/freevars alive so they get codegen'd properly
+            # TODO see if we could prune dead cells - cell pruning information needs to be forwarded
+            # to the resume function creation as well.
+            if cur_tx.post_prune_cell_and_freevars is None:
+                raise AssertionError(
+                    "post_prune_cell_and_freevars is None for non-root tx"
+                )
+            init_live_vars.append(cur_tx.post_prune_cell_and_freevars)
+        cur_tx = cur_tx.parent
+    return init_live_vars
+
+
 class SideEffects:
     """
     Maintain records of mutations and provide methods to apply them during code generation.
@@ -1077,6 +1096,77 @@ class SideEffects:
         return self.id_to_variable[id(name)]
 
     def prune_dead_object_new(self, tx: "InstructionTranslatorBase") -> None:
+        pre_existing_vars = [
+            var
+            for var in self.id_to_variable.values()
+            if not isinstance(var.mutation_type, AttributeMutationNew)
+        ]
+
+        # The only live side effects come from returns (tx.stack), any intermediates
+        # during a graph break (tx.symbolic_locals), and mutation on pre-existing variables.
+        # Recursively visit Variables and see if any of them have been mutated.
+        init_live_vars = _translator_chain_live_values(tx)
+        gen_reachable_new = self._new_objects_reachable_from_generators(tx)
+        live_new_objects = self._live_new_objects(
+            # TODO track from all possible sources.
+            init_live_vars
+            + [
+                pre_existing_vars,
+                tx.output.backward_state,
+                self.tensor_hooks,
+            ],
+        )
+
+        def is_live(var: VariableTracker) -> bool:
+            if isinstance(var.mutation_type, AttributeMutationNew):
+                return var in live_new_objects
+            return True
+
+        # NB: cell variable handling is tricky.
+        # cell variables must stay alive if any NestedUserFunctionVariable
+        # are live. "visit"-ing the NestedUserFunctionVariable visits
+        # the .closures field, from which we will see if we need to keep
+        # any mutations to cell variables alive.
+
+        self.id_to_variable = {
+            k: v for k, v in self.id_to_variable.items() if is_live(v)
+        }
+        self.store_attr_mutations = {
+            k: v
+            for k, v in self.store_attr_mutations.items()
+            if is_live(k) or k in gen_reachable_new
+        }
+        self.attr_mutation_kinds = {
+            k: v
+            for k, v in self.attr_mutation_kinds.items()
+            if is_live(k) or k in gen_reachable_new
+        }
+
+    def _new_objects_reachable_from_generators(
+        self, tx: "InstructionTranslatorBase"
+    ) -> set[VariableTracker]:
+        # Generators tracked for close-on-exit have their close() called in
+        # compile_subgraph after pruning.
+        gen_reachable_new: set[VariableTracker] = set()
+
+        def visit_gen(var: VariableTracker) -> None:
+            if isinstance(var.mutation_type, AttributeMutationNew):
+                gen_reachable_new.add(var)
+
+        # Pass side_effects so the walk follows store_attr_mutations, and share
+        # one cache across all generators to dedup shared subiterators.
+        gen_visit_cache: dict[int, Any] = {}
+        for gen in tx.output.local_generators:
+            gen_tracer = gen.inline_tracer
+            VariableTracker.visit(
+                visit_gen,
+                [gen_tracer.stack, gen_tracer.symbolic_locals],
+                gen_visit_cache,
+                self,
+            )
+        return gen_reachable_new
+
+    def _live_new_objects(self, live_values: list[Any]) -> set[VariableTracker]:
         # Avoid VT cycles from e.g., recursive function.
         visited: set[VariableTracker] = set()
         live_new_objects: set[VariableTracker] = set()
@@ -1099,90 +1189,12 @@ class SideEffects:
                     if not variables.ConstantVariable.is_literal(name):
                         visit(self.id_to_variable[id(name)])  # noqa: F821
 
-        def is_live(var: VariableTracker) -> bool:
-            if isinstance(var.mutation_type, AttributeMutationNew):
-                return var in live_new_objects
-            return True
-
-        pre_existing_vars = [
-            var
-            for var in self.id_to_variable.values()
-            if not isinstance(var.mutation_type, AttributeMutationNew)
-        ]
-
-        # The only live side effects come from returns (tx.stack), any intermediates
-        # during a graph break (tx.symbolic_locals), and mutation on pre-existing variables.
-        # Recursively visit Variables and see if any of them have been mutated.
-        init_live_vars = []
-        # gather stack/symbolic_locals for all tx's up the chain
-        cur_tx: InstructionTranslatorBase | None = tx
-        while cur_tx is not None:
-            init_live_vars.extend([cur_tx.stack, cur_tx.symbolic_locals])
-            if cur_tx.parent is not None:
-                # for non-root tx'es, also keep the cells/freevars alive so they get codegen'd properly
-                # TODO see if we could prune dead cells - cell pruning information needs to be forwarded
-                # to the resume function creation as well.
-                if cur_tx.post_prune_cell_and_freevars is None:
-                    raise AssertionError(
-                        "post_prune_cell_and_freevars is None for non-root tx"
-                    )
-                init_live_vars.append(cur_tx.post_prune_cell_and_freevars)
-            cur_tx = cur_tx.parent
-
-        # Generators tracked for close-on-exit have their close() called in
-        # compile_subgraph after pruning.
-        gen_reachable_new: set[VariableTracker] = set()
-
-        def visit_gen(var: VariableTracker) -> None:
-            if isinstance(var.mutation_type, AttributeMutationNew):
-                gen_reachable_new.add(var)
-
-        # Pass side_effects so the walk follows store_attr_mutations, and share
-        # one cache across all generators to dedup shared subiterators.
-        gen_visit_cache: dict[int, Any] = {}
-        for gen in tx.output.local_generators:
-            gen_tracer = gen.inline_tracer
-            VariableTracker.visit(
-                visit_gen,
-                [gen_tracer.stack, gen_tracer.symbolic_locals],
-                gen_visit_cache,
-                self,
-            )
-
-        VariableTracker.visit(
-            visit,
-            # TODO track from all possible sources.
-            init_live_vars
-            + [
-                pre_existing_vars,
-                tx.output.backward_state,
-                self.tensor_hooks,
-            ],
-        )
+        VariableTracker.visit(visit, live_values)
         # Manually release the self-referential function, which indirectly
         # captures certain `VariableTracker` and affects parts of PT test/logic
         # that are sensitive to when certain objects get released.
         del visit
-
-        # NB: cell variable handling is tricky.
-        # cell variables must stay alive if any NestedUserFunctionVariable
-        # are live. "visit"-ing the NestedUserFunctionVariable visits
-        # the .closures field, from which we will see if we need to keep
-        # any mutations to cell variables alive.
-
-        self.id_to_variable = {
-            k: v for k, v in self.id_to_variable.items() if is_live(v)
-        }
-        self.store_attr_mutations = {
-            k: v
-            for k, v in self.store_attr_mutations.items()
-            if is_live(k) or k in gen_reachable_new
-        }
-        self.attr_mutation_kinds = {
-            k: v
-            for k, v in self.attr_mutation_kinds.items()
-            if is_live(k) or k in gen_reachable_new
-        }
+        return live_new_objects
 
     def mutation(self, var: VariableTracker) -> None:
         if var in self.ignore_mutation_on_these_variables:
@@ -1208,164 +1220,154 @@ class SideEffects:
         # codegen their construction and store them to a newly assigned local
         # source. Note that `ValueMutationNew` isn't tracked by SideEffects.
         for var in self._get_modified_vars():
-            if not isinstance(var.mutation_type, AttributeMutationNew):
-                if var.source is None:
-                    raise AssertionError(
-                        f"Expected source for modified var {var} "
-                        "with non-new mutation type"
-                    )
-                continue
+            if not self._skip_save_tempvar(var):
+                self._codegen_tempvar(cg, var)
 
-            # Namedtuples/structseqs with no pending mutations should skip
-            # codegen_save_tempvars so that restore_stack handles them. In
-            # export, restore_stack uses value_from_source=False which makes
-            # child tensors become graph outputs. If we processed them here,
-            # add_cache would assign a TempLocalSource and restore_stack would
-            # load from cache with value_from_source=True, hiding the tensors
-            # from export.
-            if isinstance(
-                var,
-                (variables.NamedTupleVariable, variables.StructSequenceVariable),
-            ) and not self.has_pending_mutation(var):
-                continue
+        self._codegen_save_for_backward(cg)
 
-            # Sourceless enum members registered with AttributeMutationNew
-            # don't need __new__-based tempvar reconstruction -- they are
-            # reconstructible as constants.
-            if (
-                var.is_python_constant()
-                and isinstance(var.mutation_type, AttributeMutationNew)
-                and isinstance(var, variables.UserDefinedObjectVariable)
-                and (
-                    isinstance(
-                        var.value,
-                        (
-                            enum.Enum,
-                            torch.DispatchKey,
-                            torch._C._functorch.TransformType,
-                        ),
-                    )
-                    or is_pybind11_enum_member(var.value)
+    def _skip_save_tempvar(self, var: VariableTracker) -> bool:
+        if not isinstance(var.mutation_type, AttributeMutationNew):
+            if var.source is None:
+                raise AssertionError(
+                    f"Expected source for modified var {var} with non-new mutation type"
                 )
-            ):
-                continue
+            return True
 
-            if isinstance(var, variables.CellVariable):
-                # Cells created in the root frame are created either by
-                # `MAKE_CELL` or by them being in `co_cellvars`, so we only emit
-                # `make_cell` for the non-root-frame cells here.
-                # TODO generalize this so we never need to call `make_cell`.
-                if var.local_name is None:
-                    cg.add_push_null(
-                        lambda: cg.load_import_from(utils.__name__, "make_cell")
-                    )
-                    cg.extend_output(create_call_function(0, False))
-                    cg.add_cache(var)
-                    var.source = TempLocalSource(cg.tempvars[var])  # type: ignore[attr-defined]
-                elif var.source is None:
-                    var.source = LocalCellSource(var.local_name)
-            elif var.is_tensor():
-                # NOTE: for historical reasons we never assigned local sources
-                # to newly constructed tensor object, so we keep it that way.
-                # They are always loaded from output of the fx graph, so one can
-                # think of it as having a "OutputGraphSource" for codegen
-                # purposes.
-                #
-                # However, tensor subclass objects are different, because the
-                # reconstruction logic in `PyCodegen` loads the data tensor from
-                # graph output and then calls `as_subclass`, meaning we must
-                # assign a source to it to ensure we only reconstruct one
-                # subclass instance.
-                if isinstance(
-                    var, variables.torch_function.TensorWithTFOverrideVariable
-                ):
-                    # Don't codegen from temp source assigned from the 1st pass.
-                    cg(var, allow_cache=False)
-                    cg.add_cache(var)
-                    # `add_cache` generates STORE and consumes TOS, but we never
-                    # cleared it. TODO move this call into `add_cache`
-                    cg.clear_tos()
-                    var.source = TempLocalSource(cg.tempvars[var])
-            elif isinstance(var, variables.AutogradFunctionContextVariable):
-                unimplemented(
-                    gb_type="AutogradFunctionContextVariable escaped Dynamo-traced region",
-                    context="",
-                    explanation="We cannot reconstruct a torch.autograd.Function's context object.",
-                    hints=[],
+        # Namedtuples/structseqs with no pending mutations should skip
+        # codegen_save_tempvars so that restore_stack handles them. In
+        # export, restore_stack uses value_from_source=False which makes
+        # child tensors become graph outputs. If we processed them here,
+        # add_cache would assign a TempLocalSource and restore_stack would
+        # load from cache with value_from_source=True, hiding the tensors
+        # from export.
+        if isinstance(
+            var,
+            (variables.NamedTupleVariable, variables.StructSequenceVariable),
+        ) and not self.has_pending_mutation(var):
+            return True
+
+        # Sourceless enum members registered with AttributeMutationNew
+        # don't need __new__-based tempvar reconstruction -- they are
+        # reconstructible as constants.
+        return _is_sourceless_enum_member(var)
+
+    def _codegen_tempvar(self, cg: PyCodegen, var: VariableTracker) -> None:
+        if isinstance(var, variables.CellVariable):
+            # Cells created in the root frame are created either by
+            # `MAKE_CELL` or by them being in `co_cellvars`, so we only emit
+            # `make_cell` for the non-root-frame cells here.
+            # TODO generalize this so we never need to call `make_cell`.
+            if var.local_name is None:
+                cg.add_push_null(
+                    lambda: cg.load_import_from(utils.__name__, "make_cell")
                 )
-            elif isinstance(var, variables.ExceptionVariable):
-                # Exceptions cannot be built via object.__new__ (CPython rejects
-                # it), so reconstruct() constructs by calling the type. Cache
-                # the result so later references load the single instance; any
-                # __dict__ attributes replay in codegen_update_mutated.
-                var.reconstruct(cg)
+                cg.extend_output(create_call_function(0, False))
                 cg.add_cache(var)
-                var.source = TempLocalSource(cg.tempvars[var])
-            else:
-                # Reconstruct the bytecode for
-                # base_cls.__new__(user_cls, *args)
-                if isinstance(var, variables.UserDefinedObjectVariable):
-
-                    def load_new_method() -> None:
-                        # pyrefly: ignore [missing-attribute]
-                        if var.base_cls_vt is None:
-                            raise AssertionError(
-                                "base_cls_vt is None in load_new_method"
-                            )
-                        cg(var.base_cls_vt)  # type: ignore[attr-defined]
-                        cg.extend_output([cg.create_load_attr("__new__")])
-
-                    cg.add_push_null(load_new_method)
-                else:
-                    cg.add_push_null(
-                        lambda: cg.load_import_from(utils.__name__, "object_new")
-                    )
-                if var.mutation_type.cls_source is None:
-                    unimplemented(
-                        gb_type="Reconstruct user defined class without a source",
-                        context=f"Class: {var.python_type().__name__}",
-                        explanation=(
-                            f"Cannot reconstruct an instance of {var.python_type().__name__} "
-                            "that escapes the compiled region. This happens when the class is "
-                            "defined dynamically (e.g., inside the compiled function) and the "
-                            "class object itself has no source that can be reconstructed. "
-                            "To fix this, move the class definition outside the compiled function "
-                            "or prevent the object from escaping the compiled region."
-                        ),
-                        hints=[*graph_break_hints.SUPPORTABLE],
-                    )
-                cg(var.mutation_type.cls_source)
-
-                # Generate the args to the __new__ method
-                for arg in var.init_args:  # type: ignore[attr-defined]
-                    cg(arg)
-
-                # Call the __new__ method
-                cg.extend_output(create_call_function(1 + len(var.init_args), False))  # type: ignore[attr-defined]
-
+                var.source = TempLocalSource(cg.tempvars[var])  # type: ignore[attr-defined]
+            elif var.source is None:
+                var.source = LocalCellSource(var.local_name)
+        elif var.is_tensor():
+            # NOTE: for historical reasons we never assigned local sources
+            # to newly constructed tensor object, so we keep it that way.
+            # They are always loaded from output of the fx graph, so one can
+            # think of it as having a "OutputGraphSource" for codegen
+            # purposes.
+            #
+            # However, tensor subclass objects are different, because the
+            # reconstruction logic in `PyCodegen` loads the data tensor from
+            # graph output and then calls `as_subclass`, meaning we must
+            # assign a source to it to ensure we only reconstruct one
+            # subclass instance.
+            if isinstance(var, variables.torch_function.TensorWithTFOverrideVariable):
+                # Don't codegen from temp source assigned from the 1st pass.
+                cg(var, allow_cache=False)
                 cg.add_cache(var)
+                # `add_cache` generates STORE and consumes TOS, but we never
+                # cleared it. TODO move this call into `add_cache`
+                cg.clear_tos()
                 var.source = TempLocalSource(cg.tempvars[var])
+        elif isinstance(var, variables.AutogradFunctionContextVariable):
+            unimplemented(
+                gb_type="AutogradFunctionContextVariable escaped Dynamo-traced region",
+                context="",
+                explanation="We cannot reconstruct a torch.autograd.Function's context object.",
+                hints=[],
+            )
+        elif isinstance(var, variables.ExceptionVariable):
+            # Exceptions cannot be built via object.__new__ (CPython rejects
+            # it), so reconstruct() constructs by calling the type. Cache
+            # the result so later references load the single instance; any
+            # __dict__ attributes replay in codegen_update_mutated.
+            var.reconstruct(cg)
+            cg.add_cache(var)
+            var.source = TempLocalSource(cg.tempvars[var])
+        else:
+            self._codegen_dunder_new(cg, var)
 
-                # For frozen dataclasses, we must emit object.__setattr__
-                # immediately after __new__ — before any other code can
-                # access the object.  The suffix-based codegen in
-                # codegen_update_mutated runs too late: if intervening code
-                # calls __repr__ (e.g. f-strings), the attributes won't be
-                # set yet.
-                if (
-                    isinstance(var, variables.FrozenDataClassVariable)
-                    and var in self.store_attr_mutations
-                ):
-                    for name, value in self.store_attr_mutations[var].items():
-                        cg.load_import_from("builtins", "object")
-                        cg.load_method("__setattr__")
-                        cg(var.source)
-                        cg(self.attr_name_vt(name))
-                        cg(value)
-                        cg.extend_output(
-                            [*create_call_method(3), create_instruction("POP_TOP")]
-                        )
+    def _codegen_dunder_new(self, cg: PyCodegen, var: VariableTracker) -> None:
+        if not isinstance(var.mutation_type, AttributeMutationNew):
+            raise AssertionError(type(var.mutation_type))
+        # Reconstruct the bytecode for
+        # base_cls.__new__(user_cls, *args)
+        if isinstance(var, variables.UserDefinedObjectVariable):
 
+            def load_new_method() -> None:
+                # pyrefly: ignore [missing-attribute]
+                if var.base_cls_vt is None:
+                    raise AssertionError("base_cls_vt is None in load_new_method")
+                cg(var.base_cls_vt)  # type: ignore[attr-defined]
+                cg.extend_output([cg.create_load_attr("__new__")])
+
+            cg.add_push_null(load_new_method)
+        else:
+            cg.add_push_null(lambda: cg.load_import_from(utils.__name__, "object_new"))
+        if var.mutation_type.cls_source is None:
+            unimplemented(
+                gb_type="Reconstruct user defined class without a source",
+                context=f"Class: {var.python_type().__name__}",
+                explanation=(
+                    f"Cannot reconstruct an instance of {var.python_type().__name__} "
+                    "that escapes the compiled region. This happens when the class is "
+                    "defined dynamically (e.g., inside the compiled function) and the "
+                    "class object itself has no source that can be reconstructed. "
+                    "To fix this, move the class definition outside the compiled function "
+                    "or prevent the object from escaping the compiled region."
+                ),
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        cg(var.mutation_type.cls_source)
+
+        # Generate the args to the __new__ method
+        for arg in var.init_args:  # type: ignore[attr-defined]
+            cg(arg)
+
+        # Call the __new__ method
+        cg.extend_output(create_call_function(1 + len(var.init_args), False))  # type: ignore[attr-defined]
+
+        cg.add_cache(var)
+        var.source = TempLocalSource(cg.tempvars[var])
+
+        # For frozen dataclasses, we must emit object.__setattr__
+        # immediately after __new__ — before any other code can
+        # access the object.  The suffix-based codegen in
+        # codegen_update_mutated runs too late: if intervening code
+        # calls __repr__ (e.g. f-strings), the attributes won't be
+        # set yet.
+        if (
+            isinstance(var, variables.FrozenDataClassVariable)
+            and var in self.store_attr_mutations
+        ):
+            for name, value in self.store_attr_mutations[var].items():
+                cg.load_import_from("builtins", "object")
+                cg.load_method("__setattr__")
+                cg(var.source)
+                cg(self.attr_name_vt(name))
+                cg(value)
+                cg.extend_output(
+                    [*create_call_method(3), create_instruction("POP_TOP")]
+                )
+
+    def _codegen_save_for_backward(self, cg: PyCodegen) -> None:
         for ctx, args in self.save_for_backward:
             cg(ctx.source)
             cg.load_method("save_for_backward")
@@ -1858,16 +1860,7 @@ def _codegen_user_defined_dict_mutation(ctx: SideEffectReplayContext) -> None:
     _codegen_manual_container_update(ctx, _manual_dict_setitem, mro_index=mro_index)
 
 
-def _skip_attribute_mutation_replay(var: VariableTracker) -> bool:
-    # FrozenDataClassVariable attributes were emitted in codegen_save_tempvars
-    # right after __new__. Skip here to avoid double-emitting.
-    if isinstance(var.mutation_type, AttributeMutationNew) and isinstance(
-        var, variables.FrozenDataClassVariable
-    ):
-        return True
-
-    # Sourceless enum members: mutations (like _inverted_ caching) already
-    # happened on the real object during tracing.
+def _is_sourceless_enum_member(var: VariableTracker) -> bool:
     return (
         var.is_python_constant()
         and isinstance(var.mutation_type, AttributeMutationNew)
@@ -1886,38 +1879,31 @@ def _skip_attribute_mutation_replay(var: VariableTracker) -> bool:
     )
 
 
+def _skip_attribute_mutation_replay(var: VariableTracker) -> bool:
+    # FrozenDataClassVariable attributes were emitted in codegen_save_tempvars
+    # right after __new__. Skip here to avoid double-emitting.
+    if isinstance(var.mutation_type, AttributeMutationNew) and isinstance(
+        var, variables.FrozenDataClassVariable
+    ):
+        return True
+
+    # Sourceless enum members: mutations (like _inverted_ caching) already
+    # happened on the real object during tracing.
+    return _is_sourceless_enum_member(var)
+
+
 @register_side_effect_replay_handler(
     name="attribute_mutation",
     matcher=lambda ctx: ctx.side_effects.is_attribute_mutation(ctx.var),
     priority=40,
 )
 def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
-    cg = ctx.codegen
     var = ctx.var
     side_effects = ctx.side_effects
     if _skip_attribute_mutation_replay(var):
         return
 
-    # Dict content-modification is self-contained (items vs. original_items),
-    # so it doesn't need the mutation_type dance that list/deque still do.
-    if isinstance(var, variables.UserDefinedDictVariable) and var.has_new_items():
-        _codegen_user_defined_dict_mutation(ctx)
-    elif isinstance(var, variables.UserDefinedSetVariable) and var.has_new_items():
-        _codegen_manual_container_update(ctx, _manual_set_update)
-    elif isinstance(var, variables.DefaultDictVariable) and var.has_new_items():
-        _codegen_const_dict_or_set_mutation(ctx)
-    else:
-        mt = var.mutation_type
-        if isinstance(mt, AttributeMutationNew):
-            contents_modified = True
-        elif isinstance(mt, ValueMutationExisting):
-            contents_modified = mt.is_modified
-        else:
-            contents_modified = False
-        if isinstance(var, variables.UserDefinedListVariable) and contents_modified:
-            _codegen_manual_container_update(ctx, _manual_list_update)
-        elif isinstance(var, variables.UserDefinedDequeVariable) and contents_modified:
-            _codegen_manual_container_update(ctx, _manual_deque_update)
+    _codegen_user_defined_container_contents(ctx)
 
     # Applying mutations involves two steps: 1) Push all reconstructed objects
     # onto the stack. 2) Call STORE_ATTR to apply the mutations.
@@ -1942,140 +1928,190 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                     f"Expected GlobalSource for NewGlobalVariable, "
                     f"got {type(var.source)}"  # type: ignore[attr-defined]
                 )
-            if isinstance(value, variables.DeletedVariable):
-                # TODO(3.16): CPython 3.16 compiles `del name` to PUSH_NULL;
-                # STORE_GLOBAL, so emit that pair once 3.16 is supported.
-                # Through 3.15, STORE_GLOBAL would write the null as an
-                # ordinary value into the dict, so DELETE_GLOBAL must be
-                # emitted.
-                if name in cg.tx.output.global_scope:
-                    cg.tx.output.update_co_names(name)
-                    ctx.suffixes.append(
-                        [create_instruction("DELETE_GLOBAL", argval=name)]
-                    )
-                    side_effect_occurred = True
-            else:
-                cg.tx.output.update_co_names(name)
-                cg(value)
-                ctx.suffixes.append([create_instruction("STORE_GLOBAL", argval=name)])
-                side_effect_occurred = True
+            emitted = _codegen_global_mutation(ctx, name, value)
         elif isinstance(value, variables.DeletedVariable):
-            if isinstance(var, variables.CellVariable):
-                # Cells created during inlining (no local_name) are rebuilt via
-                # make_cell(), which leaves None in the cell; existing cells
-                # keep their pre-graph contents. Replay the DELETE_DEREF by
-                # emptying the cell so later reads raise NameError.
-                cg.add_push_null(
-                    lambda: cg.load_import_from(utils.__name__, "clear_cell")
-                )
-                cg(var.source)  # type: ignore[attr-defined]
-                ctx.suffixes.append(
-                    [*create_call_function(1, False), create_instruction("POP_TOP")]
-                )
-                side_effect_occurred = True
-            elif (
-                isinstance(var, variables.UserDefinedObjectVariable)
-                and mutation_kind is AttrMutationKind.INSTANCE_DICT
-            ):
-                original_dict = getattr(getattr(var, "value", None), "__dict__", {})
-                # If the key only existed in the traced instance dict, the
-                # add/delete sequence is a replay no-op.
-                if name in original_dict:
-                    cg.add_push_null(
-                        lambda: cg.load_import_from(
-                            utils.__name__,
-                            "object_delattr_ignore_descriptor",
-                        )
-                    )
-                    cg(var.source)  # type: ignore[attr-defined]
-                    cg(name_vt)
-                    ctx.suffixes.append(
-                        [
-                            *create_call_function(2, False),
-                            create_instruction("POP_TOP"),
-                        ]
-                    )
-                    side_effect_occurred = True
-            elif (
-                isinstance(var, variables.UserDefinedClassVariable)
-                and var.traced_metaclass_setattr(delete=True)
-                and hasattr(var.value, name)
-            ):
-                # The metaclass __delattr__ already ran during tracing. An
-                # attribute added and deleted in the region needs no replay.
-                cg.load_import_from("builtins", "type")
-                cg.load_method("__delattr__")
-                cg(var)
-                cg(name_vt)
-                ctx.suffixes.append(
-                    [*create_call_method(2), create_instruction("POP_TOP")]
-                )
-                side_effect_occurred = True
-            # GENERIC_SETATTR deletions on UDOV fall through to the normal
-            # DELETE_ATTR path below so descriptor semantics are preserved
-            # during replay.
-            elif isinstance(var.mutation_type, AttributeMutationExisting) and hasattr(
-                var.value
-                if hasattr(var, "value")
-                else var.get_real_python_backed_value(),
-                name,
-            ):
-                cg.tx.output.update_co_names(name)
-                cg(var.source)
-                ctx.suffixes.append([create_instruction("DELETE_ATTR", argval=name)])
-                side_effect_occurred = True
-        elif (
-            isinstance(var, variables.UserDefinedObjectVariable)
-            and mutation_kind is AttrMutationKind.INSTANCE_DICT
-        ):
-            cg.add_push_null(
-                lambda: cg.load_import_from(
-                    utils.__name__, "object_setattr_ignore_descriptor"
-                )
-            )
-            cg(var.source)  # type: ignore[attr-defined]
-            cg(name_vt)
-            cg(value)
-            ctx.suffixes.append(
-                [
-                    *create_call_function(3, False),
-                    create_instruction("POP_TOP"),
-                ]
-            )
-            side_effect_occurred = True
-        elif (
-            isinstance(var, variables.UserDefinedObjectVariable)
-            and var.needs_slow_setattr()
-        ):
-            # __setattr__ is defined on this object, so call object.__setattr__
-            # directly.
-            cg.load_import_from("builtins", "object")
-            cg.load_method("__setattr__")
-            cg(var.source)  # type: ignore[attr-defined]
-            cg(name_vt)
-            cg(value)
-            ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
-            side_effect_occurred = True
-        elif isinstance(
-            var, variables.UserDefinedClassVariable
-        ) and var.traced_metaclass_setattr(delete=False):
-            # The metaclass __setattr__ already ran during tracing.
-            cg.load_import_from("builtins", "type")
-            cg.load_method("__setattr__")
-            cg(var)
-            cg(name_vt)
-            cg(value)
-            ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
-            side_effect_occurred = True
+            emitted = _codegen_attribute_deletion(ctx, name, name_vt, mutation_kind)
         else:
-            cg.tx.output.update_co_names(name)
-            cg(value)
-            cg(var)
-            ctx.suffixes.append([create_instruction("STORE_ATTR", argval=name)])
-            side_effect_occurred = True
+            emitted = _codegen_attribute_store(ctx, name, name_vt, value, mutation_kind)
+        side_effect_occurred |= emitted
 
     if side_effect_occurred:
         ctx.log(var)
+
+
+def _codegen_user_defined_container_contents(ctx: SideEffectReplayContext) -> None:
+    var = ctx.var
+    # Dict content-modification is self-contained (items vs. original_items),
+    # so it doesn't need the mutation_type dance that list/deque still do.
+    if isinstance(var, variables.UserDefinedDictVariable) and var.has_new_items():
+        _codegen_user_defined_dict_mutation(ctx)
+    elif isinstance(var, variables.UserDefinedSetVariable) and var.has_new_items():
+        _codegen_manual_container_update(ctx, _manual_set_update)
+    elif isinstance(var, variables.DefaultDictVariable) and var.has_new_items():
+        _codegen_const_dict_or_set_mutation(ctx)
+    else:
+        mt = var.mutation_type
+        if isinstance(mt, AttributeMutationNew):
+            contents_modified = True
+        elif isinstance(mt, ValueMutationExisting):
+            contents_modified = mt.is_modified
+        else:
+            contents_modified = False
+        if isinstance(var, variables.UserDefinedListVariable) and contents_modified:
+            _codegen_manual_container_update(ctx, _manual_list_update)
+        elif isinstance(var, variables.UserDefinedDequeVariable) and contents_modified:
+            _codegen_manual_container_update(ctx, _manual_deque_update)
+
+
+def _codegen_global_mutation(
+    ctx: SideEffectReplayContext, name: str, value: VariableTracker
+) -> bool:
+    cg = ctx.codegen
+    if isinstance(value, variables.DeletedVariable):
+        # TODO(3.16): CPython 3.16 compiles `del name` to PUSH_NULL;
+        # STORE_GLOBAL, so emit that pair once 3.16 is supported.
+        # Through 3.15, STORE_GLOBAL would write the null as an
+        # ordinary value into the dict, so DELETE_GLOBAL must be
+        # emitted.
+        if name in cg.tx.output.global_scope:
+            cg.tx.output.update_co_names(name)
+            ctx.suffixes.append([create_instruction("DELETE_GLOBAL", argval=name)])
+            return True
+    else:
+        cg.tx.output.update_co_names(name)
+        cg(value)
+        ctx.suffixes.append([create_instruction("STORE_GLOBAL", argval=name)])
+        return True
+    return False
+
+
+def _codegen_attribute_deletion(
+    ctx: SideEffectReplayContext,
+    name: str,
+    name_vt: VariableTracker,
+    mutation_kind: AttrMutationKind,
+) -> bool:
+    cg = ctx.codegen
+    var = ctx.var
+    if isinstance(var, variables.CellVariable):
+        # Cells created during inlining (no local_name) are rebuilt via
+        # make_cell(), which leaves None in the cell; existing cells
+        # keep their pre-graph contents. Replay the DELETE_DEREF by
+        # emptying the cell so later reads raise NameError.
+        cg.add_push_null(lambda: cg.load_import_from(utils.__name__, "clear_cell"))
+        cg(var.source)  # type: ignore[attr-defined]
+        ctx.suffixes.append(
+            [*create_call_function(1, False), create_instruction("POP_TOP")]
+        )
+        return True
+    elif (
+        isinstance(var, variables.UserDefinedObjectVariable)
+        and mutation_kind is AttrMutationKind.INSTANCE_DICT
+    ):
+        original_dict = getattr(getattr(var, "value", None), "__dict__", {})
+        # If the key only existed in the traced instance dict, the
+        # add/delete sequence is a replay no-op.
+        if name in original_dict:
+            cg.add_push_null(
+                lambda: cg.load_import_from(
+                    utils.__name__,
+                    "object_delattr_ignore_descriptor",
+                )
+            )
+            cg(var.source)  # type: ignore[attr-defined]
+            cg(name_vt)
+            ctx.suffixes.append(
+                [
+                    *create_call_function(2, False),
+                    create_instruction("POP_TOP"),
+                ]
+            )
+            return True
+    elif (
+        isinstance(var, variables.UserDefinedClassVariable)
+        and var.traced_metaclass_setattr(delete=True)
+        and hasattr(var.value, name)
+    ):
+        # The metaclass __delattr__ already ran during tracing. An
+        # attribute added and deleted in the region needs no replay.
+        cg.load_import_from("builtins", "type")
+        cg.load_method("__delattr__")
+        cg(var)
+        cg(name_vt)
+        ctx.suffixes.append([*create_call_method(2), create_instruction("POP_TOP")])
+        return True
+    # GENERIC_SETATTR deletions on UDOV fall through to the normal
+    # DELETE_ATTR path below so descriptor semantics are preserved
+    # during replay.
+    elif isinstance(var.mutation_type, AttributeMutationExisting) and hasattr(
+        var.value if hasattr(var, "value") else var.get_real_python_backed_value(),
+        name,
+    ):
+        cg.tx.output.update_co_names(name)
+        cg(var.source)
+        ctx.suffixes.append([create_instruction("DELETE_ATTR", argval=name)])
+        return True
+    return False
+
+
+def _codegen_attribute_store(
+    ctx: SideEffectReplayContext,
+    name: str,
+    name_vt: VariableTracker,
+    value: VariableTracker,
+    mutation_kind: AttrMutationKind,
+) -> bool:
+    cg = ctx.codegen
+    var = ctx.var
+    if (
+        isinstance(var, variables.UserDefinedObjectVariable)
+        and mutation_kind is AttrMutationKind.INSTANCE_DICT
+    ):
+        cg.add_push_null(
+            lambda: cg.load_import_from(
+                utils.__name__, "object_setattr_ignore_descriptor"
+            )
+        )
+        cg(var.source)  # type: ignore[attr-defined]
+        cg(name_vt)
+        cg(value)
+        ctx.suffixes.append(
+            [
+                *create_call_function(3, False),
+                create_instruction("POP_TOP"),
+            ]
+        )
+        return True
+    elif (
+        isinstance(var, variables.UserDefinedObjectVariable)
+        and var.needs_slow_setattr()
+    ):
+        # __setattr__ is defined on this object, so call object.__setattr__
+        # directly.
+        cg.load_import_from("builtins", "object")
+        cg.load_method("__setattr__")
+        cg(var.source)  # type: ignore[attr-defined]
+        cg(name_vt)
+        cg(value)
+        ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
+        return True
+    elif isinstance(
+        var, variables.UserDefinedClassVariable
+    ) and var.traced_metaclass_setattr(delete=False):
+        # The metaclass __setattr__ already ran during tracing.
+        cg.load_import_from("builtins", "type")
+        cg.load_method("__setattr__")
+        cg(var)
+        cg(name_vt)
+        cg(value)
+        ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
+        return True
+    else:
+        cg.tx.output.update_co_names(name)
+        cg(value)
+        cg(var)
+        ctx.suffixes.append([create_instruction("STORE_ATTR", argval=name)])
+        return True
 
 
 @register_side_effect_replay_handler(

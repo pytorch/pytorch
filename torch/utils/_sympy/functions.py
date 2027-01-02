@@ -496,7 +496,7 @@ class PythonMod(sympy.Function):
 
     @classmethod
     def eval(cls, p: sympy.Expr, q: sympy.Expr) -> sympy.Expr | None:
-        # python test/dynamo/test_export.py -k ExportTests.test_trivial_constraint
+        # python test/dynamo/test_export_constraints.py -k ExportConstraintTests.test_trivial_constraint
         # Triggered by sympy.solvers.inequalities.reduce_inequalities
         # assert p.is_integer, p
         # assert q.is_integer, q
@@ -674,7 +674,14 @@ class CeilDiv(sympy.Function):
         base = sympy.sympify(base)
         divisor = sympy.sympify(divisor)
         try:
-            if sympy.gcd(base, divisor) == divisor:
+            if (
+                isinstance(divisor, sympy.Integer)
+                and divisor > 1
+                and _is_wide_add(base)
+            ):
+                if all(_is_integer(term / divisor) for term in base.args):
+                    return CleanDiv(base, divisor)
+            elif sympy.gcd(base, divisor) == divisor:
                 return CleanDiv(base, divisor)
         except sympy.PolynomialError:
             pass  # https://github.com/pytorch/pytorch/issues/108276

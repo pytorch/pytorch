@@ -481,7 +481,9 @@ def _generate_mma_shader(
                         float old_scale_v = metal::precise::exp(row_max - new_max);
                         float p = metal::precise::exp(s - new_max);
                         row_sum = row_sum * old_scale_v + p;
-                        for (int d = 0; d < D_V; d++) o_acc[d] *= old_scale_v;
+                        if (old_scale_v != 1.0f) {{
+                            for (int d = 0; d < D_V; d++) o_acc[d] *= old_scale_v;
+                        }}
                         for (int d = 0; d < D_V; d++)
                             o_acc[d] += p * float(KV_tg[n_local * D_V + d]);
                         row_max = new_max;

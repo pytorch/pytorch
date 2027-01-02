@@ -1013,6 +1013,7 @@ test_inductor_distributed() {
   python test/run_test.py -i inductor/test_aot_inductor.py -k test_load_package_multiple_gpus --verbose
   python test/run_test.py -i inductor/test_aot_inductor.py -k test_aot_cudagraphs_rejects_uncapturable_models --verbose
   python test/run_test.py -i inductor/test_aot_inductor.py -k test_aot_cudagraphs_rejects_multi_device_model --verbose
+  python test/run_test.py -i inductor/test_codecache.py -k device_guards --verbose
   # CUDA graph capture on a second GPU: the test_shim tests whose names end in
   # MultiGpu, which skip or check only device 0 on single-GPU runners.
   /usr/bin/env LD_LIBRARY_PATH="${TORCH_LIB_DIR}" "${BUILD_BIN_DIR}/test_shim" \
@@ -1407,6 +1408,15 @@ test_perf_for_dashboard() {
       elif [[ "$target" == "accuracy" ]]; then
         target_flag+=( --no-translation-validation)
       fi
+      # Report the peak memory of a warm call, not of compilation and autotuning.
+      # Only for the JIT runs without cudagraphs: a cudagraph replay does not
+      # allocate, so its warm peak leaves out the memory the graph holds, and the
+      # aot_inductor warmup loads the model without calling it. Keep
+      # config_to_command in benchmarks/dynamo/perf_cli.py in sync.
+      local warm_peak_memory_flags=()
+      if [[ "$target" == "performance" && ( "$device" == cuda* || "$device" == rocm ) ]]; then
+        warm_peak_memory_flags=(--use-warm-peak-memory)
+      fi
 
       if [[ "$DASHBOARD_TAG" == *freezing-true* ]]; then
         target_flag+=( --freezing)
@@ -1418,7 +1428,7 @@ test_perf_for_dashboard() {
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_no_cudagraphs_${suite}_${dtype}_${mode}_${device}")
         fi
         $TASKSET python "benchmarks/dynamo/$suite.py" \
-            "${target_flag[@]}" --"$mode" --"$dtype" --backend "$backend" "${inductor_model_args[@]}" --disable-cudagraphs "$@" \
+            "${target_flag[@]}" --"$mode" --"$dtype" --backend "$backend" "${inductor_model_args[@]}" --disable-cudagraphs "${warm_peak_memory_flags[@]}" "$@" \
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_no_cudagraphs_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
@@ -1449,7 +1459,7 @@ test_perf_for_dashboard() {
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_cpp_wrapper_${suite}_${dtype}_${mode}_${device}")
         fi
         TORCHINDUCTOR_CPP_WRAPPER=1 $TASKSET python "benchmarks/dynamo/$suite.py" \
-            "${target_flag[@]}" --"$mode" --"$dtype" --backend "$backend" "${inductor_model_args[@]}" --disable-cudagraphs "$@" \
+            "${target_flag[@]}" --"$mode" --"$dtype" --backend "$backend" "${inductor_model_args[@]}" --disable-cudagraphs "${warm_peak_memory_flags[@]}" "$@" \
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_cpp_wrapper_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
@@ -1501,7 +1511,7 @@ test_perf_for_dashboard() {
       fi
       if [[ "$DASHBOARD_TAG" == *deterministic_perf-true* ]]; then
         $TASKSET python "benchmarks/dynamo/$suite.py" \
-            "${target_flag[@]}" --"$mode" --"$dtype" --backend "$backend" "${inductor_model_args[@]}" --disable-cudagraphs --deterministic "$@" \
+            "${target_flag[@]}" --"$mode" --"$dtype" --backend "$backend" "${inductor_model_args[@]}" --disable-cudagraphs "${warm_peak_memory_flags[@]}" --deterministic "$@" \
             --output "$TEST_REPORTS_DIR/${backend}_deterministic_perf_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
       if [[ "$DASHBOARD_TAG" == *batch_invariant_accuracy-true* ]] && [[ "$target" == "accuracy" ]]; then

@@ -12,6 +12,10 @@ import torch._dynamo.test_case
 from torch._dynamo import bytecode_analysis, bytecode_transformation
 from torch._dynamo.convert_frame import first_real_inst_idx
 from torch._dynamo.testing import skipIfNotPy311, skipIfNotPy312
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 def coalesced_co_lines(code):
@@ -29,6 +33,7 @@ def coalesced_co_lines(code):
     return result
 
 
+@instantiate_parametrized_tests
 class BytecodeTests(torch._dynamo.test_case.TestCase):
     def test_first_real_inst_idx(self):
         def plain(x):
@@ -650,6 +655,13 @@ def fn():
         self.assertEqual(tab[0].end, 4)
         self.assertEqual(tab[0].target, 6)
 
+    def test_remove_dead_code_many_branches(self):
+        branches = [f"    if n == {i}:\n        x = x + {i}" for i in range(3000)]
+        namespace = {}
+        exec("\n".join(["def fn(x, n):", *branches, "    return x"]), namespace)
+        insts = bytecode_transformation.cleaned_instructions(namespace["fn"].__code__)
+        self.assertEqual(bytecode_analysis.remove_dead_code(insts), insts)
+
     def test_livevars_analysis_walks_instructions_once(self):
         class CountingList(list):
             reads = 0
@@ -816,6 +828,22 @@ def fn():
             return x
 
         self.assertEqual(fn(torch.ones(3)), torch.ones(3) + 1)
+
+    @parametrize("arg, added", [(0x123456, 1), (0x12345678, 2)])
+    def test_fix_extended_args_partial_reuse(self, arg, added):
+        create_instruction = bytecode_transformation.create_instruction
+        prefix = create_instruction("EXTENDED_ARG", arg=0)
+        insts = [prefix, create_instruction("LOAD_CONST", arg=arg)]
+
+        self.assertEqual(bytecode_transformation.fix_extended_args(insts), added)
+        self.assertIs(insts[0], prefix)
+
+        # The final pass must keep the offsets assigned after the layout grew.
+        bytecode_transformation.update_offsets(insts)
+        self.assertEqual(bytecode_transformation.fix_extended_args(insts), 0)
+        bytecode_transformation.check_offsets(insts)
+        code, _ = bytecode_transformation.assemble(insts, firstlineno=1)
+        self.assertEqual(int.from_bytes(code[1::2], "big"), arg)
 
     # https://github.com/pytorch/pytorch/issues/160471
     def test_extended_args_starts_line(self):

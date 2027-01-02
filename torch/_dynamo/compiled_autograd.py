@@ -141,6 +141,17 @@ def extract_bw_module(CompiledFunction: _AOTCompiledFunction) -> GraphModule:
         )
 
 
+def _num_placeholders(graph: torch.fx.Graph) -> int:
+    num_args = 0
+    for node in graph.nodes:
+        if node.op == "placeholder":
+            num_args += 1
+            continue
+        else:
+            break
+    return num_args
+
+
 # We lazily bind "functional backward" variants for PyTorch built-in autograd
 # nodes to this class. Example: torch._dynamo.compiled_autograd.ops.MulBackward0
 # Each "functional backward" is bound the first time the node's apply_with_saved
@@ -309,6 +320,35 @@ class AutogradCompilerInstance:
         # that tracing is happening, which is needed to prevent hashing symints
         self.stack.enter_context(enable_python_dispatcher())
 
+        self._bind_fake_inputs(inputs, args_proxy, inputs_origins)
+        sym_sizes = self._bind_sizes(sizes, sizes_origins)
+        self._bind_scalars(scalars, scalars_origins)
+
+        # TODO(jansel): are all these modes needed?
+        self.stack.enter_context(self.fake_tensor_mode)
+        self.stack.enter_context(self.proxy_mode)
+        self.stack.enter_context(disable_autocast_cache())
+        # Needed to make sure we don't accidentally specialize any symbols
+        if self.fake_tensor_mode.shape_env is None:
+            raise AssertionError("fake_tensor_mode.shape_env must not be None")
+        env = self.fake_tensor_mode.shape_env
+        self.stack.enter_context(
+            torch.fx.experimental.symbolic_shapes._suppress_guards(env)
+        )
+        # pyrefly: ignore [bad-return]
+        return (
+            str(CompileContext.current_compile_id()),
+            inputs,
+            sym_sizes,
+            scalars,  # type: ignore[return-value]
+        )
+
+    def _bind_fake_inputs(
+        self,
+        inputs: list[torch.Tensor],
+        args_proxy: "Proxy",
+        inputs_origins: list[tuple[int, str]],
+    ) -> None:
         # tensor inputs to fake tensors
         x = inputs[0]  # mypy will complain about unbound x
         try:
@@ -320,6 +360,9 @@ class AutogradCompilerInstance:
             ) from e
         self.bind_objects_to_proxies(inputs, args_proxy, inputs_origins)
 
+    def _bind_sizes(
+        self, sizes: list[int], sizes_origins: list[tuple[int, str]]
+    ) -> list[IntLikeType]:
         # size inputs to symints
         sym_sizes = [
             self.shape_env.create_unspecified_symint_and_symbol(
@@ -343,8 +386,14 @@ class AutogradCompilerInstance:
             )
             if not isinstance(symint, int):
                 self.symnode_proxy_lookup[symint.node] = proxies[i]
-        proxies = self.bind_objects_to_proxies(sym_sizes, proxies, sizes_origins)
+        self.bind_objects_to_proxies(sym_sizes, proxies, sizes_origins)
+        return sym_sizes
 
+    def _bind_scalars(
+        self,
+        scalars: list[IntLikeType | FloatLikeType],
+        scalars_origins: list[tuple[int, str]],
+    ) -> None:
         for idx, val in enumerate(scalars):
             source = self.source("scalars", idx)
             if isinstance(val, int):
@@ -369,25 +418,6 @@ class AutogradCompilerInstance:
         for i, symval in enumerate(scalars):
             self.symnode_proxy_lookup[symval.node] = self.scalars_proxy[i]  # type: ignore[union-attr]
 
-        # TODO(jansel): are all these modes needed?
-        self.stack.enter_context(self.fake_tensor_mode)
-        self.stack.enter_context(self.proxy_mode)
-        self.stack.enter_context(disable_autocast_cache())
-        # Needed to make sure we don't accidentally specialize any symbols
-        if self.fake_tensor_mode.shape_env is None:
-            raise AssertionError("fake_tensor_mode.shape_env must not be None")
-        env = self.fake_tensor_mode.shape_env
-        self.stack.enter_context(
-            torch.fx.experimental.symbolic_shapes._suppress_guards(env)
-        )
-        # pyrefly: ignore [bad-return]
-        return (
-            str(CompileContext.current_compile_id()),
-            inputs,
-            sym_sizes,
-            scalars,  # type: ignore[return-value]
-        )
-
     def log_compile_reasons(
         self,
         compile_reasons: list[str],
@@ -402,6 +432,109 @@ class AutogradCompilerInstance:
             },
             payload_fn=lambda: compile_reasons,
         )
+
+    def _aot_backward_graph_args(
+        self,
+        bw_module: GraphModule,
+        ctx: torch.autograd.function.BackwardCFunction,
+        pgrads: "Proxy",
+        pbackward_state: "Proxy | None",
+    ) -> list[Any]:
+        # set up the proxy inputs to bw_module
+        # the calling convention is: [*symints, *args (primals and tangents), backward_state]
+        num_args = _num_placeholders(bw_module.graph)
+        pall_args = [
+            pgrads[i] for i in range(num_args - int(pbackward_state is not None))
+        ]
+        # replace the symints with our symints
+        symints = ctx._get_compiled_autograd_symints()  # type: ignore[attr-defined]
+        if len(symints) != len(ctx.symints):  # type: ignore[attr-defined]
+            raise AssertionError(
+                f"symints length mismatch: {len(symints)} vs {len(ctx.symints)}"  # type: ignore[attr-defined]
+            )
+        psymints = [self.to_proxy(e) for e in symints]
+        pall_args[: len(symints)] = psymints
+        # Add backward_state
+        if pbackward_state is not None:
+            pall_args.append(pbackward_state)
+        return pall_args
+
+    def _copy_paste_aot_backward_graph(
+        self, bw_module: GraphModule, aot_id: int, pall_args: list[Any]
+    ) -> list[torch.Tensor]:
+        # run over all nodes of the aot_backward graph.
+        # copy and paste them all into the compiled autograd graph.
+        args_idx = 0
+        # pyrefly: ignore [implicit-any]
+        value_remap = {}
+        poutputs: list[torch.fx.Proxy] | None = None
+
+        # names of nodes must appear only once in the fx.Graph
+        # dedup AOT backwards that appear multiple times
+        deduped_aot_id = str(aot_id)
+        if self.aot_id_counter[aot_id]:
+            deduped_aot_id += f"_{self.aot_id_counter[aot_id]}"
+        self.aot_id_counter[aot_id] += 1
+
+        def make_unique(node_name: str) -> str:
+            # make it both informative and unique
+            return f"aot{deduped_aot_id}_{node_name}"
+
+        for node in bw_module.graph.nodes:
+            if node.op == "placeholder":
+                ph = pall_args[args_idx].node
+                ph.name = make_unique(node.name)
+                value_remap[node] = ph
+                args_idx += 1
+            elif node.op == "output":
+                if len(node.args) != 1:
+                    raise AssertionError(
+                        f"Expected output node to have 1 arg, got {len(node.args)}"
+                    )
+                poutputs = [
+                    torch.fx.Proxy(value_remap[n], self.fx_tracer)
+                    if isinstance(n, torch.fx.Node)
+                    else n
+                    for n in node.args[0]
+                ]
+            elif node.op == "get_attr":
+                name = node.target
+                qualname = self.fx_tracer.get_fresh_qualname(name)
+                setattr(self.fx_tracer.root, qualname, getattr(bw_module, name))
+                result = self.fx_tracer.create_node("get_attr", qualname, (), {})
+                result.name = make_unique(node.name)
+                value_remap[node] = result
+            elif node.op == "call_function":
+                if node.target is torch.ops.aten.view.default:
+                    # this aot bwd graph is being lazily compiled
+                    # we must manually apply the view_to_reshape post grad pass
+                    # since it was already applied to the aot fwd, and baked into the gradients
+                    node.target = torch.ops.aten.reshape.default
+                result = self.fx_tracer.graph.node_copy(node, lambda n: value_remap[n])
+                result.name = make_unique(node.name)
+                value_remap[node] = result
+            elif node.op == "call_module":
+                name = node.target
+                qualname = self.fx_tracer.get_fresh_qualname(name)
+                setattr(self.fx_tracer.root, qualname, getattr(bw_module, name))
+                result = self.fx_tracer.graph.node_copy(node, lambda n: value_remap[n])
+                result.target = qualname
+                value_remap[node] = result
+            else:
+                raise AssertionError("shouldn't get here")
+
+        if poutputs is None:
+            raise AssertionError("No output node found in backward graph")
+
+        # In general we don't know what the shapes of the outputs are, so allocate
+        # some dummy sizes for them.
+        def dummy() -> torch.Tensor:
+            with disable_proxy_modes_tracing():
+                return torch.zeros(0, 0, 0, 0, 123)
+
+        outputs = [dummy() if isinstance(o, torch.fx.Proxy) else o for o in poutputs]
+        self.bind_objects_to_proxies(outputs, poutputs)
+        return outputs
 
     def proxy_call_aot_backward(
         self,
@@ -483,116 +616,8 @@ class AutogradCompilerInstance:
             pbackward_state = self.hooks_proxy[maybe_backward_state_idx]  # type: ignore[index]
 
         # Copy-paste the AOT backward graph into the compiled autograd graph
-        def copy_paste_aot_backward_graph() -> list[torch.Tensor]:
-            def num_inputs(graph: torch.fx.Graph) -> int:
-                num_args = 0
-                for node in graph.nodes:
-                    if node.op == "placeholder":
-                        num_args += 1
-                        continue
-                    else:
-                        break
-                return num_args
-
-            # set up the proxy inputs to bw_module
-            # the calling convention is: [*symints, *args (primals and tangents), backward_state]
-            num_args = num_inputs(bw_module.graph)
-            pall_args = [
-                pgrads[i] for i in range(num_args - int(pbackward_state is not None))
-            ]
-            # replace the symints with our symints
-            symints = ctx._get_compiled_autograd_symints()  # type: ignore[attr-defined]
-            if len(symints) != len(ctx.symints):  # type: ignore[attr-defined]
-                raise AssertionError(
-                    f"symints length mismatch: {len(symints)} vs {len(ctx.symints)}"  # type: ignore[attr-defined]
-                )
-            psymints = [self.to_proxy(e) for e in symints]
-            pall_args[: len(symints)] = psymints
-            # Add backward_state
-            if pbackward_state is not None:
-                pall_args.append(pbackward_state)
-
-            # run over all nodes of the aot_backward graph.
-            # copy and paste them all into the compiled autograd graph.
-            args_idx = 0
-            # pyrefly: ignore [implicit-any]
-            value_remap = {}
-            poutputs: list[torch.fx.Proxy] | None = None
-
-            # names of nodes must appear only once in the fx.Graph
-            # dedup AOT backwards that appear multiple times
-            deduped_aot_id = str(aot_id)
-            if self.aot_id_counter[aot_id]:
-                deduped_aot_id += f"_{self.aot_id_counter[aot_id]}"
-            self.aot_id_counter[aot_id] += 1
-
-            def make_unique(node_name: str) -> str:
-                # make it both informative and unique
-                return f"aot{deduped_aot_id}_{node_name}"
-
-            for node in bw_module.graph.nodes:
-                if node.op == "placeholder":
-                    ph = pall_args[args_idx].node
-                    ph.name = make_unique(node.name)
-                    value_remap[node] = ph
-                    args_idx += 1
-                elif node.op == "output":
-                    if len(node.args) != 1:
-                        raise AssertionError(
-                            f"Expected output node to have 1 arg, got {len(node.args)}"
-                        )
-                    poutputs = [
-                        torch.fx.Proxy(value_remap[n], self.fx_tracer)
-                        if isinstance(n, torch.fx.Node)
-                        else n
-                        for n in node.args[0]
-                    ]
-                elif node.op == "get_attr":
-                    name = node.target
-                    qualname = self.fx_tracer.get_fresh_qualname(name)
-                    setattr(self.fx_tracer.root, qualname, getattr(bw_module, name))
-                    result = self.fx_tracer.create_node("get_attr", qualname, (), {})
-                    result.name = make_unique(node.name)
-                    value_remap[node] = result
-                elif node.op == "call_function":
-                    if node.target is torch.ops.aten.view.default:
-                        # this aot bwd graph is being lazily compiled
-                        # we must manually apply the view_to_reshape post grad pass
-                        # since it was already applied to the aot fwd, and baked into the gradients
-                        node.target = torch.ops.aten.reshape.default
-                    result = self.fx_tracer.graph.node_copy(
-                        node, lambda n: value_remap[n]
-                    )
-                    result.name = make_unique(node.name)
-                    value_remap[node] = result
-                elif node.op == "call_module":
-                    name = node.target
-                    qualname = self.fx_tracer.get_fresh_qualname(name)
-                    setattr(self.fx_tracer.root, qualname, getattr(bw_module, name))
-                    result = self.fx_tracer.graph.node_copy(
-                        node, lambda n: value_remap[n]
-                    )
-                    result.target = qualname
-                    value_remap[node] = result
-                else:
-                    raise AssertionError("shouldn't get here")
-
-            if poutputs is None:
-                raise AssertionError("No output node found in backward graph")
-
-            # In general we don't know what the shapes of the outputs are, so allocate
-            # some dummy sizes for them.
-            def dummy() -> torch.Tensor:
-                with disable_proxy_modes_tracing():
-                    return torch.zeros(0, 0, 0, 0, 123)
-
-            outputs = [
-                dummy() if isinstance(o, torch.fx.Proxy) else o for o in poutputs
-            ]
-            self.bind_objects_to_proxies(outputs, poutputs)
-            return outputs
-
-        outputs = copy_paste_aot_backward_graph()
+        pargs = self._aot_backward_graph_args(bw_module, ctx, pgrads, pbackward_state)
+        outputs = self._copy_paste_aot_backward_graph(bw_module, aot_id, pargs)
 
         if maybe_subclass_metadata is not None:
 
@@ -1069,6 +1094,24 @@ class AutogradCompilerInstance:
     def create_graph_module(self, id: str) -> GraphModule:
         return GraphModule(self.fx_tracer.root, self.fx_tracer.graph, id)
 
+    def _create_and_log_graph_module(self) -> GraphModule:
+        graph = self.create_graph_module(f"CompiledAutograd{self.id}")
+        set_locals_to_steal(graph, ["inputs"])
+        lazy_graph_code = lazy_format_graph_code(
+            "Compiled autograd graph",
+            graph,
+            include_device=True,
+            include_stride=True,
+            colored=True,
+        )
+        compiled_autograd_log.info("%s", lazy_graph_code)
+        verbose_log.debug("%s", lazy_graph_code)
+        trace_structured(
+            "compiled_autograd_graph",
+            payload_fn=lambda: graph.print_readable(print_output=False),
+        )
+        return graph
+
     def end_capture(self, outputs: Any) -> tuple[Callable[..., Any], Any]:
         self.fx_tracer.create_proxy(
             "call_function",
@@ -1095,57 +1138,8 @@ class AutogradCompilerInstance:
                 if field in node.meta:
                     del node.meta[field]
 
-        trace_structured(
-            "artifact",
-            metadata_fn=lambda: {
-                "name": "compiled_autograd_graph_pre_reordering",
-                "encoding": "string",
-            },
-            payload_fn=lambda: GraphModule(
-                self.fx_tracer.root,
-                self.fx_tracer.graph,
-                f"CompiledAutograd{self.id}PreReordering",
-            ).print_readable(print_output=False),
-        )
-        self.delay_unpack_hook_nodes()
-        self.reorder_tensor_pre_hook_nodes()
-        self.reorder_pre_hook_nodes_to_schedule_asap()
-        self.reorder_accumulate_grad_nodes()
-        self.reorder_pre_hook_nodes_to_mimic_eager()
-        self.reorder_post_acc_grad_hook_nodes()
-        self.reorder_post_hook_nodes()
-        # TODO(yf225): work around: remove dead codes like `sym_size` and `sym_numel` which are not used downstream. e.g.
-        # ```
-        # sym_numel_default = torch.ops.aten.sym_numel.default(sum_109);  sum_109 = None
-        # eq_115 = 16 == sym_numel_default;  sym_numel_default = eq_115 = None
-        # sym_size_int_39 = torch.ops.aten.sym_size.int(getitem_112, 1);  getitem_112 = None
-        # eq_116 = 16 == sym_size_int_39;  eq_116 = None
-        # eq_117 = 16 == sym_size_int_39;  sym_size_int_39 = eq_117 = None
-        # ```
-        # Proper fix is Richard's Python compiled autograd effort which will avoid calling make_fx and
-        # should prevent these ops from going into the CA graph.
-        self.dce()
-        if self.nan_checker:
-            self.nan_checker.prep_with_graph(self.fx_tracer.graph)
-
-        # keep only sizes that are actually used in the graph
-        used_sizes_idx = self.remove_unused_sizes()
-
-        graph = self.create_graph_module(f"CompiledAutograd{self.id}")
-        set_locals_to_steal(graph, ["inputs"])
-        lazy_graph_code = lazy_format_graph_code(
-            "Compiled autograd graph",
-            graph,
-            include_device=True,
-            include_stride=True,
-            colored=True,
-        )
-        compiled_autograd_log.info("%s", lazy_graph_code)
-        verbose_log.debug("%s", lazy_graph_code)
-        trace_structured(
-            "compiled_autograd_graph",
-            payload_fn=lambda: graph.print_readable(print_output=False),
-        )
+        used_sizes_idx = self._reorder_and_prune_graph()
+        graph = self._create_and_log_graph_module()
 
         def runtime_wrapper(
             compiled_fn: Callable[..., Any],
@@ -1195,6 +1189,45 @@ class AutogradCompilerInstance:
         self.compile_context.__exit__(None, None, None)
         return runtime_wrapper, self.compiler_fn(graph)
 
+    def _reorder_and_prune_graph(self) -> set[int]:
+        """Runs the graph passes; returns the indices of the sizes the graph still uses."""
+        trace_structured(
+            "artifact",
+            metadata_fn=lambda: {
+                "name": "compiled_autograd_graph_pre_reordering",
+                "encoding": "string",
+            },
+            payload_fn=lambda: GraphModule(
+                self.fx_tracer.root,
+                self.fx_tracer.graph,
+                f"CompiledAutograd{self.id}PreReordering",
+            ).print_readable(print_output=False),
+        )
+        self.delay_unpack_hook_nodes()
+        self.reorder_tensor_pre_hook_nodes()
+        self.reorder_pre_hook_nodes_to_schedule_asap()
+        self.reorder_accumulate_grad_nodes()
+        self.reorder_pre_hook_nodes_to_mimic_eager()
+        self.reorder_post_acc_grad_hook_nodes()
+        self.reorder_post_hook_nodes()
+        # TODO(yf225): work around: remove dead codes like `sym_size` and `sym_numel` which are not used downstream. e.g.
+        # ```
+        # sym_numel_default = torch.ops.aten.sym_numel.default(sum_109);  sum_109 = None
+        # eq_115 = 16 == sym_numel_default;  sym_numel_default = eq_115 = None
+        # sym_size_int_39 = torch.ops.aten.sym_size.int(getitem_112, 1);  getitem_112 = None
+        # eq_116 = 16 == sym_size_int_39;  eq_116 = None
+        # eq_117 = 16 == sym_size_int_39;  sym_size_int_39 = eq_117 = None
+        # ```
+        # Proper fix is Richard's Python compiled autograd effort which will avoid calling make_fx and
+        # should prevent these ops from going into the CA graph.
+        self.dce()
+        if self.nan_checker:
+            self.nan_checker.prep_with_graph(self.fx_tracer.graph)
+
+        # keep only sizes that are actually used in the graph
+        used_sizes_idx = self.remove_unused_sizes()
+        return used_sizes_idx
+
     @staticmethod
     def get_all_nodes(args: Sequence[Argument]) -> list[torch.fx.Node]:
         # filter out non-Node args, like None
@@ -1210,6 +1243,15 @@ class AutogradCompilerInstance:
         ):
             return True
         return False
+
+    def _hook_nodes(self, hook_type: HookType) -> list[Any]:
+        return [
+            node
+            for node in self.fx_tracer.graph.find_nodes(
+                op="call_function", target=call_hook
+            )
+            if node.kwargs.get("hook_type", None) == hook_type
+        ]
 
     def reorder_accumulate_grad_nodes(self) -> None:
         """
@@ -1245,12 +1287,7 @@ class AutogradCompilerInstance:
         """
         We can delay unpack hooks until they are needed, even later than in the eager autograd engine.
         """
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "unpack_hook":
-                continue
-
+        for node in self._hook_nodes("unpack_hook"):
             first_user = min(node.users)
             first_user.prepend(node)
 
@@ -1261,12 +1298,7 @@ class AutogradCompilerInstance:
         them as soon as possible. This pass attempts to reorder the graph to
         mimic eager behavior.
         """
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "tensor_pre_hook":
-                continue
-
+        for node in self._hook_nodes("tensor_pre_hook"):
             getitem_node = node.args[0]
             input_node = node.args[1]  # tensor_pre_hook handle only one grad tensor
 
@@ -1282,12 +1314,7 @@ class AutogradCompilerInstance:
         the pre hooks are registered to them. After reordering acc grad node, we
         will reorder the pre hooks again to mimic eager behavior.
         """
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "pre_hook":
-                continue
-
+        for node in self._hook_nodes("pre_hook"):
             getitem_node = node.args[0]
             # pre_hook handle a tuple of grad tensors
             input_nodes = self.get_all_nodes(node.args[1])
@@ -1317,13 +1344,7 @@ class AutogradCompilerInstance:
         right before their registered node execution. This pass attempts to
         reorder the graph to mimic eager behavior.
         """
-        pre_hooks = []
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "pre_hook":
-                continue
-            pre_hooks.append(node)
+        pre_hooks = self._hook_nodes("pre_hook")
 
         for node in reversed(pre_hooks):
             hook_getitem_node = node.args[0]
@@ -1355,13 +1376,7 @@ class AutogradCompilerInstance:
         schedules them as soon as possible. This pass attempts to reorder the
         graph to mimic eager behavior.
         """
-        post_acc_grad_hooks = []
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "post_acc_grad_hook":
-                continue
-            post_acc_grad_hooks.append(node)
+        post_acc_grad_hooks = self._hook_nodes("post_acc_grad_hook")
 
         # nodes in post_acc_grad_hooks are in topo order. For hooks registered
         # to same node, we should keep their relative order
@@ -1392,13 +1407,7 @@ class AutogradCompilerInstance:
         soon as possible. This pass attempts to reorder the graph to mimic eager
         behavior.
         """
-        post_hooks = []
-        for node in self.fx_tracer.graph.find_nodes(
-            op="call_function", target=call_hook
-        ):
-            if node.kwargs.get("hook_type", None) != "post_hook":
-                continue
-            post_hooks.append(node)
+        post_hooks = self._hook_nodes("post_hook")
 
         for node in reversed(post_hooks):
             getitem_node = node.args[0]
