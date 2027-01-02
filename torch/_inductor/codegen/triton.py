@@ -10180,29 +10180,19 @@ class TritonScheduling(SIMDScheduling):
 
     def codegen_comment(self, node_schedule, kernel_name=None):
         wrapper = V.graph.wrapper_code
-        origins, _detailed_origins = get_kernel_metadata(node_schedule, wrapper)
+        origins, _detailed_origins = get_kernel_metadata(
+            node_schedule, wrapper, graph_fragment=False
+        )
         if origins:
             wrapper.make_comment(origins)
 
         if config.debug_fusion:
-            from torch._inductor.scheduler import (
-                BaseSchedulerNode,
-                ForeachKernelSchedulerNode,
+            node_names = [
+                n.get_name() for n in node_schedule if isinstance(n, BaseSchedulerNode)
+            ]
+            wrapper.make_comment(
+                f"{wrapper.comment} Fused node name list: {', '.join(node_names)}"
             )
-
-            if not any(
-                isinstance(n, ForeachKernelSchedulerNode) for n in node_schedule
-            ):
-                # We probably should look what are the nodes inside a foreach
-                # schedule node
-                node_names = [
-                    n.get_name()
-                    for n in node_schedule
-                    if isinstance(n, BaseSchedulerNode)
-                ]
-                wrapper.make_comment(
-                    f"{wrapper.comment} Fused node name list: {', '.join(node_names)}"
-                )
 
         if kernel_name:
             debug_handle = set_kernel_post_grad_provenance_tracing(
@@ -10292,8 +10282,21 @@ class TritonScheduling(SIMDScheduling):
         if src_code in wrapper.src_to_kernel:
             kernel_name = wrapper.src_to_kernel[src_code]
         else:
+            from .triton_combo_kernel import ComboKernel
+
             fused_name = (
-                get_fused_kernel_name(node_schedule, config.triton.descriptive_names)
+                get_fused_kernel_name(
+                    node_schedule,
+                    config.triton.descriptive_names,
+                    # A combo kernel is named after the origins of all its
+                    # sub-kernels, which can make a very long name. Kernel names
+                    # become file names: with its prefix and suffix, a name capped
+                    # at 200 stays below the 255-byte limit of most file systems,
+                    # unless aot_inductor.model_name_for_generated_files adds a
+                    # long prefix or an InductorChoices.customize_fused_kernel_name
+                    # override makes the name longer.
+                    max_len=200 if isinstance(kernel, ComboKernel) else None,
+                )
                 if config.triton.descriptive_names
                 else ""
             )
@@ -10335,7 +10338,12 @@ class TritonScheduling(SIMDScheduling):
                 subs_name,
                 node_schedule,
                 kernel_path,
-                get_kernel_metadata,
+                # The graph fragment of a combo kernel would have a line for each
+                # read and write of all its subkernels: thousands of lines for a
+                # compiled optimizer step.
+                functools.partial(get_kernel_metadata, graph_fragment=False)
+                if isinstance(kernel, ComboKernel)
+                else get_kernel_metadata,
             )
 
             # log kernel metadata for offline analysis.
