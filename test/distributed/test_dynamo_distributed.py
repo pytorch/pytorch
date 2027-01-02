@@ -38,6 +38,7 @@ from torch.distributed.fsdp.wrap import (
 )
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.nn.parallel.distributed import _BucketCapacityConfig
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
@@ -348,10 +349,11 @@ class CheckSplitsCompiler:
 # other important thing is patching _active_ddp_module, which is what actually
 # triggers DDP optimization
 class FakeDDP(nn.Module):
-    def __init__(self, module, bucket_cap_mb=25):
+    def __init__(self, module, bucket_cap_mb=None):
         super().__init__()
         self.module = module
-        self.bucket_bytes_cap = int(bucket_cap_mb * 1024 * 1024)
+        self._bucket_config = _BucketCapacityConfig.create(bucket_cap_mb, None, False)
+        self.bucket_bytes_cap = self._bucket_config.bucket_bytes_cap
 
     @contextmanager
     def _inside_ddp_forward(self):
@@ -391,6 +393,27 @@ def run_hf_bert_ddp(self, model, inputs, backend):
 
 
 class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
+    @config.patch(optimize_ddp=True)
+    def test_ddp_optimizer_first_bucket_cap(self):
+        for bucket_cap_mb in (None, 4, 0.5):
+            with self.subTest(bucket_cap_mb=bucket_cap_mb):
+                torch._dynamo.reset()
+                model = FakeDDP(nn.Linear(16, 16), bucket_cap_mb=bucket_cap_mb)
+                optimizers = []
+                orig_init = DDPOptimizer.__init__
+
+                def tracking_init(self_opt, *args, **kwargs):
+                    orig_init(self_opt, *args, **kwargs)
+                    optimizers.append(self_opt)
+
+                with patch.object(DDPOptimizer, "__init__", tracking_init):
+                    torch.compile(model, backend="eager")(torch.randn(2, 16))
+
+                self.assertTrue(optimizers)
+                cap_mb = 1 if bucket_cap_mb is None else bucket_cap_mb
+                expected = int(cap_mb * 1024 * 1024)
+                self.assertEqual(optimizers[0].first_bucket_cap, expected)
+
     @_expectedFailureIf_transformers_ge_5_2
     @requires_gpu_and_triton
     @patch.object(config, "optimize_ddp", True)
