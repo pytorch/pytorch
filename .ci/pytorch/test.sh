@@ -1566,6 +1566,10 @@ test_single_dynamo_benchmark() {
     if [[ "${TEST_CONFIG}" == *_avx512* ]]; then
       TEST_CONFIG=${TEST_CONFIG//_avx512/}
     fi
+    # The _zen jobs share the expected CSVs with the matching Intel jobs
+    if [[ "${TEST_CONFIG}" == *_zen_* ]]; then
+      TEST_CONFIG=${TEST_CONFIG//_zen_/_}
+    fi
     python "benchmarks/dynamo/$suite.py" \
       --ci --accuracy --timing --explain --print-compilation-time \
       "${DYNAMO_BENCHMARK_FLAGS[@]}" \
@@ -1953,7 +1957,7 @@ test_inductor_set_cpu_affinity(){
   # Leaving one physical CPU for other tasks
   end_cpu=$(($(python -c 'import os; print(max(os.sched_getaffinity(0)))') - thread_per_core))
   export TASKSET="taskset -c $start_cpu-$end_cpu"
-  if [[ "$(uname -m)" == "aarch64" ]]; then
+  if [[ "$(uname -m)" == "aarch64" || "$thread_per_core" == "1" ]]; then
     # Match OpenMP threads to the CPUs retained by taskset
     # https://github.com/pytorch/pytorch/issues/195629
     cores=$(taskset -c "$start_cpu-$end_cpu" nproc)
