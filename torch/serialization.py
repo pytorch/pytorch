@@ -980,9 +980,9 @@ def save(
     .. note::
         The 1.6 release of PyTorch switched ``torch.save`` to use a new
         zipfile-based file format. ``torch.load`` can still load files in the old
-        format, but only with ``weights_only=False``. If for any reason you want
-        ``torch.save`` to use the old format, pass the kwarg
-        ``_use_new_zipfile_serialization=False``.
+        format, but only with ``weights_only=False``. To write the old format, set
+        the internal boolean argument ``_use_new_zipfile_serialization`` to ``False``
+        (default: ``True``).
 
     Example:
         >>> # xdoctest: +SKIP("makes cwd dirty")

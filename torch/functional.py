@@ -1520,10 +1520,13 @@ def cdist(x1, x2, p=2.0, compute_mode="use_mm_for_euclid_dist_if_necessary"):
     r"""Computes the batched p-norm distance between each pair of the two collections of row vectors.
 
     Args:
-        x1 (Tensor): input tensor where the last two dimensions represent the points and the feature dimension respectively.
+        x1 (Tensor): floating-point tensor where the last two dimensions represent the points and the feature dimension respectively.
+            On CPU and CUDA, ``torch.float32`` and ``torch.float64`` are supported;
+            other floating dtypes only work on the ``p=2`` matrix-multiplication path.
             The shape can be :math:`D_1 \times D_2 \times \cdots \times D_n \times P \times M`,
             where :math:`P` is the number of points and :math:`M` is the feature dimension.
-        x2 (Tensor): input tensor where the last two dimensions also represent the points and the feature dimension respectively.
+        x2 (Tensor): floating-point tensor where the last two dimensions also represent the points and the feature dimension respectively.
+            Must have the same dtype and device as ``x1``.
             The shape can be :math:`D_1' \times D_2' \times \cdots \times D_m' \times R \times M`,
             where :math:`R` is the number of points and :math:`M` is the feature dimension,
             which should match the feature dimension of `x1`.
