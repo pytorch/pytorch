@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import torch
 from torch._dynamo.utils import counters
+from torch._inductor import config
 from torch._inductor.config import (
     inductor_default_autotune_rep,
     inductor_default_autotune_warmup,
@@ -1681,6 +1682,66 @@ class TestTritonBenchmarkingContext(TestCase):
     def test_collect_unset_uses_nullcontext(self):
         with self._patch_compile_iq(collect=None, collector=self._fake_collector()):
             self.assertIs(_triton_benchmarking_context(), contextlib.nullcontext)
+
+
+def _python_dispatcher_enabled() -> bool:
+    return torch._C._dispatch_tls_is_dispatch_key_included(
+        torch._C.DispatchKey.PythonDispatcher
+    )
+
+
+class TestBenchmarkOutsidePythonDispatcher(TestCase):
+    """Inductor compiles under the Python dispatcher. Candidates timed under it
+    would pay Python dispatch on the host for every ATen op they launch."""
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    @unittest.skipIf(not IS_BIG_GPU, "max_autotune needs a big GPU")
+    @config.patch(
+        max_autotune=True,
+        max_autotune_gemm_backends="ATEN,TRITON",
+        force_disable_caches=True,
+    )
+    def test_max_autotune_times_aten_choice_outside_python_dispatcher(self):
+        from torch._inductor.select_algorithm import extern_kernels
+
+        addmm = extern_kernels.addmm
+        states = []
+
+        def recording_addmm(*args, **kwargs):
+            states.append(_python_dispatcher_enabled())
+            return addmm(*args, **kwargs)
+
+        def f(bias, x, w):
+            return torch.addmm(bias, x, w)
+
+        args = (
+            torch.randn(64, device=GPU_TYPE),
+            torch.randn(32, 128, device=GPU_TYPE),
+            torch.randn(128, 64, device=GPU_TYPE),
+        )
+        with patch.object(extern_kernels, "addmm", recording_addmm):
+            out = torch.compile(f)(*args)
+        self.assertEqual(out, f(*args), atol=1e-2, rtol=1e-2)
+        # Autotuning timed the extern addmm; the compiled call adds at most one.
+        self.assertGreater(len(states), 1)
+        self.assertEqual(states, [False] * len(states))
+
+    @unittest.skipIf(not HAS_GPU, "requires GPU")
+    def test_do_bench_using_profiling_outside_python_dispatcher(self):
+        from torch._dispatch.python import enable_python_dispatcher
+        from torch._inductor.utils import do_bench_using_profiling
+
+        x = torch.randn(1024, device=GPU_TYPE)
+        states = []
+
+        def fn():
+            states.append(_python_dispatcher_enabled())
+            x.add(1)
+
+        with enable_python_dispatcher():
+            do_bench_using_profiling(fn, warmup=1, rep=1)
+        self.assertTrue(states)
+        self.assertEqual(states, [False] * len(states))
 
 
 if __name__ == "__main__":
