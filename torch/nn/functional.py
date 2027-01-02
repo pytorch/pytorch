@@ -724,16 +724,16 @@ def max_pool1d_with_indices(
     See :class:`~torch.nn.MaxPool1d` for details.
 
     Args:
-        input: input tensor of shape :math:`(\text{minibatch} , \text{in\_channels} , iW)`, minibatch dim optional.
-        kernel_size: the size of the window. Can be a single number or a
+        input (Tensor): input tensor of shape :math:`(\text{minibatch} , \text{in\_channels} , iW)`, minibatch dim optional.
+        kernel_size (int or tuple): the size of the window. Can be a single number or a
             tuple `(kW,)`
-        stride: the stride of the window. Can be a single number or a tuple
+        stride (int or tuple, optional): the stride of the window. Can be a single number or a tuple
             `(sW,)`. Default: :attr:`kernel_size`
-        padding: Implicit negative infinity padding to be added on both sides, must be >= 0 and <= kernel_size / 2.
-        dilation: The stride between elements within a sliding window, must be > 0.
-        ceil_mode: If ``True``, will use `ceil` instead of `floor` to compute the output shape. This
+        padding (int or tuple, optional): Implicit negative infinity padding to be added on both sides, must be >= 0 and <= kernel_size / 2.
+        dilation (int or tuple, optional): The stride between elements within a sliding window, must be > 0.
+        ceil_mode (bool, optional): If ``True``, will use `ceil` instead of `floor` to compute the output shape. This
                    ensures that every element in the input tensor is covered by a sliding window.
-        return_indices: If ``True``, will return the argmax along with the max values.
+        return_indices (bool, optional): If ``True``, will return the argmax along with the max values.
                         Useful for :class:`torch.nn.functional.max_unpool1d` later
     """
     if has_torch_function_unary(input):
@@ -814,16 +814,16 @@ def max_pool2d_with_indices(
     See :class:`~torch.nn.MaxPool2d` for details.
 
     Args:
-        input: input tensor :math:`(\text{minibatch} , \text{in\_channels} , iH , iW)`, minibatch dim optional.
-        kernel_size: size of the pooling region. Can be a single number or a
+        input (Tensor): input tensor :math:`(\text{minibatch} , \text{in\_channels} , iH , iW)`, minibatch dim optional.
+        kernel_size (int or tuple): size of the pooling region. Can be a single number or a
             tuple `(kH, kW)`
-        stride: stride of the pooling operation. Can be a single number or a
+        stride (int or tuple, optional): stride of the pooling operation. Can be a single number or a
             tuple `(sH, sW)`. Default: :attr:`kernel_size`
-        padding: Implicit negative infinity padding to be added on both sides, must be >= 0 and <= kernel_size / 2.
-        dilation: The stride between elements within a sliding window, must be > 0.
-        ceil_mode: If ``True``, will use `ceil` instead of `floor` to compute the output shape. This
+        padding (int or tuple, optional): Implicit negative infinity padding to be added on both sides, must be >= 0 and <= kernel_size / 2.
+        dilation (int or tuple, optional): The stride between elements within a sliding window, must be > 0.
+        ceil_mode (bool, optional): If ``True``, will use `ceil` instead of `floor` to compute the output shape. This
                    ensures that every element in the input tensor is covered by a sliding window.
-        return_indices: If ``True``, will return the argmax along with the max values.
+        return_indices (bool, optional): If ``True``, will return the argmax along with the max values.
                         Useful for :class:`torch.nn.functional.max_unpool2d` later
     """
     if has_torch_function_unary(input):
@@ -904,16 +904,16 @@ def max_pool3d_with_indices(
     See :class:`~torch.nn.MaxPool3d` for details.
 
     Args:
-        input: input tensor :math:`(\text{minibatch} , \text{in\_channels} , iD, iH , iW)`, minibatch dim optional.
-        kernel_size: size of the pooling region. Can be a single number or a
+        input (Tensor): input tensor :math:`(\text{minibatch} , \text{in\_channels} , iD, iH , iW)`, minibatch dim optional.
+        kernel_size (int or tuple): size of the pooling region. Can be a single number or a
                      tuple `(kT, kH, kW)`
-        stride: stride of the pooling operation. Can be a single number or a
+        stride (int or tuple, optional): stride of the pooling operation. Can be a single number or a
                 tuple `(sT, sH, sW)`. Default: :attr:`kernel_size`
-        padding: Implicit negative infinity padding to be added on both sides, must be >= 0 and <= kernel_size / 2.
-        dilation: The stride between elements within a sliding window, must be > 0.
-        ceil_mode: If ``True``, will use `ceil` instead of `floor` to compute the output shape. This
+        padding (int or tuple, optional): Implicit negative infinity padding to be added on both sides, must be >= 0 and <= kernel_size / 2.
+        dilation (int or tuple, optional): The stride between elements within a sliding window, must be > 0.
+        ceil_mode (bool, optional): If ``True``, will use `ceil` instead of `floor` to compute the output shape. This
                    ensures that every element in the input tensor is covered by a sliding window.
-        return_indices: If ``True``, will return the argmax along with the max values.
+        return_indices (bool, optional): If ``True``, will return the argmax along with the max values.
                         Useful for :class:`torch.nn.functional.max_unpool3d` later
     """
     if has_torch_function_unary(input):
