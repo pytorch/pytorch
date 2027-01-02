@@ -2043,6 +2043,42 @@ if __name__ == "__main__":
 
         self.assertEqual(b.sum().item(), 11000.0)
 
+    def test_accelerator_graph_before_init(self):
+        # Importing test_xpu initializes XPU via Xe2_Or_Later, so verify capture in
+        # a fresh process where torch.accelerator.synchronize() is a no-op.
+        for use_context_manager in (True, False):
+            with self.subTest(use_context_manager=use_context_manager):
+                if use_context_manager:
+                    body = (
+                        "with s, g:\n"
+                        "    a = torch.full((1000,), 1, device='xpu')\n"
+                        "    b = a + 10\n"
+                    )
+                else:
+                    body = (
+                        "with s:\n"
+                        "    g.capture_begin()\n"
+                        "    a = torch.full((1000,), 1, device='xpu')\n"
+                        "    b = a + 10\n"
+                        "    g.capture_end()\n"
+                    )
+                script = (
+                    "import torch\n"
+                    "if torch.xpu.is_initialized():\n"
+                    "    raise AssertionError('expected XPU to be uninitialized')\n"
+                    "s = torch.Stream()\n"
+                    "g = torch.accelerator.Graph()\n"
+                    f"{body}"
+                    "torch.accelerator.current_stream().wait_stream(s)\n"
+                    "g.replay()\n"
+                    "if b.sum().item() != 11000:\n"
+                    "    raise AssertionError(f'unexpected sum: {b.sum().item()}')\n"
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-c", script], capture_output=True, text=True
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
     def test_graphsafe_set_get_rng_state(self):
         # Define a function to create generator states, with optional graph registration
         def create_states(generator):
