@@ -475,6 +475,9 @@ class GraphLowering(torch.fx.Interpreter):
         # as_strided storage offsets are relative to the input's storage.
         self.graph_input_storage_offsets: dict[str, Expr] = {}
         self.inputs_with_negative_as_strided_offset: OrderedSet[str] = OrderedSet()
+        # Inputs an as_strided with an explicit storage offset reads: that offset
+        # was rebased by the input's example storage offset above.
+        self.inputs_with_rebased_as_strided_offset: OrderedSet[str] = OrderedSet()
         self.symbolic_input_sources: dict[
             sympy.Symbol, tuple[str, Literal["size", "stride"], int]
         ] = {}
