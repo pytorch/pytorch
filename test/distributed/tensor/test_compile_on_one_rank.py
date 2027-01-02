@@ -24,7 +24,9 @@ from torch.distributed.tensor.parallel import parallelize_module, RowwiseParalle
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.fx._graph_pickler import GraphPickler, Options
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     requires_multigpu,
@@ -78,31 +80,33 @@ def device_operands(graph):
 
 
 class TestCompileOnOneRank(DTensorTestBase):
-    def _assert_graphs_identical_across_ranks(self, local_graph_code):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _assert_graphs_identical_across_ranks(self, local_graph_code, device_type):
         """Gather compiled graph code from all ranks and assert they are identical."""
         self.assertIsNotNone(local_graph_code, "Graph was not captured")
 
         graph_bytes = local_graph_code.encode("utf-8")
         graph_tensor = torch.tensor(
-            list(graph_bytes), dtype=torch.uint8, device=self.device_type
+            list(graph_bytes), dtype=torch.uint8, device=device_type
         )
 
         # Pad to same length across ranks
         local_len = torch.tensor(
-            [len(graph_bytes)], dtype=torch.int64, device=self.device_type
+            [len(graph_bytes)], dtype=torch.int64, device=device_type
         )
         all_lens = [
-            torch.zeros(1, dtype=torch.int64, device=self.device_type)
+            torch.zeros(1, dtype=torch.int64, device=device_type)
             for _ in range(self.world_size)
         ]
         dist.all_gather(all_lens, local_len)
         max_len = int(max(l.item() for l in all_lens))
 
-        padded_tensor = torch.zeros(max_len, dtype=torch.uint8, device=self.device_type)
+        padded_tensor = torch.zeros(max_len, dtype=torch.uint8, device=device_type)
         padded_tensor[: len(graph_bytes)] = graph_tensor
 
         all_graphs = [
-            torch.zeros(max_len, dtype=torch.uint8, device=self.device_type)
+            torch.zeros(max_len, dtype=torch.uint8, device=device_type)
             for _ in range(self.world_size)
         ]
         dist.all_gather(all_graphs, padded_tensor)
@@ -148,7 +152,7 @@ class TestCompileOnOneRank(DTensorTestBase):
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_compiled_rowwise_embedding_graph_consistency(self):
+    def test_compiled_rowwise_embedding_graph_consistency(self, device):
         """Test that compiled graphs are identical across all ranks.
 
         When rowwise sharded embeddings are compiled with torch.compile, the
@@ -161,7 +165,8 @@ class TestCompileOnOneRank(DTensorTestBase):
         These values should be symbolic/dynamic, not baked-in literals, to
         ensure graph consistency across ranks.
         """
-        mesh = self.build_device_mesh()
+        device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
 
         class Network(nn.Module):
             def __init__(self, num_embeddings, embedding_dim, device):
@@ -177,7 +182,7 @@ class TestCompileOnOneRank(DTensorTestBase):
         num_embeddings = 256
         embedding_dim = 64
 
-        model = Network(num_embeddings, embedding_dim, device=self.device_type)
+        model = Network(num_embeddings, embedding_dim, device=device_type)
 
         parallelize_module(
             model,
@@ -193,15 +198,16 @@ class TestCompileOnOneRank(DTensorTestBase):
         compiled_model, fw_graph_cell = self._compile_and_capture_graph(model)
 
         torch.manual_seed(42)
-        inp = torch.randint(0, num_embeddings, (64, 16), device=self.device_type)
+        inp = torch.randint(0, num_embeddings, (64, 16), device=device_type)
         replicated_inp = DTensor.from_local(inp, mesh, [Replicate()], run_check=False)
 
         compiled_model(replicated_inp)
-        self._assert_graphs_identical_across_ranks(fw_graph_cell[0])
+        self._assert_graphs_identical_across_ranks(fw_graph_cell[0], device_type)
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_all_reduce_with_explicit_pg_input(self):
+    def test_all_reduce_with_explicit_pg_input(self, device):
+        device_type = torch.device(device).type
         pg = dist.distributed_c10d._get_default_group()
 
         def f(t, group):
@@ -209,25 +215,26 @@ class TestCompileOnOneRank(DTensorTestBase):
             dist.all_reduce(t, group=group)
             return t + 1
 
-        x = torch.arange(4, dtype=torch.float32, device=self.device_type)
+        x = torch.arange(4, dtype=torch.float32, device=device_type)
         opt = torch.compile(f, backend="inductor", fullgraph=True)
         out = opt(x, pg)
         self.assertEqual(out, f(x, pg))
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_replicate_to_partial_sum_integer(self):
+    def test_replicate_to_partial_sum_integer(self, device):
         """add(R, P(sum)) partitions the integer Replicate operand to
         Partial("sum") without dividing: mesh coordinate 0 keeps the value and
         the other ranks hold zeros. The coordinate is symbolic here, so the
         split must not branch on it in Python.
         """
+        device_type = torch.device(device).type
         mesh = self.build_device_mesh()
         r = DTensor.from_local(
-            torch.tensor([7, -3], device=self.device_type), mesh, [Replicate()]
+            torch.tensor([7, -3], device=device_type), mesh, [Replicate()]
         )
         p = DTensor.from_local(
-            torch.tensor([1, 2], device=self.device_type), mesh, [Partial("sum")]
+            torch.tensor([1, 2], device=device_type), mesh, [Partial("sum")]
         )
 
         def f(r, p):
@@ -240,7 +247,8 @@ class TestCompileOnOneRank(DTensorTestBase):
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_collective_reads_its_group_from_the_graph_input(self):
+    def test_collective_reads_its_group_from_the_graph_input(self, device):
+        device_type = torch.device(device).type
         # https://github.com/pytorch/pytorch/issues/209344
         if self.world_size < 4:
             self.skipTest("needs four ranks")
@@ -251,7 +259,7 @@ class TestCompileOnOneRank(DTensorTestBase):
             return funcol.all_reduce(x, "sum", group)
 
         opt, fw_graph_cell = self._compile_and_capture_graph(f)
-        x = torch.full((1,), 10.0**self.rank, device=self.device_type)
+        x = torch.full((1,), 10.0**self.rank, device=device_type)
         self.assertEqual(opt(x, tp), f(x, tp))
         self.assertNotIn("_opaque_obj", fw_graph_cell[0])
         fw_graph_cell[0] = None
@@ -260,11 +268,12 @@ class TestCompileOnOneRank(DTensorTestBase):
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_backward_through_collective_with_pg_input(self):
+    def test_backward_through_collective_with_pg_input(self, device):
         from torch._dynamo.testing import CompileCounterWithBackend
         from torch._dynamo.utils import counters
         from torch._inductor.utils import fresh_cache
 
+        device_type = torch.device(device).type
         if self.world_size < 4:
             self.skipTest("needs four ranks")
         tp = [dist.new_group(r) for r in ([0, 1], [2, 3])][self.rank // 2]
@@ -274,8 +283,8 @@ class TestCompileOnOneRank(DTensorTestBase):
             return funcol.all_reduce(x @ w, "sum", group).sin().sum()
 
         torch.manual_seed(self.rank)
-        x = torch.randn(4, 4, device=self.device_type)
-        w = torch.randn(4, 4, device=self.device_type, requires_grad=True)
+        x = torch.randn(4, 4, device=device_type)
+        w = torch.randn(4, 4, device=device_type, requires_grad=True)
         for backend in ("aot_eager", "inductor"):
             cnt = CompileCounterWithBackend(backend)
             opt = torch.compile(f, backend=cnt, fullgraph=True)
@@ -289,12 +298,13 @@ class TestCompileOnOneRank(DTensorTestBase):
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_pg_input_stays_apart_from_the_group_of_a_mesh(self):
+    def test_pg_input_stays_apart_from_the_group_of_a_mesh(self, device):
         from torch._dynamo.testing import CompileCounterWithBackend
 
+        device_type = torch.device(device).type
         if self.world_size < 4:
             self.skipTest("needs four ranks")
-        mesh = init_device_mesh(self.device_type, (2, 2))
+        mesh = init_device_mesh(device_type, (2, 2))
 
         def f(x, w, mesh, group):
             # The trace reads the first group from the mesh inside the graph.
@@ -303,8 +313,8 @@ class TestCompileOnOneRank(DTensorTestBase):
             return (funcol.all_reduce(y, "sum", group) * x).sin().sum()
 
         torch.manual_seed(self.rank)
-        x = torch.randn(4, 4, device=self.device_type)
-        w = torch.randn(4, 4, device=self.device_type, requires_grad=True)
+        x = torch.randn(4, 4, device=device_type)
+        w = torch.randn(4, 4, device=device_type, requires_grad=True)
         cnt = CompileCounterWithBackend("aot_eager")
         opt = torch.compile(f, backend=cnt, fullgraph=True)
         # First the very group the mesh holds, then another of the same size.
@@ -316,9 +326,10 @@ class TestCompileOnOneRank(DTensorTestBase):
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_group_of_another_size_recompiles(self):
+    def test_group_of_another_size_recompiles(self, device):
         from torch._dynamo.testing import CompileCounterWithBackend
 
+        device_type = torch.device(device).type
         if self.world_size < 4:
             self.skipTest("needs four ranks")
         pair = [dist.new_group(r) for r in ([0, 1], [2, 3])][self.rank // 2]
@@ -328,17 +339,18 @@ class TestCompileOnOneRank(DTensorTestBase):
 
         cnt = CompileCounterWithBackend("aot_eager")
         opt = torch.compile(f, backend=cnt, fullgraph=True)
-        x = torch.full((1,), float(self.rank), device=self.device_type)
+        x = torch.full((1,), float(self.rank), device=device_type)
         for group in (pair, dist.distributed_c10d._get_default_group()):
             self.assertEqual(opt(x, group), f(x, group))
         self.assertEqual(cnt.frame_count, 2)
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_group_of_another_backend_recompiles(self):
+    def test_group_of_another_backend_recompiles(self, device):
         from torch._dynamo.testing import CompileCounterWithBackend
 
-        backend = f"{self.device_type}:{self.backend_str(self.device_type)}"
+        device_type = torch.device(device).type
+        backend = f"{device_type}:{self.backend_str(device_type)}"
         # The same ranks three times: the default group, a group created from a
         # device:backend config, and one whose backend does not communicate.
         groups = (
@@ -352,19 +364,18 @@ class TestCompileOnOneRank(DTensorTestBase):
 
         cnt = CompileCounterWithBackend("aot_eager")
         opt = torch.compile(f, backend=cnt, fullgraph=True)
-        x = torch.full((1,), 10.0**self.rank, device=self.device_type)
+        x = torch.full((1,), 10.0**self.rank, device=device_type)
         for group in groups:
             self.assertEqual(opt(x, group), f(x, group))
         self.assertEqual(cnt.frame_count, len(groups))
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_compiled_dtensor_rng_op_graph_consistency(self):
+    def test_compiled_dtensor_rng_op_graph_consistency(self, device):
         """Compiled random ops on sharded DTensors should produce identical graphs."""
-        mesh = self.build_device_mesh()
-        dt = DTensor.from_local(
-            torch.empty(8, 4, device=self.device_type), mesh, [Shard(0)]
-        )
+        device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
+        dt = DTensor.from_local(torch.empty(8, 4, device=device_type), mesh, [Shard(0)])
 
         fw_graph_cell = [None]
         fw_compiler = functools.partial(extract_graph, graph_cell=fw_graph_cell)
@@ -381,11 +392,11 @@ class TestCompileOnOneRank(DTensorTestBase):
         )
 
         compiled_f(dt)
-        self._assert_graphs_identical_across_ranks(fw_graph_cell[0])
+        self._assert_graphs_identical_across_ranks(fw_graph_cell[0], device_type)
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
-    def test_all_reduce_with_implicit_world_group(self):
+    def test_all_reduce_with_implicit_world_group(self, device):
         """`dist.all_reduce(t)` with no `group=` (implicit `dist.group.WORLD`)
         should compile under compile_on_one_rank=True.
 
@@ -406,7 +417,8 @@ class TestCompileOnOneRank(DTensorTestBase):
             dist.all_reduce(t)
             return t + 1
 
-        x = torch.arange(4, dtype=torch.float32, device=self.device_type)
+        device_type = torch.device(device).type
+        x = torch.arange(4, dtype=torch.float32, device=device_type)
         opt = torch.compile(f, backend="aot_eager", fullgraph=True)
         out = opt(x)
         self.assertEqual(out, f(x))
@@ -2896,6 +2908,8 @@ class TestCompileOnOneRankLegacyCollective(TestCase):
     Single process with a fake PG -- this is the failing precompile CI step.
     """
 
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.store = FakeStore()
@@ -2973,6 +2987,8 @@ class TestCompileOnOneRankLocalShapeAndChunks(TestCase):
     in turn.
     """
 
+    hw_classification = HardwareClassification.GENERIC
+
     @staticmethod
     def _chunk_values(global_shape, mesh, placements, x):
         # make_fx traces a function of tensors; x is unused.
@@ -3025,6 +3041,8 @@ class TestCompileOnOneRankLocalShapeAndChunks(TestCase):
 
 @unittest.skipIf(not dist.is_available(), "distributed not available")
 class TestCompileOnOneRankPrecompile(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_dtensor_package_loads_in_fresh_process(self):
         # Rank 0 saves a package and rank 1 serves it without tracing, so only an
         # import can have registered the device_mesh ops the compiled graph calls.
@@ -3080,6 +3098,9 @@ class TestCompileOnOneRankPrecompile(TestCase):
                 )
                 msg = f"rank {rank} ({step}) failed:\n{proc.stderr[-3000:]}"
                 self.assertEqual(proc.returncode, 0, msg)
+
+
+instantiate_device_type_tests(TestCompileOnOneRank, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":
