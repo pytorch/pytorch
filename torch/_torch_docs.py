@@ -1646,13 +1646,15 @@ bincount(input, weights=None, minlength=0) -> Tensor
 
 Count the frequency of each value in an array of non-negative ints.
 
-The number of bins (size 1) is one larger than the largest value in
-:attr:`input` unless :attr:`input` is empty, in which case the result is a
-tensor of size 0. If :attr:`minlength` is specified, the number of bins is at least
-:attr:`minlength` and if :attr:`input` is empty, then the result is tensor of size
-:attr:`minlength` filled with zeros. If ``n`` is the value at position ``i``,
-``out[n] += weights[i]`` if :attr:`weights` is specified else
-``out[n] += 1``.
+Returns a 1-D tensor ``out`` where ``out[n]`` accumulates the count for
+value ``n``: if :attr:`weights` is specified, ``out[n] += weights[i]`` for
+each occurrence at index ``i``; otherwise, ``out[n] += 1``.
+
+By default, the output has ``max(input) + 1`` bins (covering ``0`` through
+``max(input)``). If :attr:`minlength` is specified, the output has at least
+``minlength`` bins, padded with zeros. If :attr:`input` is empty, the result
+is a tensor of length :attr:`minlength` filled with zeros (so size ``0`` when
+``minlength=0``).
 
 Note:
     {backward_reproducibility_note}
@@ -1664,8 +1666,9 @@ Arguments:
     minlength (int): optional, minimum number of bins. Should be non-negative.
 
 Returns:
-    output (Tensor): a tensor of shape ``Size([max(input) + 1])`` if
-    :attr:`input` is non-empty, else ``Size(0)``
+    output (Tensor): 1-D tensor of shape
+    ``Size([max(max(input) + 1, minlength)])`` if :attr:`input` is
+    non-empty, else ``Size([minlength])``
 
 Example::
 
@@ -1673,7 +1676,7 @@ Example::
     >>> weights = torch.linspace(0, 1, steps=5)
     >>> input, weights
     (tensor([4, 3, 6, 3, 4]),
-     tensor([ 0.0000,  0.2500,  0.5000,  0.7500,  1.0000])
+     tensor([ 0.0000,  0.2500,  0.5000,  0.7500,  1.0000]))
 
     >>> torch.bincount(input)
     tensor([0, 0, 0, 2, 2, 0, 1])
