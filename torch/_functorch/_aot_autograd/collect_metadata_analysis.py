@@ -278,6 +278,10 @@ def run_functionalized_fw_and_collect_metadata(
                     mutation_inductor_storage_resize=mutation_inductor_storage_resize,
                     requires_grad=requires_grad,
                     keep_input_mutations=keep_input_mutations,
+                    is_view_of_leaf=isinstance(arg, Tensor)
+                    and arg.requires_grad
+                    and arg._is_view()
+                    and safe_is_leaf(arg._base),
                 )
             )
 

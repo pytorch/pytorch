@@ -2415,6 +2415,62 @@ def forward(self, primals_1, primals_2):
         # by the time it becomes a graph input. Good to test both cases.
         self.verify_aot_autograd(f, inp, test_mutation=True)
 
+    def test_input_mutation_requires_grad_detach_view_of_leaf(self):
+        # Like test_input_mutation_requires_grad_detach, but the graph input
+        # is a view of a leaf that requires grad. Autograd refuses an in-place
+        # copy_() on such a view, so the hidden mutation has to be written
+        # back through a detached alias too.
+        def f(a):
+            a.detach().add_(1)
+            return a * 2
+
+        def inp_slice():
+            base = torch.arange(6.0, requires_grad=True)
+            return [base], [base[1:4]]
+
+        def inp_view_of_view():
+            base = torch.arange(12.0, requires_grad=True)
+            return [base], [base.view(3, 4)[1]]
+
+        for inp in (inp_slice, inp_view_of_view):
+            with self.subTest(inp=inp.__name__):
+                self.verify_aot_autograd(f, inp, test_mutation=True)
+
+    def test_input_mutation_requires_grad_detach_overlapping_views_of_leaf(self):
+        # Two overlapping views of the same leaf get merged into one synthetic
+        # base, which is the leaf itself.
+        def f(a, b):
+            a.detach().add_(1)
+            return a * 2 + b * 3
+
+        def inp():
+            base = torch.arange(6.0, requires_grad=True)
+            return [base], [base[1:4], base[2:5]]
+
+        self.verify_aot_autograd(f, inp, test_mutation=True)
+
+    def test_input_mutation_traced_non_leaf_called_with_leaf(self):
+        # The graph is traced with an input that is not a leaf, so its mutation
+        # is visible to autograd. Calling it with a leaf that requires grad (or
+        # a view of one) must raise like eager does, not hide the mutation.
+        def f(x):
+            x.mul_(2)
+            return x * 3
+
+        for name, make in (("leaf", lambda t: t), ("view", lambda t: t[1:4])):
+            with self.subTest(inp=name):
+                torch._dynamo.reset()
+                compiled = torch.compile(f, backend="aot_eager")
+                w = torch.randn(4, requires_grad=True)
+                compiled(make(w.clone()))
+                w_before = w.detach().clone()
+                msg = "leaf Variable that requires grad"
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    f(make(w))
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    compiled(make(w))
+                self.assertEqual(w, w_before)
+
     def test_input_mutation_hidden_from_autograd_aliasing(self):
         def f(a):
             a_alias = a.view(-1)

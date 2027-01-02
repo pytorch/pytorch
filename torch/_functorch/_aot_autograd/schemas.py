@@ -156,6 +156,9 @@ class InputAliasInfo:
     mutation_is_shallow_copy_data: bool
     requires_grad: bool
     keep_input_mutations: bool
+    # The input is a view of a leaf and requires grad (autograd refuses
+    # in-place ops on it). Like is_leaf, recorded at trace time.
+    is_view_of_leaf: bool = False
 
     def __post_init__(self) -> None:
         if self.mutates_storage_metadata:
