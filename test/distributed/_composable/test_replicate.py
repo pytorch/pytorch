@@ -137,6 +137,35 @@ class ReplicateTest(MultiProcContinuousTest):
         replicate_model = replicate(deepcopy(model))
         self._compare_module(model, replicate_model)
 
+    def test_register_comm_hook_after_first_forward(self):
+        # Regression test for #208083: a comm hook registered after the
+        # first forward (which drains the queued hooks in lazy_init) was
+        # silently dropped. Classic DDP allows registration after forward,
+        # before backward, so replicate() must too.
+        model = replicate(Net())
+        x = torch.randn(2, 2)
+        # First forward triggers lazy_init and drains the hook queue.
+        model(x).sum().backward()
+        for p in model.parameters():
+            p.grad = None
+
+        hook_calls = []
+
+        def counting_hook(state, bucket):
+            hook_calls.append(1)
+            fut = torch.futures.Future()
+            fut.set_result(bucket.buffer())
+            return fut
+
+        # Register after first forward; must take effect, not be queued.
+        model.register_comm_hook(None, counting_hook)
+        model(x).sum().backward()
+        self.assertGreater(
+            len(hook_calls),
+            0,
+            "comm hook registered after first forward was not invoked",
+        )
+
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_ROCM, "https://github.com/pytorch/pytorch/issues/179948"
     )
