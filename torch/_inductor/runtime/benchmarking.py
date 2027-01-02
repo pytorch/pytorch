@@ -15,6 +15,7 @@ from typing_extensions import ParamSpec, TypeVar
 import torch
 import torch._inductor.config as inductor_config
 import torch.utils._pytree as pytree
+from torch._dispatch.python import no_python_dispatcher
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters
 from torch.utils._debug_mode import DebugMode
@@ -197,9 +198,11 @@ def time_and_count(
     """
     Wraps `fn` to increment the appropriate dynamo counters and to run it inside the
     compile_iq benchmarking context (see `_triton_benchmarking_context`), so fbtriton's
-    collector skips the candidate launches it makes. It is expected that `fn` is a method
-    of `Benchmarker` or one of its subclasses; typing limitations prevent us from
-    declaring this directly.
+    collector skips the candidate launches it makes. It also runs `fn` outside the
+    Python dispatcher, which the compile that benchmarks has enabled: timed under it,
+    every ATen op a candidate launches pays Python dispatch on the host. It is expected
+    that `fn` is a method of `Benchmarker` or one of its subclasses; typing limitations
+    prevent us from declaring this directly.
 
     NOTE: A new benchmarking entry point that is not wrapped with this decorator (or
     does not enter `_triton_benchmarking_context()()` itself, as
@@ -214,7 +217,7 @@ def time_and_count(
     def wrapper(self: Any, *args: P.args, **kwargs: P.kwargs) -> T:
         fn_qual_name = f"{self.__class__.__name__}.{fn.__name__}"
         counters["inductor"][f"benchmarking.{fn_qual_name}"] += 1
-        with _triton_benchmarking_context()():
+        with _triton_benchmarking_context()(), no_python_dispatcher():
             return fn(self, *args, **kwargs)
 
     return wrapper
