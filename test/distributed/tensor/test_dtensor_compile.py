@@ -44,6 +44,7 @@ from torch.distributed.tensor import (
 )
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._redistribute import redistribute_local_tensor
+from torch.distributed.tensor.debug import _clear_sharding_prop_cache
 from torch.distributed.tensor.parallel import (
     ColwiseParallel,
     loss_parallel,
@@ -239,6 +240,9 @@ class TestDTensorCompile(torch._dynamo.test_case.TestCase):
         torch._dynamo.config.canonicalize_output_graph_node_order = True
         super().tearDown()
         dist.destroy_process_group()
+        # Cached sharding results hold the DeviceMesh they were computed with, so a
+        # later test's equal mesh would get this test's mesh back on cache hits.
+        _clear_sharding_prop_cache()
 
     @property
     def device_type(self) -> str:
