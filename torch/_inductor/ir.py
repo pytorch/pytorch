@@ -58,6 +58,7 @@ from torch._library.opaque_object import get_opaque_obj_repr, is_custom_class_ob
 from torch._native.ops.reductions import inner_tree_plan
 from torch._prims_common import (
     compute_required_storage_length,
+    corresponding_complex_dtype,
     is_boolean_dtype,
     is_contiguous_for_memory_format_or_false,
     is_float_dtype,
@@ -10828,9 +10829,31 @@ class FallbackKernel(ExternKernelAlloc):
         args, kwargs = self.unflatten_args(tensor_args, self.constant_args)
         if V.graph.cpp_wrapper and isinstance(self.op_overload, torch._ops.OpOverload):
             args = self.fill_non_provided_args(args, kwargs)
+            # Eager wraps a Python float or complex given to a Tensor parameter
+            # as a number that, beside integral tensors, promotes as the default
+            # dtype of its kind. The cpp wrapper passes a 0-dim tensor instead,
+            # whose own dtype would win, so give it that dtype.
+            integral_operands = all(
+                dtype is None or not (is_float_dtype(dtype) or dtype.is_complex)
+                for dtype in (t.maybe_get_dtype() for t in self.inputs)
+            )
+            arg_types = []
+            for param, x in zip(self.op_overload._schema.arguments, args):
+                type_ = param.real_type
+                if (
+                    integral_operands
+                    and isinstance(type_, torch.TensorType)
+                    and isinstance(x, (float, complex))
+                ):
+                    dtype = torch.get_default_dtype()
+                    if isinstance(x, complex):
+                        dtype = corresponding_complex_dtype(dtype)
+                    if dtype in (torch.float32, torch.complex64):
+                        type_ = type_.with_dtype(dtype)
+                arg_types.append(type_)
             args = [
-                V.graph.wrapper_code.val_to_arg_str(x, param.real_type)
-                for param, x in zip(self.op_overload._schema.arguments, args)
+                V.graph.wrapper_code.val_to_arg_str(x, type_)
+                for x, type_ in zip(args, arg_types)
             ]
         else:
             args = [V.graph.wrapper_code.val_to_arg_str(x) for x in args]

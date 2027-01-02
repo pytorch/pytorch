@@ -8140,6 +8140,20 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         )
         self.check_model(Model(), (x, y))
 
+    def test_complex_scalar_dtype(self):
+        # Eager promotes an integral tensor times a Python complex to the
+        # default complex dtype, and a floating one to its complex counterpart.
+        class Model(torch.nn.Module):
+            def forward(self, a, b, c):
+                return a * 1j, b * (0.5 - 2j), c * 1j
+
+        example_inputs = (
+            torch.arange(8, device=self.device),
+            torch.tensor([True, False], device=self.device),
+            torch.randn(8, dtype=torch.float64, device=self.device),
+        )
+        self.check_model(Model(), example_inputs)
+
     def test_embedding_bag(self):
         class Model(torch.nn.Module):
             def forward(self, w, i, o):
