@@ -2041,6 +2041,19 @@ class TestLRScheduler(TestCase):
                 scheduler, targets, epochs
             )
 
+    @parametrize("last_epoch", [3, 5, 8])
+    def test_CosineAnnealingWarmRestarts_last_epoch(self, last_epoch):
+        reference = CosineAnnealingWarmRestarts(self.opt, T_0=2, T_mult=2)
+        for _ in range(last_epoch + 1):
+            reference.step()
+
+        resumed = CosineAnnealingWarmRestarts(
+            self.opt, T_0=2, T_mult=2, last_epoch=last_epoch
+        )
+        self.assertEqual(resumed.T_i, reference.T_i)
+        self.assertEqual(resumed.T_cur, reference.T_cur)
+        self.assertEqual(resumed.get_last_lr(), reference.get_last_lr())
+
     def test_CosineAnnealingWarmRestarts_T_cur_reset(self):
         sch = CosineAnnealingWarmRestarts(self.opt, T_0=4)
         for epoch in [7, 8, 9]:
