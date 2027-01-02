@@ -184,6 +184,9 @@ globals().update(
         if name.startswith((
             "TestObserverAccelerator",
             "TestFakeQuantizeAccelerator",
+            "TestDistributedAccelerator",
+            "TestDistributedCudaOnly",
+            "TestFusedObsFakeQuantModuleAccelerator",
         ))
     }
 )
