@@ -8,11 +8,13 @@
 #include <string>
 #include <utility>
 
-// Google glog's api does not have an external function that allows one to check
-// if glog is initialized or not. It does have an internal function - so we are
-// declaring it here. This is a hack but has been used by a bunch of others too
-// (e.g. Torch, common/init). See also Logging.cpp in this directory.
-#ifdef C10_USE_GLOG
+// glog >= 0.6 (the first release defining GLOG_EXPORT) has a public
+// google::IsGoogleLoggingInitialized(). Older glog's api does not have an
+// external function that allows one to check if glog is initialized or not. It
+// does have an internal function - so we are declaring it here. This is a hack
+// but has been used by a bunch of others too (e.g. Torch, common/init). See
+// also Logging.cpp in this directory.
+#if defined(C10_USE_GLOG) && !defined(GLOG_EXPORT)
 namespace google {
 namespace glog_internal_namespace_ {
 bool IsGoogleLoggingInitialized();
@@ -264,7 +266,11 @@ void WarningHandler::process(const Warning& warning) {
   // During static initialization (before InitGoogleLogging), glog's global
   // flags may not be constructed yet. Accessing them causes SIOF crashes
   // (T253115013, D96553733). Fall back to stderr in that case.
+#if defined(GLOG_EXPORT)
+  if (!::google::IsGoogleLoggingInitialized()) {
+#else
   if (!::google::glog_internal_namespace_::IsGoogleLoggingInitialized()) {
+#endif
     std::cerr << warning.source_location().file << ':'
               << warning.source_location().line
               << ": Warning: " << warning.msg() << " (function "
