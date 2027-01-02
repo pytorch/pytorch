@@ -2049,7 +2049,8 @@ def _aot_stage2b_compile_forward_or_inference(
 
     Before compiling, we run pre_compile for the following wrappers:
     - FakifiedOutWrapper
-    - FunctionalizedRngRuntimeWrapper
+    - FunctionalizedRngRuntimeWrapper (forward/autograd only; on inference with
+      functionalization enabled, Stage 1 tracing already appended seed/offset)
     After compiling, we run post_compile for the following wrappers:
     - EffectTokensWrapper
     - AOTDispatchSubclassWrapper
@@ -2102,11 +2103,15 @@ def _aot_stage2b_compile_forward_or_inference(
             ]
             adjusted_flat_args.extend(rng_states)  # type: ignore[arg-type]
 
-        # pre_compile is stateless (post_compile runs on a fresh instance inside
+        # On inference paths, Stage 1 create_functionalized_rng_ops_wrapper
+        # already appended (fwd_seed, fwd_base_offset) to updated_flat_args;
+        # calling pre_compile again would double-append them. pre_compile is
+        # stateless (post_compile runs on a fresh instance inside
         # apply_fw_post_compile_wrappers).
-        FunctionalizedRngRuntimeWrapper().pre_compile(
-            fw_module, adjusted_flat_args, aot_config, fw_metadata=fw_metadata
-        )
+        if not is_inference:
+            FunctionalizedRngRuntimeWrapper().pre_compile(
+                fw_module, adjusted_flat_args, aot_config, fw_metadata=fw_metadata
+            )
 
         # Set tracing context
         tracing_context = torch._guards.TracingContext.try_get()
