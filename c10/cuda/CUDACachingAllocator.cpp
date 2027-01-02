@@ -1250,7 +1250,7 @@ struct SegmentState {
 };
 
 struct PrivatePoolState : AllocatorState {
-  // omitting use_count, and cudaMalloc_count as they remain the same
+  // omitting use_count and segment_count as they remain the same
   MempoolId_t owner_id = {0, 0};
 
   std::vector<SegmentState> segments;
@@ -1401,10 +1401,9 @@ struct PrivatePool {
   MempoolId_t id{0, 0};
   // Number of live graphs using this pool
   int use_count{1};
-  // Number of unfreed cudaMallocs made for this pool. When use_count and
-  // cudaMalloc_count drop to zero, we can delete this PrivatePool from
-  // graph_pools.
-  int cudaMalloc_count{0};
+  // One per outstanding cudaMalloc or expandable segment with mapped pages.
+  // The pool can be deleted when both use_count and segment_count reach zero.
+  int segment_count{0};
   // Instead of maintaining private BlockPools here, I could stuff all blocks
   // (private or no) into the top-level large_blocks and small_blocks, and
   // distinguish private blocks by adding a "pool id" check above the stream
@@ -3772,9 +3771,7 @@ class DeviceCachingAllocator {
     TORCH_CHECK(
         !mapped_ranges.empty(),
         "restoring an expandable segment needs at least one mapped range");
-    // Ranges are a snapshot's maximal mapped runs, so never adjacent. Requiring
-    // that keeps each one a separate block: one cudaMalloc_count each, matched
-    // by one unmap.
+    // Ranges are a snapshot's maximal mapped runs, so never adjacent.
     std::optional<size_t> prev_end;
     for (const auto& [offset, length] : mapped_ranges) {
       TORCH_CHECK(
@@ -3863,11 +3860,6 @@ class DeviceCachingAllocator {
             " bytes at offset ",
             offset,
             " of a restored expandable segment");
-        // alloc_block counts one per mapped block, and unmap_block asserts on
-        // the way down, so a restored mapping has to be counted the same way.
-        if (pool->owner_PrivatePool) {
-          pool->owner_PrivatePool->cudaMalloc_count++;
-        }
       }
     } catch (...) {
       // Leave nothing behind, so that a retry (say after freeing memory) can
@@ -4056,6 +4048,12 @@ class DeviceCachingAllocator {
         mapped_range.ptr == to_map->ptr && mapped_range.size >= size);
 
     BlockPool& pool = *to_map->pool;
+    // Splits and merges need not preserve the number of mapped ranges. Count
+    // the segment on its first successful map and drop it on its last unmap.
+    if (pool.owner_PrivatePool &&
+        to_map->expandable_segment_->getMappedSize() == mapped_range.size) {
+      pool.owner_PrivatePool->segment_count++;
+    }
     pool.unmapped.erase(to_map);
     to_map->mapped = true;
 
@@ -4590,10 +4588,6 @@ class DeviceCachingAllocator {
           p.device(), p.stream(), p.pool, p.size(), ctx);
       if (p.block) {
         p.err = cudaSuccess;
-        if (p.pool->owner_PrivatePool) {
-          // The block is for a CUDA graph's PrivatePool.
-          p.pool->owner_PrivatePool->cudaMalloc_count++;
-        }
       } else {
         p.err = cudaErrorMemoryAllocation;
       }
@@ -4658,7 +4652,7 @@ class DeviceCachingAllocator {
 
     if (p.pool->owner_PrivatePool) {
       // The block is for a CUDA graph's PrivatePool.
-      p.pool->owner_PrivatePool->cudaMalloc_count++;
+      p.pool->owner_PrivatePool->segment_count++;
     }
 
     total_allocated_memory += size;
@@ -4913,7 +4907,7 @@ class DeviceCachingAllocator {
       TORCH_INTERNAL_ASSERT(it->second->use_count == 0);
       release_blocks(it->second->small_blocks, context);
       release_blocks(it->second->large_blocks, context);
-      if (it->second->cudaMalloc_count == 0) {
+      if (it->second->segment_count == 0) {
         auto erase_count = graph_pools.erase(it->first);
         TORCH_INTERNAL_ASSERT(erase_count == 1);
         it = graph_pools_freeable.erase(it);
@@ -4969,8 +4963,8 @@ class DeviceCachingAllocator {
 
     if (pool->owner_PrivatePool) {
       // The cudaFreed block belonged to a CUDA graph's PrivatePool.
-      TORCH_INTERNAL_ASSERT(pool->owner_PrivatePool->cudaMalloc_count > 0);
-      pool->owner_PrivatePool->cudaMalloc_count--;
+      TORCH_INTERNAL_ASSERT(pool->owner_PrivatePool->segment_count > 0);
+      pool->owner_PrivatePool->segment_count--;
     }
 
     StatTypes stat_types = get_stat_types_for_pool(*pool);
@@ -5056,11 +5050,10 @@ class DeviceCachingAllocator {
         stats.reserved_bytes[static_cast<int64_t>(StatType::AGGREGATE)]
             .current);
 
-    if (block->pool->owner_PrivatePool) {
-      // The cudaFreed block belonged to a CUDA graph's PrivatePool.
-      TORCH_INTERNAL_ASSERT(
-          block->pool->owner_PrivatePool->cudaMalloc_count > 0);
-      block->pool->owner_PrivatePool->cudaMalloc_count--;
+    if (block->pool->owner_PrivatePool &&
+        block->expandable_segment_->getMappedSize() == 0) {
+      TORCH_INTERNAL_ASSERT(block->pool->owner_PrivatePool->segment_count > 0);
+      block->pool->owner_PrivatePool->segment_count--;
     }
 
     stats.num_device_free++;
