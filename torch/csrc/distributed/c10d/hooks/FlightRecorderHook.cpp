@@ -205,6 +205,22 @@ bool streamIsCapturing(c10::Device device) {
   }
 }
 
+// Process-wide dump gate. Intentionally leaked: abandoned std::future dump
+// attempts (~future joins) may outlive static teardown.
+struct DumpState {
+  std::mutex dump_mutex;
+  // Guarded by dump_mutex (arm_generation is read atomically by async dump
+  // tasks and incremented only under dump_mutex when a new dump begins).
+  bool dumped = false;
+  std::atomic<uint64_t> arm_generation{0};
+  std::vector<std::future<void>> abandoned;
+};
+
+DumpState& dumpState() {
+  static auto* state = new DumpState();
+  return *state;
+}
+
 } // namespace
 
 std::shared_ptr<FlightRecorderHook> FlightRecorderHook::attach(
@@ -578,10 +594,11 @@ void FlightRecorderHook::onAbort() {
   if (default_target_.recorder == nullptr) {
     return;
   }
-  // At most one dump per process. A failure is observed by every process group
-  // sharing the fabric, by the backend's watchdog and by the next synchronous
-  // collective, and every dump targets the same file, so the later ones would
-  // only overwrite the snapshot closest to the failure.
+  // At most one dump per arming (reset by rearm() after reconfigure). A
+  // failure is observed by every process group sharing the fabric, by the
+  // backend's watchdog and by the next synchronous collective, and every dump
+  // targets the same file, so later ones would only overwrite the snapshot
+  // closest to the failure.
   //
   // The loser of the race waits on the mutex instead of returning right away:
   // the thread that detects the failure is usually a watchdog, while the thread
@@ -589,17 +606,27 @@ void FlightRecorderHook::onAbort() {
   // Letting that one run ahead would terminate the process with the trace half
   // written, which is exactly the post-mortem this exists to produce. The wait
   // is bounded -- the dump only queries events, it never synchronizes on the
-  // device. Both statics live in libtorch_cpu, the single library that holds
-  // the recorder, so there is one instance of them per process.
-  static std::mutex dump_mutex;
-  static bool dumped = false;
-  std::lock_guard<std::mutex> lock(dump_mutex);
-  if (dumped) {
+  // device. DumpState lives in libtorch_cpu, the single library that holds the
+  // recorder, so there is one instance per process.
+  auto& ds = dumpState();
+  std::lock_guard<std::mutex> lock(ds.dump_mutex);
+  if (failed_generation_ != 0) {
     return;
   }
-  // One shot whatever the outcome: retrying a dump that already failed once
-  // would just repeat itself on every watchdog tick.
-  dumped = true;
+  if (ds.dumped) {
+    // Record the generation active when this hook failed so repeated watchdog
+    // ticks stay suppressed, and a late reconfigure of this hook will not clear
+    // a newer generation's dump gate.
+    failed_generation_ = ds.arm_generation.load();
+    return;
+  }
+  // One shot until rearm whatever the outcome: retrying a dump that already
+  // failed once would just repeat itself on every watchdog tick. Increment
+  // arm_generation here (not in rearm()) so an in-flight abandoned dump from an
+  // earlier failure is only skipped once a newer dump actually starts.
+  ds.dumped = true;
+  const uint64_t generation = ++ds.arm_generation;
+  failed_generation_ = generation;
   // No mutex_ here. The abort hook fires from inside the backend, on a thread
   // that may hold backend locks, whereas onPre/onPost take mutex_ and then the
   // recorder's; keeping this path off mutex_ leaves that order intact.
@@ -615,12 +642,11 @@ void FlightRecorderHook::onAbort() {
   bool include_stack_traces = getCvarBool(TORCH_INCLUDE_STACK_TRACE, true);
   const auto only_active = getCvarBool(TORCH_INCLUDE_ONLY_ACTIVE, false);
   const std::chrono::milliseconds wait{
-      getCvarInt(TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC, 15 * 1000)};
+      std::max(getCvarInt(TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC, 15 * 1000), 0)};
   // ~future joins, so an attempt that ran out of time may not be destroyed
   // here: that would restore the unbounded wait this exists to avoid. Park it
-  // in a leaked list instead. At most two per process, since onAbort is
-  // one-shot.
-  static auto* abandoned = new std::vector<std::future<void>>();
+  // in DumpState::abandoned instead, and guard writes with `generation` so a
+  // late attempt cannot overwrite a newer trace written after rearm().
   while (true) {
     std::future<void> dump;
     try {
@@ -628,13 +654,18 @@ void FlightRecorderHook::onAbort() {
           std::launch::async,
           [include_stack_traces,
            only_active,
-           backend = default_target_.name]() {
+           backend = default_target_.name,
+           generation]() {
             try {
-              if (!try_dump_fr_trace_file(
+              auto should_write = [generation]() {
+                return dumpState().arm_generation.load() == generation;
+              };
+              if (!detail::try_dump_fr_trace_file(
                       /*includeCollectives=*/true,
                       include_stack_traces,
                       only_active,
-                      backend)) {
+                      backend,
+                      should_write)) {
                 // Recorder off, or no rank was ever set, which means nothing
                 // was recorded either.
                 LOG(ERROR) << "FlightRecorderHook: no trace to dump.";
@@ -653,7 +684,7 @@ void FlightRecorderHook::onAbort() {
     if (dump.wait_for(wait) == std::future_status::ready) {
       return;
     }
-    abandoned->push_back(std::move(dump));
+    ds.abandoned.push_back(std::move(dump));
     if (!include_stack_traces) {
       LOG(ERROR) << "FlightRecorderHook: trace dump did not finish within "
                  << wait.count() << " ms, giving up.";
@@ -667,22 +698,81 @@ void FlightRecorderHook::onAbort() {
   }
 }
 
+void FlightRecorderHook::rearm() {
+  auto& ds = dumpState();
+  // Destroy finished futures outside dump_mutex: ~future joins even when ready.
+  std::vector<std::future<void>> finished;
+  {
+    std::lock_guard<std::mutex> lock(ds.dump_mutex);
+    // Only re-open the process-wide dump gate if this hook failed during the
+    // current dump generation: reconfiguring a healthy group or one recovering
+    // from an earlier generation must not discard a newer post-mortem trace.
+    if (failed_generation_ != 0) {
+      if (failed_generation_ == ds.arm_generation.load()) {
+        ds.dumped = false;
+      }
+      failed_generation_ = 0;
+    }
+    finished.reserve(ds.abandoned.size());
+    std::vector<std::future<void>> pending;
+    pending.reserve(ds.abandoned.size());
+    for (auto& f : ds.abandoned) {
+      if (f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        finished.push_back(std::move(f));
+      } else {
+        pending.push_back(std::move(f));
+      }
+    }
+    ds.abandoned.swap(pending);
+  }
+}
+
 void FlightRecorderHook::onPost(const PostHookArgs& args) {
   // Destroyed after the lock is released; see released_works_.
   std::vector<c10::intrusive_ptr<Work>> released;
+  if (args.name == HookOpName::RECONFIGURE) {
+    // Check work status outside mutex_: PyWorkHolder::isCompleted() takes the
+    // GIL. Only completed successful works rearm (as nccl2 and gloo return
+    // synchronously); pending async works or exceptions leave state intact.
+    bool succeeded = true;
+    if (args.work) {
+      try {
+        succeeded = args.work->isCompleted() && args.work->isSuccess();
+      } catch (const std::exception& e) {
+        LOG(WARNING)
+            << "FlightRecorderHook: failed to inspect reconfigure work: "
+            << e.what();
+        succeeded = false;
+      } catch (...) {
+        LOG(WARNING)
+            << "FlightRecorderHook: failed to inspect reconfigure work";
+        succeeded = false;
+      }
+    }
+    bool should_rearm = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      released.swap(released_works_);
+      if (pg_ && succeeded) {
+        // Restart numbering so old and new members agree in the reconfigured
+        // group; entries from before and after can share seq ids, which the FR
+        // analyzer may misgroup in a dump spanning the reconfigure. Membership
+        // is not republished: nccl2 does not update global_ranks_in_group on
+        // reconfigure, so there is no current mapping.
+        collective_seq_ = 0;
+        p2p_seq_ = 0;
+        should_rearm =
+            abort_hook_registered_ && default_target_.recorder != nullptr;
+      }
+    }
+    if (should_rearm) {
+      rearm();
+    }
+    return;
+  }
   {
     std::lock_guard<std::mutex> lock(mutex_);
     released.swap(released_works_);
-    if (args.name == HookOpName::RECONFIGURE) {
-      // Restart numbering so old and new members agree in the reconfigured
-      // group; entries from before and after can share seq ids, which the FR
-      // analyzer may misgroup in a dump spanning the reconfigure. Membership
-      // is not republished: nccl2 does not update global_ranks_in_group on
-      // reconfigure, so there is no current mapping.
-      collective_seq_ = 0;
-      p2p_seq_ = 0;
-      return;
-    }
     auto it = inflight_.find(args.op_id);
     if (it == inflight_.end()) {
       // Nothing was recorded for this op -- a lifecycle op, the backend

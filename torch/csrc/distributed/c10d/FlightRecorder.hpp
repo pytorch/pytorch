@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 
 #include <memory>
 #include <mutex>
@@ -413,9 +414,9 @@ TORCH_API void dump_fr_trace_file(
 
 // dump_fr_trace_file for the rank the recorder was told about at hook attach.
 // Returns false without writing anything if the recorder is off or no rank was
-// ever set, which also means nothing was recorded. Used by
-// FlightRecorderHook's abort hook, whose whole job is a best-effort dump on a
-// failure that may have happened before any group was attached.
+// ever set, which also means nothing was recorded. Best-effort entry point for
+// callers that do not track a rank separately; FlightRecorderHook's abort hook
+// uses the detail:: overload below.
 //
 // Callers outside libtorch_cpu must also use this instead of reaching into
 // FlightRecorder<c10::Event>::get() themselves: get()'s function-local static
@@ -428,6 +429,20 @@ TORCH_API bool try_dump_fr_trace_file(
     bool includeStackTraces,
     bool onlyActive,
     const std::string& backend = kDefaultFRBackend);
+
+namespace detail {
+// Like try_dump_fr_trace_file, but checks `shouldWrite` under the writer mutex
+// right before writing so a stale abandoned dump attempt cannot overwrite a
+// newer dump started after FlightRecorderHook::rearm(). Returns true when
+// skipped by `shouldWrite` so callers do not mistake a stale skip for an
+// inactive recorder.
+bool try_dump_fr_trace_file(
+    bool includeCollectives,
+    bool includeStackTraces,
+    bool onlyActive,
+    const std::string& backend,
+    const std::function<bool()>& shouldWrite);
+} // namespace detail
 
 // Drops everything recorded so far, so a subsequent dump only shows what came
 // after. Backend-agnostic counterpart of reset_nccl_trace. Same cross-DSO

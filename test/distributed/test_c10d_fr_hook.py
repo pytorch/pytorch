@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -24,7 +25,13 @@ if not dist.is_available():
     print("distributed package not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
-from torch._C._distributed_c10d import BarrierOptions, FlightRecorderHook, WorkResult
+from torch._C._distributed_c10d import (
+    _create_work_from_future,
+    BarrierOptions,
+    FlightRecorderHook,
+    ReconfigureOptions,
+    WorkResult,
+)
 from torch.distributed.distributed_c10d import _world
 from torch.testing._internal.common_distributed import MultiProcessTestCase
 from torch.testing._internal.common_utils import run_tests, TEST_CUDA, TestCase
@@ -1677,6 +1684,189 @@ class FlightRecorderHookDefaultNcclTest(MultiProcessTestCase):
             [e["profiling_name"] for e in self._entries("nccl2")[before:]],
             ["nccl2:all_reduce"],
         )
+
+
+class _RaisingStatusWork(_NoResultWork):
+    def is_completed(self):
+        raise RuntimeError("broken is_completed")
+
+
+class _AbortableBackend(_NoResultBackend):
+    def __init__(self, name="fr_rearm", abortable=True):
+        super().__init__(name=name)
+        self._abortable = abortable
+        self.abort_hooks = {}
+        self.reconfigure_mode = "ok"
+
+    @property
+    def supports_abort_hooks(self):
+        return self._abortable
+
+    def register_abort_hook(self, hook_id, hook):
+        self.abort_hooks[hook_id] = hook
+
+    def unregister_abort_hook(self, hook_id):
+        del self.abort_hooks[hook_id]
+
+    def fire_abort_hooks(self):
+        for hook in list(self.abort_hooks.values()):
+            hook()
+
+    def reconfigure(self, opts):
+        if self.reconfigure_mode == "raising_work":
+            return _RaisingStatusWork()
+        fut = torch.futures.Future()
+        if self.reconfigure_mode == "fail_work":
+            fut.set_exception(RuntimeError("reconfigure work failed"))
+        elif self.reconfigure_mode == "ok":
+            fut.set_result([])
+        # "pending" leaves `fut` incomplete to verify async work does not rearm.
+        return _create_work_from_future(fut)
+
+
+class FlightRecorderHookRearmTest(MultiProcessTestCase):
+    @property
+    def world_size(self):
+        return 1
+
+    def setUp(self):
+        super().setUp()
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "TORCH_FR_BUFFER_SIZE": "2000",
+                "TORCH_FR_DUMP_TEMP_FILE": os.path.join(self.tempdir.name, "trace_"),
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self._spawn_processes()
+
+    def tearDown(self):
+        super().tearDown()
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _dump_file_name(self):
+        return os.environ["TORCH_FR_DUMP_TEMP_FILE"] + str(self.rank)
+
+    def _dumped(self):
+        return os.path.exists(self._dump_file_name())
+
+    def _wait_load_dump(self, timeout_s=5.0):
+        path = self._dump_file_name()
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                with open(path, "rb") as f:
+                    return pickle.load(f)
+            except (OSError, EOFError, pickle.UnpicklingError):
+                time.sleep(0.05)
+        self.fail(f"no valid trace written to {path}")
+
+    def _attach(self, name, abortable=True):
+        backend = _AbortableBackend(name=name, abortable=abortable)
+        pg = dist.ProcessGroup(FakeStore(), 0, 1)
+        custom = dist.ProcessGroup.BackendType.CUSTOM
+        pg._register_backend(torch.device("cpu"), custom, backend)
+        pg._set_default_backend(custom)
+        pg._set_group_name(name)
+        pg._set_group_desc(name)
+        hook = FlightRecorderHook.attach(pg, [0])
+        return pg, backend, hook
+
+    def test_rearm_resets_dump_gate_for_failed_group(self):
+        pg_failed, failed, hook_failed = self._attach("failed")
+        pg_other, other, hook_other = self._attach("other")
+        pg_noabort, _, hook_noabort = self._attach("noabort", abortable=False)
+        try:
+            pg_failed.allreduce(torch.ones(4))
+
+            def take_dump():
+                self.assertTrue(self._dumped())
+                os.remove(self._dump_file_name())
+
+            failed.fire_abort_hooks()
+            take_dump()
+            # Repeated ticks from the failed group stay gated, and reconfiguring
+            # a non-abortable or healthy group must not re-open the dump gate.
+            failed.fire_abort_hooks()
+            self.assertFalse(self._dumped())
+            pg_noabort.reconfigure(ReconfigureOptions()).wait()
+            pg_other.reconfigure(ReconfigureOptions()).wait()
+            other.fire_abort_hooks()
+            self.assertFalse(self._dumped())
+
+            # Failed, pending, or status-raising reconfigure work must not rearm.
+            failed.reconfigure_mode = "fail_work"
+            with self.assertRaisesRegex(RuntimeError, "reconfigure work failed"):
+                pg_failed.reconfigure(ReconfigureOptions()).get_future().wait()
+            failed.fire_abort_hooks()
+            self.assertFalse(self._dumped(), msg="fail_work")
+
+            for mode in ("pending", "raising_work"):
+                failed.reconfigure_mode = mode
+                pg_failed.reconfigure(ReconfigureOptions())
+                failed.fire_abort_hooks()
+                self.assertFalse(self._dumped(), msg=mode)
+            failed.reconfigure_mode = "ok"
+
+            # Reconfiguring the failed group re-opens dumping for it while
+            # keeping the still-unrearmed `other` group suppressed.
+            pg_failed.reconfigure(ReconfigureOptions()).wait()
+            other.fire_abort_hooks()
+            self.assertFalse(self._dumped())
+            failed.fire_abort_hooks()
+            take_dump()
+
+            # A late reconfigure of `other` from the earlier generation must
+            # not clear the dump gate for `failed`'s newer failure generation.
+            pg_other.reconfigure(ReconfigureOptions()).wait()
+            other.fire_abort_hooks()
+            self.assertFalse(self._dumped())
+        finally:
+            hook_noabort.remove()
+            hook_other.remove()
+            hook_failed.remove()
+
+    def test_abandoned_dump_completes_after_reconfigure_without_newer_failure(self):
+        pg_failed, failed, hook_failed = self._attach("failed")
+        try:
+            pg_failed.allreduce(torch.ones(4))
+            # Force immediate abandonment of the async dump, then reconfigure
+            # before any second failure occurs: the original failure's in-flight
+            # trace must still land on disk rather than being cancelled by rearm.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "TORCH_FR_WAIT_TIMEOUT_DUMP_MILSEC": "0",
+                    "TORCH_INCLUDE_STACK_TRACE": "0",
+                },
+            ):
+                failed.fire_abort_hooks()
+            pg_failed.reconfigure(ReconfigureOptions()).wait()
+            dump = self._wait_load_dump()
+            self.assertEqual(
+                [e["profiling_name"] for e in dump["entries"]], ["failed:all_reduce"]
+            )
+            os.remove(self._dump_file_name())
+
+            # A subsequent reconfigure drains finished abandoned futures and a
+            # second failure writes a fresh trace with the new collective.
+            pg_failed.reconfigure(ReconfigureOptions()).wait()
+            pg_failed.allreduce(torch.ones(4))
+            failed.fire_abort_hooks()
+            dump = self._wait_load_dump()
+            self.assertEqual(
+                [e["profiling_name"] for e in dump["entries"]],
+                ["failed:all_reduce", "failed:all_reduce"],
+            )
+        finally:
+            hook_failed.remove()
 
 
 if __name__ == "__main__":

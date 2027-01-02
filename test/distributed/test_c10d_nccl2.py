@@ -2094,6 +2094,16 @@ class _ProcessGroupNCCL2SubgroupTest(MultiProcContinuousTest):
         else:
             store.wait([key], timedelta(seconds=90))
 
+    def _load_dump(self, path):
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                with open(path, "rb") as f:
+                    return pickle.load(f)
+            except (OSError, EOFError, pickle.UnpicklingError):
+                time.sleep(0.5)
+        self.fail(f"no trace written to {path}")
+
     def _abort_timed_out_group(self, pg) -> None:
         # Rank 0's communicator is aborted after its timeout. A graceful
         # destroy on the other ranks would wait for it forever at NCCL 2.31+'s
@@ -2311,15 +2321,7 @@ class ProcessGroupNCCL2DumpOnTimeoutTest(_ProcessGroupNCCL2SubgroupTest):
                 self.assertFalse(os.path.exists(path))
                 # The watchdog wakes once a second; poll until the file is
                 # there and complete -- it reads back empty mid-write.
-                dump = None
-                deadline = time.time() + 60
-                while dump is None and time.time() < deadline:
-                    try:
-                        with open(path, "rb") as f:
-                            dump = pickle.load(f)
-                    except (OSError, EOFError, pickle.UnpicklingError):
-                        time.sleep(0.5)
-                self.assertIsNotNone(dump, msg=f"no trace written to {path}")
+                dump = self._load_dump(path)
                 self.assertIn("version", dump)
                 self.assertIn("pg_config", dump)
                 self.assertIn("pg_status", dump)
@@ -2372,7 +2374,7 @@ class ProcessGroupNCCL2DumpOnTimeoutTest(_ProcessGroupNCCL2SubgroupTest):
         self._check_all_reduce()
 
 
-# Its own class because the abort hook dumps at most once per process, and
+# Its own class because the abort hook dumps at most once until a rearm, and
 # MultiProcContinuousTest reuses the processes across a class's tests.
 class ProcessGroupNCCL2DumpTimeoutBoundTest(_ProcessGroupNCCL2SubgroupTest):
     @requires_nccl()
@@ -2401,21 +2403,85 @@ class ProcessGroupNCCL2DumpTimeoutBoundTest(_ProcessGroupNCCL2SubgroupTest):
                 dist.all_reduce(
                     torch.ones(1024, device=self.device), group=pg, async_op=True
                 )
-                dump = None
-                deadline = time.time() + 60
-                while dump is None and time.time() < deadline:
-                    try:
-                        with open(path, "rb") as f:
-                            dump = pickle.load(f)
-                    except (OSError, EOFError, pickle.UnpicklingError):
-                        time.sleep(0.5)
-                self.assertIsNotNone(dump, msg=f"no trace written to {path}")
+                dump = self._load_dump(path)
                 hung = [e for e in dump["entries"] if e["input_sizes"] == [[1024]]]
                 self.assertEqual(len(hung), 1)
                 self.assertEqual(hung[0]["profiling_name"], "nccl2:all_reduce")
             self._wait_for_rank_zero(pg)
 
         self._abort_timed_out_group(pg)
+        self._check_all_reduce()
+
+
+# Its own class for the same reason as ProcessGroupNCCL2DumpTimeoutBoundTest.
+class ProcessGroupNCCL2DumpAfterReconfigureTest(_ProcessGroupNCCL2SubgroupTest):
+    @requires_nccl()
+    @requires_nccl_version((2, 28), "Need NCCL 2.28+ for reconfigure")
+    @unittest.skipIf(
+        TEST_WITH_ROCM
+        and dist.is_nccl_available()
+        and torch.cuda.nccl.version() < (2, 30, 7),
+        "nccl2 reconfigure requires RCCL 2.30.7 or later",
+    )
+    @skip_if_lt_x_gpu(2)
+    def test_flight_recorder_dumps_again_after_reconfigure(self) -> None:
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        env = {
+            "TORCH_NCCL_ASYNC_ERROR_HANDLING": "0",
+            "TORCH_FR_DUMP_TEMP_FILE": os.path.join(tempdir.name, "trace_"),
+        }
+        path = env["TORCH_FR_DUMP_TEMP_FILE"] + str(self.rank)
+        with mock.patch.dict(os.environ, env):
+            opts = dist.ProcessGroupNCCL2.Options()
+            opts.enable_reconfigure = True
+            pg = dist.new_group(
+                backend="nccl2",
+                pg_options=opts,
+                use_local_synchronization=True,
+                timeout=timedelta(seconds=5),
+            )
+            store = dist.distributed_c10d._get_process_group_store(pg)
+
+            def reconfigure(uuid: int) -> None:
+                store.set(
+                    f"handle_{uuid}_{self.rank}", dist._get_reconfigure_handle(pg)
+                )
+                handles = [
+                    store.get(f"handle_{uuid}_{r}").decode()
+                    for r in range(self.world_size)
+                ]
+                dist._reconfigure(
+                    uuid, handles, group=pg, timeout=timedelta(seconds=30)
+                ).wait()
+
+            reconfigure(1)
+            self._check_all_reduce(pg)
+            for attempt in range(2):
+                if self.rank == 0:
+                    # Short enough to trip on the first 1s watchdog tick without
+                    # failing synchronously inside all_reduce.
+                    dist.set_timeout(timedelta(milliseconds=500), group=pg)
+                    dist.all_reduce(
+                        torch.ones(1024, device=self.device), group=pg, async_op=True
+                    )
+                    sizes = [e["input_sizes"] for e in self._load_dump(path)["entries"]]
+                    self.assertEqual(sizes.count([[1024]]), attempt + 1)
+                    os.remove(path)
+                store.set(f"dumped_{attempt}_{self.rank}", "1")
+                store.wait(
+                    [f"dumped_{attempt}_{r}" for r in range(self.world_size)],
+                    timedelta(seconds=90),
+                )
+                if self.rank != 0:
+                    self.assertFalse(os.path.exists(path))
+                if attempt == 0:
+                    reconfigure(2)
+                    if self.rank == 0:
+                        dist.set_timeout(timedelta(seconds=5), group=pg)
+                    self._check_all_reduce(pg)
+
+            self._abort_timed_out_group(pg)
         self._check_all_reduce()
 
 
