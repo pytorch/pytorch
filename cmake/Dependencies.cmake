@@ -1825,6 +1825,7 @@ if(USE_KINETO)
   # runner looks for C++ tests.
   set(KINETO_INSTALL_TESTS ${INSTALL_TEST} CACHE BOOL "" FORCE)
   set(KINETO_TEST_INSTALL_DIR "test" CACHE STRING "" FORCE)
+  set(KINETO_USE_SYSTEM_ZSTD ${USE_SYSTEM_ZSTD} CACHE BOOL "" FORCE)
 
   # Kineto (output_perfetto and unit tests) links nlohmann_json and
   # perfetto_sdk. Create both targets from PyTorch's copies so Kineto (and

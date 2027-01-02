@@ -1022,6 +1022,40 @@ class TestTorchFunctionOverride(TestCase):
         self.assertIs(seen[2][1][0], s)
         self.assertIs(seen[2][1][1], b)
 
+    @skipIfTorchDynamo("tests exact eager __torch_function__ call counts")
+    def test_fast_path_parameter_subclass(self):
+        p = torch.nn.Parameter(torch.ones(3))
+        self.assertEqual(torch.add(p, p), torch.full((3,), 2.0))
+        seen = []
+
+        class ParamSub(torch.nn.Parameter):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen.append(func.__name__)
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        ps = ParamSub(torch.ones(3))
+        self.assertEqual(torch.add(ps, ps), torch.full((3,), 2.0))
+        self.assertEqual(ps.add(p), torch.full((3,), 2.0))
+        self.assertEqual(seen, ["add", "add"])
+
+    @skipIfTorchDynamo("tests exact eager __torch_function__ dispatch on scalar fast paths")
+    def test_scalar_fast_path_torch_function_fallback(self):
+        seen = []
+
+        class TFSub(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                seen.append(func.__name__)
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        # First arg unpacks exact scalar, second fails exact Tensor -> fallback to __torch_function__.
+        s = torch.ones(3).as_subclass(TFSub)
+        self.assertEqual(torch.add(1, s).as_subclass(torch.Tensor), torch.full((3,), 2.0))
+        self.assertEqual((s == 1).shape, (3,))
+        self.assertEqual(seen, ["add", "__eq__"])
 
 def generate_tensor_like_override_tests(cls):
     from torch.testing._internal.generated.annotated_fn_args import annotated_args
@@ -2152,6 +2186,46 @@ class TestTorchFunctionRedispatch(TestCase):
         self.assertEqual(calls, [(op.__qualname__, (RedispatchTensor,))])
         with torch._C.DisableTorchFunction():
             self.assertEqual(result, op(*args(tensor), **kwargs))
+
+    @skipIfTorchDynamo("tests exact eager __torch_function__ redispatch and skip_next TLS")
+    def test_fast_path_redispatch_consumes_skip_next(self):
+        mode_seen = []
+
+        class Mode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                mode_seen.append(func.__name__)
+                return func(*args, **(kwargs or {}))
+
+        a, b = torch.arange(3, dtype=torch.float32), torch.ones(3, dtype=torch.float32)
+        # Outside Mode: directly exercises can_use_fast_path's !peek_skip_next() guard.
+        self.assertEqual(torch.overrides.redispatch_function(torch.add, (), (a, b), {}), a + b)
+        with Mode():
+            r1 = torch.add(a, b)
+            r2 = torch.overrides.redispatch_function(torch.add, (), (a, b), {})
+        self.assertEqual((r1, r2), (a + b, a + b))
+        self.assertEqual(mode_seen, ["add"])
+
+    @skipIfTorchDynamo("tests exact eager __torch_function__ redispatch on scalar fast paths")
+    def test_scalar_fast_path_redispatch_consumes_skip_next(self):
+        mode_seen = []
+
+        class Mode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                mode_seen.append(func.__name__)
+                return func(*args, **(kwargs or {}))
+
+        a = torch.tensor([1.0, 2.0])
+        # Verify redispatch_function does not leak skip_next before Mode runs,
+        # and that Mode intercepts +, ==, > (catching a missing guard on __eq__).
+        self.assertEqual(
+            torch.overrides.redispatch_function(torch.Tensor.__eq__, (), (a, 1), {}),
+            torch.tensor([True, False]),
+        )
+        with Mode():
+            _ = a + 1
+            _ = a == 1
+            _ = a > 1
+        self.assertEqual(mode_seen, ["add", "__eq__", "gt"])
 
     def test_simple(self):
         call_log = []

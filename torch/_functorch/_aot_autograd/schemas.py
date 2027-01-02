@@ -643,8 +643,9 @@ class ViewAndMutationMeta:
     disable_saved_tensors_hooks: bool | None = None
 
     def _recompute_mutated_inp_counts(self) -> None:
-        # Pre-compute the indices and counts of inputs mutated out-of-graph vs
-        # in-graph, and the forward return totals that depend on them.
+        # Recompute out-of-graph vs in-graph mutated input indices/counts and
+        # the dependent num_forward_returns / num_forward totals. Requires
+        # num_outputs and num_outputs_rng_offset to already be initialized.
         # When keep_input_mutations is set, data-only mutations stay in the graph.
         self.mutated_inp_runtime_indices = [
             i
@@ -966,8 +967,8 @@ class SubclassMeta:
     grad_input_metas: list[PlainTensorMeta | SubclassCreationMeta] | None = None
 
     # Exact unwrapped (mutated_inputs, user_outputs, intermediate_bases) counts
-    # recorded while tracing the dense inner forward/joint graph. Optional so
-    # legacy pickled SubclassMeta entries and synthetic mocks resolve to None.
+    # recorded while tracing the dense inner forward/joint graph. Default None
+    # because metadata_fn does not record counts and __init__ leaves fields unset.
     inner_fw_raw_return_counts: tuple[int, int, int] | None = None
 
     def __init__(self) -> None:

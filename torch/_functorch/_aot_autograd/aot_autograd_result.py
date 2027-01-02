@@ -584,7 +584,6 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
                 compiled_fw_func, aot_config, runtime_metadata=self.runtime_metadata
             )
 
-        # Add serialization function back onto object
         compiled_function, _ = post_compile(
             self.dispatch_wrappers,
             compiled_function,
@@ -626,9 +625,10 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
         - DebugAssertWrapper
         - FakifiedOutWrapper
         - SerializableCompiledFunction (live inference wraps the inner forward
-          callable, live autograd wraps the outer function, and cache callers
-          such as AOTAutogradCache.try_load / deserialize_bundled_cache_entry
-          apply it outermost after wrap_post_compile as needed)
+          callable, live autograd wraps AOTDispatchAutograd.post_compile inside
+          DebugAssertWrapper and dispatch_wrappers, and cache callers such as
+          AOTAutogradCache.try_load / deserialize_bundled_cache_entry apply it
+          outermost after wrap_post_compile as needed)
         """
         from torch._dynamo.utils import dynamo_timed
 

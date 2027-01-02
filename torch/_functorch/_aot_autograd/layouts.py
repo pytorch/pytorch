@@ -1,9 +1,9 @@
 """
 Structured segment layouts for AOTAutograd graph and wrapper boundaries.
 
-Replaces implicit segment ordering and fragile negative-index slicing with
-explicit canonical enums, verified non-negative prefix-sum slices, and
-stage-specific layout constructors. Layout objects are compile-time / wrapper
+Provides explicit canonical enums, verified non-negative prefix-sum slices, and
+stage-specific layout constructors to model segment ordering without implicit
+arithmetic or negative-index slicing. Layout objects are compile-time / wrapper
 bookkeeping only; codegen resolves slices to plain integer literals.
 """
 
@@ -28,7 +28,6 @@ __all__ = [
     "FwOut",
     "BwIn",
     "BwOut",
-    "SegmentNotInLayoutError",
     "SegmentSlice",
     "SegmentLayout",
     "ForwardInputLayout",
@@ -55,7 +54,7 @@ class FwIn(Enum):
     Declaration order is the enforced canonical order for ``ForwardInputLayout``:
     - ``FW_TOKENS``: lifted forward side-effect tokens.
     - ``PRIMALS``: forward model inputs (unwrapped under tensor subclasses).
-    - ``GRAPHSAFE_RNG``: cloned per-call generator states for graphsafe RNG ops.
+    - ``GRAPHSAFE_RNG``: lazily cloned generator states for graphsafe RNG ops.
     - ``RNG_SEED_OFFSET``: functionalized ``(seed, offset)`` pair (0 or 2 elements).
     """
 
@@ -104,8 +103,10 @@ class BwIn(Enum):
     - ``TANGENTS``: incoming output gradients (unwrapped under tensor subclasses).
     - ``BW_TOKENS``: lifted backward side-effect tokens.
     - ``RNG_SEED_OFFSET``: functionalized ``(seed, offset)`` pair (0 or 2 elements).
-    - ``BACKWARD_STATE``: optional ``BackwardState`` argument for compiled autograd.
-    - ``GRAPHSAFE_RNG``: cloned per-call generator states for graphsafe RNG ops.
+    - ``BACKWARD_STATE``: optional ``BackwardState`` argument for compiled autograd
+      (canonical tail position; omitted from ``compiled_bw_in_layout``).
+    - ``GRAPHSAFE_RNG``: lazily cloned generator states for graphsafe RNG ops
+      (canonical tail position; omitted from ``compiled_bw_in_layout``).
     """
 
     SAVED_SYMINTS = "saved_symints"
@@ -131,10 +132,6 @@ class BwOut(Enum):
     GRAD_INPUTS = "grad_inputs"
     RNG_OFFSET = "rng_offset"
     BW_TOKENS = "bw_tokens"
-
-
-class SegmentNotInLayoutError(LookupError):
-    """Raised when querying a segment that is not part of this stage's layout."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,14 +200,6 @@ class SegmentSlice(Generic[S]):
             )
         return self.start + offset
 
-    def single_index(self) -> int:
-        """Return ``start`` for a single-element segment, raising if ``len != 1``."""
-        if len(self) != 1:
-            raise AssertionError(
-                f"Expected segment {self.name!r} to have length 1, got {len(self)}"
-            )
-        return self.start
-
 
 class SegmentLayout(Generic[S]):
     """Ordered map from boundary enum ``S`` to contiguous ``SegmentSlice[S]`` ranges.
@@ -221,7 +210,7 @@ class SegmentLayout(Generic[S]):
     Presence vs. zero length: a segment passed with ``count=0`` is still *in*
     the layout (``seg in layout`` is ``True`` and ``layout[seg]`` returns an
     empty ``SegmentSlice``). Querying a segment omitted from this stage raises
-    ``SegmentNotInLayoutError``; use ``get(seg)`` for optional lookup.
+    ``KeyError``.
     """
 
     _enum_cls: ClassVar[type[Enum]]
@@ -293,15 +282,10 @@ class SegmentLayout(Generic[S]):
         res = self._slices.get(seg)
         if res is None:
             present = [s.value for s in self._segments]
-            raise SegmentNotInLayoutError(
+            raise KeyError(
                 f"Segment {seg.value!r} is not in {type(self).__name__} (present: {present})"
             )
         return res
-
-    def get(self, seg: S) -> SegmentSlice[S] | None:
-        """Return the slice for ``seg``, or ``None`` if ``seg`` is not in this layout."""
-        self._validate_segment_type(seg)
-        return self._slices.get(seg)
 
     def contiguous_span(self, *segs: S) -> SegmentSlice[S]:
         """Return one ``SegmentSlice`` spanning consecutive present segments ``segs``."""
@@ -355,11 +339,6 @@ class SegmentLayout(Generic[S]):
             s = self[seg_or_span]
         return seq[s.start : s.stop]
 
-    def extract_single(self, seg: S, seq: Sequence[T]) -> T:
-        """Extract the sole element of a length-1 segment after checking ``len(seq)``."""
-        self.check_len(seq)
-        return seq[self[seg].single_index()]
-
     def __eq__(self, other: object) -> bool:
         if type(self) is not type(other) or not isinstance(other, SegmentLayout):
             return NotImplemented
@@ -382,26 +361,11 @@ class ForwardInputLayout(SegmentLayout[FwIn]):
 
     _enum_cls = FwIn
 
-    def fw_tokens(self) -> SegmentSlice[FwIn]:
-        return self[FwIn.FW_TOKENS]
-
-    def primals(self) -> SegmentSlice[FwIn]:
-        return self[FwIn.PRIMALS]
-
-    def graphsafe_rng(self) -> SegmentSlice[FwIn]:
-        return self[FwIn.GRAPHSAFE_RNG]
-
-    def rng_seed_offset(self) -> SegmentSlice[FwIn]:
-        return self[FwIn.RNG_SEED_OFFSET]
-
 
 class ForwardOutputLayout(SegmentLayout[FwOut]):
     """Typed ``SegmentLayout`` for forward graph and wrapper outputs (``FwOut``)."""
 
     _enum_cls = FwOut
-
-    def fw_tokens(self) -> SegmentSlice[FwOut]:
-        return self[FwOut.FW_TOKENS]
 
     def mutated_inputs(self) -> SegmentSlice[FwOut]:
         return self[FwOut.MUTATED_INPUTS]
@@ -411,9 +375,6 @@ class ForwardOutputLayout(SegmentLayout[FwOut]):
 
     def intermediate_bases(self) -> SegmentSlice[FwOut]:
         return self[FwOut.INTERMEDIATE_BASES]
-
-    def rng_offset(self) -> SegmentSlice[FwOut]:
-        return self[FwOut.RNG_OFFSET]
 
     def saved_tensors_vc(self) -> SegmentSlice[FwOut]:
         return self[FwOut.SAVED_TENSORS_VC]
@@ -427,12 +388,6 @@ class ForwardOutputLayout(SegmentLayout[FwOut]):
     def saved_symints(self) -> SegmentSlice[FwOut]:
         return self[FwOut.SAVED_SYMINTS]
 
-    def raw_returns(self) -> SegmentSlice[FwOut]:
-        """Span covering ``MUTATED_INPUTS``, ``USER_OUTPUTS``, and ``INTERMEDIATE_BASES``."""
-        return self.contiguous_span(
-            FwOut.MUTATED_INPUTS, FwOut.USER_OUTPUTS, FwOut.INTERMEDIATE_BASES
-        )
-
     def saved_tensors(self) -> SegmentSlice[FwOut]:
         """Span covering both ``SAVED_TENSORS_VC`` and ``SAVED_TENSORS_NO_VC``."""
         return self.contiguous_span(FwOut.SAVED_TENSORS_VC, FwOut.SAVED_TENSORS_NO_VC)
@@ -443,33 +398,6 @@ class BackwardInputLayout(SegmentLayout[BwIn]):
 
     _enum_cls = BwIn
 
-    def saved_symints(self) -> SegmentSlice[BwIn]:
-        return self[BwIn.SAVED_SYMINTS]
-
-    def saved_tensors_vc(self) -> SegmentSlice[BwIn]:
-        return self[BwIn.SAVED_TENSORS_VC]
-
-    def saved_tensors_no_vc(self) -> SegmentSlice[BwIn]:
-        return self[BwIn.SAVED_TENSORS_NO_VC]
-
-    def saved_opaque(self) -> SegmentSlice[BwIn]:
-        return self[BwIn.SAVED_OPAQUE]
-
-    def tangents(self) -> SegmentSlice[BwIn]:
-        return self[BwIn.TANGENTS]
-
-    def bw_tokens(self) -> SegmentSlice[BwIn]:
-        return self[BwIn.BW_TOKENS]
-
-    def rng_seed_offset(self) -> SegmentSlice[BwIn]:
-        return self[BwIn.RNG_SEED_OFFSET]
-
-    def backward_state(self) -> SegmentSlice[BwIn]:
-        return self[BwIn.BACKWARD_STATE]
-
-    def graphsafe_rng(self) -> SegmentSlice[BwIn]:
-        return self[BwIn.GRAPHSAFE_RNG]
-
     def saved_tensors(self) -> SegmentSlice[BwIn]:
         """Span covering both ``SAVED_TENSORS_VC`` and ``SAVED_TENSORS_NO_VC``."""
         return self.contiguous_span(BwIn.SAVED_TENSORS_VC, BwIn.SAVED_TENSORS_NO_VC)
@@ -479,15 +407,6 @@ class BackwardOutputLayout(SegmentLayout[BwOut]):
     """Typed ``SegmentLayout`` for backward graph outputs (``BwOut``)."""
 
     _enum_cls = BwOut
-
-    def grad_inputs(self) -> SegmentSlice[BwOut]:
-        return self[BwOut.GRAD_INPUTS]
-
-    def rng_offset(self) -> SegmentSlice[BwOut]:
-        return self[BwOut.RNG_OFFSET]
-
-    def bw_tokens(self) -> SegmentSlice[BwOut]:
-        return self[BwOut.BW_TOKENS]
 
 
 def _resolve_saved_counts(
@@ -541,7 +460,7 @@ def _inner_raw_return_counts(
     # Stage-1 Pass-1 subclass_fw_graph_out_meta is only an upper bound under
     # dynamic shapes (SymInts may specialize or change across from_fun /
     # maybe_to_fresh_input / keep_input_mutations).
-    traced_counts = getattr(maybe_subclass_meta, "inner_fw_raw_return_counts", None)
+    traced_counts = maybe_subclass_meta.inner_fw_raw_return_counts
     if traced_counts is not None:
         return traced_counts
     inner_meta = maybe_subclass_meta.fw_metadata
@@ -588,8 +507,10 @@ def compiled_fw_in_layout(
 
     Uses unwrapped ``inner_meta.input_info`` counts for ``PRIMALS`` when
     ``maybe_subclass_meta`` is provided. Set ``include_graphsafe_rng=True`` for
-    training forward graphs (which may append graphsafe RNG state inputs) and
-    ``False`` for inference graphs.
+    post-partition training forward graphs (where graphsafe RNG state
+    placeholders sit before ``RNG_SEED_OFFSET``; ``num_graphsafe_rng_states`` is
+    populated by ``_partition_joint_graph_into_fw_bw``, so pre-partition callers
+    see 0) and ``False`` for inference graphs.
     """
     inner_meta = _get_inner_meta(maybe_subclass_meta, fw_metadata)
     segs: list[tuple[FwIn, int]] = [
@@ -651,30 +572,23 @@ def runtime_fw_out_layout(
     fw_metadata: ViewAndMutationMeta,
     *,
     include_saved: bool,
-    include_rng_offset: bool = True,
-    saved_counts: tuple[int, int, int, int] | None = None,
 ) -> ForwardOutputLayout:
-    """Layout of outer forward outputs received by ``CompiledFunction`` / ``RuntimeWrapper``.
+    """Layout of outer forward outputs after tokens/subclass wrapping (e.g. ``CompiledFunction``).
 
     Represents the stage after ``EffectTokensWrapper`` strips ``FW_TOKENS`` and
     ``AOTDispatchSubclassWrapper`` wraps inner tensors back into outer subclass
-    outputs (so outer ``fw_metadata`` counts apply). Set
-    ``include_rng_offset=False`` after ``FunctionalizedRngRuntimeWrapper``
-    strips ``RNG_OFFSET`` (``return_new_outs=True``). See
-    ``compiled_fw_out_layout`` for ``include_saved`` and ``saved_counts``.
+    outputs (so outer ``fw_metadata`` counts apply, before ``finalize_forward``
+    slices down to ``raw_returns_layout`` for ``RuntimeWrapper``).
     """
-    if not include_saved and saved_counts is not None:
-        raise ValueError("saved_counts cannot be provided when include_saved=False")
     segs: list[tuple[FwOut, int]] = [
         (FwOut.MUTATED_INPUTS, fw_metadata.num_mutated_inp_runtime_indices),
         (FwOut.USER_OUTPUTS, fw_metadata.num_outputs),
         (FwOut.INTERMEDIATE_BASES, fw_metadata.num_intermediate_bases),
+        (FwOut.RNG_OFFSET, _rng_offset_count(fw_metadata)),
     ]
-    if include_rng_offset:
-        segs.append((FwOut.RNG_OFFSET, _rng_offset_count(fw_metadata)))
     if include_saved:
         num_vc, num_no_vc, num_opaque, num_symints = _resolve_saved_counts(
-            fw_metadata, saved_counts
+            fw_metadata, None
         )
         segs.extend(
             [
@@ -691,8 +605,8 @@ def raw_returns_layout(fw_metadata: ViewAndMutationMeta) -> ForwardOutputLayout:
     """Layout of outer raw forward returns after tokens, RNG offset, and saved values are stripped.
 
     Contains only ``(MUTATED_INPUTS, USER_OUTPUTS, INTERMEDIATE_BASES)`` in
-    outer (post-subclass-wrap) counts, matching what ``RuntimeWrapper`` and
-    ``CompiledFunction``'s epilogue receive.
+    outer (post-subclass-wrap) counts, matching what ``finalize_forward`` and
+    ``RuntimeWrapper`` receive.
     """
     return ForwardOutputLayout(
         [
@@ -707,18 +621,18 @@ def compiled_bw_in_layout(
     fw_metadata: ViewAndMutationMeta,
     maybe_subclass_meta: SubclassMeta | None = None,
     *,
-    has_backward_state: bool = False,
-    include_graphsafe_rng: bool = True,
     saved_counts: tuple[int, int, int, int] | None = None,
 ) -> BackwardInputLayout:
-    """Layout of the compiled (inner) backward FX graph's inputs.
+    """Layout of the ``ViewAndMutationMeta``-determined prefix of backward FX inputs.
 
-    Uses unwrapped tangent counts when ``maybe_subclass_meta`` /
-    ``subclass_tangent_meta`` is present. Set ``has_backward_state=True`` when
-    compiled autograd threads a ``BackwardState`` argument, and
-    ``include_graphsafe_rng=False`` at stages before ``GRAPHSAFE_RNG``
-    placeholders are attached. Pass ``saved_counts`` if calling before
-    ``fw_metadata`` saved counts are populated.
+    Covers ``(SAVED_SYMINTS, SAVED_TENSORS_VC, SAVED_TENSORS_NO_VC,
+    SAVED_OPAQUE, TANGENTS, BW_TOKENS, RNG_SEED_OFFSET)``. Optional
+    ``BACKWARD_STATE`` (tracked on ``flat_args``, not ``ViewAndMutationMeta``)
+    and any subsequent ``GRAPHSAFE_RNG`` placeholders follow ``RNG_SEED_OFFSET``
+    and are intentionally omitted so indices never shift when ``BackwardState``
+    is present. Uses unwrapped tangent counts when ``maybe_subclass_meta`` /
+    ``subclass_tangent_meta`` is present. Pass ``saved_counts`` if calling
+    before ``fw_metadata`` saved counts are populated.
     """
     num_vc, num_no_vc, num_opaque, num_symints = _resolve_saved_counts(
         fw_metadata, saved_counts
@@ -742,10 +656,7 @@ def compiled_bw_in_layout(
         (BwIn.TANGENTS, num_tangents),
         (BwIn.BW_TOKENS, fw_metadata.num_backward_tokens),
         (BwIn.RNG_SEED_OFFSET, _rng_seed_offset_count(fw_metadata)),
-        (BwIn.BACKWARD_STATE, 1 if has_backward_state else 0),
     ]
-    if include_graphsafe_rng:
-        segs.append((BwIn.GRAPHSAFE_RNG, fw_metadata.num_graphsafe_rng_states))
     return BackwardInputLayout(segs)
 
 
