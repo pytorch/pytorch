@@ -4,7 +4,12 @@ r"""Contains definitions of the methods used by the _BaseDataLoaderIter to fetch
 This logic is shared in both single- and multi-processing data loading.
 """
 
-from typing import NoReturn
+from typing import Any, NamedTuple, NoReturn
+
+
+class _PartialIterableBatch(NamedTuple):
+    num_samples: int
+    data: Any
 
 
 class _BaseDatasetFetcher:
@@ -14,7 +19,7 @@ class _BaseDatasetFetcher:
         self.collate_fn = collate_fn
         self.drop_last = drop_last
 
-    def fetch(self, possibly_batched_index) -> NoReturn:
+    def fetch(self, possibly_batched_index, *, report_partial_batch=False) -> NoReturn:
         raise NotImplementedError
 
 
@@ -24,7 +29,7 @@ class _IterableDatasetFetcher(_BaseDatasetFetcher):
         self.dataset_iter = iter(dataset)
         self.ended = False
 
-    def fetch(self, possibly_batched_index):
+    def fetch(self, possibly_batched_index, *, report_partial_batch=False):
         if self.ended:
             raise StopIteration
 
@@ -40,13 +45,16 @@ class _IterableDatasetFetcher(_BaseDatasetFetcher):
                 self.drop_last and len(data) < len(possibly_batched_index)
             ):
                 raise StopIteration
+            if self.ended and report_partial_batch:
+                # A collate function can return an object with no batch dimension.
+                return _PartialIterableBatch(len(data), self.collate_fn(data))
         else:
             data = next(self.dataset_iter)
         return self.collate_fn(data)
 
 
 class _MapDatasetFetcher(_BaseDatasetFetcher):
-    def fetch(self, possibly_batched_index):
+    def fetch(self, possibly_batched_index, *, report_partial_batch=False):
         if self.auto_collation:
             if hasattr(self.dataset, "__getitems__") and self.dataset.__getitems__:
                 data = self.dataset.__getitems__(possibly_batched_index)
