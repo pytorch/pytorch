@@ -130,7 +130,8 @@ def switch(
           unbacked SymInt is introduced when ``int`` leaves differ between branches).
         - Python bool outputs must agree across all branches. For a
           branch-dependent flag, return a scalar bool tensor.
-        - Branches cannot have in-place mutations on inputs or global variables.
+        - Branches cannot mutate global variables. Input mutation is allowed only
+          with gradients disabled and cannot be combined with bool-only outputs.
     """
 
     # Flatten operands so the HOP only sees a flat list of tensors.

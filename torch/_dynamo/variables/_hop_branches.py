@@ -56,16 +56,22 @@ def _hoist_bool_outputs(
     outputs = [graph.output_node() for graph in graphs]
     leaves = [tuple(pytree.tree_leaves(node.args)) for node in outputs]
     if any(len(row) != len(leaves[0]) for row in leaves[1:]):
-        # Let the normal branch arity check report the structural mismatch.
+        # TreeSpec equality can return NotImplemented. Leave arity errors to the HOP.
         return result
 
     bools = [[v if type(v) is bool else None for v in row] for row in leaves]
-    if any(values != bools[0] for values in bools[1:]):
+    for i, values in enumerate(bools[1:], 1):
+        if values == bools[0]:
+            continue
+        leaf = next(j for j, (a, b) in enumerate(zip(bools[0], values)) if a != b)
         unimplemented(
-            gb_type="Higher-order operator: mismatched bool branch outputs",
-            context="",
-            explanation="Python bool outputs must match across branches.",
-            hints=["Return a scalar bool tensor for a branch-dependent value."],
+            gb_type="HOP: mismatched bool branch outputs",
+            context=f"output {leaf}: branch 0 returned {leaves[0][leaf]!r}, branch {i} returned {leaves[i][leaf]!r}",
+            explanation="Python bool outputs must match in type and value across branches.",
+            hints=[
+                "Use the same Python bool in all branches or return a scalar bool tensor for a branch-dependent value.",
+                *graph_break_hints.USER_ERROR,
+            ],
         )
 
     mask = [v is not None for v in bools[0]]
@@ -77,10 +83,13 @@ def _hoist_bool_outputs(
         getattr(graph, "_dynamo_mutated_input_indices", ()) for graph in graphs
     ):
         unimplemented(
-            gb_type="Higher-order operator: mutating branches with only bool outputs",
-            context="",
+            gb_type="HOP: mutating branches with only bool outputs",
+            context=f"All {len(mask)} outputs are Python booleans.",
             explanation="A branch that mutates an input cannot return only Python booleans.",
-            hints=["Return the flag as a scalar bool tensor."],
+            hints=[
+                "Return the flag as a scalar bool tensor.",
+                *graph_break_hints.USER_ERROR,
+            ],
         )
 
     for node, row in zip(outputs, leaves):

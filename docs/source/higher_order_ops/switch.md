@@ -141,8 +141,8 @@ There are several useful invariants for `torch.ops.higher_order.switch`:
     - The input and output signature will be a flattened tuple
     - They are `torch.fx.GraphModule`
     - Closures in original functions become explicit inputs. No closures.
-    - No mutations on inputs or globals are allowed
-    - Branch outputs must be tensors or possibly nested tuples/lists/dicts of tensors. Non-tensor leaves must be `int` or `None`. Diverging `int` values across branches are merged into a SymInt for dynamic shapes; `None` must match positionally across every branch.
+    - Branches cannot mutate globals. Input mutation requires disabled gradients and cannot be combined with bool-only outputs.
+    - Branch outputs must be tensors or possibly nested tuples/lists/dicts of tensors. Non-tensor leaves must be `int`, `bool` or `None`. Python booleans must match in type and value across branches. Use a scalar bool tensor for a branch-dependent flag. Diverging `int` values across branches are merged into a SymInt for dynamic shapes; `None` must match positionally across every branch.
 
 - For operands:
     - It will be a flat tuple of tensors
