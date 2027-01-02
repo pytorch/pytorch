@@ -131,9 +131,9 @@ def cond(
         false_fn (Callable): A callable function (a -> b) that is within the
           scope that is being traced. The true branch and false branch must
           have consistent input and outputs, meaning the inputs have to be
-          the same, and the outputs have to be the same type and shape. Int
-          output is also allowed. We'll make the output dynamic by turning it
-          into a symint.
+          the same, and the outputs have to be the same type and shape. Integer
+          outputs may become symbolic. Python bool outputs must agree across
+          branches. For a branch-dependent flag, return a scalar bool tensor.
 
         operands (Tuple of possibly nested dict/list/tuple of torch.Tensor): A tuple of inputs to the
           true/false functions. It can be empty if true_fn/false_fn doesn't require input. Defaults to ().
@@ -161,15 +161,16 @@ def cond(
 
           - The function signature must match with operands.
 
-          - The function must return a tensor with the same metadata, e.g. shape,
-            dtype, etc.
+          - Corresponding tensor outputs must have the same metadata, e.g. shape
+            and dtype.
 
           - The function cannot have in-place mutations on global variables.
             (Note: in-place tensor operations such as `add_` for intermediate results
             are allowed in a branch)
 
           - The function can perform in-place mutations on its input tensors during inference (i.e.,
-            when `torch.is_grad_enabled()` is False).
+            when `torch.is_grad_enabled()` is False). Such a function cannot return
+            only Python booleans.
             Note: When using `torch.compile()` with a non-constant predicate, the outputs will always
             be new tensors that do not share object identity with the original inputs.
 

@@ -128,7 +128,10 @@ def switch(
           output structure (shape, dtype, etc.). Constant ``int`` and ``None`` leaves
           are also permitted in branch outputs and are merged across branches (an
           unbacked SymInt is introduced when ``int`` leaves differ between branches).
-        - Branches cannot have in-place mutations on inputs or global variables.
+        - Python bool outputs must agree across all branches. For a
+          branch-dependent flag, return a scalar bool tensor.
+        - Branches cannot mutate global variables. Input mutation is allowed only
+          with gradients disabled and cannot be combined with bool-only outputs.
     """
 
     # Flatten operands so the HOP only sees a flat list of tensors.

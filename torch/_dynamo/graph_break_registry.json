@@ -4744,6 +4744,28 @@
       ]
     }
   ],
+  "GB1111": [
+    {
+      "Gb_type": "HOP: mismatched bool branch outputs",
+      "Context": "output {leaf}: branch 0 returned {leaves[0][leaf]}, branch {i} returned {leaves[i][leaf]}",
+      "Explanation": "Python bool outputs must match in type and value across branches.",
+      "Hints": [
+        "Use the same Python bool in all branches or return a scalar bool tensor for a branch-dependent value.",
+        "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
+      ]
+    }
+  ],
+  "GB0882": [
+    {
+      "Gb_type": "HOP: mutating branches with only bool outputs",
+      "Context": "All {len(mask)} outputs are Python booleans.",
+      "Explanation": "A branch that mutates an input cannot return only Python booleans.",
+      "Hints": [
+        "Return the flag as a scalar bool tensor.",
+        "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
+      ]
+    }
+  ],
   "GB0811": [
     {
       "Gb_type": "missing tp_iter",
