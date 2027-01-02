@@ -15,7 +15,8 @@
 // we build.
 
 #ifdef _WIN32
-#if defined(C10_CUDA_BUILD_SHARED_LIBS)
+// No DLL linkage in the HIP device pass; see torch/headeronly/macros/Export.h.
+#if defined(C10_CUDA_BUILD_SHARED_LIBS) && !defined(__HIP_DEVICE_COMPILE__)
 #define C10_CUDA_EXPORT __declspec(dllexport)
 #define C10_CUDA_IMPORT __declspec(dllimport)
 #else
