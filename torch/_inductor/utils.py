@@ -816,6 +816,7 @@ def do_bench_using_profiling(
     # to torch._inductor.runtime.benchmarking and change all the call site.
     # But that's not trivial due to so many call sites in and out of pytorch.
 
+    from torch._dispatch.python import no_python_dispatcher
     from torch._inductor.runtime.benchmarking import (
         _triton_benchmarking_context,
         gpu_benchmark_lock,
@@ -823,7 +824,9 @@ def do_bench_using_profiling(
     )
 
     locked_bench = gpu_benchmark_lock(_do_bench_using_profiling)
-    with _triton_benchmarking_context()():
+    # As in the Benchmarker methods (see time_and_count), time outside the
+    # Python dispatcher.
+    with _triton_benchmarking_context()(), no_python_dispatcher():
         return may_distort_benchmarking_result(locked_bench)(
             fn, warmup, rep, is_vetted_benchmarking
         )
