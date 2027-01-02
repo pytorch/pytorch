@@ -7,14 +7,16 @@ from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     dtypes,
     dtypesIfMPS,
+    expectedFailureMPS,
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCUDA,
     onlyNativeDeviceTypes,
+    onlyOn,
+    onlyXPU,
     skipCUDAIfNotRocm,
     skipMeta,
     skipMPS,
-    skipXPUIf,
 )
 from torch.testing._internal.common_dtype import (
     all_mps_types_and,
@@ -67,6 +69,49 @@ class TestTorchDlPack(TestCase):
         x = make_tensor((5,), dtype=torch.float32, device="cpu")
         with self.assertRaisesRegex(AssertionError, r"stream should be None on cpu."):
             x.__dlpack__(stream=0)
+
+    @parametrize(
+        "dl_device_type",
+        [DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM, DLDeviceType.kDLOneAPI],
+        name_fn=lambda t: t.name,
+    )
+    def test_from_dlpack_raises_for_unavailable_device(self, dl_device_type):
+        if dl_device_type == DLDeviceType.kDLOneAPI:
+            acc = torch.accelerator.current_accelerator(True)
+            if acc is not None and acc.type == "xpu":
+                self.skipTest("OneAPI producers get the current XPU stream")
+        elif torch.cuda.is_available():
+            self.skipTest("CUDA and ROCm producers get the current CUDA stream")
+
+        class DLPackTensor:
+            def __dlpack_device__(self):
+                return (dl_device_type, 0)
+
+            def __dlpack__(self, **kwargs):
+                raise AssertionError("the producer must not be called")
+
+        with self.assertRaisesRegex(RuntimeError, "external device"):
+            from_dlpack(DLPackTensor())
+
+    def test_from_dlpack_no_stream_for_other_devices(self):
+        class DLPackTensor:
+            def __init__(self, tensor):
+                self.tensor = tensor
+                self.kwargs = None
+
+            def __dlpack_device__(self):
+                return (DLDeviceType.kDLExtDev, 0)
+
+            def __dlpack__(self, **kwargs):
+                self.kwargs = kwargs
+                return self.tensor.__dlpack__(
+                    **{k: v for k, v in kwargs.items() if k != "stream"}
+                )
+
+        x = torch.arange(5)
+        producer = DLPackTensor(x)
+        self.assertEqual(from_dlpack(producer), x)
+        self.assertNotIn("stream", producer.kwargs)
 
     # TODO: add interchange tests once NumPy 1.22 (dlpack support) is required
     def test_dlpack_export_requires_grad(self):
@@ -328,7 +373,6 @@ class TestTorchDlPackDevice(TestCase):
 
     @onlyAccelerator
     @skipMPS
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5641")
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16, torch.bool))
     def test_dlpack_conversion_with_diff_streams(self, device, dtype):
         stream_a = torch.Stream()
@@ -346,7 +390,6 @@ class TestTorchDlPackDevice(TestCase):
 
     @onlyAccelerator
     @skipMPS
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5641")
     @dtypes(
         torch.float8_e5m2,
         torch.float8_e5m2fnuz,
@@ -431,6 +474,74 @@ class TestTorchDlPackDevice(TestCase):
         self.assertFalse(torch.cuda.default_stream().query())
 
     @skipMeta
+    @onlyOn(["cuda", "xpu"])
+    def test_from_dlpack_passes_current_stream(self, device):
+        class DLPackTensor:
+            def __init__(self, tensor):
+                self.tensor = tensor
+                self.streams = []
+
+            def __dlpack_device__(self):
+                return self.tensor.__dlpack_device__()
+
+            def __dlpack__(self, **kwargs):
+                self.streams.append(kwargs.get("stream", "missing"))
+                return self.tensor.__dlpack__(**kwargs)
+
+        x = make_tensor((5,), dtype=torch.float32, device=device)
+        producer = DLPackTensor(x)
+        side_stream = torch.Stream(device)
+        with side_stream:
+            y = from_dlpack(producer)
+        self.assertEqual(producer.streams, [side_stream.native_handle])
+        self.assertEqual(y, x)
+
+    @skipMeta
+    @onlyOn(["cuda", "xpu"])
+    def test_from_dlpack_raises_on_rejected_stream(self, device):
+        class DLPackTensor:
+            def __init__(self, tensor):
+                self.tensor = tensor
+
+            def __dlpack_device__(self):
+                return self.tensor.__dlpack_device__()
+
+            def __dlpack__(self, **kwargs):
+                if kwargs.get("stream") is not None:
+                    raise TypeError("rejected stream")
+                return self.tensor.__dlpack__(**kwargs)
+
+        x = make_tensor((5,), dtype=torch.float32, device=device)
+        with self.assertRaisesRegex(TypeError, "rejected stream"):
+            from_dlpack(DLPackTensor(x))
+
+    # MPS does not support Stream.native_handle.
+    @onlyAccelerator
+    @expectedFailureMPS
+    @parametrize("copy", [None, True], name_fn=lambda c: "copy" if c else "no_copy")
+    def test_dlpack_stream_handshake(self, device, copy):
+        # 256 MiB, so the producer is still copying it when the streams are queried
+        x = torch.ones(2**26, device=device)
+        consumer, producer = torch.Stream(device), torch.Stream(device)
+        # A fresh XPU pool queue is slow on first use, which can outlast the copy.
+        consumer.wait_stream(producer)
+        torch.accelerator.synchronize()
+        with producer:
+            # With copy=True the producer starts idle, so only the export's own clone
+            # keeps it busy and a wait enqueued before that clone would not block.
+            y = x if copy else x.clone()
+            capsule = y.__dlpack__(stream=consumer.native_handle, copy=copy)
+            # Query the consumer first: if it waits on the producer, it cannot become
+            # idle before the producer does, so the second query cannot false-fail.
+            consumer_idle = consumer.query()
+            producer_busy = not producer.query()
+        torch.accelerator.synchronize()
+        self.assertEqual(torch.from_dlpack(capsule), x)
+        if not producer_busy:
+            self.skipTest("inconclusive: the producer finished before the queries")
+        self.assertFalse(consumer_idle)
+
+    @skipMeta
     @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
     def test_dlpack_tensor_invalid_stream(self, device, dtype):
@@ -486,6 +597,25 @@ class TestTorchDlPackDevice(TestCase):
                 AssertionError, r"unsupported stream on CUDA: \d"
             ):
                 x.__dlpack__(stream=0)
+
+    @onlyXPU
+    @parametrize("max_version", [None, (1, 0)])
+    def test_dlpack_xpu_streams(self, device, max_version):
+        x = make_tensor((5,), dtype=torch.float32, device=device)
+        current = torch.xpu.current_stream(device)
+        other = torch.xpu.Stream(device)
+        for stream, copy in (
+            (None, None),
+            (-1, None),
+            (current.sycl_queue, None),
+            (other.sycl_queue, None),
+            (other.sycl_queue, True),
+        ):
+            capsule = x.__dlpack__(stream=stream, max_version=max_version, copy=copy)
+            self.assertEqual(torch.from_dlpack(capsule), x)
+        for stream in (0, 1, 2, 3):
+            with self.assertRaisesRegex(BufferError, f"stream on XPU: {stream}"):
+                x.__dlpack__(stream=stream, max_version=max_version)
 
     @skipMeta
     @onlyCUDA
