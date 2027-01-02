@@ -209,7 +209,8 @@ def remove_dupe_metadata(
 # and compare it to this output for sanity.
 #
 # In addition to the updated metadata, also return the list of input indices
-# that will need to be updated in the synthetic base epilogue
+# that will need to be updated in the synthetic base epilogue, and the indices
+# of the bases that are passed as a leaf together with non-leaf views of it
 def create_synthetic_base_metadata(
     m: ViewAndMutationMeta,
     # Maps each outer argument idx to its inner idx (or, if this outer arg is generated from a
@@ -218,7 +219,7 @@ def create_synthetic_base_metadata(
     outer_args: list[Any],
     inner_args: list[Any],
     inner_args_desc: list[AOTInput],
-) -> tuple[ViewAndMutationMeta, list[int]]:
+) -> tuple[ViewAndMutationMeta, list[int], list[int]]:
     # maps inner arg indices to outer arg indices
     synthetic_base_to_indices: dict[int, list[int]] = {}
     for inner_idx in range(len(inner_args)):
@@ -237,15 +238,30 @@ def create_synthetic_base_metadata(
     # generate the requires_grad info on those same mutated inputs, but after constructing synthetic bases.
     # pyrefly: ignore [implicit-any]
     input_infos = []
-    for outer_indices in synthetic_base_to_indices.values():
-        # leaf-ness should be all-or-nothing for aliased tensor.
-        # (aka if "a" and "b" are views, then a.is_leaf == b.is_leaf)
+    leaf_and_view_bases: list[int] = []
+    for inner_idx, outer_indices in synthetic_base_to_indices.items():
         any_leaf = any(m.input_info[x].is_leaf for x in outer_indices)
         all_leaf = all(m.input_info[x].is_leaf for x in outer_indices)
         if any_leaf != all_leaf:
-            raise AssertionError(
-                f"any_leaf={any_leaf} != all_leaf={all_leaf} for outer_indices={outer_indices}"
-            )
+            # Replaying ordinary views of an input leaf preserves their gradient
+            # path. Replaying a leaf view created under no_grad would add one.
+            base = inner_args[inner_idx]
+            leaves = [i for i in outer_indices if m.input_info[i].is_leaf]
+            non_leaves = [i for i in outer_indices if not m.input_info[i].is_leaf]
+            views = [outer_args[i] for i in non_leaves]
+            get_meta = torch._C._autograd._get_creation_meta
+            ordinary = torch._C._autograd.CreationMeta.DEFAULT
+
+            leaves_ok = all(outer_args[i] is base for i in leaves)
+            views_ok = all(v._base is base and get_meta(v) == ordinary for v in views)
+            if not (base.requires_grad and leaves_ok and views_ok):
+                raise AssertionError(
+                    "aot_autograd() does not yet handle mutations on aliased inputs that mix leaf and non-leaf tensors, "
+                    "except for a leaf base that requires grad and views of it created with grad enabled by "
+                    "single-output view ops (so not split() or a custom autograd.Function), "
+                    f"got leaves={leaves}, non_leaves={non_leaves}"
+                )
+            leaf_and_view_bases.append(inner_idx)
 
         # Inputs mutated only in the backward are not mutated in the forward, so
         # a base made only of those must take the backward-mutation path.
@@ -450,6 +466,7 @@ def create_synthetic_base_metadata(
             subclass_tangent_meta=subclass_tangent_meta,
         ),
         outer_aliased_arg_idx_with_metadata_mutations,
+        leaf_and_view_bases,
     )
 
 

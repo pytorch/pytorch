@@ -26,6 +26,7 @@
 #include <torch/csrc/autograd/profiler.h>
 #include <torch/csrc/autograd/profiler_python.h>
 #include <torch/csrc/autograd/python_autograd.h>
+#include <torch/csrc/autograd/python_cpp_function.h>
 #include <torch/csrc/autograd/python_function.h>
 #include <torch/csrc/autograd/python_saved_variable_hooks.h>
 #include <torch/csrc/autograd/python_variable.h>
@@ -1128,6 +1129,25 @@ static PyObject* is_grad_enabled(PyObject* _unused, PyObject* arg) {
   END_HANDLE_TH_ERRORS
 }
 
+// Includes hooks on the tensor that the node produced. A hook that was
+// registered and then removed still counts.
+static PyObject* node_has_hooks(PyObject* _unused, PyObject* arg) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK_TYPE(
+      THPCppFunction_Check(arg),
+      "node must be a C++ autograd node (got ",
+      Py_TYPE(arg)->tp_name,
+      ")");
+  const c10::intrusive_ptr<Node>& node =
+      reinterpret_cast<THPCppFunction*>(arg)->cdata;
+  if (!node->tensor_pre_hooks().empty() || !node->pre_hooks().empty() ||
+      !node->post_hooks().empty() || !node->retains_grad_hooks().empty()) {
+    Py_RETURN_TRUE;
+  }
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+
 static PyObject* set_fwd_grad_enabled(PyObject* _unused, PyObject* arg) {
   HANDLE_TH_ERRORS
   TORCH_CHECK_TYPE(
@@ -1785,6 +1805,7 @@ static PyMethodDef methods[] = {
      METH_VARARGS | METH_KEYWORDS,
      nullptr},
     {"is_grad_enabled", is_grad_enabled, METH_NOARGS, nullptr},
+    {"_node_has_hooks", node_has_hooks, METH_O, nullptr},
     {"_set_fwd_grad_enabled", set_fwd_grad_enabled, METH_O, nullptr},
     {"_any_requires_grad",
      castPyCFunctionWithKeywords(any_requires_grad),

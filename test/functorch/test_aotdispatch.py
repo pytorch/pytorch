@@ -6777,6 +6777,156 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
         self.assertIsNone(input_view_ref())
         self.assertIsNone(non_leaf_base_ref())
 
+    def test_synthetic_base_leaf_and_view(self, device):
+        def f(x, v):
+            with torch.no_grad():
+                v.mul_(2)
+            return x + 3 * v
+
+        def make_inputs():
+            x = torch.ones(4, device=device, requires_grad=True)
+            return [x], [x, x.view(-1)]
+
+        self.verify_aot_autograd(f, make_inputs)
+
+    def test_synthetic_base_nonleaf_and_leaf_view(self, device):
+        def f(base, v):
+            y = v.clone()
+            base.mul_(2)
+            return y + base
+
+        def make_inputs():
+            x = torch.ones(4, device=device, requires_grad=True)
+            base = x * 3
+            with torch.no_grad():
+                v = base.view(-1)
+            return [x], [base, v]
+
+        msg = r"mix leaf and non-leaf tensors.*got leaves=\[[01]\], non_leaves=\[[01]\]"
+        with self.assertRaisesRegex(AssertionError, msg):
+            self.verify_aot_autograd(f, make_inputs)
+
+    @parametrize(
+        "kind",
+        [
+            "detached_base",
+            "detached_view",
+            "custom_function",
+            "custom_function_split",
+            "no_grad",
+            "hook",
+            "retain_grad",
+            "grad_fn_post_hook",
+            "grad_fn_pre_hook",
+            "intermediate_hook",
+            "intermediate_retain_grad",
+        ],
+    )
+    def test_synthetic_base_leaf_and_view_with_other_gradient(self, device, kind):
+        class ScaledView(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.view(-1)
+
+            @staticmethod
+            def backward(ctx, g):
+                return g * 7
+
+        def f(x, v):
+            y = v * 3
+            with torch.no_grad():
+                v.mul_(2)
+            return y + x
+
+        def make_inputs(kind):
+            x = torch.ones(4, device=device, requires_grad=True)
+            if kind == "detached_base":
+                x = x.neg()
+            with torch.set_grad_enabled(kind != "no_grad"):
+                v = x.detach().view(-1) if kind == "detached_view" else x.view(-1)
+            if kind == "detached_base":
+                x.detach_().requires_grad_()
+            elif kind == "custom_function":
+                v = ScaledView.apply(x)
+            elif kind == "custom_function_split":
+                v = ScaledView.apply(x).split(4)[0]
+            elif kind in ("no_grad", "detached_view"):
+                # For detached_view, the base is the detached copy, so x is the
+                # input whose gradient doesn't flow to it.
+                v.requires_grad_()
+            elif kind == "hook":
+                v.register_hook(lambda g: g * 7)
+            elif kind == "retain_grad":
+                v.retain_grad()
+            elif kind == "grad_fn_post_hook":
+                v.grad_fn.register_hook(lambda grad_in, _: (grad_in[0] * 7,))
+            elif kind == "grad_fn_pre_hook":
+                v.grad_fn.register_prehook(lambda grad_out: (grad_out[0] * 7,))
+            elif kind.startswith("intermediate"):
+                intermediate = x.view(2, 2)
+                if kind == "intermediate_hook":
+                    intermediate.register_hook(lambda g: g * 7)
+                else:
+                    intermediate.retain_grad()
+                v = intermediate.view(-1)
+            return x, v
+
+        # The graph is compiled for an ordinary view, then reused.
+        f_compiled = aot_function(f, nop)
+        x, v = make_inputs("ordinary")
+        f_compiled(x, v).sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 4))
+
+        msg = "gradient does not flow straight to their base"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            f_compiled(*make_inputs(kind))
+
+    def test_synthetic_base_leaf_and_view_reused(self, device):
+        def f(x, v):
+            y = v * 3
+            with torch.no_grad():
+                v.mul_(2)
+            return y + x
+
+        def chained_view(leaf):
+            return leaf, leaf.view(2, 2).view(-1)
+
+        def nonleaf_base(leaf):
+            base = leaf * 5
+            return base, base.view(2, 2).view(-1)
+
+        def split_view(leaf):
+            return leaf, leaf.split(4)[0]
+
+        def hooked_leaf(leaf):
+            leaf.register_hook(lambda g: g * 7)
+            return leaf, leaf.view(-1)
+
+        def no_grad_inputs(leaf):
+            x = leaf.detach().clone()
+            return x, x.view(-1)
+
+        # The first case compiles the graph, and the others reuse it.
+        f_compiled = aot_function(f, nop)
+        cases = (chained_view, nonleaf_base, split_view, hooked_leaf, no_grad_inputs)
+        for make_inputs in cases:
+            results = []
+            for fn in (f, f_compiled):
+                leaf = torch.arange(4.0, device=device, requires_grad=True)
+                x, v = make_inputs(leaf)
+                out = fn(x, v)
+                if out.requires_grad:
+                    out.sum().backward()
+                results.append((out, x, leaf.grad))
+            self.assertEqual(results[0], results[1])
+
+        # Hooks and retain_grad() don't matter when no gradient is needed.
+        x = torch.ones(4, device=device, requires_grad=True)
+        v = x.view(-1)
+        v.retain_grad()
+        with torch.no_grad():
+            self.assertEqual(f_compiled(x, v), torch.full_like(x, 5))
+
     @onlyAccelerator
     def test_synthetic_base_base_attribute_is_none(self, device):
         def f(a, b):
