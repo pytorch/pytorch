@@ -772,6 +772,112 @@ class TestRegisterMetaHeaders(unittest.TestCase):
         self.assertEqual(decls["foo"], [foo_decl])
 
 
+class TestStructuredSetOutputStrides(unittest.TestCase):
+    @staticmethod
+    def _gen_structured_anonymous_defs(yaml_text: str) -> str:
+        parsed = parse_native_yaml_struct(
+            yaml.load(yaml_text, Loader=LineLoader),
+            set(),
+            path="test",
+            skip_native_fns_gen=True,
+        )
+        gen = dest.RegisterDispatchKey(
+            backend_index=parsed.backend_indices[DispatchKey.CPU],
+            target=Target.ANONYMOUS_DEFINITION,
+            selector=SelectiveBuilder.get_nop_selector(),
+            rocm=False,
+            symint=True,
+            class_method_name=None,
+            skip_dispatcher_op_registration=False,
+        )
+        return "\n".join(
+            line
+            for g in get_grouped_native_functions(parsed.native_functions)
+            for line in gen(g)
+        )
+
+    def _extract_set_output_method(
+        self, generated: str, struct_name: str, method_name: str
+    ) -> tuple[str, str]:
+        struct_match = re.search(
+            rf"struct {re.escape(struct_name)} final\b.*?\n\}};",
+            generated,
+            re.DOTALL,
+        )
+        if struct_match is None:
+            self.fail(f"missing struct {struct_name}")
+        method_match = re.search(
+            rf"void {re.escape(method_name)}\(([^)]*)\)\s*override\s*\{{(.*?)\n    \}}",
+            struct_match.group(0),
+            re.DOTALL,
+        )
+        if method_match is None:
+            self.fail(f"missing {method_name} in {struct_name}")
+        return method_match.group(1), method_match.group(2)
+
+    def test_inplace_raw_strided_marks_unused_strides(self) -> None:
+        generated = self._gen_structured_anonymous_defs(
+            """
+- func: no_inherit(Tensor self) -> Tensor
+  structured_delegate: no_inherit.out
+- func: no_inherit_(Tensor(a!) self) -> Tensor(a!)
+  structured_delegate: no_inherit.out
+- func: no_inherit.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)
+  structured: True
+  dispatch:
+    CPU: no_inherit_out_cpu
+- func: with_inherit(Tensor self) -> Tensor
+  structured_delegate: with_inherit.out
+- func: with_inherit_(Tensor(a!) self) -> Tensor(a!)
+  structured_delegate: with_inherit.out
+- func: with_inherit.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)
+  structured: True
+  structured_inherits: TensorIteratorBase
+  dispatch:
+    CPU: with_inherit_out_cpu
+"""
+        )
+
+        # Inplace without structured_inherits: only raw_strided leaves strides unused.
+        inplace_no_inherit = "structured_no_inherit_out_cpu_inplace"
+        raw_sig, raw_body = self._extract_set_output_method(
+            generated, inplace_no_inherit, "set_output_raw_strided"
+        )
+        strided_sig, _ = self._extract_set_output_method(
+            generated, inplace_no_inherit, "set_output_strided"
+        )
+        self.assertNotIn("::set_output_raw_strided(", raw_body)
+        self.assertIn("IntArrayRef strides [[maybe_unused]],", raw_sig)
+        self.assertIn("IntArrayRef strides,", strided_sig)
+        self.assertNotIn("[[maybe_unused]]", strided_sig)
+
+        # Inplace with structured_inherits: super call uses strides in both.
+        inplace_with_inherit = "structured_with_inherit_out_cpu_inplace"
+        parent = "at::native::structured_with_inherit_out_cpu"
+        super_call = f"{parent}::set_output_raw_strided("
+        for method in ("set_output_raw_strided", "set_output_strided"):
+            with self.subTest(struct=inplace_with_inherit, method=method):
+                sig, body = self._extract_set_output_method(
+                    generated, inplace_with_inherit, method
+                )
+                self.assertIn(super_call, body)
+                self.assertIn("IntArrayRef strides,", sig)
+                self.assertNotIn("[[maybe_unused]]", sig)
+
+        # Functional and out without structured_inherits use strides in both.
+        for struct_name in (
+            "structured_no_inherit_out_cpu_functional",
+            "structured_no_inherit_out_cpu_out",
+        ):
+            for method in ("set_output_raw_strided", "set_output_strided"):
+                with self.subTest(struct=struct_name, method=method):
+                    sig, _ = self._extract_set_output_method(
+                        generated, struct_name, method
+                    )
+                    self.assertIn("IntArrayRef strides,", sig)
+                    self.assertNotIn("[[maybe_unused]]", sig)
+
+
 class TestGenNativeFunctionDeclaration(unittest.TestCase):
     def setUp(self) -> None:
         self.op_1_native_function, op_1_backend_index = NativeFunction.from_yaml(
