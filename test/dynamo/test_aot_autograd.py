@@ -14,7 +14,7 @@ import torch._inductor.test_case
 import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C._dynamo.guards import compute_overlapping_tensors
-from torch._dynamo.exc import Unsupported
+from torch._dynamo.exc import BackendCompilerFailed, Unsupported
 from torch._dynamo.source import ConstantSource
 from torch._dynamo.testing import (
     CompileCounter,
@@ -2364,6 +2364,80 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             )
             self.assertEqual(b2_after_hit, b2_after_hit_ref)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+
+    @expectedFailureDynamic
+    def test_synthetic_base_size_guard(self):
+        def f(a, b):
+            a.add_(1)
+            return a[-1], b * 2
+
+        for backend in ("aot_eager", "inductor"):
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend=backend, fullgraph=True)
+            x = torch.arange(4.0)
+            x_ref = x.clone()
+            self.assertEqual(opt_f(x, x[1:]), f(x_ref, x_ref[1:]))
+
+            buf = torch.arange(8.0)
+            buf_ref = buf.clone()
+            self.assertEqual(opt_f(buf[:4], buf[1:4]), f(buf_ref[:4], buf_ref[1:4]))
+            self.assertEqual(buf, buf_ref)
+
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend=backend, fullgraph=True)
+            x = torch.arange(4.0)
+            x_ref = x.clone()
+            self.assertEqual(opt_f(x, x[1:]), f(x_ref, x_ref[1:]))
+            buf = torch.arange(8.0)
+            buf_ref = buf.clone()
+            self.assertEqual(
+                opt_f(buf[:4].detach(), buf[1:4].detach()),
+                f(buf_ref[:4].detach(), buf_ref[1:4].detach()),
+            )
+            self.assertEqual(buf, buf_ref)
+
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend=backend, fullgraph=True)
+
+            def shared(n):
+                storage = torch.arange(float(n))
+                a = torch.empty(0).set_(storage.untyped_storage(), 0, (4,), (1,))
+                b = torch.empty(0).set_(storage.untyped_storage(), 1, (3,), (1,))
+                return storage, a, b
+
+            storage, a, b = shared(4)
+            storage_ref, a_ref, b_ref = shared(4)
+            self.assertEqual(opt_f(a, b), f(a_ref, b_ref))
+            storage, a, b = shared(8)
+            storage_ref, a_ref, b_ref = shared(8)
+            self.assertEqual(opt_f(a, b), f(a_ref, b_ref))
+            self.assertEqual(storage, storage_ref)
+
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend=backend, fullgraph=True)
+            x = torch.arange(4.0)
+            x_ref = x.clone()
+            self.assertEqual(opt_f(x, x[1:]), f(x_ref, x_ref[1:]))
+            buf = torch.arange(8.0)
+            buf_ref = buf.clone()
+            try:
+                got = opt_f(buf[:4], buf[:4].detach()[1:])
+            except BackendCompilerFailed:
+                self.assertEqual(buf, torch.arange(8.0))
+            else:
+                ref = f(buf_ref[:4], buf_ref[:4].detach()[1:])
+                self.assertEqual(got, ref)
+                self.assertEqual(buf, buf_ref)
+
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend=backend, fullgraph=True)
+            x = torch.arange(5.0)
+            x_ref = x.clone()
+            self.assertEqual(opt_f(x[1:3], x[2:4]), f(x_ref[1:3], x_ref[2:4]))
+            r = torch.arange(6.0)[1:].detach()
+            r_ref = r.clone()
+            self.assertEqual(opt_f(r[0:2], r[1:3]), f(r_ref[0:2], r_ref[1:3]))
+            self.assertEqual(r, r_ref)
 
     def test_inputs_overlapping_with_mutation_stress(self):
         # Stress test for the StorageOverlapPartition guard.
