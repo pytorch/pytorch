@@ -325,7 +325,7 @@ void kaiser_window_kernel_cuda(TensorIteratorBase& iter, int64_t window_length, 
         using opmath_t = at::opmath_type<scalar_t>;
         const opmath_t inv_alpha = static_cast<opmath_t>(2.0 / (window_length - 1));
         const opmath_t beta = static_cast<opmath_t>(beta_);
-        const opmath_t inv_i0_beta = 1.0 / calc_i0(beta);
+        const opmath_t inv_i0e_beta = 1.0 / calc_i0e(beta);
         jitted_gpu_kernel<
             /*name=*/kaiser_window_name,
             /*return_dtype=*/scalar_t,
@@ -335,18 +335,20 @@ void kaiser_window_kernel_cuda(TensorIteratorBase& iter, int64_t window_length, 
             kaiser_window_string,
             /*scalar_pos=*/at::cuda::jit::BinaryFuncVariant::NoScalar,
             /*scalar_val=*/0,
-            /*extra_args=*/std::make_tuple(inv_alpha, beta, inv_i0_beta));
+            /*extra_args=*/std::make_tuple(inv_alpha, beta, inv_i0e_beta));
     });
   #else
     AT_DISPATCH_FLOATING_TYPES_AND2(ScalarType::Half, ScalarType::BFloat16, iter.dtype(), "kaiser_window_cuda", [&](){
       using opmath_t = at::opmath_type<scalar_t>;
       const opmath_t inv_alpha = static_cast<opmath_t>(2.0 / (window_length - 1));
       const opmath_t beta = static_cast<opmath_t>(beta_);
-      const opmath_t inv_i0_beta = 1.0 / calc_i0(beta);
+      const opmath_t inv_i0e_beta = 1.0 / calc_i0e(beta);
       gpu_kernel(iter, [=]GPU_LAMBDA(scalar_t a) -> scalar_t {
         opmath_t x = static_cast<opmath_t>(a) * inv_alpha - 1;
         opmath_t y = std::max<opmath_t>(0, 1 - x * x);
-        return calc_i0(beta * ::sqrt(y)) * inv_i0_beta;
+        // I0(z) / I0(beta) == exp(z - beta) * i0e(z) / i0e(beta), which stays finite for large beta.
+        opmath_t z = beta * ::sqrt(y);
+        return ::exp(z - beta) * calc_i0e(z) * inv_i0e_beta;
       });
     });
   #endif
