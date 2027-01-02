@@ -408,7 +408,6 @@ endif()
 
 # MSLK
 IF(USE_MSLK)
-  set(MSLK_THIRD_PARTY ${PROJECT_SOURCE_DIR}/third_party/mslk/external/)
   set(MSLK_SRCS ${PROJECT_SOURCE_DIR}/third_party/mslk/csrc/gemm/)
   set(MSLK_INCLUDE ${PROJECT_SOURCE_DIR}/third_party/mslk/include/)
 
@@ -475,11 +474,6 @@ IF(USE_MSLK)
   endif()
   if(USE_MSLK AND USE_ROCM)
     # Path to vendored CK
-    set(MSLK_CK_DIR "${MSLK_THIRD_PARTY}/composable_kernel")
-    rocm_generate_ck_conf(
-      "${MSLK_CK_DIR}/include/ck/config.h.in"
-      "${MSLK_CK_DIR}/include/ck/config.h"
-    )
     # Only include the kernels we want to build to avoid increasing binary size.
     file(GLOB_RECURSE mslk_native_rocm_hip CONFIGURE_DEPENDS
       "${MSLK_SRCS}/ck/fp8_rowwise_grouped/kernels/fp8_rowwise_grouped*.hip"
@@ -503,11 +497,11 @@ IF(USE_MSLK)
     target_compile_definitions(mslk PRIVATE MSLK_NO_EXTENDED_SHAPES)
 
     target_include_directories(mslk PRIVATE
-      # MSLK version of Composable Kernel is used due to some customizations
-      ${MSLK_THIRD_PARTY}/composable_kernel/include
-      ${MSLK_THIRD_PARTY}/composable_kernel/library/include
-      ${MSLK_THIRD_PARTY}/cutlass/include
-      ${MSLK_THIRD_PARTY}/cutlass/tools/util/include
+      ${CMAKE_CURRENT_BINARY_DIR}/composable_kernel
+      ${PROJECT_SOURCE_DIR}/third_party/composable_kernel/include
+      ${PROJECT_SOURCE_DIR}/third_party/composable_kernel/library/include
+      ${PROJECT_SOURCE_DIR}/third_party/cutlass/include
+      ${PROJECT_SOURCE_DIR}/third_party/cutlass/tools/util/include
       ${MSLK_INCLUDE} # includes mslk/gemm/gemm_torch.h, mslk/utils/utils.h, mslk/utils/tuning_cache.hpp
     )
 
@@ -629,6 +623,9 @@ if(USE_ROCM)
     list(APPEND ATen_HIP_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/composable_kernel/example/ck_tile/01_fmha)
     list(APPEND ATen_HIP_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/composable_kernel)
     list(APPEND ATen_HIP_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/aiter/csrc/include)
+  endif()
+
+  if(USE_MSLK OR (USE_FLASH_ATTENTION AND USE_ROCM_CK_SDPA) OR USE_ROCM_CK_GEMM)
     # NOTE: The PyTorch build does not actually add_subdirectory
     # third_party/composable_kernel or use it as a CMake library. What is used
     # is header only, so this should be ok, except that the CMake build generates
