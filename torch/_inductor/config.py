@@ -359,6 +359,10 @@ strided_mm_to_bmm = True
 # opt-in until scheduler-level dedup is implemented.
 var_std_reduction_dedup = False
 
+# rewrite cat over k contiguous equal-width slices of one tensor as a single
+# reshape + permute copy in post_grad (simplify_uniform_split_cat_pass)
+simplify_uniform_split_cat = True
+
 # register custom graph optimization pass hook. so far, pre/post passes are
 # only applied before/after pattern_matcher in post_grad_passes.
 #
