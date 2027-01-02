@@ -177,6 +177,8 @@ TEST_F(XpuptiActivityHandlersTest, CommunicationActivityFields) {
   comms_record._process_id = 10;
   comms_record._thread_id = 77;
   comms_record._communicator_id = 99;
+  comms_record._send_size = 4096;
+  comms_record._recv_size = 2048;
 
   mockApi_.records.push_back(
       reinterpret_cast<const pti_view_record_base*>(&comms_record));
@@ -194,6 +196,14 @@ TEST_F(XpuptiActivityHandlersTest, CommunicationActivityFields) {
   EXPECT_EQ(
       activity.getMetadataValue(XpuMetadataFields::kCommunicatorId),
       std::optional<uint64_t>{99});
+  EXPECT_EQ(activity.getMetadataValue("Send bytes"), "4096");
+  EXPECT_EQ(
+      activity.getMetadataValue(XpuMetadataFields::kSendBytes),
+      std::optional<uint64_t>{4096});
+  EXPECT_EQ(activity.getMetadataValue("Recv bytes"), "2048");
+  EXPECT_EQ(
+      activity.getMetadataValue(XpuMetadataFields::kRecvBytes),
+      std::optional<uint64_t>{2048});
 }
 
 TEST_F(XpuptiActivityHandlersTest, CommunicationActivityOutOfRange) {
