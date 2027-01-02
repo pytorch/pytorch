@@ -250,6 +250,45 @@ def _max_autotune_reduction_enabled(inductor_meta: dict[str, Any]) -> bool:
     )
 
 
+def _collapse_grid_only_size_hints(
+    size_hints: dict[str, int],
+    inductor_meta: dict[str, Any],
+) -> tuple[dict[str, int], int | None]:
+    """Fold block-uniform grid-only pointwise dims (y/z0_) into x so reduction
+    config selection picks the exact same (XBLOCK, R0_BLOCK, num_warps) as 1D.
+    Returns (collapsed_size_hints, max_xblock_cap_or_None)."""
+    grid_only_dims = OrderedSet(inductor_meta.get("grid_only_dims", ()))
+    if not grid_only_dims or "y" not in size_hints:
+        return size_hints, None
+    pw_prefixes = get_pointwise_prefixes(size_hints)
+    if any(p != "x" and p not in grid_only_dims for p in pw_prefixes):
+        return size_hints, None
+    effective_x = inductor_meta.get("grid_only_total_x_hint")
+    if effective_x is None:
+        effective_x = math.prod(size_hints[p] for p in pw_prefixes)
+    max_xblock = min(256, next_power_of_2(size_hints["x"]))
+    return (
+        {
+            "x": effective_x,
+            **{k: v for k, v in size_hints.items() if prefix_is_reduction(k)},
+        },
+        max_xblock,
+    )
+
+
+def _cap_grid_only_xblock(
+    configs: list[Config], max_xblock: int | None
+) -> list[Config]:
+    if max_xblock is None:
+        return configs
+    from torch._inductor.runtime.triton_heuristics import unique_configs
+
+    for cfg in configs:
+        if hasattr(cfg, "kwargs") and cfg.kwargs.get("XBLOCK", 1) > max_xblock:
+            cfg.kwargs["XBLOCK"] = max_xblock
+    return unique_configs(configs)
+
+
 @register_codegen_heuristic("reduction")
 class ReductionHeuristic(CodegenConfigHeuristics):
     """Default reduction autotuning configs (CUDA non-ROCm)."""
@@ -273,6 +312,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             triton_native_mm_configs,
         )
 
+        size_hints, max_grid_only_xblock = _collapse_grid_only_size_hints(
+            size_hints, inductor_meta
+        )
         reduction_hint = inductor_meta.get("reduction_hint")
         rnumel = get_total_reduction_numel(size_hints)
 
@@ -495,11 +537,17 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             if sm103_config is not None:
                 # Adding B300/GB300 config as autotuning option
                 inner_configs.append(sm103_config)
-            return configs + inner_configs + extra_configs
+            return _cap_grid_only_xblock(
+                configs + inner_configs + extra_configs, max_grid_only_xblock
+            )
         elif reduction_hint == ReductionHint.OUTER:
-            return configs + [outer_config] + extra_configs
+            return _cap_grid_only_xblock(
+                configs + [outer_config] + extra_configs, max_grid_only_xblock
+            )
         elif reduction_hint == ReductionHint.OUTER_TINY:
-            return configs + [tiny_config] + extra_configs
+            return _cap_grid_only_xblock(
+                configs + [tiny_config] + extra_configs, max_grid_only_xblock
+            )
 
         result_configs = (
             configs
@@ -515,8 +563,11 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             + extra_configs
         )
 
-        return self._finalize_configs(
-            result_configs, make_config, size_hints, inductor_meta
+        return _cap_grid_only_xblock(
+            self._finalize_configs(
+                result_configs, make_config, size_hints, inductor_meta
+            ),
+            max_grid_only_xblock,
         )
 
     def get_persistent_configs(
@@ -540,6 +591,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         )
 
         inductor_meta = {} if inductor_meta is None else inductor_meta
+        size_hints, max_grid_only_xblock = _collapse_grid_only_size_hints(
+            size_hints, inductor_meta
+        )
         # Under deterministic mode, canonicalize the batch-dim hint so the
         # candidate-config branching below (e.g. xnumel // 8 < 128) doesn't pick
         # a different (XBLOCK, num_warps) for bs=N vs bs=N/2. Different picks
@@ -769,7 +823,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 if prefix_is_reduction(p):
                     c.kwargs.pop(f"{p.upper()}BLOCK")  # type: ignore[union-attr]
 
-        return configs
+        return _cap_grid_only_xblock(configs, max_grid_only_xblock)
 
     # ------------------------------------------------------------------
     # Hook methods for device-specific overrides
