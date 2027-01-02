@@ -729,11 +729,18 @@ Tensor pow_backward_self(
     const Tensor& grad,
     const Tensor& self,
     const Tensor& exponent) {
+  auto promoted_dtype = at::result_type(self, exponent);
+  auto opmath_dtype = at::toOpMathType(promoted_dtype);
+  auto exponent_dtype =
+      exponent.is_complex() ? opmath_dtype : c10::toRealValueType(opmath_dtype);
+  auto exponent_ = exponent.to(exponent_dtype);
+  // A 0-dim exponent does not promote the base, so upcast it explicitly.
+  auto self_ = self.to(at::toOpMathType(self.scalar_type()));
   auto out = at::where(
-      exponent == 0.0,
-      at::scalar_tensor(0.0, grad.options()),
-      grad * (exponent * self.pow(exponent - 1)).conj());
-  return handle_r_to_c(self, std::move(out));
+      exponent_ == 0.0,
+      at::scalar_tensor(0.0, grad.options().dtype(opmath_dtype)),
+      grad * (exponent_ * self_.pow(exponent_ - 1)).conj());
+  return handle_r_to_c(self, out.to(promoted_dtype));
 }
 
 // Caveats:
