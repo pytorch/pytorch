@@ -1146,8 +1146,7 @@ class TensorVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: "dict[str, VariableTracker]",
     ) -> VariableTracker:
-        from .builder import SourcelessBuilder, VariableBuilder
-        from .torch_function import can_dispatch_torch_function, dispatch_torch_function
+        from .torch_function import can_dispatch_torch_function
 
         if self.is_strict_mode(tx) and name in self._strict_mode_banned_ops():
             unimplemented(
@@ -1178,15 +1177,8 @@ class TensorVariable(VariableTracker):
             can_dispatch_torch_function(tx, tuple([self] + list(args)), kwargs)
             and is_base_tensor_method
         ):
-            if self.source and self.source.subguards_allowed():
-                func_var = VariableBuilder(
-                    tx, AttrSource(AttrSource(self.source, "__class__"), name)
-                )(static_attr)
-            else:
-                func_var = SourcelessBuilder.create(tx, getattr(torch.Tensor, name))
-
-            return dispatch_torch_function(
-                tx, func_var, tuple([self] + list(args)), kwargs
+            return self._dispatch_method_torch_function(
+                tx, name, static_attr, args, kwargs
             )
 
         if (
@@ -1199,8 +1191,8 @@ class TensorVariable(VariableTracker):
         # tp_methods table: arity (derived from CPython's ml_flags) is checked
         # centrally via _check_method_arity, then the handler runs with its
         # native Python signature. A handler returning None declines and falls
-        # through to the generic proxy path below, matching the old per-handler
-        # fall-through.
+        # through to the generic proxy path in _call_method_in_graph, matching
+        # the old per-handler fall-through.
         method = self.tp_methods.get(name)
         if method is not None:
             flags = _derive_method_flags(self, name)
@@ -1221,6 +1213,38 @@ class TensorVariable(VariableTracker):
             if result is not None:
                 return result
 
+        return self._call_method_in_graph(tx, name, args, kwargs)
+
+    def _dispatch_method_torch_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        static_attr: Any,
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+    ) -> VariableTracker:
+        """Call the Tensor method `name` through __torch_function__."""
+        from .builder import SourcelessBuilder, VariableBuilder
+        from .torch_function import dispatch_torch_function
+
+        if self.source and self.source.subguards_allowed():
+            func_var = VariableBuilder(
+                tx, AttrSource(AttrSource(self.source, "__class__"), name)
+            )(static_attr)
+        else:
+            func_var = SourcelessBuilder.create(tx, getattr(torch.Tensor, name))
+
+        return dispatch_torch_function(tx, func_var, tuple([self] + list(args)), kwargs)
+
+    def _call_method_in_graph(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        args: list[VariableTracker],
+        kwargs: "dict[str, VariableTracker]",
+    ) -> VariableTracker:
+        """Put the call of a Tensor method that has no tp_methods handler, or
+        whose handler declined, into the graph as a call_method node."""
         # Guard against unknown methods reaching the generic proxy path.
         # For traceable wrapper subclasses (DTensor, NestedTensor), class_type
         # is torch.Tensor, so check the example_value's actual type instead.
