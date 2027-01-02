@@ -12228,6 +12228,20 @@ class Subgraph(IRNode):
     graph: GraphLowering | None = None
 
 
+def _require_exact_strides_for_subgraph_output(
+    output: IRNode, strides: Sequence[_IntLike]
+) -> IRNode:
+    # See Note [CUDA MemPool inheritance in subgraphs].
+    # After lowering the subgraph, the caller's pool is current again. A
+    # stride-fixup copy belongs to the output producer, even through a view.
+    buffer = output
+    while isinstance(buffer, (MutableBox, BaseView)):
+        buffer = buffer.data
+    op = buffer.get_defining_op()
+    with IRNode.current_mempool(op.get_mempool() if op is not None else None):
+        return ExternKernel.require_exact_strides(output, strides)
+
+
 def _has_aliased_buffers(buffers: Sequence[IRNode]) -> bool:
     buffers = [
         buffer.unwrap_view() if isinstance(buffer, ReinterpretView) else buffer
@@ -12494,7 +12508,7 @@ class Switch(ExternKernel):
             fake_tensors: Sequence[torch.Tensor],
             branch_fakes: Sequence[torch.Tensor | int | None],
         ) -> list[IRNode]:
-            ret = []
+            ret: list[IRNode] = []
             for output, fake, branch_fake in zip(
                 graph_outputs, fake_tensors, branch_fakes
             ):
@@ -12508,12 +12522,10 @@ class Switch(ExternKernel):
                         # pyrefly: ignore [missing-attribute]
                         strides = branch_fake.stride()
                     ret.append(
-                        # pyrefly: ignore [bad-argument-type]
-                        ExternKernel.require_exact_strides(
-                            TensorBox(output), strides, allow_padding=False
+                        _require_exact_strides_for_subgraph_output(
+                            TensorBox(output), strides
                         )
                     )
-            # pyrefly: ignore [bad-return]
             return ret
 
         for subgraph in branches:
@@ -12773,6 +12785,9 @@ class WhileLoop(ExternKernel):
         def _require_exact_strides(
             tensor_boxes: Sequence[IRNode],
             fake_tensors: list[int | torch.SymInt | torch.Tensor],
+            require_strides: Callable[
+                [IRNode, Sequence[_IntLike]], IRNode
+            ] = ExternKernel.require_exact_strides,
         ) -> list[IRNode]:
             if len(tensor_boxes) != len(fake_tensors):
                 raise AssertionError("Expected len(tensor_boxes) == len(fake_tensors)")
@@ -12791,11 +12806,7 @@ class WhileLoop(ExternKernel):
                     #
                     # So we wrap the inputs as tensor boxes if they're not yet.
                     new_tb = WhileLoop._maybe_wrap_as_tensor_box(tb)
-                    ret.append(
-                        ExternKernel.require_exact_strides(
-                            new_tb, fk.stride(), allow_padding=False
-                        )
-                    )
+                    ret.append(require_strides(new_tb, fk.stride()))
                 else:
                     ret.append(tb)
             return ret
@@ -12844,6 +12855,7 @@ class WhileLoop(ExternKernel):
                         subgraph.graph.graph_outputs = _require_exact_strides(  # type: ignore[assignment]
                             subgraph.graph.graph_outputs,
                             fake_carried_inputs,
+                            _require_exact_strides_for_subgraph_output,
                         )
 
         if not (cond_fn.graph and body_fn.graph):

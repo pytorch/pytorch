@@ -105,11 +105,23 @@ def inline_invoke_subgraph_nodes(gm: GraphModule, invoke_nodes: list["Node"]) ->
             zip(subgraph.graph.find_nodes(op="placeholder"), operands)
         )
 
+        caller_pool = torch.fx.traceback._get_mempool_annotation(node.meta)
         with gm.graph.inserting_before(node):
             for sub_node in subgraph.graph.nodes:
                 if sub_node.op in ("placeholder", "output"):
                     continue
                 new_node = gm.graph.node_copy(sub_node, lambda n: env[n])
+                # See Note [CUDA MemPool inheritance in subgraphs].
+                # Inlining removes the call that would have entered the pool.
+                # Restore it on inherited nodes only, leaving explicit scopes intact.
+                if caller_pool is not None:
+                    custom = new_node.meta.get("custom", {})
+                    if "mempool" not in custom:
+                        new_node.meta["custom"] = {
+                            **custom,
+                            "mempool": caller_pool[0],
+                            "mempool_device": caller_pool[1],
+                        }
                 if sub_node.op == "get_attr" and sub_node.target in name_map:
                     new_node.target = name_map[sub_node.target]
                 env[sub_node] = new_node

@@ -12,6 +12,7 @@ from torch import Tensor
 from torch._C import DispatchKey
 from torch._higher_order_ops.utils import (
     _has_gen_schema,
+    _maybe_run_with_interpreter,
     call_op,
     HopInstance,
     HopSchema,
@@ -628,8 +629,9 @@ class FunctionalCallableWithEpilogue:
             FunctionalTensorMode,
         )
 
+        body = _maybe_run_with_interpreter(self.orig_callable)
         functionalized = dispatch_functionalize(
-            self.orig_callable,
+            body,
             FunctionalTensorMode(),
             propagate_input_mutations=True,
         )

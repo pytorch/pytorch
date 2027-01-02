@@ -17,6 +17,7 @@ from torch._dispatch.python import suspend_functionalization
 from torch._higher_order_ops.utils import (
     _from_fun,
     _maybe_reenter_make_fx,
+    _maybe_run_with_interpreter,
     clone_outputs_aliasing_inputs,
     FunctionalizeCtxWrapper,
     get_dummy_aot_autograd_config,
@@ -27,6 +28,7 @@ from torch._higher_order_ops.utils import (
     register_fake,
     save_values_for_backward,
     saved_values,
+    SubgraphCallableWrapper,
     validate_subgraph_args_types,
 )
 from torch._library.fake_class_registry import FakeScriptObject
@@ -189,6 +191,33 @@ class NestedCompileRegionOptions:
         _validate_nested_region_inductor_config_patches(
             self.bw_inductor_config_patches, "backward"
         )
+
+
+def _subgraph_meta(subgraph):
+    from torch._higher_order_ops.auto_functionalize import (
+        FunctionalCallableWithEpilogue,
+    )
+
+    while isinstance(
+        subgraph, (SubgraphCallableWrapper, FunctionalCallableWithEpilogue)
+    ):
+        if isinstance(subgraph, SubgraphCallableWrapper):
+            subgraph = subgraph.subgraph
+        else:
+            subgraph = subgraph.orig_callable
+    return getattr(subgraph, "meta", {})
+
+
+def _mempool_retrace_context(subgraph):
+    # See Note [CUDA MemPool inheritance in subgraphs]. Keep the caller's pool
+    # off nodes created during retracing, such as gradient clones.
+    current_meta = torch.fx.traceback.get_current_meta()
+    if (
+        _subgraph_meta(subgraph).get(torch.fx.traceback.MEMPOOL_TRACE_FLAG)
+        and torch.fx.traceback._get_mempool_annotation(current_meta) is not None
+    ):
+        return torch.fx.traceback._annotate_mempool(None)
+    return contextlib.nullcontext()
 
 
 def _extract_nested_region_config(fn):
@@ -867,7 +896,7 @@ def trace_joint_graph_as_bwd(
                     )
                 )
                 subgraph_decomp_table = _extract_nested_region_config(subgraph)
-                with torch.enable_grad():
+                with torch.enable_grad(), _mempool_retrace_context(subgraph):
                     return _maybe_reenter_make_fx(
                         joint_fn, subgraph_decomp_table=subgraph_decomp_table
                     )(*joint_operands)
@@ -1089,6 +1118,9 @@ class InvokeSubgraphAutogradOp(torch.autograd.Function):
                     bw_graph.meta["nested_region_config"] = subgraph.meta[
                         "nested_region_config"
                     ]
+                torch.fx.traceback._copy_mempool_trace_flag(
+                    bw_graph.meta, _subgraph_meta(subgraph)
+                )
 
         if invoke_subgraph_cache and not cache_hit:
             suffix = invoke_subgraph_cache.add_lazy_bwd_entry(
@@ -1213,10 +1245,10 @@ def _(ctx, subgraph, identifier, *operands):
 
         def wrap_subgraph(subgraph):
             def wrapped_subgraph(token, *args):
-                res = subgraph(*args)
+                res = _maybe_run_with_interpreter(subgraph)(*args)
                 return ctx.unwrap_tensors(ctx.mode._tokens[effects]), *res
 
-            return wrapped_subgraph
+            return SubgraphCallableWrapper(wrapped_subgraph, subgraph, boxed_call=False)
 
         subgraph = wrap_subgraph(subgraph)
 
@@ -1369,7 +1401,10 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
             # NB: invoke_subgraph subgraph re-trace seq_nr
             # The joint graph seq_nr will get wrong in the subsequent re-trace (all nodes will have the same seq_nr),
             # so we preserve the original graph's seq_nr here.
-            with torch.fx.traceback._preserve_node_seq_nr():
+            with (
+                torch.fx.traceback._preserve_node_seq_nr(),
+                _mempool_retrace_context(subgraph),
+            ):
                 graph = reenter_make_fx(
                     subgraph, subgraph_decomp_table=subgraph_decomp_table
                 )(*operands)
@@ -1383,6 +1418,10 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
             and "nested_region_config" not in graph.meta
         ):
             graph.meta["nested_region_config"] = subgraph.meta["nested_region_config"]
+
+        torch.fx.traceback._copy_mempool_trace_flag(
+            graph.meta, _subgraph_meta(subgraph)
+        )
 
         from torch._guards import detect_fake_mode
 
@@ -1442,6 +1481,8 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
     out_proxy = proxy_mode.tracer.create_proxy(
         "call_function", invoke_subgraph, proxy_args, {}
     )
+
+    torch.fx.traceback._copy_mempool_trace_flag(out_proxy.node.meta, graph.meta)
 
     # Propagate nested_region_config to the node metadata so the regional
     # inductor compiler can compile backward invoke_subgraph nodes.

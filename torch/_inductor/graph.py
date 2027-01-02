@@ -570,6 +570,7 @@ class GraphLowering(torch.fx.Interpreter):
         )
 
         self.current_node: torch.fx.Node = None  # type: ignore[assignment]
+        self.inherited_mempool: tuple[int, int] | None = None
         self.lists: dict[str, list[str]] = {}
         self.mutated_inputs: OrderedSet[str] = OrderedSet()
         self.mutated_input_idxs: list[int] = []
@@ -2036,13 +2037,11 @@ class GraphLowering(torch.fx.Interpreter):
         """Get the user-annotated stream index from FX node metadata."""
         return n.meta.get("custom", {}).get("stream")
 
-    @staticmethod
-    def _get_node_mempool(n: torch.fx.Node) -> tuple[int, int] | None:
-        """Get the user-annotated CUDA MemPool from FX node metadata."""
-        custom = n.meta.get("custom", {})
-        if "mempool" not in custom:
-            return None
-        return custom["mempool"], custom["mempool_device"]
+    def _get_node_mempool(self, n: torch.fx.Node) -> tuple[int, int] | None:
+        """Return the pool to enter explicitly when lowering this node."""
+        mempool = torch.fx.traceback._get_mempool_annotation(n.meta)
+        # See Note [CUDA MemPool inheritance in subgraphs].
+        return None if mempool == self.inherited_mempool else mempool
 
     def _realize_inputs_at_context_boundaries(self, n: torch.fx.Node) -> None:
         """Realize IR inputs that are in a different stream or mempool context.
@@ -3447,6 +3446,27 @@ class SubgraphLowering(GraphLowering):
     def __init__(self, parent: GraphLowering, *args: Any, **kwargs: Any) -> None:
         self.parent = parent
         super().__init__(*args, **kwargs)
+        # Note [CUDA MemPool inheritance in subgraphs]
+        # The caller wraps the HOP in its current pool. For unmarked bodies,
+        # infer the ambient pool from the output node's annotation, falling
+        # back to the call site. Treat matching tags as untagged so those
+        # allocations inherit the current caller's pool.
+        #
+        # Dynamo traces nested_compile_region bodies without the ambient pool.
+        # AOT clears it on retrace and propagates MEMPOOL_TRACE_FLAG through
+        # partitioning. The call site mirrors the flag in case FX rebuilds
+        # the module. All pool tags in these bodies are explicit, even when
+        # they match the first caller's pool.
+        meta = cast(torch.fx.GraphModule, self.module).meta
+        caller = parent.current_node
+        caller_meta = caller.meta if caller is not None else {}
+        if not (
+            meta.get(torch.fx.traceback.MEMPOOL_TRACE_FLAG)
+            or caller_meta.get(torch.fx.traceback.MEMPOOL_TRACE_FLAG)
+        ):
+            self.inherited_mempool = torch.fx.traceback._get_mempool_annotation(
+                self.graph.output_node().meta
+            ) or torch.fx.traceback._get_mempool_annotation(caller_meta)
         # Donation indices use the parent graph's placeholder ordering, not ours.
         self.bw_donated_idxs = None
 

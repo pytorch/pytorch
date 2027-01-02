@@ -1189,6 +1189,276 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(outer_pool.use_count(), 1)
         self.assertEqual(inner_pool.use_count(), 1)
 
+    def _active_pool_addresses(self, pool):
+        return {
+            block["address"]
+            for segment in pool.snapshot(include_traces=False)
+            for block in segment["blocks"]
+            if block["state"] == "active_allocated"
+        }
+
+    def _assert_tensor_in_pool(self, tensor, pool):
+        self.assertIn(tensor.data_ptr(), self._active_pool_addresses(pool))
+
+    @requires_cuda_and_triton
+    @parametrize("requires_grad", (False, True))
+    def test_cuda_use_mem_pool_cond_inductor(self, requires_grad):
+        outer, inner = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        def true_fn(x):
+            with torch.cuda.use_mem_pool(inner):
+                return x.sin()
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(pred, x):
+            with torch.cuda.use_mem_pool(outer):
+                return torch.cond(pred, true_fn, lambda t: t.cos(), (x,))
+
+        x = torch.randn(16, device="cuda", requires_grad=requires_grad)
+        for pred, expected, pool in ((False, x.cos(), outer), (True, x.sin(), inner)):
+            result = fn(torch.tensor(pred, device="cuda"), x)
+            self.assertEqual(result, expected)
+            self._assert_tensor_in_pool(result, pool)
+            if requires_grad:
+                self.assertEqual(
+                    torch.autograd.grad(result.sum(), x),
+                    torch.autograd.grad(expected.sum(), x),
+                )
+        self.assertEqual(outer.use_count(), 1)
+        self.assertEqual(inner.use_count(), 1)
+
+    @requires_cuda_and_triton
+    def test_cuda_use_mem_pool_nested_cond_inductor(self):
+        outer, inner = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(p, q, x, switch_pool):
+            def true_fn(t):
+                before = t + 1
+
+                def inner_cond():
+                    return torch.cond(q, torch.sin, torch.cos, (before,))
+
+                if switch_pool:
+                    with torch.cuda.use_mem_pool(inner):
+                        middle = inner_cond()
+                else:
+                    middle = inner_cond()
+                return before, middle, middle + 2
+
+            def false_fn(t):
+                return t - 1, t - 2, t - 3
+
+            with torch.cuda.use_mem_pool(outer):
+                return torch.cond(p, true_fn, false_fn, (x,))
+
+        x = torch.randn(16, device="cuda")
+        true = torch.tensor(True, device="cuda")
+        before = x + 1
+        for switch_pool in (False, True):
+            middle_pool = inner if switch_pool else outer
+            for pred in (False, True):
+                middle = before.sin() if pred else before.cos()
+                q = torch.tensor(pred, device="cuda")
+                result = fn(true, q, x, switch_pool)
+                self.assertEqual(result, (before, middle, middle + 2))
+                for tensor, pool in zip(result, (outer, middle_pool, outer)):
+                    self._assert_tensor_in_pool(tensor, pool)
+        self.assertEqual(outer.use_count(), 1)
+        self.assertEqual(inner.use_count(), 1)
+
+    @requires_cuda_and_triton
+    @parametrize("inner_pool", (False, True))
+    @torch._inductor.config.patch(comprehensive_padding=True, force_disable_caches=True)
+    def test_cuda_use_mem_pool_cond_padded_output_inductor(self, inner_pool):
+        from torch._inductor import metrics
+
+        pool = torch.cuda.MemPool()
+
+        def add_in_pool(t):
+            with torch.cuda.use_mem_pool(pool):
+                return t + 1
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(pred, x):
+            if inner_pool:
+                return torch.cond(pred, add_in_pool, torch.neg, (x,))
+            with torch.cuda.use_mem_pool(pool):
+                return torch.cond(pred, lambda t: t + 1, torch.neg, (x,))
+
+        # An unaligned row above padding_stride_threshold forces a copy
+        # to restore the branch output's original strides.
+        x = torch.randn(15, 19500, device="cuda")
+        metrics.reset()
+        result = fn(torch.tensor(True, device="cuda"), x)
+        self.assertGreater(metrics.num_comprehensive_padding, 0)
+        self.assertEqual(result, x + 1)
+        self.assertEqual(result.stride(), x.stride())
+        self._assert_tensor_in_pool(result, pool)
+        self.assertEqual(pool.use_count(), 1)
+
+    @requires_cuda_and_triton
+    @parametrize("shape", ((16,), (15, 19500)))
+    @torch._inductor.config.patch(comprehensive_padding=True, force_disable_caches=True)
+    def test_cuda_use_mem_pool_while_loop_inductor(self, shape):
+        from torch._inductor import metrics
+
+        pool = torch.cuda.MemPool()
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(i, x):
+            with torch.cuda.use_mem_pool(pool):
+                return torch.while_loop(
+                    lambda i, x: i > 0, lambda i, x: (i - 1, x + 1), (i, x)
+                )[1]
+
+        x = torch.randn(shape, device="cuda")
+        metrics.reset()
+        for steps in (0, 2):
+            result = fn(torch.tensor(steps, device="cuda"), x)
+            self.assertEqual(result, x + steps)
+            self.assertEqual(result.stride(), x.stride())
+            self._assert_tensor_in_pool(result, pool)
+        if shape == (15, 19500):
+            self.assertGreater(metrics.num_comprehensive_padding, 0)
+        self.assertEqual(pool.use_count(), 1)
+
+    @requires_cuda_and_triton
+    @parametrize("requires_grad", (False, True))
+    def test_cuda_use_mem_pool_reused_subgraph_inductor(self, requires_grad):
+        first, second = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        @torch.compiler.nested_compile_region
+        def region(x):
+            return x.sin()
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(x):
+            with torch.cuda.use_mem_pool(first):
+                region(x)  # Trace the body here, but eliminate the unused call.
+            with torch.cuda.use_mem_pool(second):
+                return region(region(x))
+
+        x = torch.randn(16, device="cuda", requires_grad=requires_grad)
+        expected = x.sin().sin()
+        result = fn(x)
+        self.assertEqual(result, expected)
+        self._assert_tensor_in_pool(result, second)
+        # A dead first call must leave no segments, including inactive blocks.
+        self.assertEqual(first.snapshot(include_traces=False), [])
+        if requires_grad:
+            (grad,) = torch.autograd.grad(result.sum(), x)
+            self.assertEqual((grad,), torch.autograd.grad(expected.sum(), x))
+            self._assert_tensor_in_pool(grad, second)
+            self.assertEqual(first.snapshot(include_traces=False), [])
+        self.assertEqual(first.use_count(), 1)
+        self.assertEqual(second.use_count(), 1)
+
+    @requires_cuda_and_triton
+    @parametrize("use_second_pool", (False, True))
+    def test_cuda_use_mem_pool_reused_subgraph_in_cond_inductor(self, use_second_pool):
+        first, second = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        @torch.compiler.nested_compile_region
+        def region(x):
+            return x.sin()
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(x):
+            with torch.cuda.use_mem_pool(first):
+                top = region(x)
+            pred = x.sum() > 0
+            with (
+                torch.cuda.use_mem_pool(second)
+                if use_second_pool
+                else contextlib.nullcontext()
+            ):
+                out = torch.cond(pred, region, torch.cos, (x,))
+            return top, out
+
+        x = torch.ones(16, device="cuda")
+        top, out = fn(x)
+        expected = x.sin()
+        self.assertEqual((top, out), (expected, expected))
+        self._assert_tensor_in_pool(top, first)
+        if use_second_pool:
+            self._assert_tensor_in_pool(out, second)
+        else:
+            self.assertNotIn(out.data_ptr(), self._active_pool_addresses(first))
+        self.assertEqual(first.use_count(), 1)
+        self.assertEqual(second.use_count(), 1)
+
+    @requires_cuda_and_triton
+    @parametrize("use_second_pool", (False, True))
+    @parametrize("use_loop", (False, True))
+    def test_cuda_use_mem_pool_explicit_pool_in_reused_subgraph_inductor(
+        self, use_second_pool, use_loop
+    ):
+        first, second = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        def explicit_pool(t):
+            with torch.cuda.use_mem_pool(first):
+                return t.sin()
+
+        @torch.compiler.nested_compile_region
+        def region(i, x):
+            if use_loop:
+                return torch.while_loop(
+                    lambda i, t: i > 0, lambda i, t: (i - 1, explicit_pool(t)), (i, x)
+                )[1]
+            return torch.cond(i > 0, explicit_pool, torch.cos, (x,))
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(x, zero, one):
+            # Trace under first without executing the explicit scope until
+            # the same region is called under a different ambient pool.
+            with torch.cuda.use_mem_pool(first):
+                a = region(zero, x)
+            with (
+                torch.cuda.use_mem_pool(second)
+                if use_second_pool
+                else contextlib.nullcontext()
+            ):
+                b = region(one, x)
+            return a, b
+
+        x = torch.randn(16, device="cuda")
+        a, b = fn(x, torch.tensor(0, device="cuda"), torch.tensor(1, device="cuda"))
+        self.assertEqual(a, x if use_loop else x.cos())
+        self.assertEqual(b, x.sin())
+        self._assert_tensor_in_pool(b, first)
+        self.assertEqual(first.use_count(), 1)
+        self.assertEqual(second.use_count(), 1)
+
+    @requires_cuda_and_triton
+    def test_cuda_use_mem_pool_reused_subgraph_passthrough_grad_inductor(self):
+        first, second = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        @torch.compiler.nested_compile_region
+        def region(x, y):
+            return x.sin() + y
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(x, y):
+            with torch.cuda.use_mem_pool(first):
+                region(x, y)  # Capture the shared body under the first pool.
+            with torch.cuda.use_mem_pool(second):
+                return region(region(x, y), y)
+
+        x = torch.randn(16, device="cuda", requires_grad=True)
+        y = torch.randn_like(x, requires_grad=True)
+        result = fn(x, y)
+        expected = (x.sin() + y).sin() + y
+        self.assertEqual(result, expected)
+        self._assert_tensor_in_pool(result, second)
+        tangent = torch.randn_like(result)
+        grads = torch.autograd.grad(result, (x, y), tangent)
+        self.assertEqual(grads, torch.autograd.grad(expected, (x, y), tangent))
+        self._assert_tensor_in_pool(grads[0], second)
+        self.assertEqual(first.snapshot(include_traces=False), [])
+        self.assertEqual(first.use_count(), 1)
+        self.assertEqual(second.use_count(), 1)
+
     @requires_cuda_and_triton
     def test_cuda_use_mem_pool_distinct_pools_not_cse_inductor(self):
         torch.cuda.empty_cache()
@@ -3236,6 +3506,7 @@ class GraphModule(torch.nn.Module):
 
 
 instantiate_parametrized_tests(CtxManagerTests)
+instantiate_parametrized_tests(CUDACtxManagerTests)
 instantiate_parametrized_tests(ContextlibContextManagerTests)
 instantiate_device_type_tests(ComprehensionGeneratorTests, globals(), allow_xpu=True)
 instantiate_device_type_tests(

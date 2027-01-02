@@ -3,6 +3,7 @@
 
 import contextlib
 import enum
+import operator
 import re
 import unittest
 import unittest.mock as mock
@@ -29,7 +30,10 @@ from torch._dynamo.testing import (
 )
 from torch._higher_order_ops.auto_functionalize import FunctionalCallableWithEpilogue
 from torch._higher_order_ops.schema import find_hop_schema
-from torch._higher_order_ops.utils import FunctionalizeCtxWrapper
+from torch._higher_order_ops.utils import (
+    FunctionalizeCtxWrapper,
+    SubgraphCallableWrapper,
+)
 from torch._inductor import config as inductor_config
 from torch._inductor.pattern_matcher import (
     CallFunctionVarArgs,
@@ -41,6 +45,7 @@ from torch._subclasses.functional_tensor import (
     PythonFunctionalizeAPI,
 )
 from torch.fx.graph import _BoxedCodeGen
+from torch.fx.traceback import annotate, MEMPOOL_TRACE_FLAG, preserve_node_meta
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -136,6 +141,250 @@ class TestInvokeSubgraph(TestCase):
         joint = aot_export_joint_simple(fn, (x,), trace_joint=True)
         num_hops = len([n for n in joint.graph.nodes if n.target is hop])
         self.assertEqual(num_hops, 2)
+
+    def test_subgraph_wrapper_kwargs_preserve_metadata(self):
+        from torch.fx._lazy_graph_module import _LazyGraphModule
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def body(x, scale=2, bias=0):
+            return x.sin() * scale + bias
+
+        gm = torch.fx.symbolic_trace(body)
+        (sin,) = gm.graph.find_nodes(op="call_method", target="sin")
+        sin.meta["custom"] = {"mempool": 1, "mempool_device": 0}
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        x = torch.randn(4)
+        with preserve_node_meta():
+            traced = make_fx(lambda t: wrapped(t, bias=3))(x)
+            self.assertEqual(wrapped(bias=3, x=x, scale=4), body(x, 4, 3))
+            lazy = _LazyGraphModule.from_graphmodule(gm)
+            self.assertEqual(SubgraphCallableWrapper(lazy, lazy)(x=x), body(x))
+        self.assertEqual(traced(x), body(x, bias=3))
+        (replayed,) = traced.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sin.default
+        )
+        self.assertEqual(replayed.meta["custom"]["mempool"], 1)
+        self.assertEqual(replayed.meta["custom"]["mempool_device"], 0)
+
+    def test_subgraph_wrapper_variadic_kwargs(self):
+        def body(x, **options):
+            return x + options.get("bias", 0)
+
+        gm = torch.fx.symbolic_trace(body)
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        x = torch.randn(4)
+        with preserve_node_meta():
+            self.assertEqual(wrapped(x, bias=3), body(x, bias=3))
+            self.assertEqual(wrapped(x=x), body(x))
+            self.assertEqual(wrapped(x), body(x))
+
+    def test_subgraph_wrapper_mixed_variadic_arguments(self):
+        def body(x, *args, **options):
+            return args, options
+
+        gm = torch.fx.symbolic_trace(body)
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        with preserve_node_meta():
+            args, options = wrapped(1, 2, 3, bias=4)
+            self.assertIsInstance(args, tuple)
+            self.assertEqual(args, (2, 3))
+            self.assertEqual(options, {"bias": 4})
+            self.assertEqual(wrapped(1, 2, 3), body(1, 2, 3))
+            self.assertEqual(wrapped(1, 2, **{"*args": 3}), ((2,), {"*args": 3}))
+
+    def test_subgraph_wrapper_keyword_only_after_varargs(self):
+        # symbolic_trace puts keyword-only placeholders before *rest.
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        rest = graph.placeholder("*rest")
+        scale = graph.placeholder("scale")
+        options = graph.placeholder("**options")
+        values = graph.call_function(operator.add, (rest, (x,)))
+        graph.output((values, scale, options))
+        gm = torch.fx.GraphModule({}, graph)
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        expected = gm(1, 2, 3, scale=4, bias=5)
+        with preserve_node_meta():
+            self.assertEqual(wrapped(1, 2, 3, scale=4, bias=5), expected)
+
+    def test_subgraph_wrapper_boxed_arguments(self):
+        gm = torch.fx.symbolic_trace(lambda x, y: x + y)
+        gm.graph.set_codegen(_BoxedCodeGen())
+        gm.recompile()
+        wrapped = SubgraphCallableWrapper(gm, gm)
+        inputs = [1, 2]
+        with preserve_node_meta():
+            self.assertEqual(wrapped(args_list=inputs), 3)
+            self.assertEqual(inputs, [])
+            self.assertEqual(wrapped(1, 2), 3)
+            with self.assertRaisesRegex(
+                TypeError, r"boxed_run\(\) got an unexpected keyword argument 'x'"
+            ):
+                wrapped(x=1, y=2)
+
+    def test_mempool_annotations_in_reused_region(self):
+        from torch._higher_order_ops.passes.inline_invoke_subgraph import (
+            inline_invoke_subgraph,
+        )
+
+        pool = {"mempool": 1, "mempool_device": 0}
+
+        def pool_annotations(node):
+            custom = node.meta.get("custom", {})
+            return {key: custom[key] for key in pool if key in custom}
+
+        @nested_compile_region
+        def region(x):
+            y = x.sin()
+            with annotate(pool):
+                return y.cos()
+
+        def fn(x):
+            with annotate(pool):
+                a = region(x)
+            with annotate({"tag": "other"}):
+                return a, region(x + 1)
+
+        backend = EagerAndRecordGraphs()
+        torch.compile(fn, backend=backend, fullgraph=True)(torch.randn(4))
+        (gm,) = backend.graphs
+        first, second = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.invoke_subgraph
+        )
+        self.assertEqual(first.args[1], second.args[1])
+        self.assertEqual(pool_annotations(first), pool)
+        self.assertEqual(pool_annotations(second), {})
+        self.assertIs(first.meta[MEMPOOL_TRACE_FLAG], True)
+        self.assertIs(second.meta[MEMPOOL_TRACE_FLAG], True)
+        body = gm.get_submodule(first.args[0].target)
+        self.assertIs(body.meta[MEMPOOL_TRACE_FLAG], True)
+        (sin,) = body.graph.find_nodes(op="call_method", target="sin")
+        (cos,) = body.graph.find_nodes(op="call_method", target="cos")
+        self.assertEqual(pool_annotations(sin), {})
+        self.assertEqual(pool_annotations(cos), pool)
+
+        # Without a call to enter the pool, only the inherited allocation
+        # should change with the call site.
+        inline_invoke_subgraph(gm)
+        left, right = gm.graph.find_nodes(op="call_method", target="sin")
+        self.assertEqual(pool_annotations(left), pool)
+        self.assertEqual(pool_annotations(right), {})
+        for node in gm.graph.find_nodes(op="call_method", target="cos"):
+            self.assertEqual(pool_annotations(node), pool)
+
+    def test_unmarked_subgraph_keeps_ambient_mempool(self):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        body = torch.fx.symbolic_trace(lambda x: (x.sin(),))
+        hop = torch._higher_order_ops.invoke_subgraph
+
+        def fn(x):
+            return hop(body, "subgraph_0", x)
+
+        pool = {"mempool": 1, "mempool_device": 0}
+        with preserve_node_meta(), annotate(pool):
+            gm = make_fx(fn)(torch.randn(4))
+
+        (call,) = gm.graph.find_nodes(op="call_function", target=hop)
+        subgraph = gm.get_submodule(call.args[0].target)
+        self.assertNotIn(MEMPOOL_TRACE_FLAG, call.meta)
+        self.assertNotIn(MEMPOOL_TRACE_FLAG, subgraph.meta)
+        (sin,) = subgraph.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.sin.default
+        )
+        self.assertEqual(sin.meta["custom"], pool)
+
+    def test_mempool_flag_survives_wrapping_and_module_rebuild(self):
+        from torch._inductor.compile_fx import _propagate_invoke_subgraph_metadata
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def body(x):
+            return x.sin(), x.cos()
+
+        x = torch.randn(4)
+        original = make_fx(body)(x)
+        original.meta[MEMPOOL_TRACE_FLAG] = True
+        (original_cos,) = original.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.cos.default
+        )
+        original_cos.meta["custom"] = {"mempool": 2, "mempool_device": 0}
+        wrapped = FunctionalCallableWithEpilogue(
+            SubgraphCallableWrapper(original, original)
+        )
+        hop = torch._higher_order_ops.invoke_subgraph
+
+        def fn(x):
+            return hop(wrapped, "subgraph_0", x)
+
+        with preserve_node_meta(), annotate({"mempool": 1, "mempool_device": 0}):
+            gm = make_fx(fn)(x)
+
+        (call,) = gm.graph.find_nodes(op="call_function", target=hop)
+        self.assertIs(call.meta[MEMPOOL_TRACE_FLAG], True)
+        self.assertEqual(call.meta["custom"]["mempool"], 1)
+        name = call.args[0].target
+        subgraph = gm.get_submodule(name)
+        self.assertIs(subgraph.meta[MEMPOOL_TRACE_FLAG], True)
+        (cos,) = subgraph.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.cos.default
+        )
+        self.assertEqual(cos.meta["custom"]["mempool"], 2)
+
+        rebuilt = torch.fx.GraphModule(subgraph, subgraph.graph)
+        setattr(gm, name, rebuilt)
+        _propagate_invoke_subgraph_metadata(gm)
+        self.assertIs(rebuilt.meta[MEMPOOL_TRACE_FLAG], True)
+        self.assertEqual(gm(x), body(x))
+
+    def test_mempool_joint_trace_clears_ambient_pool(self):
+        from torch._functorch.aot_autograd import aot_export_joint_simple
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        x = torch.randn(4, requires_grad=True)
+        y = torch.randn_like(x, requires_grad=True)
+        body = make_fx(lambda x, y: (x.sin() + y,))(x, y)
+        body.meta[MEMPOOL_TRACE_FLAG] = True
+        hop = torch._higher_order_ops.invoke_subgraph
+
+        def fn(x, y):
+            return hop(body, "subgraph_0", x, y)
+
+        pool = {"mempool": 1, "mempool_device": 0, "tag": "keep"}
+        with preserve_node_meta(), annotate(pool):
+            joint = aot_export_joint_simple(fn, (x, y), trace_joint=True)
+
+        # The gradient for y aliases the incoming tangent. Joint tracing
+        # creates a clone for it, so there is no forward node to replay.
+        _, backward = joint.graph.find_nodes(op="call_function", target=hop)
+        self.assertEqual(backward.meta["custom"]["mempool"], 1)
+        subgraph = joint.get_submodule(backward.args[0].target)
+        (clone,) = subgraph.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.clone.default
+        )
+        self.assertEqual(clone.meta["custom"], {"tag": "keep"})
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_mempool_flag_survives_partitioning(self):
+        @nested_compile_region
+        def region(x):
+            return x.sin()
+
+        def fn(x):
+            with annotate({"mempool": 1, "mempool_device": 0}):
+                return region(x)
+
+        backend = AotEagerAndRecordGraphs()
+        x = torch.randn(4, requires_grad=True)
+        torch.compile(fn, backend=backend, fullgraph=True)(x).sum().backward()
+        (fw,) = backend.fw_graphs
+        (bw,) = backend.bw_graphs
+        for graph in (fw, bw):
+            (call,) = graph.graph.find_nodes(
+                op="call_function", target=torch.ops.higher_order.invoke_subgraph
+            )
+            subgraph = graph.get_submodule(call.args[0].target)
+            self.assertIs(call.meta[MEMPOOL_TRACE_FLAG], True)
+            self.assertIs(subgraph.meta[MEMPOOL_TRACE_FLAG], True)
 
     def test_graph_module_pickle_roundtrip(self):
         # Unpickling re-traces the GraphModule with Proxy operands (the path the

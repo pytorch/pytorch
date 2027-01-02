@@ -461,6 +461,36 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
             [{"tag": "inner"}],
         )
 
+    def test_empty_annotation_preserves_existing_custom(self):
+        with fx_traceback.annotate({}):
+            self.assertNotIn("custom", fx_traceback.get_current_meta())
+
+        def fn(x):
+            with fx_traceback.annotate({}):
+                x = torch.sin(x)
+            with fx_traceback.annotate({"tag": "outer"}), fx_traceback.annotate({}):
+                return torch.cos(x)
+
+        backend = EagerAndRecordGraphs()
+        torch.compile(fn, backend=backend, fullgraph=True)(torch.randn(4))
+        (gm,) = backend.graphs
+        (sin,) = gm.graph.find_nodes(op="call_function", target=torch.sin)
+        (cos,) = gm.graph.find_nodes(op="call_function", target=torch.cos)
+        self.assertNotIn("custom", sin.meta)
+        self.assertEqual(cos.meta["custom"]["tag"], "outer")
+
+    def test_clearing_mempool_omits_empty_custom(self):
+        pool = {"mempool": 1, "mempool_device": 0}
+        with fx_traceback.annotate(pool):
+            with fx_traceback._annotate_mempool(None):
+                self.assertNotIn("custom", fx_traceback.get_current_meta())
+            self.assertEqual(fx_traceback.get_current_meta()["custom"], pool)
+            with fx_traceback.annotate({"tag": "keep"}):
+                with fx_traceback._annotate_mempool(None):
+                    self.assertEqual(
+                        fx_traceback.get_current_meta()["custom"], {"tag": "keep"}
+                    )
+
     def test_empty_annotation_reuses_unannotated_frame(self):
         def fn(x):
             return torch.sin(x)

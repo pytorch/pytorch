@@ -1215,11 +1215,14 @@ class <lambda>(torch.nn.Module):
     class auto_functionalized_subgraph_0(torch.nn.Module):
         def forward(self, arg0_1: "f32[4, 5]"):
             view: "f32[4, 5]" = torch.ops.aten.view.default(arg0_1, [4, 5])
+
             add: "f32[4, 5]" = torch.ops.aten.add.Tensor(view, 1);  view = None
             view_1: "f32[4, 5]" = torch.ops.aten.view.default(add, [4, 5]);  add = None
             view_2: "f32[4, 5]" = torch.ops.aten.view.default(view_1, [4, 5])
+
             sin: "f32[4, 5]" = torch.ops.aten.sin.default(view_2);  view_2 = None
             sum_1: "f32[]" = torch.ops.aten.sum.default(sin);  sin = None
+
             copy_: "f32[4, 5]" = torch.ops.aten.copy_.default(arg0_1, view_1);  arg0_1 = view_1 = copy_ = None
             return (sum_1,)
 

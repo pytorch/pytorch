@@ -344,12 +344,11 @@ def set_stack_trace(stack: list[str]) -> None:
 def annotate(annotation_dict: dict[str, Any]) -> Iterator[None]:
     """
     Temporarily adds custom annotations to the current tracing context.
-    The fx_node produced from this tracing context will have the
-    custom annotations in node.metadata["custom"] field.
+    Nodes produced in this context store their annotations in
+    ``node.meta["custom"]``. Calling ``annotate({})`` preserves any outer
+    annotations and leaves the ``"custom"`` key absent when there are none.
 
-    This context manager allows you to insert arbitrary metadata into the PT2
-    tracing system by updating the global `current_meta["custom"]` dictionary.
-    The annotations are automatically reverted after the context exits.
+    Exiting the context restores the previous annotations.
 
     Gradient accumulation nodes will not be annotated.
 
@@ -374,22 +373,65 @@ def annotate(annotation_dict: dict[str, Any]) -> Iterator[None]:
         ...     pass  # Your computation here
     """
 
-    global current_meta
+    with _replace_custom_annotations(
+        {**current_meta.get("custom", {}), **annotation_dict}
+    ):
+        yield
 
+
+@contextmanager
+def _replace_custom_annotations(annotations: dict[str, Any]) -> Iterator[None]:
     has_custom = "custom" in current_meta
-    old_custom = current_meta.get("custom", {})
-
+    old_custom = current_meta.get("custom")
     try:
-        # Rebind instead of updating in place: a shallow copy of current_meta
-        # (e.g. the one preserve_node_meta restores when Dynamo traces a frame
-        # entered under an ambient annotation) shares the enclosing dict.
-        current_meta["custom"] = {**old_custom, **annotation_dict}
+        # Rebind instead of mutating the dict shared with preserve_node_meta.
+        if annotations:
+            current_meta["custom"] = annotations
+        else:
+            current_meta.pop("custom", None)
         yield
     finally:
         if has_custom:
             current_meta["custom"] = old_custom
         else:
-            del current_meta["custom"]
+            current_meta.pop("custom", None)
+
+
+_MEMPOOL_ANNOTATION_KEYS = ("mempool", "mempool_device")
+MEMPOOL_TRACE_FLAG = "traced_without_ambient_mempool"
+
+
+def _copy_mempool_trace_flag(dst: dict[str, Any], *sources: dict[str, Any]) -> None:
+    # Only a region, its calls and its partitions share this flag. Adding it
+    # to _COPY_META_FIELDS would also mark unrelated nodes emitted on replay.
+    # See Note [CUDA MemPool inheritance in subgraphs].
+    if any(meta.get(MEMPOOL_TRACE_FLAG) for meta in sources):
+        dst[MEMPOOL_TRACE_FLAG] = True
+
+
+def _get_mempool_annotation(meta: dict[str, Any]) -> tuple[int, int] | None:
+    custom = meta.get("custom", {})
+    if "mempool" not in custom:
+        return None
+    return custom["mempool"], custom["mempool_device"]
+
+
+@contextmanager
+def _annotate_mempool(mempool: tuple[int, int] | None) -> Iterator[None]:
+    if mempool is not None:
+        pool, device = mempool
+        with annotate({"mempool": pool, "mempool_device": device}):
+            yield
+    else:
+        custom = current_meta.get("custom", {})
+        with _replace_custom_annotations(
+            {
+                key: value
+                for key, value in custom.items()
+                if key not in _MEMPOOL_ANNOTATION_KEYS
+            }
+        ):
+            yield
 
 
 # Key under node.meta["custom"] used to carry the activation-checkpointing budget

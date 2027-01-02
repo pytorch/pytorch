@@ -2,6 +2,7 @@
 import bisect
 import contextlib
 import functools
+import inspect
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
@@ -132,13 +133,48 @@ def autograd_not_implemented(op: OperatorBase, deferred_error: bool) -> Callable
     return inner
 
 
+class _SubgraphInterpreter(torch.fx.Interpreter):
+    """Replay one unboxed call with Python's variadic argument types.
+
+    Keyword-only placeholders consume entries from BoundArguments.kwargs
+    before the **kwargs placeholder receives the remaining dictionary.
+    """
+
+    def __init__(self, module, keywords):
+        super().__init__(module)
+        self.keywords = keywords
+
+    def placeholder(self, target, args, kwargs):
+        if isinstance(target, str) and target.startswith("*"):
+            if target.startswith("**"):
+                return self.keywords
+            return tuple(self.args_iter)
+        if target in self.keywords:
+            return self.keywords.pop(target)
+        return super().placeholder(target, args, kwargs)
+
+
 def _maybe_run_with_interpreter(fn):
     maybe_interpreted_fn = fn
     if isinstance(fn, torch.fx.GraphModule) and fx_traceback.has_preserved_node_meta():
         # Running graph with interpreter is needed for propagating the stack_trace
-        def graph_with_interpreter(*args):
+        def graph_with_interpreter(*args, **kwargs):
             with fx_traceback.preserve_node_meta():
-                return torch.fx.Interpreter(fn).run(*args)
+                if getattr(fn, "_boxed_call", False):
+                    # Like boxed forward, boxed_run accepts a single args_list.
+                    # Some HOP callers pass the operands positionally instead.
+                    already_boxed = len(args) == 1 and isinstance(args[0], list)
+                    if not kwargs and not already_boxed:
+                        args = (list(args),)
+                    return torch.fx.Interpreter(fn).boxed_run(*args, **kwargs)
+                if kwargs:
+                    from torch.fx._lazy_graph_module import _LazyGraphModule
+
+                    _LazyGraphModule.force_recompile(fn)
+                    bound = inspect.signature(fn.forward).bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    args, kwargs = bound.args, bound.kwargs
+                return _SubgraphInterpreter(fn, kwargs).run(*args)
 
         maybe_interpreted_fn = graph_with_interpreter
     return maybe_interpreted_fn
@@ -1428,16 +1464,20 @@ class SubgraphCallableWrapper:
     invoke_subgraph would bypass the dispatch cache entirely.
     """
 
-    def __init__(self, fn, subgraph):
+    def __init__(self, fn, subgraph, *, boxed_call=None):
         self.fn = fn
         self.subgraph = subgraph
-        self._boxed_call = getattr(subgraph, "_boxed_call", False)
+        self._boxed_call = (
+            getattr(subgraph, "_boxed_call", False)
+            if boxed_call is None
+            else boxed_call
+        )
 
     def __hash__(self):
         return id(self.subgraph)
 
     def __call__(self, *args, **kwargs):
-        return self.fn(*args, **kwargs)
+        return _maybe_run_with_interpreter(self.fn)(*args, **kwargs)
 
 
 class FunctionalizeCtxWrapper(SubgraphCallableWrapper):
@@ -1474,7 +1514,7 @@ class FunctionalizeCtxWrapper(SubgraphCallableWrapper):
             if self._boxed_call:
                 # Not all callers respect _boxed_call (e.g. reenter_make_fx).
                 functionalized = self.ctx.functionalize(
-                    append_mutated_inputs(self.subgraph)
+                    append_mutated_inputs(_maybe_run_with_interpreter(self.subgraph))
                 )
                 if len(args) == 1 and isinstance(args[0], list):
                     return functionalized(args[0])

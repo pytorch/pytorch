@@ -1326,6 +1326,9 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 ):
                     return submodule_name
 
+        # See Note [CUDA MemPool inheritance in subgraphs].
+        body_gmod.meta[torch.fx.traceback.MEMPOOL_TRACE_FLAG] = True
+
         body_name = super().install_subgraph_in_output_graph(
             tx, fn_vt, fn_args_vt, kwargs, body_gmod, "subgraph"
         )
@@ -1420,7 +1423,13 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
 
         if self._HOP_NAME is None:
             raise AssertionError("_HOP_NAME must not be None")
-        with dynamo_timed("invoke_subgraph_trace"):
+        # Trace reusable bodies without the caller's pool. An explicit
+        # use_mem_pool inside the body must survive reuse even when it names
+        # the same pool as the first caller.
+        with (
+            dynamo_timed("invoke_subgraph_trace"),
+            torch.fx.traceback._annotate_mempool(None),
+        ):
             (
                 p_args,
                 p_kwargs,
