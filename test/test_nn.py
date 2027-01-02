@@ -18351,6 +18351,17 @@ class TestNNCPU(NNTestCase):
         )
         self.assertEqual(actual, expected, atol=1e-4, rtol=5e-5)
 
+    @dtypes(*integral_types())
+    def test_unfold_integral(self, device, dtype):
+        # Include the dtype limits to catch any loss of precision through floating point.
+        lo, hi = torch.iinfo(dtype).min, torch.iinfo(dtype).max
+        x = torch.tensor([[[[lo, 1], [2, hi]]]], device=device, dtype=dtype).mT
+        expected = torch.tensor(
+            [[[0, lo, 2], [lo, 2, 0], [0, 1, hi], [1, hi, 0]]], device=device, dtype=dtype
+        )
+        self.assertEqual(F.unfold(x, 2, padding=(0, 1)), expected)
+        self.assertEqual(nn.Unfold(2, padding=(0, 1))(x), expected)
+
     @dtypes(torch.float32)
     @parametrize_test("noncontiguous", [False, True])
     @parametrize_test("case", [
