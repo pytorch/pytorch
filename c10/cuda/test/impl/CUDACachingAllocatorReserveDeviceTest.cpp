@@ -163,3 +163,35 @@ TEST(ExpandableSegmentReserveDeviceTest, OversizedAllocNotifiesOomObserver) {
   // knobs.
   EXPECT_EQ(msg.find("expandable-segment"), std::string::npos) << msg;
 }
+
+TEST(ExpandableSegmentReserveDeviceTest, OomMessageReportsActualReserve) {
+  if (!initDeviceOrSkip()) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+  const size_t device_total = deviceTotalBytes();
+  // Reproduces the numbers from #209865: 32 MiB segments and an absolute
+  // reserve of 48 MiB. A segment's capacity is rounded up to whole segments:
+  // numSegments(48 MiB, 32 MiB) = 2 -> realized capacity 64 MiB. A 66 MiB
+  // request is below the device total but above 64 MiB, so it fails only
+  // because a single allocation cannot span expandable segments.
+  c10::CachingAllocator::setAllocatorSettings(
+      "expandable_segments:True,large_segment_size_mb:32,"
+      "expandable_segments_reserve:0.046875G");
+  auto stream = c10::cuda::getCurrentCUDAStream(0);
+  c10::cuda::CUDACachingAllocator::setExpandableSegmentReserveClassForStream(
+      stream.stream(), "");
+
+  const size_t request = 66 << 20;
+  ASSERT_LT(request, device_total);
+  const std::string msg = expectOomMessage(request);
+  // The message must report the realized capacity (64 MiB), not the configured
+  // reserve (48 MiB). Regression test for #209865.
+  EXPECT_NE(
+      msg.find("expandable-segment reserve of 64.00 MiB"), std::string::npos)
+      << msg;
+  EXPECT_EQ(msg.find("reserve of 48.00 MiB"), std::string::npos) << msg;
+
+  // Restore the defaults changed above so later tests in this binary are
+  // unaffected.
+  c10::CachingAllocator::setAllocatorSettings("large_segment_size_mb:20");
+}

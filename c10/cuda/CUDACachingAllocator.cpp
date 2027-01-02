@@ -1327,6 +1327,11 @@ struct AllocParams {
   cudaError_t err{cudaSuccess};
   bool custom_allocator_failed{false};
   OomRejectionInfo oom_rejection_info;
+  // Per-segment expandable reserve (segment_size_ * max_handles_) a new
+  // expandable segment would get for this request. 0 means not set. Recorded
+  // when an expandable allocation fails so the OOM message can report the
+  // realized reserve instead of recomputing the configured value. See #209865.
+  size_t expandable_segment_reserve{0};
 };
 
 // Note: cudaEventCreate when concurrently invoked from multiple threads can be
@@ -2212,10 +2217,16 @@ class DeviceCachingAllocator {
         const std::string reserve_class =
             getExpandableSegmentReserveClassForStream(stream);
         const size_t total = device_prop.totalGlobalMem;
-        const size_t reserve = CUDAAllocatorConfig::clamp_reserve_bytes(
-            CUDAAllocatorConfig::expandable_segments_reserve_decision(
-                reserve_class, total),
-            total + total / 8);
+        // Prefer the reserve the allocator actually computed for this request
+        // (segment_size * max_handles_, rounded up to whole segments). Fall
+        // back to the configured value if no expandable attempt was recorded.
+        // See #209865.
+        const size_t reserve = params.expandable_segment_reserve > 0
+            ? params.expandable_segment_reserve
+            : CUDAAllocatorConfig::clamp_reserve_bytes(
+                  CUDAAllocatorConfig::expandable_segments_reserve_decision(
+                      reserve_class, total),
+                  total + total / 8);
         if (reserve < alloc_size) {
           expandable_reserve_msg =
               " This allocation exceeds the expandable-segment reserve of " +
@@ -3973,6 +3984,26 @@ class DeviceCachingAllocator {
     return it->second.get();
   }
 
+  // Per-segment reserve in bytes for a fresh ExpandableSegment in `pool` on
+  // `stream`: numSegments(reserve) * segment_size. A segment's capacity is
+  // rounded up to whole segment_size chunks, so it can be larger than the
+  // configured reserve (e.g. reserve 48 MiB with 32 MiB segments -> 64 MiB).
+  // Must match ExpandableSegment::ExpandableSegment()/size().
+  static size_t expandable_segment_reserve_bytes(
+      c10::DeviceIndex device,
+      cudaStream_t stream,
+      const BlockPool* pool) {
+    const size_t segment_size = pool->is_small
+        ? kSmallBuffer
+        : AcceleratorAllocatorConfig::large_segment_size();
+    if (segment_size == 0) {
+      return 0;
+    }
+    const size_t reserve =
+        growableReserveBytes(device, std::optional<cudaStream_t>(stream));
+    return ((reserve + segment_size - 1) / segment_size) * segment_size;
+  }
+
   // returns the smallest possible address in any segment
   // where there is enough free address space to fit size
   // may be composed of free and unmapped segments
@@ -4596,6 +4627,10 @@ class DeviceCachingAllocator {
         }
       } else {
         p.err = cudaErrorMemoryAllocation;
+        // Remember the per-segment reserve a fresh segment would have so the
+        // OOM message reports the realized value (see #209865).
+        p.expandable_segment_reserve =
+            expandable_segment_reserve_bytes(p.device(), p.stream(), p.pool);
       }
       return bool(p.block);
     } else {
