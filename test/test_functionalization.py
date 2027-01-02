@@ -21,7 +21,9 @@ from torch.fx.passes.reinplace import reinplace
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_WINDOWS,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
     TEST_WITH_TORCHDYNAMO,
@@ -84,6 +86,7 @@ def _functionalize(
 @unittest.skipIf(
     TEST_WITH_TORCHDYNAMO, "https://github.com/pytorch/pytorch/issues/81457"
 )
+@instantiate_parametrized_tests
 class TestFunctionalization(TestCase):
     hw_classification = HardwareClassification.GENERIC
     crossref = False
@@ -1662,7 +1665,6 @@ def forward(self, arg0_1):
 def forward(self, arg0_1):
     add = torch.ops.aten.add.Tensor(arg0_1, 1);  arg0_1 = None
     view_copy = torch.ops.aten.view_copy.default(add, [4, 4])
-    resize = torch.ops.aten.resize.default(view_copy, [3, 3]);  resize = None
     as_strided_copy = torch.ops.aten.as_strided_copy.default(view_copy, [3, 3], [3, 1]);  view_copy = None
     view_copy_1 = torch.ops.aten.view_copy.default(as_strided_copy, [-1]);  as_strided_copy = None
     add_1 = torch.ops.aten.add.Tensor(view_copy_1, 1);  view_copy_1 = None
@@ -1693,7 +1695,6 @@ def forward(self, arg0_1):
 def forward(self, arg0_1):
     add = torch.ops.aten.add.Tensor(arg0_1, 1);  arg0_1 = None
     view = torch.ops.aten.view.default(add, [4, 4])
-    resize = torch.ops.aten.resize.default(view, [3, 3]);  resize = None
     as_strided = torch.ops.aten.as_strided.default(view, [3, 3], [3, 1]);  view = None
     view_1 = torch.ops.aten.view.default(as_strided, [-1]);  as_strided = None
     add_1 = torch.ops.aten.add_.Tensor(view_1, 1);  add_1 = None
@@ -1710,6 +1711,121 @@ def forward(self, arg0_1):
     return as_strided_3
     """,
         )
+
+    @parametrize("reapply_views", [False, True])
+    @parametrize("with_view", [False, True])
+    def test_resize_shrink_then_grow(self, reapply_views, with_view):
+        def f(x):
+            base = x + 1
+            y = base.view(8) if with_view else base
+            alias = y.view(-1)
+            y.resize_(shrink)
+            shrunk_alias = y.view(-1)
+            alias.add_(10 + y.numel())
+            y.resize_(grow)
+            before_copy = y.clone()
+            y.copy_(torch.full_like(y, 5))
+            return before_copy, y, alias, shrunk_alias
+
+        x = torch.arange(8.0)
+        for shrink, grow in ((0, 4), (2, 4), (1, 8)):
+            with self.subTest(shrink=shrink, grow=grow):
+                self.assert_functionalization(f, x, reapply_views=reapply_views)
+
+    @parametrize("reapply_views", [False, True])
+    def test_resize_within_parent_view(self, reapply_views):
+        def f(x):
+            base = x + 1
+            y = base[2:6].view(2, 2)
+            y.resize_(0)
+            y.resize_(4)
+            y.add_(10)
+            return base, y
+
+        self.assert_functionalization(f, torch.arange(8.0), reapply_views=reapply_views)
+
+    @parametrize("remove", ["mutations", "mutations_and_views"])
+    def test_resize_beyond_parent_view(self, remove):
+        def f(x):
+            y = x[:2]
+            if shrink:
+                y.resize_(0)
+            with self.assertRaisesRegex(RuntimeError, "beyond the parent view"):
+                y.resize_(3)
+            # A rejected resize must leave the old view usable.
+            x.add_(1)
+            return y
+
+        for shrink in (False, True):
+            with self.subTest(shrink=shrink):
+                x = torch.arange(8.0)
+                y = torch.func.functionalize(f, remove=remove)(x)
+                self.assertEqual(y, x[:0] if shrink else x[:2])
+
+    @parametrize("remove", ["mutations", "mutations_and_views"])
+    def test_resize_unsupported_layout(self, remove):
+        def strided_slice(x):
+            return x[::2].resize_(2)
+
+        def mutated_base(x):
+            # add_ can replace the strided input with a contiguous result.
+            x.add_(1)
+            return x.view(-1).resize_(2)
+
+        def channels_last(x):
+            return x.resize_((1, 2, 2, 2), memory_format=torch.channels_last)
+
+        x = torch.arange(8.0)
+        with self.assertRaisesRegex(RuntimeError, "contiguous parent"):
+            torch.func.functionalize(strided_slice, remove=remove)(x)
+        with self.assertRaisesRegex(RuntimeError, "contiguous parent"):
+            torch.func.functionalize(mutated_base, remove=remove)(x[::2])
+        with self.assertRaisesRegex(RuntimeError, "memory format"):
+            torch.func.functionalize(channels_last, remove=remove)(x)
+        with self.assertRaisesRegex(RuntimeError, "partially visible storage"):
+            torch.func.functionalize(lambda y: y.resize_(6), remove=remove)(x[:4])
+
+    @parametrize("remove", ["mutations", "mutations_and_views"])
+    def test_resize_empty_stride_overflow(self, remove):
+        def f(x):
+            return x.resize_(0, 2**32, 2**32)
+
+        with self.assertRaisesRegex(RuntimeError, "Stride calculation overflowed"):
+            torch.func.functionalize(f, remove=remove)(torch.ones(1))
+
+    @parametrize("remove", ["mutations", "mutations_and_views"])
+    def test_resize_same_shape_strides(self, remove):
+        def f(x):
+            x.resize_(1, 4)
+            before = x.stride()
+            x.resize_(0)
+            x.resize_(1, 4)
+            return before, x.stride()
+
+        x = torch.arange(4.0).as_strided((1, 4), (9, 1))
+        self.assertEqual(
+            torch.func.functionalize(f, remove=remove)(x), ((9, 1), (4, 1))
+        )
+        self.assertEqual(x.stride(), (4, 1))
+
+    @parametrize("remove", ["mutations", "mutations_and_views"])
+    @parametrize("size", [4, 8])
+    def test_resize_shrink_then_grow_input_with_offset(self, remove, size):
+        def f(x):
+            alias = x.view(-1)
+            x.resize_(0)
+            alias.add_(10)
+            x.resize_(size)
+            x.copy_(torch.full_like(x, 5))
+            return x, alias
+
+        # assert_functionalization clones inputs, which loses the offset.
+        backing = torch.arange(9.0)
+        expected = backing.clone()
+        x = backing[1:]
+        self.assertEqual(torch.func.functionalize(f, remove=remove)(x), f(expected[1:]))
+        self.assertEqual(x, expected[1 : 1 + size])
+        self.assertEqual(backing, expected)
 
     def test_resize_same_size_diff_rank(self):
         def f(x):
