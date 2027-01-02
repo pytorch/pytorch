@@ -1133,6 +1133,17 @@ static PyObject * THPVariable___eq__(PyObject* self_, PyObject* const* args, Py_
 {
   HANDLE_TH_ERRORS
 #ifdef USE_NUMPY
+  // Exact Tensor/scalar args (matching TensorArg::try_unpack and
+  // torch::detail::try_unpack_exact_scalar) cannot be NumPy arrays;
+  // can_use_fast_path(self_) keeps subclasses/modes seeing Tensor.__eq__.
+  if (C10_LIKELY(
+          nargs == 1 && kwnames == nullptr &&
+          (THPVariable_CheckExact(args[0]) || PyLong_CheckExact(args[0]) ||
+           PyFloat_CheckExact(args[0]) || PyBool_Check(args[0])) &&
+          torch::fast_parse::can_use_fast_path(self_))) {
+    torch::fast_parse::record_fast_parse_hit();
+    return THPVariable_eq(self_, args, nargs, kwnames);
+  }
   if (torch::utils::is_numpy_available()) {
     static PythonArgParser parser({
       "__eq__(PyObject* other)",
