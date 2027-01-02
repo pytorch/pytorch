@@ -340,6 +340,114 @@ class FileStoreTest(TestCase, StoreTestBase):
             if os.path.exists(file.name):
                 raise AssertionError(f"Expected file {file.name} to not exist")
 
+    def _write_corrupt_file(self, payload):
+        tmpdir = self.enterContext(tempfile.TemporaryDirectory())
+        path = os.path.join(tmpdir, "filestore")
+        with open(path, "wb") as f:
+            f.write(payload)
+        return path
+
+    @staticmethod
+    def _pack_record(key, value):
+        return struct.pack("=I", len(key)) + key + struct.pack("=I", len(value)) + value
+
+    def _run_subprocess(self, code):
+        # Corruption scenarios run in a subprocess with a timeout so that a
+        # regression to the EOF busy-loop fails the test instead of hanging,
+        # and a terminate() in the C++ destructor shows up as a non-zero exit
+        # instead of killing the test runner.
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                f"subprocess exited with code {result.returncode}:\n"
+                f"{result.stdout}{result.stderr}"
+            )
+
+    def _run_store_constructor_failure(self, path, expected_error):
+        code = f"""
+import torch.distributed as dist
+from torch.distributed import DistStoreError
+
+try:
+    dist.FileStore({path!r}, 1)
+except DistStoreError as e:
+    if {expected_error!r} not in str(e):
+        raise AssertionError(f"unexpected DistStoreError: {{e}}") from e
+else:
+    raise AssertionError("expected DistStoreError")
+"""
+        self._run_subprocess(code)
+
+    def test_corrupt_file_truncated_record(self):
+        # A crash mid-write can leave a partially-written record at the end
+        # of the file (here: half of a 4-byte key length prefix). Reading it
+        # must raise instead of spinning at EOF forever while holding the GIL.
+        path = self._write_corrupt_file(
+            self._pack_record(b"/key", b"value") + b"\x01\x02"
+        )
+        self._run_store_constructor_failure(
+            path,
+            "unexpected end of file at offset 19 while reading the FileStore "
+            "file (2 byte(s) still expected)",
+        )
+
+    def test_corrupt_file_truncated_value(self):
+        # Value length prefix claims more bytes than remain in the file.
+        path = self._write_corrupt_file(
+            struct.pack("=I", 4) + b"/key" + struct.pack("=I", 8) + b"1234"
+        )
+        self._run_store_constructor_failure(
+            path,
+            "invalid length prefix at offset 8: 8 byte(s) requested but only "
+            "4 byte(s) remain",
+        )
+
+    def test_corrupt_file_invalid_length_prefix(self):
+        # A bogus length prefix must be rejected without attempting a
+        # multi-gigabyte allocation.
+        path = self._write_corrupt_file(
+            self._pack_record(b"/key", b"value")
+            + struct.pack("=I", 0xFFFFFFF0)
+            + b"\x00" * 8
+        )
+        self._run_store_constructor_failure(
+            path,
+            "invalid length prefix at offset 17: 4294967280 byte(s) requested "
+            "but only 8 byte(s) remain",
+        )
+
+    def test_corrupt_file_destruction_no_abort(self):
+        # A peer killed mid-write can leave a partial record at the end of an
+        # otherwise valid store file. Operations raise DistStoreError, and
+        # releasing the store afterwards (GC, destroy_process_group,
+        # interpreter exit) must not abort the process: ~FileStore() is
+        # noexcept and re-reads the same corrupt record.
+        path = self._write_corrupt_file(self._pack_record(b"/key", b"value"))
+        code = f"""
+import gc
+import torch.distributed as dist
+from torch.distributed import DistStoreError
+
+path = {path!r}
+store = dist.FileStore(path, 1)
+with open(path, "ab") as f:
+    f.write(b"\\x01\\x02")
+try:
+    store.get("key")
+except DistStoreError:
+    pass
+else:
+    raise AssertionError("expected DistStoreError")
+del store
+gc.collect()
+"""
+        self._run_subprocess(code)
+
     @property
     def num_keys_total(self):
         return 6
