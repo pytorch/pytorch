@@ -3,6 +3,7 @@ import functools
 
 import sympy
 
+import torch
 from torch._inductor import config
 from torch._inductor.codegen.simd import IterationRangesRoot, prefix_is_reduction
 from torch._inductor.codegen.triton import (
@@ -94,6 +95,15 @@ class TritonSplitScanKernel(TritonKernel):
 
         (dtype,) = dtypes
         (value,) = values
+
+        # torch.bool lowers to tl.int1. tl.reduce does not accept tl.int1, and
+        # the decoupled-lookback pack bitcasts the block value to
+        # tl.uint{bitwidth}. int1.primitive_bitwidth is 1, so that emits
+        # tl.uint1, which Triton does not define. Widen to int8 for the scan,
+        # matching the non-persistent bool reduction, then narrow back.
+        result_dtype = dtype
+        if dtype == torch.bool:
+            dtype = torch.int8
 
         dtype = upcast_compute_type(dtype)
         compute_type = triton_compute_type(dtype)
@@ -214,13 +224,18 @@ class TritonSplitScanKernel(TritonKernel):
             dtype=dtype,
             shape=scan_shape,
         )
-        return (
-            cse_compute(
-                f"tl.where(roffset == 0, {block_scan}, {combined_result})",
-                dtype=dtype,
-                shape=scan_shape,
-            ),
+        result = cse_compute(
+            f"tl.where(roffset == 0, {block_scan}, {combined_result})",
+            dtype=dtype,
+            shape=scan_shape,
         )
+        if result_dtype == torch.bool:
+            result = cse_compute(
+                f"{result}.to({self.dtype_to_str(result_dtype)})",
+                dtype=result_dtype,
+                shape=scan_shape,
+            )
+        return (result,)
 
     def _get_heuristic(self):
         return "split_scan"
