@@ -24,6 +24,7 @@
 #include <ATen/ops/_aminmax_native.h>
 #include <ATen/ops/_assert_async_native.h>
 #include <ATen/ops/_assert_scalar_native.h>
+#include <ATen/ops/_clamp_tensor_backward_native.h>
 #include <ATen/ops/_functional_assert_async_native.h>
 #include <ATen/ops/_functional_assert_scalar_native.h>
 #include <ATen/ops/_make_per_tensor_quantized_tensor.h>
@@ -75,6 +76,18 @@
 
 #include <utility>
 #endif
+
+namespace {
+// The dtypes the CPU and CUDA kernels dispatch on.
+void check_clamp_tensor_backward_dtype(c10::ScalarType t) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      t == c10::kFloat || t == c10::kDouble || t == c10::kHalf ||
+          t == c10::kBFloat16,
+      "_clamp_tensor_backward: expected a floating point common dtype ",
+      "(float, double, half or bfloat16), but got ",
+      t);
+}
+} // namespace
 
 namespace at::meta {
 
@@ -156,6 +169,38 @@ TORCH_META_FUNC2(clamp, Tensor)
   } else if (max) {
     build(CLAMP_CONFIG().add_const_input(*max));
   }
+}
+
+// Note [clamp.Tensor backward subgradient]
+// For two-sided clamp.Tensor, self gets 0 where self < min or self > max,
+// grad / 2 where self ties with min or max and min < max, and grad elsewhere.
+// Every comparison, min < max included, runs in one dtype: the common dtype
+// of grad, self, min and max. Under autograd that is the dtype forward clamp
+// compares in, result_type(self, min, max), and clamp_backward_min_max and
+// clamp_jvp compare in it too, so all gradients see the forward's ties. The
+// rule is written in the CPU and CUDA kernels, the fallback below and the
+// decomposition in torch/_decomp/decompositions.py; keep them in sync.
+// Under vmap, the clamp.Tensor batch rule promotes physical tensors, so a
+// batched 0-dim bound can promote a dimensioned self to a wider dtype of the
+// same category where eager does not. The forward and the self gradient then
+// compare in the wider dtype, while the min/max gradients and the JVP follow
+// the rule above.
+TORCH_META_FUNC(_clamp_tensor_backward)
+(const Tensor& grad_output,
+ const Tensor& self,
+ const Tensor& min,
+ const Tensor& max) {
+  build(TensorIteratorConfig()
+            .set_check_mem_overlap(true)
+            .add_output(maybe_get_output())
+            .add_const_input(grad_output)
+            .add_const_input(self)
+            .add_const_input(min)
+            .add_const_input(max)
+            .promote_inputs_to_common_dtype(true)
+            .cast_common_dtype_to_outputs(true)
+            .enforce_safe_casting_to_output(true));
+  check_clamp_tensor_backward_dtype(common_dtype());
 }
 
 TORCH_META_FUNC(clamp_max)(const Tensor& self, const Scalar& max) {
@@ -384,6 +429,8 @@ DEFINE_DISPATCH(
     mode_stub); // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 DEFINE_DISPATCH(
     clamp_stub); // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+DEFINE_DISPATCH(
+    clamp_tensor_backward_stub); // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 DEFINE_DISPATCH(
     clamp_scalar_stub); // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 DEFINE_DISPATCH(
@@ -960,6 +1007,73 @@ TORCH_IMPL_FUNC(clamp_Tensor_out)
   } else if (max) {
     minimum_stub(device_type(), *this);
   }
+}
+
+TORCH_IMPL_FUNC(_clamp_tensor_backward_out)
+(const Tensor& /*grad_output*/,
+ const Tensor& /*self*/,
+ const Tensor& /*min*/,
+ const Tensor& /*max*/,
+ const Tensor& /*grad_input*/) {
+  clamp_tensor_backward_stub(device_type(), *this);
+}
+
+// Fallback for backends without a clamp_tensor_backward_stub kernel, see
+// Note [clamp.Tensor backward subgradient]
+Tensor& _clamp_tensor_backward_out_default(
+    const Tensor& grad_output,
+    const Tensor& self,
+    const Tensor& min,
+    const Tensor& max,
+    Tensor& grad_input) {
+  const auto dtype = at::native::result_type({grad_output, self, min, max});
+  check_clamp_tensor_backward_dtype(dtype);
+  TORCH_CHECK(
+      canCast(dtype, grad_input.scalar_type()),
+      "_clamp_tensor_backward: result type ",
+      dtype,
+      " can't be cast to the desired output type ",
+      grad_input.scalar_type());
+  TORCH_CHECK(
+      grad_input.device() == grad_output.device(),
+      "_clamp_tensor_backward: expected grad_input on ",
+      grad_output.device(),
+      ", but got ",
+      grad_input.device());
+  if (grad_input.scalar_type() != dtype) {
+    // where_out needs the exact result dtype: compute, then cast into
+    // grad_input
+    const auto tmp =
+        _clamp_tensor_backward_default(grad_output, self, min, max);
+    at::native::resize_output(grad_input, tmp.sizes());
+    return grad_input.copy_(tmp);
+  }
+  const auto g = grad_output.to(dtype);
+  const auto s = self.to(dtype);
+  const auto lo = min.to(dtype);
+  const auto hi = max.to(dtype);
+  const auto tie = ((s == lo).logical_or(s == hi)).logical_and(lo < hi);
+  const auto inactive = (s < lo).logical_or(s > hi);
+  at::where_out(grad_input, tie, g / 2, g);
+  return grad_input.masked_fill_(inactive, 0);
+}
+
+// Functional kernel for XLA, Lazy and Sparse: no mutating ops, see Note
+// [CompositeExplicitAutogradNonFunctional Key]
+Tensor _clamp_tensor_backward_default(
+    const Tensor& grad_output,
+    const Tensor& self,
+    const Tensor& min,
+    const Tensor& max) {
+  const auto dtype = at::native::result_type({grad_output, self, min, max});
+  check_clamp_tensor_backward_dtype(dtype);
+  const auto g = grad_output.to(dtype);
+  const auto s = self.to(dtype);
+  const auto lo = min.to(dtype);
+  const auto hi = max.to(dtype);
+  const auto tie = ((s == lo).logical_or(s == hi)).logical_and(lo < hi);
+  const auto inactive = (s < lo).logical_or(s > hi);
+  return at::where(tie, g / 2, g).masked_fill(inactive, 0);
 }
 
 TORCH_IMPL_FUNC(clamp_max_out)
