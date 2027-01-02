@@ -11,6 +11,7 @@ from unittest.mock import patch
 import torch
 from torch._dynamo.device_interface import CudaInterface
 from torch._inductor.exc import InductorError
+from torch._inductor.heuristics.template.triton import XPUConfigHeuristic
 from torch._inductor.kernel.flex.flex_decoding import get_split_k
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
@@ -38,6 +39,7 @@ from torch.testing._internal.common_device_type import (
     IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED as TEST_ON_CUDA,
     IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED as TEST_ON_XPU,
     largeTensorTest,
+    onlyXPU,
     preserves_device_selection,
     skipCPUIf,
     skipCUDAIf,
@@ -1028,7 +1030,10 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.run_test(score_mod_scale, dtype, device=device)
 
     @supported_platform
-    @common_utils.parametrize("head_dim", [17, 24, 94, 121])
+    @common_utils.parametrize(
+        "head_dim",
+        [17, 24, 94, 96, 121, common_utils.subtest(576, decorators=[onlyXPU])],
+    )
     @parametrize_device_dtype("dtypes_fast")
     @common_utils.serialTest()
     def test_non_pow_2_headdim(self, device, dtype, head_dim):
@@ -1046,6 +1051,36 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             V_D=head_dim,
             device=device,
         )
+
+    @onlyXPU
+    @supported_platform
+    @common_utils.parametrize(
+        "head_dim,use_tma,chunk1", [(96, True, 32), (576, True, 64), (96, False, 0)]
+    )
+    def test_qk_head_dim_split(self, device, head_dim, use_tma, chunk1):
+        q = torch.randn(1, 8, 3, head_dim, device=device, dtype=torch.float16)
+        k = torch.randn(1, 2, 1024, head_dim, device=device, dtype=torch.float16)
+        v = torch.randn(1, 2, 1024, head_dim, device=device, dtype=torch.float16)
+
+        def fn(q, k, v):
+            # The passed chunk width must have no effect.
+            options = {"USE_TMA": use_tma, "QK_HEAD_DIM_CHUNK1": 16}
+            return flex_attention(q, k, v, enable_gqa=True, kernel_options=options)
+
+        # Force the split decision, so the test does not depend on the heuristic.
+        with patch.object(
+            XPUConfigHeuristic, "use_flex_head_dim_tiling", return_value=True
+        ):
+            out, code = run_and_get_code(torch.compile(fn, fullgraph=True), q, k, v)
+
+        code = "\n".join(code)
+        self.assertIn("SPLIT_KV : tl.constexpr", code)
+        self.assertIn(f"QK_HEAD_DIM_CHUNK1 : tl.constexpr = {chunk1}\n", code)
+        for name, uses_descriptor in (("k", use_tma), ("k1", chunk1 > 0)):
+            check = self.assertRegex if uses_descriptor else self.assertNotRegex
+            check(code, rf"tl\.load_tensor_descriptor\(\s*desc_{name}\s*,")
+        ref = flex_attention(q.float(), k.float(), v.float(), enable_gqa=True)
+        self.assertEqual(out, ref.half(), atol=5e-3, rtol=1e-2)
 
     @supported_platform
     @expectedFailure  # If we capture a tensor then we can perform a reduction on it, and that shouldn't be allowed

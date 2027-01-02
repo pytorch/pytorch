@@ -549,6 +549,48 @@ def is_power_of_2(n):
     return n != 0 and ((n & (n - 1)) == 0)
 
 
+MIN_HEAD_DIM_CHUNK = 16
+
+
+def exact_power_of_2_split(n):
+    """Return (c0, c1) when n is the sum of two powers of two c0 > c1 >= MIN_HEAD_DIM_CHUNK, else None."""
+    if n <= 0 or is_power_of_2(n):
+        return None
+    c0 = 1 << (n.bit_length() - 1)
+    c1 = n - c0
+    if not is_power_of_2(c1) or c1 < MIN_HEAD_DIM_CHUNK:
+        return None
+    return (c0, c1)
+
+
+def set_qk_head_dim_chunks(
+    kernel_options: dict[str, Any], qk_head_dim: int, allow_split: bool
+) -> None:
+    """
+    Sets the widths of the QK tile: two exact chunks when allow_split is set and
+    the head dim splits, else one padded chunk (QK_HEAD_DIM_CHUNK1 == 0). The
+    split follows from qk_head_dim; user-passed chunk widths are overwritten.
+    """
+    chunks = exact_power_of_2_split(qk_head_dim) if allow_split else None
+    if chunks is None:
+        chunks = (kernel_options["QK_HEAD_DIM_ROUNDED"], 0)
+    else:
+        # Exact QK chunks need no mask; a split implies descriptors, which bound V.
+        kernel_options["SAFE_HEAD_DIM"] = True
+    kernel_options["QK_HEAD_DIM_CHUNK0"], kernel_options["QK_HEAD_DIM_CHUNK1"] = chunks
+
+
+def resolve_fwd_kernel_options(kernel_options: dict[str, Any]) -> dict[str, Any]:
+    """Returns a copy with the fwd_ overrides applied and the bwd_ options dropped."""
+    resolved = kernel_options.copy()
+    for k in kernel_options:
+        if k.startswith("fwd_"):
+            resolved[k[4:]] = resolved.pop(k)
+        elif k.startswith("bwd_"):
+            resolved.pop(k)
+    return resolved
+
+
 def next_power_of_two(n):
     if n <= 0:
         return 1

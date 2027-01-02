@@ -20,7 +20,7 @@ from ...select_algorithm import (
     SymbolicGridFn,
     TritonTemplate,
 )
-from ...utils import can_use_tma, use_flex_tdm_descriptor
+from ...utils import can_use_tma, is_rocm, use_flex_tdm_descriptor
 from .common import (
     _flex_kernel_options_example,
     _flex_kernel_tuning_options,
@@ -32,7 +32,9 @@ from .common import (
     get_gqa_shared_heads,
     load_flex_template,
     maybe_realize,
+    resolve_fwd_kernel_options,
     set_head_dim_values,
+    set_qk_head_dim_chunks,
 )
 
 
@@ -286,7 +288,9 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
 
     kernel_options.setdefault("SM_SCALE", scale)
     if "SPLIT_KV" not in kernel_options:
-        kernel_options["SPLIT_KV"] = get_split_k(B, Hkv, seq_len_kv, device)
+        kernel_options["SPLIT_KV"] = V.choices.get_flex_decode_split_kv(
+            get_split_k(B, Hkv, seq_len_kv, device), seq_len_kv, device.type
+        )
     MAX_SPLIT_KV = kernel_options["SPLIT_KV"]
 
     # create config dependent intermediate buffers
@@ -336,7 +340,7 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
                     max(128, gqa_shared_heads),
                     gqa_shared_heads * (SPARSE_Q_BLOCK_SIZE & -SPARSE_Q_BLOCK_SIZE),
                 ),
-                1 if torch.xpu.is_available() else 16,
+                1 if device.type == "xpu" else 16,
             )
         ),
     )
@@ -362,21 +366,36 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     # Mark SPARSE_KV_BLOCK_SIZE as static shapes and add guards.
     SPARSE_KV_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_KV_BLOCK_SIZE)
 
-    original_kernel_options = kernel_options.copy()
+    # Resolved once: options, then descriptor use, then the QK chunk widths.
+    # CUDA and XPU decide descriptor use from the inputs alone. ROCm also needs
+    # the tile sizes, so it decides per config in the loop below.
+    fwd_kernel_options = resolve_fwd_kernel_options(kernel_options)
+    # ROCm reports device type "cuda", so route it exclusively. The generic
+    # probe excludes HIP only in its CUDA arm, so it can read true on a ROCm
+    # host and would then enable descriptors under NVIDIA's rules, skipping
+    # the ROCm floor, the gfx1250 probe and the operand policy.
+    tma_per_config = is_rocm() and device.type == "cuda"
+    use_tma: bool | None = None
+    if not tma_per_config:
+        # On by default only for XPU; CUDA has to request it.
+        requested = fwd_kernel_options.get("USE_TMA", device.type == "xpu")
+        use_tma = bool(requested) and can_use_tma(query, key, value)
+        fwd_kernel_options["USE_TMA"] = use_tma
+    set_qk_head_dim_chunks(
+        fwd_kernel_options,
+        head_dim,
+        allow_split=bool(use_tma)
+        and V.choices.use_flex_head_dim_tiling(
+            head_dim, dtype, device.type, decode=True
+        ),
+    )
 
     # Default config for warp specialization
     num_consumer_groups, num_buffers_warp_spec = 0, 0
     invalid_block_options: dict[str, Any] | None = None
 
     for conf in configs:
-        cur_kernel_options = original_kernel_options.copy()
-        # Remove prefix for forward kernels options and delete backward kernel options.
-        for k in list(cur_kernel_options.keys()):
-            if k.startswith("fwd_"):
-                v = cur_kernel_options.pop(k)
-                cur_kernel_options[k[4:]] = v
-            if k.startswith("bwd_"):
-                cur_kernel_options.pop(k)
+        cur_kernel_options = fwd_kernel_options.copy()
         # The decode kernel has no XCC remap.
         cur_kernel_options.pop("NUM_XCCS", None)
         # Performance tuning
@@ -420,15 +439,10 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
                 "num_buffers_warp_spec", num_buffers_warp_spec
             )
 
-        # A default of True means "absent": omission keeps automatic selection,
-        # while any explicit falsy value (False, 0, None) forces pointer loads.
-        tdm_requested = bool(cur_kernel_options.get("USE_TMA", True))
-
-        # ROCm reports device type "cuda", so route it exclusively. The generic
-        # probe excludes HIP only in its CUDA arm, so it can read true on a ROCm
-        # host and would then enable descriptors under NVIDIA's rules, skipping
-        # the ROCm floor, the gfx1250 probe and the operand policy.
-        if torch.version.hip is not None and key.get_device().type == "cuda":
+        if tma_per_config:
+            # A default of True means "absent": omission keeps automatic selection,
+            # while any explicit falsy value (False, 0, None) forces pointer loads.
+            tdm_requested = bool(cur_kernel_options.get("USE_TMA", True))
             cur_kernel_options["USE_TMA"] = tdm_requested and use_flex_tdm_descriptor(
                 key,
                 value,
@@ -443,12 +457,6 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
                     ),
                 ],
             )
-        else:
-            # Intel GPU enables TMA by default
-            cur_kernel_options.setdefault("USE_TMA", bool(torch.xpu.is_available()))
-
-            if cur_kernel_options["USE_TMA"] and not can_use_tma(query, key, value):
-                cur_kernel_options["USE_TMA"] = False
 
         # Add ROCm-specific parameters if they exist in the config
         for attrib in ["kpack", "matrix_instr_nonkdim", "waves_per_eu"]:
