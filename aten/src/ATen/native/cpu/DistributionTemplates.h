@@ -6,6 +6,7 @@
 #include <ATen/ExpandBase.h>
 #include <ATen/OpMathType.h>
 #include <ATen/core/DistributionsHelper.h>
+#include <ATen/cpu/vec/vec.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/cpu/Loops.h>
 #include <mutex>
@@ -136,11 +137,13 @@ struct NormalFill16<float, true> {
   }
 };
 
-#elif defined(__VSX__) || defined(CPU_CAPABILITY_VSX)
+#elif defined(__VSX__) || defined(CPU_CAPABILITY_VSX) || \
+    (defined(__aarch64__) && defined(AT_BUILD_ARM_VEC256_WITH_SLEEF))
 
+// Vectorized<float> has 4 lanes on NEON and 8 on VSX/SVE256.
 template <>
-struct NormalFill16<float, Vectorized<float>::size() == 8> {
-  using Vec = Vectorized<float>;
+struct NormalFill16<float, Vectorized<float>::size() == 4 || Vectorized<float>::size() == 8> {
+  using Vec = VectorizedN<float, 8 / Vectorized<float>::size()>;
   Vec mean_;
   Vec std_;
   Vec two_pi_ = Vec(2.0f * c10::pi<double>);
