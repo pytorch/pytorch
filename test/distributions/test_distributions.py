@@ -1706,6 +1706,90 @@ class TestDistributionsDevice(DistributionsTestCase):
             rtol=0,
         )
 
+    def test_geometric_large_logits_log_prob(self):
+        for logit in (10.0, 20.0):
+            logits = torch.tensor(logit, dtype=torch.float32, requires_grad=True)
+            value = torch.tensor(3.0, dtype=torch.float32)
+            log_prob = Geometric(logits=logits).log_prob(value)
+            log_prob.backward()
+
+            ref_logits = torch.tensor(
+                logit, dtype=torch.float64, device="cpu", requires_grad=True
+            )
+            ref_log_prob = torch.nn.functional.logsigmoid(
+                ref_logits
+            ) + 3.0 * torch.nn.functional.logsigmoid(-ref_logits)
+            ref_log_prob.backward()
+
+            self.assertTrue(torch.isfinite(log_prob))
+            self.assertTrue(torch.isfinite(logits.grad))
+            self.assertEqual(log_prob.item(), ref_log_prob.item(), atol=1e-4, rtol=1e-5)
+            self.assertEqual(
+                logits.grad.item(), ref_logits.grad.item(), atol=1e-4, rtol=1e-5
+            )
+
+        logits_zero = torch.tensor(20.0, dtype=torch.float32, requires_grad=True)
+        log_prob_zero = Geometric(logits=logits_zero).log_prob(
+            torch.tensor(0.0, dtype=torch.float32)
+        )
+        log_prob_zero.backward()
+        ref_log_prob_zero = -math.log1p(math.exp(-20.0))
+        ref_grad_zero = math.exp(-20.0) / (1.0 + math.exp(-20.0))
+        self.assertTrue(torch.isfinite(log_prob_zero))
+        self.assertTrue(torch.isfinite(logits_zero.grad))
+        self.assertEqual(log_prob_zero.item(), ref_log_prob_zero, atol=1e-6, rtol=1e-5)
+        self.assertEqual(logits_zero.grad.item(), ref_grad_zero, atol=1e-6, rtol=1e-5)
+
+        inf_logits = torch.tensor(inf, dtype=torch.float32)
+        self.assertEqual(
+            Geometric(logits=inf_logits).log_prob(
+                torch.tensor(0.0, dtype=torch.float32)
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            Geometric(logits=inf_logits).log_prob(
+                torch.tensor(1.0, dtype=torch.float32)
+            ),
+            -inf,
+        )
+
+        probs_dist = Geometric(torch.tensor(1.0, dtype=torch.float32))
+        _ = probs_dist.logits
+        self.assertEqual(
+            probs_dist.log_prob(torch.tensor(0.0, dtype=torch.float32)), 0.0
+        )
+        self.assertEqual(
+            probs_dist.log_prob(torch.tensor(1.0, dtype=torch.float32)), -inf
+        )
+        expanded_probs_dist = probs_dist.expand((2,))
+        self.assertEqual(
+            expanded_probs_dist.log_prob(torch.tensor(1.0, dtype=torch.float32)),
+            torch.full((2,), -inf, dtype=torch.float32),
+        )
+
+        logits_dist = Geometric(logits=torch.tensor(20.0, dtype=torch.float32))
+        _ = logits_dist.probs
+        logits_log_prob = logits_dist.log_prob(torch.tensor(3.0, dtype=torch.float32))
+        self.assertTrue(torch.isfinite(logits_log_prob))
+        self.assertEqual(logits_log_prob.item(), -60.0, atol=1e-4, rtol=1e-5)
+
+        for expanded_logits_dist in (
+            logits_dist.expand((2,)),
+            Geometric(logits=torch.tensor(20.0, dtype=torch.float32)).expand((2,)),
+        ):
+            expanded_log_prob = expanded_logits_dist.log_prob(
+                torch.tensor(3.0, dtype=torch.float32)
+            )
+            self.assertEqual(expanded_log_prob.shape, torch.Size([2]))
+            self.assertTrue(torch.isfinite(expanded_log_prob).all())
+            self.assertEqual(
+                expanded_log_prob,
+                torch.full((2,), -60.0, dtype=torch.float32),
+                atol=1e-4,
+                rtol=1e-5,
+            )
+
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_geometric_sample(self):
         set_rng_seed(0)  # see Note [Randomized statistical tests]
