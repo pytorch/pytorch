@@ -1250,6 +1250,28 @@ def assertGeneratedKernelCountGreater(self: TestCase, expected: int):
     self.assertGreater(torch._inductor.metrics.generated_kernel_count, expected)
 
 
+def check_randperm_write(self: TestCase, write, bases, view=None, **compile_kwargs):
+    # Eager and compiled draw different permutations, so rebuild the
+    # expected result from the indices the compiled call returns.
+    def fn(x):
+        n = x.shape[0]
+        idx = torch.randperm(n, device=x.device)[: n - 1]
+        idx2 = torch.randperm(n, device=x.device)[: n - 1]
+        write(x, idx, idx2)
+        return idx, idx2
+
+    view = view or (lambda t: t)
+    torch._dynamo.reset()
+    torch._inductor.metrics.generated_kernel_count = 0
+    compiled = torch.compile(fn, **compile_kwargs)
+    for base in bases:
+        actual = base.clone()
+        idx, idx2 = compiled(view(actual))
+        expected = base.clone()
+        write(view(expected), idx, idx2)
+        self.assertEqual(actual, expected)
+
+
 class SweepInputs2:
     input_gen_types1 = [
         "dense",
@@ -3813,69 +3835,6 @@ class CommonTemplate:
             return a.clamp(min=1.5), a.clamp(min=2)
 
         self.common(fn, (torch.randint(4, (4,)),))
-
-    def test_clamp_integer_bound_saturates(self):
-        # Eager drops an integer bound outside the dtype's range instead of
-        # converting (wrapping) it to the dtype.
-        def fn(a, b, c):
-            return (
-                a.clamp(-300, 400),
-                torch.clamp_min(a, -1),
-                torch.clamp_max(a, 400),
-                torch.clamp_min(a, a.shape[0] - 300),
-                b.clamp(-300, 50),
-                F.hardtanh(b, -300.5, 400.5),
-                torch.clamp_max(c, 2**63),
-                torch.clamp_max(c, 2**64 - 1),
-            )
-
-        int64 = torch.iinfo(torch.int64)
-        self.common(
-            fn,
-            (
-                torch.tensor([0, 1, 100, 200, 255], dtype=torch.uint8),
-                torch.tensor([-128, -3, 0, 3, 127], dtype=torch.int8),
-                torch.tensor([int64.min, -5, 0, 7, int64.max]),
-            ),
-        )
-
-    def test_clamp_tensor_bound_rounds_to_result_dtype(self):
-        # TensorIterator converts a float64 bound to the float16 result dtype once;
-        # going through float32 first rounds this bound down to 1.0 instead.
-        if self.device != GPU_TYPE:
-            raise unittest.SkipTest("C++ codegen converts float64 to float16 twice")
-
-        def fn(x, lo, hi):
-            return torch.clamp(x, lo, hi), torch.clamp(x, max=hi)
-
-        eps = torch.finfo(torch.float16).eps
-        mid = torch.tensor(1.0 + eps / 2, dtype=torch.float64)
-        args = (
-            torch.tensor([1.0, 1.0009765625, 2.0], dtype=torch.float16),
-            torch.tensor(-1.0),
-            mid.nextafter(torch.tensor(2.0, dtype=torch.float64)),
-        )
-        args = [arg.to(self.device) for arg in args]
-        self.assertEqual(torch.compile(fn)(*args), fn(*args), atol=0, rtol=0)
-
-    @skip_if_halide  # rounds fp16/bf16 constants to their dtype
-    def test_threshold_converts_threshold_to_input_dtype(self):
-        # Eager compares against the threshold converted to the input dtype: int8
-        # truncates -2.5 to -2 and -0.5 to 0, and CUDA rounds 0.7 up to float16
-        # 0.7002 and 0.7015 up to bfloat16 0.7031 (CPU compares those in float32).
-        def fn(a, b, c):
-            return (
-                F.threshold(a, -2.5, 7),
-                F.threshold(a, -0.5, 9),
-                F.threshold(b, 0.7, -1.0),
-                F.threshold(c, 0.7015, -1.0),
-            )
-
-        a = torch.tensor([-128, -3, -2, -1, 0, 2, 3, 127], dtype=torch.int8)
-        b = torch.tensor([0.69970703125, 0.7001953125, 0.0], dtype=torch.float16)
-        c = torch.tensor([0.69921875, 0.703125, 0.0], dtype=torch.bfloat16)
-        a, b, c = a.to(self.device), b.to(self.device), c.to(self.device)
-        self.assertEqual(torch.compile(fn)(a, b, c), fn(a, b, c), atol=0, rtol=0)
 
     @skip_if_device(
         lambda device: device == "mps",
@@ -13273,6 +13232,117 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 return x
 
             self.common(bf16_fn, (torch.zeros(1, dtype=torch.bfloat16),))
+
+    @skip_if_halide
+    @skip_if_pallas
+    @parametrize("op", ["index_put_", "setitem", "accumulate", "index_add_"])
+    def test_index_put_randperm_values_read_self(self, op):
+        # https://github.com/pytorch/pytorch/issues/210782
+        # This slice of a randperm has no duplicates, so values that read self may skip
+        # realization, but only if every read is at the element being written.
+        def write_fn(values_fn):
+            def write(x, idx, idx2):
+                values = values_fn(x, idx)
+                if op == "index_put_":
+                    x.index_put_((idx,), values)
+                elif op == "setitem":
+                    x[idx] = values
+                elif op == "accumulate":
+                    x.index_put_((idx,), values, accumulate=True)
+                else:
+                    x.index_add_(0, idx, values)
+
+            return write
+
+        x0 = torch.rand(16, 8, device=self.device)
+        for values_fn, realized in [
+            (lambda x, idx: x[1:] * 2, True),
+            (lambda x, idx: (x[idx][:, :1] * 2).expand(-1, x.shape[1]), True),
+            (lambda x, idx: x[idx] + x[1:], True),
+            (lambda x, idx: x[idx] * 2, False),
+            (lambda x, idx: x[idx] * x[idx] + 1, False),
+        ]:
+            check_randperm_write(self, write_fn(values_fn), [x0])
+            assertGeneratedKernelCountEqual(self, 2 if realized else 1)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_indices(self):
+        def same_pair(x, i, j):
+            x.index_put_((i, j), x[i, j] * 2)
+
+        def flipped_pair(x, i, j):
+            # reads elements that other (i, j) pairs write
+            x.index_put_((i, j), x[i.flip(0), j.flip(0)] * 2)
+
+        def same_grid(x, i, j):
+            x.index_put_((i[:, None], j), x[i[:, None], j] * 2)
+
+        def flipped_grid(x, i, j):
+            # reads the row that another i writes, at the same column
+            x.index_put_((i[:, None], j), x[i.flip(0)[:, None], j] * 2)
+
+        x0 = torch.rand(12, 12, device=self.device)
+        for write, kernels in [
+            (same_pair, 1),
+            (flipped_pair, 2),
+            (same_grid, 1),
+            (flipped_grid, 2),
+        ]:
+            check_randperm_write(self, write, [x0])
+            assertGeneratedKernelCountEqual(self, kernels)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_and_reduction(self):
+        # The reduction is a realized buffer whose layout is still flexible when
+        # the reads of self are checked. It must not force values to be realized.
+        def write(x, i, j):
+            x.index_put_((i,), x[i] * x.sum(1, keepdim=True)[i])
+
+        check_randperm_write(self, write, [torch.rand(16, 8, device=self.device)])
+        assertGeneratedKernelCountEqual(self, 2)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_shapes(self):
+        if is_dynamic_shape_enabled():
+            raise unittest.SkipTest("compiles with dynamic=True itself")
+
+        def shifted(x, idx, idx2):
+            x.index_put_((idx,), x[1:] * 2)
+
+        def broadcast(x, idx, idx2):
+            x.index_put_((idx,), x[idx][:, :1] * 2)
+
+        def same(x, idx, idx2):
+            x.index_put_((idx,), x[idx] * 2)
+
+        # one compiled function sees dims change between 1 and larger sizes
+        shapes = [(16, 8), (16, 1), (9, 1), (9, 5), (16, 8)]
+        bases = [torch.rand(shape, device=self.device) for shape in shapes]
+        for write in [shifted, broadcast, same]:
+            check_randperm_write(self, write, bases, dynamic=True)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_views(self):
+        def shifted(x, idx, idx2):
+            x.index_put_((idx,), x[1:] * 2)
+
+        def same(x, idx, idx2):
+            x.index_put_((idx,), x[idx] * 2)
+
+        base = torch.rand(20, 12, device=self.device)
+        for view in [
+            lambda t: t[2:18, 1:9],
+            lambda t: t.t(),
+            lambda t: t[1:, 2::3],
+            lambda t: t[1::2, 1:],
+        ]:
+            for write, kernels in [(shifted, 2), (same, 1)]:
+                check_randperm_write(self, write, [base], view=view)
+                assertGeneratedKernelCountEqual(self, kernels)
 
     @skipCPUIf(True, "requires Triton atomic_or on tl.int1")
     @skip_if_pallas

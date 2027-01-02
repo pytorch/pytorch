@@ -2826,6 +2826,13 @@ PyObject* initModule() {
     return torch::fast_parse::g_fast_parse_enabled.load(
         std::memory_order_relaxed);
   });
+  py_module.def("_set_fast_parse_hit_counting", [](bool enabled) {
+    torch::fast_parse::g_fast_parse_hits.store(
+        enabled ? 0 : -1, std::memory_order_relaxed);
+  });
+  py_module.def("_get_fast_parse_hits", []() {
+    return torch::fast_parse::g_fast_parse_hits.load(std::memory_order_relaxed);
+  });
 
   {
     using at::impl::FakeDispatchCategory;
@@ -4114,6 +4121,14 @@ Example::
 
 namespace torch::fast_parse {
 std::atomic<bool> g_fast_parse_enabled{true};
+std::atomic<int64_t> g_fast_parse_hits{-1};
+void record_fast_parse_hit_slow() {
+  int64_t v = g_fast_parse_hits.load(std::memory_order_relaxed);
+  while (v >= 0 &&
+         !g_fast_parse_hits.compare_exchange_weak(
+             v, v + 1, std::memory_order_relaxed)) {
+  }
+}
 } // namespace torch::fast_parse
 
 // Checks that the _C shared library isn't initialized multiple times. This

@@ -1214,8 +1214,13 @@ def _debug_validate_fw_output_descriptors(
                     f"expected FwOut.{seg.name}"
                 )
     descs = output_node.meta.get("desc")
-    if not isinstance(descs, (list, tuple)) or len(descs) != len(outputs):
+    if descs is None:
         return
+    if not isinstance(descs, (list, tuple)):
+        raise AssertionError(
+            f"Expected forward output desc to be a list or tuple, got {type(descs)}"
+        )
+    fw_layout.check_len(descs)
     for seg in fw_layout.segments:
         expected = _FW_OUT_EXPECTED_DESCS[seg]
         for desc in fw_layout.extract(seg, descs):
@@ -1292,11 +1297,13 @@ def _categorize_saved_tensors_for_backward(
             # and opaque objects.
             if seg is FwOut.SAVED_TENSORS_NO_VC:
                 num_tensors_saved_with_no_vc_check += 1
-            if (
-                isinstance(node, torch.fx.Node)
-                and "val" in getattr(node, "meta", {})
-                and isinstance(node.meta["val"], torch.Tensor)
-            ):
+            if "val" in node.meta:
+                val = node.meta["val"]
+                if not isinstance(val, torch.Tensor):
+                    raise AssertionError(
+                        f"expected saved tensor node {node.name!r} to have Tensor val, "
+                        f"got {type(val)}"
+                    )
                 if node.name in bw_copy_dsts and node.name in input_idx:
                     saved_tensor_inputs_mutated_in_bw[
                         len(saved_tensor_is_graph_input)
@@ -1309,7 +1316,7 @@ def _categorize_saved_tensors_for_backward(
                 # record dynamic tensor activations
                 dynamic_dims: set[int] = {
                     dim
-                    for dim, size in enumerate(node.meta["val"].shape)
+                    for dim, size in enumerate(val.shape)
                     if not isinstance(size, int)
                 }
                 if dynamic_dims:
@@ -1317,9 +1324,6 @@ def _categorize_saved_tensors_for_backward(
                         len(saved_tensor_is_graph_input) - 1
                     ] = dynamic_dims
             else:
-                # Synthetic or custom-partitioned saved outputs without Tensor val
-                # metadata still occupy a saved-tensor slot; mark as non-input so
-                # saved_tensor_is_graph_input stays aligned with num_tensors_saved_for_bw.
                 saved_tensor_is_graph_input.append(False)
 
     fw_metadata.num_symints_saved_for_bw = num_symints_saved_for_bw
