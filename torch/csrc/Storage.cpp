@@ -127,6 +127,11 @@ static PyObject* THPStorage_pynew(
   if (allocator_opt.has_value()) {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     allocator = reinterpret_cast<c10::Allocator*>(allocator_opt.value());
+    TORCH_CHECK(
+        c10::IsRegisteredAllocator(allocator),
+        THPStorageStr,
+        "(): 'allocator' must be the address of a registered c10::Allocator, ",
+        "not a data pointer such as the one returned by data_ptr()");
   } else if (device_opt.has_value()) {
     at::Device device = device_opt.value();
     torch::utils::maybe_initialize_device(device);

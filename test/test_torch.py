@@ -10202,6 +10202,15 @@ class TestTorch(TestCase):
             with self.assertRaisesRegex(RuntimeError, r'Not available for CUDA storage'):
                 storage_class._new_shared_filename(0, 0, 0)
 
+    # https://github.com/pytorch/pytorch/issues/169210
+    def test_untyped_storage_invalid_allocator(self):
+        data = torch.zeros(5, dtype=torch.int32)
+        for allocator in (data.untyped_storage().data_ptr(), 0, 1):
+            for args in ((), (4,), ([1, 2],)):
+                with self.subTest(allocator=allocator, args=args):
+                    with self.assertRaisesRegex(RuntimeError, "must be the address of a registered c10::Allocator"):
+                        torch.UntypedStorage(*args, allocator=allocator)
+
     def test_storage_casts(self):
         storage = torch.IntStorage([-1, 0, 1, 2, 3, 4])
         self.assertEqual(storage.size(), 6)
