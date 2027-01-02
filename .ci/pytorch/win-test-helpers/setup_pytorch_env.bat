@@ -29,6 +29,12 @@ popd
 
 set DISTUTILS_USE_SDK=1
 
+if "%USE_ASAN%"=="1" (
+    rem Python does not search PATH for extension DLLs. Stage ASan only in the test copy.
+    copy /Y "%VCToolsInstallDir%bin\Hostx64\x64\clang_rt.asan_dynamic-x86_64.dll" "%TMP_DIR_WIN%\build\torch\lib\"
+    if errorlevel 1 exit /b 1
+)
+
 if not "%USE_CUDA%"=="1" goto cuda_build_end
 
 set CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v%CUDA_VERSION%

@@ -90,13 +90,21 @@ if(USE_XPU)
   add_compile_definitions(${XPU_HOST_CXX_DEFINITIONS})
 endif()
 
+if(USE_ASAN OR USE_LSAN OR USE_TSAN)
+  find_package(Sanitizer REQUIRED)
+  if(USE_ASAN AND TARGET Sanitizer::address AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    # MSVC requires matching STL annotations in all linked objects, including
+    # bundled dependencies such as Protobuf that don't link Sanitizer::address.
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address>)
+  endif()
+endif()
+
 # ---[ Custom Protobuf
 if(CAFFE2_CMAKE_BUILDING_WITH_MAIN_REPO)
   include(${CMAKE_CURRENT_LIST_DIR}/ProtoBuf.cmake)
 endif()
 
 if(USE_ASAN OR USE_LSAN OR USE_TSAN)
-  find_package(Sanitizer REQUIRED)
   if(USE_ASAN)
     if(TARGET Sanitizer::address)
       list(APPEND Caffe2_DEPENDENCY_LIBS Sanitizer::address)

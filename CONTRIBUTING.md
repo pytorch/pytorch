@@ -1551,6 +1551,28 @@ If you are working on the CUDA code, here are some useful CUDA debugging tips:
 For building from source on Windows, consult
 [our documentation](https://pytorch.org/docs/stable/notes/windows.html) on it.
 
+To build with MSVC AddressSanitizer (ASan), install the **C++ AddressSanitizer**
+component in Visual Studio and run the following in an **x64 Native Tools Command
+Prompt** with your Python environment activated:
+
+```bat
+set USE_ASAN=1
+set USE_CUDA=0
+python -m pip install -e . -v --no-build-isolation
+```
+
+Python does not search `PATH` for dependencies of extension modules on Windows.
+In the same prompt, register the compiler's ASan runtime directory before
+importing PyTorch and keep the returned handle alive:
+
+```python
+import os
+from pathlib import Path
+
+asan_dir = os.add_dll_directory(Path(os.environ["VCToolsInstallDir"]) / "bin/Hostx64/x64")
+import torch
+```
+
 Occasionally, you will write a patch which works on Linux, but fails CI on Windows.
 There are a few aspects in which MSVC (the Windows compiler toolchain we use) is stricter
 than Linux, which are worth keeping in mind when fixing these problems.
