@@ -2,6 +2,10 @@
 
 #include <sys/types.h>
 
+#ifdef _WIN32
+#include <filesystem>
+#endif
+
 #include <mutex>
 #include <unordered_map>
 
@@ -12,6 +16,10 @@ namespace c10d {
 class TORCH_API FileStore : public Store {
  public:
   explicit FileStore(std::string path, int numWorkers);
+
+#ifdef _WIN32
+  FileStore(std::string path, int numWorkers, std::filesystem::path nativePath);
+#endif
 
   c10::intrusive_ptr<Store> clone() override;
 
@@ -50,7 +58,18 @@ class TORCH_API FileStore : public Store {
  protected:
   int64_t addHelper(const std::string& key, int64_t i);
 
+  const auto& nativePath() const noexcept {
+#ifdef _WIN32
+    return nativePath_;
+#else
+    return path_;
+#endif
+  }
+
   std::string path_;
+#ifdef _WIN32
+  const std::filesystem::path nativePath_;
+#endif
   off_t pos_{0};
 
   int numWorkers_;
