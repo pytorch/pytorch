@@ -997,6 +997,14 @@ class DistributedDataParallel(Module, Joinable):
             self.forward_sync_buffers = effective_broadcast
             init_sync_buffers = effective_broadcast
         self.find_unused_parameters = find_unused_parameters
+        if self._use_python_reducer and find_unused_parameters:
+            self._log_and_throw(
+                ValueError,
+                "find_unused_parameters=True is not supported with "
+                'torch._dynamo.config.optimize_ddp="python_reducer". '
+                'Use torch._dynamo.config.optimize_ddp="ddp_optimizer" or '
+                "False instead.",
+            )
         # Unlike the existing synchronization flags, this is a property because
         # updates must be validated and forwarded to the C++ reducer.
         self._require_manual_backward_finalization = False
