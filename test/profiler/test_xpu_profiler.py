@@ -3,6 +3,8 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections import defaultdict
@@ -15,6 +17,7 @@ from torch.testing._internal.common_utils import (
     TEST_XPU,
     TestCase,
 )
+from torch.testing._internal.common_xpu import _pti_version_at_least
 
 
 Verbose = False
@@ -334,6 +337,48 @@ class XpuProfilerTest(TestCase):
             "ac2g flow(s) finish off the device (should end on a GPU track): "
             f"{[(e.get('pid'), e.get('tid')) for e in off_device][:3]}",
         )
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    @unittest.skipIf(torch.xpu.device_count() < 2, "test requires two XPUs")
+    def test_peer_to_peer_memcpy(self):
+        if not torch.xpu.can_device_access_peer(1, 0):
+            self.skipTest("device 1 cannot access device 0")
+        # On Max Series a copy between devices is a copy kernel, not a memory
+        # copy, unless the copy engine is requested. That setting is read once
+        # per process, so the copy is profiled in a fresh one.
+        script = """
+import json, os, tempfile, torch
+src = torch.ones(1024, device="xpu:1")
+with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.XPU]) as p:
+    src.to("xpu:0")
+    torch.xpu.synchronize(1)
+with tempfile.TemporaryDirectory() as tmp:
+    trace = os.path.join(tmp, "trace.json")
+    p.export_chrome_trace(trace)
+    with open(trace) as f:
+        events = json.load(f)["traceEvents"]
+print(json.dumps([e for e in events if "fromDevice" in e.get("args", {})]))
+"""
+        env = {**os.environ, "TORCH_XPU_USE_COPY_ENGINE": "1"}
+        cmd = [sys.executable, "-c", script]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertTrue(lines, f"no output, stderr: {proc.stderr}")
+        copies = json.loads(lines[-1])
+        self.assertEqual(len(copies), 1, f"peer-to-peer copies: {copies}")
+        # PyTorch runs a copy between devices on the source device, so that
+        # device both executes the copy and holds its track.
+        copy = copies[0]
+        args = copy["args"]
+        self.assertEqual(copy["cat"], "gpu_memcpy")
+        self.assertNotEqual(args["fromDevice"], args["toDevice"])
+        self.assertEqual(copy["pid"], args["fromDevice"])
+        # Below PTI 1.3 no record names the device that ran the copy. From
+        # 1.3 on, inDevice also needs a plugin built against headers with the
+        # v3 record, and it then equals the pid checked above.
+        if not _pti_version_at_least(1, 3, 0):
+            self.assertNotIn("inDevice", args)
 
 
 if __name__ == "__main__":
