@@ -48,7 +48,10 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, xfailIfSM89
-from torch.testing._internal.common_device_type import skipCUDAIf
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipCUDAIf,
+)
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -4091,6 +4094,30 @@ class TestPatternMatcher(TestCase):
         )
         compiled_fn(x, y)
         self.assertEqual(counter, 1)
+
+
+class TestScaledSoftmaxPrecisionCasts(TestCase):
+    @inductor_config.patch(fx_graph_cache=False, emulate_precision_casts=True)
+    def test_scaled_softmax_fp16_matches_eager(self, device):
+        def mul_softmax(t):
+            return (t * 8.0).softmax(dim=-1)
+
+        def div_softmax(t):
+            return (t / 0.125).softmax(dim=-1)
+
+        x = torch.tensor([[10000.0, 10000.0]], dtype=torch.float16, device=device)
+        for fn in (mul_softmax, div_softmax):
+            torch._dynamo.reset()
+            counters.clear()
+            expected = fn(x)
+            actual = torch.compile(fn)(x)
+            self.assertTrue(torch.isnan(expected).all().item())
+            self.assertTrue(torch.isnan(actual).all().item())
+            torch.testing.assert_close(actual, expected, equal_nan=True)
+            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+
+
+instantiate_device_type_tests(TestScaledSoftmaxPrecisionCasts, globals())
 
 
 @inductor_config.patch(fx_graph_cache=False)
