@@ -2393,6 +2393,118 @@ class TestSDPAPatternRewriterTemplate(TestCase):
             check_train=True,
         )
 
+    @staticmethod
+    def _run_sfdp_pattern_15(q, k, v, attn_mask, eq_target=0):
+        bs = q.size(0)
+        k_len = k.size(1)
+        qp = q.permute([0, 2, 1, 3])
+        kp = k.permute([0, 2, 1, 3])
+        vp = v.permute([0, 2, 1, 3])
+        scores = (qp @ kp.transpose(-2, -1)).div(math.sqrt(q.size(-1)))
+        fill_value = torch.full(
+            (), -float("inf"), dtype=q.dtype, device=q.device
+        )
+        m = (attn_mask == eq_target).view((bs, 1, 1, k_len)).expand_as(scores)
+        return torch.softmax(scores.masked_fill(m, fill_value), dim=-1) @ vp
+
+    @staticmethod
+    def _run_sfdp_pattern_20(q, k, v, attn_mask, eq_target=0):
+        bs = q.size(0)
+        k_len = k.size(1)
+        qp = q.permute([0, 2, 1, 3]).div(math.sqrt(q.size(-1)))
+        kp = k.permute([0, 2, 1, 3])
+        vp = v.permute([0, 2, 1, 3])
+        scores = qp @ kp.transpose(-2, -1)
+        fill_value = torch.full(
+            (), -float("inf"), dtype=q.dtype, device=q.device
+        )
+        m = (attn_mask == eq_target).view((bs, 1, 1, k_len)).expand_as(scores)
+        weights = torch.nn.functional.dropout(
+            torch.softmax(scores.masked_fill(m, fill_value), dim=-1),
+            p=0.0,
+            training=False,
+        )
+        return weights @ vp
+
+    @torch._inductor.config.patch("fx_graph_cache", False)
+    def _test_sfdp_15_17_20_non_binary_masks(self, dtype):
+        from torch._inductor.fx_passes import fuse_attention
+
+        tol = 5e-3 if dtype == torch.float16 else 1e-4
+        torch.manual_seed(0)
+        q = torch.randn((2, 4, 2, 8), device=self.device, dtype=dtype)
+        k = torch.randn((2, 4, 2, 8), device=self.device, dtype=dtype)
+        v = torch.randn((2, 4, 2, 8), device=self.device, dtype=dtype)
+        inv_scale = math.sqrt(q.size(-1))
+
+        masks = [
+            torch.tensor(
+                [[1, 2, 0, 0], [1, 2, 3, 0]],
+                device=self.device,
+                dtype=torch.int64,
+            ),
+            torch.tensor(
+                [[0.5, 1.0, 0.0, 0.0], [2.0, 0.5, 1.0, 0.0]],
+                device=self.device,
+                dtype=torch.float32,
+            ),
+            torch.tensor(
+                [[-1, 2, 0, 0], [-3, 1, 2, 0]],
+                device=self.device,
+                dtype=torch.int64,
+            ),
+            torch.tensor(
+                [[True, True, False, False], [True, True, True, False]],
+                device=self.device,
+                dtype=torch.bool,
+            ),
+        ]
+
+        for fn in (self._run_sfdp_pattern_15, self._run_sfdp_pattern_20):
+            for mask in masks:
+                torch._dynamo.reset()
+                counters.clear()
+                with torch.no_grad():
+                    ref = fn(q, k, v, mask)
+                    comp = torch.compile(fn, fullgraph=True)(q, k, v, mask)
+                self.assertGreaterEqual(
+                    counters["inductor"]["fuse_attention"], 1
+                )
+                self.assertEqual(ref, comp, atol=tol, rtol=tol)
+
+        for mask in masks:
+            with torch.no_grad():
+                ref17 = fuse_attention._sfdp_pattern_17(
+                    q, k, v, mask, inv_scale, 0.0
+                )
+                rep17 = fuse_attention._sfdp_replacement_17(
+                    q, k, v, mask, inv_scale, 0.0
+                )
+            self.assertEqual(ref17, rep17, atol=tol, rtol=tol)
+
+    @torch._inductor.config.patch("fx_graph_cache", False)
+    def _test_sfdp_15_20_rejects_nonzero_eq_scalar(self, dtype):
+        tol = 5e-3 if dtype == torch.float16 else 1e-5
+        torch.manual_seed(0)
+        q = torch.randn((2, 4, 2, 8), device=self.device, dtype=dtype)
+        k = torch.randn((2, 4, 2, 8), device=self.device, dtype=dtype)
+        v = torch.randn((2, 4, 2, 8), device=self.device, dtype=dtype)
+        mask = torch.tensor(
+            [[1, 2, 0, 0], [1, 2, 3, 0]],
+            device=self.device,
+            dtype=torch.int64,
+        )
+        for fn in (self._run_sfdp_pattern_15, self._run_sfdp_pattern_20):
+            torch._dynamo.reset()
+            counters.clear()
+            with torch.no_grad():
+                ref = fn(q, k, v, mask, eq_target=2)
+                comp = torch.compile(fn, fullgraph=True)(
+                    q, k, v, mask, eq_target=2
+                )
+            self.assertEqual(counters["inductor"]["fuse_attention"], 0)
+            self.assertEqual(ref, comp, atol=tol, rtol=tol)
+
 
 class TestSDPAPatternRegistration(TestCase):
     def test_inference_only_patterns_not_registered_for_training(self):
@@ -2751,6 +2863,15 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
             finally:
                 torch.backends.cuda.matmul.fp32_precision = orig
 
+        test_sfdp_15_17_20_non_binary_masks_gpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sfdp_15_17_20_non_binary_masks,
+            dtype=torch.float16,
+        )
+        test_sfdp_15_20_rejects_nonzero_eq_scalar_gpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sfdp_15_20_rejects_nonzero_eq_scalar,
+            dtype=torch.float16,
+        )
+
     class SDPAPatternRewriterGpuDynamicTests(SDPAPatternRewriterGpuTests):
         use_static_shapes = False
 
@@ -2872,6 +2993,14 @@ if RUN_CPU:
         )
         test_sdpa_rewriter_32_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_32
+        )
+        test_sfdp_15_17_20_non_binary_masks_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sfdp_15_17_20_non_binary_masks,
+            dtype=torch.float32,
+        )
+        test_sfdp_15_20_rejects_nonzero_eq_scalar_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sfdp_15_20_rejects_nonzero_eq_scalar,
+            dtype=torch.float32,
         )
 
     class SDPAPatternRewriterCpuDynamicTests(SDPAPatternRewriterCpuTests):
