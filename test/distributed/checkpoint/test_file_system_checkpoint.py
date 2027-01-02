@@ -23,14 +23,14 @@ from torch.distributed.checkpoint import (
 )
 from torch.distributed.checkpoint._extension import ZStandard
 from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
-    requires_accelerator_dist_backend,
     skip_if_lt_x_gpu,
     TEST_SKIPS,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
@@ -48,10 +48,6 @@ from torch.testing._internal.distributed.checkpoint_utils import (
     Rot13Example,
     with_temp_dir,
 )
-
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-backend = torch.distributed.get_default_backend_for_device(device_type)
 
 
 if TEST_WITH_DEV_DBG_ASAN:
@@ -116,6 +112,8 @@ class MyShardedModel3(torch.nn.Module):
 
 
 class TestDistributedStateDictSaveLoad(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_read_write_only_tensor(self) -> None:
         with tempfile.TemporaryDirectory() as path:
             state_dict_to_save = MyTestModule().state_dict()
@@ -173,7 +171,7 @@ class _CheckpointContinuousTest(MultiProcContinuousTest):
 
     @classmethod
     def backend_str(cls, device) -> str:
-        return backend
+        return dist.get_default_backend_for_device(device)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
@@ -184,10 +182,12 @@ class _CheckpointContinuousTest(MultiProcContinuousTest):
 
 
 class TestDistributedStateDictSaveLoadWithSharedTensor(_CheckpointContinuousTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @skip_if_lt_x_gpu(2)
-    @requires_accelerator_dist_backend()
     @parametrize("extensions", [None, [Rot13Example()], [ZStandard()]])
-    def test_read_write_shard_tensor(self, extensions) -> None:
+    def test_read_write_shard_tensor(self, device, extensions) -> None:
+        device_type = torch.device(device).type
         paths = [tempfile.mkdtemp()]
         dist.broadcast_object_list(paths)
 
@@ -236,12 +236,14 @@ class TestDistributedStateDictSaveLoadWithSharedTensor(_CheckpointContinuousTest
 
 
 class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
-    def get_file_path(self) -> str:
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def get_file_path(self, device_str: str) -> str:
         paths = [tempfile.mkdtemp()] if dist.get_rank() == 0 else [None]
-        dist.broadcast_object_list(paths)
+        dist.broadcast_object_list(paths, device=device_str)
         return paths[0]
 
-    def load_tensor(self, tensor: ShardedTensor) -> torch.Tensor:
+    def load_tensor(self, tensor: ShardedTensor, device_type: str) -> torch.Tensor:
         res = (
             torch.zeros(tensor.shape, device=f"{device_type}:0")
             if dist.get_rank() == 0
@@ -251,9 +253,9 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         return res
 
     @skip_if_lt_x_gpu(2)
-    @requires_accelerator_dist_backend()
-    def test_load_with_different_shard_plan(self) -> None:
-        path = self.get_file_path()
+    def test_load_with_different_shard_plan(self, device) -> None:
+        device_type = torch.device(device).type
+        path = self.get_file_path(device_type)
 
         # We hardcode the assumption of how many shards are around
         self.assertEqual(self.world_size, dist.get_world_size())
@@ -354,9 +356,13 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                 )
 
                 dist.barrier()
-                store_tensor = self.load_tensor(model_to_save.sharded_tensor)
+                store_tensor = self.load_tensor(
+                    model_to_save.sharded_tensor, device_type
+                )
                 dist.barrier()
-                load_tensor = self.load_tensor(model_to_load.sharded_tensor)
+                load_tensor = self.load_tensor(
+                    model_to_load.sharded_tensor, device_type
+                )
 
                 if dist.get_rank() == 0:
                     self.assertTrue(
@@ -365,9 +371,9 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                     )
 
     @skip_if_lt_x_gpu(2)
-    @requires_accelerator_dist_backend()
-    def test_load_rowwise_to_colwise(self) -> None:
-        path = self.get_file_path()
+    def test_load_rowwise_to_colwise(self, device) -> None:
+        device_type = torch.device(device).type
+        path = self.get_file_path(device_type)
         self.assertEqual(self.world_size, dist.get_world_size())
 
         # pyre-fixme [28]: Unexpected keyword argument `dim` to call `dist._sharding_spec.api.ChunkShardingSpec.__init__`.
@@ -393,14 +399,18 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
             os.makedirs(path)
         dist.barrier()
 
-        model_to_save = MyShardedModel3(src_spec).to(dist.get_rank())
+        model_to_save = MyShardedModel3(src_spec).to(
+            torch.device(device_type, self.rank)
+        )
         model_to_save._register_state_dict_hook(state_dict_hook)
         state_dict_to_save = model_to_save.state_dict()
 
         fs_writer = FileSystemWriter(path=path)
         save_state_dict(state_dict=state_dict_to_save, storage_writer=fs_writer)
 
-        model_to_load = MyShardedModel3(dst_spec).to(dist.get_rank())
+        model_to_load = MyShardedModel3(dst_spec).to(
+            torch.device(device_type, self.rank)
+        )
         model_to_load._register_state_dict_hook(state_dict_hook)
         state_dict_to_load_to = model_to_load.state_dict()
 
@@ -409,16 +419,15 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         load_state_dict(state_dict=state_dict_to_load_to, storage_reader=fs_reader)
 
         # We can't use torch.allclose since each ST has a different sharding spec
-        store_tensor = self.load_tensor(model_to_save.sharded_tensor)
-        load_tensor = self.load_tensor(model_to_load.sharded_tensor)
+        store_tensor = self.load_tensor(model_to_save.sharded_tensor, device_type)
+        load_tensor = self.load_tensor(model_to_load.sharded_tensor, device_type)
 
         if dist.get_rank() == 0:
             self.assertTrue(torch.allclose(store_tensor, load_tensor))
 
     @skip_if_lt_x_gpu(2)
-    @requires_accelerator_dist_backend()
-    def test_save_load_bytes(self) -> None:
-        path = self.get_file_path()
+    def test_save_load_bytes(self, device) -> None:
+        path = self.get_file_path(torch.device(device).type)
 
         state_dict_to_save = {"bytes0": [1], "bytes1": "string"}
 
@@ -434,9 +443,9 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         self.assertEqual("string", state_dict_to_load["bytes1"])
 
     @skip_if_lt_x_gpu(2)
-    @requires_accelerator_dist_backend()
-    def test_switch_between_sharded_tensor_to_tensor(self) -> None:
-        path = self.get_file_path()
+    def test_switch_between_sharded_tensor_to_tensor(self, device) -> None:
+        device_type = torch.device(device).type
+        path = self.get_file_path(device_type)
         tensor_size = 32
 
         specs = [
@@ -490,7 +499,9 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
             for load_spec in specs:
                 save_dict = {
                     "sharded": sharded_tensor.rand(save_spec, tensor_size),
-                    "replicated": torch.rand(tensor_size, device=self.rank),
+                    "replicated": torch.rand(
+                        tensor_size, device=torch.device(device_type, self.rank)
+                    ),
                 }
 
                 fs_writer = FileSystemWriter(path=path)
@@ -498,15 +509,19 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
 
                 # Freaky Friday the tensors
                 load_dict = {
-                    "sharded": torch.zeros(tensor_size, device=self.rank),
+                    "sharded": torch.zeros(
+                        tensor_size, device=torch.device(device_type, self.rank)
+                    ),
                     "replicated": sharded_tensor.zeros(load_spec, tensor_size),
                 }
 
                 fs_reader = FileSystemReader(path=path)
                 load_state_dict(state_dict=load_dict, storage_reader=fs_reader)
 
-                save_dict_sharded = self.load_tensor(save_dict["sharded"])
-                load_dict_replicated = self.load_tensor(load_dict["replicated"])
+                save_dict_sharded = self.load_tensor(save_dict["sharded"], device_type)
+                load_dict_replicated = self.load_tensor(
+                    load_dict["replicated"], device_type
+                )
 
                 if dist.get_rank() == 0:
                     self.assertTrue(
@@ -520,15 +535,17 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
 
 
 class TestDistributedStateDictSaveLoadWithCaching(ShardedTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
-    @with_comms(init_rpc=False, backend=backend)
     @skip_if_lt_x_gpu(2)
-    @requires_accelerator_dist_backend()
+    @with_comms(init_rpc=False)
     @with_temp_dir
-    def test_read_write_shard_tensor(self) -> None:
+    def test_read_write_shard_tensor(self, device) -> None:
+        device_type = torch.device(device).type
         # pyre-fixme [28]: Unexpected keyword argument `dim` to call `dist._sharding_spec.api.ChunkShardingSpec.__init__`.
         spec = ChunkShardingSpec(
             dim=0,
@@ -605,7 +622,24 @@ class TestDistributedStateDictSaveLoadWithCaching(ShardedTensorTestBase):
         dist.barrier()
 
 
-instantiate_parametrized_tests(TestDistributedStateDictSaveLoadWithSharedTensor)
+instantiate_device_type_tests(
+    TestDistributedStateDictSaveLoadWithSharedTensor,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestDistributedReshardOnLoad,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestDistributedStateDictSaveLoadWithCaching,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     run_tests()
