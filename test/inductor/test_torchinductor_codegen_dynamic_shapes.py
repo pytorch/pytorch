@@ -735,7 +735,17 @@ if not TEST_WITH_ASAN:
     # inheritance under their original (unsuffixed) names; wrapping a
     # variant's attribute only affects that variant, not the shared template
     # method used by the other device variants.
-    for _name, _failure in test_failures.items():
+    # On XPU, oneDNN fuses bias into the convolution primitive,
+    # eliminating the only Triton kernel required by check_codegen().
+    _xpu_conv_failures = {
+        "test_conv1d_with_permute_dynamic_shapes": TestFailure(("xpu",)),
+        "test_conv3d_dynamic_shapes": TestFailure(("xpu",)),
+    }
+
+    for _name, _failure in (
+        *test_failures.items(),
+        *_xpu_conv_failures.items(),
+    ):
         for _suffix in _failure.suffixes:
             if _suffix == "cpu":
                 # CPU entries are applied by copy_tests above.
