@@ -269,6 +269,29 @@ class TestCppWrapperCustomOps(InductorTestCase):
             self.assertNotIn(".callBoxed(", code)
 
     @unittest.skipIf(not HAS_CPU, "requires CPU")
+    @unittest.skipUnless(torch.distributed.is_available(), "requires distributed")
+    @config.patch(cpp_wrapper=True)
+    def test_all_reduce_coalesced_releases_outputs(self):
+        import torch.distributed as dist
+        from torch.multiprocessing.reductions import StorageWeakRef
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
+        self.addCleanup(dist.destroy_process_group)
+        group = dist.group.WORLD.group_name
+
+        def fn(a, b):
+            ops = torch.ops._c10d_functional
+            xs = ops.all_reduce_coalesced([a, b], "sum", group)
+            return ops.wait_tensor(xs[0]), ops.wait_tensor(xs[1])
+
+        compiled = torch.compile(fn, fullgraph=True)
+        outputs = compiled(torch.ones(4), torch.ones(4))
+        refs = [StorageWeakRef(t.untyped_storage()) for t in outputs]
+        del outputs
+        self.assertTrue(all(ref.expired() for ref in refs))
+
+    @unittest.skipIf(not HAS_CPU, "requires CPU")
     @unittest.skipUnless(
         sys.platform in ("linux", "win32"), "kernel profiling platform"
     )
