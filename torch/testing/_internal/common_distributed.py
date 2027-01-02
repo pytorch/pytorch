@@ -46,6 +46,7 @@ from torch.testing._internal.common_utils import (
     skip_but_pass_in_sandcastle_if,
     TEST_CUDA,
     TEST_HPU,
+    TEST_PRIVATEUSE1,
     TEST_WITH_ROCM,
     TEST_WITH_TSAN,
     TEST_XPU,
@@ -63,7 +64,7 @@ logger.setLevel(logging.INFO)
 
 ACCELERATOR_DIST_BACKENDS = ["nccl", "xccl", "hccl"]
 DDP_RANK_DEVICES = ["cuda", "xpu"]
-HAS_ACCELERATOR = TEST_CUDA or TEST_HPU or TEST_XPU
+HAS_ACCELERATOR = TEST_CUDA or TEST_HPU or TEST_XPU or TEST_PRIVATEUSE1
 # Rank and world size fields before anything assigns them.
 # This is distinct from MAIN_PROCESS_RANK (-1) which is an assigned value meaning
 # this process dispatches to workers instead of running the test body.
@@ -506,6 +507,7 @@ def requires_accelerator_dist_backend(backends=None):
     Args:
         backends (Optional[List[str]]): Specific accelerator backends to check (e.g., ["nccl", "xccl", "hccl"]).
                                        If None, checks all supported accelerator backends (NCCL, XCCL, HCCL).
+                                       A registered PrivateUse1 backend also satisfies the check.
 
     Returns:
         callable: A decorator that skips the test if no specified accelerator backend is available.
@@ -513,13 +515,19 @@ def requires_accelerator_dist_backend(backends=None):
     if backends is None:
         backends = ACCELERATOR_DIST_BACKENDS
 
-    backend_available = any(
-        {
-            "nccl": c10d.is_nccl_available,
-            "xccl": c10d.is_xccl_available,
-            "hccl": lambda: TEST_HPU,
-        }.get(backend, lambda: False)()
-        for backend in backends
+    checks = {
+        "nccl": c10d.is_nccl_available,
+        "xccl": c10d.is_xccl_available,
+        "hccl": lambda: TEST_HPU,
+    }
+    # A registered PrivateUse1 backend satisfies the check on its own, so call
+    # sites that name the in-tree backends also run on PrivateUse1 devices.
+    pu1_device = torch._C._get_privateuse1_backend_name()
+    backend_available = TEST_PRIVATEUSE1 and (
+        c10d.Backend.default_device_backend_map.get(pu1_device) is not None
+    )
+    backend_available = backend_available or any(
+        checks.get(backend, lambda: False)() for backend in backends
     )
 
     return skip_but_pass_in_sandcastle_if(
