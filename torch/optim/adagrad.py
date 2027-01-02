@@ -13,6 +13,7 @@ from .optimizer import (
     _get_scalar_dtype,
     _get_value,
     _maximize_doc,
+    _maybe_upcast_scalar,
     _params_doc,
     _to_scalar,
     _use_grad_for_differentiable,
@@ -389,7 +390,7 @@ def _single_tensor_adagrad(
     ):
         # update step
         step_t += 1
-        step = _get_value(step_t)
+        step = _maybe_upcast_scalar(_get_value(step_t), param.dtype)
         grad = grad if not maximize else -grad
 
         if weight_decay != 0:
@@ -523,7 +524,8 @@ def _multi_tensor_adagrad(
                 )
 
         minus_clr = [
-            -lr / (1 + (_get_value(step) - 1) * lr_decay) for step in device_state_steps
+            -lr / (1 + (_maybe_upcast_scalar(_get_value(step), p.dtype) - 1) * lr_decay)
+            for step, p in zip(device_state_steps, device_params, strict=True)
         ]
 
         torch._foreach_addcmul_(device_state_sums, device_grads, device_grads, value=1)
