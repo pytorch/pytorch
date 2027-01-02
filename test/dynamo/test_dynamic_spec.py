@@ -2106,5 +2106,90 @@ class TestDynamicSpecDecoratorCompile(TestCase):
                 return x.sum(0)
 
 
+class TestDynamicSpecGraphBreak(TestCase):
+    """The spec describes the compiled function's arguments; frames that resume
+    after a graph break must not be matched against it by local name.
+    https://github.com/pytorch/pytorch/issues/210723"""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        super().setUp()
+        torch._dynamo.reset()
+        _reset_uid_counter()
+
+    def test_resume_frame_not_reused_across_sizes(self):
+        from torch.fx.experimental.dynamic_spec import dynamic_spec
+
+        @dynamic_spec(
+            {
+                "x": TensorSpec([ShapeVar("N"), ShapeVar("D")]),
+                "m": TensorSpec([ShapeVar("M")]),
+            }
+        )
+        def fn(x, m):
+            h = x[: int(m.sum())]
+            torch._dynamo.graph_break()
+            return x.sum(0), h
+
+        compiled = torch.compile(fn, backend="inductor")
+        compiled(torch.zeros(0, 1), torch.zeros(0, dtype=torch.bool))
+        x, m = torch.ones(128, 1), torch.zeros(128, dtype=torch.bool)
+        self.assertEqual(compiled(x, m), fn(x, m))
+
+    def test_resume_frame_local_named_like_argument(self):
+        from torch.fx.experimental.dynamic_spec import dynamic_spec
+
+        @dynamic_spec({"x": TensorSpec([ShapeVar("N", min=2, max=32), STATIC])})
+        def fn(x):
+            head = x[: max(1, x.shape[0] // 3)]
+            torch._dynamo.graph_break()
+            return torch.cumsum(x, dim=0), head
+
+        compiled = torch.compile(fn, backend="inductor")
+        for n in (6, 7, 8):
+            x = torch.randn(n, 4)
+            self.assertEqual(compiled(x), fn(x))
+
+    def test_resume_frame_does_not_recompile_per_size(self):
+        from torch.fx.experimental.dynamic_spec import dynamic_spec
+
+        @dynamic_spec({"x": TensorSpec([ShapeVar("N", max=64), STATIC])})
+        def fn(x):
+            y = x * 2
+            torch._dynamo.graph_break()
+            return y + 1
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=cnt)
+        for n in range(5, 16):
+            x = torch.randn(n, 3)
+            self.assertEqual(compiled(x), fn(x))
+        # first frame once, resume frame static then automatically dynamic
+        self.assertLessEqual(cnt.frame_count, 3)
+
+    def test_assumptions_with_graph_break(self):
+        from torch.fx.experimental.dynamic_spec import dynamic_spec
+
+        b = ShapeVar("B")
+
+        @dynamic_spec(
+            ShapesSpec(
+                ParamsSpec({"x": TensorSpec([b, STATIC])}), assumptions=[b % 2 == 0]
+            )
+        )
+        def fn(x):
+            y = x * 2
+            torch._dynamo.graph_break()
+            return y.sum(0)
+
+        compiled = torch.compile(fn, backend="eager")
+        for n in (8, 4):
+            x = torch.randn(n, 2)
+            self.assertEqual(compiled(x), fn(x))
+        with self.assertRaises(Exception):
+            compiled(torch.randn(3, 2))
+
+
 if __name__ == "__main__":
     run_tests()
