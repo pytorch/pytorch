@@ -3990,61 +3990,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 fn_vt, self, source=source
             )
         elif isinstance(type_attr, types.FunctionType):
-            if fast_getattr_static(type_attr, "_torchdynamo_inline", False):
-                # Only the wrapper function gets the MRO source (the unbound
-                # Cls.__dict__[name]). The bound method keeps the attribute
-                # source, which is None for an object constructed during
-                # tracing, so reconstructing the method can never rebuild the
-                # unbound function in its place.
-                fn_source = source
-                if can_use_mro_source:
-                    fn_source = self.get_source_by_walking_mro(tx, name)
-                fn_vt = VariableBuilder.create_internal_wrapper_user_function(
-                    type_attr, "_torchdynamo_inline", source=fn_source
-                )
-                return variables.WrapperUserMethodVariable.create(
-                    fn_vt, self, source=source
-                )
-            # Function on the type MRO + not in instance dict → bound method.
-            var_source = None
-            if can_use_mro_source:
-                var_source = self.get_source_by_walking_mro(tx, name)
-            # The MRO walk is not always available: can_use_mro_source also
-            # requires cls_source, and a torch function mode reaches here with
-            # self.source set but cls_source None, for __torch_function__. Do
-            # not drop this fallback - without a source here, bind_args builds
-            # the method's closure sourcelessly and SourcelessBuilder fails on
-            # a captured tensor (test_modes.py,
-            # test_nested_torch_function_mode).
-            fn_source = var_source or (
-                self.source and AttrSource(TypeSource(self.source), name)
-            )
-            # A.m and a.m.__func__ must share one VT, so that a write to
-            # A.m.__defaults__ is seen by a.m, before or after a.m is read.
-            se = tx.output.side_effects
-            if fn_source and type_attr in se:
-                fn_vt = VariableTracker.build(tx, type_attr, fn_source)
-            else:
-                from .. import trace_rules
-
-                # Guard __code__ only via the cls.__dict__ source; a GetAttr accessor
-                # off TypeSource is not tag-safe.
-                guard_code = can_guard_class_function_code(tx, type_attr)
-                if var_source is not None and guard_code:
-                    fn_vt = variables.UserFunctionVariable.create_with_source(
-                        type_attr, var_source
-                    )
-                else:
-                    fn_vt = VariableBuilder.create_internal_user_function(
-                        type_attr, source=fn_source
-                    )
-                # Track only what the builder would build too, or a later
-                # global read of an allow_in_graph function inlines it.
-                if fn_source and trace_rules.lookup_callable(type_attr) is None:
-                    fn_vt = se.track_object_existing(type_attr, fn_vt)
-            if not isinstance(fn_vt, variables.BaseUserFunctionVariable):
-                raise AssertionError(f"expected a function VT for {name}, got {fn_vt}")
-            return variables.UserMethodVariable(fn_vt, self, source=source)
+            return self.bind_type_function(tx, name, type_attr, source)
         # Check for a Python-level __get__ (non-data descriptor with traceable __get__).
         get_fn = inspect.getattr_static(type(type_attr), "__get__", None)
         if isinstance(get_fn, types.FunctionType):
@@ -4066,6 +4012,73 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if can_use_mro_source:
             source = self.get_source_by_walking_mro(tx, name)
         return VariableTracker.build(tx, type_attr, source)
+
+    def bind_type_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        type_attr: types.FunctionType,
+        source: Source | None,
+    ) -> VariableTracker:
+        """Bind a function found on the type MRO, and not in the instance dict, to self."""
+        from .builder import VariableBuilder
+
+        can_use_mro_source = self.cls_source is not None
+        if fast_getattr_static(type_attr, "_torchdynamo_inline", False):
+            # Only the wrapper function gets the MRO source (the unbound
+            # Cls.__dict__[name]). The bound method keeps the attribute
+            # source, which is None for an object constructed during
+            # tracing, so reconstructing the method can never rebuild the
+            # unbound function in its place.
+            fn_source = source
+            if can_use_mro_source:
+                fn_source = self.get_source_by_walking_mro(tx, name)
+            fn_vt = VariableBuilder.create_internal_wrapper_user_function(
+                type_attr, "_torchdynamo_inline", source=fn_source
+            )
+            return variables.WrapperUserMethodVariable.create(
+                fn_vt, self, source=source
+            )
+        # Function on the type MRO + not in instance dict → bound method.
+        var_source = None
+        if can_use_mro_source:
+            var_source = self.get_source_by_walking_mro(tx, name)
+        # The MRO walk is not always available: can_use_mro_source also
+        # requires cls_source, and a torch function mode reaches here with
+        # self.source set but cls_source None, for __torch_function__. Do
+        # not drop this fallback - without a source here, bind_args builds
+        # the method's closure sourcelessly and SourcelessBuilder fails on
+        # a captured tensor (test_modes.py,
+        # test_nested_torch_function_mode).
+        fn_source = var_source or (
+            self.source and AttrSource(TypeSource(self.source), name)
+        )
+        # A.m and a.m.__func__ must share one VT, so that a write to
+        # A.m.__defaults__ is seen by a.m, before or after a.m is read.
+        se = tx.output.side_effects
+        if fn_source and type_attr in se:
+            fn_vt = VariableTracker.build(tx, type_attr, fn_source)
+        else:
+            from .. import trace_rules
+
+            # Guard __code__ only via the cls.__dict__ source; a GetAttr accessor
+            # off TypeSource is not tag-safe.
+            guard_code = can_guard_class_function_code(tx, type_attr)
+            if var_source is not None and guard_code:
+                fn_vt = variables.UserFunctionVariable.create_with_source(
+                    type_attr, var_source
+                )
+            else:
+                fn_vt = VariableBuilder.create_internal_user_function(
+                    type_attr, source=fn_source
+                )
+            # Track only what the builder would build too, or a later
+            # global read of an allow_in_graph function inlines it.
+            if fn_source and trace_rules.lookup_callable(type_attr) is None:
+                fn_vt = se.track_object_existing(type_attr, fn_vt)
+        if not isinstance(fn_vt, variables.BaseUserFunctionVariable):
+            raise AssertionError(f"expected a function VT for {name}, got {fn_vt}")
+        return variables.UserMethodVariable(fn_vt, self, source=source)
 
     def invoke_descriptor_get(
         self,
