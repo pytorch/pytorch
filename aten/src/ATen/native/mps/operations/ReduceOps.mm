@@ -159,7 +159,7 @@ static std::tuple<Tensor, Tensor> min_max_mps_impl(const Tensor& input_t,
 // e.g. reducing dim 1 of a [2, 3, 4, 5] tensor gives outer=2, dim=3, inner=20
 enum class ReductionKernel {
   Generic, // fallback for any layout, one threadgroup per output
-  Innermost, // inner == 1, contiguous: one simdgroup per outer (row)
+  Innermost, // inner == 1, contiguous rows: one simdgroup per outer (row)
   InnermostChunk, // Innermost with dim <= 256, several rows per simdgroup
   Outer, // inner > 1: threadgroups of 32 columns x 32 threads splitting `dim`
   OuterSmallDim, // inner > 1 and short dim (<= 256): one thread reduces a whole column
@@ -393,9 +393,23 @@ static ReductionPlan select_reduction_plan(const Tensor& input, const Tensor& ou
         return select_outer_reduction(*layout, is_arg, input.numel());
       }
     } else if (num_reduced <= 1 && input.is_contiguous()) {
-      // Innermost dim, which also covers the flattened dim=None argmax/argmin
-      // view. Strided innermost reductions stay on the generic kernel below.
+      // Innermost dim, which also covers the flattened dim=None argmax/argmin view.
       return select_inner_reduction(plan.layout, is_arg, input.numel());
+    } else if (num_reduced == 1) {
+      // Innermost dim of a view with contiguous rows that are not adjacent, e.g. x[::2] or x[:, :k]
+      if (auto layout = outer_reduction_layout(input, reduced_dim); layout && layout->strides[0] == 1) {
+        auto inner = select_inner_reduction(*layout, is_arg, input.numel());
+        // reduction_generic gives each row a threadgroup of up to 1024 threads, which measures faster than splitting
+        // few long rows into segments, and for arg reductions than fewer than 64 split rows of 2K to 16K elements or
+        // unsplit rows of 768 or more elements that are over 16 times as long as there are rows
+        const auto rows = layout->outer_size, row_len = layout->dim_size;
+        const bool split = inner.num_segments > 1;
+        const bool generic_faster =
+            !is_arg ? split : row_len >= 768 && (split ? rows < 64 && row_len < 16384 : row_len > 16 * rows);
+        if (!generic_faster) {
+          return inner;
+        }
+      }
     } else if (input.is_contiguous() && reduced_dims_adjacent) {
       return select_reduction_plan(
           input.flatten(first_reduced, reduced_dim), output.flatten(first_reduced, reduced_dim), is_arg);
@@ -558,12 +572,13 @@ static void encode_reduction(MPSStream* stream,
                                             plan.num_segments,
                                             layout.dim_size};
         mtl_setArgs(encoder, input, output, sizes);
+        mtl_setArgs<6>(encoder, layout.strides);
       } else if (plan.kernel == ReductionKernel::InnermostChunk) {
         const std::array<uint32_t, 4> sizes{layout.outer_size, layout.dim_size, plan.lanes, plan.num_segments};
-        mtl_setArgs(encoder, input, output, sizes, op.param);
+        mtl_setArgs(encoder, input, output, sizes, op.param, layout.strides);
       } else {
         const std::array<uint32_t, 2> sizes{layout.outer_size, layout.dim_size};
-        mtl_setArgs(encoder, input, output, sizes, op.param);
+        mtl_setArgs(encoder, input, output, sizes, op.param, layout.strides);
       }
       break;
     }
