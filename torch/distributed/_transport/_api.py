@@ -5,6 +5,7 @@ import builtins
 import contextlib
 import numbers
 import operator
+import threading
 import time
 from abc import ABC, abstractmethod
 from datetime import timedelta
@@ -343,6 +344,8 @@ class Transport(ABC):
     def __init__(self, device: torch.device | str | None = None) -> None:
         self.device = torch.device(device) if device is not None else None
         self._default_timeout: float | None = None
+        self._cuda_streams_lock = threading.Lock()
+        self._cuda_streams_closing = False
         self._cuda_streams: dict[tuple[int, int, int], _StreamOrdering] = {}
 
     def _check_device(self, device: torch.device) -> None:
@@ -875,36 +878,45 @@ class Transport(ABC):
 
     def _cuda_stream(self, stream: torch.Stream) -> _StreamOrdering:
         key = (stream.device_type, stream.device_index, stream.stream_id)
-        if key not in self._cuda_streams:
-            device_type = stream.device.type
-            ordering: _StreamOrdering
-            if device_type == "cuda":
-                from ._cuda_stream import _CudaStreamOrdering
+        with self._cuda_streams_lock:
+            if self._cuda_streams_closing:
+                raise RuntimeError("transport is closed")
+            ordering = self._cuda_streams.get(key)
+            if ordering is None:
+                device_type = stream.device.type
+                if device_type == "cuda":
+                    from ._cuda_stream import _CudaStreamOrdering
 
-                ordering = _CudaStreamOrdering(stream)
-            elif device_type == "xpu":
-                from ._xpu_stream import _XPUStreamOrdering
+                    ordering = _CudaStreamOrdering(stream)
+                elif device_type == "xpu":
+                    from ._xpu_stream import _XPUStreamOrdering
 
-                ordering = _XPUStreamOrdering(stream)
-            else:
-                raise RuntimeError(
-                    f"stream transfers support CUDA and XPU streams, got {device_type}"
-                )
-            self._cuda_streams[key] = ordering
-        return self._cuda_streams[key]
+                    ordering = _XPUStreamOrdering(stream)
+                else:
+                    raise RuntimeError(
+                        f"stream transfers support CUDA and XPU streams, got {device_type}"
+                    )
+                self._cuda_streams[key] = ordering
+            return ordering
 
     def _cuda_stream_transfers(self) -> list[_StreamTransfer]:
         """Return transfers retained by enqueued or captured stream work."""
+        with self._cuda_streams_lock:
+            orderings = list(self._cuda_streams.values())
         return [
             transfer
-            for ordering in self._cuda_streams.values()
+            for ordering in orderings
             for transfer in ordering.retained_transfers()
         ]
 
     def _close_cuda_streams(self) -> None:
-        for ordering in self._cuda_streams.values():
+        with self._cuda_streams_lock:
+            self._cuda_streams_closing = True
+            orderings = list(self._cuda_streams.values())
+        for ordering in orderings:
             ordering.close()
-        self._cuda_streams.clear()
+        with self._cuda_streams_lock:
+            self._cuda_streams.clear()
 
     async def write_async(
         self,
