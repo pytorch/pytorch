@@ -15679,6 +15679,14 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         self.common(fn, (torch.randn([144, 144]),))
 
+    def test_argmax_argmin_fused_int64(self):
+        def fn(x):
+            # Even when the indices fit in int32, fused arithmetic needs int64.
+            return x.argmax(-1) * 10_000_000, x.argmin(-1) << 33
+
+        x = torch.arange(1025, dtype=torch.float32)
+        self.common(fn, (torch.stack((x, -x)),))
+
     def test_argmax_argmin_with_duplicates(self):
         def fn(x):
             return (

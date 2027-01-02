@@ -954,8 +954,7 @@ class MetalKernel(SIMDKernel):
                 idx = f"static_cast<{self.index_dtype}>({logical_idx or reduction_idx})"
             else:
                 op_struct = "MaxOp" if reduction_type == "argmax" else "MinOp"
-                op = f"::c10::metal::{op_struct}"
-                limit_val = f"{op}<{src_metal_type}>::identity()"
+                limit_val = f"::c10::metal::{op_struct}<{src_metal_type}>::identity()"
                 val = self._new_idxvar(
                     src_dtype, default_value=limit_val, is_threadgroup=False
                 )
@@ -963,10 +962,10 @@ class MetalKernel(SIMDKernel):
                 if logical_idx is not None:
                     # A thread can visit logical indices out of order.
                     pos = f"static_cast<{self.index_dtype}>({logical_idx})"
-                    replace = f"c10::metal::arg_replace<{op}>({cast_value}, {pos}, {val}, {idx})"
+                    replace = f"c10::metal::arg_replace<::c10::metal::{op_struct}>({cast_value}, {pos}, {val}, {idx})"
                 else:
                     pos = f"{self.multistage_reduction_entry[0].root.prefix}_linear_idx"
-                    replace = f"{op}<{src_metal_type}>::replace({cast_value}, {val})"
+                    replace = f"::c10::metal::{op_struct}<{src_metal_type}>::replace({cast_value}, {val})"
                 self.compute.splice(f"""
                 if ({replace}) {{
                     {val} = {cast_value};
