@@ -870,12 +870,38 @@ class AutogradFunctionApply(HigherOrderOperator):
 
             @staticmethod
             def backward(ctx: Any, *grad: Any) -> Any:
+                if saved_values is None:
+                    raise AssertionError("saved_values must not be None")
+
+                import contextlib
+                from torch.fx import traceback as fx_traceback
+
                 # The Interpreter here is required to propagate metadata
                 # from the dynamo graph body to the local_map graph body.
                 # This is required for fx_traceback.annotate for work.
+                # fx_traceback.set_current_meta replaces current_meta with each
+                # subgraph node's meta, dropping AOTAutograd's outer backward
+                # metadata; restore partitioner_tag alongside in_grad_fn and
+                # grad_fn_seq_nr so copy_fwd_metadata_to_bw_nodes does not map
+                # replayed nodes onto an unrelated forward op's seq_nr.
+                outer_meta = fx_traceback.get_current_meta()
+                preserved_outer = {
+                    k: outer_meta[k]
+                    for k in ("partitioner_tag", "in_grad_fn", "grad_fn_seq_nr")
+                    if k in outer_meta
+                }
+                if preserved_outer:
 
-                if saved_values is None:
-                    raise AssertionError("saved_values must not be None")
+                    class _BackwardInterpreter(torch.fx.Interpreter):
+                        @contextlib.contextmanager
+                        def _set_current_node(self, node: torch.fx.Node):
+                            with super()._set_current_node(node):
+                                cur = fx_traceback.get_current_meta()
+                                for k, v in preserved_outer.items():
+                                    cur.setdefault(k, v)
+                                yield
+
+                    return _BackwardInterpreter(bwd).run(*grad, *saved_values)
                 return torch.fx.Interpreter(bwd).run(*grad, *saved_values)
 
         return ApplyTemplate.apply(*fwd_args)

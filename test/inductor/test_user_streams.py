@@ -2251,6 +2251,79 @@ class GraphModule(torch.nn.Module):
                 f"foreach kernel must run on the side stream, got: {ctx}",
             )
 
+    @xfailIfNoAcceleratorTriton
+    def test_custom_autograd_function_side_stream_backward(self):
+        s1 = device_module.Stream()
+        s2 = device_module.Stream()
+
+        class ScaleFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x)
+                return x * 2.0 + 1.0
+
+            @staticmethod
+            def backward(ctx, g):
+                (x,) = ctx.saved_tensors
+                return g * 2.0 + x * 0.0
+
+        def fn(x):
+            ev = device_module.Event()
+            ev.record()
+            with device_module.stream(s1):
+                s1.wait_event(ev)
+                b = ScaleFn.apply(x + 1.0)
+                ev2 = device_module.Event()
+                ev2.record()
+            with device_module.stream(s2):
+                s2.wait_event(ev2)
+                c = b * 3.0
+                ev3 = device_module.Event()
+                ev3.record()
+            a = torch.sin(x)
+            device_module.current_stream().wait_event(ev3)
+            return (a + c).sum()
+
+        x0 = torch.randn(32, 32, device=GPU_TYPE)
+        x_eager = x0.clone().requires_grad_(True)
+        out_eager = fn(x_eager)
+        out_eager.backward()
+        device_module.synchronize()
+
+        x_comp = x0.clone().requires_grad_(True)
+        out_comp = torch.compile(fn)(x_comp)
+        out_comp.backward()
+        device_module.synchronize()
+        self.assertEqual(out_comp, out_eager)
+        self.assertEqual(x_comp.grad, x_eager.grad)
+
+        # Verify ScaleFn's backward nodes keep s1's stream annotation rather than
+        # picking up s2's custom metadata via a stale seq_nr in copy_fwd_metadata_to_bw_nodes.
+        from torch._dynamo.backends.common import aot_autograd
+
+        bw_graphs = []
+
+        def capture_bw(gm, example_inputs):
+            bw_graphs.append(gm)
+            return gm
+
+        torch._dynamo.reset()
+        x_cap = x0.clone().requires_grad_(True)
+        out_cap = torch.compile(
+            fn, backend=aot_autograd(fw_compiler=lambda gm, _: gm, bw_compiler=capture_bw)
+        )(x_cap)
+        out_cap.backward()
+        self.assertEqual(len(bw_graphs), 1)
+        mul_streams = {
+            n.meta.get("custom", {}).get("stream")
+            for n in bw_graphs[0].graph.nodes
+            if n.op == "call_function" and n.target is torch.ops.aten.mul.Tensor
+        }
+        # Expect distinct streams for default (sin backward), s2 (b * 3.0 backward),
+        # and s1 (ScaleFn backward).
+        self.assertEqual(len(mul_streams), 3)
+        self.assertEqual(len({s for s in mul_streams if s is not None}), 2)
+
 
 @unittest.skipUnless(TEST_CUDA, "requires CUDA")
 @xfailIfNoAcceleratorTriton
