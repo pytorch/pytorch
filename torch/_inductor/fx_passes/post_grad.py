@@ -55,6 +55,7 @@ from ..codegen.common import BackendFeature, custom_backend_passes, has_backend_
 from ..fx_utils import (
     FakeTensorUpdater,
     get_fake_args_kwargs,
+    get_mutated_input_nodes,
     get_node_storage,
     same_tensor_meta,
 )
@@ -2591,7 +2592,20 @@ def decompose_auto_functionalized(graph):
             )
 
         # pyrefly: ignore [bad-argument-type]
-        match.replace_by_example(decomp, flat_args, run_functional_passes=False)
+        replacement_nodes = match.replace_by_example(
+            decomp, flat_args, run_functional_passes=False
+        )
+        # Inductor lowers a real _neg_view to a pointwise negation, not a
+        # storage alias. Refuse to mutate the resulting temporary buffer.
+        for node in replacement_nodes:
+            for written in get_mutated_input_nodes(node):
+                if (
+                    written.target is aten._neg_view.default
+                    and not written.meta["val"].is_complex()
+                ):
+                    raise NotImplementedError(
+                        "Inductor does not support mutable negative views of real bases"
+                    )
 
     graph_pass.apply(graph)
 

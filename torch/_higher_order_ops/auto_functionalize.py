@@ -20,7 +20,11 @@ from torch._higher_order_ops.utils import (
     unique_graph_id,
 )
 from torch._ops import HigherOrderOperator, OperatorBase, OpOverload
-from torch._prims_common import clone_preserve_strides
+from torch._prims_common import (
+    clone_preserve_strides,
+    compute_required_storage_length,
+    corresponding_real_dtype,
+)
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
@@ -58,6 +62,10 @@ def get_base(tensor):
         return tensor._base
 
 
+def _view_metadata(t: Tensor) -> tuple[torch.dtype, bool, bool]:
+    return t.dtype, t.is_conj(), t.is_neg()
+
+
 class ViewInfo(ABC):
     base_index: int
 
@@ -74,20 +82,65 @@ class AsStridedViewInfo(ViewInfo):
     size: Sequence[int | torch.SymInt]
     stride: Sequence[int | torch.SymInt]
     storage_offset: int
+    view_metadata: tuple[torch.dtype, bool, bool] | None
+    view_storage_length: int | torch.SymInt | None
 
-    def __init__(self, base_index, size, stride, storage_offset):
+    def __init__(
+        self,
+        base_index,
+        size,
+        stride,
+        storage_offset,
+        view_metadata=None,
+        view_storage_length=None,
+    ):
         super().__init__(base_index)
         self.size = size
         self.stride = stride
         self.storage_offset = storage_offset
+        self.view_metadata = view_metadata
+        self.view_storage_length = view_storage_length
 
     def regenerate_view(self, bases_list: list[Tensor]):
-        return torch.as_strided(
-            bases_list[self.base_index],
-            self.size,
-            self.stride,
-            self.storage_offset,
-        )
+        base = bases_list[self.base_index]
+        if self.view_metadata is None:
+            return torch.as_strided(base, self.size, self.stride, self.storage_offset)
+
+        dtype, is_conj, is_neg = self.view_metadata
+        # Strides and storage offsets are measured in elements of the view's dtype.
+        if base.dtype != dtype:
+            storage_length = self.view_storage_length
+            if storage_length is None:
+                raise AssertionError("dtype-changing view requires a storage length")
+            # Use contiguous views relative to the base's storage offset. In
+            # particular, do not pass an absolute offset to as_strided after
+            # the dtype conversion: Inductor's fallback output layout is based
+            # on the converted tensor's current pointer.
+            base = torch.as_strided(base, (storage_length,), (1,))
+            if base.is_complex() and dtype == corresponding_real_dtype(base.dtype):
+                base = base[self.storage_offset // 2 :]
+                # Keep the negative bit on the complex side of the conversion:
+                # Inductor may materialize a real negative view as a pointwise op.
+                if base.is_neg() != is_neg:
+                    base = torch._neg_view(base)
+                if base.is_conj():
+                    base = base.conj()
+                base = torch.view_as_real(base).select(-1, self.storage_offset % 2)
+            elif dtype.is_complex and base.dtype == corresponding_real_dtype(dtype):
+                pairs = base[self.storage_offset :].view(-1, 2)
+                base = torch.view_as_complex(pairs)
+            else:
+                raise NotImplementedError(
+                    f"Unsupported view dtype {dtype} of {base.dtype}"
+                )
+            view = torch.as_strided(base, self.size, self.stride)
+        else:
+            view = torch.as_strided(base, self.size, self.stride, self.storage_offset)
+        if view.is_neg() != is_neg:
+            view = torch._neg_view(view)
+        if view.is_conj() != is_conj:
+            view = view.conj()
+        return view
 
 
 @dataclass
@@ -129,7 +182,7 @@ class NotView(ViewInfo):
 def is_alias(base, tensor):
     from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 
-    return all(
+    return _view_metadata(base) == _view_metadata(tensor) and all(
         statically_known_true(a)
         for a in [
             sym_eq(base.storage_offset(), tensor.storage_offset()),
@@ -142,6 +195,9 @@ def is_alias(base, tensor):
 # return None or (dim, start, end)
 def try_use_slice(base, tensor):
     from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
+
+    if _view_metadata(base) != _view_metadata(tensor):
+        return None
 
     # This condition should never be triggered.
     if is_alias(base, tensor):
@@ -178,6 +234,10 @@ def write_view_information_to_args(
     """
     This function writes the view information into kwargs. It reads mutable_args from kwargs.
     and uses arg_to_base_index and tensor information to write ViewInfo into kwargs.
+    As-strided views with different dtype or view bits also store scalar
+    _view_dtype, _view_is_conj and _view_is_neg kwargs. Dtype-changing views
+    also store _view_storage_length, in base elements, and encode the storage
+    offset relative to the base in real elements.
     mutable_arg_names: mutable custom operator arg names.
     mutable_arg_types: mutable custom operator arg types.
     kwargs: the original custom operator args.
@@ -194,6 +254,14 @@ def write_view_information_to_args(
             raise AssertionError(f"{prefix}_stride already in kwargs")
         if f"{prefix}_storage_offset" in kwargs:
             raise AssertionError(f"{prefix}_storage_offset already in kwargs")
+        for suffix in (
+            "view_dtype",
+            "view_is_conj",
+            "view_is_neg",
+            "view_storage_length",
+        ):
+            if f"{prefix}_{suffix}" in kwargs:
+                raise AssertionError(f"{prefix}_{suffix} already in kwargs")
 
         if f"{prefix}_slice_dim" in kwargs:
             raise AssertionError(f"{prefix}_slice_dim already in kwargs")
@@ -230,6 +298,38 @@ def write_view_information_to_args(
                 use_slice(*slice_info)
             else:
                 use_as_strided(tensor)
+                metadata = _view_metadata(tensor)
+                if metadata != _view_metadata(base):
+                    kwargs[f"{prefix}_view_dtype"] = tensor.dtype
+                    kwargs[f"{prefix}_view_is_conj"] = tensor.is_conj()
+                    kwargs[f"{prefix}_view_is_neg"] = tensor.is_neg()
+                    if tensor.dtype != base.dtype:
+                        from torch.fx.experimental.symbolic_shapes import guard_int
+
+                        if base.is_complex():
+                            offset = tensor.storage_offset() - 2 * base.storage_offset()
+                        else:
+                            offset = 2 * tensor.storage_offset() - base.storage_offset()
+                        # Specialize the relative offset rather than tracing
+                        # sym_storage_offset on a dtype-changing view. Inductor
+                        # may represent that view's runtime pointer as offset 0.
+                        offset = guard_int(offset)
+                        if offset < 0:
+                            raise NotImplementedError(
+                                "Dtype-changing mutable views before the base's "
+                                "storage offset are unsupported"
+                            )
+                        kwargs[f"{prefix}_storage_offset"] = offset
+                        # Compute symbolic arithmetic while functionalizing, not
+                        # while Inductor traces the HOP decomposition twice.
+                        length = compute_required_storage_length(
+                            tensor.size(), tensor.stride(), 0
+                        )
+                        if base.is_complex():
+                            length = (length + offset + 1) // 2
+                        else:
+                            length = 2 * length + offset
+                        kwargs[f"{prefix}_view_storage_length"] = length
 
     for arg_name, arg_type in zip(mutable_arg_names, mutable_arg_types):
         arg = kwargs[arg_name]
@@ -284,7 +384,21 @@ def read_view_information_from_args(
             size = get_arg(f"{prefix}_size")
             stride = get_arg(f"{prefix}_stride")
             storage_offset = get_arg(f"{prefix}_storage_offset")
-            return AsStridedViewInfo(base_index, size, stride, storage_offset)
+            view_metadata = None
+            if f"{prefix}_view_dtype" in kwargs:
+                view_metadata = (
+                    get_arg(f"{prefix}_view_dtype"),
+                    get_arg(f"{prefix}_view_is_conj"),
+                    get_arg(f"{prefix}_view_is_neg"),
+                )
+            return AsStridedViewInfo(
+                base_index,
+                size,
+                stride,
+                storage_offset,
+                view_metadata,
+                kwargs.pop(f"{prefix}_view_storage_length", None),
+            )
         elif f"{prefix}_slice_dim" in kwargs:
             dim = get_arg(f"{prefix}_slice_dim")
             start = get_arg(f"{prefix}_slice_start")
