@@ -4,10 +4,12 @@ import os
 import re
 import struct
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import cached_property
 from typing import Any
 
+import torch
+from torch.cuda.graphs import register_graph_capture_end_hook
 from torch.utils._triton import get_triton_version, has_fbtriton
 
 from ..utils import is_rocm
@@ -18,6 +20,31 @@ from .triton_compat import (
     OutOfResources,
 )
 from .triton_helpers import get_constexprs
+
+
+# Modules closed while the current stream was capturing a CUDA graph. cuModuleUnload is
+# not permitted during capture and invalidates it, so they are unloaded once it ends,
+# or at the next kernel load or close if the capture ends without the capture-end hook.
+_pending_module_unloads: list[tuple[Callable[[int], None], int]] = []
+
+
+@functools.cache
+def _register_unload_after_capture_hook() -> None:
+    register_graph_capture_end_hook(lambda _graph: _unload_pending_modules())
+
+
+def _unload_pending_modules() -> None:
+    if not _pending_module_unloads:
+        return
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        _register_unload_after_capture_hook()
+        return
+    while _pending_module_unloads:
+        try:
+            unload, module = _pending_module_unloads.pop()
+        except IndexError:  # drained concurrently by another thread
+            return
+        unload(module)
 
 
 def _max_tmem_columns(arch: int | str | None) -> int:
@@ -350,6 +377,7 @@ class StaticallyLaunchedTritonKernel:
         if self.device_agnostic:
             if device in self.functions:
                 return
+            _unload_pending_modules()
             (module, function, self.n_regs, self.n_spills) = self.C_impl._load_kernel(
                 self._agnostic_cubin_path(), self.name, self.shared, device
             )
@@ -364,6 +392,7 @@ class StaticallyLaunchedTritonKernel:
             raise AssertionError("cubin_path attribute not set before load_kernel")
         if self.cubin_path is None:
             raise AssertionError("cubin_path must not be None before load_kernel")
+        _unload_pending_modules()
         (self.module, self.function, self.n_regs, self.n_spills) = (
             self.C_impl._load_kernel(self.cubin_path, self.name, self.shared, device)
         )
@@ -384,8 +413,13 @@ class StaticallyLaunchedTritonKernel:
         self.function = None
         self.modules = {}
         self.functions = {}
-        for mod in modules:
-            self.C_impl._unload_kernel(mod)
+        if not modules:
+            # Leave modules another capture deferred to its capture-end hook.
+            return
+        _pending_module_unloads.extend(
+            (self.C_impl._unload_kernel, mod) for mod in modules
+        )
+        _unload_pending_modules()
 
     def __del__(self) -> None:
         try:

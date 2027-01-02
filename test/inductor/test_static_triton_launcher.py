@@ -9,7 +9,8 @@ import tempfile
 import threading
 import unittest
 import weakref
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +24,9 @@ from torch._inductor.runtime.runtime_utils import triton_hash_to_path_key
 from torch._inductor.runtime.static_triton_launcher import (
     _hsaco_static_lds,
     _max_tmem_columns,
+    _pending_module_unloads,
     _STATIC_LAUNCHER_REGISTRY,
+    _unload_pending_modules,
     hip_kernel_uses_static_lds,
     is_registered_static_launch_device,
     register_statically_launched_kernel,
@@ -600,6 +603,81 @@ class TestStaticTritonLauncherUnit(TestCase):
         gc.collect()
         self.assertIsNone(owner_ref())
         self.assertEqual(unloaded_modules, [0xC0FFEE])
+
+    @staticmethod
+    def _fake_static_kernel(
+        module: int | None, unloaded: list[int], device_agnostic: bool = False
+    ) -> SimpleNamespace:
+        # Enough of a static kernel for load_kernel() and close().
+        return SimpleNamespace(
+            name="fake_kernel",
+            shared=0,
+            cubin_path="fake_kernel.cubin",
+            device_agnostic=device_agnostic,
+            _agnostic_cubin_path=lambda: "fake_kernel.cubin",
+            module=module,
+            function=None,
+            modules={},
+            functions={},
+            C_impl=SimpleNamespace(
+                _load_kernel=mock.Mock(return_value=(0xBEEF, 0xF00D, 0, 0)),
+                _unload_kernel=unloaded.append,
+            ),
+        )
+
+    @staticmethod
+    @contextmanager
+    def _mock_capture(capturing: bool) -> Iterator[None]:
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch(
+                "torch.cuda.is_current_stream_capturing", return_value=capturing
+            ),
+            mock.patch(
+                "torch._inductor.runtime.static_triton_launcher._register_unload_after_capture_hook"
+            ),
+        ):
+            yield
+
+    def test_close_without_modules_keeps_deferred_unloads(self) -> None:
+        # A close() with nothing to release, such as the finalizer of a closed or
+        # never-loaded kernel, can run on a thread that is not capturing; it must
+        # leave the modules a capture deferred to the capture-end hook.
+        unloaded = []
+        loaded = self._fake_static_kernel(0xC0FFEE, unloaded)
+        never_loaded = self._fake_static_kernel(None, unloaded)
+        self.addCleanup(_pending_module_unloads.clear)
+        with self._mock_capture(capturing=True):
+            StaticallyLaunchedCudaKernel.close(loaded)
+        with self._mock_capture(capturing=False):
+            StaticallyLaunchedCudaKernel.close(loaded)
+            StaticallyLaunchedCudaKernel.close(never_loaded)
+            self.assertEqual(unloaded, [])
+            _unload_pending_modules()
+        self.assertEqual(unloaded, [0xC0FFEE])
+
+    @parametrize("device_agnostic", [False, True])
+    def test_load_kernel_unloads_modules_deferred_by_unhooked_capture(
+        self, device_agnostic: bool
+    ) -> None:
+        # capture_end_pre()/capture_end_post(), a failed capture_end() and
+        # torch.accelerator.Graph end a capture without the capture-end hook, so
+        # the next kernel load outside a capture unloads what the capture deferred.
+        unloaded = []
+        self.addCleanup(_pending_module_unloads.clear)
+        with self._mock_capture(capturing=True):
+            StaticallyLaunchedCudaKernel.close(
+                self._fake_static_kernel(0xC0FFEE, unloaded)
+            )
+            StaticallyLaunchedTritonKernel.load_kernel(
+                self._fake_static_kernel(None, unloaded, device_agnostic), 0
+            )
+        self.assertEqual(unloaded, [])
+        kernel = self._fake_static_kernel(None, unloaded, device_agnostic)
+        with self._mock_capture(capturing=False):
+            StaticallyLaunchedTritonKernel.load_kernel(kernel, 0)
+        self.assertEqual(unloaded, [0xC0FFEE])
+        kernel.C_impl._load_kernel.assert_called_once()
 
     def test_resolve_load_device_cpu_stays_none(self):
         # CPU has no device index; its DeviceGuard is a no-op. Resolving its None to a
@@ -1395,6 +1473,47 @@ def kernel_many_args(out_tensor, {decl}):
         buf1 = torch.zeros(1, device=device)
         launcher.run(1, 1, 1, stream, buf1, *kernel_args)
         self.assertEqual(buf0, buf1)
+
+    @skipXPUIf(True, "Tests CUDA graph capture")
+    def test_finalize_during_cuda_graph_capture_defers_unload(self, device):
+        """
+        Finalizing static kernels while a CUDA graph is being captured must not
+        unload their modules then: cuModuleUnload fails during capture and
+        invalidates it. The modules are unloaded once the capture ends.
+        """
+
+        @triton.jit
+        def add_value(ptr, VALUE: tl.constexpr):
+            tl.store(ptr, tl.load(ptr) + VALUE)
+
+        buf = torch.zeros(1, device=device)
+        launchers = [
+            self._make_launcher(add_value[(1,)](buf, VALUE=value), device)
+            for value in (1, 2)
+        ]
+        modules = [launcher.module for launcher in launchers]
+        real_unload = launchers[0].C_impl._unload_kernel
+        unloaded = []
+
+        def unload(mod):
+            unloaded.append(mod)
+            real_unload(mod)
+
+        for launcher in launchers:
+            launcher.C_impl = SimpleNamespace(_unload_kernel=unload)
+        del launcher
+
+        x = torch.zeros(8, device=device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            launchers.clear()
+            unloaded_during_capture = list(unloaded)
+            y = x + 1
+        graph.replay()
+
+        self.assertEqual(y, x + 1)
+        self.assertEqual(unloaded_during_capture, [])
+        self.assertEqual(sorted(unloaded), sorted(modules))
 
 
 class TestStaticTritonLauncherCudaOversized(StaticLauncherTestMixin, TestCase):
