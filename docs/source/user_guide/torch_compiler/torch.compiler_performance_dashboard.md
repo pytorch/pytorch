@@ -16,16 +16,22 @@ selected to view tables and graphs with different options. In addition to the pa
 performance metrics reported there: ``Geometric mean speedup``, ``Mean compilation time``, and
 ``Peak memory footprint compression ratio``.
 Both ``Geometric mean speedup`` and ``Peak memory footprint compression ratio`` are compared against
-the PyTorch eager performance, and the larger the better. Each individual performance number on those tables can be clicked,
-which will bring you to a view with detailed numbers for all the tests in that specific benchmark suite.
+the PyTorch eager performance, and the larger the better. On CUDA and ROCm, the ``default``, ``cpp_wrapper`` and
+``deterministic_perf`` settings measure peak memory over one call after warmup, so it leaves out compilation.
+On those devices the ``aot_inductor`` number is the peak of compiling and loading the model and includes no
+inference call, and the remaining settings, ``dynamic`` among them, measure peak memory over compilation and warmup.
+Each individual performance number on those tables can be clicked, which will bring you to a view with detailed
+numbers for all the tests in that specific benchmark suite.
 
 ## What is measured on the dashboard?
 
 All the dashboard tests are defined in this
 [function](https://github.com/pytorch/pytorch/blob/3e18d3958be3dfcc36d3ef3c481f064f98ebeaf6/.ci/pytorch/test.sh#L305).
-The exact test configurations are subject to change, but at the moment, we measure both inference and training
-performance with AMP precision on the three benchmark suites. We also measure different settings of TorchInductor,
-including ``default``, ``with_cudagraphs (default + cudagraphs)``, and ``dynamic (default + dynamic_shapes)``.
+The exact test configurations are subject to change, but at the moment, we measure training performance with AMP
+precision and inference performance with bfloat16 precision (AMP on some CPU runners) on the three benchmark suites.
+We also measure different settings of TorchInductor, including ``default`` (without cudagraphs),
+``with_cudagraphs (default + cudagraphs)``, ``dynamic`` (dynamic shapes, with cudagraphs where the device supports
+them), ``cpp_wrapper``, ``deterministic_perf``, and ``aot_inductor``.
 
 ## Can I check if my PR affects TorchInductor's performance on the dashboard before merging?
 
@@ -42,6 +48,6 @@ The exact command lines used during a complete dashboard run can be found in any
 The [workflow page](https://github.com/pytorch/pytorch/actions/workflows/inductor-perf-test-nightly.yml)
 is a good place to look for logs from some of the recent runs.
 In those logs, you can search for lines like
-`python benchmarks/dynamo/huggingface.py --performance --cold-start-latency --inference --amp --backend inductor --disable-cudagraphs --device cuda`
+`python benchmarks/dynamo/huggingface.py --performance --cold-start-latency --inference --bfloat16 --backend inductor --disable-cudagraphs --use-warm-peak-memory --device cuda`
 and run them locally if you have a GPU working with PyTorch 2.0.
 ``python benchmarks/dynamo/huggingface.py -h`` will give you a detailed explanation on options of the benchmarking script.

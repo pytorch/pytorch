@@ -1231,7 +1231,9 @@ class FunctionalizedRngRuntimeWrapper(InductorWrapper):
 
         from .codegen import PySourceBuilder
 
-        offset_index = runtime_metadata.num_forward_returns
+        offset_index = runtime_fw_out_layout(runtime_metadata, include_saved=False)[
+            FwOut.RNG_OFFSET
+        ].start
         buf = PySourceBuilder(
             "_functionalized_rng_wrapper",
             args="runtime_args",

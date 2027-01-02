@@ -121,7 +121,8 @@ ActivityLoggerFactory& ActivityProfilerController::loggerFactory() {
 #ifdef KINETO_HAS_PERFETTO
     factory.addProtocol(
         "file", TraceFormat::Perfetto, [](const std::string& url) {
-          return std::unique_ptr<ActivityLogger>(new PerfettoTraceLogger(url));
+          return std::unique_ptr<ActivityLogger>(new PerfettoTraceLogger(
+              url, get_perfetto_packet_compression_enabled()));
         });
 #endif
     return true;
