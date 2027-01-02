@@ -14908,10 +14908,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 indices,
             ],
         )
-        if self.device == "xpu":
-            assertGeneratedKernelCountEqual(self, 0)
-        else:
-            assertGeneratedKernelCountGreater(self, 0)
+        assertGeneratedKernelCountGreater(self, 0)
 
     # From https://github.com/pytorch/torchdynamo/issues/1200
     def test_max_pool2d_with_indices_backward3(self):
@@ -14959,9 +14956,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             subtest(
                 ((4, 5, 1), [2, 1], [2, 1], [0, 0], [1, 1], False),
                 name="unbatched_width_one",
-                # A 3D input with width 1 has stride[1] == 1, which the pre-PR
-                # Inductor lowering mistakes for 4D channels-last.
-                decorators=[skip_if_mps],
             ),
             subtest(
                 ((2, 4, 5, 7), [2, 2], [2, 2], [0, 0], [1, 1], True),
@@ -14999,6 +14993,32 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
         self.common(fn, [torch.randn_like(result), x, indices])
 
+    @parametrize(
+        "shape,kernel_size,stride,padding",
+        [
+            subtest(((4, 8, 3), [3, 3], [1, 1], [0, 0]), name="pooled_width_one"),
+            subtest(((4, 8, 1), [3, 2], [1, 1], [1, 1]), name="input_width_one"),
+        ],
+    )
+    def test_max_pool2d_with_indices_backward_unbatched_overlap(
+        self, shape, kernel_size, stride, padding
+    ):
+        def fn(a, b, c):
+            return aten.max_pool2d_with_indices_backward(
+                a, b, kernel_size, stride, padding, [1, 1], False, c
+            )
+
+        x = torch.randn(shape)
+        result, indices = aten.max_pool2d_with_indices(
+            x,
+            kernel_size,
+            stride,
+            padding,
+            [1, 1],
+            False,
+        )
+        self.common(fn, [torch.randn_like(result), x, indices])
+
     # From https://github.com/pytorch/torchdynamo/issues/1352
     @skip_if_halide  # hangs forever
     def test_max_pool2d_with_indices_backward4(self):
@@ -15027,12 +15047,10 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
         # Note: Kernel count varies by backend (CUDA ~3, ROCm ~2) due to fusion.
         # Correctness is validated by self.common() above.
-        # XPU: decomposition falls back to native kernel, so no inductor kernels generated
-        if self.device != "xpu":
-            self.assertGreater(torch._inductor.metrics.generated_kernel_count, 0)
+        self.assertGreater(torch._inductor.metrics.generated_kernel_count, 0)
 
     def test_max_pool2d_with_indices_backward5(self):
-        # Large window size - decomposition handles via scatter_add
+        # Large window size - decomposition handles via scatter_add, except on MPS and XPU
         def fn(a, b, c):
             return aten.max_pool2d_with_indices_backward(
                 a, b, [13, 13], [1, 1], [2, 2], [1, 1], False, c
@@ -15058,13 +15076,14 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
         # Note: Kernel count varies by backend (CUDA ~3, ROCm ~2) due to fusion.
         # Correctness is validated by self.common() above.
-        # MPS: decomposition falls back to native kernel, so no inductor kernels generated
+        # MPS and XPU: not decomposed, and the Inductor lowering falls back to the native
+        # kernel for window size > 25, so no Inductor kernels are generated
         if self.device != "mps" and self.device != "xpu":
             self.assertGreater(torch._inductor.metrics.generated_kernel_count, 0)
 
     # From https://github.com/pytorch/pytorch/issues/93384
     def test_max_pool2d_with_indices_backward6(self):
-        # dilation != 1 - decomposition handles all dilation cases
+        # dilation != 1 - decomposition handles all dilation cases, except on MPS and XPU
         def fn(a, b, c):
             return aten.max_pool2d_with_indices_backward(
                 a, b, [3, 2], [2, 1], [1, 1], [1, 2], False, c
@@ -15090,7 +15109,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
         # Note: Kernel count varies by backend (CUDA ~3, ROCm ~2) due to fusion.
         # Correctness is validated by self.common() above.
-        # MPS: decomposition falls back to native kernel, so no inductor kernels generated
+        # MPS and XPU: not decomposed, and the Inductor lowering falls back to the native
+        # kernel for dilation != 1, so no Inductor kernels are generated
         if self.device != "mps" and self.device != "xpu":
             self.assertGreater(torch._inductor.metrics.generated_kernel_count, 0)
 

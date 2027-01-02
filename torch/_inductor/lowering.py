@@ -6582,11 +6582,6 @@ fallback_max_pool2d_with_indices_backward = fallback_handler(
 def max_pool2d_with_indices_backward(
     grad_output, x, kernel_size, stride, padding, dilation, ceil_mode, indices
 ):
-    if x.get_device().type == "xpu":
-        return fallback_max_pool2d_with_indices_backward(
-            grad_output, x, kernel_size, stride, padding, dilation, ceil_mode, indices
-        )
-
     if padding == 0:
         padding = [0, 0]
     if dilation == 1:
@@ -6630,8 +6625,9 @@ def max_pool2d_with_indices_backward(
     else:
         x_stride = x.maybe_get_stride()
 
-    is_channels_last = (x_stride is not None and x_stride[1] == 1) or (
-        gO_stride is not None and gO_stride[1] == 1
+    is_channels_last = len(x.get_size()) == 4 and (
+        (x_stride is not None and x_stride[1] == 1)
+        or (gO_stride is not None and gO_stride[1] == 1)
     )
     if any(d != 1 for d in dilation):
         # dilation NYI
