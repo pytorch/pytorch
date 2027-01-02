@@ -105,9 +105,10 @@ class _Orthogonal(Module):
             A = X.tril(diagonal=-1)
             tau = 2.0 / (1.0 + (A * A).sum(dim=-2))
             Q = torch.linalg.householder_product(A, tau)
-            # The diagonal of X is 1's and -1's
-            # We do not want to differentiate through this or update the diagonal of X hence the casting
-            Q = Q * X.diagonal(dim1=-2, dim2=-1).int().unsqueeze(-2)
+            # Weight decay can shrink the diagonal entries below unit magnitude.
+            # Use only their signs, without differentiating through the diagonal.
+            signs = X.diagonal(dim1=-2, dim2=-1).detach().sign()
+            Q = Q * signs.unsqueeze(-2)
 
         if hasattr(self, "base"):
             # pyrefly: ignore [unbound-name]
