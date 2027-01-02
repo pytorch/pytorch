@@ -2236,8 +2236,10 @@ def _load(
     # not connected (wrapper subclasses and tensors rebuilt using numpy)
     global _serialization_tls
     _serialization_tls.map_location = map_location
-    result = unpickler.load()
-    _serialization_tls.map_location = None
+    try:
+        result = unpickler.load()
+    finally:
+        _serialization_tls.map_location = None
 
     torch._utils._validate_loaded_sparse_tensors(weights_only=weights_only)
     torch._C._log_api_usage_metadata(
