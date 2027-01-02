@@ -4083,7 +4083,8 @@ emulate_precision_casts: bool = (
 )
 
 
-# Targeted variant of emulate_precision_casts for saved low-precision outputs.
+# Targeted variant of emulate_precision_casts for saved low-precision outputs
+# and comparison operands.
 # When a low-precision pointwise result is saved for backward and also used by
 # later forward math, this inserts a downcast-upcast at the saved value so
 # forward and backward consume the same precision.  It also gates the
@@ -4091,6 +4092,11 @@ emulate_precision_casts: bool = (
 # low-precision op into several nodes (e.g. peeling the bias off a
 # convolution), so a fused consumer sees the op's declared output precision
 # whether or not the output is saved.
+# It also gates rounding the bf16/fp16 operands of comparisons, saved or not:
+# a backward that compares a recomputed value with a saved one (amax, amin)
+# gives NaN gradients without it, so turning this off brings those back.
+# Comparisons inside pointwise subgraphs, and random samples that are compared,
+# are left unrounded.
 emulate_precision_casts_on_saved_tensors: bool = (
     os.environ.get("TORCHINDUCTOR_EMULATE_PRECISION_CASTS_ON_SAVED_TENSORS", "1") == "1"
 )

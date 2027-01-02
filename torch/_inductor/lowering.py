@@ -432,6 +432,17 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
     return x
 
 
+def _is_comparison_node(node: torch.fx.Node | None) -> bool:
+    return node is not None and getattr(node.target, "overloadpacket", None) in (
+        aten.eq,
+        aten.ne,
+        aten.lt,
+        aten.le,
+        aten.gt,
+        aten.ge,
+    )
+
+
 def transform_args(
     args: list[Any],
     kwargs: dict[str, Any],
@@ -482,13 +493,28 @@ def transform_args(
                 if (
                     dtype in (torch.float16, torch.bfloat16)
                     and arg.get_dtype() == torch.float64
-                    and device.type == "cuda"
-                    and is_triton(device)
-                    and config.triton.codegen_upcast_to_fp32
+                    and (
+                        (
+                            device.type == "cuda"
+                            and is_triton(device)
+                            and config.triton.codegen_upcast_to_fp32
+                        )
+                        # Also XPU, whose kernels can read a CPU scalar.
+                        or (
+                            config.emulate_precision_casts_on_saved_tensors
+                            and device.type != "cuda"
+                            and len(arg.get_size()) == 0
+                        )
+                    )
+                    # Eager's comparisons round float64 to dtype once.
+                    and not (
+                        config.emulate_precision_casts_on_saved_tensors
+                        and _is_comparison_node(getattr(V.graph, "current_node", None))
+                    )
                 ):
                     # Promotion keeps its path through float32 (in which eager's
-                    # add, sub and mul read CPU scalars): Triton's to_dtype now
-                    # rounds float64 to dtype once, for explicit conversions.
+                    # add, sub, mul and div read CPU scalars): to_dtype rounds
+                    # float64 to dtype once, for explicit conversions.
                     arg = to_dtype(arg, torch.float32)
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
@@ -906,6 +932,43 @@ def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
     return make_pointwise(lambda out: out, force_output_cast=True)(x)
 
 
+def _is_random_sample(node: Any) -> bool:
+    """
+    Whether node is a random sample, possibly cast or rearranged.  Layouts such
+    as channels_last put a permute between the sample and dropout's threshold.
+    """
+    moves = (
+        aten._to_copy,
+        torch.ops.prims.convert_element_type,
+        aten._reshape_alias,
+        aten.clone,
+        aten.expand,
+        aten.permute,
+        aten.reshape,
+        aten.select,
+        aten.slice,
+        aten.squeeze,
+        aten.transpose,
+        aten.unsqueeze,
+        aten.view,
+    )
+    while isinstance(node, torch.fx.Node):
+        if getattr(node.target, "overloadpacket", None) in moves:
+            node = node.args[0]
+            continue
+        if node.target is torch.ops.prims.inductor_random.default:
+            return True
+        # With functionalized RNG the sample is the first output of philox_rand.
+        if node.target is not operator.getitem or node.args[1] != 0:
+            return False
+        source = node.args[0]
+        return (
+            isinstance(source, torch.fx.Node)
+            and source.target is torch.ops.rngprims.philox_rand.default
+        )
+    return False
+
+
 def make_pointwise(
     fn: Callable[..., Any],
     override_return_dtype: torch.dtype | None = None,
@@ -917,6 +980,7 @@ def make_pointwise(
     round_scalars_to_tensor_dtype: bool = False,
     force_output_cast: bool = False,
     preserve_scalar_precision: bool = False,
+    round_lowp_inputs: bool = False,
 ) -> Callable[..., TensorBox | _T]:
     """Wraps a pointwise fn and returns a function representing the pointwise in
     the define-by-run IR.
@@ -930,6 +994,11 @@ def make_pointwise(
     Emulation uses FP32 scalars; otherwise they use the backend compute dtype.
     Tensor constants retain input casts. Generic alpha scaling is not routed
     through the FP32 scalar bypass.
+
+    round_lowp_inputs rounds bf16/fp16 tensor operands to their dtype before fn,
+    for ops such as comparisons where eager must be matched bit for bit.  It
+    applies only with config.emulate_precision_casts_on_saved_tensors, not
+    inside pointwise subgraphs, and not to operands that are random samples.
     """
 
     def inner(*inputs: Any, alpha=None) -> TensorBox | _T:  # noqa: docstring_linter
@@ -1017,6 +1086,27 @@ def make_pointwise(
         emulate_output_cast = (
             emulate_precision_casts or truncate_saved_output or force_output_cast
         ) and dtype in low_pr_fp
+        # A fused bf16/fp16 operand is still fp32 here, and so is a symbolic float.
+        # Constants were already rounded by promote_constants, so for them this is
+        # a no-op.
+        # TODO: pointwise subgraphs are left unrounded.  This is a workaround for
+        # flex attention, which declares its fp32 score with the query dtype;
+        # foreach_map and scan bodies stay unrounded along with it.  Operands that
+        # are random samples are left alone too: the sample is still fp32 here,
+        # and eager's dropout compares it unrounded.
+        round_inputs = False
+        random_operands: OrderedSet[int] = OrderedSet()
+        if round_lowp_inputs and config.emulate_precision_casts_on_saved_tensors:
+            from .subgraph_lowering import PointwiseSubgraphLowering
+
+            round_inputs = not isinstance(V.graph, PointwiseSubgraphLowering)
+            # Only for a comparison node are its args the operands loaded here.
+            if current_node is not None and _is_comparison_node(current_node):
+                random_operands = OrderedSet(
+                    i
+                    for i, arg in enumerate(current_node.args)
+                    if _is_random_sample(arg)
+                )
 
         def inner_fn(index):
             if len(index) != len(ranges):
@@ -1045,7 +1135,10 @@ def make_pointwise(
                             out = ops.constant(scalar, torch.float32)
                     else:
                         out = load(index)
-                        if emulate_precision_casts and inp_dtype in low_pr_fp:
+                        round_input = round_inputs and inp_index not in random_operands
+                        if (
+                            emulate_precision_casts or round_input
+                        ) and inp_dtype in low_pr_fp:
                             downcast = ops.to_dtype(
                                 out, inp_dtype, use_compute_types=False
                             )
@@ -1180,15 +1273,27 @@ def to_dtype(
     if src_dtype == dtype:
         return clone(x) if copy else x
 
+    low_pr_fp = (torch.bfloat16, torch.float16)
+    # The CPU compute type of float16 and bfloat16 is float32, so keeping the
+    # value there would round float64 again at the next cast, unlike eager.
+    # Triton's to_dtype already rounds float64 once on CUDA.
+    device = x.get_device()
+    round_once = (
+        config.emulate_precision_casts_on_saved_tensors
+        and src_dtype == torch.float64
+        and dtype in low_pr_fp
+        and device is not None
+        and device.type == "cpu"
+    )
+
     def _to_dtype(x):
         result = ops.to_dtype(
             x,
             dtype,
             src_dtype=src_dtype,
-            use_compute_types=use_compute_types,
+            use_compute_types=use_compute_types and not round_once,
         )
-        low_pr_fp = (torch.bfloat16, torch.float16)
-        if not use_compute_types and dtype in low_pr_fp:
+        if (round_once or not use_compute_types) and dtype in low_pr_fp:
             # Upcast back to compute type so fused consumers see a compute-type
             # value. Without this, a raw low-precision value gets a redundant
             # downcast from the consumer's input emulation.
@@ -1387,6 +1492,7 @@ def register_pointwise(
     round_scalars_to_tensor_dtype=False,
     preserve_scalar_precision=False,
     symint_args=False,
+    round_lowp_inputs=False,
 ):
     """A pointwise function that maps ops.{name} to inputs"""
     name = name or aten_fn.__name__
@@ -1409,6 +1515,7 @@ def register_pointwise(
         triton_fallback=triton_fallback,
         round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
         preserve_scalar_precision=preserve_scalar_precision,
+        round_lowp_inputs=round_lowp_inputs,
     )
     fn = register_lowering(
         aten_fn,
@@ -9467,12 +9574,26 @@ def signbit(x):
 
 register_lowering(aten._neg_view)(neg)
 
-register_pointwise(aten.le, override_return_dtype=torch.bool, symint_args=True)
-register_pointwise(aten.lt, override_return_dtype=torch.bool, symint_args=True)
-register_pointwise(aten.ge, override_return_dtype=torch.bool, symint_args=True)
-gt = register_pointwise(aten.gt, override_return_dtype=torch.bool, symint_args=True)
-register_pointwise(aten.eq, override_return_dtype=torch.bool, symint_args=True)
-register_pointwise(aten.ne, override_return_dtype=torch.bool, symint_args=True)
+
+# Eager compares bf16/fp16 values, so fused operands are rounded to match, in
+# forward and backward.  A backward also compares a recomputed value with a saved
+# one, e.g. to route the gradient of amax or clamp.  Random samples are left
+# unrounded, as eager's dropout compares them.
+def register_compare(aten_fn):
+    return register_pointwise(
+        aten_fn,
+        override_return_dtype=torch.bool,
+        symint_args=True,
+        round_lowp_inputs=True,
+    )
+
+
+register_compare(aten.le)
+register_compare(aten.lt)
+register_compare(aten.ge)
+gt = register_compare(aten.gt)
+register_compare(aten.eq)
+register_compare(aten.ne)
 
 register_pointwise_numeric(aten.cosh)
 register_pointwise_numeric(aten.sinh)
