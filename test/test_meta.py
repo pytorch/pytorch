@@ -2722,6 +2722,23 @@ class TestMetaKernelRegistrations(TestCase):
         self.assertEqual(cpu_result.stride(), fake_result.stride())
 
     @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_log_softmax_backward_channels_last_strides(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        op = torch.ops.aten._log_softmax_backward_data.default
+        output = torch.randn(2, 3, 4, 5).log_softmax(dim=1)
+        output = output.contiguous(memory_format=torch.channels_last)
+        grad = torch.randn_like(output)
+        cpu_result = op(grad, output, 1, output.dtype)
+
+        meta_result = op(grad.to("meta"), output.to("meta"), 1, output.dtype)
+        self.assertEqual(meta_result.stride(), cpu_result.stride())
+
+        with FakeTensorMode() as mode:
+            fake_result = op(mode.from_tensor(grad), mode.from_tensor(output), 1, output.dtype)
+        self.assertEqual(fake_result.stride(), cpu_result.stride())
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
     def test_randint_like_tensor_dtype_kwarg(self):
         x_cpu = torch.randn(3, 4)
         high_cpu = torch.tensor(10)
