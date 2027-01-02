@@ -2856,6 +2856,26 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
             XPUGemmConfig(128, 64, 64, 2, 8, split_k=4),
             XPUGemmConfig(128, 64, 64, 2, 16, split_k=2),
         ]
+        # Xe2 (BMG) tiles of the persistent XPU grouped mm template.
+        self.xpu_grouped_mm_configs: list[BaseConfig] = [
+            GemmConfig(256, 256, 32, 2, 32),
+            GemmConfig(256, 256, 32, 3, 32),
+            GemmConfig(256, 256, 32, 5, 32),
+            GemmConfig(256, 128, 64, 2, 32),
+            GemmConfig(128, 256, 64, 2, 32),
+            GemmConfig(64, 512, 64, 2, 32),
+            GemmConfig(64, 256, 64, 2, 16),
+            GemmConfig(32, 256, 32, 2, 16),
+            GemmConfig(32, 128, 64, 3, 16),
+            GemmConfig(16, 256, 64, 3, 8),
+        ]
+        # Appended when the output has at most 2^20 elements (L2-resident).
+        self.xpu_grouped_mm_small_problem_configs: list[BaseConfig] = [
+            GemmConfig(64, 256, 64, 2, 32),
+            GemmConfig(64, 128, 32, 2, 16),
+            GemmConfig(64, 64, 128, 2, 16),
+            GemmConfig(64, 64, 64, 2, 16),
+        ]
         self.xpu_default_flex_config = {
             (torch.float32, 64): FlexConfig(128, 32, 1, 16),
             (torch.float32, 128): FlexConfig(128, 32, 1, 16),
@@ -5574,6 +5594,136 @@ class XPUBaddbmmNonPersistentBMMTemplateConfigHeuristic(
     # shapes; persistent baddbmm still wins by 21-27% on large shapes and keeps
     # descriptor_store = True.
     descriptor_store = False
+
+
+@register_template_heuristic(triton_grouped_mm_template.uid, "xpu")
+class XPUGroupedMMTemplateConfigHeuristic(
+    GemmMaxAutotuneTemplateConfigHeuristics, XPUConfigHeuristic
+):
+    """Grouped MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
+
+    def _tiles(
+        self, g: Any, m: Any, n: Any, k: Any, a_is_2d: bool, b_is_2d: bool
+    ) -> tuple[list[BaseConfig], bool]:
+        if has_free_symbols((g, m)):
+            return self.xpu_grouped_mm_configs, False
+        if g == 0:
+            return [], False
+        tiles = self.xpu_grouped_mm_configs
+        small_problem = False
+        if not has_free_symbols((n,)):
+            # Ragged M or N gives a 2D output, otherwise it is [g, m, n].
+            num_outputs = m * n if a_is_2d != b_is_2d else g * m * n
+            if num_outputs <= 2**20:
+                tiles = tiles + self.xpu_grouped_mm_small_problem_configs
+                small_problem = True
+        n_avg = (
+            None
+            if has_free_symbols((n,))
+            else int(n // g if (not a_is_2d and b_is_2d) else n)
+        )
+        k_avg = (
+            None
+            if has_free_symbols((k,))
+            else int(k // g if (a_is_2d and b_is_2d) else k)
+        )
+        fit_k = not (a_is_2d and b_is_2d) and not V.graph.sizevars.statically_known_lt(
+            k, 32
+        )
+        m_avg = int(m // g if (a_is_2d and not b_is_2d) else m)
+        large_gemm = (
+            m_avg >= 2048
+            and n_avg is not None
+            and n_avg >= 4096
+            and k_avg is not None
+            and k_avg >= 4096
+        )
+        max_large_stages = 2 if (k_avg is not None and k_avg > 8192) else 3
+        # Tall tiles waste the rows of small groups, short tiles lose on large groups,
+        # and on large GEMMs narrower tiles or deep prefetch stages win short boost-clock
+        # autotune runs before throttling or overfilling L1 under sustained load.
+        return (
+            [
+                c
+                for c in tiles
+                if c.block_m <= max(16, 2 * m_avg)
+                and not (m_avg >= 512 and c.block_m <= 32)
+                and not (
+                    large_gemm
+                    and (
+                        c.block_m * c.block_n < 256 * 256
+                        or c.num_stages > max_large_stages
+                    )
+                )
+                and not (m_avg >= 4096 and c.num_stages > 3)
+                and (not fit_k or _tdm_descriptor_block_fits_k(k, c.block_k))
+            ],
+            small_problem,
+        )
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, GroupedMMKernelInputs):
+            raise AssertionError("Expect GroupedMMKernelInputs")
+        mat_a, mat_b = kernel_inputs.mat1mat2()
+        a_rank = len(mat_a.get_size())
+        b_rank = len(mat_b.get_size())
+        a_is_2d = a_rank == 2
+        b_is_2d = b_rank == 2
+        template_kwargs = {
+            "SCALED": False,
+            "A_IS_2D": a_is_2d,
+            "B_IS_2D": b_is_2d,
+            "A_IS_K_MAJOR": bool(tdm_descriptor_row_major(mat_a, rank=a_rank)),
+            "B_IS_K_MAJOR": not tdm_descriptor_row_major(mat_b, rank=b_rank),
+            "USE_FAST_ACCUM": False,
+            "USE_TMA_LOAD": True,
+            "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": False,
+            "TILE_BARRIER": True,
+        }
+        g = kernel_inputs.num_groups()
+        m, n, k = kernel_inputs.mnk_symbolic()
+        static_gmn = not has_free_symbols((g, m, n))
+        num_sms = get_num_sms()
+        tiles, small_problem = self._tiles(g, m, n, k, a_is_2d, b_is_2d)
+        for c in tiles:
+            # L2-resident small problems benefit from 2 w16 work-groups per Xe-core;
+            # larger problems keep 1 work-group per Xe-core to preserve L1/L2 capacity.
+            programs = 2 * num_sms if (small_problem and c.num_warps <= 16) else num_sms
+            if static_gmn:
+                m_tiles = (int(m) + c.block_m - 1) // c.block_m
+                n_tiles = (int(n) + c.block_n - 1) // c.block_n
+                if a_is_2d and not b_is_2d:
+                    max_tiles = (m_tiles + int(g)) * n_tiles
+                elif b_is_2d and not a_is_2d:
+                    max_tiles = m_tiles * (n_tiles + int(g))
+                else:
+                    max_tiles = int(g) * m_tiles * n_tiles
+                programs = min(programs, max(1, max_tiles))
+            # Minimize concurrent L2 working set on tall tiles: `programs` active tiles
+            # in a GROUP_M band span `g * BLOCK_M` A-rows and `(programs / g) * BLOCK_N`
+            # B-cols, minimized at g = sqrt(programs * BLOCK_N / BLOCK_M). Short tiles
+            # (BLOCK_M <= 64) target small-M groups where a single band already covers M
+            # and keep GROUP_M=1 to avoid int64 band div/mod in the inner loop.
+            group_m = (
+                max(1, round(math.sqrt(programs * c.block_n / c.block_m)))
+                if c.block_m >= 128
+                else 1
+            )
+            yield {
+                **template_kwargs,
+                "BLOCK_M": c.block_m,
+                "BLOCK_N": c.block_n,
+                "BLOCK_K": c.block_k,
+                "GROUP_M": group_m,
+                "NUM_SMS": programs,
+                "num_stages": c.num_stages,
+                "num_warps": c.num_warps,
+            }
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")
