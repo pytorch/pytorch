@@ -6,6 +6,7 @@
 #include <ATen/native/LossMulti.h>
 #include <c10/util/irange.h>
 
+#include <cmath>
 #include <utility>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -49,7 +50,8 @@ inline scalar_t multilabel_margin_loss_forward_inner_sum_cpu(
     for (const auto d : c10::irange(dim)) {
       if (!is_target_data[d]) {
         scalar_t z = 1 - input_target + input_data[d];
-        if (z > 0) {
+        // NaN must propagate: `z > 0` is false for NaN.
+        if (z > 0 || std::isnan(z)) {
           sum += z;
         }
       }
