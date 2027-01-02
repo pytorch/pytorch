@@ -793,7 +793,23 @@ def slice_forward(
     end: int | None = None,
     step: int = 1,
 ):
-    from torch.fx.experimental.symbolic_shapes import statically_known_true
+    from torch.fx.experimental.symbolic_shapes import statically_known_true, guard_or_false, guard_or_true
+
+    def _sym_ite_if_needed(c, t, f):
+        if guard_or_false(c):
+            return t
+        if not guard_or_true(c):
+            return f
+        return torch.sym_ite(c, t, f)
+
+    def _clamp(v, l, h):
+        if guard_or_false(v < l):
+            return l
+        if guard_or_false(v > h):
+            return h
+        return torch.sym_min(torch.sym_max(v, l), h)
+
+
 
     ndim = self.dim()
     if ndim == 0:
@@ -808,23 +824,16 @@ def slice_forward(
     start_val = start if start is not None else 0
     end_val = end if end is not None else sys.maxsize  # 2^63 - 1
 
-    if start_val < 0:
-        start_val += sizes[dim]
+    start_val = _sym_ite_if_needed(start_val < 0, start_val + sizes[dim], start_val)
 
-    if end_val < 0:
-        end_val += sizes[dim]
+    end_val = _sym_ite_if_needed(end_val < 0, end_val + sizes[dim], end_val)
 
-    if start_val < 0:
-        start_val = 0
-    elif start_val > sizes[dim]:
-        start_val = sizes[dim]
+    start_val = _clamp(start_val, 0, sizes[dim])
 
     if statically_known_true(end_val == sys.maxsize):
         end_val = sizes[dim]
-    elif end_val < start_val:
-        end_val = start_val
-    elif end_val > sizes[dim]:
-        end_val = sizes[dim]
+    else:
+        end_val = _clamp(end_val, start_val, sizes[dim])
 
     storage_offset = self.storage_offset() + start_val * strides[dim]
     len = end_val - start_val
