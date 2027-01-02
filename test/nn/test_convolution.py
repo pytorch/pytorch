@@ -4184,11 +4184,11 @@ class TestConvolutionNNDevice(NNTestCase):
         conv_fn = {1: F.conv1d, 2: F.conv2d, 3: F.conv3d}[ndim]
         spatial = (9, 7, 6)[:ndim]
 
-        for unbatched, bias in ((False, True), (True, False)):
+        for unbatched, bias, kernel_size in ((False, True, 3), (True, False, 4)):
             conv = conv_cls(
                 4,
                 6,
-                3,
+                kernel_size,
                 padding="same",
                 groups=2,
                 bias=bias,
@@ -4239,25 +4239,30 @@ class TestConvolutionNNDevice(NNTestCase):
         conv = nn.Conv2d(
             4, 5, 3, padding=1, padding_mode=padding_mode, device=device, dtype=dtype
         )
-        # Partial grads: frozen weight (input only) and bias-only
+        # Partial grads: first-layer (weight+bias), input-only, and bias-only
         x = make_tensor((2, 4, 8, 8), device=device, dtype=dtype)
-        for need_in, need_b in ((True, False), (False, True)):
-            conv.weight.requires_grad_(False)
+        for need_in, need_w, need_b in (
+            (False, True, True),
+            (True, False, False),
+            (False, False, True),
+        ):
+            conv.weight.requires_grad_(need_w)
             conv.bias.requires_grad_(need_b)
             conv.zero_grad(set_to_none=True)
             xr = x.clone().requires_grad_(need_in)
             xn = x.clone().requires_grad_(need_in)
+            wr = conv.weight.detach().clone().requires_grad_(need_w)
             br = conv.bias.detach().clone().requires_grad_(need_b)
-            yr = F.conv2d(
-                F.pad(xr, (1, 1, 1, 1), mode=padding_mode), conv.weight, br, 1, 0
-            )
+            yr = F.conv2d(F.pad(xr, (1, 1, 1, 1), mode=padding_mode), wr, br, 1, 0)
             go = make_tensor(yr.shape, device=device, dtype=dtype)
             yr.backward(go)
             conv(xn).backward(go)
-            self.assertEqual(
-                xn.grad if need_in else conv.bias.grad,
-                xr.grad if need_in else br.grad,
-            )
+            if need_in:
+                self.assertEqual(xn.grad, xr.grad)
+            if need_w:
+                self.assertEqual(conv.weight.grad, wr.grad)
+            if need_b:
+                self.assertEqual(conv.bias.grad, br.grad)
         conv.weight.requires_grad_(True)
         conv.bias.requires_grad_(True)
 

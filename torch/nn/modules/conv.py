@@ -59,8 +59,9 @@ convolution_notes = {
 # `_PaddedConv` avoids retaining that padded activation until backward by
 # saving only the unpadded `input` (when `weight` requires grad), recomputing
 # `F.pad(input)` in backward for `grad_weight` and freeing it before computing
-# `grad_padded` on CUDA Conv2d/3d, then folding boundary gradients back into a
-# dense tensor matching `input`'s suggested memory format.
+# `grad_padded` on CUDA Conv2d/3d, then propagating `grad_padded` back to
+# `input` via ATen's pad backward kernels (`reflect`/`replicate`) or border
+# folding (`circular`).
 
 
 class _ConvNd(Module):
@@ -87,14 +88,16 @@ class _ConvNd(Module):
         # See Note [Recomputing non-zero padding in Conv backward]
         # Fall back to F.convNd(F.pad(...)) when autograd saves nothing
         # (no_grad / grad-free inputs), for inference tensors (cannot be saved
-        # for backward), under JIT/compile/forward-AD, for complex inputs
-        # (handled by convNd's Gauss-trick decomposition), for Tensor
-        # subclasses (e.g. DTensor/FakeTensor/Proxy), or for invalid ndim.
+        # for backward), under JIT/compile/forward-AD/functorch transforms, for
+        # complex inputs (handled by convNd's Gauss-trick decomposition), for
+        # Tensor subclasses (e.g. DTensor/FakeTensor/Proxy), or for invalid
+        # ndim.
         if (
             not torch.is_grad_enabled()
             or torch.jit.is_tracing()
             or torch.compiler.is_compiling()
             or torch.autograd.forward_ad._current_level >= 0
+            or torch._C._are_functorch_transforms_active()
             or type(input) not in (Tensor, Parameter)
             or type(weight) not in (Tensor, Parameter)
             or (bias is not None and type(bias) not in (Tensor, Parameter))
@@ -119,7 +122,7 @@ class _ConvNd(Module):
             input,
             weight,
             bias,
-            tuple(self._reversed_padding_repeated_twice),
+            list(self._reversed_padding_repeated_twice),
             self.padding_mode,
             self.stride,
             self.dilation,

@@ -322,10 +322,7 @@ class BackwardHookFunction(torch.autograd.Function):
         return args
 
 
-_CONV_FNS = {1: F.conv1d, 2: F.conv2d, 3: F.conv3d}
-
-
-def _fold_pad_grad(g: Tensor, pad: tuple[int, ...], mode: str) -> Tensor:
+def _fold_circular_pad_grad(g: Tensor, pad: list[int]) -> Tensor:
     for i in range(len(pad) // 2):
         dim = g.ndim - 1 - i
         p_l, p_r = pad[2 * i], pad[2 * i + 1]
@@ -333,72 +330,56 @@ def _fold_pad_grad(g: Tensor, pad: tuple[int, ...], mode: str) -> Tensor:
             continue
         n = g.size(dim) - p_l - p_r
         dst = g.narrow(dim, p_l, n)
-        if mode == "replicate":
-            if p_l:
-                left = g.narrow(dim, 0, p_l)
-                dst.narrow(dim, 0, 1).add_(
-                    left if p_l == 1 else left.sum(dim, keepdim=True)
-                )
-            if p_r:
-                right = g.narrow(dim, p_l + n, p_r)
-                dst.narrow(dim, n - 1, 1).add_(
-                    right if p_r == 1 else right.sum(dim, keepdim=True)
-                )
-        elif mode == "reflect":
-            if p_l:
-                left = g.narrow(dim, 0, p_l)
-                dst.narrow(dim, 1, p_l).add_(left if p_l == 1 else left.flip(dim))
-            if p_r:
-                right = g.narrow(dim, p_l + n, p_r)
-                dst.narrow(dim, n - 1 - p_r, p_r).add_(
-                    right if p_r == 1 else right.flip(dim)
-                )
-        elif mode == "circular":
-            if p_l:
-                dst.narrow(dim, n - p_l, p_l).add_(g.narrow(dim, 0, p_l))
-            if p_r:
-                dst.narrow(dim, 0, p_r).add_(g.narrow(dim, p_l + n, p_r))
-        else:
-            raise ValueError(f"Unsupported padding_mode: {mode}")
+        if p_l:
+            dst.narrow(dim, n - p_l, p_l).add_(g.narrow(dim, 0, p_l))
+        if p_r:
+            dst.narrow(dim, 0, p_r).add_(g.narrow(dim, p_l + n, p_r))
         g = dst
     return g
 
 
 class _PaddedConv(Function):
     # See Note [Recomputing non-zero padding in Conv backward]
-    generate_vmap_rule = True
 
     @staticmethod
     # pyrefly: ignore [bad-override]
     def forward(
+        ctx,
         input: Tensor,
         weight: Tensor,
         bias: Tensor | None,
-        pad: tuple[int, ...],
+        pad: list[int],
         padding_mode: str,
         stride: tuple[int, ...],
         dilation: tuple[int, ...],
         groups: int,
     ) -> Tensor:
-        padded = F.pad(input, pad, mode=padding_mode)
-        ndim = len(stride)
-        return _CONV_FNS[ndim](
-            padded, weight, bias, stride, (0,) * ndim, dilation, groups
-        )
-
-    @staticmethod
-    def setup_context(ctx, inputs, output) -> None:
-        input, weight, bias, pad, padding_mode, stride, dilation, groups = inputs
         ctx.save_for_backward(input if ctx.needs_input_grad[1] else None, weight)
         ctx.input_shape = input.shape
         ctx.input_dtype = input.dtype
-        ctx.input_memory_format = torch._prims_common.suggest_memory_format(input)
+        if ctx.needs_input_grad[0]:
+            fmt = torch.contiguous_format
+            if not input.is_contiguous():
+                if input.ndim == 4 and input.is_contiguous(
+                    memory_format=torch.channels_last
+                ):
+                    fmt = torch.channels_last
+                elif input.ndim == 5 and input.is_contiguous(
+                    memory_format=torch.channels_last_3d
+                ):
+                    fmt = torch.channels_last_3d
+            ctx.input_memory_format = fmt
         ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.pad = pad
         ctx.padding_mode = padding_mode
         ctx.stride = stride
         ctx.dilation = dilation
         ctx.groups = groups
+
+        padded = F.pad(input, pad, mode=padding_mode)
+        ndim = len(stride)
+        conv_fn = (F.conv1d, F.conv2d, F.conv3d)[ndim - 1]
+        return conv_fn(padded, weight, bias, stride, (0,) * ndim, dilation, groups)
 
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -413,18 +394,15 @@ class _PaddedConv(Function):
         if not (need_in or need_w):
             return (None, None, grad_bias, None, None, None, None, None)
 
-        zero_pad = [0] * len(ctx.stride)
+        ndim = len(ctx.stride)
+        zero_pad = [0] * ndim
         dtype = grad_output.dtype
         w_bwd = weight.to(dtype) if weight.dtype != dtype else weight
-        padded_shape = list(ctx.input_shape)
-        for i in range(len(ctx.pad) // 2):
-            padded_shape[-1 - i] += ctx.pad[2 * i] + ctx.pad[2 * i + 1]
-
         grad_padded = grad_weight = grad_input = None
         # Only cuDNN/MIOpen (CUDA Conv2d/3d) skip materializing a stride-0 dummy
         # input; split grad_weight and grad_input there so `padded` and
         # `grad_padded` do not coexist, and reuse `padded` on CPU / Conv1d.
-        split_bwd = grad_output.is_cuda and len(ctx.stride) > 1
+        split_bwd = grad_output.is_cuda and ndim > 1
 
         if need_w:
             in_bwd = input.to(dtype) if input.dtype != dtype else input
@@ -445,12 +423,13 @@ class _PaddedConv(Function):
             )
             del padded
 
-        out_of_place = torch.is_grad_enabled() or (
-            torch._C._functorch.is_batchedtensor(grad_output)
-        )
+        double_bwd = torch.is_grad_enabled()
         if need_in and grad_padded is None:
+            padded_shape = list(ctx.input_shape)
+            for i in range(ndim):
+                padded_shape[-1 - i] += ctx.pad[2 * i] + ctx.pad[2 * i + 1]
             dummy = (
-                grad_output.new_zeros(1) if out_of_place else grad_output.new_empty(1)
+                grad_output.new_zeros(1) if double_bwd else grad_output.new_empty(1)
             ).expand(padded_shape)
             grad_padded, _, _ = torch.ops.aten.convolution_backward(
                 grad_output,
@@ -467,15 +446,27 @@ class _PaddedConv(Function):
             )
 
         if grad_padded is not None:
-            cloned = False
-            if grad_padded.dtype != ctx.input_dtype:
+            cast = grad_padded.dtype != ctx.input_dtype
+            if cast:
                 grad_padded = grad_padded.to(ctx.input_dtype)
-                cloned = True
-            # In-place folding mutates grad_padded, which breaks double backward
-            # and functorch batched tensors; clone first unless .to() copied it.
-            src = grad_padded.clone() if (out_of_place and not cloned) else grad_padded
-            grad_input = _fold_pad_grad(src, ctx.pad, ctx.padding_mode)
-            grad_input = grad_input.contiguous(memory_format=ctx.input_memory_format)
+            if ctx.padding_mode == "circular":
+                # In-place folding mutates grad_padded, which breaks double
+                # backward; clone first unless .to() already copied it.
+                src = grad_padded.clone() if (double_bwd and not cast) else grad_padded
+                grad_input = _fold_circular_pad_grad(src, ctx.pad).contiguous(
+                    memory_format=ctx.input_memory_format
+                )
+            else:
+                op = "reflection" if ctx.padding_mode == "reflect" else "replication"
+                pad_bwd = getattr(torch.ops.aten, f"{op}_pad{ndim}d_backward")
+                dummy_in = (
+                    grad_padded.new_zeros(1) if double_bwd else grad_padded.new_empty(1)
+                ).expand(ctx.input_shape)
+                grad_input = pad_bwd(grad_padded, dummy_in, ctx.pad)
+                if ctx.input_memory_format != torch.contiguous_format:
+                    grad_input = grad_input.contiguous(
+                        memory_format=ctx.input_memory_format
+                    )
 
         if grad_weight is not None and grad_weight.dtype != weight.dtype:
             grad_weight = grad_weight.to(weight.dtype)
