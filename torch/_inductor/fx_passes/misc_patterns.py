@@ -25,12 +25,12 @@ def _misc_patterns_init(device: str):
     # stores instead of atomic adds, which is quite a bit faster.
     # 2. Also, since we are guaranteed that they are completely within bounds,
     # we can use unsafe indexing and skip debug asserts
-    def randperm_index_add_pattern(x, y):
-        index = torch.randperm(x.shape[0], device=x.device)[: y.shape[0]]
+    def randperm_index_add_pattern(x, y, slice_shape):
+        index = torch.randperm(x.shape[0], device=x.device)[:slice_shape]
         return torch.index_add(x, dim=0, source=y, index=index), index
 
-    def randperm_index_add_replacement(x, y):
-        index = torch.randperm(x.shape[0], device=x.device)[: y.shape[0]]
+    def randperm_index_add_replacement(x, y, slice_shape):
+        index = torch.randperm(x.shape[0], device=x.device)[:slice_shape]
         return (
             torch.ops.aten._unsafe_index_put(
                 x, (index,), aten._unsafe_index(x, (index,)) + y, accumulate=False
@@ -51,6 +51,7 @@ def _misc_patterns_init(device: str):
         fwd_only,
         # pyrefly: ignore [bad-argument-type]
         [post_grad_patterns, joint_graph_patterns],
+        scalar_workaround={"slice_shape": 2},
         skip_duplicates=True,
     )
 
