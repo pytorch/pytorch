@@ -78,7 +78,7 @@ class LoweringException(OperatorIssue):
     ) -> None:
         msg = f"{type(exc).__name__}: {exc}\n{self.operator_str(target, args, kwargs)}"
         if stack_trace:
-            msg += f"{msg}\nFound from : \n {stack_trace}"
+            msg += f"\nFound from : \n {stack_trace}"
         super().__init__(msg)
 
 
