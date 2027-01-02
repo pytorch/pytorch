@@ -29,6 +29,7 @@ try:
         test_functions_operator,
         test_functions_partial,
         test_functions_sequences,
+        test_functions_size,
         test_functions_wrappers,
         test_guards,
         test_higher_order_ops,
@@ -88,6 +89,7 @@ except ImportError:
     import test_functions_operator
     import test_functions_partial
     import test_functions_sequences
+    import test_functions_size
     import test_functions_wrappers
     import test_guards
     import test_higher_order_ops
@@ -181,6 +183,7 @@ tests = [
     test_functions_dict.FunctionDictTests,
     test_functions_sequences.FunctionSequenceTests,
     test_functions_operator.FunctionOperatorTests,
+    test_functions_size.FunctionSizeTests,
     test_guards.GuardTests,
     test_itertools.ItertoolsTests,
     test_list.SequenceTracingTests,
