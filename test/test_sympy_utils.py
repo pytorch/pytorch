@@ -1359,6 +1359,23 @@ class TestSympyFunctions(TestCase):
         self.assertIsInstance(TorchSymMin(128 * x, 512 * x), TorchSymMin)
         self.assertIsInstance(TorchSymMax(128 * x, 512 * x), TorchSymMax)
 
+    def test_min_max_collapse_drops_identity(self):
+        # https://github.com/pytorch/pytorch/issues/211243
+        b = sympy.Symbol("b", integer=True, positive=True)
+        min_expr = TorchSymMin(
+            TorchSymMax(4, 6, evaluate=False),
+            TorchSymMax(7, b),
+        )
+        self.assertFalse(min_expr.has(sympy.oo))
+        self.assertEqual(min_expr, TorchSymMax(4, 6, evaluate=False))
+
+        max_expr = TorchSymMax(
+            TorchSymMin(4, 6, evaluate=False),
+            TorchSymMin(3, 5, evaluate=False),
+        )
+        self.assertFalse(max_expr.has(-sympy.oo))
+        self.assertEqual(max_expr, TorchSymMin(4, 6, evaluate=False))
+
     def test_gcd_cancellation_avoids_simplify(self):
         # https://github.com/pytorch/pytorch/issues/206153: sympy.simplify
         # recurses into the arguments of every nested function, so dividing out
