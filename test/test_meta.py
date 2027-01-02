@@ -2565,6 +2565,30 @@ class TestMetaKernelRegistrations(TestCase):
             )
 
     @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    def test_linalg_cholesky_ex_out_dtype_mismatch(self):
+        # Like the eager structured kernel, the meta must reject an out= dtype
+        # that differs from the result, even when the cast would be safe.
+        A = torch.empty(3, 3, device="meta")
+        L = torch.empty(3, 3, dtype=torch.float64, device="meta")
+        info = torch.empty((), dtype=torch.int32, device="meta")
+
+        with self.assertRaisesRegex(RuntimeError, "Expected out tensor to have dtype"):
+            torch.linalg.cholesky_ex(A, out=(L, info))
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    @parametrize("batch", [(), (2,), (2, 3)])
+    def test_linalg_cholesky_ex_out_resize_strides(self, batch):
+        # A resized out= L must get the same F-contiguous strides as in eager
+        A = torch.eye(3).expand(*batch, 3, 3).contiguous()
+        results = []
+        for device in ("cpu", "meta"):
+            L = torch.empty(0, device=device)
+            info = torch.empty(0, dtype=torch.int32, device=device)
+            torch.linalg.cholesky_ex(A.to(device), out=(L, info))
+            results.append((L.shape, L.stride(), info.shape, info.stride()))
+        self.assertEqual(results[0], results[1])
+
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
     @parametrize("in_dtype", [torch.float32, torch.complex64, torch.complex128])
     @parametrize(
         "out_dtype",
