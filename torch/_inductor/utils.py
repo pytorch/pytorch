@@ -4270,6 +4270,18 @@ def parallel_num_threads() -> int:
     return threads
 
 
+def use_dynamic_threads() -> bool:
+    """
+    Whether OpenMP regions leave the thread count to the runtime. Code that is
+    generated for such a region must not assume parallel_num_threads() threads.
+    """
+    if config.cpp.dynamic_threads:
+        return True
+    # An implicit thread count that matches the system is most likely the default
+    # rather than a user request, so do not hardcode it.
+    return config.cpp.threads < 1 and parallel_num_threads() == os.cpu_count()
+
+
 def fp32_matmul_precision_key() -> str:
     # Read per-backend fp32 precision instead of
     # torch.get_float32_matmul_precision(), which raises if the legacy and

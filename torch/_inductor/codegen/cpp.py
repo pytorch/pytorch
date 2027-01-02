@@ -5,7 +5,6 @@ import functools
 import itertools
 import math
 import operator
-import os
 import re
 import sys
 import warnings
@@ -52,6 +51,7 @@ from ..utils import (
     sympy_index_symbol_with_prefix,
     sympy_product,
     sympy_subs,
+    use_dynamic_threads,
 )
 from ..virtualized import NullKernelHandler, ops, OpsValue, V
 from .common import (
@@ -2194,14 +2194,12 @@ class CppKernel(Kernel):
         reduction_combine_fn=reduction_combine,
         reduction_init_fn=reduction_init,
     ):
-        if config.cpp.dynamic_threads and not self.parallel_reduction_prefix:
+        if use_dynamic_threads() and not self.parallel_reduction_prefix:
             self.parallel_reduction_prefix.writeline(
                 "int max_threads = omp_get_max_threads();"
             )
         acc_local = f"{acc}_local"
-        num_threads = (
-            "max_threads" if config.cpp.dynamic_threads else parallel_num_threads()
-        )
+        num_threads = "max_threads" if use_dynamic_threads() else parallel_num_threads()
         acc_local_in_array = f"{acc}_arr[tid]"
         self.local_reduction_init.writeline(
             f"{acc_type} {acc_local} = {reduction_init_fn(reduction_type, dtype)};"
@@ -2486,9 +2484,7 @@ class CppKernel(Kernel):
     def _use_acc_helper(
         self, reduction_type, acc, helper_val, helper_range, dtype, use_scalar=False
     ):
-        num_threads = (
-            "max_threads" if config.cpp.dynamic_threads else parallel_num_threads()
-        )
+        num_threads = "max_threads" if use_dynamic_threads() else parallel_num_threads()
         self.non_parallel_reduction_prefix.writeline(
             self._acc_helper_init(
                 reduction_type, helper_val, helper_range, dtype, None, use_scalar
@@ -6254,19 +6250,7 @@ class WorkSharing:
         if not self.in_parallel:
             self.num_threads = threads
             self.in_parallel = True
-            # Decide whether to use dynamic threading
-            use_dynamic = False
-            if config.cpp.threads >= 1:
-                # User explicitly set config.cpp.threads (hardcode it)
-                use_dynamic = False
-            elif threads == os.cpu_count():
-                # Thread count matches system CPU count (most likely default, use dynamic)
-                use_dynamic = True
-            else:
-                # Thread count differs from system (user probably set it so hardcode)
-                use_dynamic = False
-
-            if use_dynamic or config.cpp.dynamic_threads:
+            if use_dynamic_threads():
                 self.code.writeline("#pragma omp parallel")
             else:
                 self.code.writeline(f"#pragma omp parallel num_threads({threads})")
