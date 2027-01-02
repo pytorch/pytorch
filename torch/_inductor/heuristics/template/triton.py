@@ -92,7 +92,7 @@ if TYPE_CHECKING:
 
     from triton import Config as TritonConfig
 
-    from ...ir import IRNode, Layout
+    from ...ir import IRNode
     from ...utils import _IntLike
     from .params import KernelTemplateParams
 
@@ -5596,24 +5596,6 @@ class XPUBaddbmmNonPersistentBMMTemplateConfigHeuristic(
     descriptor_store = False
 
 
-def _use_xpu_grouped_mm_descriptor_store(
-    layout: Layout, a_is_2d: bool, b_is_2d: bool
-) -> bool:
-    """Whether a ragged-M grouped GEMM can store its output tiles through a
-    descriptor ending at each group's last row: XPU masked pointer stores bound
-    by a runtime group size cannot lower to 2D block stores, but a descriptor
-    store can, letting the hardware drop rows past the group. Beyond
-    xpu_descriptor_store_compatible, that needs more than one output row, since a
-    single row drops out of the store index and leaves a 1D descriptor for the 2D
-    tile."""
-    return (
-        a_is_2d
-        and not b_is_2d
-        and not V.graph.sizevars.statically_known_equals(layout.size[-2], 1)
-        and xpu_descriptor_store_compatible(layout)
-    )
-
-
 @register_template_heuristic(triton_grouped_mm_template.uid, "xpu")
 class XPUGroupedMMTemplateConfigHeuristic(
     GemmMaxAutotuneTemplateConfigHeuristics, XPUConfigHeuristic
@@ -5701,13 +5683,8 @@ class XPUGroupedMMTemplateConfigHeuristic(
             "USE_FAST_ACCUM": False,
             "USE_TMA_LOAD": True,
             "USE_EXPERIMENTAL_MAKE_TENSOR_DESCRIPTOR": False,
-            "BLOCK_INDEXED_M_STORE": True,
             "TILE_BARRIER": True,
         }
-        # Each tile also gets a config that stores a ragged-M output tile through a
-        # per-group descriptor (tma_store=True / TMA_STORE=True), when the output allows it.
-        layout = kernel_inputs.output_layout()
-        use_desc_store = _use_xpu_grouped_mm_descriptor_store(layout, a_is_2d, b_is_2d)
         g = kernel_inputs.num_groups()
         m, n, k = kernel_inputs.mnk_symbolic()
         static_gmn = not has_free_symbols((g, m, n))
@@ -5737,19 +5714,16 @@ class XPUGroupedMMTemplateConfigHeuristic(
                 if c.block_m >= 128
                 else 1
             )
-            for desc_store in (False, True) if use_desc_store else (False,):
-                yield {
-                    **template_kwargs,
-                    "BLOCK_M": c.block_m,
-                    "BLOCK_N": c.block_n,
-                    "BLOCK_K": c.block_k,
-                    "GROUP_M": group_m,
-                    "NUM_SMS": programs,
-                    "num_stages": c.num_stages,
-                    "num_warps": c.num_warps,
-                    "tma_store": desc_store,
-                    "TMA_STORE": desc_store,
-                }
+            yield {
+                **template_kwargs,
+                "BLOCK_M": c.block_m,
+                "BLOCK_N": c.block_n,
+                "BLOCK_K": c.block_k,
+                "GROUP_M": group_m,
+                "NUM_SMS": programs,
+                "num_stages": c.num_stages,
+                "num_warps": c.num_warps,
+            }
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")

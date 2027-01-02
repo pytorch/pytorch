@@ -3277,9 +3277,8 @@ def use_triton_xpu_bmm_template(mat1: IRNode, mat2: IRNode, *, layout: Layout) -
 
 
 def xpu_descriptor_store_compatible(layout: Layout) -> bool:
-    """Whether XPU templates can write this output through a tensor descriptor
-    (unit inner stride, 16-byte aligned outer strides and storage offset, and
-    int32 output sizes and max element offset).
+    """Whether the XPU mm/bmm templates can write this output through a tensor
+    descriptor (unit inner stride, 16-byte aligned outer strides and offset).
 
     Operand admission does not imply this: with a column-major mat2 nothing
     constrains N, so the output row pitch can be unaligned.
@@ -3304,9 +3303,7 @@ def xpu_descriptor_store_compatible(layout: Layout) -> bool:
         if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
             return False
         conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
-    return _commit_xpu_descriptor_conditions(
-        conditions, [[*layout.size, _descriptor_max_offset(layout.size, layout.stride)]]
-    )
+    return _commit_xpu_descriptor_conditions(conditions, [layout.size])
 
 
 def use_triton_tma_template(
