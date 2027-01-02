@@ -1,12 +1,17 @@
 # Owner(s): ["oncall: distributed"]
 
+import importlib.util
 import io
+import json
 import os
 import sys
 import tempfile
+import threading
+import weakref
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, IO
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -27,8 +32,12 @@ from torch.distributed.checkpoint import (
     save_state_dict,
 )
 from torch.distributed.checkpoint._extension import ZStandard
+from torch.distributed.checkpoint._hf_utils import CUSTOM_METADATA_KEY
 from torch.distributed.checkpoint.api import CheckpointException
-from torch.distributed.checkpoint.filesystem import FileSystem
+from torch.distributed.checkpoint.filesystem import (
+    FileSystem,
+    SerializationFormat,
+)
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
 from torch.testing._internal.common_utils import (
@@ -610,7 +619,96 @@ class TestFileSystemWriterErrorPropagation(TestCase):
             self.assertFalse(os.path.exists(os.path.join(path, ".metadata")))
 
 
+class TestFileSystemWriterTensorLifetime(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("thread_count", _THREAD_COUNTS)
+    def test_torch_save_releases_staged_tensors(self, thread_count: int) -> None:
+        """Regression test for gh-195982: TORCH_SAVE must not retain already
+        serialized CPU staging tensors in safetensors-only dictionaries until
+        the shard file finishes."""
+        base = torch.arange(12 * 4096, dtype=torch.float32)
+        state_dict = {
+            f"tensor_{i}": base[i * 4096 : (i + 1) * 4096 : 2] for i in range(12)
+        }
+
+        refs: list[weakref.ref[torch.Tensor]] = []
+        live_counts: list[int] = []
+        lock = threading.Lock()
+        real_torch_save = torch.save
+
+        def tracking_save(obj: Any, *args: Any, **kwargs: Any) -> Any:
+            result = real_torch_save(obj, *args, **kwargs)
+            if isinstance(obj, torch.Tensor):
+                with lock:
+                    refs.append(weakref.ref(obj))
+                    live_counts.append(sum(ref() is not None for ref in refs))
+            return result
+
+        with tempfile.TemporaryDirectory() as path:
+            writer = FileSystemWriter(
+                path=path,
+                thread_count=thread_count,
+                per_thread_copy_ahead=0,
+                serialization_format=SerializationFormat.TORCH_SAVE,
+            )
+            with patch.object(torch, "save", new=tracking_save):
+                save(state_dict=state_dict, storage_writer=writer, no_dist=True)
+
+            self.assertEqual(len(live_counts), len(state_dict))
+            self.assertLessEqual(
+                max(live_counts),
+                thread_count,
+                f"Expected at most {thread_count} live staged tensors, got {live_counts}",
+            )
+            self.assertEqual(sum(ref() is not None for ref in refs), 0)
+
+            loaded = {k: torch.empty_like(v) for k, v in state_dict.items()}
+            load(
+                state_dict=loaded,
+                storage_reader=FileSystemReader(path=path),
+                no_dist=True,
+            )
+            assert_state_dict_equal(self, state_dict, loaded)
+
+    def test_safetensors_save_preserves_all_tensors_and_metadata(self) -> None:
+        if importlib.util.find_spec("safetensors") is None:
+            self.skipTest("safetensors is not installed")
+        import safetensors
+
+        state_dict = {
+            "a": torch.arange(12, dtype=torch.float32).reshape(3, 4).t(),
+            "b": torch.arange(8, dtype=torch.float32),
+        }
+        with tempfile.TemporaryDirectory() as path:
+            writer = FileSystemWriter(
+                path=path,
+                thread_count=1,
+                serialization_format=SerializationFormat.SAFETENSORS,
+            )
+            save(state_dict=state_dict, storage_writer=writer, no_dist=True)
+
+            distcp_files = [f for f in os.listdir(path) if f.endswith(".distcp")]
+            self.assertEqual(len(distcp_files), 1)
+            shard_path = os.path.join(path, distcp_files[0])
+            with safetensors.safe_open(shard_path, framework="pt", device="cpu") as f:
+                self.assertEqual(set(f.keys()), set(state_dict.keys()))
+                for key, expected in state_dict.items():
+                    self.assertEqual(f.get_tensor(key), expected, atol=0, rtol=0)
+                meta = f.metadata()
+                self.assertIsNotNone(meta)
+                offsets = json.loads(meta[CUSTOM_METADATA_KEY])
+                self.assertEqual(
+                    offsets,
+                    {
+                        "a": {"saved_offsets": [0, 0]},
+                        "b": {"saved_offsets": [0]},
+                    },
+                )
+
+
 instantiate_parametrized_tests(TestFileSystemWriterErrorPropagation)
+instantiate_parametrized_tests(TestFileSystemWriterTensorLifetime)
 instantiate_parametrized_tests(TestDistributedStateDictSaveLoad)
 instantiate_parametrized_tests(TestDistributedStateDictSaveLoadRot13)
 instantiate_parametrized_tests(TestDistributedStateDictSaveLoadWithSharedTensor)
