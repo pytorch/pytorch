@@ -1763,6 +1763,182 @@ def forward(self, x_1, w_1):
             torch.baddbmm(input_t, batch1, batch2, alpha=alpha, beta=beta, out=out)
             self.assertEqual(out, expected)
 
+    @dtypes(torch.float32, torch.bfloat16, torch.half)
+    def test_baddbmm_broadcast_bias(self, device, dtype):
+        B, M, K, N = 8, 32, 64, 48
+        batch1 = torch.randn(B, M, K, device=device, dtype=dtype)
+        batch2_full = torch.randn(B, K, N, device=device, dtype=dtype)
+        batch2_bcast = torch.randn(K, N, device=device, dtype=dtype).expand(B, K, N)
+
+        bias_cases = [
+            torch.randn((), device=device, dtype=dtype),
+            torch.randn((1,), device=device, dtype=dtype),
+            torch.randn((N,), device=device, dtype=dtype),
+            torch.randn((1, 1), device=device, dtype=dtype),
+            torch.randn((1, N), device=device, dtype=dtype),
+            torch.randn((M, 1), device=device, dtype=dtype),
+            torch.randn((M, N), device=device, dtype=dtype),
+            torch.randn((1, 1, 1), device=device, dtype=dtype),
+            torch.randn((1, 1, N), device=device, dtype=dtype),
+            torch.randn((1, M, 1), device=device, dtype=dtype),
+            torch.randn((1, M, N), device=device, dtype=dtype),
+            torch.randn((B, 1, 1), device=device, dtype=dtype),
+            torch.randn((B, 1, N), device=device, dtype=dtype),
+            torch.randn((B, M, 1), device=device, dtype=dtype),
+            torch.randn((B, M, N), device=device, dtype=dtype),
+            # Expanded stride-0 bias (the layout Inductor's mm_args passes to aten.baddbmm)
+            torch.randn((N,), device=device, dtype=dtype).expand(B, M, N),
+            torch.randn((), device=device, dtype=dtype).expand(B, M, N),
+            # Non-contiguous sliced biases
+            torch.randn((2 * N,), device=device, dtype=dtype)[::2],
+            torch.randn((B, M, 2 * N), device=device, dtype=dtype)[:, :, ::2],
+        ]
+
+        for batch2 in (batch2_full, batch2_bcast):
+            bmm_ref = torch.bmm(batch1.float(), batch2.float())
+            for bias in bias_cases:
+                expected = (bmm_ref + bias.float()).to(dtype)
+                actual = torch.baddbmm(bias, batch1, batch2)
+                self.assertEqual(actual, expected)
+
+                out = torch.empty(B, M, N, device=device, dtype=dtype)
+                torch.baddbmm(bias, batch1, batch2, out=out)
+                self.assertEqual(out, expected)
+
+        # In-place / aliasing output (identical and view alias) must remain safe
+        inplace_buf = torch.randn(B, M, N, device=device, dtype=dtype)
+        expected = (
+            torch.bmm(batch1.float(), batch2_full.float()) + inplace_buf.float()
+        ).to(dtype)
+        inplace_buf.baddbmm_(batch1, batch2_full)
+        self.assertEqual(inplace_buf, expected)
+
+        alias_buf = torch.randn(B, M, N, device=device, dtype=dtype)
+        alias_bias = alias_buf[0, 0]  # 1D [N] view aliasing output storage
+        expected_alias = (
+            torch.bmm(batch1.float(), batch2_full.float()) + alias_bias.float()
+        ).to(dtype)
+        torch.baddbmm(alias_bias, batch1, batch2_full, out=alias_buf)
+        self.assertEqual(alias_buf, expected_alias)
+
+        # 2D addmm with scalar, stride-0 expanded, and out-aliasing biases
+        m1_2d = torch.randn(M, K, device=device, dtype=dtype)
+        m2_2d = torch.randn(K, N, device=device, dtype=dtype)
+        mm_ref = torch.mm(m1_2d.float(), m2_2d.float())
+        for b2d in (
+            torch.randn((), device=device, dtype=dtype),
+            torch.randn((1,), device=device, dtype=dtype),
+            torch.randn((N,), device=device, dtype=dtype).expand(M, N),
+        ):
+            self.assertEqual(
+                torch.addmm(b2d, m1_2d, m2_2d), (mm_ref + b2d.float()).to(dtype)
+            )
+
+        # Exercise aliasing views across multiple work-groups to catch
+        # work-group scheduling races if native bias or post-binary were taken
+        # on an alias; partially overlapping views must raise like CPU/CUDA.
+        AM, AK, AN = 256, 128, 256
+        tol = {"rtol": 1e-4, "atol": 1e-4} if dtype == torch.float32 else {}
+        overlap_msg = (
+            "some elements of the input tensor and the written-to tensor "
+            "refer to a single memory location"
+        )
+        am1 = torch.randn(AM, AK, device=device, dtype=dtype)
+        am2 = torch.randn(AK, AN, device=device, dtype=dtype)
+        amm_ref = torch.mm(am1.float(), am2.float())
+        for alpha, beta in ((1.0, 1.0), (0.5, 2.0)):
+            for make_alias in (
+                lambda buf: buf[0, 0],
+                lambda buf: buf[0, 0:1],
+                lambda buf: buf[0],
+                lambda buf: buf[0].expand(AM, AN),
+                lambda buf: buf.view(AM, AN),
+            ):
+                buf = torch.randn(AM, AN, device=device, dtype=dtype)
+                alias = make_alias(buf)
+                expected_alias = (alpha * amm_ref + beta * alias.float()).to(dtype)
+                torch.addmm(alias, am1, am2, beta=beta, alpha=alpha, out=buf)
+                self.assertEqual(buf, expected_alias, **tol)
+
+            buf = torch.randn(AM, AN, device=device, dtype=dtype)
+            orig = buf.clone()
+            with self.assertRaisesRegex(RuntimeError, overlap_msg):
+                torch.addmm(buf.t(), am1, am2, beta=beta, alpha=alpha, out=buf)
+            self.assertEqual(buf, orig)
+
+        # Non-identical aliasing view on baddbmm (scalar, 1D, expanded, full view,
+        # and partially overlapping transposed view)
+        ab1 = torch.randn(B, AM, AK, device=device, dtype=dtype)
+        ab2 = torch.randn(B, AK, AN, device=device, dtype=dtype)
+        abmm_ref = torch.bmm(ab1.float(), ab2.float())
+        for alpha, beta in ((1.0, 1.0), (0.5, 2.0)):
+            for make_alias in (
+                lambda buf: buf[0, 0, 0],
+                lambda buf: buf[0, 0],
+                lambda buf: buf[0, 0].expand(B, AM, AN),
+                lambda buf: buf.view(B, AM, AN),
+            ):
+                buf = torch.randn(B, AM, AN, device=device, dtype=dtype)
+                alias = make_alias(buf)
+                expected_alias = (alpha * abmm_ref + beta * alias.float()).to(dtype)
+                torch.baddbmm(alias, ab1, ab2, beta=beta, alpha=alpha, out=buf)
+                self.assertEqual(buf, expected_alias, **tol)
+
+            buf = torch.randn(B, AM, AN, device=device, dtype=dtype)
+            orig = buf.clone()
+            with self.assertRaisesRegex(RuntimeError, overlap_msg):
+                torch.baddbmm(
+                    buf.transpose(1, 2), ab1, ab2, beta=beta, alpha=alpha, out=buf
+                )
+            self.assertEqual(buf, orig)
+
+    @dtypes(torch.double)
+    def test_addmm_baddbmm_aliasing_float64(self, device, dtype):
+        B, M, K, N = 3, 16, 8, 16
+        overlap_msg = (
+            "some elements of the input tensor and the written-to tensor "
+            "refer to a single memory location"
+        )
+        m1 = torch.randn(M, K, device=device, dtype=dtype)
+        m2 = torch.randn(K, N, device=device, dtype=dtype)
+        mm_ref = torch.mm(m1, m2)
+        for make_alias in (
+            lambda buf: buf[0, 0],
+            lambda buf: buf[0].expand(M, N),
+            lambda buf: buf.view(M, N),
+        ):
+            buf = torch.randn(M, N, device=device, dtype=dtype)
+            alias = make_alias(buf)
+            expected = mm_ref + alias
+            torch.addmm(alias, m1, m2, out=buf)
+            self.assertEqual(buf, expected)
+
+        buf = torch.randn(M, N, device=device, dtype=dtype)
+        orig = buf.clone()
+        with self.assertRaisesRegex(RuntimeError, overlap_msg):
+            torch.addmm(buf.t(), m1, m2, out=buf)
+        self.assertEqual(buf, orig)
+
+        b1 = torch.randn(B, M, K, device=device, dtype=dtype)
+        b2 = torch.randn(B, K, N, device=device, dtype=dtype)
+        bmm_ref = torch.bmm(b1, b2)
+        for make_alias in (
+            lambda buf: buf[0, 0, 0],
+            lambda buf: buf[0, 0].expand(B, M, N),
+            lambda buf: buf.view(B, M, N),
+        ):
+            buf = torch.randn(B, M, N, device=device, dtype=dtype)
+            alias = make_alias(buf)
+            expected = bmm_ref + alias
+            torch.baddbmm(alias, b1, b2, out=buf)
+            self.assertEqual(buf, expected)
+
+        buf = torch.randn(B, M, N, device=device, dtype=dtype)
+        orig = buf.clone()
+        with self.assertRaisesRegex(RuntimeError, overlap_msg):
+            torch.baddbmm(buf.transpose(1, 2), b1, b2, out=buf)
+        self.assertEqual(buf, orig)
+
     @dtypes(torch.float)
     def test_matmul_cow_input(self, device, dtype):
         # mm

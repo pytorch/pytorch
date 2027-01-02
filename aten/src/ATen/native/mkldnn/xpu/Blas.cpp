@@ -1,4 +1,5 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <ATen/MemoryOverlap.h>
 #include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/mkldnn/xpu/detail/oneDNN.h>
@@ -89,11 +90,15 @@ Tensor& addmm_out(
   // Bypass OneDNN optimization path for float64 due to lack of full double
   // precision support.
   if (mat1.scalar_type() == at::kDouble) {
-    bool is_inplace = self.is_same(result);
     bool is_beta_ne_zero = beta.to<double>() != 0.0;
+    bool aliases_result = result.is_alias_of(self);
 
     Tensor self_copy;
-    if (is_inplace && is_beta_ne_zero) {
+    if (aliases_result && is_beta_ne_zero) {
+      // Match CPU/CUDA by rejecting partially overlapping views (e.g. buf.t())
+      // before writing result, and clone remaining aliasing views (in-place or
+      // broadcast views) so matmul does not overwrite self before add_.
+      at::assert_no_partial_overlap(result, self.expand(result.sizes()));
       self_copy = self.clone();
     }
 
@@ -104,7 +109,7 @@ Tensor& addmm_out(
     }
 
     if (is_beta_ne_zero) {
-      result.add_(is_inplace ? self_copy : self, beta);
+      result.add_(aliases_result ? self_copy : self, beta);
     }
 
     return result;
@@ -121,19 +126,32 @@ Tensor& addmm_out(
   onednn::Attr attr;
   if (beta_ == 0.f) {
     attr.append_post_eltwise(1.f, alpha_, 0.f, attr.kind_with_linear);
-  } else if (alpha_ == 1.f && beta_ == 1.f && !result.is_same(self)) {
-    // if result and self are the same tensor, we use post op sum.
+  } else if (alpha_ == 1.f && beta_ == 1.f && !result.is_alias_of(self)) {
+    // Pass self through oneDNN's native bias argument when it does not alias
+    // result; aliasing inputs fall through to the copy/post_sum path to avoid
+    // racing bias reads against dst writes.
     bias = self;
   } else {
     Tensor binary = self.dim() < 1 ? self.unsqueeze(0) : self;
     binary = binary.dim() == 1 ? binary.unsqueeze(0) : binary;
-    bool inplace = binary.is_same(result);
-    if (!inplace && is_reduced_float) {
+    bool inplace = binary.is_same(result) ||
+        (binary.sizes() == result.sizes() &&
+         at::get_overlap_status(binary, result) == MemOverlapStatus::Full);
+    if (!inplace && (is_reduced_float || result.is_alias_of(self))) {
       // For reduced-precision types, the 3-step post-op chain
       // (eltwise -> binary_add -> eltwise) rounds intermediates to
-      // bf16/f16, losing precision. Use post_sum which fuses the
-      // addition in oneDNN's f32 accumulator, matching CPU behavior.
-      result.copy_(self.expand(result.sizes()));
+      // bf16/f16, losing precision; aliasing views also cannot safely read
+      // self while oneDNN writes result.
+      Tensor expanded = self.expand(result.sizes());
+      if (result.is_alias_of(self)) {
+        // Match CPU/CUDA by rejecting partially overlapping views (e.g.
+        // buf.t()), and clone non-dense/broadcast aliasing views (overlap
+        // status TooHard, e.g. buf[0].expand(...)) so copy_ cannot race.
+        at::assert_no_partial_overlap(result, expanded);
+        result.copy_(self.clone().expand(result.sizes()));
+      } else {
+        result.copy_(expanded);
+      }
       inplace = true;
     }
     if (inplace) {
@@ -207,6 +225,8 @@ Tensor& mm_out(const Tensor& self, const Tensor& mat2, Tensor& result) {
 }
 
 // result = beta * input + alpha * (batch1 @ batch2)
+// Note: TORCH_META_FUNC(baddbmm) skips pre-filling `result` with `input` on
+// XPU (unlike CPU/CUDA/MPS), so every path below must handle `input` directly.
 Tensor& baddbmm_out(
     const Tensor& input,
     const Tensor& batch1,
@@ -251,11 +271,15 @@ Tensor& baddbmm_out(
   // precision support.
   if (batch1.scalar_type() == at::kDouble ||
       batch2.scalar_type() == at::kDouble) {
-    bool is_inplace = input.is_same(result);
     bool is_beta_ne_zero = beta.to<double>() != 0.0;
+    bool aliases_result = result.is_alias_of(input);
 
     Tensor input_copy;
-    if (is_inplace && is_beta_ne_zero) {
+    if (aliases_result && is_beta_ne_zero) {
+      // Match CPU/CUDA by rejecting partially overlapping views (e.g.
+      // buf.transpose(1, 2)) before writing result, and clone remaining
+      // aliasing views so matmul does not overwrite input before add_.
+      at::assert_no_partial_overlap(result, input.expand(result.sizes()));
       input_copy = input.clone();
     }
 
@@ -266,13 +290,14 @@ Tensor& baddbmm_out(
     }
 
     if (is_beta_ne_zero) {
-      result.add_(is_inplace ? input_copy : input, beta);
+      result.add_(aliases_result ? input_copy : input, beta);
     }
 
     return result;
   }
 
   // general case
+  Tensor bias = Tensor();
   onednn::Attr attr;
   float beta_ = beta.to<float>();
   float alpha_ = alpha.to<float>();
@@ -282,19 +307,34 @@ Tensor& baddbmm_out(
 
   if (beta_ == 0.f) {
     attr.append_post_eltwise(1.f, alpha_, 0.f, attr.kind_with_linear);
+  } else if (alpha_ == 1.f && beta_ == 1.f && !result.is_alias_of(input)) {
+    // Match addmm_out: pass input through oneDNN's native bias argument so
+    // broadcast biases (e.g. [N], [1, N], [1, 1, N], [1]) fuse in the f32
+    // accumulator without materializing a [B, M, N] copy.
+    bias = input;
   } else {
     Tensor binary = input.dim() < 1 ? input.unsqueeze(0) : input;
     binary = binary.dim() < 3 ? binary.unsqueeze(0) : binary;
     // If input is a 1d tensor need be broadcasted, we need unsqueeze twice.
     binary = binary.dim() < 3 ? binary.unsqueeze_(0) : binary;
-    bool inplace = binary.is_same(result);
-    if (!inplace && is_reduced_float) {
+    bool inplace = binary.is_same(result) ||
+        (binary.sizes() == result.sizes() &&
+         at::get_overlap_status(binary, result) == MemOverlapStatus::Full);
+    if (!inplace && (is_reduced_float || result.is_alias_of(input))) {
       // Reduced-precision dtypes lose accuracy in the non-inplace path below,
       // whose 3-step post-op chain (eltwise -> binary_add -> eltwise) rounds
-      // intermediates to bf16/f16. Copy self into result and take the inplace
-      // path instead, which uses post_sum and accumulates in oneDNN's f32
-      // accumulator, matching CPU/CUDA behavior.
-      result.copy_(input.expand(result.sizes()));
+      // intermediates to bf16/f16; aliasing views also cannot safely read
+      // input while writing result.
+      Tensor expanded = input.expand(result.sizes());
+      if (result.is_alias_of(input)) {
+        // Match CPU/CUDA by rejecting partially overlapping views (e.g.
+        // buf.transpose(1, 2)), and clone non-dense/broadcast aliasing views
+        // (overlap status TooHard) so copy_ cannot race.
+        at::assert_no_partial_overlap(result, expanded);
+        result.copy_(input.clone().expand(result.sizes()));
+      } else {
+        result.copy_(expanded);
+      }
       inplace = true;
     }
     if (inplace) {
@@ -313,7 +353,7 @@ Tensor& baddbmm_out(
       attr.append_post_eltwise(1.f, beta_, 0.f, attr.kind_with_linear);
     }
   }
-  onednn::matmul(result, batch1, batch2, Tensor(), true, attr);
+  onednn::matmul(result, batch1, batch2, bias, true, attr);
   return result;
 }
 
