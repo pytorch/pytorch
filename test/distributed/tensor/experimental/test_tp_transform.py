@@ -1,4 +1,5 @@
 # Owner(s): ["oncall: distributed"]
+import unittest
 from collections import defaultdict
 
 import torch
@@ -57,6 +58,12 @@ class TensorParallelTest(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
     world_size = NUM_DEVICES
 
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if device_type != "cpu" and torch.accelerator.device_count() < cls.world_size:
+            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
+        return cls.world_size
+
     def assert_has_c10d_ops(
         self, gm: torch.fx.GraphModule, expected_ops_count: dict[str, int]
     ) -> None:
@@ -69,8 +76,9 @@ class TensorParallelTest(DTensorContinuousTestBase):
 
     @with_comms
     def test_tp_transform_with_uncovered_op(self, device):
-        model = DummyModel().to(device=self.device_type)
-        inputs = (torch.randn(7, 3, requires_grad=False).to(device=self.device_type),)
+        device_type = torch.device(device).type
+        model = DummyModel().to(device=device_type)
+        inputs = (torch.randn(7, 3, requires_grad=False).to(device=device_type),)
         with torch.no_grad():
             res = model(*inputs)
             exported_program = torch.export.export(
@@ -80,7 +88,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
             exported_program,
             self.rank,
             self.world_size,
-            self.device_type,
+            device_type,
             {"fc": ColwiseParallel},
         )
         tp_model = tp_exported_program.module()
@@ -98,9 +106,10 @@ class TensorParallelTest(DTensorContinuousTestBase):
 
     @with_comms
     def test_tp_transform_e2e(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(0)
-        model = MLPListModule(2).to(device=self.device_type)
-        inputs = (torch.randn((10, 12)).to(device=self.device_type),)
+        model = MLPListModule(2).to(device=device_type)
+        inputs = (torch.randn((10, 12)).to(device=device_type),)
         parallel_strategies: dict[str, ParallelStyle] = {
             "mlps.0.0": ColwiseParallel,
             "mlps.0.2": RowwiseParallel,
@@ -117,7 +126,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
             exported_program,
             self.rank,
             self.world_size,
-            self.device_type,
+            device_type,
             parallel_strategies,
         )
         tp_model = tp_exported_program.module()
@@ -135,9 +144,10 @@ class TensorParallelTest(DTensorContinuousTestBase):
 
     @with_comms
     def test_tp_transform_no_bias(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(0)
-        model = MLPListModule(1, bias=False).to(device=self.device_type)
-        inputs = (torch.randn((10, 12)).to(device=self.device_type),)
+        model = MLPListModule(1, bias=False).to(device=device_type)
+        inputs = (torch.randn((10, 12)).to(device=device_type),)
         parallel_strategies: dict[str, ParallelStyle] = {
             "mlps.0.0": ColwiseParallel,
             "mlps.0.2": RowwiseParallel,
@@ -152,7 +162,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
             exported_program,
             self.rank,
             self.world_size,
-            self.device_type,
+            device_type,
             parallel_strategies,
         )
         tp_model = tp_exported_program.module()
@@ -169,6 +179,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
 
     @with_comms
     def test_tp_transform_list_and_static_args(self, device):
+        device_type = torch.device(device).type
         # The pass must build OpSchemas with the op's RuntimeSchemaInfo: list
         # args (cat, index.Tensor) need needs_pytree, and ops differing only in
         # non-tensor args (two permutes) must not share a cached sharding. A
@@ -198,8 +209,8 @@ class TensorParallelTest(DTensorContinuousTestBase):
                 )
 
         torch.manual_seed(0)
-        model = Model().to(device=self.device_type)
-        inputs = (torch.tensor(1.0, device=self.device_type),)
+        model = Model().to(device=device_type)
+        inputs = (torch.tensor(1.0, device=device_type),)
         with torch.no_grad():
             res = model(*inputs)
             exported_program = torch.export.export(model, inputs, strict=True)
@@ -207,7 +218,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
             exported_program,
             self.rank,
             self.world_size,
-            self.device_type,
+            device_type,
             {"fc": ColwiseParallel},
         )
         with torch.no_grad():

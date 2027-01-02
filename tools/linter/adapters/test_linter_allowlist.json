@@ -91,8 +91,6 @@
       "test/distributed/rpc/test_share_memory.py",
       "test/distributed/tensor/debug/test_comm_mode.py",
       "test/distributed/tensor/debug/test_comm_mode_features.py",
-      "test/distributed/tensor/experimental/test_local_map.py",
-      "test/distributed/tensor/experimental/test_register_sharding.py",
       "test/distributed/tensor/parallel/test_micro_pipeline_tp.py",
       "test/distributed/tensor/parallel/test_parallelize_api.py",
       "test/distributed/tensor/parallel/test_tp_examples.py",
