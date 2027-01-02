@@ -482,8 +482,10 @@ def create_resume(
     # add resume function to the global scope
     self.output.install_resume_function_global(resume_name, new_code, self.f_globals)
     if self.package is not None:
+        # The global scope the name was just installed in is the root frame's.
+        scope_module = self.output.root_tx.f_globals["__name__"]
         self.package.add_resume_function(
-            new_code, self.f_globals["__name__"], resume_name
+            new_code, self.f_globals["__name__"], resume_name, scope_module
         )
 
     counters["resumes"][new_code.co_name] += 1
