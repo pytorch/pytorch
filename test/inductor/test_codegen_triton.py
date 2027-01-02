@@ -55,6 +55,7 @@ from torch._inductor.utils import (
 )
 from torch._inductor.virtualized import ops, V
 from torch.testing._internal.common_utils import (
+    DeterministicGuard,
     instantiate_parametrized_tests,
     IS_WINDOWS,
     parametrize,
@@ -3170,6 +3171,405 @@ def helper(x):
                 kernel.compute.getvalue().count(expression),
                 2 if cooperative_reduction else 1,
             )
+
+    @staticmethod
+    def _extract_loop_directions(code: str, prefix: str = "r0_") -> list[str]:
+        b = f"{prefix.upper()}BLOCK"
+        fwd = f"for {prefix}offset in tl.range(0, {prefix}numel, {b}"
+        rev_hdr = f"for {prefix}rev_offset in tl.range(0, {prefix}numel, {b}"
+        part = f"for {prefix}offset in tl.range(rsplit_start, rsplit_end, {b}"
+        rev_assign = (
+            f"{prefix}offset = ({prefix}numel - 1) // {b} * {b} - {prefix}rev_offset"
+        )
+        lines = [line.strip() for line in code.splitlines()]
+        directions = []
+        for idx, line in enumerate(lines):
+            if line.startswith(part):
+                directions.append("partitioned")
+            elif line.startswith(fwd):
+                directions.append("forward")
+            elif (
+                line.startswith(rev_hdr)
+                and idx + 1 < len(lines)
+                and lines[idx + 1] == rev_assign
+            ):
+                directions.append("reverse")
+        return directions
+
+    def test_alternating_reduction_loop_order(self):
+        dirs = self._extract_loop_directions
+        sym_int = sympy.Integer
+
+        def make_kernel(tiling=None, cooperative=False, split_as_grid_reduction=None):
+            tiling = tiling or {"x": sym_int(64), "r0_": sym_int(128)}
+            rnumel = sympy.Mul(*(v for k, v in tiling.items() if k.startswith("r")))
+            return TritonKernel(
+                tiling,
+                features=SIMDKernelFeatures([], tiling["x"], rnumel),
+                override_persistent_reduction=False,
+                override_cooperative_reduction=cooperative,
+                split_as_grid_reduction=split_as_grid_reduction,
+            )
+
+        def run_passes(k, count=2, expr="r0_index"):
+            with k:
+                for i in range(count):
+                    k.compute.writeline(f"tmp_p_{i} = {expr}")
+                    k.codegen_body()
+            return k.body.getvalue()
+
+        def new_val(k, dtype=torch.float32):
+            return k.cse.newvar(dtype=dtype, shape=("XBLOCK", "R0_BLOCK"))
+
+        def reduce(k, rtype, dtype=torch.float32):
+            k.reduction(dtype, dtype, rtype, new_val(k, dtype=dtype))
+
+        def pass1_ctx(k, mode):
+            if mode == "strict":
+                return patch.object(k, "_strict_reduction_rblock", return_value=64)
+            if mode == "signed_zero":
+                return inductor_config.patch(strict_signed_zero=True)
+            return contextlib.nullcontext()
+
+        with self._graph.set_current_device(torch.device("cpu")):
+            # Off by default: multi-pass loops stay forward unless opted in.
+            with inductor_config.patch("triton.alternate_reduction_loop_order", False):
+                self.assertEqual(
+                    dirs(run_passes(make_kernel(), count=3)),
+                    ["forward", "forward", "forward"],
+                )
+
+            with inductor_config.patch("triton.alternate_reduction_loop_order", True):
+                # 3-pass 1D alternates fwd -> rev -> fwd with a separate
+                # ascending counter; 2D alternates r0_ and r1_ in sync.
+                body_1d = run_passes(make_kernel(), count=3)
+                self.assertEqual(dirs(body_1d), ["forward", "reverse", "forward"])
+                self.assertNotIn("-R0_BLOCK", body_1d)
+                body_2d = run_passes(
+                    make_kernel(
+                        {"x": sym_int(64), "r0_": sym_int(128), "r1_": sym_int(64)}
+                    ),
+                    expr="r0_index + r1_index",
+                )
+                for p in ("r0_", "r1_"):
+                    self.assertEqual(dirs(body_2d, p), ["forward", "reverse"])
+
+                # Deterministic and batch-invariant modes stay forward-only
+                # even when alternate_reduction_loop_order is enabled.
+                for det_name, det_ctx in (
+                    ("config.deterministic", inductor_config.patch(deterministic=True)),
+                    (
+                        "config.batch_invariant",
+                        inductor_config.patch(batch_invariant=True),
+                    ),
+                    (
+                        "torch.are_deterministic_algorithms_enabled",
+                        DeterministicGuard(True),
+                    ),
+                ):
+                    with self.subTest(deterministic_mode=det_name), det_ctx:
+                        self.assertEqual(
+                            dirs(run_passes(make_kernel(), count=3)),
+                            ["forward", "forward", "forward"],
+                        )
+
+                # Reversible reduction passes on Pass 1 genuinely reverse
+                # (including non-floating max under strict_signed_zero=True).
+                for name, rtype, dtype, mode in (
+                    ("sum", "sum", torch.float32, None),
+                    ("max", "max", torch.float32, None),
+                    (
+                        "online_softmax_reduce",
+                        "online_softmax_reduce",
+                        torch.float32,
+                        None,
+                    ),
+                    (
+                        "int_max_strict_signed_zero",
+                        "max",
+                        torch.int64,
+                        "signed_zero",
+                    ),
+                ):
+                    with self.subTest(reversible_reduction=name):
+                        k_rev = make_kernel()
+                        with k_rev:
+                            reduce(k_rev, "sum")
+                            k_rev.codegen_body()
+                            with pass1_ctx(k_rev, mode):
+                                reduce(k_rev, rtype, dtype=dtype)
+                            k_rev.codegen_body()
+                        self.assertEqual(
+                            dirs(k_rev.body.getvalue()), ["forward", "reverse"]
+                        )
+
+                # Pass 0 welford_reduce stays forward while Pass 1 pointwise reverses.
+                k_ln = make_kernel()
+                with k_ln:
+                    reduce(k_ln, "welford_reduce")
+                    k_ln.codegen_body()
+                    k_ln.compute.writeline("tmp_norm = r0_index")
+                    k_ln.codegen_body()
+                self.assertEqual(dirs(k_ln.body.getvalue()), ["forward", "reverse"])
+
+                # Order-dependent ops on Pass 1 stay forward, then Pass 2 reverses.
+                for name, rtype, mode in (
+                    ("welford_reduce", "welford_reduce", None),
+                    ("argmax", "argmax", None),
+                    ("scan", "scan", None),
+                    ("strict_reduction", "sum", "strict"),
+                    ("strict_signed_zero_max", "max", "signed_zero"),
+                    (
+                        "strict_sz_online_softmax",
+                        "online_softmax_reduce",
+                        "signed_zero",
+                    ),
+                ):
+                    with self.subTest(case=name):
+                        k = make_kernel()
+                        with k:
+                            reduce(k, "sum")
+                            k.codegen_body()
+                            with pass1_ctx(k, mode):
+                                if rtype == "scan":
+                                    k.scan(
+                                        (torch.float32,),
+                                        lambda a, b: (ops.add(a[0], b[0]),),
+                                        (new_val(k),),
+                                    )
+                                else:
+                                    reduce(k, rtype)
+                            k.codegen_body()
+                            k.compute.writeline("tmp_out = r0_index")
+                            k.codegen_body()
+                        self.assertEqual(
+                            dirs(k.body.getvalue()), ["forward", "forward", "reverse"]
+                        )
+
+                # Block-pointer advancements and partitioned (cooperative /
+                # split-as-grid) reductions stay forward.
+                k_bp = make_kernel()
+                k_bp.block_ptr_to_buffer["block_ptr0"] = "buf0"
+                k_bp.pointer_advancements["r0_"] = {
+                    "block_ptr0": [sym_int(0), sympy.Symbol("R0_BLOCK")]
+                }
+                self.assertEqual(dirs(run_passes(k_bp)), ["forward", "forward"])
+                self.assertEqual(
+                    dirs(run_passes(make_kernel(cooperative=True))),
+                    ["partitioned", "partitioned"],
+                )
+                self.assertEqual(
+                    dirs(run_passes(make_kernel(split_as_grid_reduction=64))),
+                    ["partitioned", "partitioned"],
+                )
+
+    def test_alternating_reduction_loop_order_choices(self):
+        dirs = self._extract_loop_directions
+        sym_int = sympy.Integer
+        seen_rnumels = []
+        seen_scores = []
+
+        class CustomChoices(InductorChoices):
+            @staticmethod
+            def should_alternate_reduction_loop_order(
+                features: SIMDKernelFeatures,
+            ) -> bool:
+                seen_rnumels.append(features.reduction_numel)
+                seen_scores.append(features.tiling_scores)
+                length = V.graph.sizevars.optimization_hint(features.reduction_numel)
+                return length >= 30000
+
+        def run_kernel(rnumel, count, tiling_scores=None):
+            tiling = {"x": sym_int(64), "r0_": sym_int(rnumel)}
+            k = TritonKernel(
+                tiling,
+                features=SIMDKernelFeatures([], tiling["x"], tiling["r0_"]),
+                tiling_scores=tiling_scores,
+                override_persistent_reduction=False,
+                override_cooperative_reduction=False,
+            )
+            with k:
+                for i in range(count):
+                    k.compute.writeline(f"tmp_p_{i} = r0_index")
+                    k.codegen_body()
+            return k.body.getvalue()
+
+        scores_large = {"x": sym_int(1), "r0_": sym_int(32)}
+        scores_small = {"x": sym_int(1), "r0_": sym_int(8)}
+
+        with (
+            self._graph.set_current_device(torch.device("cpu")),
+            inductor_config.patch("triton.alternate_reduction_loop_order", False),
+            V.set_choices_handler(CustomChoices()),
+        ):
+            # One handler decides per kernel with the global config left off,
+            # and TritonKernel caches the hook result once per kernel across
+            # multiple codegen_body() passes.
+            body_large = run_kernel(65536, count=4, tiling_scores=scores_large)
+            body_small = run_kernel(128, count=3, tiling_scores=scores_small)
+
+            self.assertEqual(
+                dirs(body_large), ["forward", "reverse", "forward", "reverse"]
+            )
+            self.assertEqual(dirs(body_small), ["forward", "forward", "forward"])
+            self.assertEqual(seen_rnumels, [sym_int(65536), sym_int(128)])
+            self.assertEqual(seen_scores, [scores_large, scores_small])
+
+            # Mode gates stay enforced in codegen even when the choices hook
+            # would enable reversal.
+            for det_name, det_ctx in (
+                ("config.deterministic", inductor_config.patch(deterministic=True)),
+                (
+                    "config.batch_invariant",
+                    inductor_config.patch(batch_invariant=True),
+                ),
+            ):
+                with self.subTest(deterministic_mode=det_name), det_ctx:
+                    self.assertEqual(
+                        dirs(run_kernel(65536, count=3)),
+                        ["forward", "forward", "forward"],
+                    )
+
+    @unittest.skipUnless(HAS_GPU_AND_TRITON, "requires GPU and Triton")
+    @inductor_config.patch(
+        {
+            "triton.alternate_reduction_loop_order": True,
+            "triton.persistent_reductions": False,
+            "split_reductions": False,
+            "triton.cooperative_reductions": False,
+            "force_disable_caches": True,
+        }
+    )
+    def test_alternating_reduction_loop_order_gpu(self):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        dirs = self._extract_loop_directions
+        x = torch.randn(16, 4103, device=GPU_TYPE)
+
+        for online, cols, expected in (
+            (True, 4103, ["forward", "reverse"]),
+            (False, 4096, ["forward", "reverse", "forward"]),
+        ):
+            torch._dynamo.reset()
+            inp = x if cols == 4103 else torch.randn(16, cols, device=GPU_TYPE)
+            with inductor_config.patch(online_softmax=online):
+                out, (code,) = run_and_get_code(
+                    torch.compile(lambda t: torch.softmax(t, dim=-1)), inp
+                )
+            self.assertEqual(out, torch.softmax(inp, dim=-1), atol=1e-5, rtol=1e-5)
+            self.assertEqual(dirs(code), expected)
+
+        torch._dynamo.reset()
+        out, (code,) = run_and_get_code(
+            torch.compile(lambda t: torch.nn.functional.layer_norm(t, (4103,))), x
+        )
+        self.assertEqual(
+            out, torch.nn.functional.layer_norm(x, (4103,)), atol=1e-4, rtol=1e-4
+        )
+        self.assertIn("triton_helpers.welford_reduce", code)
+        self.assertEqual(dirs(code), ["forward", "reverse"])
+
+        # Runtime proof that Pass 1 genuinely runs in reverse: in fp32, adding
+        # 1.0 tiles after 2**25 tiles drops the small tiles, whereas reverse
+        # order accumulates the 1.0 tiles first and produces a strictly larger sum.
+        order_inp = torch.ones((1, 131072), device=GPU_TYPE, dtype=torch.float32)
+        order_inp[:, :16384] = float(2**25)
+        order_inp[:, 0] = 0.0
+
+        def order_sensitive(t):
+            return (t - t.amin(dim=-1, keepdim=True)).sum(dim=-1)
+
+        torch._dynamo.reset()
+        with inductor_config.patch("triton.alternate_reduction_loop_order", False):
+            out_fwd, (code_fwd,) = run_and_get_code(
+                torch.compile(order_sensitive), order_inp
+            )
+        torch._dynamo.reset()
+        with inductor_config.patch("triton.alternate_reduction_loop_order", True):
+            out_rev, (code_rev,) = run_and_get_code(
+                torch.compile(order_sensitive), order_inp
+            )
+        self.assertEqual(dirs(code_fwd), ["forward", "forward"])
+        self.assertEqual(dirs(code_rev), ["forward", "reverse"])
+        self.assertGreater(out_rev.item(), out_fwd.item())
+
+        torch._dynamo.reset()
+        with inductor_config.patch(deterministic=True):
+            _, (code_det,) = run_and_get_code(torch.compile(order_sensitive), order_inp)
+        self.assertEqual(dirs(code_det), ["forward", "forward"])
+
+        # Dynamic symbolic r0_numel including runtime r0_numel == 0 without recompile.
+        # backed_size_oblivious disables 0/1-specialization guards on s0; a 1D input
+        # keeps stride (1,) at n == 0 and produces a non-empty 0-D scalar output.
+        torch._dynamo.reset()
+
+        def dynamic_two_pass(t):
+            return (t - t.sum()).sum()
+
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+            counter = CompileCounterWithBackend("inductor")
+            compiled_dyn = torch.compile(
+                dynamic_two_pass, backend=counter, dynamic=True, fullgraph=True
+            )
+            x_dyn = torch.randn(4103, device=GPU_TYPE)
+            out_dyn, (code_dyn,) = run_and_get_code(compiled_dyn, x_dyn)
+            self.assertEqual(out_dyn, dynamic_two_pass(x_dyn), atol=1e-3, rtol=1e-3)
+            self.assertEqual(dirs(code_dyn), ["forward", "reverse"])
+            for n in (4096, 0):
+                t = torch.randn(n, device=GPU_TYPE)
+                self.assertEqual(
+                    compiled_dyn(t), dynamic_two_pass(t), atol=1e-3, rtol=1e-3
+                )
+            self.assertEqual(counter.frame_count, 1)
+
+        # Per-kernel InductorChoices override with global config off:
+        # select reversal by reduction length and input dtype.
+        choice_calls = []
+
+        class LargeHalfOnly(InductorChoices):
+            @staticmethod
+            def should_alternate_reduction_loop_order(
+                features: SIMDKernelFeatures,
+            ) -> bool:
+                dtypes = {
+                    V.graph.get_dtype(name) for name in features.buffer_read_counts()
+                }
+                length = V.graph.sizevars.optimization_hint(features.reduction_numel)
+                choice_calls.append((length, dtypes))
+                return length >= 8192 and torch.float16 in dtypes
+
+        with (
+            inductor_config.patch(
+                {
+                    "triton.alternate_reduction_loop_order": False,
+                    "triton.multi_kernel": 0,
+                    "triton.mix_order_reduction": False,
+                    "online_softmax": True,
+                }
+            ),
+            V.set_choices_handler(LargeHalfOnly()),
+        ):
+            for inp, expected in (
+                (
+                    torch.randn(16, 8192, device=GPU_TYPE, dtype=torch.float16),
+                    ["forward", "reverse"],
+                ),
+                (
+                    torch.randn(16, 4096, device=GPU_TYPE, dtype=torch.float16),
+                    ["forward", "forward"],
+                ),
+                (
+                    torch.randn(16, 8192, device=GPU_TYPE, dtype=torch.float32),
+                    ["forward", "forward"],
+                ),
+            ):
+                torch._dynamo.reset()
+                out, (code,) = run_and_get_code(
+                    torch.compile(lambda t: torch.softmax(t, dim=-1)), inp
+                )
+                self.assertEqual(out, torch.softmax(inp, dim=-1), atol=1e-3, rtol=1e-3)
+                self.assertEqual(dirs(code), expected)
+        self.assertEqual(len(choice_calls), 3)
 
 
 if __name__ == "__main__":
