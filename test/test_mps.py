@@ -1682,6 +1682,91 @@ class TestMPS(TestCaseMPS):
                             expected = self._brute_cdist(x, y, p=p)
                             self.assertEqual(expected, actual)
 
+    def test_pdist_forward_backward(self, device="mps"):
+        p_values = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, float("inf")]
+        shapes = [(7, 5), (20, 64), (6, 300)]
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for shape in shapes:
+                x_base = (torch.randn(shape) * 0.01 + torch.arange(shape[0]).unsqueeze(1) * 0.1).to(dtype)
+                grad_out = torch.randn(shape[0] * (shape[0] - 1) // 2, dtype=dtype)
+                for p in p_values:
+                    x_cpu = x_base.detach().clone().float().requires_grad_(True)
+                    y_cpu = torch.nn.functional.pdist(x_cpu, p=p)
+                    y_cpu.backward(grad_out.float())
+
+                    x_mps = x_base.detach().to(device).requires_grad_(True)
+                    y_mps = torch.nn.functional.pdist(x_mps, p=p)
+                    y_mps.backward(grad_out.to(device))
+
+                    atol, rtol = (1e-4, 1e-4) if dtype == torch.float32 else (5e-2, 5e-2)
+                    self.assertEqual(y_mps.cpu(), y_cpu.to(dtype), atol=atol, rtol=rtol)
+                    self.assertEqual(x_mps.grad.cpu(), x_cpu.grad.to(dtype), atol=atol, rtol=rtol)
+
+    def test_pdist_double_backward(self, device="mps"):
+        x_base = torch.randn(5, 4) + torch.arange(5).unsqueeze(1) * 1.5
+        v_base = torch.randn(10)
+        for p in (1.0, 1.5, 2.0, 2.5, float("inf")):
+            x_cpu = x_base.clone().requires_grad_(True)
+            v_cpu = v_base.clone().requires_grad_(True)
+            g_cpu = torch.autograd.grad(
+                torch.nn.functional.pdist(x_cpu, p=p), x_cpu, grad_outputs=v_cpu, create_graph=True
+            )[0]
+            gg_cpu = torch.autograd.grad(g_cpu.sum(), (x_cpu, v_cpu))
+
+            x_mps = x_base.to(device).requires_grad_(True)
+            v_mps = v_base.to(device).requires_grad_(True)
+            g_mps = torch.autograd.grad(
+                torch.nn.functional.pdist(x_mps, p=p), x_mps, grad_outputs=v_mps, create_graph=True
+            )[0]
+            gg_mps = torch.autograd.grad(g_mps.sum(), (x_mps, v_mps))
+
+            self.assertEqual(gg_mps[0].cpu(), gg_cpu[0], atol=1e-4, rtol=1e-4)
+            self.assertEqual(gg_mps[1].cpu(), gg_cpu[1], atol=1e-4, rtol=1e-4)
+
+    def test_pdist_edge_cases(self, device="mps"):
+        # Empty, 1-row, and 0-column inputs
+        for shape in ((0, 5), (1, 5), (4, 0)):
+            x_mps = torch.randn(shape, device=device, requires_grad=True)
+            y_mps = torch.nn.functional.pdist(x_mps)
+            expected_len = shape[0] * (shape[0] - 1) // 2 if shape[0] > 1 else 0
+            self.assertEqual(y_mps.cpu(), torch.zeros(expected_len))
+            y_mps.sum().backward()
+            self.assertEqual(x_mps.grad.cpu(), torch.zeros(shape))
+
+        # Non-contiguous input and strided grad_output
+        x_cpu = torch.randn(6, 8).t().requires_grad_(True)
+        x_mps = x_cpu.detach().to(device).requires_grad_(True)
+        y_cpu = torch.nn.functional.pdist(x_cpu, p=2.0)
+        y_mps = torch.nn.functional.pdist(x_mps, p=2.0)
+        grad_cpu = torch.tensor([1.5]).expand_as(y_cpu)
+        grad_mps = torch.tensor([1.5], device=device).expand_as(y_mps)
+        y_cpu.backward(grad_cpu)
+        y_mps.backward(grad_mps)
+        self.assertEqual(y_mps.cpu(), y_cpu, atol=1e-4, rtol=1e-4)
+        self.assertEqual(x_mps.grad.cpu(), x_cpu.grad, atol=1e-4, rtol=1e-4)
+
+        # Identical rows: zero-distance gradient stability across p values
+        x_dup = torch.randn(1, 16).repeat(4, 1)
+        for p in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, float("inf")):
+            x_mps = x_dup.to(device).requires_grad_(True)
+            y_mps = torch.nn.functional.pdist(x_mps, p=p)
+            y_mps.sum().backward()
+            if not torch.isfinite(x_mps.grad).all():
+                raise AssertionError(f"expected finite gradient for zero-distance p={p}")
+            self.assertEqual(x_mps.grad.cpu(), torch.zeros_like(x_dup))
+
+        # NaN propagation for inf - inf at p == 0
+        x_inf = torch.full((2, 2), float("inf"), device=device)
+        res_inf = torch.nn.functional.pdist(x_inf, p=0.0)
+        if not torch.isnan(res_inf).all():
+            raise AssertionError("expected NaN for pdist(inf, p=0.0)")
+
+        # Large N past float32 pair-index precision (tests exact 64-bit (i, j) decoding)
+        x_large = torch.randn(5794, 1)
+        y_large_mps = torch.nn.functional.pdist(x_large.to(device), p=2.0).cpu()
+        y_large_cpu = torch.nn.functional.pdist(x_large, p=2.0)
+        self.assertEqual(y_large_mps, y_large_cpu, atol=1e-4, rtol=1e-4)
+
     def test_linalg_cross(self):
         def helper(dtype):
             device = "mps"
@@ -15204,7 +15289,7 @@ class TestConsistency(TestCaseMPS):
         # MPS uses float32 intermediates for these ops, so the CPU reference
         # must also run in float32 to avoid comparing against less-precise
         # native half-precision CPU results.
-        use_float_ref = op.name in ["grid_sampler_2d", "grid_sampler_3d"] or (
+        use_float_ref = op.name in ["grid_sampler_2d", "grid_sampler_3d", "nn.functional.pdist"] or (
             op.name == "nn.functional.pad" and op.variant_test_name in ["reflect", "replicate", "replicate_negative"]
         )
         if use_float_ref and dtype is None and mps_sample.input.dtype in [torch.float16, torch.bfloat16]:

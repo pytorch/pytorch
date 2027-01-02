@@ -16249,7 +16249,6 @@ class TestNNDeviceType(NNTestCase):
 
     # Merge into OpInfo?
     # test for backward in https://github.com/pytorch/pytorch/issues/15511
-    @skipMPS
     def test_pdist_large(self, device):
         # shape[0] should be able to be (roughly) arbitrarily large, but the kernel
         # is currently limited to smaller sizes (see issue above); this is just testing
