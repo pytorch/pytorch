@@ -64,7 +64,8 @@ def _check_norm_dtype(dtype: torch.dtype | None, x_dtype: torch.dtype, fn_name: 
 import operator
 
 # Utilities should come BEFORE this import
-from torch._decomp import register_decomposition
+# See Note [Proxy-only decompositions].
+from torch._decomp import _register_proxy_only_decomposition as register_decomposition
 from torch._decomp.decompositions import pw_cast_for_opmath
 
 
