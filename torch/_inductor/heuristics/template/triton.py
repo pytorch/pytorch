@@ -730,6 +730,18 @@ class FlexAttentionConfigContext:
     kernel_options: Mapping[str, Any] = dataclasses.field(hash=False)
 
 
+@dataclasses.dataclass(frozen=True)
+class FlexDecodeConfigContext:
+    """Facts the decode kernel's tile depends on, to refine its configs."""
+
+    qk_head_dim: int
+    v_head_dim: int
+    dtype: torch.dtype
+    float32_precision: str
+    block_m: int
+    device: torch.device
+
+
 class BaseHeuristicSingleton(type):
     """
     Thread-safe implementation of singleton to be used in the config heuristic subclasses
@@ -1734,6 +1746,14 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
 
         return flex_decode_configs
 
+    def refine_flex_decode_configs(
+        self,
+        configs: list[FlexDecodeConfig],
+        context: FlexDecodeConfigContext,
+    ) -> list[FlexDecodeConfig]:
+        """Return the decode configs to use, given the tile they run."""
+        return configs
+
 
 class CPUConfigHeuristic(BaseConfigHeuristic):
     """
@@ -1822,6 +1842,70 @@ def _flex_needs_small_blocks(
     # faulting with "misaligned address" or "unspecified launch failure".
     # https://github.com/triton-lang/triton/issues/10309
     return capability[0] == 10 and max(head_dim, v_head_dim or 0) > 256
+
+
+def _fma_block(rows: int, cols: int, threads: int) -> int:
+    """
+    Side of the square block each thread holds in Triton's FMA dot layout: as large as
+    the tile allows, at most 4.
+    """
+    per_thread = max(rows * cols // threads, 1)
+    return min(4, 1 << (per_thread.bit_length() - 1) // 2)
+
+
+def _fit_fma_tile(block_m: int, v_head_dim: int) -> tuple[int, int]:
+    """
+    fp32 dots run on FMA, and Triton keeps their operands in unswizzled shared memory:
+    every thread holding a key's score reads that key's K row on wavefronts of its own,
+    so shared-memory time grows with those holders, and it is what bounds decoding once
+    memory is fast. Take the fewest holders whose tile stays in registers, then the
+    largest BLOCK_N, which rereads Q least.
+    """
+
+    def holders(block_n: int, num_warps: int) -> int:
+        threads = 32 * num_warps
+        return max(1, threads * _fma_block(block_m, block_n, threads) // block_n)
+
+    def fits_registers(block_n: int, num_warps: int) -> bool:
+        # The accumulator, and about half of the P rows and V columns the PV dot keeps
+        # live across BLOCK_N; past 160, ptxas spills on sm80 through sm121.
+        threads = 32 * num_warps
+        acc = block_m * v_head_dim // threads
+        side = _fma_block(block_m, v_head_dim, threads)
+        return acc + (side + acc // side) * block_n / 2 <= 160
+
+    tiles = [
+        (holders(n, w), -n, w)
+        for w in (2, 4, 8)
+        for n in (16, 32, 64)
+        if fits_registers(n, w)
+    ]
+    _, neg_block_n, num_warps = min(tiles, default=(0, -16, 8))
+    return -neg_block_n, num_warps
+
+
+def _fit_mma_tile(
+    block_m: int, qk_head_dim: int, v_head_dim: int, itemsize: int
+) -> tuple[int, int]:
+    """
+    mma splits each tile across threads: the fp32 accumulator and scores, P, and one K
+    or V tile at a time. Take the largest BLOCK_N that fits at 8 warps, then the fewest
+    warps that hold it.
+    """
+
+    def fits_registers(block_n: int, num_warps: int) -> bool:
+        # Past 176, ptxas spills on sm80 through sm121; the rest of the 255 registers
+        # hold addresses, indices and softmax state.
+        fp32_acc_and_scores = block_m * (v_head_dim + block_n)
+        p_and_kv_tiles = (
+            itemsize / 4 * (block_m + max(qk_head_dim, v_head_dim)) * block_n
+        )
+        return (fp32_acc_and_scores + p_and_kv_tiles) / (num_warps * 32) <= 176
+
+    block_n = 64
+    while block_n > 16 and not fits_registers(block_n, 8):
+        block_n //= 2
+    return block_n, next((w for w in (2, 4, 8) if fits_registers(block_n, w)), 8)
 
 
 class CUDAConfigHeuristic(BaseConfigHeuristic):
@@ -2065,6 +2149,36 @@ class CUDAConfigHeuristic(BaseConfigHeuristic):
             flex_decode_configs.append(default_config)
 
         return flex_decode_configs
+
+    def refine_flex_decode_configs(
+        self,
+        configs: list[FlexDecodeConfig],
+        context: FlexDecodeConfigContext,
+    ) -> list[FlexDecodeConfig]:
+        """Fit the untuned default's tile to the registers; autotuning measures its own
+        pool."""
+        if config.max_autotune:
+            return configs
+        block_n, num_warps = self._fit_flex_decode_tile(context)
+        return [
+            dataclasses.replace(c, block_n=block_n, num_warps=num_warps)
+            for c in configs
+        ]
+
+    @staticmethod
+    def _fit_flex_decode_tile(context: FlexDecodeConfigContext) -> tuple[int, int]:
+        """
+        Decoding is bound by reading K and V, and spills to local memory compete with
+        those reads, so BLOCK_N and num_warps keep the tile in registers.
+        """
+        if context.dtype == torch.float32 and context.float32_precision == repr("ieee"):
+            return _fit_fma_tile(context.block_m, context.v_head_dim)
+        return _fit_mma_tile(
+            context.block_m,
+            context.qk_head_dim,
+            context.v_head_dim,
+            context.dtype.itemsize,
+        )
 
 
 class ROCmConfigHeuristic(BaseConfigHeuristic):
