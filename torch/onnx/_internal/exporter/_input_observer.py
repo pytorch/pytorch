@@ -325,6 +325,24 @@ class InputObserverInfo:
         """Returns the number of collected set of inputs/outputs."""
         return len(self.inputs)
 
+    def split_constant_kwargs(
+        self, kwargs: dict[str, Any]
+    ) -> tuple[dict[str, int | str | float | bool], dict[str, Any]]:
+        """Separates the constants from the other named arguments.
+
+        A constant equal to the default value of its parameter is ignored,
+        so is any argument equal to None.
+        """
+        cst_kwargs = {}
+        other_kwargs = {}
+        for k, v in kwargs.items():
+            if isinstance(v, (int, float, bool, str)):
+                if k not in self.default_values or v != self.default_values[k]:
+                    cst_kwargs[k] = v
+            elif v is not None:
+                other_kwargs[k] = v
+        return cst_kwargs, other_kwargs
+
     def add_inputs(self, args: tuple[Any, ...], kwargs: dict[str, Any]):
         """Stores one set of inputs. They are deepcopied.
 
@@ -332,19 +350,7 @@ class InputObserverInfo:
             args: Positional arguments.
             kwargs: Named arguments.
         """
-        cst_kwargs = {
-            k: v
-            for k, v in kwargs.items()
-            if k in self.signature_names
-            and isinstance(v, (int, float, bool, str))
-            and v != self.default_values.get(k, None)
-            and self.default_values.get(k, None) is not None
-        }
-        kwargs = {
-            k: v
-            for k, v in kwargs.items()
-            if v is not None and not isinstance(v, (int, float, bool, str))
-        }
+        cst_kwargs, kwargs = self.split_constant_kwargs(kwargs)
 
         # adds value_if_missing attributes
         for k, v in self.value_if_missing.items():
@@ -1078,19 +1084,11 @@ class InputObserver:
                     args=index_or_args_or_kwargs, kwargs={}, clone=False, cst_kwargs={}
                 )
             elif isinstance(index_or_args_or_kwargs, dict):
+                cst_kwargs, kwargs = self.info.split_constant_kwargs(
+                    index_or_args_or_kwargs
+                )
                 index_or_candidate = InputCandidate(
-                    args=(),
-                    kwargs={
-                        k: v
-                        for k, v in index_or_args_or_kwargs.items()
-                        if k not in self.info.default_values
-                    },
-                    clone=False,
-                    cst_kwargs={
-                        k: v
-                        for k, v in index_or_args_or_kwargs.items()
-                        if k in self.info.default_values
-                    },
+                    args=(), kwargs=kwargs, clone=False, cst_kwargs=cst_kwargs
                 )
             else:
                 raise ValueError(
