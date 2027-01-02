@@ -457,8 +457,14 @@ class UniformValueConstantFolder(ConstantFolder):
         # TODO: cat, more indexing
         # TODO - do on cpu to avoid syncs
 
-        # single-elem attrs
-        if node.op == "get_attr" or (
+        # single-elem attrs, unless the graph must keep its attributes as
+        # constants (the configs GraphLowering.get_attr honors), e.g. so that
+        # AOTInductor can update them
+        keep_attrs = (
+            config.always_keep_tensor_constants
+            or config.aot_inductor.use_runtime_constant_folding
+        )
+        if (node.op == "get_attr" and not keep_attrs) or (
             node.op == "call_function"
             and node.target is torch.ops.aten.lift_fresh_copy.default
         ):
