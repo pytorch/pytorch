@@ -46,7 +46,7 @@ from ... import flydsl_utils as fu
 from ._common import flatten_last_dim, last_dim_row_major_ok, unflatten_last_dim
 
 
-_SUPPORTED_ARCHES = ("gfx950",)
+_SUPPORTED_ARCHES = ("gfx950", "gfx11")
 _SUPPORTED_DTYPES = (
     torch.float32,
     torch.float16,
@@ -75,6 +75,18 @@ _REGISTER_MIN_CU_WAVES = {
     torch.int8: 16,
 }
 _RADIX_MIN_CU_WAVES = 4
+# gfx11 register kernel: dtype -> (max K, min CU-waves), tuned on gfx1151.
+# Larger K, fewer rows and int8 lose to aten there.
+_GFX11_REGISTER_GATE = {
+    torch.float32: (16, 64),
+    torch.int32: (16, 64),
+    torch.float16: (4, 16),
+    torch.bfloat16: (4, 16),
+    torch.int16: (8, 16),
+}
+# Compile time of the wave32 register kernel grows steeply with N on gfx11
+# (fp32 K=16: 31 s at N=8192, over 10 min at N=32768).
+_GFX11_REGISTER_MAX_N = 8192
 
 # Per-K-range, per-dtype inclusive N ranges, tuned on MI355.
 _RADIX_GATE_RANGES = (
@@ -141,6 +153,22 @@ def _min_rows_for_full_wave(device_idx: int) -> int:
     return torch.cuda.get_device_properties(device_idx).multi_processor_count
 
 
+def _min_rows(
+    device_idx: int, kernel: str, k: int, n: int, dtype: torch.dtype
+) -> int | None:
+    """Fewest rows for ``kernel`` to beat aten, or None if it never does."""
+    if kernel == "radix":
+        min_cu_waves = _RADIX_MIN_CU_WAVES
+    elif (fu._resolve_rocm_arch(device_idx) or "").startswith("gfx11"):
+        gate = _GFX11_REGISTER_GATE.get(dtype)
+        if gate is None or k > gate[0] or n > _GFX11_REGISTER_MAX_N:
+            return None
+        min_cu_waves = gate[1]
+    else:
+        min_cu_waves = _REGISTER_MIN_CU_WAVES[dtype]
+    return _min_rows_for_full_wave(device_idx) * min_cu_waves
+
+
 def _eligible(self: torch.Tensor, k: int, dim: int, sorted_: bool) -> bool:
     if not self.is_cuda or self.dtype not in _SUPPORTED_DTYPES:
         return False
@@ -163,13 +191,8 @@ def _eligible(self: torch.Tensor, k: int, dim: int, sorted_: bool) -> bool:
     if kernel is None:
         return False
     # Amortize launch and per-row selection work across enough CU-waves.
-    min_rows = _min_rows_for_full_wave(device_index)
-    min_cu_waves = (
-        _RADIX_MIN_CU_WAVES if kernel == "radix" else _REGISTER_MIN_CU_WAVES[self.dtype]
-    )
-    if M < min_rows * min_cu_waves:
-        return False
-    return True
+    min_rows = _min_rows(device_index, kernel, k, N, self.dtype)
+    return min_rows is not None and M >= min_rows
 
 
 def _cond(

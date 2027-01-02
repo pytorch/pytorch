@@ -5797,10 +5797,8 @@ def sample_inputs_cutedsl_topk(op_info, device, dtype, requires_grad, **kwargs):
 
 def sample_inputs_flydsl_topk(op_info, device, dtype, requires_grad, **kwargs):
     from torch._native.ops.topk.flydsl_impl import (
-        _min_rows_for_full_wave,
+        _min_rows,
         _radix_n_range,
-        _RADIX_MIN_CU_WAVES,
-        _REGISTER_MIN_CU_WAVES,
         _REGISTER_N_BOUNDS,
     )
 
@@ -5808,14 +5806,12 @@ def sample_inputs_flydsl_topk(op_info, device, dtype, requires_grad, **kwargs):
     device_index = torch.device(device).index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    min_rows = _min_rows_for_full_wave(device_index)
-    radix_rows = min_rows * _RADIX_MIN_CU_WAVES
-
     for K in (64, 257, 513):
         n_range = _radix_n_range(K, dtype)
         if n_range is None:
             raise AssertionError(f"missing radix gate for K={K} dtype={dtype}")
         N = n_range[0]
+        radix_rows = _min_rows(device_index, "radix", K, N, dtype)
         yield SampleInput(make_arg((radix_rows, N), k=K).contiguous(), args=(K,))
         yield SampleInput(
             make_arg((radix_rows, N), k=K, largest=False).contiguous(),
@@ -5824,10 +5820,15 @@ def sample_inputs_flydsl_topk(op_info, device, dtype, requires_grad, **kwargs):
         )
 
     n_range = _REGISTER_N_BOUNDS.get(dtype)
-    min_cu_waves = _REGISTER_MIN_CU_WAVES.get(dtype)
-    if n_range is not None and min_cu_waves is not None:
-        register_rows = min_rows * min_cu_waves
-        K, N = 16, n_range[1]
+    if n_range is None:
+        return
+    # Largest K and N the device's gate takes; gfx11 caps both.
+    candidates = [(K, N) for N in (n_range[1], n_range[0]) for K in (16, 4)]
+    for K, N in candidates:
+        register_rows = _min_rows(device_index, "register", K, N, dtype)
+        if register_rows is not None:
+            break
+    if register_rows is not None:
         yield SampleInput(make_arg((register_rows, N), k=K).contiguous(), args=(K,))
         yield SampleInput(
             make_arg((register_rows, N), k=K, largest=False).contiguous(),
@@ -23633,7 +23634,16 @@ if "flydsl" in dsl_ops_by_dsl:
                             _flydsl_rmsnorm_supported_arches,
                         )
                     ),
-                    "flydsl rms_norm override requires gfx950",
+                    "flydsl rms_norm override requires gfx950 or gfx11",
+                ),
+                # Non-contiguous inputs fall back to aten, whose rstd differs by
+                # up to 1 ulp from the wave32 kernel; the weight grad sums 8192 rows.
+                DecorateInfo(
+                    toleranceOverride({torch.float32: tol(atol=1e-4, rtol=1.3e-6)}),
+                    "TestCommon", "test_noncontiguous_samples",
+                    active_if=TEST_CUDA and (
+                        _flydsl_utils._resolve_rocm_arch(torch.cuda.current_device()) or ""
+                    ).startswith("gfx11"),
                 ),
             ],
             skips=(
@@ -23679,7 +23689,7 @@ if "flydsl" in dsl_ops_by_dsl:
                             _flydsl_topk_supported_arches,
                         )
                     ),
-                    "flydsl topk override requires gfx950",
+                    "flydsl topk override requires gfx950 or gfx11",
                 )
             ),
         ],

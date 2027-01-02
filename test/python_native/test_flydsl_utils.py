@@ -110,6 +110,8 @@ class TestFlyDSLSharedPredicates(TestCase):
             ("gfx950", ("gfx950",), True),
             ("gfx942", ("gfx950",), False),
             ("gfx942", ("gfx942", "gfx950"), True),
+            ("gfx1151", ("gfx950", "gfx11"), True),
+            ("gfx1201", ("gfx950", "gfx11"), False),
             (None, ("gfx950",), False),
         ),
     )
