@@ -1218,6 +1218,73 @@ class AOTAutogradCacheArtifact(CacheArtifact):
         return "aot_autograd"
 
 
+# Helper function to unwrap all the wrappers we added during aotdispatch
+# They get reapplied on cache load
+def _unwrap_output_code(obj: object) -> OutputCode:
+    while hasattr(obj, "__wrapped__"):
+        obj = obj.__wrapped__
+    if not isinstance(obj, OutputCode):
+        raise AssertionError(f"expected OutputCode, got {type(obj)}")
+    return obj
+
+
+def _bundle_compiled_graphs(
+    compiled_fw_func: OutputCode,
+    compiled_bw_func: OutputCode | None,
+    backward_state_indices: list[int] | None,
+    num_symints_saved_for_bw: int | None,
+) -> tuple[BundledCompiledForward[Any], BundledCompiledBackward[Any] | None]:
+    """The forward and backward of a BundledAOTAutogradResult: the OutputCodes themselves."""
+    compiled_fw_graph = _unwrap_output_code(compiled_fw_func)
+    bundled_compiled_forward = BundledCompiledForward(compiled_fw_graph)
+    bundled_compiled_backward = None
+    if compiled_bw_func is not None:
+        if backward_state_indices is None:
+            raise AssertionError("backward_state_indices must not be None")
+        if num_symints_saved_for_bw is None:
+            raise AssertionError("num_symints_saved_for_bw must not be None")
+        compiled_bw_graph = _unwrap_output_code(compiled_bw_func)
+        bundled_compiled_backward = BundledCompiledBackward(
+            compiled_bw_graph, backward_state_indices, num_symints_saved_for_bw
+        )
+    return bundled_compiled_forward, bundled_compiled_backward
+
+
+def _fx_graph_cache_compiled_graphs(
+    compiled_fw_func: OutputCode,
+    compiled_bw_func: OutputCode | None,
+    backward_state_indices: list[int] | None,
+    num_symints_saved_for_bw: int | None,
+) -> tuple[CompiledForward, CompiledBackward | None]:
+    """The forward and backward of an AOTAutogradResult: their FXGraphCache keys."""
+    fw_key = getattr(compiled_fw_func, "_fx_graph_cache_key", None)
+    fw_debug_lines = getattr(compiled_fw_func, "_fx_graph_cache_debug_lines", [])
+
+    if fw_key is None:
+        raise AssertionError("fw_key must not be None")
+    compiled_forward = CompiledForward(
+        fx_graph_cache_info=(fw_key, fw_debug_lines),
+        fx_graph_guard_expr=getattr(compiled_fw_func, "guards_expr", None),
+    )
+    compiled_backward = None
+    if compiled_bw_func is not None:
+        bw_key = getattr(compiled_bw_func, "_fx_graph_cache_key", None)
+        bw_debug_lines = getattr(compiled_bw_func, "_fx_graph_cache_debug_lines", [])
+        if bw_key is None:
+            raise AssertionError("bw_key must not be None")
+        if backward_state_indices is None:
+            raise AssertionError("backward_state_indices must not be None")
+        if num_symints_saved_for_bw is None:
+            raise AssertionError("num_symints_saved_for_bw must not be None")
+        compiled_backward = CompiledBackward(
+            fx_graph_cache_info=(bw_key, bw_debug_lines),
+            fx_graph_guard_expr=getattr(compiled_bw_func, "guards_expr", None),
+            backward_state_indices=backward_state_indices,
+            num_symints_saved_for_bw_=num_symints_saved_for_bw,
+        )
+    return compiled_forward, compiled_backward
+
+
 class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
     """
     Caches the results of running AOTAutograd. This class mostly handles the save and load logic, whereas
@@ -1774,31 +1841,15 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
         min_cut_info_str: str | None,
     ) -> GenericAOTAutogradResult[Any, Any]:
         if should_bundle_autograd_cache():
-            # Helper function to unwrap all the wrappers we added during aotdispatch
-            # They get reapplied on cache load
-            def unwrap_output_code(obj: object) -> OutputCode:
-                while hasattr(obj, "__wrapped__"):
-                    obj = obj.__wrapped__
-                if not isinstance(obj, OutputCode):
-                    raise AssertionError(f"expected OutputCode, got {type(obj)}")
-                return obj
-
-            compiled_fw_graph = unwrap_output_code(compiled_fw_func)
-            bundled_compiled_forward = BundledCompiledForward(compiled_fw_graph)
-            bundled_compiled_backward = None
-            if compiled_bw_func is not None:
-                if backward_state_indices is None:
-                    raise AssertionError("backward_state_indices must not be None")
-                if num_symints_saved_for_bw is None:
-                    raise AssertionError("num_symints_saved_for_bw must not be None")
-                compiled_bw_graph = unwrap_output_code(compiled_bw_func)
-                bundled_compiled_backward = BundledCompiledBackward(
-                    compiled_bw_graph, backward_state_indices, num_symints_saved_for_bw
-                )
-
+            compiled_forward, compiled_backward = _bundle_compiled_graphs(
+                compiled_fw_func,
+                compiled_bw_func,
+                backward_state_indices,
+                num_symints_saved_for_bw,
+            )
             return BundledAOTAutogradResult(
-                compiled_fw=bundled_compiled_forward,
-                compiled_bw=bundled_compiled_backward,
+                compiled_fw=compiled_forward,
+                compiled_bw=compiled_backward,
                 aot_joint_graph_str=aot_joint_graph_str,
                 aot_forward_graph_str=aot_forward_graph_str,
                 aot_backward_graph_str=aot_backward_graph_str,
@@ -1816,36 +1867,12 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             )
 
         else:
-            fw_key = getattr(compiled_fw_func, "_fx_graph_cache_key", None)
-            fw_debug_lines = getattr(
-                compiled_fw_func, "_fx_graph_cache_debug_lines", []
+            compiled_forward, compiled_backward = _fx_graph_cache_compiled_graphs(
+                compiled_fw_func,
+                compiled_bw_func,
+                backward_state_indices,
+                num_symints_saved_for_bw,
             )
-
-            if fw_key is None:
-                raise AssertionError("fw_key must not be None")
-            compiled_forward = CompiledForward(
-                fx_graph_cache_info=(fw_key, fw_debug_lines),
-                fx_graph_guard_expr=getattr(compiled_fw_func, "guards_expr", None),
-            )
-            compiled_backward = None
-            if compiled_bw_func is not None:
-                bw_key = getattr(compiled_bw_func, "_fx_graph_cache_key", None)
-                bw_debug_lines = getattr(
-                    compiled_bw_func, "_fx_graph_cache_debug_lines", []
-                )
-                if bw_key is None:
-                    raise AssertionError("bw_key must not be None")
-                if backward_state_indices is None:
-                    raise AssertionError("backward_state_indices must not be None")
-                if num_symints_saved_for_bw is None:
-                    raise AssertionError("num_symints_saved_for_bw must not be None")
-                compiled_backward = CompiledBackward(
-                    fx_graph_cache_info=(bw_key, bw_debug_lines),
-                    fx_graph_guard_expr=getattr(compiled_bw_func, "guards_expr", None),
-                    backward_state_indices=backward_state_indices,
-                    num_symints_saved_for_bw_=num_symints_saved_for_bw,
-                )
-
             return AOTAutogradResult(
                 compiled_fw=compiled_forward,
                 compiled_bw=compiled_backward,
