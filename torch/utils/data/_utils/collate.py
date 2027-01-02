@@ -60,6 +60,7 @@ def default_convert(data):
         elem_type.__module__ == "numpy"
         and elem_type.__name__ != "str_"
         and elem_type.__name__ != "string_"
+        and elem_type.__name__ != "bytes_"
     ):
         # array of string classes and object
         if (
