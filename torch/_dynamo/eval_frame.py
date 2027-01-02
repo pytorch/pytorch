@@ -1462,6 +1462,24 @@ class _TorchDynamoContext:
                     dynamo_tls.skip_reasons = None
                 _maybe_set_eval_frame(prior)
 
+        self._set_wrapper_attributes(
+            compile_wrapper, fn, get_compiler_config, aot_compile
+        )
+
+        # If the function is called using torch._dynamo.optimize decorator, we
+        # should prevent any type of skipping.
+        if callback not in (None, False):
+            _always_optimize(fn)
+
+        return compile_wrapper
+
+    def _set_wrapper_attributes(
+        self,
+        compile_wrapper: Callable[..., Any],
+        fn: Callable[..., Any],
+        get_compiler_config: Callable[[], CompilerConfig | None],
+        aot_compile: Callable[..., Any],
+    ) -> None:
         # hooks to properly handle inlining
         if self.error_on_graph_break is not None:
             compile_wrapper._torchdynamo_inline = (  # type: ignore[attr-defined]
@@ -1486,13 +1504,6 @@ class _TorchDynamoContext:
         compile_wrapper.get_compiler_config = get_compiler_config  # type: ignore[attr-defined]
         if torch._dynamo.config.enable_aot_compile:
             compile_wrapper.aot_compile = aot_compile  # type: ignore[attr-defined]
-
-        # If the function is called using torch._dynamo.optimize decorator, we
-        # should prevent any type of skipping.
-        if callback not in (None, False):
-            _always_optimize(fn)
-
-        return compile_wrapper
 
     def _compile_class(self, cls_obj: type[Any]) -> type[Any]:
         call = cls_obj.__call__
