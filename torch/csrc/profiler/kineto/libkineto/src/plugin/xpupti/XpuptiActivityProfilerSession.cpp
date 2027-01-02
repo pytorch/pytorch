@@ -119,6 +119,22 @@ std::vector<libkineto::ResourceInfo> XpuptiActivityProfilerSession::
   return result;
 }
 
+std::optional<std::string> XpuptiActivityProfilerSession::
+    getOverheadLaneName() {
+  const bool tracesOverhead = tracedTypes_.contains(ActivityType::OVERHEAD);
+  const bool tracesSync = tracedTypes_.contains(ActivityType::XPU_SYNC);
+  if (tracesOverhead && tracesSync) {
+    return "XPU Overhead & Sync";
+  }
+  if (tracesOverhead) {
+    return "XPU Overhead";
+  }
+  if (tracesSync) {
+    return "XPU Sync";
+  }
+  return std::nullopt;
+}
+
 std::unordered_map<std::string, std::string> XpuptiActivityProfilerSession::
     getMetadata() {
   const char* version = ptiVersionString();

@@ -9,6 +9,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -130,6 +131,13 @@ class IActivityProfilerSession {
 
   virtual std::unordered_map<std::string, std::string> getMetadata() {
     return {};
+  }
+
+  // name of the pid -1 lane holding this session's overhead and, for some
+  // backends, sync activities, if any. In Chrome traces the last name logged
+  // for pid -1 wins.
+  virtual std::optional<std::string> getOverheadLaneName() {
+    return std::nullopt;
   }
 
  protected:
