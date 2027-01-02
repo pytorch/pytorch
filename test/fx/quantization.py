@@ -376,7 +376,7 @@ class Quantizer:
     def _find_quants(self, quant_ctor):
         quants = {}
 
-        def visit_arg(n):
+        def collect_arg(n):
             # note: we have to measure quantization information
             # even for nodes where we might not use it because it is already
             # quantized. This is because each match has the option to
@@ -386,6 +386,6 @@ class Quantizer:
 
         for node in self.graph.nodes:
             if node.name in self.matches:
-                map_arg(node.args, visit_arg)
-                map_arg(node.kwargs, visit_arg)
+                map_arg(node.args, collect_arg)
+                map_arg(node.kwargs, collect_arg)
         return quants

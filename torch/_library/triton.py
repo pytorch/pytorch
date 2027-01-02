@@ -150,6 +150,7 @@ def get_inner_triton_kernels(fn: Callable[..., Any]) -> list[object]:
             class NameExtractor(ast.NodeVisitor):
                 def visit_Name(self, node: ast.Name) -> None:
                     names.append(node.id)
+                    self.generic_visit(node)
 
                 def visit_Call(self, node: ast.Call) -> None:
                     # for function calls, visit the function and all args
