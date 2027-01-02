@@ -449,6 +449,7 @@ def should_pad_bench_key(
         op,
         input if input is None else tensor_key(input),
         fp32_precision,
+        torch._inductor.config.deterministic_mode_enabled(),
     )
 
     key = str(key)
