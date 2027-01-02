@@ -43,7 +43,6 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
-    subtest,
     xfailIfNoAcceleratorTriton,
 )
 
@@ -52,9 +51,9 @@ from torch.testing._internal.triton_utils import *  # noqa: F403
 
 
 try:
-    from .utils import make_test, WithIndex
+    from .utils import make_test
 except ImportError:
-    from utils import make_test, WithIndex
+    from utils import make_test
 
 
 T = TypeVar("T")
@@ -62,10 +61,6 @@ T = TypeVar("T")
 d = torch.ones(10, 10)
 e = torch.nn.Linear(10, 10)
 flag = True
-
-
-class CustomDictSubclass(collections.OrderedDict):
-    pass
 
 
 def constant3(a, b):
@@ -140,62 +135,6 @@ def inline_script_if_tracing_fn_with_default_args(x, y, c=1.2):
     return torch.cos(x * y) + c
 
 
-class WithLengthHint:
-    def __init__(self, value):
-        self.value = value
-
-    def __length_hint__(self):
-        if type(self.value) is type:
-            raise self.value
-        return self.value
-
-
-class NoHint:
-    pass
-
-
-class LenRaisesTypeError:
-    def __len__(self):
-        raise TypeError
-
-    def __length_hint__(self):
-        return 7
-
-
-class LenRaisesTypeErrorNoHint:
-    def __len__(self):
-        raise TypeError
-
-
-class BadIndex:
-    def __index__(self):
-        raise RuntimeError("index failed")
-
-
-def unbound_length_hint(obj):
-    return type(obj).__length_hint__(obj)
-
-
-def deque_length_hints():
-    # (clean, unbound, after-mutation) hints for iter(deque) and
-    # reversed(deque): a deque iterator reports 0 once it raised for a mutated
-    # deque, and `type(it).__length_hint__(it)` must resolve for both types.
-    hints = []
-    for make_iter in (iter, reversed):
-        d = collections.deque([1, 2, 3])
-        it = make_iter(d)
-        hints.append(operator.length_hint(it))
-        hints.append(unbound_length_hint(it))
-        next(it)
-        d.append(4)
-        try:
-            next(it)
-        except RuntimeError:
-            pass
-        hints.append(operator.length_hint(it))
-    return tuple(hints)
-
-
 class FunctionTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -252,26 +191,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
     @make_test
     def test_inline_lru_cache_fn_with_default_args(a, b):
         return inline_lru_cache_fn_with_default_args(a, 2, b)
-
-    def test_str_split_returns_mutable_list(self):
-        # str.split/rsplit/splitlines return a fresh caller-owned mutable list;
-        # in-place mutations on the result must be tracked (no graph break).
-        def fn(t, s):
-            words = s.split()
-            words.sort(key=str.lower)
-            words.append("zzz")
-            rparts = s.rsplit(" ")
-            rparts.reverse()
-            lines = s.splitlines()
-            lines.pop()
-            return t + 1, words, rparts, lines
-
-        s = "the Quick brown Fox"
-        opt = torch.compile(fn, backend="eager", fullgraph=True)
-        ref = fn(torch.ones(3), s)
-        res = opt(torch.ones(3), s)
-        self.assertEqual(ref[0], res[0])
-        self.assertEqual(ref[1:], res[1:])
 
     def test_heapq_polyfill(self):
         # heapq is a C extension; Dynamo traces it via the pure-Python polyfill
@@ -426,56 +345,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         itertools.permutations(map(lambda x: x, [1, 2]))
         itertools.permutations(filter(lambda x: True, [1, 2]))
         return a
-
-    @parametrize(
-        "bounds",
-        (
-            subtest((0, 2**64), name="huge_stop"),
-            subtest((2**64,), name="huge_start"),
-            subtest((-2,), name="negative_start"),
-            subtest((0, -1), name="negative_stop"),
-            subtest((-(2**64),), name="huge_negative_start"),
-            subtest((-1,), name="negative_start_past_item"),
-            subtest((0, -2), name="negative_stop_before_item"),
-            subtest((0.0,), name="float_zero_start"),
-            subtest((0, 1.5), name="float_stop"),
-        ),
-    )
-    def test_list_index_bounds_like_cpython(self, bounds):
-        a, b, c = object(), object(), object()
-
-        def fn(x):
-            try:
-                return x + [a, b, c].index(b, *bounds), None
-            except (TypeError, ValueError) as exc:
-                return x - 1, str(exc)
-
-        x = torch.zeros(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    @parametrize("bounds", ((1,), (0, 10), (-1,)))
-    def test_list_index_sees_items_appended_during_search(self, bounds):
-        class AppendOnEq:
-            def __init__(self, lst, item):
-                self.lst = lst
-                self.item = item
-
-            def __eq__(self, other):
-                self.lst.append(self.item)
-                return False
-
-        def fn(x):
-            t = object()
-            lst = []
-            lst.append(AppendOnEq(lst, t))
-            lst.append(AppendOnEq(lst, t))
-            try:
-                return x + lst.index(t, *bounds)
-            except ValueError:
-                return x - 1
-
-        x = torch.zeros(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     @parametrize("bounds", ((None,), (0, None), (None, 3), (None, None), (2,)))
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
@@ -771,218 +640,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         return a + torch.ones(1)
 
     @make_test
-    def test_tuple1(a, b):
-        args = (a, b)
-        return sub(*args)
-
-    @make_test
-    def test_tuple2(a, b):
-        args = [a, b]
-        return sub(*args)
-
-    @make_test
-    def test_tuple_map(a, b):
-        t = tuple(map(torch.sin, [a, b]))
-        return t[0] + t[1]
-
-    def test_size_tuple_add(self):
-        def fn():
-            size = torch.Size([])
-            assert isinstance(size + size, torch.Size)  # noqa: S101
-            assert isinstance(size + (), tuple)  # noqa: S101
-            assert isinstance(size + (), torch.Size)  # noqa: S101
-
-        fn()
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled_fn()
-
-    @parametrize("dynamic", (False, True))
-    @parametrize("reverse", (False, True))
-    def test_infer_size_with_size_inputs(self, dynamic, reverse):
-        def fn(x, y):
-            a, b = (y, x) if reverse else (x, y)
-            shape = torch._C._infer_size(a.shape[:-1], b.shape[:-1])
-            return shape, torch.ones(shape, device=x.device)
-
-        x = torch.randn(2, 1, 3)
-        y = torch.randn(4, 3)
-
-        expected = fn(x, y)
-        cnt = torch._dynamo.testing.CompileCounter()
-        compiled_fn = torch.compile(fn, backend=cnt, fullgraph=True, dynamic=dynamic)
-        actual = compiled_fn(x, y)
-        self.assertIsInstance(actual[0], torch.Size)
-        self.assertEqual(actual, expected)
-        if dynamic:
-            x = torch.randn(5, 1, 3)
-            y = torch.randn(7, 3)
-            self.assertEqual(compiled_fn(x, y), fn(x, y))
-        self.assertEqual(cnt.frame_count, 1)
-
-    def test_infer_size_with_negative_one_dynamic_size(self):
-        def fn(y):
-            shape = torch._C._infer_size(
-                torch.Size([-1, 1]), torch.Size([1]) + y.shape[:1]
-            )
-            return shape, y * shape[0] + shape[1]
-
-        y = torch.randn(3)
-        expected = fn(y)
-        actual = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)(y)
-        self.assertIsInstance(actual[0], torch.Size)
-        self.assertEqual(actual[0], torch.Size([-1, 3]))
-        self.assertEqual(actual, expected)
-
-    @torch._dynamo.config.patch(specialize_int=True)
-    def test_infer_size_with_direct_size_inputs(self):
-        def fn(a, b):
-            shape = torch._C._infer_size(a, b)
-            return shape, torch.ones(shape)
-
-        args = (torch.Size([2, 1]), torch.Size([1, 3]))
-        expected = fn(*args)
-        actual = torch.compile(fn, backend="eager", fullgraph=True)(*args)
-        self.assertIsInstance(actual[0], torch.Size)
-        self.assertEqual(actual, expected)
-
-    @parametrize(
-        "case,exception_type,expected_message",
-        (
-            (
-                "incompatible_shapes",
-                RuntimeError,
-                "The size of tensor a (3) must match the size of tensor b (5) "
-                "at non-singleton dimension 1",
-            ),
-            ("first_arg_type", RuntimeError, "expected a torch.Size as argument 1"),
-            ("second_arg_type", RuntimeError, "expected a torch.Size as argument 2"),
-            ("arity", RuntimeError, "expected exactly 2 arguments"),
-            ("kwargs", TypeError, "_infer_size() takes no keyword arguments"),
-            ("mixed_overflow", ValueError, "Overflow when unpacking long long"),
-            ("constant_overflow", ValueError, "Overflow when unpacking long long"),
-        ),
-    )
-    def test_infer_size_error_parity(self, case, exception_type, expected_message):
-        def fn(x):
-            try:
-                if case == "incompatible_shapes":
-                    torch._C._infer_size(torch.Size([2, 3]), torch.Size([4, 5]))
-                elif case == "first_arg_type":
-                    torch._C._infer_size((1,), x.shape)
-                elif case == "second_arg_type":
-                    torch._C._infer_size(x.shape, (1,))
-                elif case == "arity":
-                    torch._C._infer_size(x.shape)
-                elif case == "mixed_overflow":
-                    torch._C._infer_size(x.shape, torch.Size([2**63, 1]))
-                elif case == "constant_overflow":
-                    torch._C._infer_size(torch.Size([1]), torch.Size([2**63]))
-                else:
-                    torch._C._infer_size(a=x.shape, b=x.shape)
-            except exception_type as exc:
-                return x + 1, str(exc)
-            return x, "no error"
-
-        x = torch.randn(2)
-        expected = fn(x)
-        actual = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)(x)
-        self.assertEqual(expected, (x + 1, expected_message))
-        self.assertEqual(actual, expected)
-
-    @parametrize("dynamic", (False, True))
-    @parametrize("value", (2, True, False))
-    def test_infer_size_with_tensor_backed_size(self, dynamic, value):
-        def fn(x):
-            shape = torch._C._infer_size(torch.Size([x]), torch.Size([1]))
-            return shape, x + shape[0]
-
-        x = torch.tensor(value)
-        expected = fn(x)
-        actual = torch.compile(fn, backend="eager", fullgraph=True, dynamic=dynamic)(x)
-        self.assertIsInstance(actual[0], torch.Size)
-        self.assertEqual(actual, expected)
-
-    @parametrize(
-        "dtype,shape",
-        (
-            (torch.float32, ()),
-            (torch.complex64, ()),
-            (torch.int64, (2,)),
-        ),
-    )
-    def test_infer_size_with_invalid_tensor_backed_size(self, dtype, shape):
-        def fn(x):
-            try:
-                torch._C._infer_size(torch.Size([x]), torch.Size([1]))
-            except TypeError as exc:
-                return str(exc)
-            return "no error"
-
-        x = torch.ones(shape, dtype=dtype)
-        expected = "torch.Size() takes an iterable of 'int' (item 0 is 'Tensor')"
-        self.assertEqual(fn(x), expected)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)(x),
-            expected,
-        )
-
-    @parametrize("value", (2**63 - 1, 2**63, 2**64 - 1))
-    def test_infer_size_with_uint64_tensor_backed_size(self, value):
-        def fn(x):
-            try:
-                torch._C._infer_size(torch.Size([x]), torch.Size([1]))
-            except TypeError as exc:
-                return torch.ones(()), str(exc)
-            return torch.zeros(()), ""
-
-        x = torch.tensor(value, dtype=torch.uint64)
-        expected = fn(x)
-        actual = torch.compile(fn, backend="eager")(x)
-        self.assertEqual(actual, expected)
-
-    def test_infer_size_with_symbolic_size_overflow(self):
-        def fn(x):
-            try:
-                torch._C._infer_size(torch.Size([x.item() * 2]), torch.Size([1]))
-            except ValueError as exc:
-                return torch.ones(()), str(exc)
-            return torch.zeros(()), ""
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        for value in (2, 2**62, -(2**62) - 1):
-            with self.subTest(value=value):
-                x = torch.tensor(value, dtype=torch.int64)
-                self.assertEqual(compiled_fn(x), fn(x))
-
-    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
-    def test_infer_size_with_unhinted_size(self):
-        def fn(x):
-            shape = torch._C._infer_size(
-                torch.Size([x.nonzero().shape[0]]), torch.Size([1])
-            )
-            return shape, torch.ones(shape)
-
-        x = torch.tensor([0, 1, 0, 2])
-        with self.assertRaisesRegex(
-            Unsupported, "Unhinted data-dependent torch.Size element"
-        ):
-            torch.compile(fn, backend="eager", fullgraph=True)(x)
-
-        torch._dynamo.reset()
-        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
-
-    def test_infer_size_symbolic_error(self):
-        def fn(x, y):
-            shape = torch._C._infer_size(x.shape, y.shape)
-            return x + shape[0]
-
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
-        with self.assertRaisesRegex(
-            RuntimeError, "invalid broadcast shape at dimension 1"
-        ):
-            compiled_fn(torch.randn(2, 3), torch.randn(2, 5))
-
-    @make_test
     def test_is_in_onnx_export(x, y):
         if torch.onnx.is_in_onnx_export():
             return x - 1
@@ -995,95 +652,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             return x - 1
         else:
             return y + 1
-
-    @make_test
-    def test_listarg1(a, b):
-        return torch.cat([a, b])
-
-    @make_test
-    def test_listarg2(a, b):
-        return torch.cat((a, b), dim=0)
-
-    @make_test
-    def test_listarg3(a, b):
-        kwargs = {"tensors": (a, b), "dim": 0}
-        return torch.cat(**kwargs)
-
-    @make_test
-    def test_listarg4(a, b):
-        return torch.cat(tensors=[a, b], dim=0)
-
-    @make_test
-    def test_listarg5(a, b):
-        args = [(a, b)]
-        kwargs = {"dim": 0}
-        return torch.cat(*args, **kwargs)
-
-    def test_list_extend_set_and_dict_iterables(self):
-        def fn(x):
-            out = [x]
-            out.extend({1, 2, 3})
-
-            mapping = {"a": x + 1, "b": x + 2}
-            out.extend(mapping)
-            out.extend(mapping.keys())
-            out.extend(mapping.values())
-            out.extend(mapping.items())
-            return out
-
-        x = torch.ones(2, 2)
-        expected = fn(x)
-        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
-
-        self.assertEqual(actual[0], expected[0])
-        self.assertEqual(set(actual[1:4]), {1, 2, 3})
-        self.assertEqual(actual[4:], expected[4:])
-
-    def test_list_slice(self):
-        class Mock:
-            def __init__(self):
-                self.ets = []
-                self.counter = 0
-
-            @torch.compile(backend="eager")
-            def run(self, x):
-                self.ets = self.ets[-3:]
-                self.ets.append(x)
-                return torch.sin(x)
-
-        mock = Mock()
-        mock.run(torch.randn(4))
-        self.assertEqual(len(mock.ets), 1)
-
-    @make_test
-    def test_deque(a, b):
-        d = collections.deque([a, b])
-        d.append(a + 1)
-        d.extend([a, b])
-        d.insert(0, "foo")
-        tmp = d.pop()
-
-        another_deque = collections.deque([tmp])
-        d.extendleft(another_deque)
-        another_deque.clear()
-        d.extend(another_deque)
-
-        d[2] = "setitem"
-        d = d.copy()
-        d.append(d.popleft())
-
-        empty = collections.deque()
-        d.extend(empty)
-
-        return d
-
-    @make_test
-    def test_deque_reinit_resets_maxlen(a, b):
-        # deque.__init__ resets maxlen; re-init with more items than the old
-        # maxlen must not be clamped to the old maxlen.
-        d = collections.deque([a, b], maxlen=2)
-        d.__init__([a, b, a + 1, b + 1])
-        return d, d.maxlen
 
     @make_test
     def test_slice1(a):
@@ -1110,32 +678,11 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         return torch.unsqueeze(a, 0)[:, 2:]
 
     @make_test
-    def test_unpack1(a):
-        a, b = a[:5], a[5:]
-        return a - b
-
-    @make_test
-    def test_unpack2(a):
-        packed = [a[:5], a[5:]]
-        a, b = packed
-        return a - b
-
-    @make_test
-    def test_unpack3(a):
-        packed = (a[:5], a[5:])
-        a, b = packed
-        return a - b
-
-    @make_test
     def test_fn_with_self_set(a, b):
         # avg_pool2d is an odd one with __self__ set
         return F.avg_pool2d(
             torch.unsqueeze(a, 0) * torch.unsqueeze(b, 1), kernel_size=2, padding=1
         )
-
-    @make_test
-    def test_return_tuple1(a, b):
-        return (a - b, b - a, a, b)
 
     @make_test
     def test_globalvar(a, b):
@@ -1163,10 +710,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         return x.permute(0, 2, 1)
 
     @make_test
-    def test_return_tuple2(x):
-        return (torch.add(x, x), x)
-
-    @make_test
     def test_load_global_bool(x):
         if flag:
             return torch.add(x, x)
@@ -1192,102 +735,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
     def test_dict_copy(x):
         z = dict({"foo": x + 1})
         return z
-
-    @make_test
-    def test_dict_keys(x):
-        d = {3: x}
-        keys = d.keys()
-        d[4] = x + 1
-        d2 = {3: 2, 4: "aa"}
-        return 3 in keys, 4 in keys, 5 in keys, d2.keys() == keys
-
-    @make_test
-    def test_dict_values(x):
-        d = {3: x}
-        values = d.values()
-        d[3] = x + 1
-        d[4] = x + 2
-        return len(values)
-
-    @make_test
-    def test_dict_setdefault1(x):
-        d = {"a": 1, "b": 2}
-        d.setdefault("a", 10)
-        if d["a"] == 1:
-            return x + 1
-        else:
-            return x - 1
-
-    @make_test
-    def test_dict_setdefault2(x):
-        d = {"a": 1, "b": 2}
-        d.setdefault("c", 10)
-        if d["c"] == 10:
-            return x + 1
-        else:
-            return x - 1
-
-    @make_test
-    def test_dict_setdefault3(x):
-        d = {"a": 1, "b": 2}
-        d.setdefault("c")
-        if d["c"] is None:
-            return x + 1
-        else:
-            return x - 1
-
-    @make_test
-    def test_dict_update_kwargs(x):
-        d = {"a": 2}
-        d.update(b=4)
-        return x * d["a"] * d["b"]
-
-    @make_test
-    def test_defaultdict_setdefault1(x):
-        d = collections.defaultdict.fromkeys("a", "b")
-        d["a"] = 1
-        d["b"] = 2
-        d.setdefault("a", 10)
-        if d["a"] == 1:
-            return x + 1
-        else:
-            return x - 1
-
-    @make_test
-    def test_defaultdict_setdefault2(x):
-        d = collections.defaultdict.fromkeys("a", "b")
-        d["a"] = 1
-        d["b"] = 2
-        d.setdefault("c", 10)
-        if d["c"] == 10:
-            return x + 1
-        else:
-            return x - 1
-
-    @make_test
-    def test_defaultdict_setdefault3(x):
-        d = collections.defaultdict.fromkeys("a", "b")
-        d["a"] = 1
-        d["b"] = 2
-        d.setdefault("c")
-        if d["c"] is None:
-            return x + 1
-        else:
-            return x - 1
-
-    def test_dict_id_guard(self):
-        d1 = collections.OrderedDict({"a": 2})
-        d2 = d1
-
-        def fn(x):
-            # Iteration forces DictGuardManager
-            for k in d1:
-                x = x * d1[k] * d2[k]
-            return x
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.randn(4)
-        self.assertEqual(fn(x), opt_fn(x))
 
     @make_test
     def test_callable_lambda(x):
@@ -1376,21 +823,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         return torch.add(x, c)
 
     @make_test
-    def test_dict_kwargs(x):
-        z = dict(text_embed=x + 1, other=x + 2)
-        return z
-
-    @make_test
-    def test_ordered_dict_kwargs(x):
-        z = collections.OrderedDict(sample=torch.ones(10))
-        return z
-
-    @make_test
-    def test_custom_dict_kwargs(x):
-        z = CustomDictSubclass(sample=torch.ones(10))
-        return z
-
-    @make_test
     def test_float(x):
         y = float(1.2)  # noqa: UP018
         y += float("1.2")
@@ -1453,48 +885,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             return x - 1
 
     @make_test
-    def test_list_compare_polyfill(x):
-        for a, b, c in [
-            [(1, 2, 3), (1, 2, 3), 7.77],
-            [(1, 4, 3), (1, 2, 3), 3.33],
-            [(1, 2), (1, 2, 3), 5.55],
-            [(1, 2, 3), (1, 2), 11.11],
-            [(1, -1, 3), (1, 2, 3), 13.33],
-        ]:
-            if a != b:
-                x = x + 1 * c
-            if a == b:
-                x = x + 2 * c
-            if a < b:
-                x = x + 4 * c
-            if a > b:
-                x = x + 8 * c
-            if a <= b:
-                x = x + 16 * c
-            if a >= b:
-                x = x + 32 * c
-        return x
-
-    @make_test
-    def test_list_compare_polyfill_non_lists(x):
-        conds = []
-
-        # Non-list instances only work for eq and ne
-        for a, b, c in [
-            [(1, 2, 3), "(1, 2, 3)", 7.77],
-            [143, (143,), 3.33],
-        ]:
-            conds.append(a != b)
-            if conds[-1]:
-                x = x + 1 * c
-
-            conds.append(a == b)
-            if conds[-1]:
-                x = x + 2 * c
-
-        return x, conds
-
-    @make_test
     def test_promote_types(x):
         if x.dtype == torch.promote_types(torch.int32, torch.float32):
             return x + 1
@@ -1526,11 +916,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             return x + 1
         else:
             return x - 1
-
-    @make_test
-    def test_tensor_size(x):
-        fn = torch.Tensor.size
-        return fn(x + 1)
 
     @make_test
     def test_tensor_dim(x):
@@ -1624,16 +1009,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             return x + 1
 
     @make_test
-    def test_shape1(x):
-        if x.shape[0] == 10:
-            return x + 1
-
-    @make_test
-    def test_shape2(x):
-        if x.size(1) == 10:
-            return x + 1
-
-    @make_test
     def test_del(a, b):
         c = a + 1
         d = c + 2
@@ -1684,19 +1059,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         return results
 
     @make_test
-    def test_return_dict(x, y):
-        z = [x + y, y, False]
-        return {"x": x, "z": z, "a": x, "b": z, "c": x}
-
-    @make_test
-    def test_return_dict2(x, y):
-        tmp = {"x": x}
-        tmp["z"] = [x + y, y]
-        tmp["y"] = y
-        tmp["z"].append(False)
-        return tmp
-
-    @make_test
     def test_funcdef_closure(x, y):
         x = x + y + 1.0
 
@@ -1730,51 +1092,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             return a - b * 32
 
     @make_test
-    def test_build_list_unpack(a, b):
-        it1 = (x + 1 for x in (a, b))
-        it2 = (x - 1 for x in (a, b))
-        return torch.cat([*it1, *it2], dim=-1)
-
-    @make_test
     def test_tensor_len(a, b):
         return a + b + len(a) + b.__len__()
-
-    @make_test
-    def test_pop(a, b):
-        ll = [a, b]
-        ll.append(a + 1)
-        ll.extend(
-            [
-                b + 2,
-                a + b,
-            ]
-        )
-        ll.pop(-1)
-        ll.pop(0)
-        ll.pop()
-        v1, v2 = ll
-        return v1 - v2
-
-    @make_test
-    def test_list_convert(a, b):
-        ll = [a + 2, b]
-        ll = tuple(ll)
-        tmp = b + 3
-        ll = list(ll)
-        v1, v2 = ll
-        return v1 - v2 + tmp
-
-    @make_test
-    def test_list_add(a, b):
-        l1 = (a, b)
-        l2 = ()  # being a LOAD_CONST in the bytecode
-        l3 = l1 + l2
-        return l3[0] + l3[1]
-
-    @make_test
-    def test_list_index_with_constant_tensor(a, b):
-        l1 = [a, b, a + 1, b + 1]
-        return l1[torch.as_tensor(2)]
 
     @make_test
     def test_startswith(a, b):
@@ -1784,255 +1103,10 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         return x
 
     @make_test
-    def test_dict_ops(a, b):
-        tmp = {"a": a + 1, "b": b + 2}
-        assert tmp.get("zzz") is None  # noqa: S101
-        v = tmp.pop("b") + tmp.get("a") + tmp.get("missing", 3) + tmp.pop("missing", 4)
-        tmp.update({"d": 3})
-        tmp["c"] = v + tmp["d"]
-        if "c" in tmp and "missing" not in tmp:
-            return tmp["c"] - tmp["a"] + len(tmp)
-
-    @make_test
     def test_inline_jit__unwrap_optional(x):
         if torch.jit._unwrap_optional(x) is None:
             return torch.ones(2, 2)
         return x.sin()
-
-    def test_torch_size_as_dict_key(self):
-        def fn(x, cached):
-            if x.shape not in cached:
-                cached[x.shape] = x
-            return x + cached[x.shape]
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x1 = torch.randn(2, 3)
-        x2 = torch.randn(2, 3)
-        cached = {}
-        ref1 = fn(x1, cached)
-        ref2 = fn(x2, cached)
-        cached = {}
-        res1 = opt_fn(x1, cached)
-        res2 = opt_fn(x2, cached)
-        self.assertEqual(ref1, res1)
-        self.assertEqual(ref2, res2)
-
-    def test_dict_param_keys(self):
-        a_param = torch.nn.Parameter(torch.ones([4, 4]))
-
-        def fn(a):
-            tmp = {"a": a, a_param: 3}
-            return tmp["a"] + tmp[a_param]
-
-        test = make_test(fn)
-        test(self)
-
-    def test_dict_mutable_map(self):
-        from collections.abc import MutableMapping
-
-        class TensorDict(MutableMapping):
-            def __init__(self) -> None:
-                self._dict = {}
-
-            def add(self, key, value):
-                self._dict[key] = value
-
-            def items(self):
-                return self._dict.items()
-
-            def __delitem__(self, key):
-                del self._dict[key]
-
-            def __getitem__(self, key):
-                return self._dict[key]
-
-            def __iter__(self):
-                return iter(self._dict)
-
-            def __len__(self):
-                return len(self._dict)
-
-            def __setitem__(self, key, value):
-                self._dict[key] = value
-
-        tensor_dict = TensorDict()
-        tensor_dict.add("a", torch.ones(4) * 2)
-
-        def fn(x):
-            copy_tensordict = dict(tensor_dict)
-            return x * copy_tensordict["a"]
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.randn(4)
-
-        ref = fn(x)
-        res = opt_fn(x)
-        self.assertEqual(ref, res)
-
-    def test_unpack_mutable_map(self):
-        from collections.abc import MutableMapping
-
-        class TensorDict(MutableMapping):
-            def __init__(self) -> None:
-                self._dict = {}
-
-            def add(self, key, value):
-                self._dict[key] = value
-
-            def items(self):
-                return self._dict.items()
-
-            def __delitem__(self, key):
-                del self._dict[key]
-
-            def __getitem__(self, key):
-                return self._dict[key]
-
-            def __iter__(self):
-                return iter(self._dict)
-
-            def __len__(self):
-                return len(self._dict)
-
-            def __setitem__(self, key, value):
-                self._dict[key] = value
-
-        tensor_dict = TensorDict()
-        tensor_dict.add("a", torch.ones(4) * 2)
-
-        def gn(x, a=1):
-            return x * a
-
-        def fn(x):
-            return gn(x, **tensor_dict)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        x = torch.randn(4)
-
-        ref = fn(x)
-        res = opt_fn(x)
-        self.assertEqual(ref, res)
-
-    def test_mutable_mapping_property_setter_nested(self):
-        """Test that property setters work correctly on nested MutableMapping objects.
-
-        This tests the fix for a bug where property setters on newly created
-        MutableMapping objects would fail when accessing nested objects.
-        The issue was that property.__set__ is a slot wrapper (not a Python function),
-        so Dynamo wasn't tracing the property setter (fset), causing the setter code
-        to run on uninitialized example objects.
-
-        See: https://github.com/pytorch/pytorch/issues/172000
-        """
-        from collections.abc import MutableMapping
-
-        class Container(MutableMapping):
-            def __init__(self, data=None, batch_size=None):
-                self._data = data if data is not None else {}
-                self._batch_size = batch_size if batch_size is not None else ()
-                self._names = None
-
-            def __getitem__(self, key):
-                return self._data[key]
-
-            def __setitem__(self, key, value):
-                self._data[key] = value
-
-            def __delitem__(self, key):
-                del self._data[key]
-
-            def __iter__(self):
-                return iter(self._data)
-
-            def __len__(self):
-                return len(self._data)
-
-            @property
-            def batch_size(self):
-                return self._batch_size
-
-            @property
-            def names(self):
-                return self._names
-
-            @names.setter
-            def names(self, value):
-                self._set_names(value)
-
-            def _set_names(self, value):
-                self._names = value
-                for item in self._data.values():
-                    if isinstance(item, Container):
-                        child_size = len(item.batch_size)
-                        item._names = list(value) + [None] * (child_size - len(value))
-
-        # Test that both direct method call and property setter work identically
-        @torch.compile(backend="eager", fullgraph=True)
-        def using_method(x):
-            nested = Container({"b": x}, (3,))
-            root = Container({"nested": nested}, (3,))
-            root._set_names(["time"])
-            return root, x + 1
-
-        @torch.compile(backend="eager", fullgraph=True)
-        def using_property_setter(x):
-            nested = Container({"b": x}, (3,))
-            root = Container({"nested": nested}, (3,))
-            root.names = ["time"]
-            return root, x + 1
-
-        x = torch.tensor(2.0)
-
-        # Both should work without error
-        result_method, _ = using_method(x)
-        self.assertEqual(result_method._names, ["time"])
-        self.assertEqual(result_method["nested"]._names, ["time"])
-
-        result_property, _ = using_property_setter(x)
-        self.assertEqual(result_property._names, ["time"])
-        self.assertEqual(result_property["nested"]._names, ["time"])
-
-    def _test_default_dict_helper(self, factory):
-        dd = collections.defaultdict(factory)
-        param = torch.nn.Parameter(torch.ones([2, 2]))
-
-        def fn(x):
-            dd["a"] = x + 1
-            dd[param] = 123
-            dd["c"] = x * 2
-            return dd["b"], dd
-
-        x = torch.randn(10, 10)
-        ref = fn(x)
-        opt_fn = torch._dynamo.optimize_assert("eager")(fn)
-        res = opt_fn(x)
-
-        self.assertTrue(same(ref[0], res[0]))
-        self.assertTrue(same(ref[1]["a"], res[1]["a"]))
-        self.assertTrue(same(ref[1]["c"], res[1]["c"]))
-        self.assertTrue(same(ref[1][param], res[1][param]))
-
-    def test_default_dict_dict(self):
-        self._test_default_dict_helper(dict)
-
-    def test_default_dict_list(self):
-        self._test_default_dict_helper(list)
-
-    def test_default_dict_tuple(self):
-        self._test_default_dict_helper(tuple)
-
-    def test_default_dict_set(self):
-        self._test_default_dict_helper(set)
-
-    def test_default_dict_lambda(self):
-        self._test_default_dict_helper(lambda: dict())
-
-    def test_default_dict_closure(self):
-        def factory():
-            return dict()
-
-        self._test_default_dict_helper(factory)
 
     def test_class_dict(self):
         class A:
@@ -2175,101 +1249,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertIsNone(fn(x))
         self.assertIsNone(opt_fn(x))
 
-    def test_default_dict_constr(self):
-        param = torch.nn.Parameter(torch.ones([2, 2]))
-
-        def fn(x):
-            dd = collections.defaultdict(lambda: dict())
-            dd["a"] = x + 1
-            dd[param] = 123
-            dd["c"] = x * 2
-            dd.update({"b": x * 3})
-            dd.update([["d", x - 2], ("e", x + 2)])
-            dd.update(zip("ab", [x + 3, x + 4]))
-            return dd["b"], dd
-
-        x = torch.randn(10, 10)
-        ref = fn(x)
-        opt_fn = torch._dynamo.optimize_assert("eager")(fn)
-        res = opt_fn(x)
-
-        self.assertTrue(same(ref[0], res[0]))
-        self.assertTrue(same(ref[1]["a"], res[1]["a"]))
-        self.assertTrue(same(ref[1]["b"], res[1]["b"]))
-        self.assertTrue(same(ref[1]["c"], res[1]["c"]))
-        self.assertTrue(same(ref[1]["d"], res[1]["d"]))
-        self.assertTrue(same(ref[1]["e"], res[1]["e"]))
-        self.assertTrue(same(ref[1][param], res[1][param]))
-
-    def test_dict_tuple_lazy_guard(self):
-        @torch.compile(backend="eager")
-        def fn(x, y):
-            return torch.sin(x) * y[1]
-
-        fn(torch.randn(3), {1: 1, 2: 2})
-        # Changing the value of other key should not causing recompilation
-        with unittest.mock.patch("torch._dynamo.config.error_on_recompile", True):
-            fn(torch.randn(3), {1: 1, 2: 3})
-
-        fn(torch.randn(3), (1, 2, 3))
-        # Changing the value of index 0, 2 (not 1) should not cause recompilation
-        with unittest.mock.patch("torch._dynamo.config.error_on_recompile", True):
-            fn(torch.randn(3), (11, 2, 13))
-
-    @make_test
-    def test_call_dict1(x):
-        d1 = dict()
-        d1["x"] = x + 1
-        d2 = collections.OrderedDict()
-        d2["x"] = x + 2
-        return d1["x"] + d2["x"] + 1
-
-    @make_test
-    def test_call_dict2(x):
-        d1 = dict()
-        d1["x"] = x
-        d2 = collections.OrderedDict(d1)
-        if isinstance(d2, collections.OrderedDict):
-            return x + 1
-        else:
-            return x - 1
-
-    @make_test
-    def test_call_dict3(x):
-        my_list = [("a", x), ("b", x + 1), ("c", x + 2)]
-        d1 = dict(my_list)
-        d1["a"] = x + 10
-        d2 = collections.OrderedDict(my_list)
-        d2["c"] = x + 20
-        return d1["a"] + d2["c"] + 1
-
-    @make_test
-    def test_call_dict4(x):
-        my_list = (("a", x), ("b", x + 1), ("c", x + 2))
-        d1 = dict(my_list)
-        d1["a"] = x + 10
-        d2 = collections.OrderedDict(my_list)
-        d2["c"] = x + 20
-        return d1["a"] + d2["c"] + 1
-
-    @make_test
-    def test_call_dict5(x):
-        my_list = iter([("a", x), ("b", x + 1), ("c", x + 2)])
-        d1 = dict(my_list)
-        d1["a"] = x + 10
-        d2 = collections.OrderedDict(my_list)
-        d2["c"] = x + 20
-        return d1["a"] + d2["c"] + 1
-
-    @make_test
-    def test_dict_fromkeys(x, y):
-        lst = ["a", "b"]
-        d = dict.fromkeys(lst)
-        d1 = dict.fromkeys(d, x + 1)
-        d2 = collections.defaultdict.fromkeys(iter(d1), x - 2)
-        d3 = collections.OrderedDict.fromkeys(tuple(lst), value=y)
-        return d1["a"] * d2["b"] + d2["a"] + d1["b"] + d3["a"] + d3["b"] + 1
-
     @make_test
     def test_dict_copy(x):
         my_list = [("a", x), ("b", x + 1), ("c", x + 2)]
@@ -2283,19 +1262,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         d4 = d3.copy()
         d4["c"] = x - 10
         return d1["a"] * d2["a"] + d2["b"] + d3["c"] * d4["c"] + 1
-
-    @make_test
-    def test_dict_update(x, y, z):
-        d = {"a": x, "b": y}
-        d.update({"a": y - 1})
-        d.update([("b", z + 1), ["c", z]])
-        d.update(zip("ab", [z + 3, y + 2]))
-
-        od = collections.OrderedDict(a=x * 3, b=y + 2)
-        od.update({"a": y + 5})
-        od.update([["b", z + 6], ("c", z - 7)])
-        od.update(zip("ab", [z - 3, x + 2]))
-        return d["a"] * od["a"] + od["c"] + d["b"] + od["b"] * d["c"]
 
     @make_test
     def test_symbool_to_int(x):
@@ -2407,148 +1373,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(fn(x), opt_fn(x))
         self.assertEqual(len(s), 3)
 
-    @make_test
-    def test_tuple_iadd(a, b):
-        output = (a, b)
-        output += (a + b, a - b)
-        return output
-
-    @make_test
-    def test_unpack_ex1(x):
-        output = (x, x + 1, x + 2, x + 3)
-        a, b, *cd = output
-        return a - b / cd[0]
-
-    @make_test
-    def test_unpack_ex2(x):
-        output = (x, x + 1, x + 2, x + 3)
-        *ab, c, d = output
-        return c - d / ab[0]
-
-    @make_test
-    def test_unpack_ex3(x):
-        output = (x, x + 1, x + 2, x + 3)
-        a, *bc, d = output
-        return a - d / bc[0]
-
-    @make_test
-    def test_const_tuple_add1(x):
-        output = (x, x + 1, x + 2, x + 3)
-        output = () + output + ()
-        return output[2] + output[3]
-
-    @make_test
-    def test_const_tuple_add2(x):
-        output = (x, x + 1, x + 2, x + 3)
-        output = (None,) + output + (None,)
-        return output[2] + output[3]
-
-    @make_test
-    def test_list_truth(a, b):
-        tmp = [1, 2, 3]
-        if tmp:
-            return a + b
-        else:
-            return a - b
-
-    @make_test
-    def test_list_reversed(a, b):
-        tmp = [a + 1, a + 2, a + 3]
-        return a + b + next(iter(reversed(tmp)))
-
-    @make_test
-    def test_list_sorted1(x):
-        tmp = [1, 10, 3, 0]
-        return (
-            x + 1,
-            sorted(tmp),
-            sorted(tmp, key=None),
-            sorted(tmp, reverse=True),
-            sorted(tmp, key=None, reverse=True),
-        )
-
-    @make_test
-    def test_list_sorted2(x):
-        y = [
-            ("john", "A", 8),
-            ("jane", "B", 5),
-            ("dave", "B", 10),
-        ]
-        return (
-            x + 1,
-            sorted(y),
-            sorted(y, key=None),
-            sorted(y, reverse=True),
-            sorted(y, key=None, reverse=True),
-            sorted(y, key=lambda student: student[2]),
-            sorted(y, key=lambda student: student[2], reverse=True),
-        )
-
-    @make_test
-    def test_tuple_sorted(x):
-        tmp = (1, 10, 3, 0)
-        return (
-            x + 1,
-            sorted(tmp),
-            sorted(tmp, key=None),
-            sorted(tmp, reverse=True),
-            sorted(tmp, key=None, reverse=True),
-        )
-
-    @make_test
-    def test_dict_sorted(x):
-        tmp = {1: "D", 10: "B", 3: "E", 0: "F"}
-        return (
-            x + 1,
-            sorted(tmp),
-            sorted(tmp, key=None),
-            sorted(tmp, reverse=True),
-            sorted(tmp, key=None, reverse=True),
-        )
-
-    @make_test
-    def test_dict_items_sorted(x):
-        tmp = {1: "D", 10: "B", 3: "E", 0: "F"}
-        return (
-            x + 1,
-            # ordered by (key, value) pair
-            sorted(tmp.items()),
-            sorted(tmp.items(), key=None),
-            sorted(tmp.items(), reverse=True),
-            sorted(tmp.items(), key=None, reverse=True),
-            # ordered by key
-            sorted(tmp.items(), key=operator.itemgetter(0)),
-            sorted(tmp.items(), key=operator.itemgetter(0), reverse=True),
-            # ordered by value
-            sorted(tmp.items(), key=operator.itemgetter(1)),
-            sorted(tmp.items(), key=operator.itemgetter(1), reverse=True),
-        )
-
-    @make_test
-    def test_sorted_const_key_non_const_items(x, y):
-        tmp = {1: x, 10: x - 1, 3: 2 * x, -1: y + 2, 0: torch.ones(3, 4)}
-        return (
-            sorted(tmp),
-            sorted(tmp.items(), key=operator.itemgetter(0)),
-            sorted(tmp.items(), key=operator.itemgetter(0), reverse=True),
-        )
-
-    def test_dict_hasattr(self):
-        def fn(x):
-            if hasattr(x, "to"):
-                return x.to("cpu")
-            if hasattr(x, "items"):
-                return torch.cos(x["a"])
-            return x
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-
-        x = dict(a=torch.randn(3))
-        self.assertEqual(fn(x), opt_fn(x))
-
-        x = torch.randn(4)
-        self.assertEqual(fn(x), opt_fn(x))
-
     def test_union_type_hasattr(self):
         def fn(x, t):
             return x + 1, hasattr(t, "__name__"), hasattr(t, "__args__")
@@ -2591,25 +1415,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(opt_fn_tag(w, x), x + 1)
         del w.tag
         self.assertEqual(opt_fn_tag(w, x), x - 1)
-
-    @make_test
-    def test_list_clear(a, b):
-        tmp = [a + 1, a + 2]
-        tmp.clear()
-        tmp.append(a + b)
-        return tmp
-
-    @make_test
-    def test_not_list(a):
-        return not [a + 1]
-
-    @make_test
-    def test_slice_eq(a, b):
-        tmp1 = [a + 1, b + 2]
-        s = slice(1, 2)
-        if isinstance(s, slice) and s == slice(None):
-            return tmp1[s] * 2
-        return tmp1[s] * 3
 
     @make_test
     def test_namedtuple(a, b):
@@ -2753,13 +1558,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         return hasattr(mytuple, "x"), mytuple.x + mytuple.y, mytuple.z
 
     @make_test
-    def test_torch_size_hasattr(x):
-        if hasattr(x.shape, "_fields"):
-            return x + 1
-        else:
-            return x - 1
-
-    @make_test
     def test_is_quantized(a, b):
         if not a.is_quantized:
             return a + b
@@ -2800,18 +1598,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         tmp = f"{x.shape[0] + x.shape[1]}"
         if "20" in tmp:
             return x + 1
-
-    @make_test
-    def test_tensor_new_with_size(x):
-        y = torch.rand(5, 8)
-        z = x.new(y.size())
-        assert z.size() == y.size()  # noqa: S101
-
-    @make_test
-    def test_tensor_new_with_shape(x):
-        y = torch.rand(5, 8)
-        z = x.new(y.shape)
-        assert z.size() == y.size()  # noqa: S101
 
     @make_test
     def test_jit_annotate(x):
@@ -2866,12 +1652,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
                 raise AssertionError(
                     f"Expected frame_count {expected_frame_counts[i]}, got {cnt.frame_count}"
                 )
-
-    @make_test
-    def test_list_slice_assignment(x):
-        m = [1, 2, 3, 4]
-        m[1:] = [6] * (len(m) - 1)
-        return x + 1
 
     @make_test
     def test_distributed_is_available(x):
@@ -3130,26 +1910,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         return par_mul(x)
 
     @make_test
-    def test_list_add_then_mutate(x):
-        my_list = [1, x]
-        y = x / 4.0
-        my_list = my_list + [x / 2.0, 4]
-        my_list.append(y)
-        return sum(my_list)
-
-    @make_test
-    def test_list_expand_lhs(x):
-        return sum(4 * [x])
-
-    @make_test
-    def test_in_not_in(x):
-        mylist = [1, 2, 3, 4, 5, x]
-        myotherlist = [1, 2, 3, 4, 5]
-        assert 3 in mylist  # noqa: S101
-        assert 6 not in myotherlist  # noqa: S101
-        return sum(mylist)
-
-    @make_test
     def test_is(x, y):
         exc = ValueError("abcd")
         try:
@@ -3370,94 +2130,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(3)
         y = torch.ones(3)
         self.assertEqual(fn(x, y), opt_fn(x, y))
-
-    # Test dict_keys passed along with the corresponding dict object
-    def test_dict_key_set1(self):
-        d = {"a": 1, "b": 2}
-
-        def fn(x, d, keys):
-            if "c" in keys:
-                return x + d["c"]
-            else:
-                return x + 1
-
-        x = torch.zeros(2, 3)
-        opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-        self.assertEqual(opt_fn(x, d, d.keys()), fn(x, d, d.keys()))
-
-        d.update({"c": 3})
-        opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-        self.assertEqual(opt_fn(x, d, d.keys()), fn(x, d, d.keys()))
-
-    # Test only dict_keys passed into the compiled region
-    def test_dict_key_set2(self):
-        d = {"a": 1, "b": 2}
-
-        def fn(x, keys):
-            if "c" in keys:
-                return x - 1
-            else:
-                return x + 1
-
-        x = torch.zeros(2, 3)
-        opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-        self.assertEqual(opt_fn(x, d.keys()), fn(x, d.keys()))
-
-        d.update({"c": 3})
-        opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-        self.assertEqual(opt_fn(x, d.keys()), fn(x, d.keys()))
-
-    def test_dict_key_set3(self):
-        a = {
-            "domains": {
-                "d1": {"attr": 1},
-                "d2": {"attr": 2},
-            }
-        }
-        b = a["domains"].keys()
-
-        def fn(x, a, b):
-            for e in b:
-                x += a["domains"][e]["attr"]
-            return x
-
-        x = torch.ones(2, 3)
-        opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-        self.assertEqual(opt_fn(x, a, b), fn(x, a, b))
-
-        a["domains"].update({"d3": {"attr": 3}})
-        opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-        self.assertEqual(opt_fn(x, a, b), fn(x, a, b))
-
-    def test_list_setitem(self):
-        def fn(a: int):
-            some_array = [1, 2, 3]
-            some_array[a] = 5
-            return torch.ones(some_array)
-
-        opt_fn = torch.compile(fullgraph=True, backend="eager", dynamic=True)(fn)
-        self.assertEqual(opt_fn(0), fn(0))
-        self.assertEqual(opt_fn(1), fn(1))
-
-    def test_list_setitem_slice(self):
-        def fn(a: int):
-            some_array = [1, 2, 3]
-            some_array[a : a + 1] = [5]
-            return torch.ones(some_array)
-
-        opt_fn = torch.compile(fullgraph=True, backend="eager", dynamic=True)(fn)
-        self.assertEqual(opt_fn(0), fn(0))
-        self.assertEqual(opt_fn(1), fn(1))
-
-    def test_tensor_size_indexed_by_symint(self):
-        def fn(x, y):
-            index = x.shape[-1]
-            return x + y.shape[index]
-
-        x = torch.rand(10, 2)
-        y = torch.rand(10, 8, 6)
-        opt_fn = torch.compile(backend="eager", fullgraph=True)(fn)
-        self.assertEqual(opt_fn(x, y), fn(x, y))
 
     def test_partials_as_input_partials_lambda(self):
         def fn(f0, f1, x):
@@ -3942,375 +2614,6 @@ class GraphModule(torch.nn.Module):
         compile_result_info = opt_fn_info(a, info_extra)
         self.assertEqual(cnts_2.frame_count, 2)
         self.assertEqual(eager_result_info, compile_result_info)
-
-    def test_compare_constant_and_tensor(self):
-        for op in [
-            operator.lt,
-            operator.le,
-            operator.gt,
-            operator.ge,
-            operator.ne,
-            operator.eq,
-            operator.is_,
-            operator.is_not,
-        ]:
-            with self.subTest(op=op):
-
-                def fn(x):
-                    return op(-10, x)
-
-                opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-
-                x = torch.randn(10)
-                self.assertEqual(opt_fn(x), fn(x))
-
-    def test_pos(self):
-        def fn(x, y):
-            return operator.pos(x) * +y
-
-        opt_fn = torch.compile(fullgraph=True, dynamic=True, backend="eager")(fn)
-
-        def test(x, y):
-            self.assertEqual(opt_fn(x, y), fn(x, y))
-
-        test(torch.ones(4), 1)
-        test(1, torch.ones(4))
-        test(-1, -1)
-        test(-1.1, 1.1)
-        test(True, False)
-        test(torch.ones(4, dtype=torch.float32), 1.1)
-
-    def test_index(self):
-        def fn(x, t):
-            v = operator.index(x)
-            torch.mul(t, v)
-
-        def test(a, b):
-            self.assertEqual(opt_fn(a, b), fn(a, b))
-
-        for dynamic in [True, False]:
-            torch._dynamo.reset()
-            opt_fn = torch.compile(fn, dynamic=dynamic, backend="eager")
-            t = torch.ones(1)
-            test(10, t)
-            test(-100, t)
-            test(10, t)
-            test(False, t)
-            test(True, t)
-
-    def test_truth(self):
-        def fn(x, y):
-            return operator.truth(x) and bool(y)
-
-        opt_fn = torch.compile(dynamic=False, backend="eager")(fn)
-
-        def test(x, y):
-            self.assertEqual(opt_fn(x, y), fn(x, y))
-
-        test(1, 100)
-        test(-1.1, True)
-        test(-1.1, 1.1)
-        test(True, False)
-        test(torch.ones(1), 1)
-        test(torch.zeros(1), 1)
-        test(torch.ones(1), torch.ones(1))
-
-    def test_unary_fold_op(self):
-        for op in (operator.abs, abs, operator.neg, operator.pos, operator.truth):
-            with self.subTest(op=op):
-
-                def fn():
-                    a = range(-10, 10)
-                    return list(map(op, a))
-
-                opt_fn = torch.compile(fn, fullgraph=True, backend="eager")
-                self.assertEqual(opt_fn(), fn())
-
-    def test_unary_fold_op_seq(self):
-        for op in (operator.length_hint,):
-            with self.subTest(op=op):
-
-                def fn():
-                    a = [tuple(range(-10, i)) for i in range(10)]
-                    return tuple(map(op, a))
-
-                opt_fn = torch.compile(fn, fullgraph=True, backend="eager")
-                self.assertEqual(opt_fn(), fn())
-
-    @parametrize(
-        "name,call",
-        (
-            ("len", lambda: operator.length_hint([], 2)),
-            ("iterator", lambda: operator.length_hint(iter([1, 2, 3]))),
-            ("hint", lambda: operator.length_hint(WithLengthHint(2))),
-            (
-                "not_implemented_falls_back_to_default",
-                lambda: operator.length_hint(WithLengthHint(NotImplemented), 4),
-            ),
-            (
-                "type_error_falls_back_to_default",
-                lambda: operator.length_hint(WithLengthHint(TypeError), 12),
-            ),
-            ("non_int_hint", lambda: operator.length_hint(WithLengthHint("abc"))),
-            ("negative_hint", lambda: operator.length_hint(WithLengthHint(-2))),
-            (
-                "other_hint_error_propagates",
-                lambda: operator.length_hint(WithLengthHint(LookupError)),
-            ),
-            ("bad_default", lambda: operator.length_hint(WithLengthHint(2), "abc")),
-            (
-                "overflowing_default",
-                lambda: operator.length_hint(WithLengthHint(2), 2**200),
-            ),
-            (
-                "index_default",
-                lambda: operator.length_hint(WithLengthHint(2), WithIndex()),
-            ),
-            ("bad_index_default", lambda: operator.length_hint(NoHint(), BadIndex())),
-            ("overflowing_hint", lambda: operator.length_hint(WithLengthHint(2**200))),
-            ("no_hint", lambda: operator.length_hint(NoHint(), 10)),
-            (
-                "len_type_error_falls_back",
-                lambda: operator.length_hint(LenRaisesTypeError()),
-            ),
-            (
-                "len_type_error_no_hint_uses_default",
-                lambda: operator.length_hint(LenRaisesTypeErrorNoHint(), 10),
-            ),
-            ("iterator_bound_hint", lambda: iter([1, 2, 3]).__length_hint__()),
-            ("iterator_unbound_hint", lambda: unbound_length_hint(iter([1, 2, 3]))),
-            (
-                "range_iterator_unbound_hint",
-                lambda: unbound_length_hint(iter(range(5))),
-            ),
-            ("deque_iterator_hints", deque_length_hints),
-            ("too_many_args", lambda: operator.length_hint([], 1, 2)),
-            ("keyword_default", lambda: operator.length_hint([], default=3)),
-        ),
-        name_fn=lambda name, call: name,
-    )
-    def test_operator_length_hint(self, name, call):
-        def fn(x):
-            try:
-                return ("ok", call()), x + 1
-            except Exception as e:
-                return ("raise", type(e).__name__), x + 1
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(torch.ones(2)), fn(torch.ones(2)), msg=name)
-
-    def test_operator_length_hint_type_error_subclass(self):
-        # CPython's PyErr_ExceptionMatches catches TypeError subclasses when
-        # deciding whether to fall back to the default, but Dynamo only tracks
-        # ObservedTypeError for TypeError itself. Subclasses therefore propagate
-        # instead of selecting the default; revisit if this shows up in practice.
-        class MyTypeError(TypeError):
-            pass
-
-        class HintRaisesSubclass:
-            def __length_hint__(self):
-                raise MyTypeError("boom")
-
-        def fn(x):
-            try:
-                return ("ok", operator.length_hint(HintRaisesSubclass(), 42)), x + 1
-            except MyTypeError as e:
-                return ("raise", type(e).__name__, str(e)), x + 1
-
-        self.assertEqual(operator.length_hint(HintRaisesSubclass(), 42), 42)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(torch.ones(2))[0], ("raise", "MyTypeError", "boom"))
-
-    def test_operator_length_hint_bool(self):
-        # _operator.length_hint is declared -> Py_ssize_t and ends in
-        # PyLong_FromSsize_t, so a bool from __length_hint__ arrives as an int.
-        # assertEqual cannot show this: RelaxedBooleanPair treats 1 and True as
-        # equal, so the type of the compiled result is what has to be checked.
-        def fn(x):
-            hint = operator.length_hint
-            hints = tuple(hint(WithLengthHint(b)) for b in (True, False))
-            return hints, x + 1
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        hints = opt_fn(torch.ones(2))[0]
-        self.assertIs(type(hints), tuple)
-        self.assertEqual(hints, fn(torch.ones(2))[0])
-        for hint in hints:
-            self.assertIs(type(hint), int)
-
-    @parametrize("offset", (1, -5))
-    def test_operator_length_hint_symbolic(self, offset):
-        # A symbolic hint stays symbolic with its sign guarded; a symbolic
-        # default is specialized.
-        def fn(x):
-            try:
-                hint = operator.length_hint(WithLengthHint(x.shape[0] + offset))
-                default = operator.length_hint(NoHint(), x.shape[0] + offset)
-                return ("ok", hint, default), x + 1
-            except Exception as e:
-                return ("raise", type(e).__name__, str(e)), x + 1
-
-        opt_fn = torch.compile(fn, backend="eager", dynamic=True, fullgraph=True)
-        self.assertEqual(opt_fn(torch.ones(3)), fn(torch.ones(3)))
-
-    def test_list_extend_symbolic_length_hint_no_recompile(self):
-        class SizedHint:
-            def __init__(self, t):
-                self.t = t
-
-            def __iter__(self):
-                return iter([1, 2])
-
-            def __length_hint__(self):
-                return self.t.shape[0]
-
-        cnt = torch._dynamo.testing.CompileCounter()
-
-        @torch.compile(backend=cnt, dynamic=True, fullgraph=True)
-        def fn(t):
-            out = [0]
-            out.extend(SizedHint(t))
-            return t.sum() + len(out)
-
-        for n in (3, 4, 5, 6):
-            self.assertEqual(fn(torch.ones(n)), n + 3)
-        self.assertEqual(cnt.frame_count, 1)
-
-    def test_operator_length_hint_non_constant(self):
-        # id() of an object created while tracing is a compile-time-only int
-        # that is not a python constant. A non-constant hint is returned
-        # unchecked, but the default (which PyObject_LengthHint converts to an
-        # ssize_t up front, even when unused) cannot be converted here.
-        def hint_fn(x):
-            hint = operator.length_hint(WithLengthHint(id([1, 2])))
-            return isinstance(hint, int), x + 1
-
-        def default_fn(x):
-            return operator.length_hint(NoHint(), id([1, 2])), x + 1
-
-        x = torch.ones(3)
-        opt_fn = torch.compile(hint_fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(x), hint_fn(x))
-
-        opt_fn = torch.compile(default_fn, backend="eager", fullgraph=True)
-        with self.assertRaisesRegex(
-            Unsupported, "length_hint with a non-constant default"
-        ):
-            opt_fn(x)
-
-    def test_operator_concat(self):
-        for seq_type in (list, tuple):
-            with self.subTest(seq_type=seq_type):
-
-                def fn(a, b):
-                    return operator.concat(a, b)
-
-                opt_fn = torch.compile(fn, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
-                a = seq_type([1, 2, 3])
-                b = seq_type([4, 5, 6])
-                self.assertEqual(opt_fn(a, b), fn(a, b))
-
-    def test_operator_iconcat(self):
-        def fn(a, b):
-            return operator.iconcat(a, b)
-
-        opt_fn = torch.compile(fn, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
-        self.assertEqual(opt_fn([1, 2, 3], [4, 5, 6]), [1, 2, 3, 4, 5, 6])
-
-    def test_operator_concat_iconcat_reduce(self):
-        # Regression test for the functools.reduce pattern reported in #116396.
-        def fn_concat(seqs):
-            return functools.reduce(operator.concat, seqs, [])
-
-        def fn_iconcat(seqs):
-            return functools.reduce(operator.iconcat, seqs, [])
-
-        seqs = [[1, 2], [3], [4, 5, 6]]
-        for fn in (fn_concat, fn_iconcat):
-            with self.subTest(fn=fn.__name__):
-                opt_fn = torch.compile(fn, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
-                self.assertEqual(opt_fn(seqs), fn(seqs))
-
-    def test_operator_iconcat_inplace_mutation(self):
-        # operator.iconcat mutates its first argument in place and returns it.
-        def fn(a, b):
-            return operator.iconcat(a, b)
-
-        opt_fn = torch.compile(fn, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
-        a = [1, 2, 3]
-        b = [4, 5]
-        self.assertEqual(opt_fn(a, b), [1, 2, 3, 4, 5])
-        self.assertEqual(a, [1, 2, 3, 4, 5])
-
-    def test_operator_concat_iconcat_empty(self):
-        def fn_concat(a, b):
-            return operator.concat(a, b)
-
-        def fn_iconcat(a, b):
-            return operator.iconcat(a, b)
-
-        for fn in (fn_concat, fn_iconcat):
-            with self.subTest(fn=fn.__name__):
-                opt_fn = torch.compile(fn, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
-                self.assertEqual(opt_fn([], [1, 2]), [1, 2])
-                self.assertEqual(opt_fn([1, 2], []), [1, 2])
-
-    def test_attrgetter(self):
-        for attrs in (
-            ("shape",),
-            ("data.shape",),
-            ("device", "shape"),
-            ("device", "shape", "data.shape"),
-        ):
-            with self.subTest(attrs=attrs):
-
-                def fn(x, y):
-                    getter = operator.attrgetter(*attrs)
-                    return getter(x), getter(y)
-
-                opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-
-                x = torch.randn(3, 4)
-                y = torch.randn(3, 4)
-                self.assertEqual(opt_fn(x, y), fn(x, y))
-
-    def test_itemgetter(self):
-        for items in (
-            (0,),
-            (slice(1, 3),),
-            (0, 1),
-            (slice(1, 3), 0, 1),
-        ):
-            with self.subTest(items=items):
-
-                def fn(x, y):
-                    getter = operator.itemgetter(*items)
-                    return getter(x), getter(y)
-
-                opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-
-                x = torch.randn(3, 4)
-                y = torch.randn(3, 4)
-                self.assertEqual(opt_fn(x, y), fn(x, y))
-
-    def test_methodcaller(self):
-        for name, args, kwargs in (
-            ("size", (), {}),
-            ("size", (0,), {}),
-            ("add", (torch.randn(3, 4),), {}),
-            ("add", (torch.randn(3, 4),), {"alpha": 2.0}),
-        ):
-            with self.subTest(name=name, args=args, kwargs=kwargs):
-
-                def fn(x, y):
-                    caller = operator.methodcaller(name, *args, **kwargs)
-                    return caller(x), caller(y)
-
-                opt_fn = torch.compile(fullgraph=True, backend="eager")(fn)
-
-                x = torch.randn(3, 4)
-                y = torch.randn(3, 4)
-                self.assertEqual(opt_fn(x, y), fn(x, y))
 
     def test_disallow_instantiation_type_call(self):
         # C types with Py_TPFLAGS_DISALLOW_INSTANTIATION (NULL tp_new) raise a
