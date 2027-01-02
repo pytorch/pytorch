@@ -15,10 +15,12 @@
 #include <ctime>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string_view>
 #include <system_error>
 #include "Config.h"
 #include "EnvMetadata.h"
+#include "MetadataFieldCatalog.h"
 #include "ThreadUtil.h"
 #include "TraceSpan.h"
 
@@ -62,6 +64,29 @@ std::string stripQuotes(std::string s) {
     s.erase(0, 1);
   }
   return s;
+}
+
+struct CollectiveBackend {
+  std::string_view backend;
+  std::string_view backendConfig;
+};
+
+// Backend labels for a device row whose linked op is record_param_comms.
+std::optional<CollectiveBackend> collectiveBackend(const ITraceActivity& op) {
+  if (op.type() == ActivityType::CONCURRENT_KERNEL) {
+    // Only the XPU plugin sets the SYCL queue on kernels.
+    if (!op.getMetadataValue(
+               std::string(libkineto::XpuMetadataFields::kSyclQueue.name))
+             .empty()) {
+      return CollectiveBackend{"xccl", "xpu:xccl"};
+    }
+    return CollectiveBackend{"nccl", "cuda:nccl"};
+  }
+  if (op.type() == ActivityType::MTIA_CCP_EVENTS &&
+      op.name().starts_with("hccl::")) {
+    return CollectiveBackend{"hccl", "mtia:hccl"};
+  }
+  return std::nullopt;
 }
 
 #ifdef __linux__
@@ -834,8 +859,8 @@ void ChromeTraceLogger::appendCollectiveArgs(
 void ChromeTraceLogger::appendCollectiveMetadata(
     ArgsBuilder& args,
     const ITraceActivity& collectiveRecord,
-    const std::string& backend,
-    const std::string& backendConfig) {
+    std::string_view backend,
+    std::string_view backendConfig) {
   appendCollectiveArgs(args, collectiveRecord);
 
   const auto& groupSize =
@@ -851,11 +876,11 @@ void ChromeTraceLogger::appendCollectiveMetadata(
     distInfo_.backend = backend;
     distInfo_.rank = collectiveRecord.getMetadataValue(std::string(kRank));
     distInfo_.world_size = groupSize;
-    // DistributedInfo carries only an NCCL version and there is no version
-    // source for other backends, so populate it for NCCL and leave it empty
-    // otherwise rather than mislabel non-NCCL traffic.
+    // Kineto has no version source for the communication libraries.
     if (backend == "nccl") {
       distInfo_.nccl_version = "unknown";
+    } else if (backend == "xccl") {
+      distInfo_.xccl_version = "unknown";
     }
   }
 
@@ -936,12 +961,9 @@ void ChromeTraceLogger::handleActivity(const libkineto::ITraceActivity& op) {
   // Populate collective metadata from the linked record_param_comms CPU op.
   const auto* linkedOp = op.linkedActivity();
   if (linkedOp != nullptr && linkedOp->name() == kParamCommsCallName) {
-    if (op.type() == ActivityType::CONCURRENT_KERNEL) {
-      appendCollectiveMetadata(args, *linkedOp, "nccl", "cuda:nccl");
-    } else if (
-        op.type() == ActivityType::MTIA_CCP_EVENTS &&
-        op.name().starts_with("hccl::")) {
-      appendCollectiveMetadata(args, *linkedOp, "hccl", "mtia:hccl");
+    if (const auto labels = collectiveBackend(op)) {
+      appendCollectiveMetadata(
+          args, *linkedOp, labels->backend, labels->backendConfig);
     }
   }
 
@@ -1103,10 +1125,12 @@ void ChromeTraceLogger::addOnDemandDistMetadata() {
     first = false;
   }
 
+  const bool isXccl = distInfo_.backend == "xccl";
   fmt::print(
       traceOf_,
-      R"JSON(], "nccl_version": "{}"}},)JSON",
-      distInfo_.nccl_version);
+      R"JSON(], "{}": "{}"}},)JSON",
+      isXccl ? "xccl_version" : "nccl_version",
+      isXccl ? distInfo_.xccl_version : distInfo_.nccl_version);
   distInfo_.distInfo_present_ = true;
 }
 

@@ -53,6 +53,7 @@ struct DistributedInfo {
   std::string world_size;
   std::string pg_count;
   std::string nccl_version;
+  std::string xccl_version;
   bool distInfo_present_{false};
 };
 
@@ -235,8 +236,8 @@ class ChromeTraceLogger : public libkineto::ActivityLogger {
   void appendCollectiveMetadata(
       ArgsBuilder& args,
       const ITraceActivity& collectiveRecord,
-      const std::string& backend,
-      const std::string& backendConfig);
+      std::string_view backend,
+      std::string_view backendConfig);
 
   std::string fileName_;
   std::string tempFileName_;
