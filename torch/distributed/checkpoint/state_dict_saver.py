@@ -375,10 +375,10 @@ def async_save(
             except Exception as e:
                 return_staging_future.set_exception(e)
 
-        if not staging_future.done():
-            staging_future.add_done_callback(callback)
-        else:
-            return_staging_future.set_result(None)
+        # add_done_callback runs the callback at once when the future is
+        # already done, so a staging error that happens before this point
+        # also reaches staging_completion.
+        staging_future.add_done_callback(callback)
 
         # return new AsyncSaveResponse for users using new ZOC implementation
         return AsyncSaveResponse(
