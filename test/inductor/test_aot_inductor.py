@@ -3964,6 +3964,44 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             dynamic_shapes=dynamic_shapes,
         )
 
+    def test_cond_branch_unused_buffers_not_allocated(self):
+        # A branch's fused kernels keep the layer norm's mean and rstd, and the
+        # row sum, in registers: their buffers must not be allocated.
+        class Model(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(128, 128))
+
+            def forward(self, x):
+                def true_fn(x):
+                    return torch.nn.functional.layer_norm(x @ self.w, (128,)) * 2
+
+                def false_fn(x):
+                    return x * x.sum(-1, keepdim=True)
+
+                return torch.cond(x.sum() > 0, true_fn, false_fn, (x,))
+
+        model = Model().to(self.device)
+        x = torch.randn(64, 128, device=self.device)
+        example_inputs = (x,)
+        self.check_model_with_multiple_inputs(model, [(x,), (-x.abs(),)])
+
+        with torch.no_grad():
+            _, code = run_and_get_cpp_code(
+                AOTIRunnerUtil.compile, model, example_inputs
+            )
+        allocated = re.findall(
+            r"aoti_torch_empty_strided\([^;]*&(\w+)_handle\)\);", code
+        )
+        self.assertTrue(allocated)
+        for name in allocated:
+            uses = [
+                line
+                for line in code.splitlines()
+                if re.search(rf"\b{name}\b", line) and f"{name}.reset()" not in line
+            ]
+            self.assertGreater(len(uses), 1, f"{name} is allocated but never used")
+
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     @requires_gpu
     def test_cond_with_replace_view_ops(self):
