@@ -481,6 +481,9 @@ __global__ void batch_norm_reduce_statistics_kernel(
     index_t n = 0;
     for (int j = 0; j < world_size; j++) {
       scalar_t count = counts[j];
+      if (count == 0) {
+        continue;
+      }
       accscalar_t m = vec_mean[j][i];
       accscalar_t v = accscalar_t(1.0) / (vec_invstd[j][i]);
       v = (v * v - epsilon) * count;
