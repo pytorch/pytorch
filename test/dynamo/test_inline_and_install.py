@@ -10,6 +10,7 @@ try:
         test_export_assume_constant,
         test_export_cond,
         test_export_constraints,
+        test_export_inputs_outputs,
         test_export_metadata,
     )
 except ImportError:
@@ -17,6 +18,7 @@ except ImportError:
     import test_export_assume_constant
     import test_export_cond
     import test_export_constraints
+    import test_export_inputs_outputs
     import test_export_metadata
 
 
@@ -49,6 +51,7 @@ tests = [
     test_export_constraints.ExportConstraintTests,
     test_export_metadata.ExportMetadataTests,
     test_export_cond.ExportCondTests,
+    test_export_inputs_outputs.ExportInputOutputTests,
 ]
 for test in tests:
     make_dynamic_cls(test)

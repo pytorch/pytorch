@@ -23,6 +23,7 @@ try:
         test_export_assume_constant,
         test_export_cond,
         test_export_constraints,
+        test_export_inputs_outputs,
         test_export_metadata,
         test_functions,
         test_functions_descriptors,
@@ -92,6 +93,7 @@ except ImportError:
     import test_export_assume_constant
     import test_export_cond
     import test_export_constraints
+    import test_export_inputs_outputs
     import test_export_metadata
     import test_functions
     import test_functions_descriptors
@@ -241,6 +243,7 @@ tests = [
     test_export_constraints.ExportConstraintTests,
     test_export_metadata.ExportMetadataTests,
     test_export_cond.ExportCondTests,
+    test_export_inputs_outputs.ExportInputOutputTests,
     test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
     test_higher_order_ops.HigherOrderOpTests,
