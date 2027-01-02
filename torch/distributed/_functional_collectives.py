@@ -2194,6 +2194,10 @@ def all_reduce_inplace(
     if async_op:
         _raise_async_op_remap_error()
 
+    if c10d._rank_not_in_group(group):
+        c10d._warn_not_in_group("all_reduce")
+        return None
+
     group = group or dist.group.WORLD
     if group is None:
         raise AssertionError("group cannot be None")
@@ -2237,6 +2241,11 @@ def all_gather_inplace(
 ):
     if async_op:
         _raise_async_op_remap_error()
+    c10d._ensure_all_tensors_same_dtype(tensor_list, tensor)
+    if c10d._rank_not_in_group(group):
+        c10d._warn_not_in_group("all_gather")
+        return None
+
     if tensor.dim() != 0 and not all(t.size(0) == tensor.size(0) for t in tensor_list):
         raise AssertionError("Remapping variable size all_gather is not yet supported")
 
@@ -2275,23 +2284,31 @@ def reduce_scatter_inplace(
 ):
     if async_op:
         _raise_async_op_remap_error()
+    if c10d._rank_not_in_group(group):
+        c10d._warn_not_in_group("reduce_scatter")
+        return None
+
+    group = group or dist.group.WORLD
+    if group is None:
+        raise AssertionError("group cannot be None")
+    resolved_group = _resolve_group(group, tag)
+    if len(input_list) != c10d._get_group_size_by_name(resolved_group):
+        raise RuntimeError("invalid input tensor list size, must be world size")
     if not all(t.size() == output.size() for t in input_list):
         raise AssertionError(
             "reduce_scatter requires every input_list element to have the same size as output"
         )
 
-    group = group or dist.group.WORLD
-    if group is None:
-        raise AssertionError("group cannot be None")
-
     if output.dim() == 0:
         # scalars have no dim to scatter along; stack into 1-D then reshape back
         result = reduce_scatter_single(
-            torch.stack(input_list), op, 0, group, tag, config=config
+            torch.stack(input_list), op, 0, resolved_group, tag, config=config
         )
         return output.copy_(result.reshape(output.shape))
     return output.copy_(
-        reduce_scatter_single(torch.cat(input_list), op, 0, group, tag, config=config)
+        reduce_scatter_single(
+            torch.cat(input_list), op, 0, resolved_group, tag, config=config
+        )
     )
 
 
