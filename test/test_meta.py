@@ -1786,6 +1786,14 @@ class TestMetaCore(TestCase):
                             torch.ones(n, dtype=torch.double, device=device),
                         )
 
+    def test_sort_complex_error(self):
+        x = torch.empty(2, 3, dtype=torch.complex64, device="meta")
+        out = (torch.empty_like(x), torch.empty_like(x, dtype=torch.int64))
+        for kwargs in ({}, {"stable": True}, {"out": out}, {"stable": True, "out": out}):
+            with self.subTest(kwargs=kwargs.keys()):
+                with self.assertRaisesRegex(TypeError, "Sort does not support complex dtypes"):
+                    torch.sort(x, **kwargs)
+
     def test_inplace_bin_ops_error(self):
         t = torch.randn(3, 3, device='meta')
         for op in (torch.Tensor.add_, torch.Tensor.sub_, torch.Tensor.mul_, torch.Tensor.div_,
