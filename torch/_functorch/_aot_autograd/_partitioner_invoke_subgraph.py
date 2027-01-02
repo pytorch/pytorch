@@ -404,11 +404,27 @@ class _HopStitcher:
     """
 
     def __init__(self, joint_gm: torch.fx.GraphModule) -> None:
+        from torch._higher_order_ops.invoke_subgraph import get_invoke_subgraph_cache
+
         self.joint_gm = joint_gm
         self.already_added_new_hop_mods: OrderedSet[str] = OrderedSet()
+        self.invoke_subgraph_cache = get_invoke_subgraph_cache()
 
-    def add_new_hop_gm(self, new_subgraph_mod: torch.fx.GraphModule, name: str) -> str:
+    def add_new_hop_gm(
+        self,
+        new_subgraph_mod: torch.fx.GraphModule,
+        name: str,
+        orig_identifier: str | None = None,
+    ) -> str:
         new_subgraph_attr_name = f"partitioned_{name}"
+        if (
+            self.invoke_subgraph_cache is not None
+            and orig_identifier is not None
+            and (
+                orig_effects := self.invoke_subgraph_cache.get_effects(orig_identifier)
+            )
+        ):
+            self.invoke_subgraph_cache.add_effects(new_subgraph_attr_name, orig_effects)
         if new_subgraph_attr_name in self.already_added_new_hop_mods:
             return new_subgraph_attr_name
 
@@ -437,8 +453,11 @@ class _HopStitcher:
                 f"expected fw invoke_subgraph HOP args[0] to be torch.fx.Node, "
                 f"got {type(fw_subgraph_attr)}"
             )
+        orig_identifier = fw_node.args[1] if isinstance(fw_node.args[1], str) else None
         with graph.inserting_after(fw_node):
-            new_fw_mod_attr_name = self.add_new_hop_gm(new_fw_hop_gm, f"fw{identifier}")
+            new_fw_mod_attr_name = self.add_new_hop_gm(
+                new_fw_hop_gm, f"fw{identifier}", orig_identifier
+            )
             new_fw_mod_attr = graph.get_attr(new_fw_mod_attr_name)
             new_fw_mod_attr.meta = copy.copy(fw_subgraph_attr.meta)
 
