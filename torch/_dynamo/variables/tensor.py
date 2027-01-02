@@ -2444,10 +2444,29 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        # Reaches here only via direct ``tensor.__mul__(x)`` calls — the
-        # ``operator.mul`` path goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``.  Build the same FX proxy.
+        # ``operator.mul`` on tensors goes through ``_handle_insert_op_in_graph``
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
+        # int/float subclasses are UserDefinedConstantVariables, and Tensor
+        # operators accept them as numbers.
+        if isinstance(other, variables.UserDefinedObjectVariable) and not isinstance(
+            other, ConstantVariable
+        ):
+            return VariableTracker.build(tx, NotImplemented)
         return self._binary_op(tx, operator.mul, other, reverse)
+
+    def nb_inplace_multiply_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+    ) -> VariableTracker:
+        # ``tensor *= box`` falls back to ``box.__rmul__``, like the in-place
+        # slots whose base default already returns NotImplemented.
+        if isinstance(other, variables.UserDefinedObjectVariable) and not isinstance(
+            other, ConstantVariable
+        ):
+            return VariableTracker.build(tx, NotImplemented)
+        return super().nb_inplace_multiply_impl(tx, other)
 
     def nb_matrix_multiply_impl(
         self,
@@ -2455,7 +2474,13 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        # Reaches here only via direct ``tensor.__matmul__(x)`` calls.
+        # ``operator.matmul`` on tensors goes through ``_handle_insert_op_in_graph``
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
+        if isinstance(other, variables.UserDefinedObjectVariable) and not isinstance(
+            other, ConstantVariable
+        ):
+            return VariableTracker.build(tx, NotImplemented)
         return self._binary_op(tx, operator.matmul, other, reverse)
 
     def nb_floor_divide_impl(
@@ -2464,9 +2489,9 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        # Reaches here only via direct ``tensor.__floordiv__(x)`` calls — the
-        # ``operator.floordiv`` path goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``.  Build the same FX proxy.
+        # ``operator.floordiv`` on tensors goes through ``_handle_insert_op_in_graph``
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
         return self._binary_op(tx, operator.floordiv, other, reverse)
@@ -2477,9 +2502,20 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        # Reaches here only via direct ``tensor.__truediv__(x)`` calls — the
-        # ``operator.truediv`` path goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``.  Build the same FX proxy.
+        # ``operator.truediv`` on tensors goes through ``_handle_insert_op_in_graph``
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
+        from .builder import SourcelessBuilder
+
+        if (
+            reverse
+            and isinstance(other, variables.UserDefinedObjectVariable)
+            and not isinstance(other, ConstantVariable)
+        ):
+            # Tensor.__rtruediv__ is ``self.reciprocal() * other``, which can call
+            # other.__rmul__, so trace its Python implementation.
+            rtruediv = SourcelessBuilder.create(tx, torch.Tensor.__rtruediv__)
+            return rtruediv.call_function(tx, [self, other], {})
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
         return self._binary_op(tx, operator.truediv, other, reverse)
@@ -2490,9 +2526,9 @@ class TensorVariable(VariableTracker):
         other: VariableTracker,
         reverse: bool = False,
     ) -> VariableTracker:
-        # Reaches here only via direct ``tensor.__mod__(x)`` calls — the
-        # ``operator.mod`` path goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``.  Build the same FX proxy.
+        # ``operator.mod`` on tensors goes through ``_handle_insert_op_in_graph``
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
         return self._binary_op(tx, operator.mod, other, reverse)
@@ -2529,9 +2565,9 @@ class TensorVariable(VariableTracker):
         z: VariableTracker | None,
         reverse: bool = False,
     ) -> VariableTracker:
-        # Reaches here only via direct ``tensor.__pow__(x)`` calls — the
-        # ``operator.pow`` path goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``.  Build the same FX proxy.
+        # ``operator.pow`` on tensors goes through ``_handle_insert_op_in_graph``
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)) or z:
             return VariableTracker.build(tx, NotImplemented)
         return self._binary_op(tx, operator.pow, other, reverse)
