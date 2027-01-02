@@ -152,6 +152,9 @@ __all__ = [
 _score_mod_signature = Callable[[Tensor, Tensor, Tensor, Tensor, Tensor], Tensor]
 _mask_mod_signature = Callable[[Tensor, Tensor, Tensor, Tensor], Tensor]
 _Backend: TypeAlias = Literal["AUTO", "TRITON", "FLASH", "FLYDSL", "TRITON_DECODE"]
+_BUILTIN_BACKENDS = typing.get_args(_Backend)
+# Inductor replaces this tuple when the forward provider list changes.
+_VALID_BACKENDS: tuple[str, ...] = _BUILTIN_BACKENDS
 _R = TypeVar("_R")
 
 
@@ -2193,13 +2196,11 @@ def _apply_kernel_options(
             "and only specify the desired BACKEND."
         )
 
-    if "BACKEND" in kernel_options:
-        valid_backends = typing.get_args(_Backend)
-        if kernel_options["BACKEND"] not in valid_backends:
-            raise ValueError(
-                f"Invalid BACKEND value '{kernel_options['BACKEND']}'. "
-                f"Must be one of {valid_backends}"
-            )
+    if "BACKEND" in kernel_options and kernel_options["BACKEND"] not in _VALID_BACKENDS:
+        raise ValueError(
+            f"Invalid BACKEND value '{kernel_options['BACKEND']}'. "
+            f"Must be one of {_VALID_BACKENDS}"
+        )
 
     for name, num_xccs in kernel_options.items():
         if name in ("NUM_XCCS", "fwd_NUM_XCCS", "bwd_NUM_XCCS") and (

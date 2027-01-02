@@ -70,6 +70,120 @@ def _has_aten_fallback_call(code: list[str], op_name: str) -> bool:
 class TestCustomLowering(InductorTestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_lowering_cache_key(self):
+        from torch._inductor.codecache import BypassFxGraphCache, compiled_fx_graph_hash
+
+        op = torch.ops.aten.sin.default
+        gm = torch.fx.symbolic_trace(lambda x: op(x))
+
+        def key():
+            return compiled_fx_graph_hash(gm, [], {}, [])[0]
+
+        register = partial(register_lowering, op, lowering_dict=user_lowerings)
+        with mock.patch.dict(user_lowerings, clear=True):
+            native = key()
+            register(cache_key="v1")(lowerings[op])
+            first = key()
+            self.assertNotEqual(native, first)
+            version = "v1"
+            register(cache_key=lambda: version)(lowerings[op])
+            self.assertEqual(key(), first)
+            version = "v2"
+            self.assertNotEqual(key(), first)
+            version = None
+            with self.assertRaisesRegex(BypassFxGraphCache, "No stable cache key"):
+                key()
+            del user_lowerings[op]
+            self.assertEqual(key(), native)
+            with self.assertRaisesRegex(ValueError, "nonempty"):
+                register(cache_key="")(lowerings[op])
+            with self.assertRaisesRegex(ValueError, "user_lowerings"):
+                register_lowering(op, lowering_dict={}, cache_key="v1")(lowerings[op])
+
+    @config.patch(fx_graph_cache=True, force_disable_caches=False)
+    def test_lowering_cache_reuse(self):
+        op = torch.ops.aten.sin.default
+        calls = []
+
+        def fn(x):
+            return x.sin()
+
+        def run():
+            torch._dynamo.reset()
+            torch.compile(fn, fullgraph=True)(torch.randn(4))
+
+        with mock.patch.dict(user_lowerings, clear=True):
+            run()  # Warm the native cache before installing the override.
+            version = "v1"
+
+            @register_lowering(
+                op, lowering_dict=user_lowerings, cache_key=lambda: version
+            )
+            def lower(x):
+                calls.append(version)
+                return lowerings[op](x)
+
+            run()
+            self.assertEqual(calls, ["v1"])
+            run()
+            self.assertEqual(calls, ["v1"])
+            version = "v2"
+            run()
+            self.assertEqual(calls, ["v1", "v2"])
+            del user_lowerings[op]
+            run()
+            self.assertEqual(calls, ["v1", "v2"])
+
+    def test_flex_lowering_cache_key(self):
+        from torch._inductor.codecache import BypassFxGraphCache, compiled_fx_graph_hash
+        from torch.nn.attention import flex_attention as flex
+
+        fwd = torch.ops.higher_order.flex_attention
+        bwd = torch.ops.higher_order.flex_attention_backward
+        graph = torch.fx.Graph()
+        graph.output(graph.call_function(fwd, (graph.placeholder("q"),)))
+        inner = torch.fx.GraphModule({}, graph)
+        graph = torch.fx.Graph()
+        graph.output(graph.call_module("body", (graph.placeholder("q"),)))
+        outer = torch.fx.GraphModule({"body": inner}, graph)
+        unrelated = torch.fx.symbolic_trace(lambda x: x.sin())
+
+        def key(gm=outer):
+            return compiled_fx_graph_hash(gm, [], {}, [])[0]
+
+        def install(op, name, version):
+            register_lowering(
+                op, lowering_dict=user_lowerings, name=name, cache_key=version
+            )(lambda *args: NotImplemented)
+
+        with (
+            mock.patch.dict(user_lowerings, clear=True),
+            mock.patch.object(flex, "_VALID_BACKENDS", flex._BUILTIN_BACKENDS),
+        ):
+            native = key()
+            other = key(unrelated)
+            install(fwd, "FIRST", "1")
+            first = key()
+            self.assertNotEqual(first, native)
+            install(bwd, "FIRST", "1")
+            both = key()
+            self.assertNotEqual(both, first)
+            install(fwd, "SECOND", "1")
+            ordered = key()
+            del user_lowerings[fwd]
+            install(fwd, "SECOND", "1")
+            self.assertNotEqual(key(), both)
+            install(fwd, "FIRST", "1")
+            self.assertNotEqual(key(), ordered)
+            install(fwd, "UNVERSIONED", None)
+            with self.assertRaisesRegex(BypassFxGraphCache, "UNVERSIONED"):
+                key()
+            self.assertEqual(key(unrelated), other)
+            user_lowerings[fwd] = lambda *args: None
+            install(fwd, "FIRST", "1")
+            with self.assertRaisesRegex(BypassFxGraphCache, "No stable cache key"):
+                key()
+
     def test_register_lowering_custom_dict(self):
         custom_lowering_dict = {}
 
