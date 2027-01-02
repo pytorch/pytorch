@@ -12313,15 +12313,21 @@ class TestFlexGemmExplicitConfigDevice(FlexGemmTestCase):
         import torch._vendor.quack.gemm_runtime.autotune as epi_autotune
 
         m = n = 256
+        configs = self.quackGemmConfigs(device)
         swap_config = next(
-            config
-            for config in self.quackGemmConfigs(device)
-            if config.swap_ab
-            and config.tile_m == 256
-            and config.tile_n == 256
-            and config.cluster_m == 2
-            and config.cluster_n == 1
+            (
+                config
+                for config in configs
+                if config.swap_ab
+                and config.tile_m == 256
+                and config.tile_n == 256
+                and config.cluster_m == 2
+                and config.cluster_n == 1
+            ),
+            None,
         )
+        if swap_config is None:
+            swap_config = next(config for config in configs if config.swap_ab)
 
         def epilogue_fn(acc, row, col):
             return (acc.float() + row) * col
