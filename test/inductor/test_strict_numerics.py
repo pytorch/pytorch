@@ -2378,11 +2378,15 @@ class PointwiseStrictNumericsTest(TestCase):
         if (*key, what) in ENV_DEPENDENT_XFAIL:
             self.skipTest("differs from eager only with some CUDA and Triton builds")
         if key in xfail:
-            self.assertTrue(
-                mismatches,
-                f"{key} {what} now matches eager under strict numerics; "
-                f"remove it from {xfail_name}.",
-            )
+            # CUDA-specific expected-fail ledger: on non-CUDA backends (e.g. NPU)
+            # the strict numerics reference is the device's own eager, which may
+            # legitimately match compiled output where CUDA's would differ.
+            if getattr(self, "device_type", "cuda") == "cuda":
+                self.assertTrue(
+                    mismatches,
+                    f"{key} {what} now matches eager under strict numerics; "
+                    f"remove it from {xfail_name}.",
+                )
         else:
             self.assertFalse(
                 mismatches,
