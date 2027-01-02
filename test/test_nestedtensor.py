@@ -1484,6 +1484,20 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
         self.assertTrue(nt.is_shared())
 
     @dtypes(torch.float, torch.float16, torch.double)
+    def test_select_negative_dim(self, device, dtype):
+        nt = torch.nested.nested_tensor(
+            [
+                torch.arange(24, device=device, dtype=dtype).reshape(2, 3, 4),
+                torch.arange(60, device=device, dtype=dtype).reshape(2, 5, 6),
+            ]
+        )
+        for dim in range(nt.dim()):
+            for index in range(2):
+                self.assertEqual(
+                    nt.select(dim - nt.dim(), index), nt.select(dim, index)
+                )
+
+    @dtypes(torch.float, torch.float16, torch.double)
     def test_nested_tensor_indexing(self, device, dtype):
         # edge case: empty nested tensor
         nt0 = torch.nested.nested_tensor([])
