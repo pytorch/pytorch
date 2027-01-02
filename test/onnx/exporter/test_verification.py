@@ -52,6 +52,48 @@ class VerificationInfoTest(common_utils.TestCase):
         self.assertEqual(verification_info.expected_dtype, torch.int64)
         self.assertEqual(verification_info.actual_dtype, torch.int64)
 
+    def test_from_tensors_complex(self):
+        expected = torch.tensor([1 + 2j, 3 + 4j, 5 + 6j])
+        identical = _verification.VerificationInfo.from_tensors(
+            "complex_identical", expected, expected.clone()
+        )
+        self.assertEqual(identical.max_abs_diff, 0)
+        self.assertEqual(identical.max_rel_diff, 0)
+
+        actual = torch.tensor([1 + 2j, 3 + 5j, 5 + 6j])
+        different = _verification.VerificationInfo.from_tensors(
+            "complex_different", expected, actual
+        )
+        self.assertEqual(different.max_abs_diff, 1.0)
+        self.assertEqual(different.expected_dtype, torch.complex64)
+        self.assertEqual(different.actual_dtype, torch.complex64)
+
+    def test_from_tensors_real_complex_dtype_combinations(self):
+        real = torch.tensor([1.0, 3.0, 5.0])
+        complex_value = torch.tensor([1 + 2j, 3 + 4j, 5 + 6j])
+        for expected, actual in (
+            (complex_value, real),
+            (real, complex_value),
+        ):
+            info = _verification.VerificationInfo.from_tensors(
+                "mixed_real_complex", expected, actual
+            )
+            self.assertEqual(info.max_abs_diff, 6.0)
+
+    def test_from_tensors_bool_complex_dtype_combinations(self):
+        bool_value = torch.tensor([True, False])
+        complex_value = torch.tensor([1 + 2j, 0 + 3j])
+        for expected, actual in (
+            (bool_value, complex_value),
+            (complex_value, bool_value),
+        ):
+            info = _verification.VerificationInfo.from_tensors(
+                "mixed_bool_complex", expected, actual
+            )
+            self.assertEqual(info.max_abs_diff, 3.0)
+            self.assertEqual(info.expected_dtype, expected.dtype)
+            self.assertEqual(info.actual_dtype, actual.dtype)
+
     def test_asdict(self):
         # Test the asdict method
         expected = torch.tensor([1.0, 2.0, 3.0])
