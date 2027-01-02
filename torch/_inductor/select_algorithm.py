@@ -1106,9 +1106,13 @@ class TritonTemplateKernel(TritonKernel):
         template_args = f"""
             num_stages={self.num_stages},
             num_warps={self.num_warps},
-            num_ctas={self.num_ctas},
             triton_meta={self.triton_meta!r},
             inductor_meta={inductor_meta!r},
+        """
+
+        if self.num_ctas != 1:
+            template_args += f"""
+            num_ctas={self.num_ctas},
         """
 
         if HAS_WARP_SPEC:
@@ -1164,15 +1168,9 @@ class TritonTemplateKernel(TritonKernel):
             raise ValueError("No output node available")
         return self.args.output(self.output_node.get_name())
 
-    def _output_stride_expr(self, index):
-        if self.output_node is None:
-            raise ValueError("No output node available")
-        val = self.output_node.get_stride()
-        return texpr(self.rename_indexing(val[index]))
-
     def output_stride(self, index):
         """Get the stride of the output buffer at the given index."""
-        return self._output_stride_expr(index)
+        return self.stride(None, index)
 
     def def_kernel(self, *argnames):
         """
@@ -1271,11 +1269,6 @@ class TritonTemplateKernel(TritonKernel):
             val = self.named_input_nodes[name].get_size()[index]
         return texpr(self.rename_indexing(val))
 
-    def _index_expr(self, expr: str):
-        if self.index_dtype == "tl.int64":
-            return f"tl.full([], {expr}, dtype=INDEX_DTYPE)"
-        return expr
-
     def size(self, name: str | None, index: int):
         """
         Hook called from template code to get the size of an arg.
@@ -1283,9 +1276,16 @@ class TritonTemplateKernel(TritonKernel):
         Automatically wraps with tl.full([], ..., dtype=INDEX_DTYPE) when
         int64 indexing is needed to prevent overflow in size arithmetic.
         """
-        return self._index_expr(self._size_expr(name, index))
+        expr = self._size_expr(name, index)
+        if self.index_dtype == "tl.int64":
+            return f"tl.full([], {expr}, dtype=INDEX_DTYPE)"
+        return expr
 
-    def _stride_expr(self, name, index=None):
+    def stride(self, name, index=None):
+        """
+        Hook called from template code to get the stride of an arg.
+        Will add needed args to pass it in if it is dynamic.
+        """
         if name is None:
             val = self.output_node.get_stride()
         else:
@@ -1296,13 +1296,6 @@ class TritonTemplateKernel(TritonKernel):
         if isinstance(index, int):
             return texpr(self.rename_indexing(val[index]))
         return ", ".join([texpr(self.rename_indexing(i)) for i in val])
-
-    def stride(self, name, index=None):
-        """
-        Hook called from template code to get the stride of an arg.
-        Will add needed args to pass it in if it is dynamic.
-        """
-        return self._stride_expr(name, index)
 
     def tma_descriptor(
         self,

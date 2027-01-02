@@ -2720,6 +2720,25 @@ class TestSchedulePlan(TestCase):
                     schedule.pipeline_order, group_size, num_stages, num_microbatches
                 )
 
+    @parametrize("ScheduleClass", [Schedule1F1B, ScheduleGPipe])
+    def test_pipeline_order_for_single_stage_schedules(self, ScheduleClass):
+        for group_size, num_microbatches in [(2, 4), (3, 3), (4, 8), (4, 9)]:
+            with self.subTest(group_size=group_size, num_microbatches=num_microbatches):
+                stage = MockPipelineStage(group_size=group_size, num_stages=group_size)
+                schedule = ScheduleClass(stage, num_microbatches)
+                for rank, actions in schedule.pipeline_order.items():
+                    forwards = [
+                        a.microbatch_index
+                        for a in actions
+                        if a is not None and a.computation_type == F
+                    ]
+                    self.assertEqual(
+                        forwards, list(range(num_microbatches)), f"rank {rank}"
+                    )
+                _validate_schedule(
+                    schedule.pipeline_order, group_size, group_size, num_microbatches
+                )
+
 
 instantiate_parametrized_tests(TestSchedulePlan)
 

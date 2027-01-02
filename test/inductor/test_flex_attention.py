@@ -5027,6 +5027,17 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.run_test(_identity, torch.bfloat16, device, B, H, S, qk_head_dim, V_D=512)
 
     @supported_platform
+    def test_causal_attention_transposed_producers(self, device):
+        mask = create_block_mask(_causal_mask, 1, 1, S, S, device=device)
+
+        def fn(q, k, v):
+            q, k, v = (x.transpose(1, 2) * 0.5 for x in (q, k, v))
+            out = flex_attention(q, k, v, block_mask=mask, enable_gqa=True)
+            return out.transpose(1, 2)
+
+        self.run_test_with_call(fn, torch.float16, device, B, S, H, D, B, S, H // 2, D)
+
+    @supported_platform
     def test_GQA_causal_mask(self, device):
         def mask_mod(b, h, q, kv):
             return q >= kv
