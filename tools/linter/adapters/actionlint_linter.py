@@ -131,6 +131,9 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
+    if os.name == "nt" and not args.binary.lower().endswith(".exe"):
+        args.binary += ".exe"
+
     if not os.path.exists(args.binary):
         err_msg = LintMessage(
             path="<none>",

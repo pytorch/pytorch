@@ -7,8 +7,10 @@ import platform
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 
@@ -108,6 +110,7 @@ def download(
     output_dir: str,
     url: str,
     reference_bin_hash: str,
+    archive_hash: str | None = None,
 ) -> bool:
     """
     Download a platform-appropriate binary if one doesn't already exist at the expected location and verifies
@@ -129,18 +132,27 @@ def download(
         logging.info("Exiting as there is nothing left to do in dry run mode")
         return True
 
-    urllib.request.urlretrieve(
-        url,
-        binary_path,
-        reporthook=report_download_progress if sys.stdout.isatty() else None,
-    )
+    reporthook = report_download_progress if sys.stdout.isatty() else None
+    if archive_hash:
+        with tempfile.TemporaryDirectory(dir=binary_path.parent) as tmp:
+            archive = Path(tmp, "download.zip")
+            urllib.request.urlretrieve(url, archive, reporthook=reporthook)
+            if not check(archive, archive_hash):
+                logging.critical("Archive for %s failed its hash check", name)
+                return False
+            with zipfile.ZipFile(archive) as zf:
+                extracted = Path(zf.extract(name, tmp))
+            if not check(extracted, reference_bin_hash):
+                logging.critical("Extracted binary %s failed its hash check", name)
+                return False
+            extracted.replace(binary_path)
+    else:
+        urllib.request.urlretrieve(url, binary_path, reporthook=reporthook)
+        if not check(binary_path, reference_bin_hash):
+            logging.critical("Downloaded binary %s failed its hash check", name)
+            return False
 
     logging.info("Downloaded %s successfully.", name)
-
-    # Check the downloaded binary
-    if not check(binary_path, reference_bin_hash):
-        logging.critical("Downloaded binary %s failed its hash check", name)
-        return False
 
     # Ensure that executable bits are set
     mode = os.stat(binary_path).st_mode
@@ -153,7 +165,7 @@ def download(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="downloads and checks binaries from s3",
+        description="downloads and checks linter binaries",
     )
     parser.add_argument(
         "--config-json",
@@ -208,10 +220,15 @@ if __name__ == "__main__":
         logging.error("Unsupported platform: %s/%s", HOST_PLATFORM, HOST_PLATFORM_ARCH)
         sys.exit(1)
 
-    url = config[host_platform]["download_url"]
-    hash = config[host_platform]["hash"]
-
-    ok = download(args.output_name, args.output_dir, url, hash)
+    entry = config[host_platform]
+    name = args.output_name + ".exe" if HOST_PLATFORM == "Windows" else args.output_name
+    ok = download(
+        name,
+        args.output_dir,
+        entry["download_url"],
+        entry["hash"],
+        entry.get("archive_hash"),
+    )
     if not ok:
         logging.critical("Unable to initialize %s", args.linter)
         sys.exit(1)

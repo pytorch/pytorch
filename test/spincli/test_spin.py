@@ -97,6 +97,34 @@ class TestSpin(TestCase):
 
 @instantiate_parametrized_tests
 class TestSpinLintCommand(TestCase):
+    def test_actionlint_initializes_only_selected_tools(self):
+        with (
+            chdir(PYTORCH_ROOT),
+            mock.patch.object(cmds, "TYPE_STUBS", []),
+            mock.patch.object(cmds, "_check_linters"),
+            mock.patch.object(cmds.spin.util, "run"),
+            mock.patch.object(cmds.subprocess, "run") as init,
+        ):
+            args = ["--", "--take", "CLANGFORMAT,ACTIONLINT"]
+            result = CliRunner().invoke(cmds.quicklint, args)
+            self.assertEqual(result.exit_code, 0, result.output)
+            init.assert_called_once()
+            expected = ["init", "--take", "ACTIONLINT"]
+            self.assertEqual(init.call_args.args[0][-3:], expected)
+
+    def test_clangformat_skips_native_setup(self):
+        with (
+            chdir(PYTORCH_ROOT),
+            mock.patch.object(cmds, "TYPE_STUBS", []),
+            mock.patch.object(cmds, "_check_linters"),
+            mock.patch.object(cmds.spin.util, "run"),
+            mock.patch.object(cmds.subprocess, "run") as init,
+        ):
+            result = CliRunner().invoke(cmds.quicklint, ["--", "--take", "CLANGFORMAT"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("do not require initialization", result.output)
+            init.assert_not_called()
+
     @parametrize("name", ["lint", "quicklint", "fixlint", "quickfix"])
     def test_python_only_lint_skips_native_setup(self, name):
         runner = CliRunner()
@@ -115,7 +143,7 @@ class TestSpinLintCommand(TestCase):
         ):
             Path(".lintrunner.toml").write_text(
                 '[[linter]]\ncode = "RUFF"\n'
-                '[[linter]]\ncode = "CLANGFORMAT"\ninit_command = ["setup"]\n',
+                '[[linter]]\ncode = "CLANGTIDY"\ninit_command = ["setup"]\n',
                 encoding="utf-8",
             )
             run.return_value.returncode = 0
@@ -127,7 +155,7 @@ class TestSpinLintCommand(TestCase):
             self.assertEqual("--apply-patches" in args, "fix" in name)
 
             # A filtered run must not mark native tools as initialized.
-            result = runner.invoke(cmds.quicklint, ["--", "--take=RUFF,CLANGFORMAT"])
+            result = runner.invoke(cmds.quicklint, ["--", "--take=RUFF,CLANGTIDY"])
             self.assertEqual(result.exit_code, 0, result.output)
             init.assert_called_once()
 

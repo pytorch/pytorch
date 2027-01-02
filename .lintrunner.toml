@@ -98,19 +98,13 @@ exclude_patterns = [
     'torch/csrc/utils/pythoncapi_compat.h',
     'aten/src/ATen/dlpack.h',
 ]
-init_command = [
-    'python3',
-    'tools/linter/adapters/s3_init.py',
-    '--config-json=tools/linter/adapters/s3_init_config.json',
-    '--linter=clang-format',
-    '--dry-run={{DRYRUN}}',
-    '--output-dir=.lintbin',
-    '--output-name=clang-format',
-]
 command = [
-    'python3',
+    'uv',
+    'run',
+    '--python',
+    '3.11',
+    '--script',
     'tools/linter/adapters/clangformat_linter.py',
-    '--binary=.lintbin/clang-format',
     '--',
     '@{{PATHSFILE}}'
 ]
@@ -1122,14 +1116,22 @@ exclude_patterns = [
     '**/fb/**',
 ]
 command = [
-    'python3',
+    'uv',
+    'run',
+    '--no-project',
+    '--python',
+    '3.11',
     'tools/linter/adapters/actionlint_linter.py',
     '--binary=.lintbin/actionlint',
     '--',
     '@{{PATHSFILE}}',
 ]
 init_command = [
-    'python3',
+    'uv',
+    'run',
+    '--no-project',
+    '--python',
+    '3.11',
     'tools/linter/adapters/s3_init.py',
     '--config-json=tools/linter/adapters/s3_init_config.json',
     '--linter=actionlint',

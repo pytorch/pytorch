@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import platform
 import re
 import shutil
 import subprocess
@@ -244,7 +245,10 @@ LINTRUNNER_CACHE_INFO = (
 LINTRUNNER_BASE_CMD = [
     "uvx",
     "--python",
-    "3.11",
+    # Lintrunner 0.12.7 has no native Windows ARM64 wheel.
+    "3.11-windows-x86_64"
+    if sys.platform == "win32" and platform.machine().lower() == "arm64"
+    else "3.11",
     "lintrunner@0.12.7",
 ]
 
@@ -273,9 +277,11 @@ def _check_linter_python_versions(linters):
 
 
 @click.command()
-def setup_lint():
+def setup_lint(*, take=None):
     """Set up lintrunner with current CI version."""
     cmd = LINTRUNNER_BASE_CMD + ["init"]
+    if take:
+        cmd.extend(["--take", ",".join(sorted(take))])
     subprocess.run(cmd, check=True, capture_output=True, text=True)
 
 
@@ -314,14 +320,14 @@ def lazy_setup_lint(ctx, parent_callback, take=None, skip=None, **kwargs):
     with Path(".lintrunner.toml").open("rb") as config_file:
         linters = tomllib.load(config_file)["linter"]
     _check_linter_python_versions(linters)
-    needs_init = any(
-        "init_command" in linter
-        and (take is None or linter["code"] in take)
-        and (not skip or linter["code"] not in skip)
-        for linter in linters
-    )
-    if not needs_init:
+    native = {linter["code"] for linter in linters if "init_command" in linter}
+    selected = native if take is None else native & take
+    selected = selected - (skip or set())
+    if not selected:
         click.echo("Selected linters do not require initialization.")
+    elif selected != native:
+        # A partial init must not populate the cache for a full setup.
+        parent_callback(take=selected, **kwargs)
     elif hashes := _updated_hashes(*LINTRUNNER_CACHE_INFO):
         click.echo(
             "Changes detected in lint configuration files. Setting up linting tools..."

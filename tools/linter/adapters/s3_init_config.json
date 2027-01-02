@@ -43,6 +43,16 @@
         }
     },
     "actionlint": {
+        "Windows-ARM64": {
+            "download_url": "https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_windows_arm64.zip",
+            "archive_hash": "76e9514cfac18e5677aa04f3a89873c981f16a2f2353bb97372a86cd09b1f5a8",
+            "hash": "5efa0d2c4eb2c0ab442004ca3bd44d8459bcc88778e6ec3660088a09cc802f94"
+        },
+        "Windows-AMD64": {
+            "download_url": "https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_windows_amd64.zip",
+            "archive_hash": "7f12f1801bca3d480d67aaf7774f4c2a6359a3ca8eebe382c95c10c9704aa731",
+            "hash": "6d470a52039a433bccdf57bd65170885a5b23e511155d0de587c2c3ce0eb1c24"
+        },
         "Darwin-x86_64": {
             "download_url": "https://oss-clang-format.s3.us-east-2.amazonaws.com/actionlint/1.7.7/Darwin_amd64/actionlint",
             "hash": "996affd492c57441c5ecfe00dedaef1fde056872d242c0cf7cc15de058d59d03"
