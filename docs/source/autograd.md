@@ -406,6 +406,37 @@ True
 True
 ```
 
+To find out how much memory a whole graph keeps for the backward pass, list its saved
+tensors with {func}`torch.autograd.graph.get_saved_tensors`. The same storage can be
+saved more than once, and parameters are in memory anyway, so the example below counts
+each storage once and excludes the parameters:
+
+```
+>>> from torch.utils.checkpoint import checkpoint
+>>> def saved_bytes(loss, params):
+...     sizes = {}
+...     for saved in torch.autograd.graph.get_saved_tensors(loss):
+...         if isinstance(saved.data, torch.Tensor):
+...             storage = saved.data.untyped_storage()
+...             sizes[storage.data_ptr()] = storage.nbytes()
+...     for p in params:
+...         sizes.pop(p.untyped_storage().data_ptr(), None)
+...     return sum(sizes.values())
+>>> model = torch.nn.Sequential(
+...     torch.nn.Linear(64, 256), torch.nn.GELU(), torch.nn.Linear(256, 64)
+... )
+>>> x = torch.randn(32, 64)
+>>> saved_bytes(model(x).sum(), model.parameters())
+73728
+>>> saved_bytes(checkpoint(model, x, use_reentrant=False).sum(), model.parameters())
+0
+```
+
+With activation checkpointing, the graph no longer holds the 73728 bytes of `x` and of the
+two intermediary results. The checkpoint itself still keeps `x` (8192 bytes) alive to
+recompute them, and this is not part of the total. See
+{func}`torch.autograd.graph.get_saved_tensors` for what else is not listed.
+
 You can also define how these saved tensors should be packed / unpacked using hooks.
 A common application is to trade compute for memory by saving those intermediary results
 to disk or to CPU instead of leaving them on the GPU. This is especially useful if you
@@ -444,6 +475,14 @@ to avoid a reference cycle when the saved tensor is a graph output; see
 
 ```{eval-rst}
 .. autofunction:: torch.autograd.graph.get_gradient_edge
+```
+
+```{eval-rst}
+.. autoclass:: torch.autograd.graph.SavedTensorInfo
+```
+
+```{eval-rst}
+.. autofunction:: torch.autograd.graph.get_saved_tensors
 ```
 
 ```{eval-rst}
