@@ -1337,6 +1337,68 @@ class TestUnbackedSymints(InductorTestCase):
         with self.assertRaisesRegex(Unsupported, "must be on log_probs.device"):
             torch.compile(fn, fullgraph=True)(*args)
 
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    @inductor_config.patch(
+        {"max_complex_pointwise_cat_inputs": 1, "max_pointwise_cat_inputs": 1}
+    )
+    @parametrize("dynamic", [False, True, None])
+    @parametrize("max_autotune", [False, True])
+    def test_cat_extern_kernel_inputs_unbacked_size(
+        self, device, dynamic, max_autotune
+    ):
+        # https://github.com/pytorch/pytorch/issues/191445
+        # The mm outputs are written straight into the cat destination, whose
+        # size depends on every slice length, so all of them have to be in
+        # scope before the first mm allocates the destination. Lower both
+        # pointwise cat thresholds to force ConcatKernel path instead of
+        # pointwise_cat. max_autotune sends the mms through a template buffer
+        # instead of the extern kernel, which needs the same dependency.
+        if max_autotune and (device == "cpu" or not has_triton()):
+            raise unittest.SkipTest("needs a Triton gemm template")
+
+        def fn(x, ends, w):
+            outputs = []
+            start = 0
+            for i in range(4):
+                end = ends[i].item()
+                outputs.append(x[start:end] @ w)
+                start = end
+            return torch.cat(outputs, dim=0)
+
+        # requires_grad is load bearing: the inference graph happens to schedule
+        # every item() before the allocation anyway, so only the training
+        # forward exposes the missing dependency.
+        example_inputs = (
+            make_tensor(64, 32, dtype=torch.float32, device=device, requires_grad=True),
+            torch.tensor([16, 32, 48, 64], dtype=torch.int64, device=device),
+            make_tensor(32, 32, dtype=torch.float32, device=device, requires_grad=True),
+        )
+
+        with inductor_config.patch(
+            {"max_autotune": max_autotune, "max_autotune_gemm_backends": "TRITON"}
+        ):
+            actual = torch.compile(fn, fullgraph=True, dynamic=dynamic)(*example_inputs)
+        expected = fn(*example_inputs)
+        # A Triton gemm template accumulates in a different order than eager, so
+        # default float32 tolerances are too tight here.
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+
+    @dynamo_config.patch(
+        {"capture_dynamic_output_shape_ops": True, "capture_scalar_outputs": True}
+    )
+    def test_extern_kernel_into_cat_with_unbacked_offset(self, device):
+        # mm writes straight into the cat buffer, at an offset that uses the
+        # unbacked size of the other input: the definer of u0 must run first
+        def fn(x, w):
+            mm = x @ w
+            r = x[x.sum(1) > 0]
+            return torch.softmax(r, dim=1).sum(0), torch.cat([r, mm], dim=0)
+
+        torch.manual_seed(0)
+        x = torch.randint(-2, 3, (16, 8), device=device).float()
+        w = torch.randint(-1, 2, (8, 8), device=device).float()
+        self.assertEqual(torch.compile(fn)(x, w), fn(x, w))
+
 
 @instantiate_parametrized_tests
 class TestUnbackedSymintsGeneric(InductorTestCase):
