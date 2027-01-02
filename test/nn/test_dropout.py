@@ -71,6 +71,12 @@ class TestDropoutNN(NNTestCase):
         self.assertRaises(ValueError, lambda: nn.Dropout3d(1.1))
         self.assertRaises(ValueError, lambda: F.dropout(v, -0.1))
         self.assertRaises(ValueError, lambda: F.dropout(v, 1.1))
+        self.assertRaises(ValueError, lambda: nn.Dropout(float("nan")))
+        self.assertRaises(ValueError, lambda: nn.Dropout1d(float("nan")))
+        self.assertRaises(ValueError, lambda: nn.Dropout2d(float("nan")))
+        self.assertRaises(ValueError, lambda: nn.Dropout3d(float("nan")))
+        self.assertRaises(ValueError, lambda: nn.AlphaDropout(float("nan")))
+        self.assertRaises(ValueError, lambda: nn.FeatureAlphaDropout(float("nan")))
 
 
 class TestDropoutNNDeviceType(NNTestCase):
