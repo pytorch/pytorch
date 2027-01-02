@@ -33,6 +33,8 @@ class Graph(_acceleratorGraph):
             ``"relaxed"``: the current thread is allowed to make potentially unsafe API calls, except
             for calls that inherently conflict with stream capture.
             Default: ``"default"``.
+        num_rng_states (int, optional): Requested number of RNG states to
+            preallocate before capture. Currently ignored on XPU. Default: ``8``.
 
     Example::
 
@@ -55,8 +57,9 @@ class Graph(_acceleratorGraph):
         capture_error_mode: Literal[
             "default", "global", "thread_local", "relaxed"
         ] = "default",
+        num_rng_states: int = 8,
     ) -> Self:
-        return super().__new__(cls, keep_graph)
+        return super().__new__(cls, keep_graph, num_rng_states)
 
     def __init__(
         self,
@@ -66,8 +69,9 @@ class Graph(_acceleratorGraph):
         capture_error_mode: Literal[
             "default", "global", "thread_local", "relaxed"
         ] = "default",
+        num_rng_states: int = 8,
     ) -> None:
-        super().__init__(keep_graph)
+        super().__init__(keep_graph, num_rng_states)
         self.graph_pool = pool
         self.capture_error_mode = capture_error_mode
 

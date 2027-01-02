@@ -26,6 +26,7 @@ enum class GraphCaptureMode : int8_t {
 struct TORCH_API GraphImplArgs {
   // Whether to keep the underlying raw graph after capture is complete.
   bool keep_graph = false;
+  int64_t num_rng_states = 8;
 };
 
 // A lightweight, backend-agnostic interface that provides a unified API for

@@ -64,11 +64,12 @@ struct TORCH_XPU_API XPUGraphImpl : public at::GraphImplInterface {
 };
 
 struct TORCH_XPU_API XPUGraph {
-  XPUGraph(bool keep_graph = false) {
-    GraphImplArgs args;
-    args.keep_graph = keep_graph;
-    impl_ = std::make_unique<XPUGraphImpl>(args);
-  }
+  XPUGraph(bool keep_graph = false)
+      : XPUGraph(keep_graph, GraphImplArgs{}.num_rng_states) {}
+
+  XPUGraph(bool keep_graph, int64_t num_rng_states)
+      : impl_(std::make_unique<XPUGraphImpl>(
+            GraphImplArgs{keep_graph, num_rng_states})) {}
   ~XPUGraph() = default;
 
   C10_DISABLE_COPY_AND_ASSIGN(XPUGraph);
