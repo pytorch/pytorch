@@ -62,6 +62,45 @@ class _DependencyViewer:
         return self.downstreams[node]
 
 
+class _BitsetDependencyViewer:
+    """Inclusive reachability in reverse topological order."""
+
+    def __init__(self, graph_module: GraphModule) -> None:
+        self.nodes = tuple(reversed(graph_module.graph.nodes))
+        self.node_bits = {node: 1 << index for index, node in enumerate(self.nodes)}
+        self._reachable: dict[Node, int] = {}
+        self._downstreams_cache: dict[Node, set[Node]] = {}
+        for node in self.nodes:
+            reachable = self.node_bits[node]
+            for user in node.users:
+                reachable |= self._reachable[user]
+            self._reachable[node] = reachable
+
+    def reachable_from(self, nodes: Iterable[Node]) -> int:
+        reachable = 0
+        for node in nodes:
+            reachable |= self._reachable[node]
+        return reachable
+
+    def downstreams_of(self, node: Node) -> set[Node]:
+        cached = self._downstreams_cache.get(node)
+        if cached is not None:
+            return cached
+        mask = self._reachable.get(node, 0) & ~self.node_bits.get(node, 0)
+        result: set[Node] = set()
+        while mask:
+            bit = mask & -mask
+            result.add(self.nodes[bit.bit_length() - 1])
+            mask ^= bit
+        self._downstreams_cache[node] = result
+        return result
+
+
+# Budget the packed payload of the node bits, reachability rows and live
+# partition masks as three full N-by-N bit matrices. This is not an RSS cap.
+_BITSET_BUDGET_BYTES = 32 * 1024 * 1024
+
+
 class CapabilityBasedPartitioner:
     def __init__(
         self,
@@ -82,7 +121,18 @@ class CapabilityBasedPartitioner:
             else []
         )
         self.skip_horizontal_fusion = skip_horizontal_fusion
-        self.dependency_viewer = _DependencyViewer(graph_module)
+        # Custom proposal loops may read every downstream set. Decoding dense
+        # masks back to sets there costs more than building the sets directly.
+        n = len(graph_module.graph.nodes)
+        proposal = type(self).propose_partitions
+        self.dependency_viewer: _DependencyViewer | _BitsetDependencyViewer
+        if (
+            proposal is CapabilityBasedPartitioner.propose_partitions
+            and 3 * n * ((n + 7) // 8) <= _BITSET_BUDGET_BYTES
+        ):
+            self.dependency_viewer = _BitsetDependencyViewer(graph_module)
+        else:
+            self.dependency_viewer = _DependencyViewer(graph_module)
 
     def _is_node_supported(self, node: Node) -> bool:
         return self.operator_support.is_node_supported(
@@ -110,24 +160,52 @@ class CapabilityBasedPartitioner:
             int, set[Node]
         ] = {}  # mapping from partition_id to partition users
         new_partition_id = itertools.count()
+        dependency_viewer = self.dependency_viewer
+        partition_masks: dict[int, int] = {}
+        assigned_nodes_mask = 0
 
-        def downstream_partitions(
-            user_nodes: Iterable[Node], source_ids: Iterable[int]
+        def reachable_partition_ids(
+            users: Iterable[Node], merging: tuple[int, ...] = ()
         ) -> set[int]:
-            source_ids_set = set(source_ids)
-            downstream_partition_ids: set[int] = set()
-            for user_node in user_nodes:
-                for path_node in itertools.chain(
-                    (user_node,), self.dependency_viewer.downstreams_of(user_node)
-                ):
-                    target_id = assignment.get(path_node)
-                    if target_id is None:
-                        continue
-                    downstream_partition_ids.add(target_id)
-                    downstream_partition_ids.update(partition_map[target_id])
+            # Include paths through unsupported users. For a rejected merge,
+            # a single path back to either input suffices; skip the full projection.
+            if not isinstance(dependency_viewer, _BitsetDependencyViewer):
+                reached: set[Node] = set()
+                for user in users:
+                    downstreams = dependency_viewer.downstreams_of(user)
+                    for pid in merging:
+                        if (
+                            not partitions_by_id[pid]
+                            .nodes.keys()
+                            .isdisjoint(downstreams)
+                        ):
+                            return {pid}
+                    reached.add(user)
+                    reached.update(downstreams)
+                return {assignment[n] for n in reached if n in assignment}
 
-            downstream_partition_ids.difference_update(source_ids_set)
-            return downstream_partition_ids
+            mask = dependency_viewer.reachable_from(users) & assigned_nodes_mask
+            for pid in merging:
+                if mask & partition_masks[pid]:
+                    return {pid}
+            # Iterate the smaller of the reachable nodes and live partitions.
+            if mask.bit_count() > len(partition_masks):
+                return {
+                    pid for pid, members in partition_masks.items() if members & mask
+                }
+            ids: set[int] = set()
+            while mask:
+                bit = mask & -mask
+                ids.add(assignment[dependency_viewer.nodes[bit.bit_length() - 1]])
+                mask ^= bit
+            return ids
+
+        def update_partition_map(pid: int, targets: set[int]) -> None:
+            row = partition_map[pid]
+            row.update(targets)
+            for target in targets:
+                row.update(partition_map[target])
+            row.discard(pid)
 
         # try to merge partition other_id into partition self_id
         # merge only happens if the end graph doesn't contain cyclic dependency
@@ -137,45 +215,18 @@ class CapabilityBasedPartitioner:
             self_nodes = partitions_by_id[self_id].nodes
             other_nodes = partitions_by_id[other_id].nodes
 
-            def dfs_iter_find_cycle(all_user_nodes: set[Node]) -> bool:
-                for user_node in all_user_nodes:
-                    visited_partition_ids = set()
-
-                    for path_node in itertools.chain(
-                        (user_node,), self.dependency_viewer.downstreams_of(user_node)
-                    ):
-                        # If any of the nodes in the dfs path of this node are in the merged_nodes
-                        # list then there is a cycle in the graph.
-                        if path_node in self_nodes or path_node in other_nodes:
-                            return True
-
-                        # If any of the nodes in the dfs path of this node are in the assignment
-                        # map then we have to make sure that the partitions that these nodes belong
-                        # to do not form a cycle with the current partitions being merged. This means
-                        # iterating through all the nodes in all the partitions that are traversed in
-                        # the dfs path and checking if they are in the merged_nodes list.
-                        if path_node in assignment:
-                            partition_id = assignment[path_node]
-                            # If the partition id has already been visited then we know that it doesn't
-                            # form a cycle with the current partitions being merged.
-                            if partition_id in visited_partition_ids:
-                                continue
-                            p_map = partition_map[partition_id]
-                            if self_id in p_map or other_id in p_map:
-                                return True
-
-                            visited_partition_ids.add(partition_id)
-
-                return False
-
-            # find new partition users if merge.
             all_user_nodes = partition_users[self_id] | partition_users[other_id]
             all_user_nodes.difference_update(other_nodes, self_nodes)
 
-            # check if merge would create cyclic dependency.
-            if dfs_iter_find_cycle(all_user_nodes):
-                # return false indicating cyclic dependency found and
-                # merge is aborted
+            # A path can return directly or by entering a fused partition at
+            # one node and leaving it at another.
+            targets = reachable_partition_ids(all_user_nodes, (self_id, other_id))
+            if self_id in targets or other_id in targets:
+                return self_id, False
+            if any(
+                self_id in partition_map[pid] or other_id in partition_map[pid]
+                for pid in targets
+            ):
                 return self_id, False
 
             # merge the smaller partition into the larger.
@@ -188,6 +239,8 @@ class CapabilityBasedPartitioner:
             # updating assignment map
             for node in partitions_by_id[removed_id].nodes:
                 assignment[node] = merge_id
+            if isinstance(dependency_viewer, _BitsetDependencyViewer):
+                partition_masks[merge_id] |= partition_masks.pop(removed_id)
             # delete other partition
             del partitions_by_id[removed_id]
 
@@ -204,10 +257,9 @@ class CapabilityBasedPartitioner:
             partition_users[merge_id] = all_user_nodes
             del partition_users[removed_id]
 
-            partition_map[merge_id].update(
-                downstream_partitions(all_user_nodes, (merge_id, removed_id))
-            )
-            partition_map[merge_id].discard(merge_id)
+            # Neither input partition was reached, so the merge cannot change
+            # the IDs in targets. Reuse them instead of walking the graph again.
+            update_partition_map(merge_id, targets)
             partition_map[merge_id].discard(removed_id)
 
             return merge_id, True
@@ -215,9 +267,7 @@ class CapabilityBasedPartitioner:
         def merge_single_node(
             node: Node, node_order: int | None, id: int | None
         ) -> None:
-            def _update_partition_map(node: Node, id: int) -> None:
-                # Update reachability through both assigned and unsupported users.
-                partition_map[id].update(downstream_partitions(node.users, (id,)))
+            nonlocal assigned_nodes_mask
 
             if node in assignment:
                 partitions_by_id[assignment[node]].remove_node(node)
@@ -232,7 +282,11 @@ class CapabilityBasedPartitioner:
                     id=id, nodes=[node], node_orders=[node_order]
                 )
                 partition_users[id] = set(node.users)
-                _update_partition_map(node, id)
+                # Masks are only queried during merging, before getitem reassignment.
+                if isinstance(dependency_viewer, _BitsetDependencyViewer):
+                    partition_masks[id] = dependency_viewer.node_bits[node]
+                    assigned_nodes_mask |= partition_masks[id]
+                update_partition_map(id, reachable_partition_ids(node.users))
             else:
                 assignment[node] = id
                 partitions_by_id[id].add_node(node, node_order)
