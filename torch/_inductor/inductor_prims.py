@@ -445,7 +445,10 @@ def _cvt_e8m0_rceil_aten(inp: Tensor) -> Tensor:
     inp_bits = inp.view(torch.int32)
     biased_exp = (inp_bits >> 23) & 0xFF
     mantissa = inp_bits & 0x7FFFFF
-    needs_round_up = mantissa != 0
+    # Subnormals (biased_exp == 0) only exceed 2^-127 when mantissa > 0x400000.
+    needs_round_up = torch.where(
+        biased_exp == 0, mantissa > 0x400000, mantissa != 0
+    )
     e8m0_biased = biased_exp + needs_round_up.to(torch.int32)
     # satfinite: clamp to max finite e8m0 value (254), not 255 (inf/nan)
     e8m0_biased = torch.clamp(e8m0_biased, 0, 254)

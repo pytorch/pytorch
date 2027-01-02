@@ -2998,6 +2998,58 @@ class TestE8M0Log2PatternBitManip(TestCase):
         )
 
 
+    def test_positive_subnormals(self):
+        """Positive float32 subnormals must clamp to 0 up to 2^-127 and round to 1 above."""
+        _misc_patterns_init("cuda")
+        E8M0_BIAS = 127
+
+        def fn(inp):
+            log2_val = torch.log2(inp)
+            ceil_val = torch.ceil(log2_val)
+            clamped = torch.clamp(ceil_val, min=-E8M0_BIAS, max=E8M0_BIAS)
+            biased = clamped + E8M0_BIAS
+            return biased.to(torch.uint8)
+
+        # +0.0 and subnormals <= 2^-127 (0x00400000) -> 0
+        subnormals_le = [0.0, *(2.0**-e for e in range(149, 126, -1))]
+        # Subnormals strictly above 2^-127 and smallest normal 2^-126 -> 1
+        subnormals_gt_bits = [0x00400001, 0x00600000, 0x007FFFFF, 0x00800000]
+        subnormals_gt = (
+            torch.tensor(subnormals_gt_bits, dtype=torch.int32)
+            .view(torch.float32)
+            .tolist()
+        )
+        # Normal controls including 2^-126 + 1 ULP -> 2 and +inf -> 254
+        controls = (
+            torch.tensor([0x00800001], dtype=torch.int32).view(torch.float32).tolist()
+            + [0.5, 1.0, 1.5, 2.0, 2.0**127, torch.finfo(torch.float32).max, float("inf")]
+        )
+        inp = torch.tensor(
+            subnormals_le + subnormals_gt + controls,
+            device="cuda",
+            dtype=torch.float32,
+        )
+        expected = torch.tensor(
+            [0] * len(subnormals_le)
+            + [1] * len(subnormals_gt)
+            + [2, 126, 127, 128, 128, 254, 254, 254],
+            device="cuda",
+            dtype=torch.uint8,
+        )
+
+        torch._dynamo.reset()
+        compiled_result, code = run_and_get_code(torch.compile(fn), inp)
+        code_str = "\n".join(code)
+        self.assertNotIn("libdevice.log2", code_str)
+        self.assertEqual(compiled_result, expected)
+        self.assertEqual(inductor_prims.cvt_e8m0_rceil(inp), expected)
+        # Exact subnormal powers of 2 <= 2^-127 must also match eager log2+ceil.
+        # (Eager float32 log2 can round subnormals just above 2^-127 down to -127,
+        # the same 1-ULP rounding issue addressed for normals in gh-178045.)
+        n_le = len(subnormals_le)
+        self.assertEqual(compiled_result[:n_le], fn(inp[:n_le]))
+
+
 instantiate_device_type_tests(TestFP8Types, globals(), allow_xpu=True, allow_mps=True)
 instantiate_device_type_tests(TestFP8Lowering, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestE8M0ToFloat, globals(), allow_mps=True)
