@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
+import contextlib
 import dataclasses
 import os
 import tempfile
@@ -10,6 +11,7 @@ import psutil
 
 import torch
 import torch.distributed as dist
+from torch._C._distributed_c10d import _create_work_from_future
 from torch.distributed._shard.sharded_tensor import (
     init_from_local_shards,
     Shard as ShardedTensorShard,
@@ -221,7 +223,54 @@ class FrozenDataClass:
     value: int = 100
 
 
+@instantiate_parametrized_tests
 class TestStateDictStager(TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "Stream blocking requires CUDA")
+    @unittest.skipIf(os.environ.get("CUDA_LAUNCH_BLOCKING") == "1", "Blocking launches")
+    @parametrize(
+        "non_blocking,custom_stream",
+        [(False, True), (True, False), (True, True)],
+    )
+    def test_async_staging_waits_for_caller_stream(self, non_blocking, custom_stream):
+        stager = DefaultStager(
+            StagingOptions(
+                use_async_staging=True,
+                use_pinned_memory=True,
+                use_shared_memory=False,
+                use_non_blocking_copy=non_blocking,
+            )
+        )
+        self.addCleanup(stager.close)
+
+        tensor = torch.zeros(1024, device="cuda", dtype=torch.float32)
+        # Warm up fill_ kernel and cached pinned storage before blocking the stream
+        # so neither CUDA lazy module loading nor cudaHostAlloc implicitly synchronizes.
+        tensor.fill_(0.0)
+        stager.stage({"x": tensor}).result(timeout=30)
+        torch.cuda.synchronize()
+
+        gate = torch.futures.Future()
+        work = _create_work_from_future(gate)
+        stream_ctx = torch.Stream() if custom_stream else contextlib.nullcontext()
+        try:
+            with stream_ctx:
+                work.block_current_stream()
+                tensor.fill_(7.0)
+                future = stager.stage({"x": tensor})
+            # Let the background worker run while the producer stream is blocked;
+            # without cross-stream synchronization it races ahead and copies stale 0.0.
+            try:
+                future.result(timeout=0.05)
+            except TimeoutError:
+                pass
+            gate.set_result(None)
+            staged = future.result(timeout=30)
+        finally:
+            if not gate.done():
+                gate.set_result(None)
+
+        self.assertEqual(staged["x"], torch.full((1024,), 7.0))
+
     @unittest.skipIf(not HAS_ACCELERATOR, "No accelerator")
     def test_views(self):
         test_configs = [

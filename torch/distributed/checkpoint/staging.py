@@ -213,21 +213,32 @@ class DefaultStager(AsyncStager):
                 raise AssertionError(
                     "staging_executor should not be None for async staging"
                 )
+            caller_event = None
+            if self._staging_stream is not None:
+                caller_event = torch.accelerator.current_stream().record_event()
             self._staging_future = self._staging_executor.submit(
                 self._stage,
                 state_dict,
+                caller_event,
                 **kwargs,
             )
             return self._staging_future
         else:
             return self._stage(state_dict, **kwargs)
 
-    def _stage(self, state_dict: STATE_DICT_TYPE, **kwargs: Any) -> STATE_DICT_TYPE:
+    def _stage(
+        self,
+        state_dict: STATE_DICT_TYPE,
+        caller_event: torch.Event | None = None,
+        **kwargs: Any,
+    ) -> STATE_DICT_TYPE:
         if self._config.use_non_blocking_copy:
             if not (self._staging_stream or not self._config.use_async_staging):
                 raise AssertionError(
                     "Non-blocking copy in a background thread for async staging needs staging_stream to be initialized."
                 )
+            if caller_event is not None:
+                caller_event.wait(self._staging_stream)
             with (
                 self._staging_stream
                 if self._staging_stream is not None
@@ -239,6 +250,8 @@ class DefaultStager(AsyncStager):
             # waits for the enqued copy operations to finish.
             self._staging_stream.synchronize() if self._staging_stream else torch.accelerator.synchronize()
         else:
+            if caller_event is not None:
+                caller_event.wait(torch.accelerator.current_stream(caller_event.device))
             state_dict = self._state_dict_stager.stage(state_dict, non_blocking=False)
 
         return state_dict
