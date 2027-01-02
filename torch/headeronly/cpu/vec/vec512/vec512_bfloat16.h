@@ -15,7 +15,7 @@
 #include <sleef.h>
 #endif
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -1901,4 +1901,4 @@ LOAD_FP32_NON_VECTORIZED_INIT(torch::headeronly::Half, fp16)
 
 #endif
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

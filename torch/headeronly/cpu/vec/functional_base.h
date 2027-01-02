@@ -22,8 +22,9 @@ template <typename T>
 constexpr auto should_prefer_converting_through_float_v =
     should_prefer_converting_through_float<T>::value;
 } // namespace detail
+} // namespace at
 
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // slow path
 template <typename scalar_t, typename Op>
 inline scalar_t vec_reduce_all(
@@ -469,5 +470,4 @@ inline void map4(
   }
 }
 
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

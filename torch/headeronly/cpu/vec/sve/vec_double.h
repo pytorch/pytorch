@@ -11,7 +11,7 @@
 #define USE_SLEEF(sleef_code, non_sleef_code) non_sleef_code
 #endif
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // Note [CPU_CAPABILITY namespace]
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // This header, and all of its subheaders, will be compiled with
@@ -647,4 +647,4 @@ Vectorized<double> inline fnmsub(
 #endif // defined(CPU_CAPABILITY_SVE256)
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

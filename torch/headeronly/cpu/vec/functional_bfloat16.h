@@ -6,7 +6,7 @@
 #include <torch/headeronly/cpu/vec/functional_base.h>
 #include <torch/headeronly/cpu/vec/vec_reduced_precision.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // BFloat16 specification
 template <typename scalar_t>
 struct VecScalarType {
@@ -620,7 +620,7 @@ inline void map4(
   }
 }
 
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)
 
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {

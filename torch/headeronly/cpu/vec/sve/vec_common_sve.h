@@ -15,7 +15,7 @@
 #include <torch/headeronly/cpu/vec/sve/vec_int.h>
 #endif
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // Note [CPU_CAPABILITY namespace]
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // This header, and all of its subheaders, will be compiled with
@@ -263,4 +263,4 @@ std::pair<
 #endif // defined(CPU_CAPABILITY_SVE256)
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

@@ -18,7 +18,7 @@
 #include <sleef.h>
 #endif
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -874,4 +874,4 @@ static inline Vectorized<T> binary_op_as_fp32(
 
 #endif // CPU_CAPABILITY_AVX2
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

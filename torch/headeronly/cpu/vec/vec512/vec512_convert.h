@@ -6,7 +6,8 @@
 #include <torch/headeronly/cpu/vec/vec512/vec512_int.h>
 #include <torch/headeronly/cpu/vec/vec_convert.h>
 
-namespace at::vec::inline CPU_CAPABILITY {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
+inline namespace CPU_CAPABILITY {
 
 #if defined(CPU_CAPABILITY_AVX512)
 
@@ -538,4 +539,5 @@ struct VecConvert<torch::headeronly::Float8_e4m3fn, 1, float, 2> {
 #endif
 #endif
 
-} // namespace at::vec::inline CPU_CAPABILITY
+} // namespace CPU_CAPABILITY
+HIDDEN_NAMESPACE_END(at, vec)

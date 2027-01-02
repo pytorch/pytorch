@@ -4,7 +4,8 @@
 #include <torch/headeronly/cpu/vec/vec512/vec512_bfloat16.h>
 
 #if defined(CPU_CAPABILITY_AVX512)
-namespace at::vec::inline CPU_CAPABILITY {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
+inline namespace CPU_CAPABILITY {
 
 // Code referred to FBGEMM:
 // https://github.com/pytorch/FBGEMM/blob/39a423e4ad1a04b77fea81c7d09c3e6f8984fae9/src/UtilsAvx512.cc#LL19C6-L19C6
@@ -125,5 +126,6 @@ inline void transpose_mxn(
   transpose_mxn<Half>(src, ld_src, dst, ld_dst, M, N);
 }
 
-} // namespace at::vec::inline CPU_CAPABILITY
+} // namespace CPU_CAPABILITY
+HIDDEN_NAMESPACE_END(at, vec)
 #endif
