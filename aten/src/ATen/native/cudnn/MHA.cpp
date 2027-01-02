@@ -124,7 +124,8 @@ void run_cudnn_SDP_bprop(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset) {
+    const Tensor& dropoutoffset,
+    bool deterministic) {
   TORCH_CHECK(
       false, "PyTorch was not compiled with cuDNN Flash Attention enabled!");
 }
@@ -155,7 +156,8 @@ void run_cudnn_SDP_bprop_nestedtensor(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset) {
+    const Tensor& dropoutoffset,
+    bool deterministic) {
   TORCH_CHECK(
       false, "PyTorch was not compiled with cuDNN Flash Attention enabled!");
 }
@@ -394,6 +396,7 @@ struct MHAParams {
   bool use_ragged;
   bool is_paged;
   bool is_nested;
+  bool deterministic;
   SequenceLengthMode sequence_length_mode;
 };
 
@@ -457,6 +460,20 @@ void setMHAParamLayout(
   std::copy(tensor.strides().begin(), tensor.strides().end(), stride.begin());
 }
 
+void check_deterministic_sdpa_backward(const Tensor& q, bool is_nested) {
+  // Mirrors the deterministic backward support check in cuDNN Frontend
+  // (scaled_dot_product_flash_attention.h): SM10x needs cuDNN 9.18.0+, and
+  // ragged inputs are unsupported on SM8x and SM12x from 9.18.1 on. Alert up
+  // front instead of failing in check_support or silently ignoring the flag
+  // when building the graph.
+  const auto major = at::cuda::getDeviceProperties(q.get_device())->major;
+  const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
+  if ((major == 10 && version < 91800) ||
+      (is_nested && (major == 8 || major == 12) && version >= 91801)) {
+    at::globalContext().alertNotDeterministic("_cudnn_attention_backward");
+  }
+}
+
 } // namespace
 
 void setMHAParams(
@@ -479,7 +496,8 @@ void setMHAParams(
     bool return_softmaxstats,
     bool is_nested,
     const std::optional<Tensor>& page_table,
-    SequenceLengthMode sequence_length_mode) {
+    SequenceLengthMode sequence_length_mode,
+    bool deterministic) {
   memset(&params, 0, sizeof(MHAParams));
   params.device_id = at::cuda::current_device();
   params.dataType = fe::DataType_t::HALF;
@@ -498,6 +516,7 @@ void setMHAParams(
   params.has_attn_bias = attn_bias.has_value();
   params.is_paged = page_table.has_value();
   params.is_nested = is_nested;
+  params.deterministic = deterministic;
   params.sequence_length_mode = sequence_length_mode;
   // Paged K/V remain 4D page pools in the nested path.
   const uint8_t q_rank = (uint8_t)(MAX_MHA_DIM - (uint8_t)is_nested);
@@ -595,7 +614,8 @@ struct MHACacheKeyWrapper : ParamsWrapper<MHAParams> {
       bool is_nested,
       const std::optional<Tensor>& page_table = std::nullopt,
       SequenceLengthMode sequence_length_mode =
-          SequenceLengthMode::PER_SEQUENCE) {
+          SequenceLengthMode::PER_SEQUENCE,
+      bool deterministic = false) {
     setMHAParams(
         this->pod,
         b,
@@ -616,7 +636,8 @@ struct MHACacheKeyWrapper : ParamsWrapper<MHAParams> {
         return_softmaxstats,
         is_nested,
         page_table,
-        sequence_length_mode);
+        sequence_length_mode,
+        deterministic);
   }
 };
 
@@ -1243,6 +1264,7 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
     Tensor& dV,
     const Tensor& dropoutseed,
     const Tensor& dropoutoffset,
+    bool deterministic,
     cudnnHandle_t& handle) {
   const bool use_ragged = use_ragged_in_dense(
       q,
@@ -1274,6 +1296,7 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
   auto sdpa_backward_options = fe::graph::SDPA_backward_attributes()
                                    .set_name("CUDNN_SDPA_BACKWARD")
                                    .set_causal_mask(is_causal)
+                                   .set_deterministic_algorithm(deterministic)
                                    .set_attn_scale(attn_scale);
   if (use_ragged) {
     auto SEQ_LEN_Q_ =
@@ -1468,6 +1491,7 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward_nestedtensor(
     Tensor& dV,
     const Tensor& dropoutseed,
     const Tensor& dropoutoffset,
+    bool deterministic,
     cudnnHandle_t& handle) {
   auto dtype = fe::DataType_t::HALF;
   if (q.scalar_type() == kBFloat16) {
@@ -1506,6 +1530,7 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward_nestedtensor(
   auto sdpa_backward_options = fe::graph::SDPA_backward_attributes()
                                    .set_name("CUDNN_SDPA_NESTEDTENSOR_BACKWARD")
                                    .set_causal_mask(is_causal)
+                                   .set_deterministic_algorithm(deterministic)
                                    .set_attn_scale(attn_scale)
                                    .set_seq_len_q(SEQ_LEN_Q_)
                                    .set_seq_len_kv(SEQ_LEN_KV_)
@@ -2074,11 +2099,15 @@ void run_cudnn_SDP_bprop(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset) {
+    const Tensor& dropoutoffset,
+    bool deterministic) {
   // do nothing if we got 0-element tensors
   if (!q.numel() || !k.numel() || !v.numel() || !o.numel() || !dO.numel() ||
       !softmaxstats.numel()) {
     return;
+  }
+  if (deterministic) {
+    check_deterministic_sdpa_backward(q, /*is_nested=*/false);
   }
   check_cudnn_sdpa_decode(s_q);
   checkSDPAAlignment(q, "query");
@@ -2167,7 +2196,10 @@ void run_cudnn_SDP_bprop(
       dropout_probability,
       is_causal ? CausalMask::TOP_LEFT : CausalMask::NONE,
       true,
-      false);
+      false,
+      std::nullopt,
+      SequenceLengthMode::PER_SEQUENCE,
+      deterministic);
   MHAGraphCache& cache = getMHAGraphBackwardCache_();
   auto cache_it = cache.get_or_build(key, [&] {
     return build_graph_backward(
@@ -2192,6 +2224,7 @@ void run_cudnn_SDP_bprop(
         dV,
         _dropoutseed,
         _dropoutoffset,
+        deterministic,
         handle);
   });
   const fe::graph::Graph& mha_graph = *cache_it->second;
@@ -2270,13 +2303,17 @@ void run_cudnn_SDP_bprop_nestedtensor(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset) {
+    const Tensor& dropoutoffset,
+    bool deterministic) {
   if (!q.numel() || !k.numel() || !v.numel() || !o.numel() || !dO.numel() ||
       !softmaxstats.numel()) {
     dQ.zero_();
     dK.zero_();
     dV.zero_();
     return;
+  }
+  if (deterministic) {
+    check_deterministic_sdpa_backward(q, /*is_nested=*/true);
   }
   // Before cuDNN 9.29, the packed dQ accumulator uses Q's ragged offsets, so
   // Q must have dQ's layout. Check the loaded cuDNN rather than the pinned
@@ -2364,7 +2401,10 @@ void run_cudnn_SDP_bprop_nestedtensor(
       dropout_probability,
       is_causal ? CausalMask::TOP_LEFT : CausalMask::NONE,
       true,
-      true);
+      true,
+      std::nullopt,
+      SequenceLengthMode::PER_SEQUENCE,
+      deterministic);
 
   MHAGraphCache& cache = getMHAGraphBackwardCache_();
   auto cache_it = cache.get_or_build(key, [&] {
@@ -2394,6 +2434,7 @@ void run_cudnn_SDP_bprop_nestedtensor(
         dV,
         dropoutseed,
         dropoutoffset,
+        deterministic,
         handle);
   });
   const fe::graph::Graph& mha_graph = *cache_it->second;

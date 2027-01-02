@@ -247,15 +247,18 @@ std::tuple<Tensor, Tensor, Tensor> _cudnn_attention_backward(
     std::optional<double> scale) {
 
     auto& ctx = at::globalContext();
+    const bool is_nested = cum_seq_q.defined();
+    bool deterministic = false;
     if (ctx.deterministicAlgorithms()) {
       if (ctx.deterministicAlgorithmsWarnOnly()) {
         TORCH_WARN_ONCE(
             "cuDNN Attention defaults to a non-deterministic algorithm. ",
             "To explicitly enable determinism call torch.use_deterministic_algorithms(True, warn_only=False).");
+      } else {
+        deterministic = true;
       }
     }
 
-    const bool is_nested = cum_seq_q.defined();
     TORCH_CHECK(
         is_nested || query.size(2) != 1 || !sdp::is_cudnn_attention_decode_disabled(),
         "cuDNN SDPA decode is disabled for cuDNN versions 9.19-9.25.0 (except 9.24.1) on SM 10.x and 11.x.");
@@ -312,7 +315,8 @@ std::tuple<Tensor, Tensor, Tensor> _cudnn_attention_backward(
                           dk/*Tensor& dK*/,
                           dv/*Tensor& dV*/,
                           philox_seed/*Tensor& dropoutseed*/,
-                          philox_offset/*Tensor& dropoutoffset*/);
+                          philox_offset/*Tensor& dropoutoffset*/,
+                          deterministic /*bool deterministic*/);
       return std::make_tuple(std::move(dq), std::move(dk), std::move(dv));
     } else {
       // BHSD ...
@@ -368,7 +372,8 @@ std::tuple<Tensor, Tensor, Tensor> _cudnn_attention_backward(
         dk,
         dv,
         philox_seed,
-        philox_offset);
+        philox_offset,
+        deterministic);
       return std::make_tuple(std::move(dq), std::move(dk), std::move(dv));
     }
 }

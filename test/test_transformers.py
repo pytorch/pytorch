@@ -38,6 +38,7 @@ import torch.utils.cpp_extension
 from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
+    DeterministicGuard,
     isRocmArchAnyOf,
     MI350_ARCH,
     NAVI4_ARCH,
@@ -146,6 +147,21 @@ def _cudnn_supports_d192_attention():
     device_capability = torch.cuda.get_device_capability()
     is_sm90_or_sm10x = device_capability == (9, 0) or device_capability[0] == 10
     return is_sm90_or_sm10x and cudnn_version >= 91100
+
+
+def _cudnn_supports_deterministic_attention_backward(device, layout):
+    if not torch.cuda.is_available() or not torch.backends.cudnn.is_available():
+        return False
+    major = torch.cuda.get_device_capability(device)[0]
+    cudnn_version = torch.backends.cudnn.version() or 0
+    # Keep in sync with check_deterministic_sdpa_backward in MHA.cpp:
+    # deterministic backward needs cuDNN 9.18.0+ on SM10x, and ragged inputs
+    # are unsupported on SM8x and SM12x from cuDNN 9.18.1 on.
+    if major == 10 and cudnn_version < 91800:
+        return False
+    if layout == "nested" and major in (8, 12) and cudnn_version >= 91801:
+        return False
+    return True
 
 
 def _check_equal(
@@ -4062,6 +4078,74 @@ class TestSDPAAccelerator(NNTestCase):
                 attn_mask=None, dropout_p=0.0, is_causal=False)
 
         self.assertEqual(actual.contiguous(), math_ref.contiguous().to(dtype), atol=1e-3, rtol=1e-2)
+
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN Attention is not supported on this system")
+    @decorateIf(
+        unittest.skip("cuDNN deterministic attention backward is not supported on this arch/cuDNN version"),
+        lambda p: not _cudnn_supports_deterministic_attention_backward(p["device"], p["layout"]),
+    )
+    @parametrize("layout", ["dense", "nested"])
+    def test_cudnn_attention_backward_determinism(self, device, layout):
+        # scaled_dot_product_attention never selects cuDNN in deterministic mode, so call the ops directly
+        num_heads, head_dim = 16, 128
+        make = partial(torch.randn, device=device, dtype=torch.bfloat16)
+        if layout == "dense":
+            shapes = [(2, num_heads, 4096, head_dim)]
+        else:
+            shapes = [(num_heads, n, head_dim) for n in (1024, 3072, 2048, 2048)]
+
+        def make_input():
+            if layout == "dense":
+                return make(*shapes[0])
+            return torch.nested.nested_tensor([make(*s) for s in shapes])
+
+        def flatten(t):
+            return torch.cat([x.reshape(-1) for x in t.unbind()]) if t.is_nested else t
+
+        query, key, value, grad_out = (make_input() for _ in range(4))
+
+        def grads():
+            out, lse, cum_q, cum_k, max_q, max_k, seed, offset, _ = torch.ops.aten._scaled_dot_product_cudnn_attention(
+                query, key, value, None, True, 0.0, False, False)
+            return [flatten(g) for g in torch.ops.aten._scaled_dot_product_cudnn_attention_backward(
+                grad_out, query, key, value, out, lse, seed, offset, None, cum_q, cum_k, max_q, max_k, 0.0, False)]
+
+        # Build the backward graph in non-deterministic mode first so that the deterministic runs
+        # below also check that the graph cache key tells the two modes apart.
+        grads()
+        with DeterministicGuard(True):
+            expected = grads()
+            for _ in range(10):
+                self.assertEqual(grads(), expected, atol=0, rtol=0)
+
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN Attention is not supported on this system")
+    @decorateIf(
+        unittest.skip("deterministic cuDNN attention backward is supported on this arch/cuDNN version"),
+        lambda p: _cudnn_supports_deterministic_attention_backward(p["device"], p["layout"]),
+    )
+    @parametrize("layout", ["dense", "nested"])
+    def test_cudnn_attention_backward_deterministic_unsupported(self, device, layout):
+        # Configs without a deterministic cuDNN backward must fail up front in strict
+        # mode instead of silently running nondeterministically.
+        num_heads, head_dim = 16, 128
+        make = partial(torch.randn, device=device, dtype=torch.bfloat16)
+
+        def make_input():
+            if layout == "dense":
+                return make(2, num_heads, 4096, head_dim)
+            return torch.nested.nested_tensor(
+                [make(num_heads, n, head_dim) for n in (1024, 3072, 2048, 2048)])
+
+        query, key, value, grad_out = (make_input() for _ in range(4))
+
+        with DeterministicGuard(True):
+            out, lse, cum_q, cum_k, max_q, max_k, seed, offset, _ = torch.ops.aten._scaled_dot_product_cudnn_attention(
+                query, key, value, None, True, 0.0, False, False)
+            with self.assertRaisesRegex(RuntimeError, "does not have a deterministic implementation"):
+                torch.ops.aten._scaled_dot_product_cudnn_attention_backward(
+                    grad_out, query, key, value, out, lse, seed, offset, None, cum_q, cum_k, max_q, max_k, 0.0, False)
 
     @tf32_off()
     @skipIfXpu(msg="torch-xpu-ops/issues/4813")
