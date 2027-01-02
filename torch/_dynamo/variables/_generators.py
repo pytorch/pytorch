@@ -215,7 +215,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
             tracer.frame_state = FrameState.FRAME_CLEARED
             raise
         except InfiniteGeneratorError:
-            # test/dynamo/test_misc.py::test_iterator_limit
+            # test/dynamo/test_misc_iterators.py::test_iterator_limit
             unimplemented(
                 gb_type="infinite generator detected",
                 context="",
