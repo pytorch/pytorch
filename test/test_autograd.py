@@ -13504,22 +13504,35 @@ class TestAutogradDeviceType(TestCase):
 
     def test_scatter_index_reduce_prod_gradgrad_error(self, device):
         # test that double backward raises an error for the case where 3 zeros in src
-        # are scattered to the same position in self
+        # (2 zeros for index_reduce) are scattered to the same position in self
         input = torch.tensor(
             [1.0], device=device, dtype=torch.float64, requires_grad=True
         )
-        src = torch.tensor(
-            [0.0, 0.0, 0.0], device=device, dtype=torch.float64, requires_grad=True
-        )
-        idx = torch.tensor([0, 0, 0], device=device, dtype=torch.long)
-
-        for fn in (torch.scatter_reduce, torch.index_reduce):
+        for fn, num_zeros in ((torch.scatter_reduce, 3), (torch.index_reduce, 2)):
+            src = torch.zeros(
+                num_zeros, device=device, dtype=torch.float64, requires_grad=True
+            )
+            idx = torch.zeros(num_zeros, device=device, dtype=torch.long)
             # check that this case passes on gradcheck
             gradcheck(fn, (input, 0, idx, src, "prod"), check_batched_grad=False)
             with self.assertRaisesRegex(
                 RuntimeError, "Double backward is unsupported for"
             ):
                 gradgradcheck(fn, (input, 0, idx, src, "prod"))
+
+    def test_scatter_reduce_prod_gradgrad_two_zeros(self, device):
+        # 2 zeros in src scattered to the same position in self: all first derivatives
+        # are 0, but the mixed second derivative w.r.t. the two zeros is not
+        input = torch.tensor(
+            [3.0], device=device, dtype=torch.float64, requires_grad=True
+        )
+        src = torch.tensor(
+            [0.0, 0.0], device=device, dtype=torch.float64, requires_grad=True
+        )
+        idx = torch.tensor([0, 0], device=device, dtype=torch.long)
+        args = (input, 0, idx, src, "prod")
+        gradcheck(torch.scatter_reduce, args, check_forward_ad=True)
+        gradgradcheck(torch.scatter_reduce, args, check_fwd_over_rev=True)
 
     def test_parameter_resize(self, device):
         asd = torch.nn.Parameter(torch.ones(16, dtype=torch.double, device=device))
