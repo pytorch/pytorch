@@ -1668,6 +1668,7 @@
   dispatch:
     CompositeExplicitAutograd: constant_pad_nd
     MPS: constant_pad_nd_mps
+    XPU: constant_pad_nd_xpu
   autogen: constant_pad_nd.out
   tags: core
 
