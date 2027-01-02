@@ -128,6 +128,8 @@ class TritonBundler:
         try:
             a = json.loads(existing)["child_paths"]
             b = json.loads(payload)["child_paths"]
+            if isinstance(a, list):
+                return a == b
             return a.keys() == b.keys() and all(_same_path(a[k], b[k]) for k in a)
         except (ValueError, KeyError, TypeError, AttributeError):
             # A truncated or malformed group file is a mismatch, not a crash.
