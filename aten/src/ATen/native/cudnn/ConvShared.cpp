@@ -329,11 +329,10 @@ Tensor cudnn_convolution_transpose_backward_input(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   TensorArg grad_output{grad_output_t, "grad_output", 1},
       weight{weight_t, "weight", 2};
-  auto memory_format =
-      cudnn_conv_suggest_memory_format(grad_output_t, weight_t);
   Tensor output_t = at::detail::empty_cuda(
       conv_output_size(
           grad_output_t.sizes(), weight_t.sizes(), padding, stride, dilation),
@@ -388,11 +387,11 @@ Tensor cudnn_convolution_backward_input(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   checkAllSameType(c, {grad_output, weight});
   checkAllSameGPU(c, {grad_output, weight});
 
-  auto memory_format = cudnn_conv_suggest_memory_format(*grad_output, *weight);
   Tensor grad_input_t = at::detail::empty_cuda(
       input_size, grad_output->options().memory_format(memory_format));
 
@@ -451,7 +450,8 @@ Tensor cudnn_convolution_transpose_forward(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      cudnn_conv_suggest_memory_format(*grad_output, *weight));
 }
 
 Tensor cudnn_convolution_backward_input(
@@ -464,7 +464,8 @@ Tensor cudnn_convolution_backward_input(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   TensorArg grad_output{grad_output_t, "grad_output", 1},
       weight{weight_t, "weight", 2};
   return cudnn_convolution_backward_input(
@@ -478,7 +479,8 @@ Tensor cudnn_convolution_backward_input(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
 }
 
 Tensor cudnn_convolution_transpose(
@@ -526,9 +528,8 @@ Tensor cudnn_convolution_backward_weight(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
-  auto memory_format = cudnn_conv_suggest_memory_format(input_t, grad_output_t);
-
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   Tensor grad_output_contig_t = grad_output_t.contiguous(memory_format);
   TensorArg grad_output_contig{grad_output_contig_t, "grad_output", 1};
 
@@ -580,7 +581,8 @@ Tensor cudnn_convolution_backward_weight(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   return cudnn_convolution_backward_weight(
       "cudnn_convolution_backward_weight",
       weight_size,
@@ -592,7 +594,8 @@ Tensor cudnn_convolution_backward_weight(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
 }
 
 std::tuple<at::Tensor, at::Tensor> cudnn_convolution_backward(
@@ -606,16 +609,20 @@ std::tuple<at::Tensor, at::Tensor> cudnn_convolution_backward(
     bool benchmark,
     bool deterministic,
     bool allow_tf32,
-    std::array<bool, 2> output_mask) {
-  Tensor grad_output = grad_output_t.to(input.suggest_memory_format());
+    std::array<bool, 2> output_mask,
+    at::MemoryFormat memory_format) {
+  // Only grad_input and grad_weight read grad_output here.
+  Tensor grad_output = output_mask[0] || output_mask[1]
+      ? grad_output_t.contiguous(memory_format)
+      : grad_output_t;
 
   Tensor grad_input, grad_weight;
   if (input.numel() == 0) {
     if (output_mask[0]) {
-      grad_input = at::empty_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+      grad_input = at::empty_like(input, memory_format);
     }
     if (output_mask[1]) {
-      grad_weight = at::zeros_like(weight, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+      grad_weight = at::zeros_like(weight, memory_format);
     }
   } else {
     if (output_mask[0]) {
@@ -629,7 +636,8 @@ std::tuple<at::Tensor, at::Tensor> cudnn_convolution_backward(
           groups,
           benchmark,
           deterministic,
-          allow_tf32);
+          allow_tf32,
+          memory_format);
     }
     if (output_mask[1]) {
       grad_weight = cudnn_convolution_backward_weight(
@@ -642,7 +650,8 @@ std::tuple<at::Tensor, at::Tensor> cudnn_convolution_backward(
           groups,
           benchmark,
           deterministic,
-          allow_tf32);
+          allow_tf32,
+          memory_format);
     }
   }
 
@@ -660,7 +669,8 @@ Tensor cudnn_convolution_transpose_backward_weight(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   return cudnn_convolution_backward_weight(
       "cudnn_convolution_backward_weight",
       weight_size,
@@ -672,7 +682,8 @@ Tensor cudnn_convolution_transpose_backward_weight(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
 }
 
 std::tuple<at::Tensor, at::Tensor> cudnn_convolution_transpose_backward(
@@ -687,8 +698,12 @@ std::tuple<at::Tensor, at::Tensor> cudnn_convolution_transpose_backward(
     bool benchmark,
     bool deterministic,
     bool allow_tf32,
-    std::array<bool, 2> output_mask) {
-  Tensor grad_output = grad_output_t.contiguous(input.suggest_memory_format());
+    std::array<bool, 2> output_mask,
+    at::MemoryFormat memory_format) {
+  // Only grad_input and grad_weight read grad_output here.
+  Tensor grad_output = output_mask[0] || output_mask[1]
+      ? grad_output_t.contiguous(memory_format)
+      : grad_output_t;
 
   Tensor grad_input, grad_weight;
   if (output_mask[0]) {
@@ -701,7 +716,8 @@ std::tuple<at::Tensor, at::Tensor> cudnn_convolution_transpose_backward(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   }
   if (output_mask[1]) {
     grad_weight = cudnn_convolution_transpose_backward_weight(
@@ -714,7 +730,8 @@ std::tuple<at::Tensor, at::Tensor> cudnn_convolution_transpose_backward(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
   }
 
   return std::tuple<Tensor, Tensor>{
