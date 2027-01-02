@@ -4,6 +4,7 @@ import collections
 import contextlib
 import dis
 import functools
+import gc
 import inspect
 import types
 import unittest
@@ -22,6 +23,7 @@ from torch._dynamo.variables.tensor import TensorVariable
 from torch._guards import ReconstructionStatus
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    disable_gc,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
@@ -106,21 +108,23 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             codegen = PyCodegen(tx.output.root_tx)
             guards = set(tx.output.guards)
             options = tx.output.code_options.copy()
-            globals_before = {
-                name: id(item) for name, item in tx.output.global_scope.items()
-            }
-            imports = tx._import_source_memo.copy()
-            for _ in range(2):
-                self.assertIs(
-                    codegen.can_reconstruct(value, allow_cache=False),
-                    ReconstructionStatus.PROVEN,
-                )
-            self.assertEqual(set(tx.output.guards), guards)
-            self.assertEqual(tx.output.code_options, options)
-            self.assertEqual(
-                {name: id(item) for name, item in tx.output.global_scope.items()},
-                globals_before,
-            )
+            gc.collect()
+            with disable_gc():
+                globals_before = {
+                    name: id(item) for name, item in tx.output.global_scope.items()
+                }
+                imports = tx._import_source_memo.copy()
+                for _ in range(2):
+                    self.assertIs(
+                        codegen.can_reconstruct(value, allow_cache=False),
+                        ReconstructionStatus.PROVEN,
+                    )
+                self.assertEqual(set(tx.output.guards), guards)
+                self.assertEqual(tx.output.code_options, options)
+                globals_after = {
+                    name: id(item) for name, item in tx.output.global_scope.items()
+                }
+            self.assertEqual(globals_after, globals_before)
             self.assertEqual(tx._import_source_memo, imports)
             self.assertEqual(codegen._output, [])
             self.assertEqual(codegen.tempvars, {})
