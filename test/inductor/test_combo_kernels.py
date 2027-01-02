@@ -1082,8 +1082,9 @@ class ComboKernelTests(TestCase):
         def fn(a, b):
             return a.sum(dim=-1), b.sum(dim=-1)
 
+        # R0_BLOCKs less than 4x apart, so that they share a combo either way.
         inps = [
-            torch.randn(1024, 64, device=GPU_TYPE),
+            torch.randn(1024, 256, device=GPU_TYPE),
             torch.randn(1024, 512, device=GPU_TYPE),
         ]
         out_eager = fn(*inps)
@@ -1092,7 +1093,7 @@ class ComboKernelTests(TestCase):
         torch.testing.assert_close(out_eager, out_compiled, atol=1e-4, rtol=1e-4)
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
         if torch._inductor.config.combo_kernel_per_subkernel_blocks:
-            FileCheck().check("R0_BLOCK: tl.constexpr = 64").check(
+            FileCheck().check("R0_BLOCK: tl.constexpr = 256").check(
                 "R0_BLOCK: tl.constexpr = 512"
             ).run(code[0])
         else:
@@ -1135,6 +1136,49 @@ class ComboKernelTests(TestCase):
             self.assertListEqual(
                 kernels, [("persistent_reduction", [512, 768]), ("reduction", [2048])]
             )
+
+    @requires_gpu_and_triton
+    def test_persistent_reductions_of_very_different_widths_are_separated(self):
+        class TwoNorms(torch.nn.Module):
+            def __init__(self, narrow, wide):
+                super().__init__()
+                self.narrow = torch.nn.LayerNorm(narrow)
+                self.wide = torch.nn.LayerNorm(wide)
+
+            def forward(self, x, y):
+                return self.narrow(x), self.wide(y)
+
+        def compile_norms(narrow, wide):
+            model = TwoNorms(narrow, wide).to(GPU_TYPE)
+            x = torch.randn(32768, narrow, device=GPU_TYPE)
+            y = torch.randn(8192, wide, device=GPU_TYPE)
+            torch._dynamo.reset()
+            # multi_kernel would change which reductions are persistent.
+            with (
+                torch.no_grad(),
+                torch._inductor.config.patch("triton.multi_kernel", 0),
+            ):
+                out, kernels = run_and_get_kernels(torch.compile(model), x, y)
+                self.assertEqual(out, model(x, y))
+            return kernels
+
+        def check_persistent(kernel, num_norms):
+            FileCheck().check_count("r0_numel = ", num_norms, exactly=True).run(kernel)
+            FileCheck().check("triton_heuristics.persistent_reduction").run(kernel)
+
+        # Sharing a combo, the 160-wide norm would run at the XBLOCK and num_warps
+        # of the 768-wide one: R0_BLOCK 256 vs. 1024.
+        kernels = compile_norms(160, 768)
+        if torch._inductor.config.combo_kernel_per_subkernel_blocks:
+            (kernel,) = kernels
+            check_persistent(kernel, 2)
+        else:
+            self.assertEqual(len(kernels), 2)
+            for kernel in kernels:
+                check_persistent(kernel, 1)
+        # R0_BLOCK 512 vs. 1024 still share a combo.
+        (kernel,) = compile_norms(320, 768)
+        check_persistent(kernel, 2)
 
     @requires_gpu_and_triton
     def test_very_large_short_reduction_runs_standalone(self):
@@ -3354,8 +3398,9 @@ class ComboKernelTestsMaxAutotune(TestCase):
         def fn(a, b):
             return a.sum(-1), b.sum(-1)
 
+        # R0_BLOCKs less than 4x apart, so that they share a combo either way.
         inps = [
-            torch.rand(32, 256, device=GPU_TYPE),
+            torch.rand(32, 512, device=GPU_TYPE),
             torch.rand(32, 1024, device=GPU_TYPE),
         ]
         with torch._inductor.config.patch(

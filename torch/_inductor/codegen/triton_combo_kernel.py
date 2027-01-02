@@ -81,6 +81,34 @@ def _size_hint(expr: _IntLike) -> int:
     return V.graph.sizevars.optimization_hint(expr, fallback=1)
 
 
+# A combo kernel without per-subkernel blocks launches all its persistent reductions
+# with the XBLOCK and num_warps of the widest one. Persistent configs keep
+# XBLOCK * R0_BLOCK within a fixed budget and step XBLOCK by about 4x, so a member
+# whose R0_BLOCK is 4x narrower than the widest one's would pick a larger XBLOCK
+# on its own, and running it at the wide config can make it several times slower.
+PERSISTENT_R0_BLOCK_RATIO_LIMIT = 4
+
+
+def _split_persistent_by_r0_block(
+    nodes: list[BaseSchedulerNode],
+    node_info_map: dict[BaseSchedulerNode, NodeInfo],
+) -> list[list[BaseSchedulerNode]]:
+    """Splits persistent reductions into groups whose R0_BLOCKs are less than
+    PERSISTENT_R0_BLOCK_RATIO_LIMIT apart, keeping their order."""
+    r0_blocks = {n: next_power_of_2(_size_hint(node_info_map[n].rnumel)) for n in nodes}
+    # Each group starts at the narrowest R0_BLOCK not yet placed.
+    group_start: dict[int, int] = {}
+    start = 0
+    for r0_block in sorted(OrderedSet(r0_blocks.values())):
+        if not start or r0_block >= start * PERSISTENT_R0_BLOCK_RATIO_LIMIT:
+            start = r0_block
+        group_start[r0_block] = start
+    groups: dict[int, list[BaseSchedulerNode]] = {}
+    for n in nodes:
+        groups.setdefault(group_start[r0_blocks[n]], []).append(n)
+    return list(groups.values())
+
+
 def _node_partition_log_context(
     node: BaseSchedulerNode, node_info_map: dict[BaseSchedulerNode, NodeInfo]
 ) -> tuple[Any, ...]:
@@ -164,7 +192,9 @@ def _default_custom_combo_kernel_horizontal_partition(
         3) large reduce nodes (numel * rnumel greater than LARGE_NUMELS) are separated from other nodes.
            With benchmark_combo_kernel, only long ones (rnumel > 2048) are.
         4) without benchmark_combo_kernel or per-subkernel blocks, persistent and
-           non-persistent reduce nodes are separated from each other.
+           non-persistent reduce nodes are separated from each other, and so are
+           persistent reduce nodes whose R0_BLOCKs differ by
+           PERSISTENT_R0_BLOCK_RATIO_LIMIT or more.
     """
 
     if len(nodes) < 1:
@@ -249,6 +279,16 @@ def _default_custom_combo_kernel_horizontal_partition(
                 [n for n in group if node_info_map[n].is_persistent_reduction == p]
                 for group in reduction_partitions
                 for p in (True, False)
+            ]
+            # Those of the persistent reductions come from the widest one.
+            reduction_partitions = [
+                split
+                for group in reduction_partitions
+                for split in (
+                    _split_persistent_by_r0_block(group, node_info_map)
+                    if group and node_info_map[group[0]].is_persistent_reduction
+                    else [group]
+                )
             ]
         nodes_per_ndim.extend(g for g in (not_reduction, *reduction_partitions) if g)
 
