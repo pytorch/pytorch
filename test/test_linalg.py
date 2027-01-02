@@ -6804,6 +6804,9 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         if TEST_WITH_ROCM:
             for m in (1, 8, 16, 17):
                 _test(m, k, n, use_transpose_a, use_transpose_b, True)
+            with blas_library_context("cublas"):
+                for m in (1, 8, 16, 17):
+                    _test(m, k, n, use_transpose_a, use_transpose_b, True)
         else:
             if not use_transpose_a and use_transpose_b:
                 if SM80OrLater or SM70 or SM75:
