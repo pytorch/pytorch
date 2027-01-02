@@ -257,6 +257,8 @@ def generate_aoti_kernel_config_header(kernel_names: list[str]) -> str:
 TRITON_SIGNATURE_TO_CPP = {
     "i32": "int32_t",
     "i64": "int64_t",
+    "fp16": "at::Half",
+    "bf16": "at::BFloat16",
     "fp32": "float",
     "fp64": "double",
 }

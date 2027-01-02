@@ -5433,6 +5433,13 @@ class PythonWrapperCodegen(CodeGen):
             use_fp64_for_python_float=False,
             equal_to_1_exclusions=do_not_specialize,
         )
+        # Triton types a float scalar by its parameter's annotation (e.g.
+        # `alpha: tl.float16`) when there is one.
+        for param in kernel.params:
+            if triton_signature.get(param.name) in ("fp32", "fp64") and (
+                param.annotation_type in ("fp16", "bf16", "fp32", "fp64")
+            ):
+                triton_signature[param.name] = param.annotation_type
         device = V.graph.get_current_device_or_throw()
         device_props = triton_meta_device_props(device)
         triton_meta: TritonMeta = {
