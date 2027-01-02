@@ -14632,6 +14632,42 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ),
         )
 
+    def test_softmax_backward_data_input_dtype(self):
+        from torch._inductor.decomposition import decompositions
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        for g_dt, o_dt, in_dt in (
+            (torch.float32, torch.float32, torch.float16),
+            (torch.float32, torch.float32, torch.bfloat16),
+            (torch.float16, torch.float16, torch.float32),
+            (torch.bfloat16, torch.bfloat16, torch.float32),
+            (torch.float16, torch.float16, torch.float16),
+            (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        ):
+            with FakeTensorMode() as fm:
+                g = fm.from_tensor(torch.randn(2, 3, dtype=g_dt, device=self.device))
+                o = fm.from_tensor(torch.randn(2, 3, dtype=o_dt, device=self.device))
+                out = decompositions[aten._softmax_backward_data.default](
+                    g, o, -1, in_dt
+                )
+                self.assertEqual(out.dtype, in_dt)
+
+        if self.device == "cuda":
+
+            def fn(a, b):
+                return aten._softmax_backward_data(
+                    a, b, dim=-1, input_dtype=torch.float16
+                )
+
+            g = torch.randn(10, 10, dtype=torch.float32, device=self.device)
+            o = torch.softmax(
+                torch.randn(10, 10, dtype=torch.float32, device=self.device), dim=-1
+            )
+            eager = fn(g, o)
+            compiled = torch.compile(fn)(g, o)
+            self.assertEqual(compiled.dtype, torch.float16)
+            self.assertEqual(compiled, eager)
+
     @skip_if_device(
         lambda device: device == "cpu", "conv2d randn ordering requires CUDA"
     )
