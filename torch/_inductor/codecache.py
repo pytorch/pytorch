@@ -686,23 +686,20 @@ def write_atomic(
 @contextlib.contextmanager
 def publish_atomically(path: str) -> Generator[str, None, None]:
     """
-    Yields a temporary path beside ``path`` to write the file to, then moves it to
-    ``path`` with ``os.replace``, so a concurrent reader of ``path`` finds the old
-    file or the complete new one, never a partial one. The temporary name keeps
-    ``path``'s extension.
+    Yields a path with ``path``'s file name in a new private directory beside it,
+    then moves the file written there to ``path`` with ``os.replace``, so a
+    concurrent reader of ``path`` finds the old file or the complete new one, never
+    a partial one. Keeping the file name keeps what is derived from it, such as a
+    package's archive name.
     """
-    base = os.path.basename(path)
-    tmp = os.path.join(
-        os.path.dirname(path),
-        f".{base}.{os.getpid()}.{threading.get_ident()}{os.path.splitext(base)[1]}",
-    )
+    dirname, basename = os.path.split(os.path.abspath(path))
+    tmp_dir = tempfile.mkdtemp(prefix=f".{basename}.", dir=dirname)
     try:
-        yield tmp
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(tmp)
-        raise
+        tmp_path = os.path.join(tmp_dir, basename)
+        yield tmp_path
+        os.replace(tmp_path, path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @dataclasses.dataclass
@@ -4216,13 +4213,13 @@ end
 
                 # Concurrent compiles of this model write the same library path,
                 # and its readers (packaging, loading) don't take the lock: link
-                # under a temporary name and append the weights before the rename.
+                # to a private copy and append the weights before publishing it.
                 for so_path, so_srcs, so_options in so_links:
                     with publish_atomically(so_path) as tmp_so:
                         CppBuilder(
-                            name=Path(tmp_so).stem,
+                            name=Path(so_path).stem,
                             sources=so_srcs,
-                            output_dir=output_dir,
+                            output_dir=os.path.dirname(tmp_so),
                             BuildOption=so_options,
                         ).build()
                         if use_mmap_weights:
