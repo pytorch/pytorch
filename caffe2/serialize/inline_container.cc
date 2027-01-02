@@ -9,6 +9,7 @@
 #include <ostream>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 #include <c10/core/Allocator.h>
 #include <c10/core/CPUAllocator.h>
@@ -928,16 +929,24 @@ void PyTorchStreamWriter::valid(const char* what, const char* info) {
 
 void PyTorchStreamWriter::writeSerializationId() {
   // Serialization id is computed based on all files written, and is composed of
-  // 1) a combined hash of record name hashes
+  // 1) a combined crc32 of the sorted record names
   // 2) a combined crc32 of the record uncompressed data
   // This is best effort to create a fixed-length, unique and deterministic id
   // for the serialized files without incurring additional computation overhead.
   if (files_written_.find(kSerializationIdRecordName) == files_written_.end()) {
+    // The iteration order of files_written_ and std::hash both depend on the
+    // standard library, using them would give a different id per platform.
+    std::vector<std::string> record_names(
+        files_written_.begin(), files_written_.end());
+    std::sort(record_names.begin(), record_names.end());
     uint64_t combined_record_name_hash = 0;
-    for (const std::string& record_name : files_written_) {
-      size_t record_name_hash = c10::hash<std::string>{}(record_name);
+    for (const std::string& record_name : record_names) {
+      const auto record_name_crc32 = mz_crc32(
+          MZ_CRC32_INIT,
+          reinterpret_cast<const mz_uint8*>(record_name.data()),
+          record_name.size());
       combined_record_name_hash =
-          c10::hash_combine(combined_record_name_hash, record_name_hash);
+          c10::hash_combine(combined_record_name_hash, record_name_crc32);
     }
     std::ostringstream serialization_id_oss;
     serialization_id_oss << std::setfill('0') << std::setw(20)
