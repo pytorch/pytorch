@@ -6511,7 +6511,6 @@ def allclose(
 
 def equal(a: TensorLikeType, b: TensorLikeType) -> bool:
     utils.check_same_device(a, b, allow_cpu_scalar_tensors=False)
-    utils.check_same_dtype(a, b)
 
     # Shape check
     if a.ndim != b.ndim:

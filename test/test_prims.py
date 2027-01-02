@@ -530,6 +530,19 @@ class TestRefs(TestCase):
         expect = torch.unbind(a, 1)
         self.assertEqual(actual, expect)
 
+    def test_equal_mixed_dtypes(self, device):
+        a = torch.tensor([1, 2], dtype=torch.int32, device=device)
+        b = torch.tensor([1, 2], dtype=torch.int64, device=device)
+        self.assertTrue(refs.equal(a, b))
+        self.assertEqual(refs.equal(a, b), torch.equal(a, b))
+        c = torch.tensor([1 + 1j], device=device)
+        d = torch.tensor([1.0], device=device)
+        self.assertTrue(refs.equal(c, d))
+        self.assertEqual(refs.equal(c, d), torch.equal(c, d))
+        e = torch.tensor([1, 3], dtype=torch.int64, device=device)
+        self.assertFalse(refs.equal(a, e))
+        self.assertEqual(refs.equal(a, e), torch.equal(a, e))
+
     def test_logspace_with_complex_input(self, device):
         actual = refs.logspace(2, 10 + 5j, steps=5, device=device)
         expect = torch.logspace(2, 10 + 5j, steps=5, device=device)
