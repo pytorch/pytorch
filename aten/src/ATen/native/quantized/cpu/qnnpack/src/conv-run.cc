@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <numeric>
+#include <vector>
 
 namespace qnnpack {
 
@@ -263,12 +264,15 @@ static void compute_dwconv2d_multiipass(
     size_t image,
     size_t output_y) {
   const size_t output_height = context->output_height;
-  PYTORCH_QNNP_ALIGN(16)
-#ifdef _MSC_VER
-  int32_t* multipass_acc = (int32_t*)_malloca(sizeof(int32_t) * context->group_stride);
-#else
-  int32_t multipass_acc[context->group_stride];
-#endif
+  std::vector<int32_t> multipass_acc_storage(
+      context->group_stride + 16 / sizeof(int32_t));
+  void* multipass_acc_ptr = multipass_acc_storage.data();
+  size_t multipass_acc_space = multipass_acc_storage.size() * sizeof(int32_t);
+  int32_t* multipass_acc = static_cast<int32_t*>(std::align(
+      16,
+      sizeof(int32_t) * context->group_stride,
+      multipass_acc_ptr,
+      multipass_acc_space));
 
   context->multipass_ukernel(
       context->groups,
@@ -284,9 +288,6 @@ static void compute_dwconv2d_multiipass(
       context->output_col_increment,
       &context->quantization_params);
 
-#ifdef _MSC_VER
-  _freea(multipass_acc);
-#endif
 }
 
 static void compute_dwconv3d_multiipass(
@@ -294,13 +295,15 @@ static void compute_dwconv3d_multiipass(
     size_t image,
     size_t output_z) {
   const size_t output_depth = context->output_depth;
-  PYTORCH_QNNP_ALIGN(16)
-#ifdef _MSC_VER
-  int32_t* multipass_acc =
-      (int32_t*)_malloca(sizeof(int32_t) * context->group_stride);
-#else
-  int32_t multipass_acc[context->group_stride];
-#endif
+  std::vector<int32_t> multipass_acc_storage(
+      context->group_stride + 16 / sizeof(int32_t));
+  void* multipass_acc_ptr = multipass_acc_storage.data();
+  size_t multipass_acc_space = multipass_acc_storage.size() * sizeof(int32_t);
+  int32_t* multipass_acc = static_cast<int32_t*>(std::align(
+      16,
+      sizeof(int32_t) * context->group_stride,
+      multipass_acc_ptr,
+      multipass_acc_space));
 
   context->multipass_ukernel(
       context->groups,
@@ -318,9 +321,6 @@ static void compute_dwconv3d_multiipass(
       0,
       &context->quantization_params);
 
-#ifdef _MSC_VER
-  _freea(multipass_acc);
-#endif
 }
 
 struct QnnpackDeleter {
