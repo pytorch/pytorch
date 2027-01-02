@@ -1628,6 +1628,9 @@ bool canUseNativeReduceScatter(
     const at::Tensor& output,
     const at::Tensor& input,
     const ReduceOp& reduceOp) {
+  // All ranks must agree on device type, layout, per-chunk shapes, dtype,
+  // reduction and TORCH_GLOO_RS_ALLTOALL_MAX_BYTES. Mixing scalar and
+  // length-one chunks across ranks can otherwise select different collectives.
   // Timeouts are rank-local and must never select the collective. Limit the
   // exchange to CPU float32/float64 tensors with supported elementwise ops.
   const auto dtype = input.scalar_type();
@@ -1793,8 +1796,19 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
     TORCH_CHECK_EQ(outputTensors[i].dtype(), inputTensors[i].dtype());
     TORCH_CHECK(
         !outputShape.empty(),
-        "reduce_scatter_single requires non-scalar output");
-    TORCH_CHECK_EQ(inputShape.size(), outputShape.size());
+        "ProcessGroupGloo::reduce_scatter_single_coalesced: expected a "
+        "non-scalar output at index ",
+        i);
+    TORCH_CHECK(
+        inputShape.size() == outputShape.size(),
+        "ProcessGroupGloo::reduce_scatter_single_coalesced: input and output "
+        "must have the same number of dimensions at index ",
+        i,
+        " (got ",
+        inputShape.size(),
+        " and ",
+        outputShape.size(),
+        ")");
     TORCH_CHECK_EQ(outputShape[0] * worldSize, inputShape[0]);
     for (const auto j : c10::irange(1, outputShape.size())) {
       TORCH_CHECK_EQ(outputShape[j], inputShape[j]);
