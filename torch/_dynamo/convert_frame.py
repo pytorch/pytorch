@@ -488,26 +488,7 @@ class ConvertFrameAssert:
         initial_global_state = GlobalStateGuard()
 
         compile_id = get_compile_id(frame_state)
-        frame_id = compile_id.frame_id
-
-        signpost_event(
-            "dynamo",
-            "_convert_frame_assert._compile",
-            {
-                "co_name": code.co_name,
-                "frame_id": frame_id,
-                "compile_id": str(compile_id),
-                "co_filename": code.co_filename,
-                "co_firstlineno": code.co_firstlineno,
-                "cache_size": cache_size.num_cache_entries_with_same_id_matched_objs,
-                "accumulated_cache_size": cache_size.num_cache_entries,
-            },
-        )
-
-        # Record traced frames, skipping Dynamo generated ones.
-        if not code.co_name.startswith(TORCH_DYNAMO_RESUME_IN_PREFIX):
-            info = f"{code.co_name} {code.co_filename}:{code.co_firstlineno}"
-            dynamo_tls.traced_frame_infos.append(info)
+        _record_compile_start(code, compile_id, cache_size)
 
         try:
             compile_ctx = compile_context(CompileContext(compile_id))
@@ -551,6 +532,31 @@ class ConvertFrameAssert:
             # Record that the dynamo package has changed
             DynamoCache.record_package(self._package)
         return result
+
+
+def _record_compile_start(
+    code: CodeType, compile_id: CompileId, cache_size: CacheSizeRelevantForFrame
+) -> None:
+    frame_id = compile_id.frame_id
+
+    signpost_event(
+        "dynamo",
+        "_convert_frame_assert._compile",
+        {
+            "co_name": code.co_name,
+            "frame_id": frame_id,
+            "compile_id": str(compile_id),
+            "co_filename": code.co_filename,
+            "co_firstlineno": code.co_firstlineno,
+            "cache_size": cache_size.num_cache_entries_with_same_id_matched_objs,
+            "accumulated_cache_size": cache_size.num_cache_entries,
+        },
+    )
+
+    # Record traced frames, skipping Dynamo generated ones.
+    if not code.co_name.startswith(TORCH_DYNAMO_RESUME_IN_PREFIX):
+        info = f"{code.co_name} {code.co_filename}:{code.co_firstlineno}"
+        dynamo_tls.traced_frame_infos.append(info)
 
 
 def convert_frame_assert(
@@ -2548,6 +2554,25 @@ class CatchErrorsWrapper:
             add_skip_reason(result.skip_reason, frame)
         return result
 
+    def _ddp_optimizer_callback(
+        self, ddp_module: DistributedDataParallel
+    ) -> ConvertFrameProtocol:
+        """The callback that compiles a frame of `ddp_module` with a DDPOptimizer
+        in front of the backend."""
+        from torch._dynamo.backends.distributed import DDPOptimizer
+
+        ddp_optimizer = DDPOptimizer(
+            bucket_bytes_cap=ddp_module.bucket_bytes_cap,
+            backend_compile_fn=self._torchdynamo_orig_backend._torchdynamo_orig_backend,  # type: ignore[attr-defined]
+        )
+        if not hasattr(self._torchdynamo_orig_backend, "_clone_with_backend"):
+            raise AssertionError(
+                "DDPOptimizer only supports callback fns that know how to clone themselves."
+            )
+        return self._torchdynamo_orig_backend._clone_with_backend(
+            ddp_optimizer.compile_fn,
+        )
+
     def __call__(
         self,
         frame: DynamoFrameType,
@@ -2639,23 +2664,7 @@ class CatchErrorsWrapper:
             ddp_module = DistributedDataParallel._get_active_ddp_module()
             if ddp_module:
                 with compile_lock:
-                    from torch._dynamo.backends.distributed import DDPOptimizer
-
-                    ddp_optimizer = DDPOptimizer(
-                        bucket_bytes_cap=ddp_module.bucket_bytes_cap,
-                        backend_compile_fn=self._torchdynamo_orig_backend._torchdynamo_orig_backend,  # type: ignore[attr-defined]
-                    )
-                    if not hasattr(
-                        self._torchdynamo_orig_backend, "_clone_with_backend"
-                    ):
-                        raise AssertionError(
-                            "DDPOptimizer only supports callback fns that know how to clone themselves."
-                        )
-                    hijacked_callback = (
-                        self._torchdynamo_orig_backend._clone_with_backend(
-                            ddp_optimizer.compile_fn,
-                        )
-                    )
+                    hijacked_callback = self._ddp_optimizer_callback(ddp_module)
                     return self._handle_skip(
                         hijacked_callback(frame, cache_entry, self.hooks, frame_state),
                         frame,
