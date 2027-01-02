@@ -1016,18 +1016,26 @@ def choose(
     out: OutArray | None = None,
     mode: NotImplementedType = "raise",
 ) -> torch.Tensor:
+    if len(choices) == 0:
+        raise ValueError("0-length sequence.")
+
+    a = _util.typecast_tensor(a, torch.int64, casting="safe")
+
     # First, broadcast elements of `choices`
     choices_t = torch.stack(torch.broadcast_tensors(*choices))
 
-    # Use an analog of `gather(choices, 0, a)` which broadcasts `choices` vs `a`:
-    # (taken from https://github.com/pytorch/pytorch/issues/9407#issuecomment-1427907939)
-    idx_list: list[torch.Tensor] = [
-        torch.arange(dim).view((1,) * i + (dim,) + (1,) * (choices_t.ndim - i - 1))
-        for i, dim in enumerate(choices_t.shape)
-    ]
+    if a.numel() > 0 and ((a < 0).any() or (a >= choices_t.shape[0]).any()):
+        raise ValueError("invalid entry in choice array")
 
-    idx_list[0] = a
-    return choices_t[tuple(idx_list)].squeeze(0)
+    result_shape = torch.broadcast_shapes(a.shape, choices_t.shape[1:])
+    num_choices = choices_t.shape[0]
+    choices_t = choices_t.reshape(
+        (num_choices,)
+        + (1,) * (len(result_shape) - (choices_t.ndim - 1))
+        + choices_t.shape[1:]
+    ).expand((num_choices,) + result_shape)
+
+    return torch.gather(choices_t, 0, a.expand(result_shape).unsqueeze(0)).squeeze(0)
 
 
 # ### unique et al. ###
