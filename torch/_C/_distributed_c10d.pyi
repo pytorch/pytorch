@@ -317,6 +317,14 @@ class PostHookArgs:
     group: ProcessGroup | None
     window: Window | None
 
+class _CheckpointReadCursor:
+    def next_batch(self, max_records: int) -> list[int]: ...
+
+def _plan_checkpoint_tensor_reads(
+    saved: list[tuple[torch.Size, torch.Size]],
+    requested: list[tuple[torch.Size, torch.Size]],
+) -> _CheckpointReadCursor | None: ...
+
 class Store:
     def set(self, key: str, value: str) -> None: ...
     def get(self, key: str) -> bytes: ...

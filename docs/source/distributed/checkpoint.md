@@ -8,6 +8,12 @@
 Distributed Checkpoint (DCP) supports loading and saving models from multiple ranks in parallel.
 It handles load-time resharding which enables saving in one cluster topology and loading into another.
 
+For large tensor load plans, DCP uses a native multidimensional index to find
+intersecting checkpoint shards. It emits read descriptors in batches while
+preserving the Python planner's order, including when stored chunks overlap.
+This changes load planning time and temporary descriptor memory. The storage
+format and tensor copy path are unchanged.
+
 DCP is different than `torch.save` and `torch.load` in a few significant ways:
 
 - It produces multiple files per checkpoint, with at least one per rank.
