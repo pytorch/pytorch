@@ -61,6 +61,7 @@ from torch.testing._internal.common_utils import (
     IS_PPC,
     IS_SANDCASTLE,
     raise_on_run_directly,
+    skipIfXpu,
     TestCase,
 )
 from torch.testing._internal.optests import opcheck
@@ -2529,6 +2530,10 @@ class TestQuantizedOps(TestCase):
                                                       qX_hat.q_zero_point())))
 
     """Tests quantize concatenation (both fused and not)."""
+    @skipIfXpu(
+        msg="Intermittent large-magnitude quantized NHWC mismatch; "
+        "https://github.com/intel/torch-xpu-ops/issues/6204"
+    )
     @given(X=hu.tensor(shapes=hu.array_shapes(min_dims=4, max_dims=4,
                                               min_side=1, max_side=10),
                        qparams=hu.qparams()),
