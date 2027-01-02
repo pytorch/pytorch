@@ -339,6 +339,46 @@ class TestGetCppTorchDeviceOptionsWindows(TestCase):
         self.assertIn("amdhip64", libraries)
 
 
+@instantiate_parametrized_tests
+class TestPythonRelatedDefinitions(TestCase):
+    @parametrize(
+        "is_windows,gil_disabled,expected",
+        [
+            subtest((True, 1, ["Py_GIL_DISABLED=1"]), name="windows_free_threaded"),
+            subtest((True, 0, []), name="windows_default"),
+            subtest((True, None, []), name="windows_no_config_var"),
+            subtest((False, 1, []), name="posix_free_threaded"),
+        ],
+    )
+    def test_py_gil_disabled_definition(self, is_windows, gil_disabled, expected):
+        config_vars = {"Py_GIL_DISABLED": gil_disabled}
+        with (
+            mock.patch.object(cpp_builder, "_IS_WINDOWS", is_windows),
+            mock.patch.object(
+                cpp_builder.sysconfig, "get_config_var", side_effect=config_vars.get
+            ),
+        ):
+            self.assertEqual(cpp_builder._get_python_related_definitions(), expected)
+
+    def test_definition_reaches_torch_options(self):
+        with mock.patch.object(
+            cpp_builder,
+            "_get_python_related_definitions",
+            return_value=["Py_GIL_DISABLED=1"],
+        ):
+            definitions, *_ = cpp_builder.get_cpp_torch_options(
+                cpp_compiler=cpp_builder.get_cpp_compiler(),
+                vec_isa=cpp_builder.invalid_vec_isa,
+                include_pytorch=False,
+                aot_mode=False,
+                use_relative_path=False,
+                use_mmap_weights=False,
+                use_mmap_weights_external=False,
+                cpp_stdlib="libstdc++",
+            )
+        self.assertIn("Py_GIL_DISABLED=1", definitions)
+
+
 class TestCppBuilder(TestCase):
     def test_device_interface_cpp_options(self) -> None:
         class MockDeviceInterface(DeviceInterface):
