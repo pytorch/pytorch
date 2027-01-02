@@ -10,11 +10,13 @@
 import json
 import os
 import pickle
+import stat
 import sys
 import tempfile
 import time
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -1286,6 +1288,164 @@ for backend_name, device_type in FR_HOOK_BACKENDS:
     globals()[f"{backend_name.capitalize()}FlightRecorderHookTest"] = (
         _make_fr_hook_test_class(backend_name, device_type)
     )
+
+
+class DebugInfoWriterFileTest(MultiProcessTestCase):
+    @property
+    def world_size(self):
+        return 1
+
+    def setUp(self):
+        super().setUp()
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "TORCH_FR_BUFFER_SIZE": "2000",
+                "TORCH_FR_DUMP_TEMP_FILE": os.path.join(self.tempdir.name, "trace_"),
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("TORCH_FR_DUMP_DYNAMIC_FILE_NAME", None)
+        self._spawn_processes()
+
+    def tearDown(self):
+        super().tearDown()
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _init_fake_hook(self):
+        dist.init_process_group("fake", world_size=1, rank=0, store=FakeStore())
+        hook = FlightRecorderHook.attach(dist.group.WORLD, [0])
+        path = os.environ["TORCH_FR_DUMP_TEMP_FILE"] + "0"
+        return hook, path, os.path.dirname(path), os.path.basename(path)
+
+    def _assert_no_temp_files(self, dirname, basename):
+        self.assertEqual(
+            [n for n in os.listdir(dirname) if n.startswith(f".{basename}.")], []
+        )
+
+    def test_atomic_replace_preserves_old_reader_and_mode(self):
+        hook, path, dirname, basename = self._init_fake_hook()
+        try:
+            t = torch.ones(4)
+            dump = torch._C._distributed_c10d._dump_fr_trace_file
+
+            dist.all_reduce(t)
+            dump(0, backend="fake")
+
+            if os.name == "posix":
+                # Keep an open handle to the first dump across the second dump to
+                # verify readers see the complete prior snapshot rather than a
+                # truncated file.
+                with open(path, "rb") as old_handle:
+                    old_umask = os.umask(0o022)
+                    try:
+                        for mode in (0o600, 0o660):
+                            ino_before = os.stat(path).st_ino
+                            os.chmod(path, mode)
+                            dist.broadcast(t, src=0)
+                            dump(0, backend="fake")
+                            st = os.stat(path)
+                            self.assertNotEqual(st.st_ino, ino_before)
+                            self.assertEqual(stat.S_IMODE(st.st_mode), mode)
+                    finally:
+                        os.umask(old_umask)
+                    old_names = [
+                        e["profiling_name"] for e in pickle.load(old_handle)["entries"]
+                    ]
+                    self.assertIn("fake:all_reduce", old_names)
+                    self.assertNotIn("fake:broadcast", old_names)
+            else:
+                dist.broadcast(t, src=0)
+                dump(0, backend="fake")
+
+            with open(path, "rb") as f:
+                new_names = [e["profiling_name"] for e in pickle.load(f)["entries"]]
+            self.assertIn("fake:broadcast", new_names)
+            self._assert_no_temp_files(dirname, basename)
+        finally:
+            hook.remove()
+
+    @unittest.skipIf(os.name != "posix", "requires POSIX directory permissions")
+    @unittest.skipIf(
+        os.name == "posix" and os.geteuid() == 0,
+        "root bypasses read-only directory permissions",
+    )
+    def test_fallback_in_readonly_dir(self):
+        hook, path, dirname, basename = self._init_fake_hook()
+        try:
+            t = torch.ones(4)
+            dump = torch._C._distributed_c10d._dump_fr_trace_file
+
+            dist.all_reduce(t)
+            dump(0, backend="fake")
+            ino_before = os.stat(path).st_ino
+            os.chmod(dirname, 0o555)
+            try:
+                dist.reduce(t, dst=0)
+                dump(0, backend="fake")
+            finally:
+                os.chmod(dirname, 0o700)
+            self.assertEqual(os.stat(path).st_ino, ino_before)
+            with open(path, "rb") as f:
+                self.assertIn(
+                    "fake:reduce",
+                    [e["profiling_name"] for e in pickle.load(f)["entries"]],
+                )
+            self._assert_no_temp_files(dirname, basename)
+        finally:
+            hook.remove()
+
+    @unittest.skipIf(os.name != "posix", "requires POSIX symlinks")
+    def test_symlink_target_direct_write(self):
+        hook, path, dirname, basename = self._init_fake_hook()
+        try:
+            dump = torch._C._distributed_c10d._dump_fr_trace_file
+
+            real_target = os.path.join(dirname, "real_trace_0")
+            with open(real_target, "wb"):
+                pass
+            os.symlink(real_target, path)
+            dist.barrier()
+            dump(0, backend="fake")
+            self.assertTrue(os.path.islink(path))
+            with open(real_target, "rb") as f:
+                self.assertIn(
+                    "fake:barrier",
+                    [e["profiling_name"] for e in pickle.load(f)["entries"]],
+                )
+            self._assert_no_temp_files(dirname, basename)
+        finally:
+            hook.remove()
+
+    def test_loader_ignores_stale_temp_files(self):
+        import argparse
+
+        from torch.distributed.flight_recorder.components.loader import read_dir
+
+        hook, _, dirname, basename = self._init_fake_hook()
+        try:
+            t = torch.ones(4)
+            dist.all_reduce(t)
+            torch._C._distributed_c10d._dump_fr_trace_file(0, backend="fake")
+
+            # Simulate a temp file left behind by a killed dump.
+            stale_tmp = os.path.join(dirname, f".{basename}.1234.5678.tmp")
+            with open(stale_tmp, "wb") as f:
+                f.write(b"truncated")
+
+            for prefix in ("trace_", None):
+                details, _ = read_dir(
+                    argparse.Namespace(trace_dir=dirname, prefix=prefix)
+                )
+                self.assertEqual(list(details.keys()), [basename])
+        finally:
+            hook.remove()
 
 
 class _NoResultWork(dist.Work):
