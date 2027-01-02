@@ -2179,6 +2179,126 @@ def _gradcheck_helper(
     return True
 
 
+def _gradgradcheck_fwd_over_fwd(
+    func, inputs, *, eps=1e-6, atol=1e-5, rtol=1e-3, fast_mode=False
+):
+    """Compare nested JVPs against finite differences of the first JVP."""
+    inputs = _as_tuple(inputs)
+    input_indices, primals = _get_inp_tensors(inputs)
+    if any(primal.layout != torch.strided for primal in primals):
+        raise ValueError("Forward-over-forward AD requires strided tensor inputs.")
+    _check_inputs(inputs)
+    g_cpu = torch.Generator(device="cpu")
+    tangents = tuple(
+        torch.empty_like(x, device="cpu").normal_(generator=g_cpu).to(x.device)
+        for x in primals
+    )
+    tangents = tuple(
+        tangent.conj() if primal.is_conj() else tangent
+        for tangent, primal in zip(tangents, primals)
+    )
+    # Real coordinates also cover non-holomorphic functions of complex inputs.
+    real_inputs = tuple(
+        (
+            torch.view_as_real(x.conj().clone() if x.is_conj() else x)
+            if x.is_complex()
+            else x
+        )
+        .detach()
+        .requires_grad_()
+        for x in primals
+    )
+
+    def fn(*args):
+        full_inputs = list(inputs)
+        for i, arg in zip(input_indices, args):
+            full_inputs[i] = arg
+        outputs = _as_tuple(func(*full_inputs))
+        if not all(isinstance(output, torch.Tensor) for output in outputs):
+            raise ValueError(
+                "Forward-over-forward AD expects a Tensor or a flat tuple/list of Tensors."
+            )
+        if any(output.layout != torch.strided for output in outputs):
+            raise ValueError("Forward-over-forward AD requires strided tensor outputs.")
+        return tuple(filter(_is_float_or_complex_tensor, outputs))
+
+    def first_jvp(*args):
+        args = tuple(
+            torch.view_as_complex(arg) if primal.is_complex() else arg
+            for arg, primal in zip(args, primals)
+        )
+        args = tuple(
+            arg.conj() if primal.is_conj() else arg
+            for arg, primal in zip(args, primals)
+        )
+        return torch.func.jvp(fn, args, tangents)[1]
+
+    if not fn(*primals):
+        return True
+
+    outputs = first_jvp(*real_inputs)
+    _check_outputs(outputs)
+    all_u = []
+    if fast_mode:
+        _, all_u, _ = _make_vectors(real_inputs, outputs, use_forward_ad=True)
+        numerical = _get_numerical_vJu(
+            first_jvp,
+            real_inputs,
+            range(len(real_inputs)),
+            outputs,
+            all_u,
+            None,
+            eps,
+            is_forward_ad=True,
+        )
+    else:
+        numerical = _get_numerical_jacobian(
+            first_jvp, real_inputs, outputs, eps=eps, is_forward_ad=True
+        )
+
+    outer_tangents = tuple(
+        torch.zeros_like(x, memory_format=torch.contiguous_format) for x in real_inputs
+    )
+    for i, tangent in enumerate(outer_tangents):
+        if tangent.numel() == 0:
+            continue
+        for k in range(1 if fast_mode else tangent.numel()):
+            if fast_mode:
+                tangent.copy_(all_u[i].reshape_as(tangent))
+            else:
+                tangent.view(-1)[k] = 1
+            # Both levels must use torch.func.jvp: low-level dual levels cannot nest.
+            analytical = torch.func.jvp(first_jvp, real_inputs, outer_tangents)[1]
+            for j, (actual, expected) in enumerate(zip(analytical, numerical[i])):
+                if actual.dtype != outputs[j].dtype:
+                    raise GradcheckError(
+                        f"Forward-over-forward AD: output {j} tangent dtype "
+                        f"{actual.dtype} does not match first JVP dtype {outputs[j].dtype}."
+                    )
+                expected = expected if fast_mode else expected[k]
+                actual = actual.reshape(-1)
+                tolerance = _adjusted_atol(atol, all_u[i], None) if fast_mode else atol
+                if not _allclose_with_type_promotion(actual, expected, rtol, tolerance):
+                    raise GradcheckError(
+                        "Forward-over-forward AD: "
+                        + (
+                            ""
+                            if fast_mode
+                            else f"input element {k} (real coordinates for complex inputs): "
+                        )
+                        + _get_notallclose_msg(
+                            actual,
+                            expected,
+                            j,
+                            input_indices[i],
+                            None,
+                            is_forward_ad=True,
+                        )
+                    )
+            tangent.zero_()
+    return True
+
+
 def gradgradcheck(
     func: Callable[..., _TensorOrTensors],  # See Note [VarArg of Tensors]
     inputs: _TensorOrTensors,
