@@ -346,6 +346,8 @@ class Capability:
 
         fp8 = "dtype.fp8"
         bf16 = "dtype.bf16"
+        # Device-side FP64 arithmetic, beyond storing or copying float64 tensors.
+        fp64 = "dtype.fp64"
 
     class attention:
         """Attention backend capabilities."""
@@ -441,12 +443,18 @@ class DeviceTypeTestBase(TestCase):
     #   ignored for now.
     test_exclusions: ClassVar[dict[str, Any] | None] = None
 
-    # Returns the capability map used by @requires_capabilities.
-    # Subclasses (CPUTestBase, CUDATestBase, etc.) override _capabilities() to
-    # declare supported capabilities. This method evaluates the support checks.
     @classmethod
-    def get_capabilities(cls) -> dict[str, bool]:
-        return {k: bool(fn()) for k, fn in cls._capabilities().items()}
+    def get_capabilities(cls, *, only: set[str] | None = None) -> dict[str, bool]:
+        """Evaluate declared capabilities, optionally limiting device queries to ``only``.
+
+        Undeclared keys are absent from the result. With no filter, evaluate
+        every capability declared by the device's ``_capabilities()`` method.
+        """
+        return {
+            key: bool(check())
+            for key, check in cls._capabilities().items()
+            if only is None or key in only
+        }
 
     # Returns a capability map from capability identifier to a callable that
     # determines whether the current device supports it.
@@ -876,6 +884,7 @@ class CPUTestBase(DeviceTypeTestBase):
         return {
             Capability.dtype.fp8: lambda: True,
             Capability.dtype.bf16: lambda: True,
+            Capability.dtype.fp64: lambda: True,
             Capability.attention.flash_attention: lambda: True,
             Capability.attention.mem_efficient_attention: lambda: False,
             Capability.attention.flex_attention: lambda: (
@@ -908,6 +917,7 @@ class CUDATestBase(DeviceTypeTestBase):
         return {
             Capability.dtype.fp8: lambda: PLATFORM_SUPPORTS_FP8,
             Capability.dtype.bf16: lambda: PLATFORM_SUPPORTS_BF16,
+            Capability.dtype.fp64: lambda: True,
             Capability.attention.flash_attention: lambda: (
                 PLATFORM_SUPPORTS_FLASH_ATTENTION
             ),
@@ -1017,6 +1027,7 @@ class MPSTestBase(DeviceTypeTestBase):
         return {
             Capability.dtype.fp8: lambda: False,
             Capability.dtype.bf16: lambda: True,
+            Capability.dtype.fp64: lambda: False,
             Capability.attention.flash_attention: lambda: False,
             Capability.attention.mem_efficient_attention: lambda: False,
             Capability.attention.flex_attention: lambda: (
@@ -1038,6 +1049,9 @@ class XPUTestBase(DeviceTypeTestBase):
         return {
             Capability.dtype.fp8: lambda: True,
             Capability.dtype.bf16: lambda: True,
+            Capability.dtype.fp64: lambda: (
+                torch.xpu.is_available() and torch.xpu.get_device_properties().has_fp64
+            ),
             Capability.attention.flash_attention: lambda: (
                 PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
             ),
@@ -1308,11 +1322,16 @@ def get_desired_device_type_test_bases(
     )
 
 
+_DEFAULT_GET_CAPABILITIES = inspect.getattr_static(
+    DeviceTypeTestBase, "get_capabilities"
+)
+
+
 def requires_capabilities(*caps: str):
     """Declare that a test method requires device capabilities.
 
-    Wraps the test to call ``type(self).get_capabilities()`` at runtime
-    and skip if any required capability is unsupported by the device.
+    Check the requested capabilities at runtime and skip the test if any
+    of them is unsupported by the device.
 
     Raises AssertionError if a capability is not declared in the
     device's ``_capabilities()`` map.
@@ -1322,7 +1341,15 @@ def requires_capabilities(*caps: str):
     def decorator(fn):
         @wraps(fn)
         def wrapper(self, *args, **kwargs):
-            device_caps = type(self).get_capabilities()
+            cls = type(self)
+            if (
+                inspect.getattr_static(cls, "get_capabilities")
+                is _DEFAULT_GET_CAPABILITIES
+            ):
+                device_caps = cls.get_capabilities(only=caps_set)
+            else:
+                # Existing backends may override the no-argument getter.
+                device_caps = cls.get_capabilities()
 
             unsupported = set()
             missing = set()

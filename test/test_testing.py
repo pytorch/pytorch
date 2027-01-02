@@ -48,7 +48,8 @@ from torch.testing._internal.common_cuda import (
     has_device_side_assert,
 )
 from torch.testing._internal.common_device_type import \
-    (PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY, PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY, dtypes,
+    (Capability, CUDATestBase, XPUTestBase, requires_capabilities,
+     PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY, PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY, dtypes,
      get_device_type_test_bases, instantiate_device_type_tests, onlyCPU, onlyCUDA, onlyNativeDeviceTypes,
      deviceCountAtLeast, ops, expectedFailureMeta, OpDTypes, skipCPUIf, skipCUDAIf, skipCUDAIfNoMagma, skipIf,
      DeviceTypeTestBase, PrivateUse1TestBase, preserves_device_selection, MPSTestBase, CPUTestBase, onlyAccelerator)
@@ -4739,6 +4740,107 @@ class TestOpInfoSampleFunctions(TestCase):
         # Test op.error_inputs doesn't generate multiple inputs when called
         samples = op.error_inputs(device)
         self.assertIsInstance(samples, Iterator)
+
+
+class TestFP64Capability(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_fp64_declarations(self):
+        fp64 = Capability.dtype.fp64
+        for base, expected in (
+            (CPUTestBase, True),
+            (CUDATestBase, True),
+            (MPSTestBase, False),
+        ):
+            with self.subTest(device=base.device_type):
+                self.assertEqual(base.get_capabilities(only={fp64}), {fp64: expected})
+
+    def test_xpu_queries_only_requested_capabilities(self):
+        bf16 = Capability.dtype.bf16
+
+        @requires_capabilities(bf16)
+        def run(test):
+            return True
+
+        device = XPUTestBase()
+        with (
+            unittest.mock.patch.object(torch.xpu, "is_available") as available,
+            unittest.mock.patch.object(
+                torch.xpu, "get_device_properties"
+            ) as properties,
+        ):
+            self.assertEqual(device.get_capabilities(only={bf16}), {bf16: True})
+            self.assertTrue(run(device))
+            available.assert_not_called()
+            properties.assert_not_called()
+
+    def test_xpu_fp64_tracks_current_device(self):
+        @requires_capabilities(Capability.dtype.fp64)
+        def run(test):
+            return True
+
+        device = XPUTestBase()
+        with (
+            unittest.mock.patch.object(
+                torch.xpu, "is_available", return_value=False
+            ) as available,
+            unittest.mock.patch.object(
+                torch.xpu, "get_device_properties"
+            ) as properties,
+        ):
+            with self.assertRaises(unittest.SkipTest):
+                run(device)
+            properties.assert_not_called()
+
+            available.return_value = True
+            properties.return_value.has_fp64 = True
+            self.assertTrue(run(device))
+            properties.assert_called_once_with()
+            properties.return_value.has_fp64 = False
+            with self.assertRaises(unittest.SkipTest):
+                run(device)
+
+    def test_privateuse1_fp64(self):
+        fp64 = Capability.dtype.fp64
+        declarations = {}
+
+        class Backend(PrivateUse1TestBase):
+            @classmethod
+            def _capabilities(cls):
+                return declarations
+
+        @requires_capabilities(fp64)
+        def run(test):
+            return True
+
+        device = Backend()
+        self.assertIsNone(device.get_capabilities().get(fp64))
+        with self.assertRaisesRegex(AssertionError, "has not declared capabilities"):
+            run(device)
+
+        declarations = {fp64: lambda: False}
+        self.assertIs(device.get_capabilities()[fp64], False)
+        with self.assertRaises(unittest.SkipTest):
+            run(device)
+        declarations = {fp64: lambda: True}
+        self.assertIs(device.get_capabilities()[fp64], True)
+        self.assertTrue(run(device))
+
+    def test_missing_capability_takes_precedence(self):
+        @requires_capabilities(Capability.dtype.fp64, Capability.dtype.bf16)
+        def run(test):
+            self.fail("Unexpected test execution")
+
+        class Backend(PrivateUse1TestBase):
+            @classmethod
+            def get_capabilities(cls):
+                return {Capability.dtype.fp64: False}
+
+        with self.assertRaisesRegex(
+            AssertionError, r"has not declared capabilities: dtype\.bf16"
+        ):
+            run(Backend())
+
 
 # Tests test classification.
 class TestHardwareClassifications(TestCase):
