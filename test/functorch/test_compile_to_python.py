@@ -851,7 +851,7 @@ class TestComposerHelpers(TestCase):
         # Inductor's inner module binds then dels a name (async_compile = AsyncCompile();
         # del async_compile) at module scope. A del'd name does not persist, so it must not
         # be reserved -- otherwise a hoisted wrapper global of the same name would trip a
-        # spurious _reserve collision.
+        # spurious reserve collision.
         tree = ast.parse("a = 1\nb = 2\ndel a\n")
         names = _module_level_names(tree)
         self.assertIn("b", names)
@@ -1068,7 +1068,7 @@ class TestAOTComposeGuards(TestCase):
             _compose_standalone_module(inner, [orch], _SENTINEL_INNER_CALL)
 
     def test_orchestration_def_name_colliding_with_inner_rejected(self):
-        # Distinct from the hoisted-global collision above: the up-front _reserve loop
+        # Distinct from the hoisted-global collision above: the up-front reserve loop
         # reserves every wrapper DEF name before any global is hoisted, so an inner module
         # that binds a top-level name equal to a wrapper's fn_name ("_runtime_wrapper")
         # trips that earlier guard rather than the hoist path.
