@@ -728,6 +728,58 @@ class CompiledOptimizerTests(TestCase):
         self.assertIsNotNone(manager)
         self.assertEqual(manager.new_graph_id().id, 1)
 
+    @parametrize(
+        "shape", [(6,), (2, 3)], name_fn=lambda s: "vector" if len(s) == 1 else "matrix"
+    )
+    @parametrize("bf16_first", [False, True])
+    def test_adafactor_foreach_mixed_dtype_default_eps1(self, shape, bf16_first):
+        from torch._dynamo.testing import CompileCounter
+
+        dtypes = (torch.bfloat16, torch.float32)
+        if not bf16_first:
+            dtypes = dtypes[::-1]
+        initial_value = 1e-3
+        eager_params = [
+            torch.full(shape, initial_value, dtype=dtype, requires_grad=True)
+            for dtype in dtypes
+        ]
+        compiled_params = [p.detach().clone().requires_grad_() for p in eager_params]
+
+        # The small gradients lie between the FP32 (~1.2e-7) and BF16 (~7.8e-3)
+        # epsilons, so reusing either dtype's epsilon changes the other update.
+        if len(shape) == 2:
+            # A larger second gradient and relaxed clipping expose an incorrect
+            # row-mean clamp in the factored variance on the second step.
+            gradients = (1e-4, 5e-2)
+            options = {"lr": 1.0, "d": 1024.0}
+        else:
+            gradients = (1e-4, 2e-4)
+            options = {}
+
+        # The eager reference supplies eps1 explicitly for each dtype. The
+        # compiled optimizer must resolve the same defaults in one mixed group.
+        eps2 = 1e-3
+        eager_groups = [
+            {"params": [p], "eps": (torch.finfo(p.dtype).eps, eps2)}
+            for p in eager_params
+        ]
+        eager = torch.optim.Adafactor(eager_groups, foreach=True, **options)
+        compiled = torch.optim.Adafactor(
+            compiled_params, eps=(None, eps2), foreach=True, **options
+        )
+        counter = CompileCounter()
+
+        with torch._dynamo.config.patch(capture_scalar_outputs=True):
+            compiled_step = torch.compile(compiled.step, backend=counter)
+            for grad in gradients:
+                for p in eager_params + compiled_params:
+                    p.grad = torch.full_like(p, grad)
+                eager.step()
+                compiled_step()
+                self.assertEqual(eager_params, compiled_params, atol=0, rtol=0)
+
+        self.assertGreater(counter.op_count, 0)
+
     def test_create_scheduler_does_not_mutate_kwargs(self):
         for scheduler_cls in (ChainedScheduler, SequentialLR):
             expected_kwargs = deepcopy(LR_SCHEDULER_TO_KWARGS[scheduler_cls])
