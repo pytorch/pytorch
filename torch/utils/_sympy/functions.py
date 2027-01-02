@@ -496,7 +496,7 @@ class PythonMod(sympy.Function):
 
     @classmethod
     def eval(cls, p: sympy.Expr, q: sympy.Expr) -> sympy.Expr | None:
-        # python test/dynamo/test_export.py -k ExportTests.test_trivial_constraint
+        # python test/dynamo/test_export_constraints.py -k ExportConstraintTests.test_trivial_constraint
         # Triggered by sympy.solvers.inequalities.reduce_inequalities
         # assert p.is_integer, p
         # assert q.is_integer, q

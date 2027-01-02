@@ -1,8 +1,3 @@
-"""
-PYTEST_DONT_REWRITE (prevents pytest from rewriting assertions, which interferes
-with Dynamo's handling of assert statements in compiled code)
-"""
-
 # Owner(s): ["module: dynamo"]
 import copy
 import sys
@@ -11,7 +6,6 @@ from unittest.mock import patch
 import torch
 import torch._dynamo
 import torch._dynamo.test_case
-import torch._dynamo.testing
 from torch._dynamo.code_context import code_context
 from torch.testing._internal.common_utils import HardwareClassification
 
