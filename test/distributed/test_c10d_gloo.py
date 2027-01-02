@@ -917,18 +917,26 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         x = torch.arange(world * 2, dtype=torch.float32) + rank
         y = torch.empty(2)
         expected = x.chunk(world)[rank] * world - rank * world + sum(range(world))
-        with torch.autograd.profiler.profile() as prof:
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+        ) as prof:
             pg.reduce_scatter_single_coalesced(
                 [x[:2], y], [torch.ones_like(x), x], opts
             ).wait()
-        events = {e.name for e in prof.function_events}
+        events = {e.key for e in prof.key_averages()}
         self.assertIn("gloo:reduce_scatter", events)
         self.assertNotIn("gloo:all_reduce", events)
         self.assertEqual(x[:2], torch.full_like(y, world))
         self.assertEqual(y, expected)
 
         chunks = [torch.full_like(y, rank + i) for i in range(world)]
-        pg.reduce_scatter([y], [chunks], opts).wait()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+        ) as prof:
+            pg.reduce_scatter([y], [chunks], opts).wait()
+        events = {e.key for e in prof.key_averages()}
+        self.assertIn("gloo:reduce_scatter", events)
+        self.assertNotIn("gloo:all_reduce", events)
         self.assertEqual(y, torch.full_like(y, rank * world + sum(range(world))))
         # Subsequent collectives must still agree on the next tag.
         dist.all_reduce(y)
@@ -977,8 +985,8 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
                 torch.testing.assert_close(list_output, expected)
                 torch.testing.assert_close(strided_input, original)
 
-        # Exercise multi-packet transfers and an independent all-to-all in
-        # flight. Both operations use Gloo alltoall slots on the same group.
+        # The multi-packet exchange may overlap an independent all-to-all.
+        # Both operations use Gloo alltoall slots on the same group.
         inputs = [
             torch.arange(world * 262144, dtype=torch.float32) + rank,
             torch.arange(world * 17, dtype=torch.float64) - rank,
@@ -994,6 +1002,17 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
             expected = x.clone()
             dist.all_reduce(expected)
             torch.testing.assert_close(y, expected.chunk(world)[rank])
+        # Exercise an odd, non-power-of-two group. All ranks must create it.
+        if world >= 3:
+            subgroup = dist.new_group(ranks=[0, 1, 2], backend="gloo")
+            if rank < 3:
+                data = torch.arange(6, dtype=torch.float32) + rank
+                result = torch.empty(2)
+                dist.reduce_scatter_single(result, data, group=subgroup)
+                torch.testing.assert_close(
+                    result, torch.arange(6, dtype=torch.float32).chunk(3)[rank] * 3 + 3
+                )
+
         # Scalar list elements and empty tensors are valid on the fallback.
         scalar = torch.empty(())
         dist.reduce_scatter(
@@ -1007,9 +1026,11 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         # Integer bitwise ops must continue through the existing fallback.
         bits = torch.full((world * 6,), rank + 1, dtype=torch.int32)
         bits_output = torch.empty(6, dtype=torch.int32)
-        with torch.autograd.profiler.profile() as prof:
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+        ) as prof:
             dist.reduce_scatter_single(bits_output, bits, op=dist.ReduceOp.BOR)
-        self.assertIn("gloo:all_reduce", {e.name for e in prof.function_events})
+        self.assertIn("gloo:all_reduce", {e.key for e in prof.key_averages()})
         expected_bits = 0
         for value in range(1, world + 1):
             expected_bits |= value
@@ -2070,6 +2091,17 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
             WorkResult(work.get_future_result().wait()), WorkResult.SUCCESS
         )
         self.assertEqual(output, torch.tensor([float(self.world_size)]))
+
+        # Integer inputs exercise the AllReduce-backed LambdaWork.
+        fallback = torch.empty(1, dtype=torch.int32)
+        work = pg.reduce_scatter_single_coalesced(
+            [fallback], [torch.ones(self.world_size, dtype=torch.int32)]
+        )
+        work.wait()
+        self.assertEqual(
+            WorkResult(work.get_future_result().wait()), WorkResult.SUCCESS
+        )
+        self.assertEqual(fallback, torch.full_like(fallback, self.world_size))
 
         if self.rank == 0:
             # Only rank 0 joins, so the collective times out. This must
