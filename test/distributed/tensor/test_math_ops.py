@@ -1235,6 +1235,63 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                     x.grad.zero_()
 
     @with_comms
+    @parametrize("reduction", ["none", "sum", "mean"])
+    def test_cross_entropy_label_smoothing_sharded_weight(self, reduction):
+        mesh = self.build_device_mesh()
+        num_classes = 2 * self.world_size
+        logits = (
+            torch.arange(
+                4 * num_classes, dtype=torch.float32, device=self.device_type
+            ).reshape(4, num_classes)
+            / num_classes
+        )
+        targets = torch.tensor([0, 1, -100, 2], device=self.device_type)
+        weight = torch.arange(
+            1, num_classes + 1, dtype=torch.float32, device=self.device_type
+        )
+
+        dist_logits = distribute_tensor(logits, mesh, [Replicate()])
+        dist_targets = distribute_tensor(targets, mesh, [Replicate()])
+        dist_weight = distribute_tensor(weight, mesh, [Shard(0)])
+        expected = F.cross_entropy(
+            logits, targets, weight=weight, label_smoothing=0.1, reduction=reduction
+        )
+        actual = F.cross_entropy(
+            dist_logits,
+            dist_targets,
+            weight=dist_weight,
+            label_smoothing=0.1,
+            reduction=reduction,
+        )
+        self.assertEqual(actual.full_tensor(), expected)
+
+    @with_comms
+    @parametrize("spatial_shape", [(2,), (1, 2)])
+    def test_cross_entropy_label_smoothing_empty_batch_shards(self, spatial_shape):
+        if self.world_size != 4:
+            self.skipTest("needs a 2x2 mesh")
+        mesh = init_device_mesh(self.device_type, (2, 2))
+        logits = (
+            torch.arange(6, dtype=torch.float32, device=self.device_type).reshape(
+                1, 3, *spatial_shape
+            )
+            / 4
+        )
+        targets = torch.tensor([[0, -100]], device=self.device_type).reshape(
+            1, *spatial_shape
+        )
+        weight = torch.tensor([1.0, 2.0, 3.0], device=self.device_type)
+
+        dist_logits = distribute_tensor(logits, mesh, [Shard(0), Replicate()])
+        dist_targets = distribute_tensor(targets, mesh, [Shard(0), Replicate()])
+        dist_weight = distribute_tensor(weight, mesh, [Replicate(), Replicate()])
+        expected = F.cross_entropy(logits, targets, weight=weight, label_smoothing=0.1)
+        actual = F.cross_entropy(
+            dist_logits, dist_targets, weight=dist_weight, label_smoothing=0.1
+        )
+        self.assertEqual(actual.full_tensor(), expected)
+
+    @with_comms
     @skip_unless_torch_gpu
     def test_nll_loss_weighted_mean_with_even_target_counts(self):
         if self.world_size < 2:
