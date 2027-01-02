@@ -2295,6 +2295,10 @@ test_distributed_4gpu() {
   # Python suite only; the multi-GPU C++/mpiexec tests already run on the
   # standard `distributed` job.
   echo "Testing distributed python tests that need more than 2 GPUs"
+  # The TP4 FlyDSL AsyncTP tests skip without the wheel (see test_distributed).
+  if [[ "$BUILD_ENVIRONMENT" == *rocm* ]]; then
+    install_flydsl
+  fi
   local count_file min_gpus=3 total_kept rc
   count_file=$(mktemp)
   export PYTORCH_MULTIGPU_SELECTION_COUNT_FILE="$count_file"
