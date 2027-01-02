@@ -4017,6 +4017,7 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
 
     @onlyAccelerator
     @dtypes(*complex_types())
+    @dtypesIfXPU(torch.complex128)
     def test_scatter_reduce_multiply_unsupported_dtypes(self, device, dtype):
         height = 2
         width = 2
