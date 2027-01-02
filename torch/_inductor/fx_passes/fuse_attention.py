@@ -418,7 +418,7 @@ def _sfdp_replacement_15(query, key, value, attn_mask, inv_scale):
     k_len = key.size(1)
     # do attn_mask->logical_not() in _scaled_dot_product_attention
     attn_mask = (
-        (attn_mask == 1).view((bs, 1, 1, k_len)).expand((bs, n_head, q_len, k_len))
+        (attn_mask != 0).view((bs, 1, 1, k_len)).expand((bs, n_head, q_len, k_len))
     )
     return _scaled_dot_product_attention(
         query.transpose(1, 2),
@@ -500,7 +500,7 @@ def _sfdp_replacement_17(query, key, value, attn_mask, inv_scale, dropout_p):
     k_len = key.size(1)
     # do attn_mask->logical_not() in _scaled_dot_product_attention
     attn_mask = (
-        (attn_mask == 1).view((bs, 1, 1, k_len)).expand((bs, n_head, q_len, k_len))
+        (attn_mask != 0).view((bs, 1, 1, k_len)).expand((bs, n_head, q_len, k_len))
     )
     return _scaled_dot_product_attention(
         query.transpose(1, 2),
@@ -624,7 +624,7 @@ def _sfdp_replacement_20(query, key, value, attn_mask, inv_scale, dropout_p):
     k_len = key.size(1)
     # do attn_mask->logical_not() in _scaled_dot_product_attention
     attn_mask = (
-        (attn_mask == 1).view((bs, 1, 1, k_len)).expand((bs, n_head, q_len, k_len))
+        (attn_mask != 0).view((bs, 1, 1, k_len)).expand((bs, n_head, q_len, k_len))
     )
     return _scaled_dot_product_attention(
         query.transpose(1, 2),
@@ -1104,6 +1104,7 @@ def _sfdp_extra_check(
     math_path_only=False,
     *,
     reject_zero_scale=False,
+    require_zero_mask_eq=False,
 ):
     def fn(match):
         if math_path_only and "query" in match.kwargs:
@@ -1122,6 +1123,13 @@ def _sfdp_extra_check(
             if not _is_supported_scale(scale_factor_node.args[1]):
                 return False
             if reject_zero_scale and _is_zero_scale(scale_factor_node.args[1]):
+                return False
+        if require_zero_mask_eq:
+            eq_nodes = filter_nodes(match.nodes, aten.eq.Scalar)
+            if len(eq_nodes) != 1:
+                return False
+            eq_val = _scale_value(eq_nodes[0].args[1])
+            if not (isinstance(eq_val, (int, float)) and eq_val == 0):
                 return False
         return _sfdp_params_check(match, reject_zero_scale=reject_zero_scale)
 
@@ -1349,7 +1357,11 @@ def _get_sfdp_patterns(device: str):
                 _sfdp_replacement_15,
                 [g(), g(), g(), m_2d(), c()],
                 {},
-                _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
+                _sfdp_extra_check(
+                    aten.div.Tensor,
+                    reject_zero_scale=True,
+                    require_zero_mask_eq=True,
+                ),
             ),
             (
                 _sfdp_pattern_16,
@@ -1370,7 +1382,11 @@ def _get_sfdp_patterns(device: str):
                 _sfdp_replacement_17,
                 [g(), g(), g(), m_2d(), c()],
                 d,
-                _sfdp_extra_check(aten.div.Tensor, reject_zero_scale=True),
+                _sfdp_extra_check(
+                    aten.div.Tensor,
+                    reject_zero_scale=True,
+                    require_zero_mask_eq=True,
+                ),
             ),
             (
                 _sfdp_pattern_18,
@@ -1398,7 +1414,10 @@ def _get_sfdp_patterns(device: str):
                 _sfdp_replacement_20,
                 [g(), g(), g(), m_2d()],
                 sd,
-                _sfdp_extra_check(reject_zero_scale=True),
+                _sfdp_extra_check(
+                    reject_zero_scale=True,
+                    require_zero_mask_eq=True,
+                ),
             ),
             (
                 _sfdp_pattern_21,
