@@ -164,6 +164,11 @@ xpu_non_persistent_mm_template = TritonTemplate(
     grid=persistent_mm_grid,
     source=load_kernel_template("triton_xpu_persistent_tma_mm"),
 )
+xpu_mxfp_mm_template = TritonTemplate(
+    name="mm_xpu_mxfp",
+    grid=mm_grid,
+    source=load_kernel_template("triton_xpu_mxfp_mm"),
+)
 
 
 scaled_mm_device_tma_epilogue_scaling_template = TritonTemplate(
@@ -1758,15 +1763,30 @@ def tuned_scaled_mm_v2(
         return all(ScalingType(r) not in disallowed for r in recipe)
 
     is_single_level_scale = len(scale_a) == 1 and len(scale_b) == 1
+    is_xpu_mxfp8 = (
+        mat_a.get_device().type == "xpu"
+        and is_single_level_scale
+        and len(recipe_a) == 1
+        and recipe_a == recipe_b == [int(ScalingType.BlockWise1x32)]
+        and not any(s != 0 for s in swizzle_a)
+        and not any(s != 0 for s in swizzle_b)
+        and bias is None
+        and not contraction_dim
+        and mat_a.get_dtype() == torch.float8_e4m3fn
+        and mat_b.get_dtype() == torch.float8_e4m3fn
+        and scale_a[0].dtype == torch.float8_e8m0fnu
+        and scale_b[0].dtype == torch.float8_e8m0fnu
+        and V.graph.sizevars.statically_known_multiple_of(mat_a.get_size()[-1], 32)
+    )
     supported_recipe = check_supported_recipe(recipe_a) and check_supported_recipe(
         recipe_b
     )
     if (
         any(s != 0 for s in swizzle_a)
         or any(s != 0 for s in swizzle_b)
-        or not supported_recipe
+        or not (supported_recipe or is_xpu_mxfp8)
         or not is_single_level_scale
-        or scale_a[0].dtype != torch.float32
+        or (scale_a[0].dtype != torch.float32 and not is_xpu_mxfp8)
     ):
         return fallback()
 
@@ -1837,7 +1857,8 @@ def tuned_scaled_mm_v2(
         # Keep the existing v1 choice for compatible tensorwise/rowwise paths.
         extern_kwargs = dict(out_dtype=out_dtype, use_fast_accum=use_fast_accum)
         if (
-            scale_option_a in main_loop_scaling_types
+            is_xpu_mxfp8
+            or scale_option_a in main_loop_scaling_types
             or scale_option_b in main_loop_scaling_types
         ):
             choice = aten__fp8_mm_v2
@@ -1932,6 +1953,20 @@ def tuned_scaled_mm_v2(
         ):
             templates_to_use.append(mm_template)
             kwarg_overrides[mm_template.uid] = dict(overriders)
+    if (
+        is_xpu_mxfp8
+        and is_nonzero
+        and use_triton_template(layout, enable_float8=True, check_max_autotune=False)
+    ):
+        sb_size = scale_b_real.get_size()
+        scale_b_transposed = len(
+            sb_size
+        ) == 2 and V.graph.sizevars.statically_known_equals(sb_size[0], n)
+        templates_to_use.append(xpu_mxfp_mm_template)
+        kwarg_overrides[xpu_mxfp_mm_template.uid] = dict(
+            USE_FAST_ACCUM=use_fast_accum,
+            SCALE_B_TRANSPOSED=scale_b_transposed,
+        )
 
     # Single unified call for all templates
     choices.extend(

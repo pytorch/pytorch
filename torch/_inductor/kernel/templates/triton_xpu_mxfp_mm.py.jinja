@@ -1,0 +1,68 @@
+{{def_kernel("A", "B", "A_scale", "B_scale")}}
+    M = {{size("A", 0)}}
+    N = {{size("B", 1)}}
+    K = {{size("A", 1)}}
+    if M * N == 0:
+        return
+    stride_am = {{stride("A", 0)}}
+    stride_ak = {{stride("A", 1)}}
+    stride_bk = {{stride("B", 0)}}
+    stride_bn = {{stride("B", 1)}}
+    stride_sam = {{stride("A_scale", 0)}}
+    stride_sak = {{stride("A_scale", 1)}}
+{%- if SCALE_B_TRANSPOSED %}
+    stride_sbn = {{stride("B_scale", 0)}}
+    stride_sbk = {{stride("B_scale", 1)}}
+{%- else %}
+    stride_sbk = {{stride("B_scale", 0)}}
+    stride_sbn = {{stride("B_scale", 1)}}
+{%- endif %}
+
+    pid = tl.program_id(0).to(INDEX_DTYPE)
+    grid_m = (M + BLOCK_M - 1) // BLOCK_M
+    grid_n = (N + BLOCK_N - 1) // BLOCK_N
+
+    width = GROUP_M * grid_n
+    group_id = pid // width
+    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
+    pid_m = group_id * GROUP_M + (pid % group_size)
+    pid_n = (pid % width) // group_size
+    tl.assume(pid_m >= 0)
+    tl.assume(pid_n >= 0)
+
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(INDEX_DTYPE)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(INDEX_DTYPE)
+    rk = tl.arange(0, BLOCK_K).to(INDEX_DTYPE)
+    rks = tl.arange(0, BLOCK_K // 32).to(INDEX_DTYPE)
+
+    mask_m = rm < M
+    mask_n = rn < N
+    K_SCALES = K // 32
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k_idx in range(0, tl.cdiv(K, BLOCK_K)):
+        k_offs = k_idx * BLOCK_K + rk
+        ks_offs = k_idx * (BLOCK_K // 32) + rks
+        a_mask = mask_m[:, None] & (k_offs[None, :] < K)
+        b_mask = (k_offs[:, None] < K) & mask_n[None, :]
+        sa_mask = mask_m[:, None] & (ks_offs[None, :] < K_SCALES)
+        sb_mask = mask_n[:, None] & (ks_offs[None, :] < K_SCALES)
+
+        a = tl.load(A + rm[:, None] * stride_am + k_offs[None, :] * stride_ak, mask=a_mask, other=0.0)
+        b = tl.load(B + k_offs[:, None] * stride_bk + rn[None, :] * stride_bn, mask=b_mask, other=0.0)
+        a_scale = tl.load(
+            A_scale + rm[:, None] * stride_sam + ks_offs[None, :] * stride_sak,
+            mask=sa_mask,
+            other=0,
+        ).to(tl.uint8, bitcast=True)
+        b_scale = tl.load(
+            B_scale + rn[:, None] * stride_sbn + ks_offs[None, :] * stride_sbk,
+            mask=sb_mask,
+            other=0,
+        ).to(tl.uint8, bitcast=True)
+        acc = tl.dot_scaled(a, a_scale, "e4m3", b, b_scale, "e4m3", acc=acc, fast_math=USE_FAST_ACCUM)
+
+    idx_m = rm[:, None]
+    idx_n = rn[None, :]
+    mask = mask_m[:, None] & mask_n[None, :]
+    {{store_output(("idx_m", "idx_n"), "acc", "mask", indent_width=4, val_shape=("BLOCK_M", "BLOCK_N"))}}
