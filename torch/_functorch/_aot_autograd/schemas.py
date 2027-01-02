@@ -642,37 +642,50 @@ class ViewAndMutationMeta:
     # None for entries that predate the field.
     disable_saved_tensors_hooks: bool | None = None
 
-    def __post_init__(self) -> None:
-        # pre-compute the indices of the inputs that are mutated.
-        # When keep_input_mutations is set, we don't need to worry about our epilogue
-        # handling data-only mutations, because we keep them directly in the graph.
-        mutated_inp_runtime_indices = [
+    def _recompute_mutated_inp_counts(self) -> None:
+        # Recompute out-of-graph vs in-graph mutated input indices/counts and
+        # the dependent num_forward_returns / num_forward totals. Requires
+        # num_outputs and num_outputs_rng_offset to already be initialized.
+        # When keep_input_mutations is set, data-only mutations stay in the graph.
+        self.mutated_inp_runtime_indices = [
             i
             for i, m in enumerate(self.input_info)
-            if (m.mutation_type == MutationType.MUTATED_OUT_GRAPH)
+            if m.mutation_type == MutationType.MUTATED_OUT_GRAPH
         ]
+        self.num_mutated_inp_runtime_indices = len(self.mutated_inp_runtime_indices)
 
-        mutated_graph_handled_indices = [
+        self.mutated_graph_handled_indices = [
             i
             for i, m in enumerate(self.input_info)
             if m.mutation_type == MutationType.MUTATED_IN_GRAPH
         ]
-        self.mutated_graph_handled_indices = mutated_graph_handled_indices
         self.num_mutated_graph_handled_indices = len(self.mutated_graph_handled_indices)
 
-        mutated_graph_handled_indices_seen_by_autograd = [
+        self.mutated_graph_handled_indices_seen_by_autograd = [
             i
-            for i in mutated_graph_handled_indices
+            for i in self.mutated_graph_handled_indices
             if not self.input_info[i].mutations_hidden_from_autograd
         ]
-
-        self.mutated_graph_handled_indices_seen_by_autograd = (
-            mutated_graph_handled_indices_seen_by_autograd
-        )
         self.num_mutated_graph_handled_indices_seen_by_autograd = len(
             self.mutated_graph_handled_indices_seen_by_autograd
         )
 
+        # Our forward() returns both (tokens, mutated_inputs, outputs, output_intermediate_bases, saved_tensors, saved_symints)
+        # Tokens will be split out before mutations/view handling and we do not count them here.
+        self.num_forward_returns = (
+            self.num_mutated_inp_runtime_indices
+            + self.num_outputs
+            + self.num_intermediate_bases
+        )
+        # In case of functionalization of rng ops, the fw_module returns one
+        # additional output for rng offset. This rng offset is used right
+        # away to advance the rng state, and is not passed on to the raw
+        # outputs. However, we need to know the exact boundary to identify
+        # which tensors to be saved for the bwd graph.  num_forward captures
+        # this information.
+        self.num_forward = self.num_forward_returns + self.num_outputs_rng_offset
+
+    def __post_init__(self) -> None:
         aliased_out_indices = [
             i
             for i, m in enumerate(self.output_info)
@@ -688,12 +701,6 @@ class ViewAndMutationMeta:
             for i, m in enumerate(self.output_info)
             if m.output_type is OutputType.unsafe_view_alias
         ]
-
-        # This is pre-computed in post_init for perf.
-        # It contains the index of every element
-        # of input_info that corresponds to a mutation (data or metadata or both)
-        self.mutated_inp_runtime_indices = mutated_inp_runtime_indices
-        self.num_mutated_inp_runtime_indices = len(self.mutated_inp_runtime_indices)
 
         # This is pre-computed for perf.
         # It contains the index of every element
@@ -771,21 +778,7 @@ class ViewAndMutationMeta:
         # independent and simpler to handle. Therefore, we track them
         # separately.
         self.num_outputs_rng_offset = 1 if self.is_rng_op_functionalized else 0
-
-        # Our forward() returns both (tokens, mutated_inputs, outputs, output_intermediate_bases, saved_tensors, saved_symints)
-        # Tokens will be split out before mutations/view handling and we do not count them here.
-        self.num_forward_returns = (
-            self.num_mutated_inp_runtime_indices
-            + self.num_outputs
-            + self.num_intermediate_bases
-        )
-        # In case of functionalization of rng ops, the fw_module returns one
-        # additional output for rng offset. This rng offset is used right
-        # away to advance the rng state, and is not passed on to the raw
-        # outputs. However, we need to know the exact boundary to identify
-        # which tensors to be saved for the bwd graph.  num_forward captures
-        # this information.
-        self.num_forward = self.num_forward_returns + self.num_outputs_rng_offset
+        self._recompute_mutated_inp_counts()
 
     def make_runtime_safe(self) -> None:
         """

@@ -21,6 +21,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from torch.types import py_sym_types
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
+from .descriptors import SavedForBackwardsAOTOutput, SavedForBackwardsNoVcCheckAOTOutput
 from .schemas import AOTConfig, ViewAndMutationMeta
 from .streams import _SYNC_OPS, get_stream
 from .utils import simple_wraps, strict_zip
@@ -416,6 +417,10 @@ class _HooksInliner:
                     )
                 fw_outs_bw_ins_node_names.append(new_node_name)
                 n.meta = copy.copy(_n.meta)
+                if isinstance(n.meta.get("val"), torch.Tensor) and saved.meta.get(
+                    "saved_tensor_with_no_vc_check", False
+                ):
+                    n.meta["saved_tensor_with_no_vc_check"] = True
                 _n.replace_all_uses_with(n)
                 fw_g.erase_node(_n)
                 if _n is saved:
@@ -555,6 +560,28 @@ class _HooksInliner:
             )
         )
         self.fw_out_n.args = (tuple(fw_new_outs),)
+        old_desc = self.fw_out_n.meta.get("desc")
+        if isinstance(old_desc, list) and len(old_desc) == len(self.fw_outs):
+            self.fw_out_n.meta["desc"] = old_desc[: self.num_inner_fwd_outputs] + [
+                SavedForBackwardsNoVcCheckAOTOutput(i)
+                if isinstance(n, torch.fx.Node)
+                and n.meta.get("saved_tensor_with_no_vc_check", False)
+                else SavedForBackwardsAOTOutput(i)
+                for i, n in enumerate(fw_new_outs[self.num_inner_fwd_outputs :])
+            ]
+        else:
+            self.fw_out_n.meta.pop("desc", None)
+
+        old_traces = self.fw_out_n.meta.get("output_stack_traces")
+        if isinstance(old_traces, list) and len(old_traces) == len(self.fw_outs):
+            self.fw_out_n.meta["output_stack_traces"] = old_traces[
+                : self.num_inner_fwd_outputs
+            ] + [
+                n.meta.get("stack_trace") if isinstance(n, torch.fx.Node) else None
+                for n in fw_new_outs[self.num_inner_fwd_outputs :]
+            ]
+        else:
+            self.fw_out_n.meta.pop("output_stack_traces", None)
         return fw_new_outs, len(self.fw_outs_packed_syms) + len(
             symint_outs_saved_for_bw
         )

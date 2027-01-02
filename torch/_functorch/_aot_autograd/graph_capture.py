@@ -21,7 +21,12 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torchgen.utils import dataclass_repr
 
 from .. import config
-from .descriptors import AOTInput, BackwardTokenAOTInput
+from .descriptors import (
+    AOTInput,
+    AOTOutput,
+    BackwardTokenAOTInput,
+    InputMutationAOTOutput,
+)
 from .functional_utils import (
     assert_functional_graph,
     propagate_input_mutation_stacktraces,
@@ -34,7 +39,14 @@ from .graph_capture_wrappers import (
     fn_prepped_for_autograd,
     handle_effect_tokens_fn,
 )
-from .schemas import AOTConfig, FxValue, SubclassMeta, TraceFn, ViewAndMutationMeta
+from .schemas import (
+    AOTConfig,
+    FxValue,
+    MutationType,
+    SubclassMeta,
+    TraceFn,
+    ViewAndMutationMeta,
+)
 from .streams import (
     assign_backward_streams,
     assign_epilogue_copy_streams,
@@ -366,24 +378,89 @@ def aot_dispatch_base_graph(
 
     if aot_config.is_export and mod_when_exporting_non_strict is not None:
         # We update metadata to consider any assigned buffers as buffer mutations.
-        i = len(dict(mod_when_exporting_non_strict.named_parameters()))
-        for name, _ in mod_when_exporting_non_strict.named_buffers():
+        # Match aot_export_module's remove_duplicate=False flat-input layout so
+        # tied parameters/buffers do not shift buf_name_to_idx.
+        old_mut_indices = list(fw_metadata.mutated_inp_runtime_indices)
+        num_export_tokens = len(fw_metadata.tokens)
+        i = len(
+            dict(mod_when_exporting_non_strict.named_parameters(remove_duplicate=False))
+        )
+        mutated_buffers = False
+        buf_name_to_idx: dict[str, int] = {}
+        for name, _ in mod_when_exporting_non_strict.named_buffers(
+            remove_duplicate=False
+        ):
+            buf_name_to_idx[name] = i
             if name in assigned_buffers and not fw_metadata.input_info[i].mutates_data:
-                fw_metadata.input_info[i] = dataclasses.replace(
-                    fw_metadata.input_info[i], mutates_data=True
+                updated_info = dataclasses.replace(
+                    fw_metadata.input_info[i],
+                    mutates_data=True,
                 )
-                fw_metadata.num_mutated_inp_runtime_indices += 1
+                if updated_info.mutation_type != MutationType.MUTATED_OUT_GRAPH:
+                    raise AssertionError(
+                        f"Expected assigned buffer {name!r} to be MUTATED_OUT_GRAPH "
+                        f"during non-strict export, got {updated_info.mutation_type}"
+                    )
+                fw_metadata.input_info[i] = updated_info
+                mutated_buffers = True
             i += 1
+        if mutated_buffers:
+            fw_metadata._recompute_mutated_inp_counts()
 
-        # We add nodes corresponding to buffer assignments as output nodes in the graph.
-        add_nodes = []
-        output_node = list(fw_module.graph.nodes)[-1]
-        for name in assigned_buffers.values():
-            for node in fw_module.graph.nodes:
-                if node.name == name:
-                    add_nodes.append(node)
-                    node.users[output_node] = None
-        output_node.args = ((*add_nodes, *output_node.args[0]),)
+        # Insert nodes corresponding to buffer assignments into the mutated-inputs
+        # output segment (after any leading effect tokens) in ascending input-index
+        # order so outputs, desc, mutated_inp_runtime_indices, and export's
+        # buffers_to_mutate stay aligned even alongside in-place mutations or tokens.
+        if assigned_buffers:
+            output_node = list(fw_module.graph.nodes)[-1]
+            old_out_args = output_node.args[0]
+            old_desc = output_node.meta.get("desc")
+            valid_desc = isinstance(old_desc, list) and len(old_desc) == len(
+                old_out_args
+            )
+            mut_end = num_export_tokens + len(old_mut_indices)
+            token_outs = old_out_args[:num_export_tokens]
+            rest_outs = old_out_args[mut_end:]
+            token_descs = old_desc[:num_export_tokens] if valid_desc else []
+            rest_descs = old_desc[mut_end:] if valid_desc else []
+
+            mut_by_idx: dict[int, tuple[torch.fx.Node, AOTOutput | None]] = {}
+            for slot, inp_idx in enumerate(old_mut_indices):
+                mut_desc = old_desc[num_export_tokens + slot] if valid_desc else None
+                mut_by_idx[inp_idx] = (old_out_args[num_export_tokens + slot], mut_desc)
+
+            nodes_by_name = {node.name: node for node in fw_module.graph.nodes}
+            for buf_name, node_name in assigned_buffers.items():
+                buf_idx = buf_name_to_idx.get(buf_name)
+                node = nodes_by_name.get(node_name)
+                if buf_idx is None or node is None:
+                    raise AssertionError(
+                        f"Assigned buffer {buf_name!r} -> {node_name!r} not found "
+                        f"(buf_idx={buf_idx}, node_found={node is not None})"
+                    )
+                if buf_idx >= len(flat_args_descs):
+                    raise AssertionError(
+                        f"Assigned buffer index {buf_idx} out of bounds for "
+                        f"flat_args_descs (len={len(flat_args_descs)})"
+                    )
+                node.users[output_node] = None
+                mut_by_idx[buf_idx] = (
+                    node,
+                    InputMutationAOTOutput(flat_args_descs[buf_idx]),
+                )
+
+            ordered_idxs = sorted(mut_by_idx)
+            merged_nodes = [mut_by_idx[idx][0] for idx in ordered_idxs]
+            merged_descs = [mut_by_idx[idx][1] for idx in ordered_idxs]
+            output_node.args = ((*token_outs, *merged_nodes, *rest_outs),)
+            if valid_desc:
+                output_node.meta["desc"] = [
+                    *token_descs,
+                    *merged_descs,
+                    *rest_descs,
+                ]
+            else:
+                output_node.meta.pop("desc", None)
 
     # As long as we opted to remove input mutations, then
     # there should be *NO* mutating ops in the graph at this point.
