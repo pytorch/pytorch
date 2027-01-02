@@ -90,7 +90,8 @@ from torch._functorch.fx_minifier import symbolic_meta_leaves
 from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 from torch._inductor.cpp_builder import normalize_path_separator
 from torch._library.fake_class_registry import FakeScriptObject
-from torch._ops import OpOverload
+from torch._library.utils import BUILTIN_NAMESPACES
+from torch._ops import HigherOrderOperator, OpOverload, OpOverloadPacket
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import (
     fx_placeholder_targets,
@@ -539,6 +540,61 @@ def generate_custom_triton_kernel(kernel: Any) -> str:
     return res
 
 
+def _custom_op_diagnostics(gm: torch.fx.GraphModule) -> str:
+    names: set[tuple[str, bool]] = set()
+    for module in gm.modules():
+        if not isinstance(module, torch.fx.GraphModule):
+            continue
+        for node in module.graph.nodes:
+            if node.op != "call_function":
+                continue
+            # auto_functionalized and with_effects carry the op as an argument.
+            targets = (
+                node.args
+                if isinstance(node.target, HigherOrderOperator)
+                else (node.target,)
+            )
+            for target in targets:
+                if isinstance(target, OpOverload):
+                    if target.namespace not in BUILTIN_NAMESPACES:
+                        names.add((target.name(), False))
+                elif isinstance(target, OpOverloadPacket):
+                    name = target._qualified_op_name
+                    if name.partition("::")[0] not in BUILTIN_NAMESPACES:
+                        names.add((name, True))
+    if not names:
+        return ""
+
+    # Check schema registration only. The dispatch key depends on runtime inputs.
+    return textwrap.dedent(
+        f"""
+        def __after_aot_check_ops():
+            import warnings
+
+            for name, is_packet in {sorted(names)!r}:
+                base, _, overload = name.partition(".")
+                if is_packet:
+                    if torch._C._jit_get_schemas_for_operator(base):
+                        continue
+                else:
+                    try:
+                        torch._C._dispatch_find_schema_or_throw(base, overload)
+                    except RuntimeError:
+                        pass
+                    else:
+                        continue
+                warnings.warn(
+                    f"Operator {{name!r}} is not registered. Import the module "
+                    "that registers it or use torch.ops.load_library(...) "
+                    "before running this repro."
+                )
+
+        __after_aot_check_ops()
+        del __after_aot_check_ops
+        """
+    )
+
+
 def generate_compiler_repro_string(
     gm: torch.fx.GraphModule,
     args: Sequence[Any],
@@ -751,6 +807,7 @@ if "__compile_source__" in globals():
     if len(kernel_side_table.constant_args) > 0:
         model_str += f"{kernel_side_table_prefix}.constant_args={kernel_side_table.constant_args}\n"
 
+    model_str += _custom_op_diagnostics(gm)
     # This string is also emitted as a best-effort trace artifact during
     # normal compilation, so unsupported modules must not mask compile errors.
     model_str += NNModuleToString.convert(gm, allow_unsafe_repr=True)
