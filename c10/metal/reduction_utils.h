@@ -508,8 +508,13 @@ struct MinOp {
 template <template <typename> class OpFn, typename T, typename I>
 inline bool arg_replace(T cand, I cand_idx, T cur, I cur_idx) {
   using Op = OpFn<T>;
-  return Op::replace(cand, cur) ||
-      (!Op::replace(cur, cand) && cand_idx < cur_idx);
+  if (Op::replace(cand, cur)) {
+    return true;
+  }
+  if (Op::replace(cur, cand)) {
+    return false;
+  }
+  return cand_idx < cur_idx;
 }
 
 // Per-thread part of a flat reduction of n elements by tptg threads. Each step
