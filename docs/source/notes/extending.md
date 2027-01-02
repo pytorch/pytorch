@@ -957,6 +957,102 @@ as was the case before version 1.7.0. Failing to do this may cause ``func``
 to recurse back into ``__torch_function__`` and therefore cause infinite
 recursion.
 
+### Autograd hooks and ``__torch_function__`` dispatch
+
+``torch.Tensor.__torch_function__`` calls ``func`` with ``__torch_function__``
+dispatch to subclasses turned off, by running it under
+``torch._C.DisableTorchFunctionSubclass()``. This is how
+``super().__torch_function__`` avoids dispatching to your subclass a second
+time for the same call.
+
+The same applies to autograd entry points. {meth}`torch.Tensor.backward`,
+{func}`torch.autograd.backward`, and {func}`torch.autograd.grad` are
+overridable functions, so calling one on an instance of your subclass invokes
+your ``__torch_function__`` with that function as ``func``. When your
+``__torch_function__`` delegates those calls to ``super().__torch_function__``
+(which runs under ``torch._C.DisableTorchFunctionSubclass()``), the autograd
+engine captures that ``SUBCLASSES_DISABLED`` state in its thread-local state
+and runs with subclass dispatch disabled. Inside Python callbacks invoked by
+the engine, such as tensor hooks, post-accumulate-grad hooks, and the
+``backward`` of a custom {class}`torch.autograd.Function`, ``Tensor``
+subclasses skip ``__torch_function__`` dispatch, and non-``Tensor`` wrappers
+such as ``MetadataTensor`` raise ``TypeError`` during C++ argument parsing.
+Operations that the engine runs in C++ are never visible to
+``__torch_function__``.
+
+This disabled state only applies when ``backward`` or ``grad`` delegates
+through ``torch.Tensor.__torch_function__``. If a ``Tensor``-like wrapper calls
+``backward()`` or ``torch.autograd.grad()`` on the plain ``Tensor`` it wraps,
+it skips ``torch.Tensor.__torch_function__`` and
+``DisableTorchFunctionSubclass()``, so ``__torch_function__`` dispatch stays
+enabled for operations on the wrapper inside hooks.
+
+To keep ``__torch_function__`` dispatch enabled inside autograd hooks without
+modifying each hook, route the autograd entry points through the public
+{func}`torch.overrides.redispatch_function`. Because ``Tensor.backward`` calls
+``torch.autograd.backward``, route both along with ``torch.autograd.grad``:
+
+```{code-block} python
+:dedent: 2
+
+  import logging
+
+  logging.basicConfig(level=logging.INFO)
+
+  _AUTOGRAD_FUNCS = (
+      torch.Tensor.backward,
+      torch.autograd.backward,
+      torch.autograd.grad,
+  )
+
+  class HookLoggingTensor(torch.Tensor):
+      @classmethod
+      def __torch_function__(cls, func, types, args=(), kwargs=None):
+          if func is not torch.Tensor.__repr__:
+              logging.info(f"func: {func.__name__}, args: {args!r}, kwargs: {kwargs!r}")
+          if kwargs is None:
+              kwargs = {}
+          if func in _AUTOGRAD_FUNCS:
+              return torch.overrides.redispatch_function(func, types, args, kwargs)
+          return super().__torch_function__(func, types, args, kwargs)
+
+  def post_accum_hook(param):
+      torch.add(param, 1)
+
+  x = HookLoggingTensor(torch.randn(3)).requires_grad_()
+  x.register_post_accumulate_grad_hook(post_accum_hook)
+  x.sum().backward()
+  # Logs INFO entries including: func: add, args: (..., 1), kwargs: {}
+
+```
+
+Routing through ``redispatch_function`` preserves enabled ``__torch_function__``
+dispatch in the autograd engine's thread-local state, so third-party hooks
+dispatch without changes. Python setup operations inside autograd (such as
+``torch.ones_like`` in ``_make_grads``) also dispatch to your subclass, while
+C++ backward operations remain invisible.
+
+For per-hook opt-in when ``backward`` or ``grad`` still delegates through
+``super().__torch_function__``, PyTorch also has private context managers in
+``torch._C``:
+
+* ``torch._C.DisableTorchFunctionSubclass()`` turns off ``__torch_function__``
+  dispatch to ``Tensor`` subclasses and ``Tensor``-likes. It leaves active
+  {class}`torch.overrides.TorchFunctionMode` instances enabled; however, when
+  a mode handles ``backward`` or ``grad``, ``handle_torch_function`` pops that
+  mode while its handler runs unless the mode re-enters itself with
+  ``with self:``. The autograd engine captures that thread-local mode stack, so
+  a popped mode is omitted inside hooks and ``_EnableTorchFunction()`` does not
+  restore it.
+* ``torch._C.DisableTorchFunction()`` turns off ``__torch_function__`` dispatch
+  entirely, including modes.
+* ``torch._C._EnableTorchFunction()`` turns dispatch back on inside a hook
+  (e.g. ``with torch._C._EnableTorchFunction(): torch.add(param, 1)``),
+  whichever of the two above is active, and restores the previous state on
+  exit. Note that ``_EnableTorchFunction()`` is a private API (not part of the
+  documented public contract and subject to change without notice) and
+  activates on construction rather than on ``__enter__``.
+
 ### Extending {mod}`torch` with a {class}`Tensor` wrapper type
 
 Another useful case is a type that wraps a {class}`Tensor`, either as an
