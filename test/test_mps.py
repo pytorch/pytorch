@@ -9286,6 +9286,29 @@ for dtype, tol in {tols}.items():
         self.assertLess(torch.mps.driver_allocated_memory() - baseline, 200 * 1024 * 1024)
         del large
 
+    def test_heap_growth_respects_memory_limit(self):
+        mib = 1024 * 1024
+
+        def set_headroom(size):
+            limit = torch.mps.driver_allocated_memory() + size
+            torch.mps.set_per_process_memory_fraction(limit / torch.mps.recommended_max_memory())
+            return limit
+
+        self.addCleanup(torch.mps.empty_cache)
+        self.addCleanup(torch.mps.set_per_process_memory_fraction, 1.7)
+        torch.mps.empty_cache()
+        x = torch.empty(16 * mib, dtype=torch.uint8, device="mps")
+        # The rest of the 1 GiB heap backing x stays usable at the limit
+        limit = set_headroom(mib)
+        y = torch.empty(16 * mib, dtype=torch.uint8, device="mps")
+        self.assertLessEqual(torch.mps.driver_allocated_memory(), limit)
+        del x, y
+        torch.mps.empty_cache()
+        # A new heap is sized to the request if a 1 GiB one would exceed the limit
+        limit = set_headroom(200 * mib)
+        x = torch.empty(16 * mib, dtype=torch.uint8, device="mps")
+        self.assertLessEqual(torch.mps.driver_allocated_memory(), limit)
+
     def test_large_alloc_threshold_config_keys(self):
         self.addCleanup(torch._C._accelerator_setAllocatorSettings, "mps_large_alloc_threshold_mb:0")
         with self.assertRaisesRegex(ValueError, "Unrecognized key 'mps_larg_alloc_threshold_mb'"):

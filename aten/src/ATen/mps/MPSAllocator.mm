@@ -216,10 +216,6 @@ void MPSHeapAllocatorImpl::setLowWatermarkRatio(double ratio) {
 }
 
 bool MPSHeapAllocatorImpl::get_free_buffer(AllocParams& params) {
-  // this helps to monitor "implicit" allocations from MPS backend and to prevent OOM and system failure.
-  if (m_high_watermark_ratio > 0.0 && current_allocated_size() + params.size() > m_max_total_allowed_size) {
-    return false;
-  }
   BufferPool& pool = *params.pool;
   const size_t alloc_size = params.size();
 
@@ -421,6 +417,10 @@ bool MPSHeapAllocatorImpl::alloc_heap(AllocParams& params) {
   if (m_max_total_allowed_size != std::numeric_limits<size_t>::max() &&
       current_allocated_size() + params.size() > m_max_total_allowed_size) {
     return false;
+  }
+  // Use a request-sized heap if a 1 GiB one would not fit in the working set or the process limit
+  if (current_allocated_size() + kXLargeHeap > std::min(m_max_total_allowed_size, max_device_size())) {
+    params.has_memory_pressure = true;
   }
   BufferPool& pool = *params.pool;
   HeapBlock* heap = HeapBlock::createHeapBlock(params, pool.device, pool.usage);
