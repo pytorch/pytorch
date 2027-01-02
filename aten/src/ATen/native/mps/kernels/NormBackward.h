@@ -18,13 +18,13 @@ struct NormBackwardCoeffs {
 // Rows of at most simdgroup_size * ILP_PER_THREAD elements: each row is owned
 // by `lanes` (a power of two) threads of a simdgroup and reduced with shuffles,
 // so one threadgroup covers many rows.
-template <typename T, typename Op>
+template <typename T, typename Op, typename StatT = T>
 [[max_total_threads_per_threadgroup(c10::metal::max_threadgroup_size)]]
 kernel void norm_backward_packed(
     device const T* grad_out [[buffer(0)]],
     device const T* input [[buffer(1)]],
-    device const T* stat_a [[buffer(2)]],
-    device const T* stat_b [[buffer(3)]],
+    device const StatT* stat_a [[buffer(2)]],
+    device const StatT* stat_b [[buffer(3)]],
     device T* grad_input [[buffer(4)]],
     constant uint4& dims [[buffer(6)]],
     device typename Op::extra_t* extra [[buffer(7)]],
@@ -69,13 +69,13 @@ kernel void norm_backward_packed(
 }
 
 // One threadgroup per row, each thread holding ILP_PER_THREAD elements of it.
-template <typename T, typename Op>
+template <typename T, typename Op, typename StatT = T>
 [[max_total_threads_per_threadgroup(c10::metal::max_threadgroup_size)]]
 kernel void norm_backward_single_row(
     device const T* grad_out [[buffer(0)]],
     device const T* input [[buffer(1)]],
-    device const T* stat_a [[buffer(2)]],
-    device const T* stat_b [[buffer(3)]],
+    device const StatT* stat_a [[buffer(2)]],
+    device const StatT* stat_b [[buffer(3)]],
     device T* grad_input [[buffer(4)]],
     constant uint4& dims [[buffer(6)]],
     device typename Op::extra_t* extra [[buffer(7)]],
@@ -117,13 +117,13 @@ kernel void norm_backward_single_row(
 
 // One threadgroup per row too long for registers, read once for the sums and
 // once more for grad_input.
-template <typename T, typename Op>
+template <typename T, typename Op, typename StatT = T>
 [[max_total_threads_per_threadgroup(c10::metal::max_threadgroup_size)]]
 kernel void norm_backward_looped(
     device const T* grad_out [[buffer(0)]],
     device const T* input [[buffer(1)]],
-    device const T* stat_a [[buffer(2)]],
-    device const T* stat_b [[buffer(3)]],
+    device const StatT* stat_a [[buffer(2)]],
+    device const StatT* stat_b [[buffer(3)]],
     device T* grad_input [[buffer(4)]],
     constant uint4& dims [[buffer(6)]],
     device typename Op::extra_t* extra [[buffer(7)]],
@@ -170,13 +170,13 @@ kernel void norm_backward_looped(
 // Rows too few to fill the GPU are split into chunks: threadgroup (chunk, row)
 // reduces its slice into part[row][chunk], then norm_backward_apply adds up the
 // row's partials and writes grad_input over the same slice.
-template <typename T, typename Op>
+template <typename T, typename Op, typename StatT = T>
 [[max_total_threads_per_threadgroup(c10::metal::max_threadgroup_size)]]
 kernel void norm_backward_row_partials(
     device const T* grad_out [[buffer(0)]],
     device const T* input [[buffer(1)]],
-    device const T* stat_a [[buffer(2)]],
-    device const T* stat_b [[buffer(3)]],
+    device const StatT* stat_a [[buffer(2)]],
+    device const StatT* stat_b [[buffer(3)]],
     device float2* part [[buffer(5)]],
     constant uint4& dims [[buffer(6)]],
     device typename Op::extra_t* extra [[buffer(7)]],
@@ -211,13 +211,13 @@ kernel void norm_backward_row_partials(
   }
 }
 
-template <typename T, typename Op>
+template <typename T, typename Op, typename StatT = T>
 [[max_total_threads_per_threadgroup(c10::metal::max_threadgroup_size)]]
 kernel void norm_backward_apply(
     device const T* grad_out [[buffer(0)]],
     device const T* input [[buffer(1)]],
-    device const T* stat_a [[buffer(2)]],
-    device const T* stat_b [[buffer(3)]],
+    device const StatT* stat_a [[buffer(2)]],
+    device const StatT* stat_b [[buffer(3)]],
     device T* grad_input [[buffer(4)]],
     device const float2* part [[buffer(5)]],
     constant uint4& dims [[buffer(6)]],
@@ -279,13 +279,13 @@ void store_column(float2 acc, device A* out_a, device A* out_b, uint col) {
 // Column sums of Op::column_term over a tsize.x (columns) by tsize.y (rows, a
 // power of two) tile. Partial sums go to part[split][col], or with a single
 // split and no part buffer straight to the outputs.
-template <typename T, typename Op, typename A>
+template <typename T, typename Op, typename A, typename StatT = T>
 [[max_total_threads_per_threadgroup(c10::metal::max_threadgroup_size)]]
 kernel void norm_backward_column_tiled(
     device const T* grad_out [[buffer(0)]],
     device const T* input [[buffer(1)]],
-    device const T* stat_a [[buffer(2)]],
-    device const T* stat_b [[buffer(3)]],
+    device const StatT* stat_a [[buffer(2)]],
+    device const StatT* stat_b [[buffer(3)]],
     device typename Op::acc_t* part [[buffer(4)]],
     device A* out_a [[buffer(5)]],
     device A* out_b [[buffer(6)]],
@@ -332,16 +332,22 @@ kernel void norm_backward_column_tiled(
   }
 }
 
-#define REGISTER_NORM_BACKWARD_ROWS(PREFIX, T, OP)                         \
-  template [[host_name(PREFIX "_packed_" #T)]] [[kernel]]                  \
-  decltype(norm_backward_packed<T, OP<T>>) norm_backward_packed<T, OP<T>>; \
-  template [[host_name(PREFIX "_single_row_" #T)]] [[kernel]]              \
-  decltype(norm_backward_single_row<T, OP<T>>)                             \
-      norm_backward_single_row<T, OP<T>>;                                  \
-  template [[host_name(PREFIX "_looped_" #T)]] [[kernel]]                  \
-  decltype(norm_backward_looped<T, OP<T>>) norm_backward_looped<T, OP<T>>; \
-  template [[host_name(PREFIX "_row_partials_" #T)]] [[kernel]]            \
-  decltype(norm_backward_row_partials<T, OP<T>>)                           \
-      norm_backward_row_partials<T, OP<T>>;                                \
-  template [[host_name(PREFIX "_apply_" #T)]] [[kernel]]                   \
-  decltype(norm_backward_apply<T, OP<T>>) norm_backward_apply<T, OP<T>>
+#define REGISTER_NORM_BACKWARD_ROWS_STAT(PREFIX, T, OP, STAT_T) \
+  template [[host_name(PREFIX "_packed_" #T)]] [[kernel]]       \
+  decltype(norm_backward_packed<T, OP<T>, STAT_T>)              \
+      norm_backward_packed<T, OP<T>, STAT_T>;                   \
+  template [[host_name(PREFIX "_single_row_" #T)]] [[kernel]]   \
+  decltype(norm_backward_single_row<T, OP<T>, STAT_T>)          \
+      norm_backward_single_row<T, OP<T>, STAT_T>;               \
+  template [[host_name(PREFIX "_looped_" #T)]] [[kernel]]       \
+  decltype(norm_backward_looped<T, OP<T>, STAT_T>)              \
+      norm_backward_looped<T, OP<T>, STAT_T>;                   \
+  template [[host_name(PREFIX "_row_partials_" #T)]] [[kernel]] \
+  decltype(norm_backward_row_partials<T, OP<T>, STAT_T>)        \
+      norm_backward_row_partials<T, OP<T>, STAT_T>;             \
+  template [[host_name(PREFIX "_apply_" #T)]] [[kernel]]        \
+  decltype(norm_backward_apply<T, OP<T>, STAT_T>)               \
+      norm_backward_apply<T, OP<T>, STAT_T>
+
+#define REGISTER_NORM_BACKWARD_ROWS(PREFIX, T, OP) \
+  REGISTER_NORM_BACKWARD_ROWS_STAT(PREFIX, T, OP, T)
