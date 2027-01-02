@@ -3169,41 +3169,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
             # check for methods implemented in C++
             if isinstance(method, types.FunctionType):
-                source = self.source
-                source_fn = None
-                if source:
-                    source_fn = self.get_source_by_walking_mro(tx, name)
-                # TODO(jansel): add a guard to check for monkey patching?
-                from ..mutation_guard import unpatched_nn_module_init
-
-                if method is torch.nn.Module.__init__:
-                    method = unpatched_nn_module_init
-                # Preserve the MRO-selected function and source. GenerationTracker
-                # intentionally makes them differ for torch.nn.Module.__init__.
-                return self.bind_class_function(
-                    tx,
-                    name,
-                    method,
-                    method_source=source,
-                    fn_source=source_fn or (source and AttrSource(source, "__func__")),
-                ).call_function(tx, args, kwargs)
+                return self.call_class_function(tx, name, method, args, kwargs)
 
             if method is list.__len__ and self.source and not (args or kwargs):
                 install_guard(self.source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
                 return VariableTracker.build(tx, len(self.value))  # type: ignore[arg-type]
 
             if trace_rules.is_polyfilled_callable(method):  # type: ignore[arg-type]
-                from .functions import PolyfilledFunctionVariable
-
-                polyfill_handlers = PolyfilledFunctionVariable._get_polyfill_handlers()
-                wrapped: Any = polyfill_handlers.get(method)  # type: ignore[arg-type]
-                if wrapped is not None:
-                    traceable_fn = wrapped.__torch_dynamo_polyfill__
-                    from .builder import SourcelessBuilder
-
-                    return SourcelessBuilder.create(tx, traceable_fn).call_function(
-                        tx, [self, *args], kwargs
-                    )
+                result = self.call_polyfilled_method(tx, method, args, kwargs)
+                if result is not None:
+                    return result
 
         if name == "__call__":
             unimplemented(
@@ -3215,6 +3190,55 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             )
 
         return super().call_method(tx, name, args, kwargs)
+
+    def call_class_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        method: types.FunctionType,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        """Call `method`, the function that `name` resolves to on the class, on self."""
+        source = self.source
+        source_fn = None
+        if source:
+            source_fn = self.get_source_by_walking_mro(tx, name)
+        # TODO(jansel): add a guard to check for monkey patching?
+        from ..mutation_guard import unpatched_nn_module_init
+
+        if method is torch.nn.Module.__init__:
+            method = unpatched_nn_module_init
+        # Preserve the MRO-selected function and source. GenerationTracker
+        # intentionally makes them differ for torch.nn.Module.__init__.
+        return self.bind_class_function(
+            tx,
+            name,
+            method,
+            method_source=source,
+            fn_source=source_fn or (source and AttrSource(source, "__func__")),
+        ).call_function(tx, args, kwargs)
+
+    def call_polyfilled_method(
+        self,
+        tx: "InstructionTranslatorBase",
+        method: Any,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        """Trace the polyfill of a C method of the class, if it has one."""
+        from .functions import PolyfilledFunctionVariable
+
+        polyfill_handlers = PolyfilledFunctionVariable._get_polyfill_handlers()
+        wrapped: Any = polyfill_handlers.get(method)  # type: ignore[arg-type]
+        if wrapped is not None:
+            traceable_fn = wrapped.__torch_dynamo_polyfill__
+            from .builder import SourcelessBuilder
+
+            return SourcelessBuilder.create(tx, traceable_fn).call_function(
+                tx, [self, *args], kwargs
+            )
+        return None
 
     def sq_item_impl(
         self, tx: "InstructionTranslatorBase", key: VariableTracker
