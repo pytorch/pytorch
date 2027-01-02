@@ -3964,6 +3964,34 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             dynamic_shapes=dynamic_shapes,
         )
 
+    @common_utils.parametrize("hop", ["invoke_subgraph", "cond", "while_loop"])
+    @common_utils.parametrize("cols", [4, 3])
+    def test_subgraph_view_output_offset(self, hop, cols):
+        # The subgraph returns a view at an offset, whose data pointer already
+        # includes the offset: the outer kernel must not add it again. With 3
+        # columns the view is not 16-byte aligned either.
+        @torch.compiler.nested_compile_region
+        def tail(x):
+            return (x * 2)[1:]
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                if hop == "invoke_subgraph":
+                    y = tail(x) + tail(x + 1)
+                elif hop == "cond":
+                    y = torch.cond(
+                        x.sum() > 0, lambda t: (t * 2)[1:], lambda t: (t - 1)[1:], (x,)
+                    )
+                else:
+                    y = torch.while_loop(
+                        lambda i, t: i < 2,
+                        lambda i, t: (i + 1, torch.cat([t, t * 2])[t.shape[0] :]),
+                        (torch.zeros((), dtype=torch.int64, device=x.device), x),
+                    )[1]
+                return y + 1
+
+        self.check_model(Model(), (torch.randn(10, cols, device=self.device),))
+
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     @requires_gpu
     def test_cond_with_replace_view_ops(self):

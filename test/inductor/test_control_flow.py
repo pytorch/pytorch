@@ -717,6 +717,19 @@ class CondTests(TestCase):
 
     @requires_gpu
     @parametrize("device", ["cpu", GPU_TYPE])
+    @parametrize("cols", [4, 3])
+    def test_cond_view_output_read_by_outer_kernel(self, device, cols):
+        # The branch's view output already starts at its offset; with 3 columns
+        # it is not 16-byte aligned either.
+        class Model(torch.nn.Module):
+            def forward(self, p, a):
+                out = torch.cond(p, lambda x: (x * 2)[1:], lambda x: (x - 1)[1:], (a,))
+                return out + 1
+
+        self._run_test(model=Model(), inputs=(torch.randn(10, cols),), device=device)
+
+    @requires_gpu
+    @parametrize("device", ["cpu", GPU_TYPE])
     @parametrize("dynamic", [False, True])
     def test_cond_subgraphs_with_parameters(self, device, dynamic):
         # nested Modules with parameters
@@ -1774,6 +1787,23 @@ class WhileLoopTests(TestCase):
             num_counters=0,
             autograd=True,
         )
+
+    @requires_gpu
+    @parametrize("device", ["cpu", GPU_TYPE])
+    @parametrize("cols", [4, 3])
+    def test_while_loop_view_output_read_by_outer_kernel(self, device, cols):
+        # The body's view output already starts at its offset; with 3 columns
+        # it is not 16-byte aligned either.
+        class Model(torch.nn.Module):
+            def forward(self, c, a):
+                _, out = torch.while_loop(
+                    lambda i, t: i < c,
+                    lambda i, t: (i + 1, torch.cat([t, t * 2])[t.shape[0] :]),
+                    (torch.zeros_like(c), a),
+                )
+                return out + 1
+
+        self._run_test(model=Model(), inputs=(torch.randn(10, cols),), device=device)
 
 
 class AssociativeScanTests(TestCase):

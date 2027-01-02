@@ -12376,19 +12376,20 @@ class InvokeSubgraph(ExternKernel):
                 if device is None:
                     raise AssertionError("Expected device is not None")
 
-                return MultiOutput(
+                buf = MultiOutput(
                     FixedLayout(
                         device=device,
                         dtype=output.get_dtype(),
                         size=output.get_size(),
                         stride=output.get_stride(),
-                        offset=output.get_layout().offset,
                         is_pinned=output.get_layout().is_pinned,
                     ),
                     invoke_subgraph,  # type: ignore[has-type]
                     [(list, ind)],
                     skip_size_stride_alignment_checks=True,
                 )
+                _mark_unaligned_subgraph_output(buf, output)
+                return buf
 
         outs = [create_output(output, i) for i, output in enumerate(outputs)]
         invoke_subgraph.outputs = outs  # type: ignore[assignment]
@@ -12396,6 +12397,15 @@ class InvokeSubgraph(ExternKernel):
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         wrapper.codegen_invoke_subgraph(self)
+
+
+def _mark_unaligned_subgraph_output(buf: Buffer, output: IRNode) -> None:
+    # A subgraph hands its outer graph the tensor it returns, whose data
+    # pointer already includes any view offset. So the buffer naming it has
+    # offset 0, and it is aligned only if that offset is.
+    offset_bytes = output.get_layout().offset * get_dtype_size(output.get_dtype())
+    if not V.graph.sizevars.statically_known_multiple_of(offset_bytes, GPU_ALIGN_BYTES):
+        V.graph.unaligned_buffers.add(buf.get_name())
 
 
 def _maybe_expr(s: int | torch.SymInt) -> int | Expr:
@@ -12601,7 +12611,6 @@ class Switch(ExternKernel):
                     dtype=output.get_dtype(),
                     size=[_maybe_expr(sz) for sz in merged_output.size()],
                     stride=[_maybe_expr(sz) for sz in merged_output.stride()],
-                    offset=output.get_layout().offset,
                     is_pinned=output.get_layout().is_pinned,
                 ),
                 switch,
@@ -12613,6 +12622,8 @@ class Switch(ExternKernel):
                 zip(ref_outputs, V.graph.current_node.meta["val"])
             )
         ]
+        for buf, output in zip(outputs, ref_outputs):
+            _mark_unaligned_subgraph_output(buf, output)
 
         switch.outputs = outputs  # type: ignore[assignment]
 
@@ -12978,11 +12989,13 @@ class WhileLoop(ExternKernel):
                             dtype=output.get_dtype(),
                             size=output.get_size(),
                             stride=output.get_stride(),
-                            offset=output.get_layout().offset,
                         ),
                         while_loop,
                         [(list, idx)],
                     )
+                    _mark_unaligned_subgraph_output(multi_out, output)
+                    # With no iteration the loop returns its initial value.
+                    _mark_unaligned_subgraph_output(multi_out, carried_inputs_[idx])
                     while_loop.outputs.append(multi_out)
                     all_outputs.append(multi_out)
 
