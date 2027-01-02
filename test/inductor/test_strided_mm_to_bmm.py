@@ -1,4 +1,5 @@
 # Owner(s): ["module: inductor"]
+import contextlib
 import unittest
 from unittest import mock
 
@@ -7,6 +8,7 @@ import torch._inductor.fx_passes.post_grad as post_grad
 import torch._inductor.fx_passes.strided_mm_to_bmm as strided_mm_to_bmm
 import torch.nn.functional as F
 from torch import nn
+from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._inductor import config
@@ -19,7 +21,16 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing._internal.common_cuda import tf32_off, tf32_on
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import HardwareClassification, parametrize
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    subtest,
+)
+from torch.testing._internal.inductor_utils import IS_BIG_GPU
+
+
+_ORIG_COST_MODEL = strided_mm_to_bmm._cost_model
 
 
 B, N, D, M = 4, 40, 64, 24
@@ -53,12 +64,21 @@ class TokenMixer(nn.Module):
 
 
 class TestStridedMmToBmm(TestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self):
         super().setUp()
         counters.clear()
         torch._dynamo.reset()
+        # Exercise the end-to-end rewrite under one uniform cost model across accelerators;
+        # XPU's backend-specific thresholds are covered in TestStridedMmToBmmGates.
+        self.enterContext(
+            mock.patch.object(
+                strided_mm_to_bmm,
+                "_cost_model",
+                return_value=strided_mm_to_bmm._CUDA_COST_MODEL,
+            )
+        )
 
     def check(self, fn, *args, rewrites, dtype=torch.float32, tol=None):
         with (
@@ -92,7 +112,7 @@ class TestStridedMmToBmm(TestCase):
         self.assertIn("extern_kernels.bmm(", code)
         self.assertNotIn("extern_kernels.mm(", code)
         self.assertIn(f"({B}, {N}, {M}), (0, 1, {N})", code)
-        self.assertNotIn(f"empty_strided_cuda(({B}, {N}, {M})", code)
+        self.assertNotIn(f"empty_strided_{self.device_type}(({B}, {N}, {M})", code)
         self.assertEqual(code.count("@triton.jit"), 1)
 
     def check_training(self, fn, x, params, *, rewrites):
@@ -231,6 +251,25 @@ class TestStridedMmToBmm(TestCase):
         op = "baddbmm" if b is not None and dtype != torch.float32 else "bmm"
         self.assertIn(f"extern_kernels.{op}(", code)
         self.assertNotIn("extern_kernels.mm(", code)
+
+    @unittest.skipIf(not IS_BIG_GPU, "templates require a big GPU")
+    @config.patch(max_autotune_gemm=True, max_autotune_gemm_backends="TRITON")
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_max_autotune_col_col_and_addmm(self, device, dtype):
+        r, k, m = 64, 64, 64
+        x = torch.randn(B, k, r, device=device, dtype=dtype)
+        w = param(torch.randn(m, k, device=device, dtype=dtype) / k**0.5)
+        b = param(torch.randn(m, device=device, dtype=dtype))
+
+        def fn(x, w, b):
+            return torch.addmm(b, x.transpose(1, 2).contiguous().view(-1, k), w.t())
+
+        # Restore the real _cost_model so XPU exercises _XPU_TRITON_COST_MODEL end to end
+        # (at r = k = m = 64, _XPU_DEFAULT_COST_MODEL would reject both col-col and bias cost).
+        with mock.patch.object(strided_mm_to_bmm, "_cost_model", _ORIG_COST_MODEL):
+            code = self.check(fn, x, w, b, rewrites=1, dtype=dtype)
+        self.assertIn("triton_tem_fused_baddbmm", code)
+        self.assertNotIn("extern_kernels", code)
 
     @parametrize("layout", ["sliced", "permuted", "offset"])
     def test_non_contiguous_input(self, device, layout):
@@ -378,8 +417,10 @@ class TestStridedMmToBmm(TestCase):
 
         self.check(fn, x, w, b, w2, rewrites=2)
 
+    # XPU enables batch_linear_lhs by default, which fuses the two mms before this pass runs
+    @config.patch(post_grad_fusion_options={})
     def test_two_linears_share_copy(self, device):
-        x, w, b = self.inputs(device)
+        x, w, _ = self.inputs(device)
         w2 = torch.randn(8, N, device=device)
 
         def fn(x, w, w2):
@@ -440,7 +481,17 @@ class TestStridedMmToBmm(TestCase):
     def test_fp32_cuda_core_rows(self, device, tf32):
         # Without TF32 an fp32 site needs R to be a multiple of the 64-wide CUDA-core GEMM tile
         x, w, _ = self.inputs(device, d=96)
-        with tf32_on(self) if tf32 else tf32_off():
+        mkldnn_ctx = (
+            torch.backends.mkldnn.flags(
+                enabled=None,
+                deterministic=None,
+                allow_tf32=tf32,
+                fp32_precision=None,
+            )
+            if torch.backends.mkldnn.allow_tf32 is not None
+            else contextlib.nullcontext()
+        )
+        with tf32_on(self) if tf32 else tf32_off(), mkldnn_ctx:
             self.check(token_linear, x, w, rewrites=int(tf32), tol=TOL[torch.float16])
 
     def test_views_alias_rewritten_storage(self, device):
@@ -470,30 +521,254 @@ class TestStridedMmToBmm(TestCase):
         self.assertEqual(stale, [])
 
 
+@instantiate_parametrized_tests
 class TestStridedMmToBmmGates(TestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.GENERIC
 
-    @unittest.skipIf(not torch.backends.cuda.is_built(), "needs fake CUDA tensors")
-    def test_only_cuda_fires(self):
-        # MTIA, XPU and MPS count as GPUs in Inductor (is_gpu) but are unmeasured. Trace with fake
-        # CUDA tensors, then relabel the device, since those backends aren't built here.
-        fired = {}
-        for device in ("cuda", "xpu", "mtia", "mps", "cpu"):
-            counters.clear()
-            with FakeTensorMode():
-                x = torch.randn(B, N, D, device="cuda")
-                w = torch.randn(M, N, device="cuda", requires_grad=True)
-            fn = lambda x, w: token_linear(x, w)  # noqa: E731
-            gm = make_fx(fn, decomposition_table=select_decomp_table())(x, w)
-            for n in gm.graph.nodes:
-                if isinstance(n.meta.get("val"), torch.Tensor):
-                    n.meta["val"].fake_device = torch.device(device)
+    def _apply(self, fn, make_inputs, target_device="xpu", cfg=None, big_gpu=True):
+        counters.clear()
+        with FakeTensorMode():
+            args = make_inputs()
+        gm = make_fx(fn, decomposition_table=select_decomp_table())(*args)
+        gm.graph.eliminate_dead_code()
+        for n in gm.graph.nodes:
+            if isinstance(n.meta.get("val"), torch.Tensor):
+                n.meta["val"].fake_device = torch.device(target_device)
+        with (
+            mock.patch.object(strided_mm_to_bmm, "is_big_gpu", return_value=big_gpu),
+            config.patch({"strided_mm_to_bmm": True, **(cfg or {})}),
+        ):
             strided_mm_to_bmm.patterns.apply(gm)
-            fired[device] = counters["inductor"]["strided_mm_to_bmm"]
-        self.assertEqual(fired, {"cuda": 1, "xpu": 0, "mtia": 0, "mps": 0, "cpu": 0})
+        return counters["inductor"]["strided_mm_to_bmm"]
+
+    def test_supported_gpu_devices(self):
+        # CUDA (including ROCm) and XPU fire; MTIA, MPS and CPU stay off.
+        # Use a row-major A slice (R = 64, fp32) so both CUDA and XPU default cost models admit it.
+        fired = {
+            dev: self._apply(
+                lambda h, w: F.linear(h[:, :-1], w),
+                lambda: (
+                    torch.randn(B, 65, D),
+                    torch.randn(M, D, requires_grad=True),
+                ),
+                target_device=dev,
+            )
+            for dev in ("cuda", "xpu", "mtia", "mps", "cpu")
+        }
+        self.assertEqual(fired, {"cuda": 1, "xpu": 1, "mtia": 0, "mps": 0, "cpu": 0})
+
+    @parametrize(
+        "kind,dtype,r,k,m,tf32,cfg,expected",
+        [
+            # Row-major A (slice) @ col-major B fires on XPU default
+            subtest(
+                ("row_col", torch.bfloat16, 64, D, M, False, {}, 1),
+                name="row_col_default",
+            ),
+            # Col-major A @ row-major B avoids oneDNN's col-col slowdown and fires
+            subtest(
+                ("col_row", torch.bfloat16, D, N, M, False, {}, 1),
+                name="col_row_default",
+            ),
+            # Col-major A @ col-major B is skipped in XPU default mode (allow_col_col=False)
+            subtest(
+                ("col_col", torch.bfloat16, D, N, M, False, {}, 0),
+                name="col_col_default_bf16",
+            ),
+            subtest(
+                ("col_col", torch.float32, D, N, M, True, {}, 0),
+                name="col_col_default_fp32",
+            ),
+            # XPU default C = 8: at R = 32, M < 8 * R = 256 fires (250) and >= 256 skips (260)
+            subtest(
+                ("row_col", torch.bfloat16, 32, D, 250, False, {}, 1),
+                name="weight_reread_c8_fires",
+            ),
+            subtest(
+                ("row_col", torch.bfloat16, 32, D, 260, False, {}, 0),
+                name="weight_reread_c8_skips",
+            ),
+            # XPU default addmm_bias_cost = 2.0: 2*R*K > 2*K*M/8 + 2.0*R*M at R=64, M=64
+            subtest(
+                ("row_col_addmm", torch.bfloat16, 64, 64, 64, False, {}, 0),
+                name="bias_cost_2_skips",
+            ),
+            subtest(
+                ("row_col_addmm", torch.bfloat16, 64, 128, 64, False, {}, 1),
+                name="bias_cost_2_fires",
+            ),
+            # FP32 without mkldnn.allow_tf32 needs R % 64 == 0; R = 96 fires only with TF32
+            subtest(
+                ("row_col", torch.float32, 96, D, M, False, {}, 0),
+                name="fp32_tf32_off",
+            ),
+            subtest(
+                ("row_col", torch.float32, 96, D, M, True, {}, 1),
+                name="fp32_tf32_on",
+            ),
+            # Under max-autotune with TRITON, bf16/fp16 use _XPU_TRITON_COST_MODEL
+            # (allow_col_col=True, C=16, addmm_bias_cost=0.0: M=96 at R=64, K=64 fires)
+            subtest(
+                (
+                    "col_col_addmm",
+                    torch.bfloat16,
+                    64,
+                    64,
+                    96,
+                    False,
+                    {"max_autotune_gemm": True, "max_autotune_gemm_backends": "TRITON"},
+                    1,
+                ),
+                name="max_autotune_triton_bf16_col_col_addmm",
+            ),
+            # ATEN-only max-autotune stays on _XPU_DEFAULT_COST_MODEL
+            subtest(
+                (
+                    "col_col",
+                    torch.bfloat16,
+                    64,
+                    N,
+                    M,
+                    False,
+                    {"max_autotune_gemm": True, "max_autotune_gemm_backends": "ATEN"},
+                    0,
+                ),
+                name="max_autotune_aten_only_skips_col_col",
+            ),
+            # Small XPUs (< 16 Xe cores) and deterministic mode do not use Triton GEMM templates
+            subtest(
+                (
+                    "col_col",
+                    torch.bfloat16,
+                    64,
+                    N,
+                    M,
+                    False,
+                    {
+                        "max_autotune_gemm": True,
+                        "max_autotune_gemm_backends": "TRITON",
+                        "_big_gpu": False,
+                    },
+                    0,
+                ),
+                name="max_autotune_small_gpu_skips_col_col",
+            ),
+            subtest(
+                (
+                    "col_col",
+                    torch.bfloat16,
+                    64,
+                    N,
+                    M,
+                    False,
+                    {
+                        "max_autotune_gemm": True,
+                        "max_autotune_gemm_backends": "TRITON",
+                        "_deterministic": True,
+                    },
+                    0,
+                ),
+                name="max_autotune_deterministic_skips_col_col",
+            ),
+            # XPU descriptor BMM templates are bf16/fp16 only; fp32 col-col stays skipped
+            subtest(
+                (
+                    "col_col",
+                    torch.float32,
+                    64,
+                    N,
+                    M,
+                    True,
+                    {"max_autotune_gemm": True, "max_autotune_gemm_backends": "TRITON"},
+                    0,
+                ),
+                name="max_autotune_triton_fp32_skips_col_col",
+            ),
+            # native_matmul lowers through Triton for all dtypes
+            subtest(
+                (
+                    "col_col",
+                    torch.float32,
+                    64,
+                    N,
+                    M,
+                    True,
+                    {"triton.native_matmul": True},
+                    1,
+                ),
+                name="native_matmul_fp32_col_col_fires",
+            ),
+        ],
+    )
+    def test_xpu_cost_model_gates(self, kind, dtype, r, k, m, tf32, cfg, expected):
+        def make_inputs():
+            if kind == "row_col":
+                return (
+                    torch.randn(B, r + 1, k, dtype=dtype),
+                    torch.randn(m, k, dtype=dtype, requires_grad=True),
+                )
+            if kind == "row_col_addmm":
+                return (
+                    torch.randn(B, r + 1, k, dtype=dtype),
+                    torch.randn(m, k, dtype=dtype, requires_grad=True),
+                    torch.randn(m, dtype=dtype, requires_grad=True),
+                )
+            if kind == "col_row":
+                return (
+                    torch.randn(B, k, r, dtype=dtype),
+                    torch.randn(k, m, dtype=dtype, requires_grad=True),
+                )
+            if kind == "col_col":
+                return (
+                    torch.randn(B, k, r, dtype=dtype),
+                    torch.randn(m, k, dtype=dtype, requires_grad=True),
+                )
+            return (
+                torch.randn(B, k, r, dtype=dtype),
+                torch.randn(m, k, dtype=dtype, requires_grad=True),
+                torch.randn(m, dtype=dtype, requires_grad=True),
+            )
+
+        fns = {
+            "row_col": lambda h, w: F.linear(h[:, :-1], w),
+            "row_col_addmm": lambda h, w, b: torch.addmm(
+                b, h[:, :-1].contiguous().view(-1, k), w.t()
+            ),
+            "col_row": lambda x, w: torch.mm(
+                x.transpose(1, 2).contiguous().view(-1, k), w
+            ),
+            "col_col": lambda x, w: token_linear(x, w),
+            "col_col_addmm": lambda x, w, b: torch.addmm(
+                b, x.transpose(1, 2).contiguous().view(-1, k), w.t()
+            ),
+        }
+        cfg = dict(cfg)
+        big_gpu = cfg.pop("_big_gpu", True)
+        deterministic = cfg.pop("_deterministic", False)
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        torch.use_deterministic_algorithms(deterministic)
+        try:
+            with mock.patch.object(
+                get_interface_for_device("xpu"), "allow_tf32", return_value=tf32
+            ):
+                actual = self._apply(
+                    fns[kind],
+                    make_inputs,
+                    target_device="xpu",
+                    cfg=cfg,
+                    big_gpu=big_gpu,
+                )
+        finally:
+            torch.use_deterministic_algorithms(prev_det)
+        self.assertEqual(actual, expected)
 
 
-instantiate_device_type_tests(TestStridedMmToBmm, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    TestStridedMmToBmm,
+    globals(),
+    except_for=("cpu", "mps", "hpu", "mtia", "privateuse1"),
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     run_tests()

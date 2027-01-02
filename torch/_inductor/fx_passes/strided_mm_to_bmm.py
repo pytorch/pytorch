@@ -13,15 +13,18 @@ after unfuse_bias_add_to_pointwise (an addmm still here keeps its bias). In trai
 feeds the weight gradient, so it has another user and stays.
 """
 
+import dataclasses
 import itertools
 import math
 import operator
 
 import torch
+from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import counters
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from .. import config
+from ..codegen.common import BackendFeature, has_backend_feature
 from ..lowering import fallbacks as lowering_fallbacks
 from ..pattern_matcher import (
     CallFunction,
@@ -32,7 +35,7 @@ from ..pattern_matcher import (
     PatternMatcherPass,
     register_graph_pattern,
 )
-from ..utils import is_view
+from ..utils import _use_autotune_backend, is_big_gpu, is_view
 
 
 aten = torch.ops.aten
@@ -50,8 +53,57 @@ MIN_BATCH_ROWS = 32
 #   back with beta = 1: a write plus a partial (L2) read, 1.5 * R * M.
 WEIGHT_REREAD_C = 16
 ADDMM_BIAS_COST = 1.5
-# Without TF32 the fp32 GEMMs run on CUDA cores and the bmm loses unless R is a multiple of its tile.
+# Without TF32 the fp32 GEMMs run on CUDA cores / non-DPAS paths and the bmm loses unless R is a
+# multiple of its tile.
 FP32_CUDA_CORE_ROW_MULTIPLE = 64
+
+
+@dataclasses.dataclass(frozen=True)
+class _CostModel:
+    min_batch_rows: int
+    weight_reread_c: int
+    addmm_bias_cost: float
+    allow_col_col: bool
+
+
+_CUDA_COST_MODEL = _CostModel(
+    min_batch_rows=MIN_BATCH_ROWS,
+    weight_reread_c=WEIGHT_REREAD_C,
+    addmm_bias_cost=ADDMM_BIAS_COST,
+    allow_col_col=True,
+)
+# XPU thresholds fitted on BMG (Xe2): oneDNN bmm regresses on col-major A @ col-major B and leaves
+# 1D baddbmm bias unfused, while Triton templates handle both natively.
+_XPU_DEFAULT_COST_MODEL = _CostModel(
+    min_batch_rows=MIN_BATCH_ROWS,
+    weight_reread_c=8,
+    addmm_bias_cost=2.0,
+    allow_col_col=False,
+)
+_XPU_TRITON_COST_MODEL = _CostModel(
+    min_batch_rows=MIN_BATCH_ROWS,
+    weight_reread_c=WEIGHT_REREAD_C,
+    addmm_bias_cost=0.0,
+    allow_col_col=True,
+)
+
+
+def _cost_model(device: torch.device, dtype: torch.dtype) -> _CostModel:
+    if device.type == "xpu":
+        has_triton = has_backend_feature(device, BackendFeature.TRITON_TEMPLATES)
+        triton_bmm = has_triton and (
+            config.triton.native_matmul
+            or (
+                dtype in (torch.bfloat16, torch.float16)
+                and (config.max_autotune or config.max_autotune_gemm)
+                and _use_autotune_backend("TRITON")
+                and not torch.are_deterministic_algorithms_enabled()
+                and is_big_gpu(device)
+            )
+        )
+        return _XPU_TRITON_COST_MODEL if triton_bmm else _XPU_DEFAULT_COST_MODEL
+    return _CUDA_COST_MODEL
+
 
 _VIEWS = (aten.view.default, aten.reshape.default, aten._unsafe_view.default)
 _GEMMS = (aten.mm.default, aten.addmm.default)
@@ -66,9 +118,10 @@ def should_rewrite(match: Match) -> bool:
     view = match.output_node().args[-2]
     clone = view.args[0]  # pyrefly: ignore [missing-attribute]
     clone_val = clone.meta["val"]
-    # "cuda" includes ROCm; other GPUs are unmeasured
+    device_type = clone_val.device.type
+    # "cuda" includes ROCm; other GPUs (MTIA, MPS) are unmeasured
     if not (
-        clone_val.device.type == "cuda"
+        device_type in ("cuda", "xpu")
         and clone_val.is_floating_point()
         and clone_val.dim() >= 3
         and _known_contiguous(clone_val)
@@ -81,12 +134,20 @@ def should_rewrite(match: Match) -> bool:
     gemms = _gemms_on_copy(clone, K)
     if gemms is None:
         return False
-    R = _batch_rows(src.meta["val"])
-    if R is None or R < MIN_BATCH_ROWS:
+    split = _batch_rows_and_layout(src.meta["val"])
+    if split is None:
         return False
-    # the precision Inductor's bmm lowering reads (kernel/bmm.py)
-    # (the legacy allow_tf32 getter raises once fp32_precision has been set)
-    tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
+    R, a_col_major = split
+    model = _cost_model(clone_val.device, clone_val.dtype)
+    if R < model.min_batch_rows:
+        return False
+    if not model.allow_col_col and a_col_major:
+        known = statically_known_true
+        for _, w, _ in gemms:
+            ws0, ws1 = w.meta["val"].stride()
+            if known(ws0 == 1) and not known(ws1 == 1):
+                return False
+    tf32 = get_interface_for_device(device_type).allow_tf32()
     if (
         clone_val.dtype == torch.float32
         and not tf32
@@ -96,10 +157,10 @@ def should_rewrite(match: Match) -> bool:
     # Each GEMM is matched on its own, but the gate sums over all GEMMs on the copy, so a group is
     # rewritten all or nothing: once one passes, the rest see a smaller cost and pass too.
     cost = 0.0
-    for gemm, M in gemms:
-        cost += 2 * K * M / WEIGHT_REREAD_C
+    for gemm, _, M in gemms:
+        cost += 2 * K * M / model.weight_reread_c
         if gemm.target is aten.addmm.default:
-            cost += ADDMM_BIAS_COST * R * M
+            cost += model.addmm_bias_cost * R * M
     return _copy_elements_saved(src, R, K) > cost
 
 
@@ -157,8 +218,8 @@ def strided_addmm_to_baddbmm(match: Match, *, bias, src, w):
 
 def _gemms_on_copy(
     clone: torch.fx.Node, K: int
-) -> list[tuple[torch.fx.Node, int]] | None:
-    """(gemm, M) for each mm / addmm reading clone as its [P, K] activation; None if the copy has other uses."""
+) -> list[tuple[torch.fx.Node, torch.fx.Node, int]] | None:
+    """(gemm, w, M) for each mm / addmm reading clone as its [P, K] activation; None if the copy has other uses."""
     dtype = clone.meta["val"].dtype
     gemms = []
     for view in clone.users:
@@ -207,14 +268,15 @@ def _gemms_on_copy(
                     and (len(bshape) == 1 or known(bshape[0] == 1))
                 ):
                     return None
-            gemms.append((gemm, M))
+            gemms.append((gemm, w, M))
     return gemms
 
 
-def _batch_rows(t: torch.Tensor) -> int | None:
+def _batch_rows_and_layout(t: torch.Tensor) -> tuple[int, bool] | None:
     """
-    R such that t views as [B, R, K] with a unit stride in K or R (else bmm copies t anyway): t's leading
-    dims split into a batch group and a row group that each merge into one stride. Never guards.
+    (R, a_col_major) such that t views as [B, R, K] with a unit stride in K (row-major) or R
+    (col-major), else bmm copies t anyway: t's leading dims split into a batch group and a row
+    group that each merge into one stride. Never guards.
     """
     known = statically_known_true
     *lead, K = t.shape
@@ -230,23 +292,32 @@ def _batch_rows(t: torch.Tensor) -> int | None:
         R = math.prod(n for n, _ in dims[split:])
         if not (isinstance(R, int) and batch_merges and row_merges):
             continue
-        # cuBLAS reads [R, K] in place with a unit stride in K (row-major) or in R (column-major)
-        # and the other stride at least the row / column length (no overlap) and 16-byte aligned
-        # like pad_mm's alignment (H100, bf16, R = 132: a 264-byte stride loses 1.3-3.1x to the mm)
+        # cuBLAS / oneDNN read [R, K] in place with a unit stride in K (row-major) or in R
+        # (column-major) and the other stride at least the row / column length (no overlap) and
+        # 16-byte aligned like pad_mm's alignment (H100, bf16, R = 132: a 264-byte stride loses
+        # 1.3-3.1x to the mm)
         align = 16 // t.element_size()
         if (
             known(k_stride == 1)
             and known(r_stride >= max(1, K))
             and known(r_stride % align == 0)
         ):
-            return R
+            return R, False
         if (
             known(r_stride == 1)
             and known(k_stride >= R)
             and known(k_stride % align == 0)
         ):
-            return R
+            return R, True
     return None
+
+
+def _batch_rows(t: torch.Tensor) -> int | None:
+    """
+    R such that t views as [B, R, K] with a unit stride in K or R (else bmm copies t anyway).
+    """
+    split = _batch_rows_and_layout(t)
+    return None if split is None else split[0]
 
 
 def _known_contiguous(t: torch.Tensor) -> bool:

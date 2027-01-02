@@ -351,8 +351,8 @@ b2b_gemm_pass = False
 
 # Rewrite mm(view(clone(T)), w), the copy of a strided activation T (e.g. a token-axis linear on
 # x.transpose(1, 2)) folded into one GEMM, into a bmm with a broadcast weight that reads T in place and
-# keeps the mm's output layout. See fx_passes/strided_mm_to_bmm.py. It only fires on CUDA (and ROCm)
-# tensors and with numerics="default".
+# keeps the mm's output layout. See fx_passes/strided_mm_to_bmm.py. It only fires on CUDA
+# (including ROCm) and XPU tensors and with numerics="default".
 strided_mm_to_bmm = True
 
 # fuse shared var/std reduction computations in the post-grad pattern matcher.
