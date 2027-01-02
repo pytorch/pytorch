@@ -68,3 +68,40 @@ def delete_flip_value_fn():
 def delete_missing_value_fn():
     global delete_missing_value
     del delete_missing_value
+
+
+def shadow_list(x):
+    global list
+    list = x
+    return torch.conj(list)
+
+
+def builtin_only(x):
+    size = len(range(len(x)))
+
+    if isinstance(x, list):
+        return x[0] + size
+
+    return x + size
+
+
+def read_global_flag(x):
+    return x + global_flag
+
+
+def store_delete_read_builtin(x):
+    global list
+    list = x
+    del list
+    return x + len(list((1, 2)))  # noqa: F821
+
+
+def store_delete_read_nonbuiltin(x):
+    global deleted_global_for_test
+    deleted_global_for_test = x
+    del deleted_global_for_test
+
+    try:
+        return deleted_global_for_test
+    except NameError:
+        return x + 1
