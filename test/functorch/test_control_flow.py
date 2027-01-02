@@ -2241,6 +2241,22 @@ class <lambda>(torch.nn.Module):
         self.assertEqual(init.grad, torch.ones_like(init))
         self.assertEqual(xs.grad.shape, xs.shape)
 
+    def test_scan_mixed_rank_negative_dim(self):
+        def body(carry, pair):
+            value = pair[0].sum() + pair[1].sum()
+            return carry + value, value.clone()
+
+        # Both axes have length two, so checking sizes alone misses a wrong axis.
+        xs = (torch.zeros(2), torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+        init = torch.tensor(0.0)
+        with self.assertRaisesRegex(RuntimeError, "same number of dimensions"):
+            scan(body, init, xs, dim=-1)
+
+        _, rows = scan(body, init, xs, dim=0)
+        self.assertEqual(rows, xs[1].sum(dim=1))
+        _, columns = scan(body, init, (xs[0].unsqueeze(0), xs[1]), dim=-1)
+        self.assertEqual(columns, xs[1].sum(dim=0))
+
     def test_scan_unequal_scan_dim_size(self):
         def body(c, x):
             x0, x1 = x
