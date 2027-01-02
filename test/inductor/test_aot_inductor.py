@@ -6919,6 +6919,41 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         model.load_state_dict(new_state)
         self.assertEqual(compiled(*example_inputs), model(*example_inputs))
 
+    @common_utils.parametrize(
+        "keep_config",
+        [
+            None,
+            "always_keep_tensor_constants",
+            "aot_inductor.use_runtime_constant_folding",
+        ],
+    )
+    def test_single_element_weights_kept(self, keep_config):
+        # Under the configs that keep a model's constants in the package, its
+        # one-element weights stay updatable; by default they may be inlined.
+        model = torch.nn.Linear(1, 1, device=self.device)
+        example_inputs = (torch.randn(4, 1, device=self.device),)
+        package_path = AOTIRunnerUtil.compile(
+            model,
+            example_inputs,
+            inductor_configs={keep_config: True} if keep_config else None,
+        )
+        compiled = torch._inductor.aoti_load_package(package_path)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
+        fqns = {
+            fqn
+            for fqn in compiled.get_constant_fqns()
+            if not fqn.startswith("_FOLDED_CONST_")
+        }
+        if keep_config is None:
+            self.assertEqual(fqns, set())
+            return
+        self.assertEqual(fqns, {"weight", "bias"})
+        new_state = {fqn: torch.randn_like(t) for fqn, t in model.state_dict().items()}
+        compiled.load_constants(new_state, check_full_update=False, user_managed=True)
+        model.load_state_dict(new_state)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
+
     def test_masked_select_dynamic(self):
         class M(torch.nn.Module):
             def __init__(self) -> None:
