@@ -1761,6 +1761,40 @@ class TestMetaCore(TestCase):
         r = t.nan_to_num()
         self.assertEqual(r.device.type, 'meta')
 
+    def test_sort_out_keeps_out_strides(self):
+        # Like the eager kernel, meta sort gives an out= tensor the strides of
+        # self only when it has to resize it. An out tensor that already has
+        # the right shape keeps its strides (see #211091).
+        cases = [
+            # (self, values out, indices out)
+            ((3, 4), None, (4, 3), (4, 3)),
+            ((3, 4), None, (4, 3), None),
+            ((3, 4), None, 0, 0),
+            ((4, 3), 't', 0, 0),
+            ((4, 3), 't', None, None),
+        ]
+
+        def make(shape, dtype, device):
+            # None: contiguous (3, 4); 0: empty; a tuple: transposed (3, 4)
+            if shape is None:
+                return torch.empty(3, 4, dtype=dtype, device=device)
+            if shape == 0:
+                return torch.empty(0, dtype=dtype, device=device)
+            return torch.empty(shape, dtype=dtype, device=device).t()
+
+        for self_shape, t, v_shape, i_shape in cases:
+            with self.subTest(self_shape=self_shape, t=t, values=v_shape, indices=i_shape):
+                strides = {}
+                for device in ('cpu', 'meta'):
+                    x = torch.randn(self_shape, device=device)
+                    if t:
+                        x = x.t()
+                    values = make(v_shape, torch.float, device)
+                    indices = make(i_shape, torch.long, device)
+                    torch.sort(x, dim=1, out=(values, indices))
+                    strides[device] = (values.shape, values.stride(), indices.stride())
+                self.assertEqual(strides['meta'], strides['cpu'])
+
     def test_inplace_masked_fill_error(self):
         t = torch.randn(3, 3, device='meta')
         with self.assertRaisesRegex(RuntimeError, "doesn't match the broadcast"):
