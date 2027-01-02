@@ -885,20 +885,7 @@ class TensorVariable(VariableTracker):
             )
 
         if self.is_strict_mode(tx):
-            if name in self._strict_mode_banned_ops():
-                unimplemented(
-                    gb_type="Strict mode banned op",
-                    context=f"tp_getattro_impl {self} {name}",
-                    explanation=f"Getattr invocation '{name}' in strict mode is not supported.",
-                    hints=[
-                        f"Remove `{name}` from the list of banned ops by "
-                        "setting `torch._dynamo.config._autograd_backward_strict_mode_banned_ops`.",
-                    ],
-                )
-            elif name in self._strict_mode_conditional_banned_ops():
-                raise UnknownPropertiesDuringBackwardTrace(
-                    f"Unknown property {name} during speculating backward, dynamo will insert contiguous call ahead and speculate it again"
-                )
+            self._check_strict_mode_getattr(name)
 
         handler = getattr(self, f"method_attr_{name}", None)
         result = handler(tx) if handler is not None else None
@@ -941,61 +928,13 @@ class TensorVariable(VariableTracker):
                 and torch.Tag.inplace_view in getattr(fn, fn.overloads()[0]).tags
                 and self.graph_input_source(tx) is not None
             ):
-                # Delay the graph break to the actual call of unsqueeze_/resize_/resize_as_ etc.
-                # A source-less alias may share the input's fake tensor yet be another
-                # tensor in eager (e.g. after as_subclass): rebuild the call on it.
-                src = None if self.source is None else AttrSource(self.source, name)
-                method = variables.GetAttrVariable(self, name) if src is None else None
-                return variables.misc.DelayGraphBreakVariable(
-                    source=src,
-                    callable_var=method,
-                    msg="Getting an inplace view on a graph input is not supported",
-                    hints=[
-                        "Avoid mutating a graph input's tensor metadata with in-place view ops. "
-                        "If the mutation is only needed inside the compiled region, replace the in-place call "
-                        "with an out-of-place view, for example `x = x.transpose(1, 2)` instead of "
-                        "`x.transpose_(1, 2)`.",
-                        "If you need to mutate the input tensor's metadata, move the in-place view call outside "
-                        "`torch.compile`.",
-                    ],
-                )
+                return self._delay_inplace_view_graph_break(name)
 
         # For attributes (not methods) that were not caught in the special handling above,
         # (e.g. tensor.real), we handle these generically, assuming that the output type is
         # a tensor.
         if result is None and name != "grad":
-
-            def try_generic_attr_handling() -> VariableTracker | None:
-                from .builder import wrap_fx_proxy
-
-                static_attr = all_tensor_attrs.get(name, None)
-                if static_attr is None:
-                    return None
-
-                # Make sure this is an attribute, not a method.
-                # type(torch.Tensor.H) should be "getset_descriptor"
-                # This is a because of CPython implementation, see THPVariableType:
-                # these attributes are implemented under tp_getset, which appear
-                # as `getset_descriptor`s, (compared to, say, methods which appear
-                # as `method_descriptor`s)
-                if type(static_attr) is not types.GetSetDescriptorType:
-                    return None
-
-                # Create the node on the current tracer, not on the tracer that
-                # owns the base proxy. Otherwise, inside a higher order op, the
-                # node lands in the parent graph and has to be lifted back in as
-                # a subgraph input.
-                proxy = tx.output.current_tracer.create_proxy(
-                    "call_function", getattr, (self.as_proxy(), name), {}
-                )
-                if self.source is not None:
-                    return wrap_fx_proxy(
-                        tx=tx, proxy=proxy, source=AttrSource(self.source, name)
-                    )
-                else:
-                    return wrap_fx_proxy(tx=tx, proxy=proxy)
-
-            result = try_generic_attr_handling()
+            result = self._getset_descriptor_attr(tx, name)
 
         if result is None:
             result = self.dynamic_getattr(tx, name)
@@ -1003,6 +942,76 @@ class TensorVariable(VariableTracker):
         if result is None:
             raise NotImplementedError
         return result
+
+    def _check_strict_mode_getattr(self, name: str) -> None:
+        if name in self._strict_mode_banned_ops():
+            unimplemented(
+                gb_type="Strict mode banned op",
+                context=f"tp_getattro_impl {self} {name}",
+                explanation=f"Getattr invocation '{name}' in strict mode is not supported.",
+                hints=[
+                    f"Remove `{name}` from the list of banned ops by "
+                    "setting `torch._dynamo.config._autograd_backward_strict_mode_banned_ops`.",
+                ],
+            )
+        elif name in self._strict_mode_conditional_banned_ops():
+            raise UnknownPropertiesDuringBackwardTrace(
+                f"Unknown property {name} during speculating backward, dynamo will insert contiguous call ahead and speculate it again"
+            )
+
+    def _delay_inplace_view_graph_break(self, name: str) -> VariableTracker:
+        # Delay the graph break to the actual call of unsqueeze_/resize_/resize_as_ etc.
+        # A source-less alias may share the input's fake tensor yet be another
+        # tensor in eager (e.g. after as_subclass): rebuild the call on it.
+        src = None if self.source is None else AttrSource(self.source, name)
+        method = variables.GetAttrVariable(self, name) if src is None else None
+        return variables.misc.DelayGraphBreakVariable(
+            source=src,
+            callable_var=method,
+            msg="Getting an inplace view on a graph input is not supported",
+            hints=[
+                "Avoid mutating a graph input's tensor metadata with in-place view ops. "
+                "If the mutation is only needed inside the compiled region, replace the in-place call "
+                "with an out-of-place view, for example `x = x.transpose(1, 2)` instead of "
+                "`x.transpose_(1, 2)`.",
+                "If you need to mutate the input tensor's metadata, move the in-place view call outside "
+                "`torch.compile`.",
+            ],
+        )
+
+    def _getset_descriptor_attr(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker | None:
+        """A tp_getset attribute of Tensor (e.g. x.real) traced as a getattr
+        node, or None if name is not one."""
+        from .builder import wrap_fx_proxy
+
+        static_attr = all_tensor_attrs.get(name, None)
+        if static_attr is None:
+            return None
+
+        # Make sure this is an attribute, not a method.
+        # type(torch.Tensor.H) should be "getset_descriptor"
+        # This is a because of CPython implementation, see THPVariableType:
+        # these attributes are implemented under tp_getset, which appear
+        # as `getset_descriptor`s, (compared to, say, methods which appear
+        # as `method_descriptor`s)
+        if type(static_attr) is not types.GetSetDescriptorType:
+            return None
+
+        # Create the node on the current tracer, not on the tracer that
+        # owns the base proxy. Otherwise, inside a higher order op, the
+        # node lands in the parent graph and has to be lifted back in as
+        # a subgraph input.
+        proxy = tx.output.current_tracer.create_proxy(
+            "call_function", getattr, (self.as_proxy(), name), {}
+        )
+        if self.source is not None:
+            return wrap_fx_proxy(
+                tx=tx, proxy=proxy, source=AttrSource(self.source, name)
+            )
+        else:
+            return wrap_fx_proxy(tx=tx, proxy=proxy)
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase", idxes: Sequence[int] | None = None
