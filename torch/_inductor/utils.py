@@ -4385,6 +4385,14 @@ def get_device_tflops(
     return _get_device_tflops(dtype, resolved_device, is_tf32)
 
 
+def is_accelerator_initialized(accelerator: torch.device) -> bool:
+    is_initialized = getattr(
+        torch.get_device_module(accelerator), "is_initialized", None
+    )
+    # Device modules without is_initialized are assumed ready.
+    return is_initialized is None or is_initialized()
+
+
 def _current_accelerator_device() -> torch.device | None:
     accelerator = torch.accelerator.current_accelerator(check_available=True)
     if accelerator is None:
@@ -5484,23 +5492,6 @@ def get_current_backend(device_type: str | None = None) -> str:
         return config.tpu_backend
     else:
         return config.cuda_backend
-
-
-def is_strict_cuda_triton(device: torch.device | None = None) -> bool:
-    """Whether strict pointwise numerics apply: `config.strict_pointwise`, the Triton
-    CUDA backend, no ROCm, and a CUDA `device`. Without `device`, uses the current
-    graph's device, so callers outside codegen must pass one."""
-    if not (
-        config.strict_pointwise
-        and config.cuda_backend == "triton"
-        and torch.version.hip is None
-    ):
-        return False
-    if device is None:
-        from torch._inductor.virtualized import V
-
-        device = V.graph.get_current_device_or_throw()
-    return device.type == "cuda"
 
 
 def device_supports_fp64(device: torch.device | None) -> bool:

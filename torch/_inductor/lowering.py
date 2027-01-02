@@ -788,16 +788,14 @@ def promote_constants(
                 )
             )
         elif isinstance(x, (sympy.Basic, *SymTypes)):
-            out.append(
-                ExpandView.create(
-                    IndexingConstant(
-                        index=_sym_to_expr(x),
-                        dtype=tensor_dtype,
-                        device=ex.get_device_or_error(),
-                    ),
-                    list(ex.get_size()),
-                )
+            const = IndexingConstant(
+                index=_sym_to_expr(x),
+                dtype=tensor_dtype,
+                device=ex.get_device_or_error(),
             )
+            if should_round_scalar:
+                const = make_pointwise(lambda c: c, force_output_cast=True)(const)
+            out.append(ExpandView.create(const, list(ex.get_size())))
         else:
             out.append(x)
 
@@ -4936,12 +4934,13 @@ def _full(fill_value, device, dtype, size):
         def inner_fn(index):
             return ops.constant(value, dtype)
 
-    elif isinstance(value, sympy.Basic):
+    elif isinstance(value, (sympy.Basic, *SymTypes)):
+        expr = _sym_to_expr(value)
 
         def inner_fn(index):
             if dtype in (torch.int32, torch.int64):
-                return ops.index_expr(value, dtype)
-            return ops.value_expr(value, dtype)
+                return ops.index_expr(expr, dtype)
+            return ops.value_expr(expr, dtype)
 
     else:
         if len(value.get_size()) != 0:
@@ -4979,12 +4978,7 @@ def tensor_constructor(fill_value):
         dtype = dtype or torch.get_default_dtype()
         if len(size) == 1 and isinstance(size[0], (list, tuple, torch.Size)):
             size = tuple(size[0])
-        # See https://github.com/pytorch/pytorch/issues/118102
-        # All sizes at lowering time should be sympy.Symbol, not SymInt!
-        for s in size:
-            if isinstance(s, torch.SymInt):
-                raise AssertionError("expected: not isinstance(s, torch.SymInt)")
-        size = [sympy.expand(s) for s in size]
+        size = [sympy.expand(_sym_to_expr(s)) for s in size]
         full_pointwise = _full(fill_value, decode_device(device), dtype, size)
 
         if pin_memory:
@@ -5138,7 +5132,7 @@ def copy_strided(x, stride):
     return ir.ExternKernel.require_stride_order(x, stride_order)
 
 
-@register_lowering([torch.full, aten.full])
+@register_lowering([torch.full, aten.full], symint_args=True)
 def full(size, fill_value, **kwargs):
     if kwargs.get("dtype") is None:
         raise AssertionError("dtype should be handled by decomposition")
@@ -5475,12 +5469,20 @@ def _unsafe_index_put_(self, indices, values, accumulate=False):
 
 
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
+    """Lower an index_put into a Scatter that writes values into self in place.
+
+    With may_realize, values that read self are realized first, unless every
+    index is a view of a randperm and values reads self only at the element
+    being written (see ir.reads_only_where_it_writes).
+    """
+    check_values_reads = False
     if may_realize:
 
         def indice_slice_from_randperm(indice):
             # Refer to: https://github.com/pytorch/pytorch/pull/139366#discussion_r1825424660
-            # For this specific pattern, indices is unique as coming from torch.randperm.
-            # However, as the content of the indices is unknown, we have to check this specific pattern.
+            # The content of the indices is unknown, so look for this specific pattern:
+            # a plain slice of torch.randperm has no duplicates. Other views of it are
+            # accepted too, and a stride-0 expand or overlapping as_strided does repeat.
             if isinstance(indice, TensorBox) and isinstance(indice.data, ir.BaseView):
                 indice = indice.data.unwrap_view()
                 return (
@@ -5491,15 +5493,18 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
                 )
             return False
 
-        if ir.try_get_name(self) in values.get_read_names() and not all(
-            indice_slice_from_randperm(indice) for indice in indices
-        ):
+        if ir.try_get_name(self) in values.get_read_names():
             # Fix issue: https://github.com/pytorch/pytorch/issues/138908
             # When self and values have memory overlapping, indices may
             # contain duplicate values, potentially causing incorrect results since
             # the load of `values` might contain modified value from the store of `self`.
             # To address this, store values in a temporary buffer in such cases.
-            values.realize()
+            # Without duplicates, values can still read an element that another
+            # index writes; that is checked once the scatter is known.
+            if all(indice_slice_from_randperm(indice) for indice in indices):
+                check_values_reads = True
+            else:
+                values.realize()
 
     # Dispatch to masked fill for single boolean index with single value
     if (
@@ -5576,6 +5581,10 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
     # see expand()
     values = expand(values, expected_vals_size, graph_fanout=True)
     # all guards are set above during broadcast_tensors and expand
+    if check_values_reads and not ir.reads_only_where_it_writes(
+        self, values.make_loader(), expected_vals_size, inner_fn
+    ):
+        values.realize()
 
     device = self.get_device()
     if device is None:
@@ -8597,7 +8606,7 @@ def div(a, b):
     return div_prim(a, b)
 
 
-@register_lowering([aten.fmod, prims.fmod], broadcast=True)
+@register_lowering([aten.fmod, prims.fmod], broadcast=True, symint_args=True)
 def fmod(a, b):
     is_integral = is_boolean_type(a) or is_integer_type(a)
 
@@ -9413,56 +9422,8 @@ logical_xor = register_pointwise(
 )
 maximum = register_pointwise(aten.maximum)
 minimum = register_pointwise(aten.minimum)
-
-
-def _saturate_clamp_bound(x, bound):
-    """Saturate an integer scalar bound to an integral result dtype's range. Eager
-    drops a bound outside that range (or raises if no value is representable)
-    instead of wrapping it into the dtype."""
-    symbolic = isinstance(bound, sympy.Expr)
-    if isinstance(bound, bool) or not (
-        isinstance(bound, int) or (symbolic and bound.is_integer)
-    ):
-        return bound
-    dtype = get_promoted_dtype(
-        x, bound, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
-    )
-    if not is_integer_dtype(dtype):
-        return bound
-    limits = torch.iinfo(dtype)
-    if not symbolic:
-        return min(max(bound, limits.min), limits.max)
-    # SymInt bounds are int64, so only narrower limits apply (uint64's max does not fit).
-    int64 = torch.iinfo(torch.int64)
-    if limits.min > int64.min:
-        bound = Max(bound, limits.min)
-    if limits.max < int64.max:
-        bound = Min(bound, limits.max)
-    return bound
-
-
-@register_lowering(aten.clamp_min, type_promotion_kind=None)
-def clamp_min(x, min):
-    return maximum(x, _saturate_clamp_bound(x, min))
-
-
-@register_lowering(aten.clamp_max, type_promotion_kind=None)
-def clamp_max(x, max):
-    return minimum(x, _saturate_clamp_bound(x, max))
-
-
-@register_lowering(aten.threshold, type_promotion_kind=None)
-def threshold(x, threshold, value):
-    # CUDA compares against the threshold converted to x's dtype; CPU compares
-    # reduced floating types in float32.
-    threshold, value = promote_constants(
-        [x, threshold, value], round_scalar_constants=x.get_device().type == "cuda"
-    )[1:]
-    return make_pointwise(lambda a, t, v: ops.where(ops.le(a, t), v, a))(
-        x, threshold, value
-    )
-
-
+register_lowering(aten.clamp_min)(maximum)
+register_lowering(aten.clamp_max)(minimum)
 register_op_dtype_propagation_rules(
     "fmaximum",
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,

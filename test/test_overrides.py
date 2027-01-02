@@ -1057,21 +1057,42 @@ class TestTorchFunctionOverride(TestCase):
         self.assertEqual((s == 1).shape, (3,))
         self.assertEqual(seen, ["add", "__eq__"])
 
-    @skipIfTorchDynamo("Dynamo does not trace custom __torch_function__ returning tuples/strings or TorchRefsMode")
+    def test_pow_ipow_floordiv_c_dunder_subclass_values(self):
+        class Sub(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        a = torch.tensor([6.0, 8.0])
+        b = torch.tensor([2.0, 4.0])
+        s = a.as_subclass(Sub)
+        sb = b.as_subclass(Sub)
+        self.assertEqual((s // b).as_subclass(torch.Tensor), torch.tensor([3.0, 2.0]))
+        self.assertEqual((s**b).as_subclass(torch.Tensor), torch.tensor([36.0, 4096.0]))
+        self.assertEqual(a.__pow__(exponent=sb).as_subclass(torch.Tensor), torch.tensor([36.0, 4096.0]))
+        self.assertEqual(a.__floordiv__(other=sb).as_subclass(torch.Tensor), torch.tensor([3.0, 2.0]))
+        s2 = torch.tensor([2.0, 4.0]).as_subclass(Sub)
+        s2 **= 2
+        self.assertEqual(s2.as_subclass(torch.Tensor), torch.tensor([4.0, 16.0]))
+
+    @skipIfTorchDynamo("Asserts exact eager __torch_function__ call sequence and skip_next TLS state")
     def test_pow_ipow_floordiv_c_dunder_torch_function(self):
         seen = []
 
         class Sub(torch.Tensor):
             @classmethod
             def __torch_function__(cls, func, types, args=(), kwargs=None):
-                seen.append((func, len(args)))
+                seen.append((func, len(args), tuple(sorted(kwargs)) if kwargs else ()))
                 if func in (torch.Tensor.__pow__, torch.Tensor.__ipow__) and len(args) == 3:
                     return ("pow3", func.__name__)
                 with torch._C.DisableTorchFunctionSubclass():
                     return func(*args, **(kwargs or {}))
 
-        s = torch.tensor([6.0, 8.0]).as_subclass(Sub)
+        a = torch.tensor([6.0, 8.0])
         b = torch.tensor([2.0, 4.0])
+        s = a.as_subclass(Sub)
+        sb = b.as_subclass(Sub)
         self.assertEqual((s // b).as_subclass(torch.Tensor), torch.tensor([3.0, 2.0]))
         self.assertEqual((s**b).as_subclass(torch.Tensor), torch.tensor([36.0, 4096.0]))
         self.assertEqual(pow(s, b, 2), ("pow3", "__pow__"))
@@ -1079,16 +1100,36 @@ class TestTorchFunctionOverride(TestCase):
         s2 = torch.tensor([2.0, 4.0]).as_subclass(Sub)
         s2 **= 2
         self.assertEqual(s2.as_subclass(torch.Tensor), torch.tensor([4.0, 16.0]))
+        # Keyword-arg override scanning reports the C dunder itself for all three ops.
+        self.assertEqual(a.__pow__(exponent=sb).as_subclass(torch.Tensor), torch.tensor([36.0, 4096.0]))
+        a_ip = a.clone()
+        a_ip.__ipow__(exponent=sb)
+        self.assertEqual(a_ip, torch.tensor([36.0, 4096.0]))
+        self.assertEqual(a.__floordiv__(other=sb).as_subclass(torch.Tensor), torch.tensor([3.0, 2.0]))
         self.assertEqual(
             seen,
             [
-                (torch.Tensor.__floordiv__, 2),
-                (torch.Tensor.__pow__, 2),
-                (torch.Tensor.__pow__, 3),
-                (torch.Tensor.__ipow__, 3),
-                (torch.Tensor.__ipow__, 2),
+                (torch.Tensor.__floordiv__, 2, ()),
+                (torch.Tensor.__pow__, 2, ()),
+                (torch.Tensor.__pow__, 3, ()),
+                (torch.Tensor.__ipow__, 3, ()),
+                (torch.Tensor.__ipow__, 2, ()),
+                (torch.Tensor.__pow__, 1, ("exponent",)),
+                (torch.Tensor.__ipow__, 1, ("exponent",)),
+                (torch.Tensor.__floordiv__, 1, ("other",)),
             ],
         )
+
+        # One-hop skip on Tensor.__floordiv__ skips the outer dunder and reports Tensor.floor_divide.
+        seen.clear()
+        torch._C._set_skip_next_torch_function(True)
+        try:
+            r_skip = s // b
+            self.assertFalse(torch._C._peek_should_skip_torch_function())
+        finally:
+            torch._C._set_skip_next_torch_function(False)
+        self.assertEqual(r_skip.as_subclass(torch.Tensor), torch.tensor([3.0, 2.0]))
+        self.assertEqual(seen, [(torch.Tensor.floor_divide, 2, ())])
 
         # TorchRefsMode sees torch.Tensor.__floordiv__ and torch.Tensor.__pow__ as the outer func.
         from torch._prims.context import TorchRefsMode
@@ -1100,7 +1141,6 @@ class TestTorchFunctionOverride(TestCase):
                 refs_seen.append(orig_func)
                 return super().__torch_function__(orig_func, types, args, kwargs)
 
-        a = torch.tensor([6.0, 8.0])
         with RecordingRefsMode(strict=True):
             r_div = a // b
         self.assertIs(refs_seen[0], torch.Tensor.__floordiv__)
