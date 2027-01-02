@@ -10,6 +10,7 @@
 #include <torch/csrc/distributed/c10d/store/TCPStoreTLS.hpp>
 
 #include <chrono>
+#include <limits>
 #include <fstream>
 #include <optional>
 #include <thread>
@@ -493,7 +494,7 @@ void TCPStore::ping() {
   const std::lock_guard<std::mutex> lock(activeOpLock_);
   detail::SendBuffer buffer(*client_, detail::QueryType::PING);
 
-  uint32_t nonce = getpid();
+  const uint32_t nonce = getpid();
   buffer.appendValue<std::uint32_t>(nonce);
   buffer.flush();
 
@@ -638,6 +639,99 @@ void TCPStore::wait(
   }
 
   doWait(prefixedKeys, timeout);
+}
+
+void TCPStore::checkLeaseSupport() {
+  if (!supportsLeases_.has_value()) {
+    detail::SendBuffer probe(*client_, detail::QueryType::PING);
+    probe.appendValue(detail::kLeaseCapabilityProbe);
+    probe.flush();
+    const uint32_t response = client_->receiveValue<uint32_t>();
+    TORCH_CHECK_WITH(
+        DistNetworkError,
+        response == detail::kLeaseCapabilityProbe ||
+            response == detail::kLeaseCapabilityReply,
+        "Invalid TCPStore lease capability response");
+    supportsLeases_ = response == detail::kLeaseCapabilityReply;
+  }
+  TORCH_CHECK_WITH(
+      DistStoreError, *supportsLeases_, "TCPStore server does not support leases");
+}
+
+namespace {
+
+uint32_t encodeLeaseTtl(std::chrono::milliseconds ttl) {
+  TORCH_CHECK(
+      ttl.count() > 0 && ttl.count() <= std::numeric_limits<uint32_t>::max(),
+      "TCPStore lease TTL must fit in a positive uint32 millisecond count");
+  return static_cast<uint32_t>(ttl.count());
+}
+
+} // namespace
+
+std::optional<uint64_t> TCPStore::acquireLease(
+    const std::string& name,
+    const std::string& requestId,
+    std::chrono::milliseconds ttl) {
+  TORCH_CHECK(!name.empty() && !requestId.empty(), "Lease name and request ID are required");
+  const uint32_t wireTtl = encodeLeaseTtl(ttl);
+  std::lock_guard<std::mutex> lock(activeOpLock_);
+  checkLeaseSupport();
+  detail::SendBuffer request(*client_, detail::QueryType::LEASE);
+  request.appendValue(detail::LeaseAction::ACQUIRE);
+  request.appendString(name);
+  request.appendString(requestId);
+  request.appendValue(wireTtl);
+  request.flush();
+  const uint64_t token = client_->receiveValue<uint64_t>();
+  return token == 0 ? std::nullopt : std::optional<uint64_t>{token};
+}
+
+bool TCPStore::renewLease(
+    const std::string& name, uint64_t token, std::chrono::milliseconds ttl) {
+  TORCH_CHECK(!name.empty() && token != 0, "Lease name and fencing token are required");
+  const uint32_t wireTtl = encodeLeaseTtl(ttl);
+  std::lock_guard<std::mutex> lock(activeOpLock_);
+  checkLeaseSupport();
+  detail::SendBuffer request(*client_, detail::QueryType::LEASE);
+  request.appendValue(detail::LeaseAction::RENEW);
+  request.appendString(name);
+  request.appendValue(token);
+  request.appendValue(wireTtl);
+  request.flush();
+  return client_->receiveValue<uint64_t>() != 0;
+}
+
+bool TCPStore::releaseLease(const std::string& name, uint64_t token) {
+  TORCH_CHECK(!name.empty() && token != 0, "Lease name and fencing token are required");
+  std::lock_guard<std::mutex> lock(activeOpLock_);
+  checkLeaseSupport();
+  detail::SendBuffer request(*client_, detail::QueryType::LEASE);
+  request.appendValue(detail::LeaseAction::RELEASE);
+  request.appendString(name);
+  request.appendValue(token);
+  request.flush();
+  return client_->receiveValue<uint64_t>() != 0;
+}
+
+bool TCPStore::fencedSet(
+    const std::string& name,
+    uint64_t token,
+    const std::string& key,
+    const std::vector<uint8_t>& value) {
+  TORCH_CHECK(
+      !name.empty() && token != 0,
+      "Lease name and fencing token are required");
+  std::lock_guard<std::mutex> lock(activeOpLock_);
+  checkLeaseSupport();
+  detail::SendBuffer request(*client_, detail::QueryType::LEASE);
+  request.appendValue(detail::LeaseAction::FENCED_SET);
+  request.appendString(name);
+  request.appendValue(token);
+  request.appendString(keyPrefix_ + key);
+  request.appendBytes(value);
+  request.flush();
+  return client_->receiveValue<uint64_t>() != 0;
 }
 
 void TCPStore::doWait(
