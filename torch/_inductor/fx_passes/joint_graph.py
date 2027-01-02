@@ -349,6 +349,10 @@ class UniformValueConstantFolder(ConstantFolder):
     """
     Runs constant folding and replaces tensors that have a uniform value
     with a tensor constructor call: aten.full([shape], value, ...)
+
+    A one-element tensor stands in for each uniform value while the graph runs. It
+    must be 0-d exactly when the real value is: type promotion ranks 0-d tensors
+    below the others, so a stand-in of the wrong rank can fold to a wrong value.
     """
 
     def __init__(self, gm, skip_constructors=False) -> None:
@@ -448,8 +452,10 @@ class UniformValueConstantFolder(ConstantFolder):
 
     def _deduce_value(self, node: torch.fx.Node):
         # deduce value for full-like nodes
-        # 1. for constructors, substitute value is a tensor of size [1]
-        # 2. for view ops/indexing, substitute value is the same as the input
+        # 1. for constructors, substitute value is a tensor of size [1], or 0-d
+        #    if the constructor makes a 0-d tensor
+        # 2. for view ops/indexing, substitute value is the value of the input,
+        #    reshaped to 0-d if the result is 0-d, and to [1] otherwise
         # 3. for pointwise ops, run node to get the substitute value
         # 4. deal with some special ops
         # otherwise, stop deduce value and return unknown value
@@ -483,7 +489,7 @@ class UniformValueConstantFolder(ConstantFolder):
             value = args[1]
             # Don't specialize symbolic value.
             if not isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
-                new_args = [[1], value]
+                new_args = [[1] if args[0] else [], value]
                 return aten.full.default(*new_args, **kwargs)
 
         # handle before view ops because this changes value
@@ -503,7 +509,12 @@ class UniformValueConstantFolder(ConstantFolder):
         ):
             if not isinstance(node.args[0], torch.fx.Node):
                 raise AssertionError(f"expected fx.Node, got {type(node.args[0])}")
-            return self.env[node.args[0]]
+            out = self.env[node.args[0]]
+            if isinstance(out, torch.Tensor):
+                if "val" not in node.meta:
+                    return self.unknown_value
+                out = out.reshape([1] if node.meta["val"].dim() else [])
+            return out
 
         # we don't want to return unknown value for symints so that we can
         # still constant fold through their use in constructors or views
@@ -523,7 +534,8 @@ class UniformValueConstantFolder(ConstantFolder):
             if any(isinstance(inp, torch.SymInt) for inp in flattened_inputs):
                 return self.unknown_value
 
-            # we run the ops with dim 1, so remove memory_format to avoid error
+            # we run the ops on one-element values, so remove memory_format to
+            # avoid error
             kwargs = dict(kwargs)
             kwargs.pop("memory_format", None)
 
