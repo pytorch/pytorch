@@ -838,6 +838,303 @@ def _collect_full_barrier_deps(
     return all_deps
 
 
+@dataclass
+class _SyncWrapState:
+    """State of the forward walk in wrap_all_sync_nodes_with_control_deps."""
+
+    gm: torch.fx.GraphModule
+    stream_sync_forward_deps: dict[Node, OrderedSet[Node]]
+    full_barrier_forward_deps: dict[Node, OrderedSet[Node]]
+    late_getitems: dict[Node, dict[Node, OrderedSet[Node]]]
+    stream_to_nodes: dict[int | None, list[Node]] = field(default_factory=dict)
+    # Maps event_index to its latest ordering anchor: either the control_deps that
+    # wrapped record_event or a raw record_event with no dependencies.
+    event_to_anchor: dict[int, Node] = field(default_factory=dict)
+    # Maps event_index -> getitem nodes threaded through record_event's control_deps,
+    # so synchronize_event can thread them through to subsequent ops.
+    event_to_passthrough: dict[int, list[Node]] = field(default_factory=dict)
+    # Maps event_index -> stream that the event was recorded on,
+    # so synchronize_event can infer its stream.
+    event_to_stream: dict[int, int | None] = field(default_factory=dict)
+    # Tracks the most recent control_deps node and its passthrough
+    # getitems per stream. synchronize_stream/device consults this to
+    # depend on prior sync ops (ctrl_node for ordering) and thread
+    # cross-stream data through (passthrough for data edges), even
+    # after stream_to_nodes has been cleared by those sync ops.
+    stream_sync_deps: dict[int | None, list[Node]] = field(default_factory=dict)
+    visited: set[Node] = field(default_factory=set)
+    found_sync: bool = False
+    # Maps a value to later versions of it: the passthroughs that replaced it
+    # at later syncs, or after a lookup, its versions that still had consumers.
+    # The forward deps were collected before any wrapping, but an earlier sync
+    # rewires their consumers to its passthrough, so a later sync has to thread
+    # that passthrough to stay ordered before the consumers. A value can have
+    # several: a partition-scoped wait_event rewrite leaves some consumers on
+    # the original, and a later sync then threads both versions.
+    successors: dict[Node, list[Node]] = field(default_factory=dict)
+
+    def record_replacements(self, replacements: dict[Node, Node]) -> None:
+        # Keep recorded event data on its latest SSA version.
+        _update_event_passthroughs(self.event_to_passthrough, replacements)
+        for dep, passthrough in replacements.items():
+            self.successors.setdefault(dep, []).append(passthrough)
+
+    def live_versions(self, dep: Node) -> list[Node]:
+        """Later versions of dep that still have consumers after this point.
+
+        Also replaces dep's entry with them.
+        """
+        live: list[Node] = []
+        seen: set[Node] = set()
+        pending = list(self.successors.get(dep, ()))
+        while pending:
+            version = pending.pop()
+            if version in seen:
+                continue
+            seen.add(version)
+            pending.extend(self.successors.get(version, ()))
+            if any(user not in self.visited for user in version.users):
+                live.append(version)
+        # A version without consumers is never threaded again, so later
+        # lookups can start from the live ones.
+        if dep in self.successors:
+            self.successors[dep] = live
+        return live
+
+    def forward_deps(
+        self, deps_by_sync: dict[Node, OrderedSet[Node]], sync_node: Node
+    ) -> list[Node]:
+        # Keep the original too: consumers the earlier sync didn't rewire
+        # still use it.
+        deps: list[Node] = []
+        late = self.late_getitems.get(sync_node, _EMPTY_GETITEMS)
+        for dep in deps_by_sync.get(sync_node, ()):
+            deps.append(dep)
+            deps.extend(self.live_versions(dep))
+            for getitem in late.get(dep, ()):
+                deps.extend(self.live_versions(getitem))
+        return deps
+
+    def add_forward_deps(
+        self,
+        deps: list[Node],
+        deps_by_sync: dict[Node, OrderedSet[Node]],
+        sync_node: Node,
+    ) -> None:
+        """Append the forward deps of sync_node that are not in deps yet."""
+        existing_deps = set(deps)
+        for dep in self.forward_deps(deps_by_sync, sync_node):
+            if dep not in existing_deps:
+                deps.append(dep)
+                existing_deps.add(dep)
+
+    def wrap(
+        self,
+        node: Node,
+        deps: list[Node],
+        partition_scoped_deps: set[Node] | None = None,
+    ) -> tuple[Node, list[Node]]:
+        """Wrap the sync node in control_deps if it has deps.
+
+        Returns the node that later syncs order after (the control_deps node,
+        or the sync node itself when it has no deps) and the passthrough
+        getitems.
+        """
+        if not deps:
+            return node, []
+        self.found_sync = True
+        ctrl_node, replacements = _wrap_sync_node(
+            self.gm, node, deps, self.visited, partition_scoped_deps
+        )
+        self.record_replacements(replacements)
+        return ctrl_node, list(replacements.values())
+
+    def wrap_full_barrier(self, node: Node) -> None:
+        # synchronize_device and synchronize_stream block the CPU,
+        # so all subsequent kernel launches are host-ordered after
+        # them. Treat both as full barriers across all streams.
+        all_stream_deps = _collect_full_barrier_deps(
+            self.stream_to_nodes, self.stream_sync_deps, bwd=is_bwd_node(node)
+        )
+        self.add_forward_deps(all_stream_deps, self.full_barrier_forward_deps, node)
+        sync_anchor, passthrough_sync = self.wrap(node, all_stream_deps)
+        self.stream_to_nodes.clear()
+        self.stream_sync_deps.clear()
+        self.stream_sync_deps[None] = [sync_anchor, *passthrough_sync]
+
+    def wrap_wait_stream(self, node: Node) -> None:
+        # wait_stream(waiting, waited_on) creates a dependency on
+        # the waited_on stream: all prior work there must complete
+        # before the waiting stream proceeds.
+        waiting_stream: int = node.args[0]  # type: ignore[assignment]
+        waited_on_stream: int = node.args[1]  # type: ignore[assignment]
+        deps_before_sync = list(self.stream_to_nodes.get(waited_on_stream, ()))
+        if waiting_stream != waited_on_stream:
+            deps_before_sync.extend(self.stream_to_nodes.get(waiting_stream, ()))
+        if None in self.stream_to_nodes and waited_on_stream is not None:
+            deps_before_sync.extend(self.stream_to_nodes[None])
+        participating_streams = dict.fromkeys((waited_on_stream, waiting_stream, None))
+        prior_syncs = list(
+            dict.fromkeys(
+                dep
+                for stream in participating_streams
+                for dep in self.stream_sync_deps.get(stream, ())
+            )
+        )
+        if is_bwd_node(node):
+            prior_syncs = [n for n in prior_syncs if is_bwd_node(n)]
+        deps_before_sync.extend(prior_syncs)
+        # Also include inputs of subsequent waiting-stream nodes
+        # so they get threaded through control_deps, creating a
+        # forward ordering constraint (waiting-stream work must
+        # come after wait_stream).
+        self.add_forward_deps(deps_before_sync, self.stream_sync_forward_deps, node)
+        wait_anchor, passthrough_ws = self.wrap(node, deps_before_sync)
+        # Key under both streams: the wait executes on waiting_stream
+        # and subsumes the waited-on work used to anchor it.
+        self.stream_sync_deps[waiting_stream] = [
+            wait_anchor,
+            *passthrough_ws,
+        ]
+        self.stream_sync_deps[waited_on_stream] = [
+            wait_anchor,
+            *passthrough_ws,
+        ]
+        self.stream_to_nodes[waited_on_stream] = []
+        if None in self.stream_to_nodes:
+            self.stream_to_nodes[None] = []
+
+    def event_sync_deps(
+        self, node: Node, event_index: int
+    ) -> tuple[int | None, list[Node], list[Node]]:
+        """Collect the deps of a record_event, wait_event or synchronize_event.
+
+        Returns the stream of the sync, its deps, and the partition-scoped
+        forward deps among them, which only a wait_event of an event not
+        recorded earlier in the graph has.
+        """
+        # synchronize_event blocks the CPU thread, so it acts
+        # as a barrier across all streams. Collect deps from every
+        # stream and reset them all afterward. If the event was
+        # recorded externally, thread the graph inputs through so
+        # that any post-sync uses depend on the synchronize.
+        partition_scoped_deps: list[Node] = []
+        if node.target is torch.ops.streams.synchronize_event.default:
+            sync_stream: int | None = self.event_to_stream.get(event_index)
+            # Like synchronize_stream/device, this is a CPU-side barrier,
+            # so fold in still-live cross-stream data accumulated by prior
+            # sync ops (which cleared stream_to_nodes).
+            all_stream_deps = _collect_full_barrier_deps(
+                self.stream_to_nodes, self.stream_sync_deps, bwd=is_bwd_node(node)
+            )
+            deps_before_sync = [
+                *all_stream_deps,
+                *self.forward_deps(self.full_barrier_forward_deps, node),
+            ]
+        else:
+            sync_stream = node.args[1]  # type: ignore[assignment]
+            deps_before_sync = list(self.stream_to_nodes.get(sync_stream, ()))
+            partition_scoped_deps = (
+                self.forward_deps(self.stream_sync_forward_deps, node)
+                if node.target is torch.ops.streams.wait_event.default
+                and event_index not in self.event_to_anchor
+                else []
+            )
+            deps_before_sync.extend(partition_scoped_deps)
+            # Nodes without explicit stream annotation (custom.stream=None)
+            # run on the current/default stream. Include them when the sync
+            # op references a stream, since the unannotated nodes are
+            # implicitly on that stream.
+            if None in self.stream_to_nodes and sync_stream is not None:
+                deps_before_sync.extend(self.stream_to_nodes[None])
+            # Order this sync op after the prior sync on its own stream
+            # (and after any full barrier, keyed under None). Without this,
+            # a record/wait whose stream_to_nodes was reset by an earlier
+            # sync would have no deps, stay unwrapped, and float as a bare
+            # side-effectful node -- capturing nothing, the same failure as
+            # an unanchored synchronize_stream.
+            prior_syncs = [
+                *self.stream_sync_deps.get(sync_stream, ()),
+                *self.stream_sync_deps.get(None, ()),
+            ]
+            # A backward sync must anchor only on backward sync nodes:
+            # depending on a forward control_deps node crosses the fwd/bwd
+            # boundary onto a node that is neither saveable nor
+            # recomputable, which makes the min-cut partitioner infeasible.
+            if is_bwd_node(node):
+                prior_syncs = [n for n in prior_syncs if is_bwd_node(n)]
+            deps_before_sync.extend(prior_syncs)
+
+        # For wait_event and synchronize_event, depend on the matching
+        # record_event's control_deps node (ordering) and thread its
+        # passthrough getitems through (data edge), so consumers of
+        # recorded values are rewired through the wait/synchronize
+        # and the scheduler sees the dependency.
+        if node.target in (
+            torch.ops.streams.wait_event.default,
+            torch.ops.streams.synchronize_event.default,
+        ):
+            if event_index in self.event_to_anchor:
+                deps_before_sync = [
+                    self.event_to_anchor[event_index],
+                    *deps_before_sync,
+                ]
+            if event_index in self.event_to_passthrough:
+                deps_before_sync = [
+                    *deps_before_sync,
+                    *self.event_to_passthrough[event_index],
+                ]
+        elif (
+            node.target is torch.ops.streams.record_event.default
+            and event_index in self.event_to_anchor
+        ):
+            # Re-recording replaces an event's state, but the host-side
+            # record operations must retain program order even when the
+            # new record is on an otherwise-empty stream.
+            deps_before_sync.insert(0, self.event_to_anchor[event_index])
+
+        # Deduplicate (preserving order): the folded stream_sync_deps and
+        # the event's own anchor/passthrough can overlap.
+        deps_before_sync = list(OrderedSet(deps_before_sync))
+        return sync_stream, deps_before_sync, partition_scoped_deps
+
+    def wrap_event_sync(self, node: Node) -> None:
+        event_index: int = node.args[0]  # type: ignore[assignment]
+        sync_stream, deps_before_sync, partition_scoped_deps = self.event_sync_deps(
+            node, event_index
+        )
+        sync_anchor, passthrough = self.wrap(
+            node,
+            deps_before_sync,
+            set(partition_scoped_deps)
+            if node.target is torch.ops.streams.wait_event.default
+            else None,
+        )
+
+        if node.target is torch.ops.streams.record_event.default:
+            self.event_to_stream[event_index] = sync_stream
+            self.event_to_anchor[event_index] = sync_anchor
+            self.event_to_passthrough[event_index] = passthrough
+
+        self.stream_sync_deps[sync_stream] = [sync_anchor, *passthrough]
+
+        # Reset: ops between this sync and the next will accumulate
+        # fresh. Ordering with prior ops is already enforced because
+        # their uses were rewired through getitems from control_deps.
+        # synchronize_event is a full barrier, so its own passthrough
+        # subsumes all prior per-stream data: clear then re-seed. Key the
+        # reseed under None (like synchronize_stream/device) so a later
+        # record/wait on any stream chains after it.
+        if node.target is torch.ops.streams.synchronize_event.default:
+            self.stream_to_nodes.clear()
+            self.stream_sync_deps.clear()
+            self.stream_sync_deps[None] = [sync_anchor, *passthrough]
+        else:
+            self.stream_to_nodes[sync_stream] = []
+            if None in self.stream_to_nodes:
+                self.stream_to_nodes[None] = []
+
+
 def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
     """
     Single-pass wrap of all sync nodes in control_deps.
@@ -863,319 +1160,38 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
     stream_sync_forward_deps, full_barrier_forward_deps, late_getitems = (
         _collect_sync_forward_deps(graph)
     )
-
-    stream_to_nodes: dict[int | None, list[Node]] = {}
-    # Maps event_index to its latest ordering anchor: either the control_deps that
-    # wrapped record_event or a raw record_event with no dependencies.
-    event_to_anchor: dict[int, Node] = {}
-    # Maps event_index -> getitem nodes threaded through record_event's control_deps,
-    # so synchronize_event can thread them through to subsequent ops.
-    event_to_passthrough: dict[int, list[Node]] = {}
-    # Maps event_index -> stream that the event was recorded on,
-    # so synchronize_event can infer its stream.
-    event_to_stream: dict[int, int | None] = {}
-    # Tracks the most recent control_deps node and its passthrough
-    # getitems per stream. synchronize_stream/device consults this to
-    # depend on prior sync ops (ctrl_node for ordering) and thread
-    # cross-stream data through (passthrough for data edges), even
-    # after stream_to_nodes has been cleared by those sync ops.
-    stream_sync_deps: dict[int | None, list[Node]] = {}
-    visited: set[Node] = set()
-    found_sync = False
-    # Maps a value to later versions of it: the passthroughs that replaced it
-    # at later syncs, or after a lookup, its versions that still had consumers.
-    # The forward deps were collected before any wrapping, but an earlier sync
-    # rewires their consumers to its passthrough, so a later sync has to thread
-    # that passthrough to stay ordered before the consumers. A value can have
-    # several: a partition-scoped wait_event rewrite leaves some consumers on
-    # the original, and a later sync then threads both versions.
-    successors: dict[Node, list[Node]] = {}
-
-    def _record_replacements(replacements: dict[Node, Node]) -> None:
-        _update_event_passthroughs(event_to_passthrough, replacements)
-        for dep, passthrough in replacements.items():
-            successors.setdefault(dep, []).append(passthrough)
-
-    def _live_versions(dep: Node) -> list[Node]:
-        """Later versions of dep that still have consumers after this point.
-
-        Also replaces dep's entry with them.
-        """
-        live: list[Node] = []
-        seen: set[Node] = set()
-        pending = list(successors.get(dep, ()))
-        while pending:
-            version = pending.pop()
-            if version in seen:
-                continue
-            seen.add(version)
-            pending.extend(successors.get(version, ()))
-            if any(user not in visited for user in version.users):
-                live.append(version)
-        # A version without consumers is never threaded again, so later
-        # lookups can start from the live ones.
-        if dep in successors:
-            successors[dep] = live
-        return live
-
-    def _forward_deps(
-        deps_by_sync: dict[Node, OrderedSet[Node]], sync_node: Node
-    ) -> list[Node]:
-        # Keep the original too: consumers the earlier sync didn't rewire
-        # still use it.
-        deps: list[Node] = []
-        late = late_getitems.get(sync_node, _EMPTY_GETITEMS)
-        for dep in deps_by_sync.get(sync_node, ()):
-            deps.append(dep)
-            deps.extend(_live_versions(dep))
-            for getitem in late.get(dep, ()):
-                deps.extend(_live_versions(getitem))
-        return deps
+    state = _SyncWrapState(
+        gm, stream_sync_forward_deps, full_barrier_forward_deps, late_getitems
+    )
 
     # Walk the node linked-list manually so we can mutate the graph
     # (wrapping sync nodes inserts/erases nodes) without losing our place.
     node = next(iter(graph.nodes))
     while node.op != "root":
         next_node = node.next
-        visited.add(node)
+        state.visited.add(node)
 
         if node.op == "call_function":
             if node.target in _SYNC_OPS:
-                # synchronize_device and synchronize_stream block the CPU,
-                # so all subsequent kernel launches are host-ordered after
-                # them. Treat both as full barriers across all streams.
                 if node.target in (
                     torch.ops.streams.synchronize_device.default,
                     torch.ops.streams.synchronize_stream.default,
                 ):
-                    all_stream_deps = _collect_full_barrier_deps(
-                        stream_to_nodes, stream_sync_deps, bwd=is_bwd_node(node)
-                    )
-                    existing_deps = set(all_stream_deps)
-                    for dep in _forward_deps(full_barrier_forward_deps, node):
-                        if dep not in existing_deps:
-                            all_stream_deps.append(dep)
-                            existing_deps.add(dep)
-                    if all_stream_deps:
-                        found_sync = True
-                        ctrl_node_sync, replacements = _wrap_sync_node(
-                            gm, node, all_stream_deps, visited
-                        )
-                        _record_replacements(replacements)
-                        passthrough_sync = list(replacements.values())
-                    else:
-                        ctrl_node_sync = None
-                        passthrough_sync: list[Node] = []
-                    stream_to_nodes.clear()
-                    stream_sync_deps.clear()
-                    sync_anchor = ctrl_node_sync if ctrl_node_sync is not None else node
-                    stream_sync_deps[None] = [sync_anchor, *passthrough_sync]
-                    while next_node in visited and next_node.op != "root":
-                        next_node = next_node.next
-                    node = next_node
-                    continue
-
-                # wait_stream(waiting, waited_on) creates a dependency on
-                # the waited_on stream: all prior work there must complete
-                # before the waiting stream proceeds.
-                if node.target is torch.ops.streams.wait_stream.default:
-                    waiting_stream: int = node.args[0]  # type: ignore[assignment]
-                    waited_on_stream: int = node.args[1]  # type: ignore[assignment]
-                    deps_before_sync = list(stream_to_nodes.get(waited_on_stream, ()))
-                    if waiting_stream != waited_on_stream:
-                        deps_before_sync.extend(stream_to_nodes.get(waiting_stream, ()))
-                    if None in stream_to_nodes and waited_on_stream is not None:
-                        deps_before_sync.extend(stream_to_nodes[None])
-                    participating_streams = dict.fromkeys(
-                        (waited_on_stream, waiting_stream, None)
-                    )
-                    prior_syncs = list(
-                        dict.fromkeys(
-                            dep
-                            for stream in participating_streams
-                            for dep in stream_sync_deps.get(stream, ())
-                        )
-                    )
-                    if is_bwd_node(node):
-                        prior_syncs = [n for n in prior_syncs if is_bwd_node(n)]
-                    deps_before_sync.extend(prior_syncs)
-                    # Also include inputs of subsequent waiting-stream nodes
-                    # so they get threaded through control_deps, creating a
-                    # forward ordering constraint (waiting-stream work must
-                    # come after wait_stream).
-                    existing_deps = set(deps_before_sync)
-                    for dep in _forward_deps(stream_sync_forward_deps, node):
-                        if dep not in existing_deps:
-                            deps_before_sync.append(dep)
-                            existing_deps.add(dep)
-                    if deps_before_sync:
-                        found_sync = True
-                        ctrl_node_ws, replacements = _wrap_sync_node(
-                            gm, node, deps_before_sync, visited
-                        )
-                        _record_replacements(replacements)
-                        passthrough_ws = list(replacements.values())
-                    else:
-                        ctrl_node_ws = None
-                        passthrough_ws: list[Node] = []
-                    wait_anchor = ctrl_node_ws if ctrl_node_ws is not None else node
-                    # Key under both streams: the wait executes on waiting_stream
-                    # and subsumes the waited-on work used to anchor it.
-                    stream_sync_deps[waiting_stream] = [
-                        wait_anchor,
-                        *passthrough_ws,
-                    ]
-                    stream_sync_deps[waited_on_stream] = [
-                        wait_anchor,
-                        *passthrough_ws,
-                    ]
-                    stream_to_nodes[waited_on_stream] = []
-                    if None in stream_to_nodes:
-                        stream_to_nodes[None] = []
-                    while next_node in visited and next_node.op != "root":
-                        next_node = next_node.next
-                    node = next_node
-                    continue
-
-                event_index: int = node.args[0]  # type: ignore[assignment]
-
-                # synchronize_event blocks the CPU thread, so it acts
-                # as a barrier across all streams. Collect deps from every
-                # stream and reset them all afterward. If the event was
-                # recorded externally, thread the graph inputs through so
-                # that any post-sync uses depend on the synchronize.
-                partition_scoped_deps: list[Node] = []
-                if node.target is torch.ops.streams.synchronize_event.default:
-                    sync_stream: int | None = event_to_stream.get(event_index)
-                    # Like synchronize_stream/device, this is a CPU-side barrier,
-                    # so fold in still-live cross-stream data accumulated by prior
-                    # sync ops (which cleared stream_to_nodes).
-                    all_stream_deps = _collect_full_barrier_deps(
-                        stream_to_nodes, stream_sync_deps, bwd=is_bwd_node(node)
-                    )
-                    deps_before_sync = [
-                        *all_stream_deps,
-                        *_forward_deps(full_barrier_forward_deps, node),
-                    ]
+                    state.wrap_full_barrier(node)
+                elif node.target is torch.ops.streams.wait_stream.default:
+                    state.wrap_wait_stream(node)
                 else:
-                    sync_stream = node.args[1]  # type: ignore[assignment]
-                    deps_before_sync = list(stream_to_nodes.get(sync_stream, ()))
-                    partition_scoped_deps = (
-                        _forward_deps(stream_sync_forward_deps, node)
-                        if node.target is torch.ops.streams.wait_event.default
-                        and event_index not in event_to_anchor
-                        else []
-                    )
-                    deps_before_sync.extend(partition_scoped_deps)
-                    # Nodes without explicit stream annotation (custom.stream=None)
-                    # run on the current/default stream. Include them when the sync
-                    # op references a stream, since the unannotated nodes are
-                    # implicitly on that stream.
-                    if None in stream_to_nodes and sync_stream is not None:
-                        deps_before_sync.extend(stream_to_nodes[None])
-                    # Order this sync op after the prior sync on its own stream
-                    # (and after any full barrier, keyed under None). Without this,
-                    # a record/wait whose stream_to_nodes was reset by an earlier
-                    # sync would have no deps, stay unwrapped, and float as a bare
-                    # side-effectful node -- capturing nothing, the same failure as
-                    # an unanchored synchronize_stream.
-                    prior_syncs = [
-                        *stream_sync_deps.get(sync_stream, ()),
-                        *stream_sync_deps.get(None, ()),
-                    ]
-                    # A backward sync must anchor only on backward sync nodes:
-                    # depending on a forward control_deps node crosses the fwd/bwd
-                    # boundary onto a node that is neither saveable nor
-                    # recomputable, which makes the min-cut partitioner infeasible.
-                    if is_bwd_node(node):
-                        prior_syncs = [n for n in prior_syncs if is_bwd_node(n)]
-                    deps_before_sync.extend(prior_syncs)
-
-                # For wait_event and synchronize_event, depend on the matching
-                # record_event's control_deps node (ordering) and thread its
-                # passthrough getitems through (data edge), so consumers of
-                # recorded values are rewired through the wait/synchronize
-                # and the scheduler sees the dependency.
-                if node.target in (
-                    torch.ops.streams.wait_event.default,
-                    torch.ops.streams.synchronize_event.default,
-                ):
-                    if event_index in event_to_anchor:
-                        deps_before_sync = [
-                            event_to_anchor[event_index],
-                            *deps_before_sync,
-                        ]
-                    if event_index in event_to_passthrough:
-                        deps_before_sync = [
-                            *deps_before_sync,
-                            *event_to_passthrough[event_index],
-                        ]
-                elif (
-                    node.target is torch.ops.streams.record_event.default
-                    and event_index in event_to_anchor
-                ):
-                    # Re-recording replaces an event's state, but the host-side
-                    # record operations must retain program order even when the
-                    # new record is on an otherwise-empty stream.
-                    deps_before_sync.insert(0, event_to_anchor[event_index])
-
-                # Deduplicate (preserving order): the folded stream_sync_deps and
-                # the event's own anchor/passthrough can overlap.
-                deps_before_sync = list(OrderedSet(deps_before_sync))
-
-                if deps_before_sync:
-                    found_sync = True
-                    ctrl_node, replacements = _wrap_sync_node(
-                        gm,
-                        node,
-                        deps_before_sync,
-                        visited,
-                        set(partition_scoped_deps)
-                        if node.target is torch.ops.streams.wait_event.default
-                        else None,
-                    )
-                    # Keep recorded event data on its latest SSA version.
-                    _record_replacements(replacements)
-                    passthrough = list(replacements.values())
-                else:
-                    ctrl_node = None
-                    passthrough: list[torch.fx.Node] = []
-
-                if node.target is torch.ops.streams.record_event.default:
-                    event_to_stream[event_index] = sync_stream
-                    event_to_anchor[event_index] = (
-                        ctrl_node if ctrl_node is not None else node
-                    )
-                    event_to_passthrough[event_index] = passthrough
-
-                sync_anchor = ctrl_node if ctrl_node is not None else node
-                stream_sync_deps[sync_stream] = [sync_anchor, *passthrough]
-
-                # Reset: ops between this sync and the next will accumulate
-                # fresh. Ordering with prior ops is already enforced because
-                # their uses were rewired through getitems from control_deps.
-                # synchronize_event is a full barrier, so its own passthrough
-                # subsumes all prior per-stream data: clear then re-seed. Key the
-                # reseed under None (like synchronize_stream/device) so a later
-                # record/wait on any stream chains after it.
-                if node.target is torch.ops.streams.synchronize_event.default:
-                    stream_to_nodes.clear()
-                    stream_sync_deps.clear()
-                    stream_sync_deps[None] = [sync_anchor, *passthrough]
-                else:
-                    stream_to_nodes[sync_stream] = []
-                    if None in stream_to_nodes:
-                        stream_to_nodes[None] = []
+                    state.wrap_event_sync(node)
             elif "val" in node.meta:
                 stream = get_stream(node)
-                stream_to_nodes.setdefault(stream, []).append(node)
+                state.stream_to_nodes.setdefault(stream, []).append(node)
 
         # _wrap_sync_node may move nodes from after the sync to before it
         # (_expand_multi_output_deps moves getitems).  Skip them so we don't
         # re-process them into stream_to_nodes.
-        while next_node in visited and next_node.op != "root":
+        while next_node in state.visited and next_node.op != "root":
             next_node = next_node.next
         node = next_node
 
-    if found_sync or dce_changed:
+    if state.found_sync or dce_changed:
         gm.recompile()
