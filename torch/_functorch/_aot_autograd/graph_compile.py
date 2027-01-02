@@ -21,7 +21,6 @@ from typing import Any
 import torch
 import torch.utils.dlpack
 from torch import Tensor
-from torch._custom_class_base import CustomClassBase
 from torch._dynamo.utils import (
     CompileEventLogger,
     counters,
@@ -35,7 +34,6 @@ from torch._guards import (
     StorageOverlapPartition,
     TracingContext,
 )
-from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._logging import getArtifactLogger, trace_structured
 from torch._logging._internal import trace_log
@@ -1154,15 +1152,24 @@ def _categorize_saved_tensors_for_backward(
     }
     num_symints_saved_for_bw = 0
     num_opaque_objects_saved_for_bw = 0
+    num_tensors_saved_with_no_vc_check = 0
     saved_tensor_is_graph_input: list[bool] = []
     saved_tensor_inputs_mutated_in_bw: dict[int, int] = {}
-    for idx, node in enumerate(fw_outs_saved_for_bw):
+    for node in fw_outs_saved_for_bw:
         if is_sym_node(node):
             num_symints_saved_for_bw += 1
         elif is_opaque_node(node):
             num_opaque_objects_saved_for_bw += 1
-        elif isinstance(node, torch.fx.Node) and "val" in getattr(node, "meta", {}):
-            if is_fake_tensor(node.meta["val"]):
+        else:
+            if node.meta.get("saved_tensor_with_no_vc_check", False):
+                num_tensors_saved_with_no_vc_check += 1
+            if "val" in node.meta:
+                val = node.meta["val"]
+                if not isinstance(val, torch.Tensor):
+                    raise AssertionError(
+                        f"expected saved tensor node {node.name!r} to have Tensor val, "
+                        f"got {type(val)}"
+                    )
                 if node.name in bw_copy_dsts and node.name in input_idx:
                     saved_tensor_inputs_mutated_in_bw[
                         len(saved_tensor_is_graph_input)
@@ -1175,15 +1182,15 @@ def _categorize_saved_tensors_for_backward(
                 # record dynamic tensor activations
                 dynamic_dims: set[int] = {
                     dim
-                    for dim, size in enumerate(node.meta["val"].shape)
+                    for dim, size in enumerate(val.shape)
                     if not isinstance(size, int)
                 }
                 if dynamic_dims:
-                    fw_metadata.dynamic_saved_tensors_idxs[idx] = dynamic_dims
-            elif isinstance(node.meta["val"], (FakeScriptObject, CustomClassBase)):
-                num_opaque_objects_saved_for_bw += 1
-        else:
-            saved_tensor_is_graph_input.append(False)
+                    fw_metadata.dynamic_saved_tensors_idxs[
+                        len(saved_tensor_is_graph_input) - 1
+                    ] = dynamic_dims
+            else:
+                saved_tensor_is_graph_input.append(False)
 
     fw_metadata.num_symints_saved_for_bw = num_symints_saved_for_bw
     fw_metadata.num_opaque_objects_saved_for_bw = num_opaque_objects_saved_for_bw
@@ -1205,16 +1212,8 @@ def _categorize_saved_tensors_for_backward(
     inner_meta.saved_tensor_inputs_mutated_in_bw = saved_tensor_inputs_mutated_in_bw
 
     # See Note [Activations with no version counter checks in eager]
-    # Count tensors saved with no version counter check.
-    # These are tensors that were stashed on ctx (e.g., ctx.x = x) rather than
-    # via save_for_backward in an autograd.Function.
-    # The partitioner sorts these to be at the end of saved_values.
-    num_tensors_saved_with_no_vc_check = sum(
-        1
-        for node in fw_outs_saved_for_bw
-        if isinstance(node, torch.fx.Node)
-        and node.meta.get("saved_tensor_with_no_vc_check", False)
-    )
+    # Tensors stashed on ctx (e.g., ctx.x = x) rather than via save_for_backward
+    # in an autograd.Function are sorted to the end of saved_values by the partitioner.
     fw_metadata.num_tensors_saved_with_no_vc_check = num_tensors_saved_with_no_vc_check
     inner_meta.num_tensors_saved_with_no_vc_check = num_tensors_saved_with_no_vc_check
 

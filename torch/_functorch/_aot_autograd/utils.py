@@ -644,10 +644,20 @@ def unlift_tokens(
                 torch.ops.prims._sink_tokens.default,
                 (list(output_token_nodes),),
             )
-        new_out_args = tuple(
-            [out for out in output_node.args[0] if out not in output_token_nodes]
-        )
+        old_out_args = output_node.args[0]
+        keep_mask = [out not in output_token_nodes for out in old_out_args]
+        new_out_args = tuple(out for out, keep in zip(old_out_args, keep_mask) if keep)
         output_node.args = (new_out_args,)
+        for meta_key in ("desc", "output_stack_traces"):
+            if meta_key not in output_node.meta:
+                continue
+            meta_val = output_node.meta[meta_key]
+            if isinstance(meta_val, list) and len(meta_val) == len(old_out_args):
+                output_node.meta[meta_key] = [
+                    v for v, keep in zip(meta_val, keep_mask) if keep
+                ]
+            elif len(new_out_args) != len(old_out_args):
+                output_node.meta.pop(meta_key, None)
 
         if expected_num_erased:
             if len(input_token_nodes) != expected_num_erased:
