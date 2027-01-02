@@ -123,7 +123,6 @@ def global_fn(x):
 
 
 fw_graph = [None]
-bw_graph = [None]
 
 
 def aot_graph_capture_backend(gm, args):
@@ -135,7 +134,6 @@ def aot_graph_capture_backend(gm, args):
         return gm
 
     def bw_compiler(gm, _):
-        bw_graph[0] = gm
         return gm
 
     return aot_module_simplified(
