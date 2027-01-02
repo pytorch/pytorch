@@ -2894,14 +2894,24 @@ class CppBuilder:
                         os.path.basename(output_path),
                         exception_class=RuntimeError,
                     )
-                    # Copy output from the build
-                    if os.path.exists(output_path):
-                        os.remove(output_path)
-                    shutil.copy(tmp_output_path, output_path)
-                    if output_path.endswith(".o"):
-                        os.chmod(output_path, 0o644)
-                    elif output_path.endswith(".so"):
-                        os.chmod(output_path, 0o755)
+                    # Copy output from the build, replacing output_path atomically
+                    # so a concurrent reader of this cache path never finds it
+                    # missing or partially written.
+                    fd, tmp_dest = tempfile.mkstemp(
+                        dir=os.path.dirname(output_path) or ".",
+                        prefix=f".{os.path.basename(output_path)}.",
+                    )
+                    os.close(fd)
+                    try:
+                        shutil.copy(tmp_output_path, tmp_dest)
+                        if output_path.endswith(".o"):
+                            os.chmod(tmp_dest, 0o644)
+                        elif output_path.endswith(".so"):
+                            os.chmod(tmp_dest, 0o755)
+                        os.replace(tmp_dest, output_path)
+                    except BaseException:
+                        os.remove(tmp_dest)
+                        raise
             except subprocess.CalledProcessError as e:
                 raise exc.CppCompileError(command, e.output.decode("utf-8")) from e
 
