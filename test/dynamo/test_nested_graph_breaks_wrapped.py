@@ -73,6 +73,7 @@ try:
         test_numpy,
         test_recompiles,
         test_repros,
+        test_repros_autograd,
         test_repros_classes,
         test_repros_containers,
         test_repros_dynamic_shapes,
@@ -152,6 +153,7 @@ except ImportError:
     import test_numpy
     import test_recompiles
     import test_repros
+    import test_repros_autograd
     import test_repros_classes
     import test_repros_containers
     import test_repros_dynamic_shapes
@@ -267,6 +269,7 @@ tests = [
     test_repros_nn_module.ReproNNModuleTests,
     test_repros_containers.ReproContainerTests,
     test_repros_eval_frame.ReproEvalFrameTests,
+    test_repros_autograd.ReproAutogradTests,
     test_sets.SetTracingTests,
     test_subgraphs.SubGraphTests,
 ]
