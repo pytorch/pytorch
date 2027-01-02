@@ -1522,7 +1522,15 @@ def calculate_fused_tensor_size(split_node: torch.fx.Node, indices: list[int]) -
     pass_dict=construct_pattern_matcher_pass("merge_getitem_cat_pass"),
 )
 def merge_getitem_cat(match: Match, split_sections: list[int], dim: int):
+    """Merge consecutive getitems from one split that are concatenated.
+
+    Split section sizes must be concrete ints. With dynamic shapes the sizes
+    are FX nodes, and folding a node into an int section size raises TypeError,
+    so the rewrite is skipped.
+    """
     if not isinstance(split_sections, (list, tuple)):  # Unnormalized split
+        return
+    if not all(isinstance(section, int) for section in split_sections):
         return
     graph = match.graph
     split_node = next(node for node in match.nodes if node.target is torch.split)

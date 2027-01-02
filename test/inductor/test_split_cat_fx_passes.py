@@ -1554,6 +1554,24 @@ class TestSplitCatFxPasses(TestCase):
             )
             counters.clear()
 
+    @patch
+    def test_merge_getitem_cat_symbolic_split_sections(self):
+        # dynamic=True makes the split sections FX nodes. The merge pass must
+        # skip them instead of raising TypeError while adding section sizes.
+        def model(x):
+            half = x.size(1) // 2
+            parts = torch.split(x, [half, x.size(1) - half], dim=1)
+            return torch.cat(parts, dim=1)
+
+        x = torch.arange(12, dtype=torch.float32).reshape(2, 6)
+        counters.clear()
+        compiled = torch.compile(model, dynamic=True, fullgraph=True)
+        self.assertEqual(compiled(x), model(x))
+        self.assertEqual(counters["inductor"]["merge_getitem_cat_pass"], 0)
+
+        x2 = torch.arange(20, dtype=torch.float32).reshape(2, 10)
+        self.assertEqual(compiled(x2), model(x2))
+
     def test_numpy_compat_normalization(self):
         def fn(x, y):
             a = torch.stack([x, y], axis=1)
