@@ -442,20 +442,25 @@ class _DebugContext:
         eval_locals["__stack__"] = self._get_stack_for_eval(state, is_current_frame)
         return eval_locals
 
+    @staticmethod
+    def _parse_count(arg: str) -> int | None:
+        """Parse the optional count of 's', 'n', 'u' and 'd' (default 1); None if invalid."""
+        if not arg:
+            return 1
+        try:
+            return int(arg)
+        except ValueError:
+            print(f"Invalid count: {arg}")
+            return None
+
     def _do_step(self, state: DebuggerState, arg: str) -> bool:
         """Handle 's [n]'. Returns whether to resume execution."""
         state.step_mode = True
         self._stop_at_new_code = True
-        # Parse optional count argument (e.g., "s 3" to step 3 times)
-        if arg:
-            try:
-                count = int(arg)
-                state.step_count = count - 1  # -1 because we're about to execute one
-            except ValueError:
-                print(f"Invalid count: {arg}")
-                return False
-        else:
-            state.step_count = 0
+        count = self._parse_count(arg)
+        if count is None:
+            return False
+        state.step_count = count - 1  # -1 because we're about to execute one
         return True
 
     def _do_next(
@@ -463,15 +468,10 @@ class _DebugContext:
     ) -> bool:
         """Handle 'n [n]'. Returns whether to resume execution."""
         self._next_in_frame = view_state.frame
-        if arg:
-            try:
-                count = int(arg)
-                self._next_count = count - 1
-            except ValueError:
-                print(f"Invalid count: {arg}")
-                return False
-        else:
-            self._next_count = 0
+        count = self._parse_count(arg)
+        if count is None:
+            return False
+        self._next_count = count - 1
         state.step_mode = False
         self._stop_at_new_code = False
         return True
@@ -487,13 +487,9 @@ class _DebugContext:
         self._stop_at_new_code = False
 
     def _do_up(self, view: _FrameView, arg: str) -> None:
-        count = 1
-        if arg:
-            try:
-                count = int(arg)
-            except ValueError:
-                print(f"Invalid count: {arg}")
-                return
+        count = self._parse_count(arg)
+        if count is None:
+            return
         new_index = view.index - count
         if new_index < 0:
             new_index = 0
@@ -503,13 +499,9 @@ class _DebugContext:
         self._print_context(view.state)
 
     def _do_down(self, view: _FrameView, arg: str) -> None:
-        count = 1
-        if arg:
-            try:
-                count = int(arg)
-            except ValueError:
-                print(f"Invalid count: {arg}")
-                return
+        count = self._parse_count(arg)
+        if count is None:
+            return
         max_index = len(view.frames) - 1
         new_index = view.index + count
         if new_index > max_index:
