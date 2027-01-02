@@ -21,17 +21,22 @@ from torch._inductor.fx_utils import get_node_storage
 from torch._inductor.pattern_matcher import (
     Arg,
     CallFunction,
+    CallFunctionVarArgs,
     fwd_only,
     gen_pattern,
     gen_pattern_and_search_gm,
     GetAttr,
     is_mutation_op,
     KeywordArg,
+    ListOf,
     Match,
+    MultiOutputPattern,
+    MULTIPLE,
     PatternMatcherPass,
     PatternPrettyPrinter,
     register_graph_pattern,
     register_replacement,
+    RepeatedExpr,
     ReplacementPatternEntry,
     stable_topological_sort,
 )
@@ -52,6 +57,7 @@ from torch.testing._internal.common_device_type import skipCUDAIf
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    recover_orig_fp32_precision,
     subtest,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_BIG_GPU
@@ -4553,6 +4559,207 @@ class TestPatternMatcherLogging(LoggingTestCase):
             ]
             self.assertNotIn(torch.ops._test_pm.original_op.default, op_targets)
             self.assertIn(torch.ops._test_pm.replacement_op.default, op_targets)
+
+
+class TestPatternMatcherMissTelemetry(TestCase):
+    HIT = "inductor_pattern_matcher_per_pattern"
+    CF = "inductor_pattern_matcher_coarse_fail"
+    REJ = "inductor_pattern_matcher_rejected"
+    DISC = "inductor_pattern_matcher_discarded"
+    HDR = "pass\tnode\ttarget\tpattern\tbucket\tmatched\treason"
+
+    @staticmethod
+    def _add_graph():
+        return make_fx(lambda x: torch.add(x, x))(torch.randn(8))
+
+    @staticmethod
+    def _reg(p, name, search, replace=None, n=1, **kw):
+        xs = [torch.randn(8) for _ in range(n)]
+        rep = replace or ((lambda x: x - x) if n == 1 else (lambda x, y: x))
+        register_replacement(
+            search, rep, xs, fwd_only, pass_dicts=p, pattern_name=name, **kw
+        )
+
+    def _traced(self, p, gm):
+        with (
+            inductor_config.patch("trace.pattern_matcher_misses", True),
+            unittest.mock.patch.object(pattern_matcher, "trace_structured") as trace,
+        ):
+            count = p.apply(gm)
+        trace.assert_called_once()
+        kw = trace.call_args.kwargs
+        return count, kw["metadata_fn"](), kw["payload_fn"]()
+
+    def test_counters_debug_log_and_invariance(self):
+        def snap():
+            return {k: dict(v) for k, v in counters.items()}
+
+        p = PatternMatcherPass(pass_name="tel_hit")
+        self._reg(p, "hit", lambda x: x + x)
+        counters.clear()
+        self.assertEqual(p.apply(self._add_graph()), 1)
+        plain = snap()
+        self.assertEqual(plain[self.HIT]["hit"], 1)
+        self.assertNotIn(self.CF, plain)
+        counters.clear()
+        _, meta, payload = self._traced(p, self._add_graph())
+        self.assertEqual(snap(), plain)
+        expected_meta = {"name": "pattern_matcher_misses", "encoding": "string"}
+        self.assertEqual(meta, {**expected_meta, "pass_name": "tel_hit"})
+        self.assertEqual(payload, self.HDR)
+
+        p = PatternMatcherPass(pass_name="tel_anon")
+        pat = CallFunction(torch.ops.aten.add.Tensor, Arg(), Arg())
+        register_graph_pattern(pat, pass_dict=p)(lambda m, x, y: None)
+        counters.clear()
+        self.assertEqual(p.apply(self._add_graph()), 1)
+        self.assertEqual(counters["inductor"]["pattern_matcher_count"], 1)
+        self.assertNotIn(self.HIT, counters)
+        self.assertNotIn(self.CF, counters)
+
+        p = PatternMatcherPass(pass_name="tel_miss", subsystem="tel_sub")
+        self._reg(p, "c", lambda x, y: x * y + y, n=2)
+        self._reg(p, "s", lambda x: x + 2.0, replace=lambda x: x)
+        self._reg(p, "r", lambda x: x + x, extra_check=lambda m: False)
+        counters.clear()
+        env = {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "all"}
+        with (
+            unittest.mock.patch.dict(os.environ, env),
+            self.assertLogs(pattern_matcher.log, level="WARNING") as logs,
+        ):
+            self.assertEqual(p.apply(self._add_graph()), 0)
+        plain = snap()
+        self.assertEqual(plain[self.CF]["c"], 1)
+        self.assertEqual(plain[self.REJ]["s"], 1)
+        self.assertEqual(plain[self.REJ]["r"], 1)
+        self.assertNotIn(self.HIT, plain)
+        self.assertTrue(any("function_mismatch" in line for line in logs.output))
+        counters.clear()
+        _, meta, payload = self._traced(p, self._add_graph())
+        self.assertEqual(snap(), plain)
+        self.assertEqual(
+            meta, {**expected_meta, "pass_name": "tel_miss", "subsystem": "tel_sub"}
+        )
+        self.assertIn("\trejected\t\textra_check_reject", payload)
+
+        def search(x):
+            if x.dim() > 1:
+                raise RuntimeError("expected 1D input")
+            return x + x
+
+        p = PatternMatcherPass(pass_name="tel_trace")
+        self._reg(p, "tr", search)
+        gm = make_fx(lambda x: (x + x).div(2.0))(torch.randn(4, 8))
+        counters.clear()
+        _, _, payload = self._traced(p, gm)
+        self.assertEqual(counters[self.REJ]["tr"], 1)
+        self.assertIn("\trejected\t\tspecific_trace_fail: trace_failure", payload)
+
+        gm = make_fx(lambda x, y: x * x + y)(torch.randn(8), torch.randn(8))
+        for s, n in enumerate(n for n in gm.graph.nodes if n.op == "call_function"):
+            n.meta.setdefault("custom", {})["stream"] = s
+        p = PatternMatcherPass(pass_name="tel_discard")
+        self._reg(p, "disc", lambda x, y: x * x + y, n=2)
+        counters.clear()
+        self.assertEqual(p.apply(gm), 0)
+        self.assertEqual(counters[self.DISC]["disc"], 1)
+        self.assertNotIn(self.HIT, counters)
+
+    def test_matched_depth_ranking_and_complex_patterns(self):
+        p = PatternMatcherPass(pass_name="tel_depth")
+        self._reg(p, "deep", lambda x, y: x * y + (x - y), n=2)
+        self._reg(p, "deeper", lambda x, y: x * y * y + (x - y), n=2)
+        self._reg(p, "shallow", lambda x, y: (x - y) + (x - y), n=2)
+        gm = make_fx(lambda x, y: x * y * y + y)(torch.randn(8), torch.randn(8))
+        _, _, payload = self._traced(p, gm)
+        rows = [ln.split("\t") for ln in payload.split("\n")[1:]]
+        fracs = {r[3]: r[5] for r in rows if r[3]}
+        self.assertEqual(fracs, {"deeper": "5/6", "deep": "4/5", "shallow": "1/2"})
+
+        aten = torch.ops.aten
+        add, mul, sub = aten.add.Tensor, aten.mul.Tensor, aten.sub.Tensor
+        neg, addcmul, cat = aten.neg.default, aten.addcmul.default, aten.cat.default
+        CF, KA, MOP = CallFunction, KeywordArg, MultiOutputPattern
+        x, y = KA("x"), KA("y")
+        inps = (torch.randn(8), torch.randn(8))
+
+        def check(fn, tgt, pat, expected, substr=None, track=True):
+            gm = make_fx(fn)(*inps)
+            node = next(n for n in gm.graph.nodes if n.target is tgt)
+            res = pat.match(node, track_depth=track) if track else pat.match(node)
+            self.assertEqual((res.matched, res.attempted), expected)
+            if substr:
+                self.assertIn(substr, str(res))
+            return res
+
+        mop = MOP([CF(add, x, y), CF(sub, x, y)])
+        check(lambda a, b: (a + b, a * b, b * a), add, mop, (3, 4))
+        check(lambda a, b: (a + b, a * b, b * a), add, mop, (0, 0), track=False)
+        mop_rev = MOP([CF(add, x, y), CF(mul, CF(sub, x, y), y)])
+        check(lambda a, b: (a + b, a * b, b * a), add, mop_rev, (4, 5))
+
+        pat_v = CF(add, CallFunctionVarArgs(mul), CF(sub, Arg(), Arg()))
+        check(lambda a, b: a * b + b, add, pat_v, (2, 3))
+
+        pat_l = CF(cat, ListOf(CF(add, KA("a"), KA("a"))))
+        check(lambda a, b: torch.cat([a + b]), cat, pat_l, (4, 5), "kwarg mismatch")
+
+        def rep_fn(a, b):
+            n = torch.neg(a)
+            return n + a, n + b
+
+        pat_rep = RepeatedExpr(CF(add, CF(neg, KA("k"), _users=MULTIPLE), KA("k")))
+        check(rep_fn, add, pat_rep, (8, 9), "kwarg mismatch")
+
+        def reason_fn(a, b):
+            return a + b, torch.addcmul(a, -a, b), torch.addcmul(a, a, b)
+
+        mop_r = MOP([CF(add, x, y), CF(addcmul, x, CF(neg, x), CF(sub, x, y))])
+        check(reason_fn, add, mop_r, (5, 6), "aten.sub.Tensor")
+
+        def raise_fn(a, b):
+            t = torch.neg(torch.neg(b))
+            return a + b, torch.addcmul(a, a + a, t), torch.addcmul(a, a + b, b)
+
+        deep_neg = CF(neg, CF(neg, CF(sub, x, y)))
+        out1 = CF(addcmul, x, CF(add, KA("k"), KA("k")), deep_neg)
+        mop_e = MOP([CF(add, x, y), out1])
+        res = check(raise_fn, add, mop_e, (9, 10), "aten.sub.Tensor")
+        self.assertIsNone(res.__context__)
+
+    @unittest.skipIf(not HAS_GPU, "requires gpu")
+    @recover_orig_fp32_precision
+    @inductor_config.patch(force_disable_caches=True)
+    def test_sfdp_family_canary_195412(self):
+        def attn(scale_form):
+            def fn(q, k, v):
+                sz = (q.size(1), k.size(1))
+                mask = torch.ones(*sz, dtype=torch.bool, device=q.device).tril(0)
+                mask = mask.masked_fill(~mask, -float("inf"))
+                q, k, v = (t.permute(0, 2, 1, 3) for t in (q, k, v))
+                s = torch.matmul(q, k.transpose(-2, -1))
+                s = s.div(3.0) if scale_form == "div" else s.mul(1.0 / 3.0)
+                return (s + mask).softmax(dim=-1).matmul(v)
+
+            return fn
+
+        def total(cat):
+            return sum(
+                v for k, v in counters[cat].items() if k.startswith("_sfdp_pattern_14")
+            )
+
+        args = [torch.randn(4, 2, 16, 32, device=GPU_TYPE) for _ in range(3)]
+        if GPU_TYPE == "cuda":
+            torch.backends.cuda.matmul.fp32_precision = "tf32"
+        seen = {}
+        for form in ("div", "mul"):
+            torch._dynamo.reset()
+            counters.clear()
+            torch.compile(attn(form), fullgraph=True)(*args)
+            seen[form] = (total(self.HIT), total(self.CF))
+        self.assertGreaterEqual(seen["div"][0], 1, seen)
+        self.assertEqual(seen["mul"][0], 0, seen)
+        self.assertGreaterEqual(seen["mul"][1], 1, seen)
 
 
 if __name__ == "__main__":
