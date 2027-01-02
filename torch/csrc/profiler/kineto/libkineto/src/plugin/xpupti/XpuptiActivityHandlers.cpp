@@ -23,6 +23,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -255,6 +256,21 @@ void XpuptiActivityProfilerSession::handleRuntimeKernelMemcpyMemsetActivities(
       XpuFields::kCorrelation,
       static_cast<uint64_t>(activity->_correlation_id));
 
+  [[maybe_unused]] const CollectiveWindow* collective = nullptr;
+  if constexpr (!handleRuntimeActivities) {
+    // oneCCL workers call Level Zero directly, so their work has no SYCL queue.
+    if (trace_activity->linked == nullptr &&
+        activity->_sycl_queue_id == PTI_INVALID_QUEUE_ID) {
+      collective = collectiveQueuedAt(
+          activity->_thread_id,
+          static_cast<int64_t>(activity->_append_timestamp));
+      if (collective != nullptr) {
+        trace_activity->linked = collective->paramComms;
+        trace_activity->addMetadata(XpuFields::kLinkedByCollectiveWindow, true);
+      }
+    }
+  }
+
   if constexpr (handleRuntimeActivities) {
     trace_activity->device = activity->_process_id;
     trace_activity->resource = activity->_thread_id;
@@ -369,7 +385,8 @@ void XpuptiActivityProfilerSession::handleRuntimeKernelMemcpyMemsetActivities(
 
   // GPU_USER_ANNOTATION activities are synthetic spans that bracket all
   // GPU work (kernels/memcpies) on a given (device, stream) pair that was
-  // enqueued while a user correlation ID was active.  We only do this for
+  // enqueued while a user correlation ID was active, or that was attributed
+  // to a collective by its window.  We only do this for
   // actual GPU activities (handleRuntimeActivities == false); CPU-side
   // runtime events are skipped because they carry no device/resource info.
   // For each (device, stream, user_external_id) key we either expand the
@@ -378,19 +395,24 @@ void XpuptiActivityProfilerSession::handleRuntimeKernelMemcpyMemsetActivities(
   // are flushed to the logger at the end of processTrace().
   if constexpr (!handleRuntimeActivities) {
     if (tracedTypes_.contains(ActivityType::GPU_USER_ANNOTATION)) {
-      auto userIt = userCorrelationMap_.find(activity->_correlation_id);
-      if (userIt != userCorrelationMap_.end() && cpuActivity_) {
-        const int64_t user_external_id = userIt->second;
+      std::optional<int64_t> user_external_id;
+      if (auto userIt = userCorrelationMap_.find(activity->_correlation_id);
+          userIt != userCorrelationMap_.end()) {
+        user_external_id = userIt->second;
+      } else if (collective != nullptr) {
+        user_external_id = collective->annotation->correlationId();
+      }
+      if (user_external_id && cpuActivity_) {
         const int32_t dev = trace_activity->device;
         const int32_t res = trace_activity->resource;
-        auto key = std::make_tuple(dev, res, user_external_id);
+        auto key = std::make_tuple(dev, res, *user_external_id);
         auto annIt = userAnnotationsByStream_.find(key);
         if (annIt != userAnnotationsByStream_.end()) {
           GenericTraceActivity* ua = annIt->second;
           ua->startTime = std::min(ua->startTime, trace_activity->startTime);
           ua->endTime = std::max(ua->endTime, trace_activity->endTime);
         } else if (
-            const ITraceActivity* cpu_act = cpuActivity_(user_external_id)) {
+            const ITraceActivity* cpu_act = cpuActivity_(*user_external_id)) {
           traceBuffer_.emplace_activity(
               traceBuffer_.span,
               ActivityType::GPU_USER_ANNOTATION,
@@ -400,7 +422,7 @@ void XpuptiActivityProfilerSession::handleRuntimeKernelMemcpyMemsetActivities(
           ua->endTime = trace_activity->endTime;
           ua->device = dev;
           ua->resource = res;
-          ua->id = user_external_id;
+          ua->id = *user_external_id;
           ua->threadId = trace_activity->threadId;
           ua->linked = cpu_act;
           userAnnotationsByStream_.emplace(key, ua.get());

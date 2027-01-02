@@ -204,8 +204,23 @@ void GenericActivityProfiler::processTraceInternal(ActivityLogger& logger) {
     LOG(WARNING) << kEmptyTrace;
   }
 
+  std::vector<const ITraceActivity*> cpuActivities;
+  if (!sessions_.empty()) {
+    size_t count = 0;
+    for (const auto& cpu_trace : traceBuffers_->cpu) {
+      count += cpu_trace->activities.size();
+    }
+    cpuActivities.reserve(count);
+    for (const auto& cpu_trace : traceBuffers_->cpu) {
+      for (const auto& act : cpu_trace->activities) {
+        cpuActivities.push_back(act.get());
+      }
+    }
+  }
+
   for (const auto& session : sessions_) {
     LOG(INFO) << "Processing child profiler trace";
+    session->setCpuActivities(cpuActivities);
     // cpuActivity() function here is used to get the linked cpuActivity for
     // session's activities. Passing captureWindowStartTime_ and
     // captureWindowEndTime_ in order to specify the range of activities that
