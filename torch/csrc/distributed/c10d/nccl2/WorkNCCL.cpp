@@ -417,23 +417,6 @@ void WorkNCCL::synchronizeInternal() {
       at::cuda::getCurrentCUDAStream(state_->comm->getDevice().index());
   state_->events->end->block(current_stream);
 
-  // For a synchronous barrier, mirror stock ProcessGroupNCCL by host-blocking
-  // the CPU thread until prior current-stream work has completed, not just
-  // stream-ordering it. Callers rely on this to flush async device work before
-  // proceeding (e.g. the flashinfer trtllm one-shot Lamport all_reduce clears
-  // its IPC buffers on the stream, then issues a synchronous barrier before the
-  // first all_reduce; a stream-order-only barrier lets the all_reduce race the
-  // clear and both ranks spin forever). Skip while the stream is capturing a
-  // CUDA graph: cudaStreamSynchronize is illegal during capture and the
-  // captured work is replayed on-device where a host sync is meaningless.
-  // current_stream may be the null stream, which the CUDA runtime resolves
-  // against the current device; guard so we sync the comm's device.
-  c10::cuda::CUDAGuard device_guard(state_->comm->getDevice());
-  if (state_->hostBlocking && !state_->blockingWait &&
-      !c10::cuda::isStreamCapturingMayInitCtx(current_stream)) {
-    C10_CUDA_CHECK(cudaStreamSynchronize(current_stream));
-  }
-
   // Release tensor references. The CUDA caching allocator manages stream
   // semantics and will not reclaim memory until the stream operations complete.
   inputTensors_->clear();
@@ -441,6 +424,9 @@ void WorkNCCL::synchronizeInternal() {
 
 bool WorkNCCL::wait(std::chrono::milliseconds timeout) {
   synchronize();
+
+  // Capture checks on the null stream must use the communicator's device.
+  c10::cuda::CUDAGuard device_guard(state_->comm->getDevice());
 
   auto current_stream =
       at::cuda::getCurrentCUDAStream(state_->comm->getDevice().index());
@@ -455,7 +441,8 @@ bool WorkNCCL::wait(std::chrono::milliseconds timeout) {
 
   const auto wait_timeout =
       timeout == kNoTimeout ? std::nullopt : std::make_optional(timeout);
-  if (state_->blockingWait || wait_timeout.has_value()) {
+  if (state_->hostBlocking || state_->blockingWait ||
+      wait_timeout.has_value()) {
     while (true) {
       WorkStatus current = checkStatus(wait_timeout);
       if (current == WorkStatus::COMPLETED || current == WorkStatus::TIMEDOUT ||
