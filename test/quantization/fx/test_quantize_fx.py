@@ -4,6 +4,7 @@
 from collections import OrderedDict
 import contextlib
 import torch
+import torch.backends.xnnpack
 import torch.nn.functional as F
 import torch.nn as nn
 import torch.ao.nn.quantized as nnq
@@ -6019,7 +6020,16 @@ class TestQuantizeFx(QuantizationTestCase):
                 ns.call_module(torch.nn.Linear) : 0,
             }
             self.checkGraphModuleNodes(model, expected_node_occurrence=expected_node_occurrence)
-            model(*example_inputs)
+            # Signed QNNPACK linear inference requires XNNPACK.
+            # See https://github.com/pytorch/pytorch/issues/199765
+            if torch.backends.xnnpack.enabled:
+                model(*example_inputs)
+            else:
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "Expected input data type QUInt8 but got QInt8",
+                ):
+                    model(*example_inputs)
 
     def test_symmetric_qnnpack_qat_qconfig_mapping(self):
         """
@@ -6050,7 +6060,16 @@ class TestQuantizeFx(QuantizationTestCase):
                 ns.call_module(torch.nn.Linear) : 0,
             }
             self.checkGraphModuleNodes(model, expected_node_occurrence=expected_node_occurrence)
-            model(*example_inputs)
+            # Signed QNNPACK linear inference requires XNNPACK.
+            # See https://github.com/pytorch/pytorch/issues/199765
+            if torch.backends.xnnpack.enabled:
+                model(*example_inputs)
+            else:
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "Expected input data type QUInt8 but got QInt8",
+                ):
+                    model(*example_inputs)
 
 
     def test_get_executorch_backend_config(self):
