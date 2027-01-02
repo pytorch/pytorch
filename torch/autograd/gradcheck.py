@@ -2056,6 +2056,14 @@ def gradcheck(
         those computed analytically (not necessarily because either is incorrect).
         For more context, see :ref:`non-differentiable-func-grad`.
 
+    .. note::
+        The checked tensors in :attr:`inputs` should not depend on each other.
+        If one is computed from another, e.g. ``y = 3 * x`` and ``inputs=(x, y)``,
+        the analytical gradient wrt ``x`` also flows back through ``y``, while the
+        numerical gradient only perturbs ``x``, so the check fails even if
+        :attr:`func` is correct. Detach such inputs first, e.g.
+        ``y = (3 * x).detach().requires_grad_()``.
+
     .. warning::
        If any checked tensor in :attr:`input` has overlapping memory, i.e.,
        different indices pointing to the same memory address (e.g., from
