@@ -360,7 +360,8 @@ def _decode(
         if kind == "kernel":
             group = _member_name(record["group"])
             members = record["members"]
-            if record.setdefault("group_format", "paths") not in ("paths", "filenames"):
+            record.setdefault("group_format", "paths")
+            if record["group_format"] not in ("paths", "filenames"):
                 raise RuntimeError("Invalid Triton runtime-cache group format")
             if (
                 not isinstance(members, list)
@@ -415,8 +416,8 @@ def _group_matches(path: Path, root: Path, record: dict[str, Any]) -> bool:
 
 
 def _group_contents(root: Path, record: dict[str, Any]) -> str:
-    # Match FileCacheManager.put_group in the producer's format so Inductor's
-    # strict bundle reload sees the same __grp__ bytes Triton writes.
+    # Keep the producer's format: Inductor's strict bundle reload compares
+    # child_paths with the group it captured.
     if record["group_format"] == "filenames":
         return json.dumps({"child_paths": record["members"]})
     key = record["key"]

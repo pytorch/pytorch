@@ -8722,6 +8722,32 @@ class TestPrecompileNoCompilation(TestCase):
         ):
             return triton_bundler.TritonBundler.read_and_emit(bundle)
 
+    def test_strict_triton_bundle_compares_group_filenames(self):
+        from torch._inductor.triton_bundler import (
+            TritonBundler,
+            TritonKernelArtifact,
+            TritonKernelArtifacts,
+        )
+
+        name = "__grp__kernel.json"
+        members = ["kernel.cubin", "kernel.json"]
+        captured = json.dumps({"child_paths": members}, indent=1).encode()
+        artifacts = TritonKernelArtifacts(
+            "kernel_hash", 0, [TritonKernelArtifact(name, captured)]
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            torch.compiler.precompile.no_compilation(),
+        ):
+            group = pathlib.Path(directory, name)
+            group.write_text(json.dumps({"child_paths": members}))
+            TritonBundler._check_existing_kernel(directory, artifacts)
+            paths = {member: os.path.join(directory, member) for member in members}
+            for children in (members[:1], members[::-1], paths):
+                group.write_text(json.dumps({"child_paths": children}))
+                with self.assertRaisesRegex(PrecompileError, "incompatible"):
+                    TritonBundler._check_existing_kernel(directory, artifacts)
+
     def test_strict_triton_bundle_accepts_matching_kernel_dir(self):
         with torch.compiler.precompile.no_compilation():
             self.assertIsNotNone(self._emit_triton_bundle(b"binary"))
