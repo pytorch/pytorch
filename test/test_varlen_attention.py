@@ -1759,7 +1759,20 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
                 block_table=block_table,
             )
 
-        self.assertEqual(output_paged, output_reference)
+        if backend == "fa4":
+            # Paged and contiguous-KV decode can select different FA4 kernels.
+            golden, _, threshold = decode_golden(
+                q_packed,
+                k_real_packed,
+                v_real_packed,
+                [1] * batch_size,
+                actual_kv_lens,
+                dtype,
+            )
+            self.assertEqual(output_reference.double(), golden, atol=threshold, rtol=0)
+            self.assertEqual(output_paged.double(), golden, atol=threshold, rtol=0)
+        else:
+            self.assertEqual(output_paged, output_reference)
 
         # varlen_attn_out with paged KV cache should match
         with _use_backend(backend), torch.no_grad():
@@ -1779,7 +1792,7 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
             self.assertEqual(output_out.data_ptr(), out_buf.data_ptr())
             self.assertEqual(out_buf, output_paged)
 
-        # compile the lower level aten op (FA3 only, will cause graph break)
+        # compile the lower level aten op (FA3/FA4, will cause graph break)
         if compile and backend != "fa2":
             compiled_aten_op = torch.compile(
                 torch.ops.aten._flash_attention_forward_no_dropout_inplace
@@ -1801,7 +1814,9 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
                     seqused_k=seqused_k,
                     block_table=block_table,
                 )
-            self.assertEqual(out_buf, output_reference)
+            self.assertEqual(
+                out_buf, output_paged if backend == "fa4" else output_reference
+            )
 
         # With num_splits=1, paged and contiguous must be bit-identical
         if backend == "fa2":
