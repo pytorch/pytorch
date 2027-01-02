@@ -70,7 +70,6 @@ from torch.testing._internal.common_utils import (
     TEST_XPU,
 )
 from torch.testing._internal.inductor_utils import (
-    GPU_TYPE,
     HAS_CUDA_AND_TRITON,
     HAS_MULTIGPU,
     HAS_XPU_AND_TRITON,
@@ -396,13 +395,13 @@ class GraphTreeBackendTests(TestCase):
 
 if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
-    def get_all_cudagraph_segments():
-        segments = torch.get_device_module(GPU_TYPE).memory_snapshot()
+    def get_all_cudagraph_segments(device):
+        segments = torch.get_device_module(device).memory_snapshot()
         return [segment for segment in segments if segment["segment_pool_id"] != (0, 0)]
 
-    def all_live_blocks():
+    def all_live_blocks(device):
         blocks_addrs = []
-        for segment in get_all_cudagraph_segments():
+        for segment in get_all_cudagraph_segments(device):
             addr = segment["address"]
             for block in segment["blocks"]:
                 if block["state"] == "active_allocated":
@@ -411,8 +410,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         return blocks_addrs
 
-    def all_live_block_count():
-        return len(all_live_blocks())
+    def all_live_block_count(device):
+        return len(all_live_blocks(device))
 
     class CudaGraphTreeTests(TestCase):
         def setUp(self):
@@ -442,8 +441,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.graph_stack.close()
 
             self.assertIsNone(self.get_manager())
-            self.assertEqual(all_live_block_count(), 0)
-            self.assertEqual(len(get_all_cudagraph_segments()), 0)
+            self.assertEqual(all_live_block_count(self.device_type), 0)
+            self.assertEqual(len(get_all_cudagraph_segments(self.device_type)), 0)
             warnings.resetwarnings()
 
         def _spy_on_backward_generation(self):
@@ -1973,26 +1972,26 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             out_warmup = foo_opt(inp)
             self.assertEqual(out_warmup, out_eager)
             # warmup should be have storage deallocator hooked on
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
 
             out_live = foo_opt(inp)
             self.assertEqual(out_live, out_eager)
 
             # should be in recording mode, with storage deallocator hooked on
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
             # warmup should have been freed
             del out_warmup
             # should be in recording mode, with storage deallocator hooked on
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
 
             del out_live
-            self.assertEqual(all_live_block_count(), 0)
+            self.assertEqual(all_live_block_count(device), 0)
 
             out = foo_opt(inp)
             self.assertEqual(foo(inp), out)
 
             # should be in execution mode
-            self.assertEqual(all_live_block_count(), 0)
+            self.assertEqual(all_live_block_count(device), 0)
 
         def test_forward_with_skipped_cudagraphed_backward(self, device):
             @torch.compile(mode="reduce-overhead")
@@ -2748,19 +2747,19 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # out1 gets manually freed
             out2 = self.run_twc(foo_opt, torch.zeros([6], device=device))
 
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
 
             out3 = self.run_twc(foo_opt, torch.ones([5], device=device))
 
             self.assertEqual(out3, foo(torch.ones([5], device=device)))
 
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
             del out1, out2
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
 
             del out3
             gc.collect()
-            self.assertEqual(all_live_block_count(), 0)
+            self.assertEqual(all_live_block_count(device), 0)
 
         @torch._inductor.config.patch("freezing", True)
         def test_constant_output(self, device):
@@ -2800,10 +2799,10 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.num_checkpoints(), 0)
             out = self.run_twc(foo_opt, torch.ones([5], device=device))
 
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
 
             del out
-            self.assertEqual(all_live_block_count(), 0)
+            self.assertEqual(all_live_block_count(device), 0)
 
             # we need to checkpoint from function to warmup y + 1,
             # and then again to record it
@@ -2855,9 +2854,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # out2 dies between the previous recording and the new one,
             # need to be manually deallocated after the checkpoint
 
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
             del x
-            self.assertEqual(all_live_block_count(), 0)
+            self.assertEqual(all_live_block_count(device), 0)
 
             # Replay the original RNG graph after restoring its pool checkpoint.
             torch.get_device_module(device).manual_seed(123)
@@ -3007,13 +3006,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 out_alias, out2 = foo2(out)
                 del out_alias
 
-                self.assertEqual(all_live_block_count(), 2)
+                self.assertEqual(all_live_block_count(device), 2)
                 del out
-                self.assertEqual(all_live_block_count(), 1)
+                self.assertEqual(all_live_block_count(device), 1)
                 del out2
-                self.assertEqual(all_live_block_count(), 0)
+                self.assertEqual(all_live_block_count(device), 0)
 
-                self.assertEqual(self.num_checkpoints(), i + 1)
+                self.assertEqual(self.num_checkpoints(device), i + 1)
 
             new_out = foo(inp())
             curr_node = self.curr_node()
@@ -3272,9 +3271,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # out2 and out3 dies between the previous recording and the new one,
             # need to be manually deallocated after the checkpoint
 
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
             del x
-            self.assertEqual(all_live_block_count(), 0)
+            self.assertEqual(all_live_block_count(device), 0)
 
         @onlyCUDA
         @unittest.skipUnless(
@@ -3606,7 +3605,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # segments, so only check large segments.
             large_segments = [
                 s
-                for s in get_all_cudagraph_segments()
+                for s in get_all_cudagraph_segments(device)
                 if s["total_size"] > 2 * (1 << 20)
             ]
             self.assertEqual(len(large_segments), 1)
@@ -3822,11 +3821,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(
                 x1.untyped_storage().data_ptr(), x2.untyped_storage().data_ptr()
             )
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
             del x1
-            self.assertEqual(all_live_block_count(), 1)
+            self.assertEqual(all_live_block_count(device), 1)
             del x2
-            self.assertEqual(all_live_block_count(), 0)
+            self.assertEqual(all_live_block_count(device), 0)
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
         def test_cleanup(self, device):
@@ -4601,13 +4600,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             inp = torch.rand([4], device=device, requires_grad=True)
             streams = set()
-            streams_init = {seg["stream"] for seg in get_all_cudagraph_segments()}
+            streams_init = {seg["stream"] for seg in get_all_cudagraph_segments(device)}
             for _ in range(4):
                 foo(inp).sum().backward()
                 inp.grad = None
 
             streams = {
-                seg["stream"] for seg in get_all_cudagraph_segments()
+                seg["stream"] for seg in get_all_cudagraph_segments(device)
             } - streams_init
             self.assertEqual(len(streams), 1)
             self.assertFalse(self.get_manager().new_graph_id().id == 0)
@@ -4740,7 +4739,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             out = foo_opt(ones)
             out2 = foo2_opt(out)
 
-            self.assertEqual(all_live_block_count(), 2)
+            self.assertEqual(all_live_block_count(device), 2)
 
             self.assertTrue(self.get_manager().running_forwards_with_pending_backwards)
 
