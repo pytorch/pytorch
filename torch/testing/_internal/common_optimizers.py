@@ -1429,6 +1429,19 @@ def optim_error_inputs_func_sgd(device, dtype):
                 error_regex="Invalid dampening value: nan",
             ),
         ]
+    else:
+        sample_tensor = torch.empty((), device=device, dtype=dtype)
+        error_inputs += [
+            ErrorOptimizerInput(
+                OptimizerInput(
+                    params=[sample_tensor],
+                    kwargs={"lr": torch.tensor(0.001), "capturable": True},
+                    desc="capturable Tensor lr must be on the params' device",
+                ),
+                error_type=ValueError,
+                error_regex="If capturable=True, a Tensor lr must be on the same device",
+            ),
+        ]
     return error_inputs
 
 
@@ -2255,6 +2268,7 @@ optim_db: list[OptimizerInfo] = [
         ),
         optim_error_inputs_func=optim_error_inputs_func_sgd,
         supported_impls=("foreach", "differentiable", "fused"),
+        has_capturable_arg=True,
         not_og_supported_flags=(
             "foreach",
             "differentiable",
