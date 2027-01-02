@@ -216,6 +216,8 @@ def quantize_activation_fw(graph: torch.fx.Graph, num_fwd_outputs: int = 0) -> N
                     graph, insert_after, convert, (node, quant_type), name
                 )
 
+            if node.meta.get("saved_tensor_with_no_vc_check", False):
+                quant_node.meta["saved_tensor_with_no_vc_check"] = True
             position_to_quant[position] = quant_node
 
     # Use position-based lookup for building output
@@ -342,19 +344,7 @@ def perform_fp8_activation_quantization(
     if torch._inductor.config.post_grad_fusion_options[
         "activation_quantization_aten_pass"
     ].get("use_scaling", True):
-        quant_bwd_module_inputs = list(bwd_module.graph.find_nodes(op="placeholder"))
-        insert_before_node = _find_saved_tensors_vc_bw_insert_before(
-            quant_bwd_module_inputs
-        )
-        insert_target = (
-            insert_before_node
-            if insert_before_node is not None
-            else (
-                quant_bwd_module_inputs[-1].next
-                if quant_bwd_module_inputs
-                else next(iter(bwd_module.graph.nodes))
-            )
-        )
+        insert_target = _find_saved_tensors_vc_bw_insert_before(bwd_module.graph)
 
         scaled_fwd_module_outputs = fwd_module.graph.find_nodes(op="output")[0].args[0]
         for fwd_node in scaled_fwd_module_outputs:
@@ -406,18 +396,6 @@ def enable_activation_quantization(
         if node.name in saved_values_names and should_quantize(node):
             if node.name in static_input_names:
                 log.debug("Skipping quantization of static input %s: ", node.name)
-                continue
-            # Skip no-vc-check activations: quantization replaces the saved node
-            # without propagating saved_tensor_with_no_vc_check, which would
-            # shift it out of the no-vc segment.
-            if node.meta.get("saved_tensor_with_no_vc_check", False) or (
-                bwd_module_inputs[node.name].meta.get(
-                    "saved_tensor_with_no_vc_check", False
-                )
-            ):
-                log.debug(
-                    "Skipping quantization of no-vc-check activation %s: ", node.name
-                )
                 continue
             node.meta["saved_for_quantization"] = True
             node.meta["dequant_type"] = node.meta["val"].dtype
