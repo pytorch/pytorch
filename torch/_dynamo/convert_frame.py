@@ -1659,6 +1659,82 @@ def _check_code_signature_unchanged(code: CodeType, out_code: CodeType) -> None:
         raise AssertionError(msg)
 
 
+def _skip_frame_result(
+    state: _CompileState, e: exc.SkipFrame
+) -> tuple[ConvertFrameReturn, DynamoTracerOutput]:
+    if state.package is not None:
+        # Dynamo runs this frame eagerly from now on, so a load does too.
+        state.package.record_eager_fallback(state.code)
+    if state.one_graph:
+        log.debug("No graph captured with export/fullgraph=True")
+    if e._torch_dynamo_tracer_output is None:
+        raise AssertionError(
+            "SkipFrame exception must have _torch_dynamo_tracer_output set"
+        ) from None
+    return (
+        ConvertFrameReturn(
+            skip_reason=f"Dynamo decided to skip the frame while tracing: {e}"
+        ),
+        e._torch_dynamo_tracer_output,
+    )
+
+
+def _run_bytecode_hooks(
+    code: CodeType, out_code: CodeType, output: OutputGraph
+) -> CodeType:
+    """Record the replayed side effects of `out_code` and return the code
+    object that the registered bytecode hooks turn it into."""
+    code_context.get_context(out_code)[_BYTECODE_HOOK_SIDE_EFFECTS_CONTEXT_KEY] = tuple(
+        output.get_replayed_side_effect_source_refs()
+    )
+
+    for idx, hook in enumerate(_bytecode_hooks.values()):
+        with dynamo_timed(f"bytecode_hooks_{idx}", log_pt2_compile_event=True):
+            hook_output = hook(code, out_code)
+            if hook_output is not None:
+                if hook_output is not out_code:
+                    _copy_code_context(out_code, hook_output)
+                out_code = hook_output
+    return out_code
+
+
+def _build_guards(
+    state: _CompileState, dynamo_output: DynamoOutput, output: OutputGraph
+) -> CheckFunctionManager:
+    # Temporarily restore the mode stack so guard expressions that
+    # reference modes can evaluate.  DisableTorchFunction prevents
+    # __torch_function__ dispatch during guard construction so modes
+    # with mutable state aren't triggered.
+    build_guards_ctx = contextlib.ExitStack()
+    if torch_function_mode_stack_state_mgr.stack:
+        build_guards_ctx.enter_context(
+            torch_function_mode_stack_state_mgr.temp_restore_stack()
+        )
+    with dynamo_timed("build_guards", log_pt2_compile_event=True), build_guards_ctx:
+        return dynamo_output.build_guards(
+            state.code,
+            hooks=state.hooks,
+            save=output.package is not None,
+            cache_entries=state.cache_entries,
+        )
+
+
+def _add_guarded_code_to_package(
+    output: OutputGraph, check_fn: CheckFunctionManager, out_code: CodeType
+) -> None:
+    # bypass_package sets output.package to None when this compile cannot be
+    # packaged (`state.package` still holds the object). Skip the whole
+    # block in that case: a bypassed compile contributes none of its guards,
+    # inlined source, or device type to the package.
+    if output.package is not None:
+        if check_fn.guards_state is None:
+            raise AssertionError("check_fn.guards_state must not be None")
+        coor = output.compile_on_one_rank
+        output.package.add_guarded_code(check_fn.guards_state, out_code, coor)
+        output.package.add_inlined_source(output.tracing_context.traced_code)
+        output.package.update_device_type(output.current_tracer.graph)
+
+
 def _compile_inner(
     state: _CompileState,
 ) -> tuple[ConvertFrameReturn, DynamoTracerOutput]:
@@ -1694,21 +1770,7 @@ def _compile_inner(
                 package=state.package,
             )
     except exc.SkipFrame as e:
-        if state.package is not None:
-            # Dynamo runs this frame eagerly from now on, so a load does too.
-            state.package.record_eager_fallback(code)
-        if state.one_graph:
-            log.debug("No graph captured with export/fullgraph=True")
-        if e._torch_dynamo_tracer_output is None:
-            raise AssertionError(
-                "SkipFrame exception must have _torch_dynamo_tracer_output set"
-            ) from None
-        return (
-            ConvertFrameReturn(
-                skip_reason=f"Dynamo decided to skip the frame while tracing: {e}"
-            ),
-            e._torch_dynamo_tracer_output,
-        )
+        return _skip_frame_result(state, e)
 
     tracer_output = dynamo_output.tracer_output
     state.tracer_output_for_cleanup = tracer_output
@@ -1728,18 +1790,7 @@ def _compile_inner(
     if tracer_output.output_graph is None:
         raise AssertionError("tracer_output.output_graph must not be None")
     output = tracer_output.output_graph
-    code_context.get_context(out_code)[_BYTECODE_HOOK_SIDE_EFFECTS_CONTEXT_KEY] = tuple(
-        output.get_replayed_side_effect_source_refs()
-    )
-
-    for idx, hook in enumerate(_bytecode_hooks.values()):
-        with dynamo_timed(f"bytecode_hooks_{idx}", log_pt2_compile_event=True):
-            hook_output = hook(code, out_code)
-            if hook_output is not None:
-                if hook_output is not out_code:
-                    _copy_code_context(out_code, hook_output)
-                out_code = hook_output
-
+    out_code = _run_bytecode_hooks(code, out_code, output)
     orig_code_map[out_code] = code
     output_codes.add(out_code)
     state.dynamo_time_before_restart = last_attempt_start_time - start_time
@@ -1778,34 +1829,8 @@ def _compile_inner(
         raise AssertionError("output.guards must not be None")
     CleanupManager.instance[out_code] = output.cleanups
     state.tracer_output_for_cleanup = None
-    # Temporarily restore the mode stack so guard expressions that
-    # reference modes can evaluate.  DisableTorchFunction prevents
-    # __torch_function__ dispatch during guard construction so modes
-    # with mutable state aren't triggered.
-    build_guards_ctx = contextlib.ExitStack()
-    if torch_function_mode_stack_state_mgr.stack:
-        build_guards_ctx.enter_context(
-            torch_function_mode_stack_state_mgr.temp_restore_stack()
-        )
-    with dynamo_timed("build_guards", log_pt2_compile_event=True), build_guards_ctx:
-        check_fn = dynamo_output.build_guards(
-            code,
-            hooks=state.hooks,
-            save=output.package is not None,
-            cache_entries=state.cache_entries,
-        )
-
-    # bypass_package sets output.package to None when this compile cannot be
-    # packaged (`state.package` still holds the object). Skip the whole
-    # block in that case: a bypassed compile contributes none of its guards,
-    # inlined source, or device type to the package.
-    if output.package is not None:
-        if check_fn.guards_state is None:
-            raise AssertionError("check_fn.guards_state must not be None")
-        coor = output.compile_on_one_rank
-        output.package.add_guarded_code(check_fn.guards_state, out_code, coor)
-        output.package.add_inlined_source(output.tracing_context.traced_code)
-        output.package.update_device_type(output.current_tracer.graph)
+    check_fn = _build_guards(state, dynamo_output, output)
+    _add_guarded_code_to_package(output, check_fn, out_code)
 
     compile_id = state.compile_id
     compile_id_str = str(compile_id) if compile_id is not None else "Unknown"
