@@ -2693,8 +2693,11 @@ def common_constants() -> set[int]:
 
 
 def is_torch_sym(value: object) -> TypeGuard[torch.SymBool | torch.SymInt]:
-    return isinstance(value, (torch.SymBool, torch.SymInt)) and not isinstance(
-        value.node, torch.nested._internal.nested_int.NestedIntNode
+    # type(), not isinstance(): a __class__ property can claim to be a SymInt.
+    return issubclass(type(value), (torch.SymBool, torch.SymInt)) and not isinstance(
+        # pyrefly: ignore [missing-attribute]
+        value.node,
+        torch.nested._internal.nested_int.NestedIntNode,
     )
 
 
