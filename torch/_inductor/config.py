@@ -2521,7 +2521,7 @@ class triton:
     # heuristics/template/tlx.py fails cleanly otherwise).
     tlx_mode: Literal["allow", "force"] | None = tlx_mode_default()
 
-    # Gluon templates (NVidia SM100-SM109 only), set by TORCHINDUCTOR_GLUON_MODE.
+    # Gluon templates (NVIDIA SM100 and SM103 only), set by TORCHINDUCTOR_GLUON_MODE.
     # None (off) means Gluon is never considered; "allow" lets Gluon templates
     # compete with Triton templates via autotuning; "force" uses Gluon
     # templates in place of Triton templates wherever they apply (unlike

@@ -206,12 +206,17 @@ class DynamoProfilerTests(torch._inductor.test_case.TestCase):
         def launch_exit_hook(lazy_dict):
             hooks_called["exit"] = True
 
-        if knobs:
-            knobs.runtime.launch_enter_hook = launch_enter_hook
-            knobs.runtime.launch_exit_hook = launch_exit_hook
-        else:
-            CompiledKernel.launch_enter_hook = launch_enter_hook
-            CompiledKernel.launch_exit_hook = launch_exit_hook
+        target = knobs.runtime if knobs else CompiledKernel
+        for attr, hook in (
+            ("launch_enter_hook", launch_enter_hook),
+            ("launch_exit_hook", launch_exit_hook),
+        ):
+            current = getattr(target, attr)
+            if hasattr(current, "add"):
+                current.add(hook)
+                self.addCleanup(current.remove, hook)
+            else:
+                self.enterContext(mock.patch.object(target, attr, hook))
 
         def fn(x, y):
             return torch._foreach_add(x, y)

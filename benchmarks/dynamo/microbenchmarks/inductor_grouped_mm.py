@@ -16,6 +16,8 @@ import warnings
 from pathlib import Path
 from unittest import mock
 
+import pandas as pd
+import tabulate  # noqa: F401  # needed by DataFrame.to_markdown
 from triton import runtime
 
 import torch
@@ -93,6 +95,20 @@ def _positive_int(value):
     value = int(value)
     if value < 1:
         raise argparse.ArgumentTypeError(f"Expected a positive integer, got {value}.")
+    return value
+
+
+def _non_negative_int(value):
+    value = int(value)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"Expected an integer >= 0, got {value}.")
+    return value
+
+
+def _non_negative_float(value):
+    value = float(value)
+    if not 0 <= value < float("inf"):
+        raise argparse.ArgumentTypeError(f"Expected a finite number >= 0, got {value}.")
     return value
 
 
@@ -484,8 +500,6 @@ def _save_progress(result_file, done, result):
 
 
 def _print_table(columns):
-    import pandas as pd
-
     df = pd.DataFrame(columns)
     floatfmt = tuple(
         ".0f" if pd.api.types.is_integer_dtype(dt) else ".2f" for dt in df.dtypes
@@ -524,13 +538,14 @@ def _print_results(results):
         print()
         _print_table(timing)
 
-    errors = [(r, k) for r in results for k in r if k.endswith(" error")]
-    if errors:
-        print("\nNo timing reported for:")
-        for r, k in errors:
+    for suffix, title in ((" error", "No timing reported for:"), (" note", "Notes:")):
+        rows = [(r, k) for r in results for k in r if k.endswith(suffix)]
+        if rows:
+            print(f"\n{title}")
+        for r, k in rows:
             print(
                 f"  G={r['G']}, M={r['M']}, N={r['N']}, K={r['K']}, "
-                f"{k.removesuffix(' error')}: {r[k]}"
+                f"{k.removesuffix(suffix)}: {r[k]}"
             )
 
 
@@ -674,9 +689,12 @@ def benchmark_grouped_mm(
                             result[f"{name} compile (s)"] = (
                                 time.perf_counter() - compile_start
                             )
+                        src = "\n".join(code)
                         kernel = f"{kernel_prefix}_tem_fused__grouped_mm"
-                        if kernel_prefix and kernel not in "\n".join(code):
+                        if kernel_prefix and kernel not in src:
                             raise RuntimeError(f"generated code has no {kernel}")
+                        if epilogue != "none" and "_poi_" in src:
+                            result[f"{name} note"] = "epilogue not fused"
                     if use_cuda_graphs:
                         fn, out = _capture_cuda_graph(fn)
                     else:
@@ -689,6 +707,8 @@ def benchmark_grouped_mm(
                     f"  {name}: {us:.2f} us ({flops / us * 1e-6:.2f} TFLOPS; "
                     f"min={bench['min_us']:.2f}, max={bench['max_us']:.2f})"
                 )
+                if note := result.get(f"{name} note"):
+                    print(f"  {name}: {note}")
             except Exception as e:
                 # Raises again if the error left the CUDA context unusable.
                 torch.cuda.synchronize()
@@ -748,7 +768,9 @@ def _benchmark_isolated(gmnk, backends, child_args, layout):
                 sys.stdout.flush()
                 rc = subprocess.run(cmd).returncode
                 if not result_file.exists():
-                    merged["Setup error"] = f"failed before any backend ran (exit {rc})"
+                    # After a crash, earlier attempts may have timed some backends.
+                    names = ", ".join(_BACKENDS[b][0] for b in remaining)
+                    merged["Setup error"] = f"failed (exit {rc}), did not run {names}"
                     print(f"  Setup: {merged['Setup error']}\n")
                     break
                 progress = json.loads(result_file.read_text())
@@ -819,7 +841,9 @@ if __name__ == "__main__":
         help=(
             "Capture each backend's call in a CUDA graph and benchmark "
             "graph.replay(), isolating GPU execution time from Python/"
-            "dispatcher overhead. The correctness check runs on the replay."
+            "dispatcher overhead. Without it, launch overhead not hidden by "
+            "the L2 flush before each call is part of the timing, which "
+            "matters for small shapes. The correctness check runs on the replay."
         ),
     )
     parser.add_argument(
@@ -831,7 +855,7 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--warmup",
-        type=int,
+        type=_non_negative_int,
         default=10,
         help="Number of warmup iterations per shape/backend.",
     )
@@ -843,7 +867,7 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--cooldown-seconds",
-        type=float,
+        type=_non_negative_float,
         default=1.0,
         help=(
             "Idle time before each shape/backend measurement, so every "

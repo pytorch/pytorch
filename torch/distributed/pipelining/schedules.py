@@ -1727,10 +1727,9 @@ or equal to the number of stages ({self._num_stages})."
 
             # 2. Initial forward passes before 1F1B phase
             num_forward = (pp_group_size - 1) - rank
-            forward_mb = 0
             for i in range(num_forward):
                 actions.append(_Action(rank, _ComputationType.FORWARD, i))
-                forward_mb = i
+            forward_mb = num_forward
 
             # 3. Wait for backward to be ready
             wait_for_1f1b = max(0, 2 * (pp_group_size - 1 - rank))
@@ -1742,8 +1741,8 @@ or equal to the number of stages ({self._num_stages})."
 
             while remaining_forward > 0:
                 # One forward
-                forward_mb += 1
                 actions.append(_Action(rank, _ComputationType.FORWARD, forward_mb))
+                forward_mb += 1
                 remaining_forward -= 1
 
                 # One backward

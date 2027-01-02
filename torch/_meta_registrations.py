@@ -7483,9 +7483,10 @@ def meta__efficient_attention_backward(
         grad_key = chunk.select(-3, 1)
         grad_value = chunk.select(-3, 2)
     else:
-        grad_query = torch.empty_like(query)
-        grad_key = torch.empty_like(key)
-        grad_value = torch.empty_like(value)
+        # The device kernel allocates contiguous gradients regardless of input strides.
+        grad_query = query.new_empty(query.shape)
+        grad_key = key.new_empty(key.shape)
+        grad_value = value.new_empty(value.shape)
 
     if bias is not None:
         lastDim = bias.size(-1)
