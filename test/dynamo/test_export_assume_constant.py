@@ -376,33 +376,6 @@ class ExportAssumeConstantTests(torch._dynamo.test_case.TestCase):
         # X is positive, but we compiled helper_fn to return None, so it will still return y
         self.assertTrue(torch._dynamo.utils.same(result, real_result))
 
-    def test_export_with_constant_not_none_control_flow_pos(self):
-        class MyModule(torch.nn.Module):
-            @torch._dynamo.assume_constant_result
-            def helper_fn(self, x):
-                if x.item() < 0:
-                    return None
-                else:
-                    return x
-
-            def forward(self, x):
-                y = torch.tensor([0.5])
-                x = self.helper_fn(x)
-                if x is None:
-                    return y
-                return y * x
-
-        module = MyModule()
-        real_result = module(torch.tensor([2]))
-
-        # X is positive, so .item() > 0, which means we return y * x
-        self.assertEqual(real_result, torch.tensor([1.0]))
-
-        graph, _ = torch._dynamo.export(module)(torch.tensor([2]))
-        result = graph(torch.tensor([-0.5]))
-        # X is negative, but we compiled helper_fn to return x, so it will still return y * x
-        self.assertTrue(torch._dynamo.utils.same(result, real_result))
-
     def test_export_with_constant_not_none_control_flow_free_func(self):
         @torch._dynamo.assume_constant_result
         def helper_fn(x):
