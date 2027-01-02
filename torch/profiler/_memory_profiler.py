@@ -6,6 +6,7 @@ import dataclasses
 import enum
 import itertools as it
 import logging
+import os
 from typing import Any, cast, Literal, TYPE_CHECKING
 
 import torch
@@ -1090,8 +1091,11 @@ class MemoryProfileTimeline:
         # TODO: Write a faster serialize (orjson not available in CI)
         import json
 
-        with open(path, "w") as f:
-            json.dump([times, sizes], f)
+        if isinstance(path, (str, bytes, os.PathLike)):
+            with open(path, "w") as f:
+                json.dump([times, sizes], f)
+        else:
+            json.dump([times, sizes], path)
 
     def export_memory_timeline_raw(self, path, device_str) -> None:
         """Saves the memory timeline as raw memory event tuples in the
@@ -1160,8 +1164,11 @@ class MemoryProfileTimeline:
 
         import json
 
-        with open(path, "w") as f:
-            json.dump(raw_events, f)
+        if isinstance(path, (str, bytes, os.PathLike)):
+            with open(path, "w") as f:
+                json.dump(raw_events, f)
+        else:
+            json.dump(raw_events, path)
 
     def export_memory_timeline_html(
         self, path, device_str, figsize=(20, 12), title=None

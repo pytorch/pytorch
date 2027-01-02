@@ -1,7 +1,9 @@
 # Owner(s): ["oncall: profiler"]
 import functools
 import gc
+import gzip
 import itertools as it
+import json
 import textwrap
 import unittest
 from collections.abc import Callable, Iterator
@@ -16,6 +18,7 @@ from torch.testing._internal.common_utils import (
     IS_WINDOWS,
     run_tests,
     skipIfTorchDynamo,
+    TemporaryFileName,
     TestCase,
 )
 from torch.utils import _pytree as pytree
@@ -1277,6 +1280,12 @@ class TestMemoryProfilerE2E(TestCase):
             destroy                    GRADIENT                    16(v0)            2 kB
             destroy                    GRADIENT                    12(v0)         1024 kB""",
         )
+
+        for suffix in (".json.gz", ".raw.json.gz"):
+            with TemporaryFileName(suffix=suffix) as path:
+                prof.export_memory_timeline(path, device="cpu")
+                with gzip.open(path, "rt") as f:
+                    self.assertTrue(json.load(f))
 
 
 @skipIfTorchDynamo("TorchDynamo changes Python calls that memory profiling relies on.")
