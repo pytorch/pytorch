@@ -272,10 +272,7 @@ class TestNNInit(TestCase):
             filter_var = torch.cat([filter_var] * groups)
             init.dirac_(filter_var, groups)
             output_var = F.conv1d(input_var, filter_var)
-            input_tensor, output_tensor = (
-                input_var.data,
-                output_var.data,
-            )  # Variables do not support nonzero
+            input_tensor, output_tensor = input_var, output_var
             for g in range(groups):
                 # Assert in_c outputs are preserved (per each group)
                 self.assertEqual(
@@ -297,10 +294,7 @@ class TestNNInit(TestCase):
             filter_var = torch.cat([filter_var] * groups)
             init.dirac_(filter_var, groups)
             output_var = F.conv2d(input_var, filter_var)
-            input_tensor, output_tensor = (
-                input_var.data,
-                output_var.data,
-            )  # Variables do not support nonzero
+            input_tensor, output_tensor = input_var, output_var
             for g in range(groups):
                 # Assert in_c outputs are preserved (per each group)
                 self.assertEqual(
@@ -326,7 +320,7 @@ class TestNNInit(TestCase):
             filter_var = torch.cat([filter_var] * groups)
             init.dirac_(filter_var, groups)
             output_var = F.conv3d(input_var, filter_var)
-            input_tensor, output_tensor = input_var.data, output_var.data
+            input_tensor, output_tensor = input_var, output_var
             for g in range(groups):
                 # Assert in_c outputs are preserved (per each group)
                 self.assertEqual(
