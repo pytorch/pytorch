@@ -222,6 +222,7 @@ from .utils import (
     builtin_dict_keys,
     bytecode_tracing_timed,
     common_constant_types,
+    constant_bits,
     constants_identical,
     dataclass_fields,
     dict_keys,
@@ -654,6 +655,71 @@ class NNModuleAttrAccessorInfo:
     l2_key: str | None = None
 
 
+def _nn_module_attr_accessor_info(
+    module: torch.nn.Module, attr_name: str
+) -> NNModuleAttrAccessorInfo:
+    mod_dict = module.__dict__
+
+    all_class_attribute_names: set[str] = set()
+    for x in inspect.getmro(module.__class__):
+        all_class_attribute_names.update(x.__dict__.keys())
+
+    accessor_info = NNModuleAttrAccessorInfo(False, None, None)
+
+    if attr_name in mod_dict:
+        accessor_info = NNModuleAttrAccessorInfo(True, attr_name, None)
+    elif "_parameters" in mod_dict and attr_name in mod_dict["_parameters"]:
+        accessor_info = NNModuleAttrAccessorInfo(True, "_parameters", attr_name)
+    elif "_buffers" in mod_dict and attr_name in mod_dict["_buffers"]:
+        accessor_info = NNModuleAttrAccessorInfo(True, "_buffers", attr_name)
+    elif (
+        attr_name not in all_class_attribute_names
+        and "_modules" in mod_dict
+        and attr_name in mod_dict["_modules"]
+    ):
+        # Check test_attr_precedence test - instance attributes always take precedence unless its an nn.Module.
+        accessor_info = NNModuleAttrAccessorInfo(True, "_modules", attr_name)
+    return accessor_info
+
+
+def _nn_module_dict_getitem_manager(
+    mgr: GuardManager,
+    key: Any,
+    source_name: str,
+    base_example_value: Any,
+    example_value: Any,
+    guard_manager_enum: GuardManagerType,
+) -> GuardManager:
+    if isinstance(mgr, DictGuardManager):
+        # Case where the user code relies on key order, e.g.,
+        # named_parameters
+        index = get_key_index(base_example_value, key)
+
+        # Install the key manager and add equals match guard
+        key_source = f"list(dict.keys({source_name}))[{index!r}]"
+        mgr.get_key_manager(
+            index=index,
+            source=key_source,
+            example_value=key,
+            guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+        ).add_equals_match_guard(key, [f"{key_source} == {key!r}"], None)
+
+        # Install the value manager
+        return mgr.get_value_manager(
+            index=index,
+            source=source_name,
+            example_value=example_value,
+            guard_manager_enum=guard_manager_enum,
+        )
+    else:
+        return mgr.dict_getitem_manager(
+            key=key,
+            source=source_name,
+            example_value=example_value,
+            guard_manager_enum=guard_manager_enum,
+        )
+
+
 def getitem_on_dict_manager(
     source: DictGetItemSource | DictSubclassGetItemSource,
     base_guard_manager: DictGuardManager,
@@ -770,6 +836,77 @@ _CHAINED_SOURCE_ACCESSORS: dict[type[Source], Callable[..., GuardManager]] = {
     CodeSource: GuardManager.code_manager,
     ClosureSource: GuardManager.closure_manager,
 }
+
+
+# EQUALS_MATCH accepts these mutable types and compares a deep copy of them.
+_EQUALS_MATCH_MUTABLE_TYPES = (list, set, bytearray)
+
+
+def _check_equals_match_type(val: object) -> None:
+    if np:
+        np_types: tuple[type[Any], ...] = (
+            np.int8,
+            np.int16,
+            np.int32,
+            np.int64,
+            np.uint8,
+            np.uint16,
+            np.uint32,
+            np.uint64,
+            np.float16,
+            np.float32,
+            np.float64,
+        )
+    else:
+        np_types = ()
+
+    ok_types = tuple(
+        common_constant_types
+        | {
+            type,
+            tuple,
+            frozenset,
+            slice,
+            range,
+            dict_keys,
+            torch.Size,
+            torch.Stream,
+            torch.cuda.streams.Stream,
+            *np_types,
+            *_EQUALS_MATCH_MUTABLE_TYPES,
+        }
+    )
+
+    if torch.distributed.is_available():
+        from torch.distributed.device_mesh import _MeshLayout, DeviceMesh
+        from torch.distributed.tensor.placement_types import (
+            _StridedShard,
+            Partial,
+            Replicate,
+            Shard,
+        )
+
+        ok_types = ok_types + (
+            Shard,
+            Replicate,
+            Partial,
+            DeviceMesh,
+            _StridedShard,
+            _MeshLayout,
+        )
+
+    from torch.export.dynamic_shapes import _IntWrapper
+
+    ok_types = ok_types + (_IntWrapper,)
+
+    import torch.utils._pytree as pytree
+
+    if not (
+        isinstance(val, ok_types)
+        or pytree.is_constant_class(type(val))
+        or is_opaque_constant_type(type(val))
+    ):
+        raise AssertionError(f"Unexpected type {type(val)}")
 
 
 class GuardBuilder(GuardBuilderBase):
@@ -980,65 +1117,9 @@ class GuardBuilder(GuardBuilderBase):
         modules by going through the __dict__.
         """
 
-        def getitem_on_dict_mgr(
-            mgr: GuardManager,
-            key: Any,
-            source_name: str,
-            base_example_value: Any,
-            example_value: Any,
-            guard_manager_enum: GuardManagerType,
-        ) -> GuardManager:
-            if isinstance(mgr, DictGuardManager):
-                # Case where the user code relies on key order, e.g.,
-                # named_parameters
-                index = get_key_index(base_example_value, key)
-
-                # Install the key manager and add equals match guard
-                key_source = f"list(dict.keys({source_name}))[{index!r}]"
-                mgr.get_key_manager(
-                    index=index,
-                    source=key_source,
-                    example_value=key,
-                    guard_manager_enum=GuardManagerType.GUARD_MANAGER,
-                ).add_equals_match_guard(key, [f"{key_source} == {key!r}"], None)
-
-                # Install the value manager
-                return mgr.get_value_manager(
-                    index=index,
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
-                )
-            else:
-                return mgr.dict_getitem_manager(
-                    key=key,
-                    source=source_name,
-                    example_value=example_value,
-                    guard_manager_enum=guard_manager_enum,
-                )
-
         attr_name = source.member
         mod_dict = base_example_value.__dict__
-
-        all_class_attribute_names: set[str] = set()
-        for x in inspect.getmro(base_example_value.__class__):
-            all_class_attribute_names.update(x.__dict__.keys())
-
-        accessor_info = NNModuleAttrAccessorInfo(False, None, None)
-
-        if attr_name in mod_dict:
-            accessor_info = NNModuleAttrAccessorInfo(True, attr_name, None)
-        elif "_parameters" in mod_dict and attr_name in mod_dict["_parameters"]:
-            accessor_info = NNModuleAttrAccessorInfo(True, "_parameters", attr_name)
-        elif "_buffers" in mod_dict and attr_name in mod_dict["_buffers"]:
-            accessor_info = NNModuleAttrAccessorInfo(True, "_buffers", attr_name)
-        elif (
-            attr_name not in all_class_attribute_names
-            and "_modules" in mod_dict
-            and attr_name in mod_dict["_modules"]
-        ):
-            # Check test_attr_precedence test - instance attributes always take precedence unless its an nn.Module.
-            accessor_info = NNModuleAttrAccessorInfo(True, "_modules", attr_name)
+        accessor_info = _nn_module_attr_accessor_info(base_example_value, attr_name)
 
         if not accessor_info.present_in_generic_dict:
             # The attribute can be accessed by __getattribute__ call, so rely on
@@ -1049,68 +1130,64 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
+
+        if not accessor_info.l1_key:
+            raise AssertionError("accessor_info.l1_key must not be empty")
+        l1_key = accessor_info.l1_key
+        l2_key = accessor_info.l2_key
+
+        # Set source strings for debug info
+        mod_dict_source = f"{base_source_name}.__dict__"
+        l1_source_name = l2_source_name = None
+        l1_value = l2_value = None
+        l1_guard_manager_enum = l2_guard_manager_enum = None
+        if l2_key:
+            l1_source = AttrSource(source.base, l1_key)
+            l1_source_name = l1_source.name
+            l1_value = mod_dict[l1_key]
+            # do not guard on key order for _parameters etc unless the user code
+            # actually needs the key order (e.g. calling named_parameters)
+            l1_guard_manager_enum = self.get_guard_manager_type(l1_source, l1_value)
+
+            l2_source_name = source_name
+            l2_value = example_value
+            l2_guard_manager_enum = self.get_guard_manager_type(source, example_value)
         else:
-            if not accessor_info.l1_key:
-                raise AssertionError("accessor_info.l1_key must not be empty")
-            l1_key = accessor_info.l1_key
-            l2_key = accessor_info.l2_key
+            l1_source_name = source_name
+            l1_value = example_value
+            l1_guard_manager_enum = self.get_guard_manager_type(source, example_value)
 
-            # Set source strings for debug info
-            mod_dict_source = f"{base_source_name}.__dict__"
-            l1_source_name = l2_source_name = None
-            l1_value = l2_value = None
-            l1_guard_manager_enum = l2_guard_manager_enum = None
-            if l2_key:
-                l1_source = AttrSource(source.base, l1_key)
-                l1_source_name = l1_source.name
-                l1_value = mod_dict[l1_key]
-                # do not guard on key order for _parameters etc unless the user code
-                # actually needs the key order (e.g. calling named_parameters)
-                l1_guard_manager_enum = self.get_guard_manager_type(l1_source, l1_value)
+        # Get __dict__ accessor. No need to guard on dict key order, so use base
+        # Guard Manager
+        mod_generic_dict_manager = base_guard_manager.get_generic_dict_manager(
+            source=mod_dict_source,
+            example_value=self._get_generic_dict_manager_example_value(mod_dict),
+            guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+        )
 
-                l2_source_name = source_name
-                l2_value = example_value
-                l2_guard_manager_enum = self.get_guard_manager_type(
-                    source, example_value
+        l1_mgr = _nn_module_dict_getitem_manager(
+            mgr=mod_generic_dict_manager,
+            key=l1_key,
+            source_name=l1_source_name,
+            base_example_value=mod_dict,
+            example_value=l1_value,
+            guard_manager_enum=l1_guard_manager_enum,
+        )
+
+        if l2_key:
+            if l2_source_name is None or l2_guard_manager_enum is None:
+                raise AssertionError(
+                    "l2_source_name and l2_guard_manager_enum must not be None"
                 )
-            else:
-                l1_source_name = source_name
-                l1_value = example_value
-                l1_guard_manager_enum = self.get_guard_manager_type(
-                    source, example_value
-                )
-
-            # Get __dict__ accessor. No need to guard on dict key order, so use base
-            # Guard Manager
-            mod_generic_dict_manager = base_guard_manager.get_generic_dict_manager(
-                source=mod_dict_source,
-                example_value=self._get_generic_dict_manager_example_value(mod_dict),
-                guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+            return _nn_module_dict_getitem_manager(
+                mgr=l1_mgr,
+                key=l2_key,
+                source_name=l2_source_name,
+                base_example_value=l1_value,
+                example_value=l2_value,
+                guard_manager_enum=l2_guard_manager_enum,
             )
-
-            l1_mgr = getitem_on_dict_mgr(
-                mgr=mod_generic_dict_manager,
-                key=l1_key,
-                source_name=l1_source_name,
-                base_example_value=mod_dict,
-                example_value=l1_value,
-                guard_manager_enum=l1_guard_manager_enum,
-            )
-
-            if l2_key:
-                if l2_source_name is None or l2_guard_manager_enum is None:
-                    raise AssertionError(
-                        "l2_source_name and l2_guard_manager_enum must not be None"
-                    )
-                return getitem_on_dict_mgr(
-                    mgr=l1_mgr,
-                    key=l2_key,
-                    source_name=l2_source_name,
-                    base_example_value=l1_value,
-                    example_value=l2_value,
-                    guard_manager_enum=l2_guard_manager_enum,
-                )
-            return l1_mgr
+        return l1_mgr
 
     def requires_key_order_guarding(self, source: Source) -> bool:
         source_name = source.name
@@ -2246,72 +2323,7 @@ class GuardBuilder(GuardBuilderBase):
         # carried verbatim by the serializer.
         if self.save_guards and type(val) is tuple:
             self.value_guarded_containers[id(val)] = val
-        if np:
-            np_types: tuple[type[Any], ...] = (
-                np.int8,
-                np.int16,
-                np.int32,
-                np.int64,
-                np.uint8,
-                np.uint16,
-                np.uint32,
-                np.uint64,
-                np.float16,
-                np.float32,
-                np.float64,
-            )
-        else:
-            np_types = ()
-
-        ok_mutable_types = (list, set, bytearray)
-
-        ok_types = tuple(
-            common_constant_types
-            | {
-                type,
-                tuple,
-                frozenset,
-                slice,
-                range,
-                dict_keys,
-                torch.Size,
-                torch.Stream,
-                torch.cuda.streams.Stream,
-                *np_types,
-                *ok_mutable_types,
-            }
-        )
-
-        if torch.distributed.is_available():
-            from torch.distributed.device_mesh import _MeshLayout, DeviceMesh
-            from torch.distributed.tensor.placement_types import (
-                _StridedShard,
-                Partial,
-                Replicate,
-                Shard,
-            )
-
-            ok_types = ok_types + (
-                Shard,
-                Replicate,
-                Partial,
-                DeviceMesh,
-                _StridedShard,
-                _MeshLayout,
-            )
-
-        from torch.export.dynamic_shapes import _IntWrapper
-
-        ok_types = ok_types + (_IntWrapper,)
-
-        import torch.utils._pytree as pytree
-
-        if not (
-            isinstance(val, ok_types)
-            or pytree.is_constant_class(type(val))
-            or is_opaque_constant_type(type(val))
-        ):
-            raise AssertionError(f"Unexpected type {type(val)}")
+        _check_equals_match_type(val)
 
         # Special case for nan because float("nan") == float("nan") evaluates to False
         if istype(val, float) and math.isnan(val):
@@ -2340,7 +2352,7 @@ class GuardBuilder(GuardBuilderBase):
 
         # Construct a debug string to put into the c++ equals match guard.
         code = [f"{ref} == {val!r}"]
-        if istype(val, ok_mutable_types):
+        if istype(val, _EQUALS_MATCH_MUTABLE_TYPES):
             # C++ guards perform a pointer equality check to speedup guards, but the assumption is that the object
             # is immutable. For a few corner cases like sets and lists, we make a deepcopy to purposefully fail the
             # pointer equality check.
@@ -2410,7 +2422,8 @@ class GuardBuilder(GuardBuilderBase):
         """Guard for subclasses of constant types (int, float, str, etc.).
 
         Extracts the base value using the base type's converter (e.g.,
-        int.__int__) to avoid calling user-overridden __eq__.
+        int.__int__) to avoid calling user-overridden __eq__. Compare floats
+        and complex numbers by bit pattern, including signed zeros and NaN payloads.
         """
         from .variables.user_defined import _CONSTANT_BASE_TYPES
 
@@ -2427,14 +2440,26 @@ class GuardBuilder(GuardBuilderBase):
             raise AssertionError(f"No constant base type found for {type(val)}")
 
         base_value = base_type(val)
-        code = [f"{base_type.__name__}({ref}) == {base_value!r}"]
+        expected_bits = constant_bits(base_value)
+        # Mirrors _constant_subclass_base_value: base_type is a union of
+        # int/float/str/complex, none of which typecheck against an opaque arg,
+        # but x is an instance of base_type by construction.
+        if expected_bits is not None:
+            code = [
+                f"{base_type.__name__}({ref}) bitwise matches {base_value!r} "
+                f"(0x{expected_bits.hex()})"
+            ]
 
-        def check_fn(x: object) -> bool:
-            # Mirrors _constant_subclass_base_value: base_type is a union of
-            # int/float/str/complex, none of which typecheck against an opaque arg,
-            # but x is an instance of base_type by construction.
-            # pyrefly: ignore[bad-argument-type, no-matching-overload]
-            return base_type(x) == base_value
+            def check_fn(x: object) -> bool:
+                # pyrefly: ignore[bad-argument-type, no-matching-overload]
+                return constant_bits(base_type(x)) == expected_bits
+
+        else:
+            code = [f"{base_type.__name__}({ref}) == {base_value!r}"]
+
+            def check_fn(x: object) -> bool:
+                # pyrefly: ignore[bad-argument-type, no-matching-overload]
+                return base_type(x) == base_value
 
         self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
             check_fn,
@@ -3637,6 +3662,116 @@ def pickle_guards_state(
     return buf.getvalue()
 
 
+def _log_guard_code_part(
+    code_part: str,
+    guard: Guard | None,
+    structured_guard_fns: list[Callable[[], dict[str, Any]]],
+) -> None:
+    verbose_code_part = get_verbose_code_part(code_part, guard)
+    guards_log.debug("%s", verbose_code_part)
+
+    structured_guard_fns.append(
+        lambda: {
+            "code": code_part,
+            "stack": (
+                structured.from_traceback(guard.stack.summary())
+                if guard and guard.stack
+                else None
+            ),
+            "user_stack": (
+                structured.from_traceback(guard.user_stack)
+                if guard and guard.user_stack
+                else None
+            ),
+        }
+    )
+
+    if verbose_guards_log.isEnabledFor(logging.DEBUG):
+        maybe_stack = ""
+        maybe_user_stack = ""
+        if guard is not None:
+            if guard.stack:
+                maybe_stack = f"\nStack:\n{''.join(guard.stack.format())}"
+            if guard.user_stack:
+                maybe_user_stack = (
+                    f"\nUser stack:\n{''.join(guard.user_stack.format())}"
+                )
+        verbose_guards_log.debug(
+            "Guard: %s%s%s",
+            code_part,
+            maybe_stack,
+            maybe_user_stack,
+        )
+
+
+def _install_aliasing_guards(builder: GuardBuilder) -> None:
+    no_tensor_aliasing_names = builder.no_tensor_aliasing_names
+    if len(no_tensor_aliasing_names) > 1:
+        # Install tensor aliasing guard. TENSOR_MATCH guards are already
+        # installed for cpp guard manager.
+        install_no_tensor_aliasing_guard(
+            builder.no_tensor_aliasing_guard_managers,
+            no_tensor_aliasing_names,
+            ["check_no_aliasing(" + ", ".join(no_tensor_aliasing_names) + ")"],
+            None,
+        )
+
+    # Note - On Lambda guarding of object aliasing
+    # We previously installed object-aliasing guards as relational guards,
+    # but that undermined the recursive-dict guard optimization: placing the
+    # aliasing guard at a leaf prevented the parent dict node from
+    # qualifying as a recursive-dict guard root. Because aliasing guards are
+    # rare, we now emit them as epilogue guards via a small Python lambda.
+    # This repeats the access in Python—adding a bit of work—but the
+    # overhead is outweighed by the gains from enabling recursive-dict guard
+    # optimization.
+    if (
+        config.use_lamba_guard_for_object_aliasing
+        and builder.object_aliasing_guard_codes
+    ):
+        aliasing_code_parts, aliasing_verbose_code_parts = map(
+            list, zip(*builder.object_aliasing_guard_codes)
+        )
+        builder.add_python_lambda_leaf_guard_to_root(
+            aliasing_code_parts, aliasing_verbose_code_parts
+        )
+
+
+def _check_guards_serializable(
+    builder: GuardBuilder, sorted_guards: list[Guard]
+) -> None:
+    for guard in sorted_guards:
+        guard_type = guard.create_fn_name()
+        derived_guard_types = tuple(guard.guard_types) if guard.guard_types else ()
+        # BUILTIN_MATCH calls TYPE_MATCH sometimes, so we need to check both for
+        # a chance that the guard is unserializable
+        if guard_type in ("TYPE_MATCH", "BUILTIN_MATCH"):
+            if guard._unserializable is not None:
+                raise_local_type_error(guard._unserializable)
+        elif guard_type in _PORTABLE_IDENTITY_GUARD_TYPES and (
+            is_portable_identity_guard(
+                guard_type, derived_guard_types, _guard_value(builder, guard)
+            )
+        ):
+            continue
+        elif guard_type in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES:
+            raise torch._dynamo.exc.PackageError(
+                f"{guard_type} guard cannot be serialized."
+            )
+        elif failed := next(
+            (
+                i
+                for i in derived_guard_types
+                if i in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
+            ),
+            None,
+        ):
+            # Just raise the first failed guard name
+            raise torch._dynamo.exc.PackageError(
+                f"{failed} guard cannot be serialized."
+            )
+
+
 # NB: Naively, you'd expect this to only be a function that produces
 # the callable that constitutes the guard.  However, there is some
 # delicate handling for invalidating this check function when the
@@ -3728,49 +3863,14 @@ class CheckFunctionManager:
         # before the guard sanity check so GlobalStateGuard.check() sees
         # the true runtime state.
         with torch._C.DisableTorchFunction():
-            builder: GuardBuilder | None = None
-            if guard_filter_fn:
-                # If we're filtering guards, we need to build it an extra time first
-                # because filtering depends on the builder/guard_manager results
-                builder, guard_manager = self.build_guards(
-                    sorted_guards,
-                    existing_diff_guard_sources,
-                    f_code,
-                    output_graph,
-                    False,
-                )
-
-                filter_results = guard_filter_fn(
-                    [make_guard_filter_entry(guard, builder) for guard in sorted_guards]
-                )
-                if len(filter_results) != len(sorted_guards):
-                    raise AssertionError(
-                        f"filter_results length ({len(filter_results)}) != "
-                        f"sorted_guards length ({len(sorted_guards)})"
-                    )
-                if not all(type(x) is bool for x in filter_results):
-                    raise AssertionError("All filter_results entries must be bool")
-                sorted_guards = [
-                    guard for i, guard in enumerate(sorted_guards) if filter_results[i]
-                ]
-            if save_guards and any(
-                guard.create_fn_name() in _PORTABLE_FUNCTION_GUARD_TYPES
-                for guard in sorted_guards
-            ):
-                if builder is None:
-                    # The rewrite only reads guarded values from the scope,
-                    # so a builder with no guards built is enough.
-                    builder, _ = self.build_guards(
-                        [],
-                        existing_diff_guard_sources,
-                        f_code,
-                        output_graph,
-                        False,
-                    )
-                sorted_guards = [
-                    to_portable_function_guard(guard, builder)
-                    for guard in sorted_guards
-                ]
+            sorted_guards = self._filter_guards(
+                sorted_guards,
+                existing_diff_guard_sources,
+                f_code,
+                output_graph,
+                guard_filter_fn,
+                save_guards,
+            )
 
             # Redo the guards because filtering relies on the results from the last guard builder.
             builder, guard_manager = self.build_guards(
@@ -3886,6 +3986,61 @@ class CheckFunctionManager:
         self._weakrefs.clear()
         self.output_graph = None
 
+    def _filter_guards(
+        self,
+        sorted_guards: list[Guard],
+        existing_diff_guard_sources: OrderedSet[str],
+        f_code: types.CodeType,
+        output_graph: OutputGraphCommon,
+        guard_filter_fn: Callable[[Sequence[GuardFilterEntry]], Sequence[bool]] | None,
+        save_guards: bool,
+    ) -> list[Guard]:
+        """Drop the guards guard_filter_fn rejects and, when saving, make the
+        function guards portable."""
+        builder: GuardBuilder | None = None
+        if guard_filter_fn:
+            # If we're filtering guards, we need to build it an extra time first
+            # because filtering depends on the builder/guard_manager results
+            builder, _ = self.build_guards(
+                sorted_guards,
+                existing_diff_guard_sources,
+                f_code,
+                output_graph,
+                False,
+            )
+
+            filter_results = guard_filter_fn(
+                [make_guard_filter_entry(guard, builder) for guard in sorted_guards]
+            )
+            if len(filter_results) != len(sorted_guards):
+                raise AssertionError(
+                    f"filter_results length ({len(filter_results)}) != "
+                    f"sorted_guards length ({len(sorted_guards)})"
+                )
+            if not all(type(x) is bool for x in filter_results):
+                raise AssertionError("All filter_results entries must be bool")
+            sorted_guards = [
+                guard for i, guard in enumerate(sorted_guards) if filter_results[i]
+            ]
+        if save_guards and any(
+            guard.create_fn_name() in _PORTABLE_FUNCTION_GUARD_TYPES
+            for guard in sorted_guards
+        ):
+            if builder is None:
+                # The rewrite only reads guarded values from the scope,
+                # so a builder with no guards built is enough.
+                builder, _ = self.build_guards(
+                    [],
+                    existing_diff_guard_sources,
+                    f_code,
+                    output_graph,
+                    False,
+                )
+            sorted_guards = [
+                to_portable_function_guard(guard, builder) for guard in sorted_guards
+            ]
+        return sorted_guards
+
     # serialize_guards still accepts an ID_MATCH, FUNCTION_MATCH, CLASS_MATCH or
     # MODULE_MATCH that is_portable_identity_guard accepts.
     UNSUPPORTED_SERIALIZATION_GUARD_TYPES: tuple[LiteralString, ...] = (
@@ -3905,39 +4060,7 @@ class CheckFunctionManager:
         sorted_guards: list[Guard],
         output_graph: OutputGraphCommon,
     ) -> bytes:
-        # We check whether our list of guards are serializable here
-        for guard in sorted_guards:
-            guard_type = guard.create_fn_name()
-            derived_guard_types = tuple(guard.guard_types) if guard.guard_types else ()
-            # BUILTIN_MATCH calls TYPE_MATCH sometimes, so we need to check both for
-            # a chance that the guard is unserializable
-            if guard_type in ("TYPE_MATCH", "BUILTIN_MATCH"):
-                if guard._unserializable is not None:
-                    raise_local_type_error(guard._unserializable)
-            elif guard_type in _PORTABLE_IDENTITY_GUARD_TYPES and (
-                is_portable_identity_guard(
-                    guard_type, derived_guard_types, _guard_value(builder, guard)
-                )
-            ):
-                continue
-            elif (
-                guard_type in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
-            ):
-                raise torch._dynamo.exc.PackageError(
-                    f"{guard_type} guard cannot be serialized."
-                )
-            elif failed := next(
-                (
-                    i
-                    for i in derived_guard_types
-                    if i in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
-                ),
-                None,
-            ):
-                # Just raise the first failed guard name
-                raise torch._dynamo.exc.PackageError(
-                    f"{failed} guard cannot be serialized."
-                )
+        _check_guards_serializable(builder, sorted_guards)
 
         builtins_dict_name = output_graph.name_of_builtins_dict_key_in_fglobals or ""
         used_global_vars = set()
@@ -4156,86 +4279,17 @@ class CheckFunctionManager:
         # Clear references to torch_function modes held in the list
         self.torch_function_mode_stack = None
 
-        def log_code_part(code_part: str, guard: Guard | None) -> None:
-            verbose_code_part = get_verbose_code_part(code_part, guard)
-            guards_log.debug("%s", verbose_code_part)
-
-            structured_guard_fns.append(
-                lambda: {
-                    "code": code_part,
-                    "stack": (
-                        structured.from_traceback(guard.stack.summary())
-                        if guard and guard.stack
-                        else None
-                    ),
-                    "user_stack": (
-                        structured.from_traceback(guard.user_stack)
-                        if guard and guard.user_stack
-                        else None
-                    ),
-                }
-            )
-
-            if verbose_guards_log.isEnabledFor(logging.DEBUG):
-                maybe_stack = ""
-                maybe_user_stack = ""
-                if guard is not None:
-                    if guard.stack:
-                        maybe_stack = f"\nStack:\n{''.join(guard.stack.format())}"
-                    if guard.user_stack:
-                        maybe_user_stack = (
-                            f"\nUser stack:\n{''.join(guard.user_stack.format())}"
-                        )
-                verbose_guards_log.debug(
-                    "Guard: %s%s%s",
-                    code_part,
-                    maybe_stack,
-                    maybe_user_stack,
-                )
-
         seen = set()
         for gcl in builder.code:
             for code in gcl.code_list:
                 if code not in seen:
-                    log_code_part(code, gcl.guard)
+                    _log_guard_code_part(code, gcl.guard, structured_guard_fns)
                     seen.add(code)
 
-        no_tensor_aliasing_names = builder.no_tensor_aliasing_names
-        check_tensors_fn = None
-        check_tensors_verbose_fn = None
-
-        if len(no_tensor_aliasing_names) > 1:
-            # Install tensor aliasing guard. TENSOR_MATCH guards are already
-            # installed for cpp guard manager.
-            install_no_tensor_aliasing_guard(
-                builder.no_tensor_aliasing_guard_managers,
-                no_tensor_aliasing_names,
-                ["check_no_aliasing(" + ", ".join(no_tensor_aliasing_names) + ")"],
-                None,
-            )
-
-        # Note - On Lambda guarding of object aliasing
-        # We previously installed object-aliasing guards as relational guards,
-        # but that undermined the recursive-dict guard optimization: placing the
-        # aliasing guard at a leaf prevented the parent dict node from
-        # qualifying as a recursive-dict guard root. Because aliasing guards are
-        # rare, we now emit them as epilogue guards via a small Python lambda.
-        # This repeats the access in Python—adding a bit of work—but the
-        # overhead is outweighed by the gains from enabling recursive-dict guard
-        # optimization.
-        if (
-            config.use_lamba_guard_for_object_aliasing
-            and builder.object_aliasing_guard_codes
-        ):
-            aliasing_code_parts, aliasing_verbose_code_parts = map(
-                list, zip(*builder.object_aliasing_guard_codes)
-            )
-            builder.add_python_lambda_leaf_guard_to_root(
-                aliasing_code_parts, aliasing_verbose_code_parts
-            )
+        _install_aliasing_guards(builder)
 
         for code_part in self._install_aotautograd_guards(builder):
-            log_code_part(code_part, None)
+            _log_guard_code_part(code_part, None, structured_guard_fns)
 
         # TODO: the "guard" here is actually just the top level SHAPE_ENV
         # which is useless.  Get ShapeEnv to pass in more provenance.
@@ -4243,7 +4297,7 @@ class CheckFunctionManager:
             for code in gcl.code_list:
                 # Shape env guards are already added for CPP guard manager in
                 # SHAPE_ENV implementation.
-                log_code_part(code, gcl.guard)
+                _log_guard_code_part(code, gcl.guard, structured_guard_fns)
 
         # OK, all done generating guards
         if structured_guard_fns:
@@ -4251,14 +4305,22 @@ class CheckFunctionManager:
                 "dynamo_guards", payload_fn=lambda: [f() for f in structured_guard_fns]
             )
 
+        self._finalize_guard_manager(builder, largs, guard_fail_fn)
+
+    def _finalize_guard_manager(
+        self,
+        builder: GuardBuilder,
+        largs: list[str],
+        guard_fail_fn: Callable[[GuardFail], None] | None,
+    ) -> None:
         if convert_frame.initial_global_state is None:
             # we should only hit this case in NopTests()
             check_global_state = convert_frame.GlobalStateGuard().check
         else:
             check_global_state = getattr(self.global_state, "check", None)
         closure_vars = {
-            "___check_tensors": check_tensors_fn,
-            "___check_tensors_verbose": check_tensors_verbose_fn,
+            "___check_tensors": None,
+            "___check_tensors_verbose": None,
             "___check_global_state": check_global_state,
             "___check_torch_function_mode_stack": self.torch_function_mode_stack_check_fn,
             **SYMPY_INTERP,

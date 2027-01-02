@@ -86,7 +86,9 @@ Tensor scalar_tensor_static(
 //
 // If you modify this, you will need to adjust the blocklist in
 // tools/pyi/gen_pyi.py (and add hardcoded signatures for these
-// functions.)
+// functions) and `_ALLOW_NUMBERS_AS_TENSORS` in
+// tools/autograd/gen_python_functions.py (checked by
+// TestEmitFastPath.test_allow_numbers_as_tensors_sync).
 bool should_allow_numbers_as_tensors(std::string_view name) {
   static const std::unordered_set<std::string_view> allowed = {
       "add",

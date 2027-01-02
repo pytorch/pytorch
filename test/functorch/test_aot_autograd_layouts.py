@@ -39,7 +39,6 @@ from torch._functorch._aot_autograd.layouts import (
     raw_returns_layout,
     runtime_fw_out_layout,
     SegmentLayout,
-    SegmentNotInLayoutError,
     SegmentSlice,
 )
 from torch._functorch._aot_autograd.schemas import (
@@ -189,16 +188,13 @@ class TestAOTAutogradLayouts(TestCase):
         self.assertEqual((s.index(0), s.index(1)), (4, 5))
         for bad_idx in (-1, 2):
             self.assertRaises(IndexError, s.index, bad_idx)
-        self.assertRaises(AssertionError, s.single_index)
 
         empty = SegmentSlice((FwOut.INTERMEDIATE_BASES,), start=6, stop=6)
         self.assertEqual(
             (len(empty), bool(empty), list(empty.indices())), (0, False, [])
         )
         self.assertRaises(IndexError, empty.index, 0)
-        self.assertRaises(AssertionError, empty.single_index)
 
-        self.assertEqual(SegmentSlice((FwOut.RNG_OFFSET,), 6, 7).single_index(), 6)
         self.assertEqual(s, SegmentSlice((FwOut.USER_OUTPUTS,), 4, 6))
         self.assertEqual(hash(s), hash(SegmentSlice((FwOut.USER_OUTPUTS,), 4, 6)))
         self.assertNotEqual(s, SegmentSlice((BwIn.TANGENTS,), 4, 6))
@@ -236,21 +232,9 @@ class TestAOTAutogradLayouts(TestCase):
         for absent in (FwOut.SAVED_SYMINTS, BwIn.SAVED_SYMINTS, "user_outputs"):
             self.assertNotIn(absent, layout)
 
-        self.assertTrue(issubclass(SegmentNotInLayoutError, LookupError))
-        self.assertFalse(issubclass(SegmentNotInLayoutError, AttributeError))
-        self.assertRaises(SegmentNotInLayoutError, lambda: layout[FwOut.SAVED_SYMINTS])
-        self.assertRaises(SegmentNotInLayoutError, layout.saved_symints)
-
-        self.assertIsNone(layout.get(FwOut.SAVED_SYMINTS))
-        self.assertEqual(
-            layout.get(FwOut.MUTATED_INPUTS),
-            SegmentSlice((FwOut.MUTATED_INPUTS,), 0, 0),
-        )
-        self.assertEqual(
-            layout.get(FwOut.USER_OUTPUTS), SegmentSlice((FwOut.USER_OUTPUTS,), 0, 2)
-        )
+        self.assertRaises(KeyError, lambda: layout[FwOut.SAVED_SYMINTS])
+        self.assertRaises(KeyError, layout.saved_symints)
         self.assertRaises(TypeError, lambda: layout[BwIn.TANGENTS])  # type: ignore[index]
-        self.assertRaises(TypeError, layout.get, BwIn.TANGENTS)  # type: ignore[arg-type]
 
     def test_contiguous_span_strict_adjacency(self):
         layout = ForwardOutputLayout(
@@ -262,7 +246,9 @@ class TestAOTAutogradLayouts(TestCase):
                 (FwOut.SAVED_TENSORS_VC, 1),
             ]
         )
-        span = layout.raw_returns()
+        span = layout.contiguous_span(
+            FwOut.MUTATED_INPUTS, FwOut.USER_OUTPUTS, FwOut.INTERMEDIATE_BASES
+        )
         self.assertEqual(span.name, "mutated_inputs+user_outputs+intermediate_bases")
         self.assertEqual((span.start, span.stop), (0, 3))
 
@@ -276,7 +262,7 @@ class TestAOTAutogradLayouts(TestCase):
         ):
             self.assertRaises(ValueError, layout.contiguous_span, *bad_span)
         self.assertRaises(
-            SegmentNotInLayoutError,
+            KeyError,
             layout.contiguous_span,
             FwOut.SAVED_TENSORS_VC,
             FwOut.SAVED_TENSORS_NO_VC,
@@ -301,20 +287,18 @@ class TestAOTAutogradLayouts(TestCase):
 
         seq = ["tok", "mut", "u0", "u1", "rng"]
         self.assertEqual(compiled.extract(FwOut.USER_OUTPUTS, seq), ["u0", "u1"])
-        self.assertEqual(
-            compiled.extract(compiled.raw_returns(), seq), ["mut", "u0", "u1"]
+        raw_span = compiled.contiguous_span(
+            FwOut.MUTATED_INPUTS, FwOut.USER_OUTPUTS, FwOut.INTERMEDIATE_BASES
         )
-        self.assertEqual(compiled.extract_single(FwOut.RNG_OFFSET, seq), "rng")
+        self.assertEqual(compiled.extract(raw_span, seq), ["mut", "u0", "u1"])
 
         raises = self.assertRaises
         raises(AssertionError, compiled.check_len, seq[:-1])
         raises(AssertionError, compiled.extract, FwOut.USER_OUTPUTS, seq[:-1])
-        raises(AssertionError, compiled.extract_single, FwOut.RNG_OFFSET, seq[:-1])
-        raises(AssertionError, compiled.extract_single, FwOut.USER_OUTPUTS, seq)
 
         rt_seq = ["mut", "u0", "u1", "rng"]
         raises(ValueError, runtime.extract, compiled.user_outputs(), rt_seq)
-        raises(ValueError, runtime.extract, compiled.raw_returns(), rt_seq)
+        raises(ValueError, runtime.extract, raw_span, rt_seq)
         raises(TypeError, runtime.extract, bw_in.saved_tensors(), rt_seq)  # type: ignore[arg-type]
 
     def test_stage_constructors_inference_pre_partition_and_training(self):
@@ -332,7 +316,7 @@ class TestAOTAutogradLayouts(TestCase):
         ):
             eq(pre[seg], SegmentSlice((seg,), start, stop))
         eq(pre.total, 6)
-        raises(SegmentNotInLayoutError, pre.saved_tensors)
+        raises(KeyError, pre.saved_tensors)
         raises(AssertionError, compiled_fw_out_layout, meta_inf, include_saved=True)
 
         ov = compiled_fw_out_layout(
@@ -346,12 +330,10 @@ class TestAOTAutogradLayouts(TestCase):
         eq(ov.saved_symints(), SegmentSlice((FwOut.SAVED_SYMINTS,), 10, 13))
         eq(ov.total, 13)
 
-        rt_inf = runtime_fw_out_layout(
-            meta_inf, include_saved=False, include_rng_offset=False
-        )
-        eq(rt_inf, raw_returns_layout(meta_inf))
-        raises(SegmentNotInLayoutError, rt_inf.fw_tokens)
-        raises(SegmentNotInLayoutError, rt_inf.rng_offset)
+        raw = raw_returns_layout(meta_inf)
+        eq(raw.total, 4)
+        raises(KeyError, lambda: raw[FwOut.FW_TOKENS])
+        raises(KeyError, lambda: raw[FwOut.RNG_OFFSET])
 
         meta_train = _make_meta(
             num_inputs=3,
@@ -383,9 +365,7 @@ class TestAOTAutogradLayouts(TestCase):
         eq(len(runtime_fw_out_layout(meta_train, include_saved=True).saved_opaque()), 0)
         meta_train.num_opaque_objects_saved_for_bw = 1
 
-        bw_in = compiled_bw_in_layout(
-            meta_train, has_backward_state=True, include_graphsafe_rng=True
-        )
+        bw_in = compiled_bw_in_layout(meta_train)
         for seg, start, stop in (
             (BwIn.SAVED_SYMINTS, 0, 3),
             (BwIn.SAVED_TENSORS_VC, 3, 5),
@@ -394,17 +374,11 @@ class TestAOTAutogradLayouts(TestCase):
             (BwIn.TANGENTS, 7, 10),
             (BwIn.BW_TOKENS, 10, 12),
             (BwIn.RNG_SEED_OFFSET, 12, 14),
-            (BwIn.BACKWARD_STATE, 14, 15),
-            (BwIn.GRAPHSAFE_RNG, 15, 16),
         ):
             eq(bw_in[seg], SegmentSlice((seg,), start, stop))
-        eq(bw_in.total, 16)
-
-        bw_no_gs = compiled_bw_in_layout(
-            meta_train, has_backward_state=False, include_graphsafe_rng=False
-        )
-        eq(len(bw_no_gs.backward_state()), 0)
-        raises(SegmentNotInLayoutError, bw_no_gs.graphsafe_rng)
+        eq(bw_in.total, 14)
+        self.assertNotIn(BwIn.BACKWARD_STATE, bw_in)
+        self.assertNotIn(BwIn.GRAPHSAFE_RNG, bw_in)
 
         bw_out = compiled_bw_out_layout(meta_train)
         if bw_out is None:
@@ -435,11 +409,7 @@ class TestAOTAutogradLayouts(TestCase):
 
     def test_subclass_layouts_before_and_after_make_runtime_safe(self):
         eq, raises = self.assertEqual, self.assertRaises
-        c_fw, r_fw, c_bw = (
-            compiled_fw_out_layout,
-            runtime_fw_out_layout,
-            compiled_bw_in_layout,
-        )
+        c_fw, c_bw = compiled_fw_out_layout, compiled_bw_in_layout
 
         def make_sub(inner, counts=None):
             sm = SubclassMeta()
@@ -477,7 +447,7 @@ class TestAOTAutogradLayouts(TestCase):
             fw_l = c_fw(fw_meta, sub_meta, include_saved=True)
             eq([len(fw_l[s]) for s in fw_l.segments], [1, 2, 2, 1, 1, 3, 1, 0, 2])
             eq(fw_l.total, 13)
-            bw_l = c_bw(fw_meta, sub_meta, has_backward_state=True)
+            bw_l = c_bw(fw_meta, sub_meta)
             eq(
                 [
                     len(bw_l[s])
@@ -485,11 +455,9 @@ class TestAOTAutogradLayouts(TestCase):
                         BwIn.TANGENTS,
                         BwIn.BW_TOKENS,
                         BwIn.RNG_SEED_OFFSET,
-                        BwIn.BACKWARD_STATE,
-                        BwIn.GRAPHSAFE_RNG,
                     )
                 ],
-                [3, 2, 2, 1, 1],
+                [3, 2, 2],
             )
             self.assertIsNone(compiled_bw_out_layout(fw_meta, sub_meta))
 
@@ -514,7 +482,7 @@ class TestAOTAutogradLayouts(TestCase):
             num_inputs=1, num_mutated=0, num_outputs=1, num_tangents=0, saved_counts=sc1
         )
         sub_no_tan = make_sub(_make_meta(num_mutated=0, saved_counts=sc1))
-        eq(len(c_bw(fw_no_tan, sub_no_tan).tangents()), 0)
+        eq(len(c_bw(fw_no_tan, sub_no_tan)[BwIn.TANGENTS]), 0)
 
         # Exact post-trace inner_fw_raw_return_counts wins over stale Pass-1 metadata.
         sub_inp_pre = _make_subclass_creation_meta(0, 5, fake_sub)
@@ -570,7 +538,6 @@ class TestAOTAutogradLayouts(TestCase):
         raises(TypeError, seg2.index, True)
         raises(TypeError, seg2.index, 0.5)
         raises(ValueError, c_fw, fw_dyn_m, include_saved=False, saved_counts=sc1)
-        raises(ValueError, r_fw, fw_dyn_m, include_saved=False, saved_counts=sc1)
         raises(ValueError, c_fw, fw_dyn_m, include_saved=True, saved_counts=(1, 0, 0))
         bad_inp = _make_meta(
             num_outputs=1, num_intermediate_bases=0, subclass_inp_meta=[sub_inp_pre]
@@ -597,28 +564,11 @@ class TestAOTAutogradLayouts(TestCase):
         from torch._functorch.aot_autograd import aot_function
         from torch.testing._internal.two_tensor import TwoTensor
 
-        captured: list[tuple] = []
+        captured: list[torch.fx.GraphModule] = []
 
         def fw_compiler(gm, _):
             captured.append(gm)
             return gm
-
-        def fn(x):
-            x.add_(1.0)
-            return x * 2
-
-        b = TwoTensor(torch.randn(4, 6), torch.randn(4, 6))
-        x = (b * 2)[:, :1].detach().requires_grad_(True)
-        out = aot_function(
-            fn,
-            fw_compiler=fw_compiler,
-            bw_compiler=lambda gm, _: gm,
-            keep_inference_input_mutations=False,
-        )(x)
-        out.sum().backward()
-        self.assertEqual(len(captured), 1)
-        self.assertIsInstance(out, TwoTensor)
-        self.assertIsNotNone(x.grad)
 
         seen_sub_metas: list = []
         orig_sub = graph_capture.aot_dispatch_subclass
@@ -629,6 +579,29 @@ class TestAOTAutogradLayouts(TestCase):
                 seen_sub_metas.append(info.maybe_subclass_meta)
             return info
 
+        def fn(x):
+            x.add_(1.0)
+            return x * 2
+
+        b = TwoTensor(
+            torch.randn(4, 6, requires_grad=True),
+            torch.randn(4, 6, requires_grad=True),
+        )
+        x = (b * 2)[:, :1]
+        with patch.object(graph_capture, "aot_dispatch_subclass", spy_sub):
+            out = aot_function(
+                fn,
+                fw_compiler=fw_compiler,
+                bw_compiler=lambda gm, _: gm,
+                keep_inference_input_mutations=False,
+            )(x)
+            out.sum().backward()
+        self.assertEqual(len(captured), 1)
+        self.assertIsInstance(out, TwoTensor)
+        self.assertIsNotNone(b.grad)
+        self.assertEqual(len(seen_sub_metas), 1)
+        self.assertEqual(seen_sub_metas[0].inner_fw_raw_return_counts, (2, 2, 0))
+
         def mk():
             return TwoTensor(
                 torch.randn(4, 5, requires_grad=True),
@@ -636,16 +609,145 @@ class TestAOTAutogradLayouts(TestCase):
             )
 
         nested = TwoTensor(mk(), mk())
-        with patch.object(graph_capture, "aot_dispatch_subclass", spy_sub):
+        seen_sub_metas.clear()
+        with (
+            functorch_config.patch(enable_autograd_cache=False),
+            patch.object(graph_capture, "aot_dispatch_subclass", spy_sub),
+        ):
             res = torch.compile(
                 lambda x_in: x_in * 2,
                 backend="aot_eager_decomp_partition",
-                dynamic=True,
                 fullgraph=True,
             )(nested)
             res.sum().backward()
         self.assertEqual(len(seen_sub_metas), 1)
         self.assertEqual(seen_sub_metas[0].inner_fw_raw_return_counts, (0, 4, 0))
+
+    @skipIfTorchDynamo(
+        "Invokes torch.compile directly to compare layouts against traced descriptors"
+    )
+    def test_compiled_fw_out_layout_matches_traced_graph_descriptors(self):
+        from unittest.mock import patch
+
+        from torch._dynamo.backends.common import aot_autograd
+        from torch._functorch._aot_autograd import graph_compile
+        from torch._functorch._aot_autograd.descriptors import (
+            SubclassSizeAOTOutput,
+            SubclassStrideAOTOutput,
+        )
+
+        subclass_wrappers = (
+            SubclassGetAttrAOTOutput,
+            SubclassSizeAOTOutput,
+            SubclassStrideAOTOutput,
+        )
+
+        def unwrap(desc):
+            while isinstance(desc, subclass_wrappers):
+                desc = desc.base
+            return desc
+
+        def compile_and_check(fn, args, *, unlift_tokens=True, dynamic=False):
+            captured: list[tuple] = []
+            orig = graph_compile._aot_stage2b_compile_forward_or_inference
+
+            def spy(
+                fw_module,
+                adjusted_flat_args,
+                maybe_subclass_meta,
+                fw_metadata,
+                *rest,
+                **kwargs,
+            ):
+                captured.append((fw_module, fw_metadata, maybe_subclass_meta))
+                return orig(
+                    fw_module,
+                    adjusted_flat_args,
+                    maybe_subclass_meta,
+                    fw_metadata,
+                    *rest,
+                    **kwargs,
+                )
+
+            with (
+                functorch_config.patch(
+                    unlift_effect_tokens=unlift_tokens, enable_autograd_cache=False
+                ),
+                patch.object(
+                    graph_compile, "_aot_stage2b_compile_forward_or_inference", spy
+                ),
+            ):
+                cf = torch.compile(
+                    fn,
+                    backend=aot_autograd(
+                        fw_compiler=lambda gm, _: gm, bw_compiler=lambda gm, _: gm
+                    ),
+                    dynamic=dynamic,
+                    fullgraph=True,
+                )
+                out = cf(*args)
+                (out[0] if isinstance(out, tuple) else out).sum().backward()
+
+            self.assertEqual(len(captured), 1)
+            fw_mod, fw_meta, sub_meta = captured[0]
+            layout = compiled_fw_out_layout(fw_meta, sub_meta, include_saved=True)
+            out_node = fw_mod.graph.output_node()
+            descs = out_node.meta["desc"]
+            layout.check_len(out_node.args[0])
+            layout.check_len(descs)
+            expected_by_seg = {
+                FwOut.FW_TOKENS: ForwardTokenAOTOutput,
+                FwOut.MUTATED_INPUTS: InputMutationAOTOutput,
+                FwOut.USER_OUTPUTS: PlainAOTOutput,
+                FwOut.INTERMEDIATE_BASES: IntermediateBaseAOTOutput,
+                FwOut.RNG_OFFSET: PhiloxUpdatedForwardOffsetAOTOutput,
+                FwOut.SAVED_TENSORS_VC: SavedForBackwardsAOTOutput,
+                FwOut.SAVED_TENSORS_NO_VC: SavedForBackwardsNoVcCheckAOTOutput,
+                FwOut.SAVED_OPAQUE: SavedForBackwardsAOTOutput,
+                FwOut.SAVED_SYMINTS: SavedForBackwardsAOTOutput,
+            }
+            self.assertTrue(set(layout.segments).issubset(expected_by_seg))
+            for seg in layout.segments:
+                expected_cls = expected_by_seg[seg]
+                for d in layout.extract(seg, descs):
+                    self.assertIs(type(unwrap(d)), expected_cls)
+            for sym_node in layout.extract(FwOut.SAVED_SYMINTS, out_node.args[0]):
+                self.assertIsInstance(sym_node.meta.get("val"), torch.SymInt)
+            return layout
+
+        with self.subTest("effect_tokens_and_intermediate_base"):
+
+            def fn_tok_ib(x):
+                torch.ops.aten._print("layout_test")
+                base = x.sin() * 2.0
+                return base.view(-1), base.transpose(0, 1)
+
+            layout = compile_and_check(
+                fn_tok_ib,
+                (torch.randn(3, 4, requires_grad=True),),
+                unlift_tokens=False,
+            )
+            self.assertEqual(len(layout[FwOut.FW_TOKENS]), 1)
+            self.assertEqual(len(layout.user_outputs()), 2)
+            self.assertEqual(len(layout.intermediate_bases()), 1)
+
+        with self.subTest("mutated_subclass_with_dynamic_shapes"):
+
+            def fn_sub(x, buf1, buf2):
+                buf1.add_(1.0)
+                buf2.mul_(2.0)
+                return x * buf1 + buf2
+
+            x_sub = TwoTensor(
+                torch.randn(4, 5, requires_grad=True),
+                torch.randn(4, 5, requires_grad=True),
+            )
+            buf1 = TwoTensor(torch.ones(4, 5), torch.ones(4, 5))
+            buf2 = TwoTensor(torch.ones(4, 5), torch.ones(4, 5))
+            layout = compile_and_check(fn_sub, (x_sub, buf1, buf2), dynamic=True)
+            # Two mutated subclass inputs vs one output ensures n_mut != n_out.
+            self.assertGreater(len(layout.mutated_inputs()), len(layout.user_outputs()))
+            self.assertGreater(len(layout.user_outputs()), 2)
 
     def test_debug_validate_fw_output_descriptors(self):
         from torch._library.fake_class_registry import FakeScriptObject
@@ -688,11 +790,13 @@ class TestAOTAutogradLayouts(TestCase):
         out_n.meta["desc"] = [None, DummyAOTOutput(0), *valid_descs[2:]]
         _debug_validate_fw_output_descriptors(fw_mod, meta, None)
 
-        # Missing or mismatched-length desc still validates saved node classification
+        # Missing desc still validates saved node classification; a present
+        # desc with the wrong length raises AssertionError.
         out_n.meta.pop("desc")
         _debug_validate_fw_output_descriptors(fw_mod, meta, None)
         out_n.meta["desc"] = valid_descs[:-1]
-        _debug_validate_fw_output_descriptors(fw_mod, meta, None)
+        with self.assertRaisesRegex(AssertionError, "expected sequence of length 10"):
+            _debug_validate_fw_output_descriptors(fw_mod, meta, None)
 
         # Misaligned descriptor raises AssertionError naming the segment
         bad_descs = list(valid_descs)
@@ -866,6 +970,100 @@ class TestAOTAutogradLayouts(TestCase):
             ):
                 self.assertEqual(leaf(out_nt_inf), leaf(out_nt_infe))
                 self.assertEqual(leaf(nt_inf), leaf(nt_infe))
+
+    @skipIfTorchDynamo("Invokes torch.compile directly with effect tokens / Inductor")
+    def test_layout_migration_user_visible_fixes(self):
+        from unittest.mock import patch
+
+        from torch._functorch._aot_autograd import graph_compile
+
+        # 1. Effect tokens with unlift_effect_tokens=False: collect_bw_donated_buffer_idxs
+        # accounts for leading FW_TOKENS so backward(retain_graph=True) succeeds.
+        with (
+            self.subTest("effect_tokens_donated_buffers_retain_graph"),
+            functorch_config.patch(unlift_effect_tokens=False, donated_buffer=True),
+        ):
+
+            def f_tok(x):
+                torch.ops.aten._print("donated_tok")
+                return x + x
+
+            x = torch.randn(4, 4, requires_grad=True)
+            cf_tok = torch.compile(f_tok, backend="aot_eager", fullgraph=True)
+            out = cf_tok(x)
+            out.sum().backward(retain_graph=True)
+            self.assertEqual(x.grad, torch.full_like(x, 2.0))
+
+        # 2. Mutated requires_grad tensor subclass compiled with Inductor reaches
+        # _restride_saved_tensors_for_backward with non-empty fwd_output_strides.
+        for dynamic in (False, True):
+            with (
+                self.subTest(mutated_subclass_inductor_restride_dynamic=dynamic),
+                functorch_config.patch(enable_autograd_cache=False),
+            ):
+                restride_calls: list[int] = []
+                orig_restride = graph_compile._restride_saved_tensors_for_backward
+
+                def spy_restride(placeholder_list, saved_strides, bw_indices):
+                    restride_calls.append(len(saved_strides))
+                    # Independently verify bw_indices starts right after any
+                    # leading SymInt placeholders and targets only tensors.
+                    num_leading_symints = 0
+                    for p in placeholder_list:
+                        if isinstance(p, torch.SymInt):
+                            num_leading_symints += 1
+                        else:
+                            break
+                    self.assertEqual(
+                        list(bw_indices),
+                        list(
+                            range(
+                                num_leading_symints,
+                                num_leading_symints + len(saved_strides),
+                            )
+                        ),
+                    )
+                    for bw_idx in bw_indices:
+                        self.assertIsInstance(placeholder_list[bw_idx], torch.Tensor)
+                    return orig_restride(placeholder_list, saved_strides, bw_indices)
+
+                def f_sub(x):
+                    x.mul_(2.0)
+                    y = x.sin().contiguous()
+                    return y * x
+
+                a0 = torch.randn(6, 4).transpose(0, 1)
+                b0 = torch.randn(6, 4).transpose(0, 1)
+                with patch.object(
+                    graph_compile, "_restride_saved_tensors_for_backward", spy_restride
+                ):
+                    x_base = TwoTensor(
+                        a0.clone().requires_grad_(True),
+                        b0.clone().requires_grad_(True),
+                    )
+                    x_in = x_base + 0
+                    cf_sub = torch.compile(
+                        f_sub, backend="inductor", dynamic=dynamic, fullgraph=True
+                    )
+                    out_c = cf_sub(x_in)
+                    out_c.sum().backward()
+
+                xe_base = TwoTensor(
+                    a0.clone().requires_grad_(True),
+                    b0.clone().requires_grad_(True),
+                )
+                xe_in = xe_base + 0
+                out_e = f_sub(xe_in)
+                out_e.sum().backward()
+
+                self.assertEqual(len(restride_calls), 1)
+                self.assertGreater(restride_calls[0], 0)
+                self.assertEqual(out_c.a, out_e.a)
+                self.assertEqual(out_c.b, out_e.b)
+                self.assertEqual(x_in.a, xe_in.a)
+                self.assertEqual(x_in.b, xe_in.b)
+                self.assertEqual(x_base.grad.a, xe_base.grad.a)
+                self.assertEqual(x_base.grad.b, xe_base.grad.b)
 
     @skipIfTorchDynamo(
         "Tests TracingContext.fw_out_layout scoping around aot_function directly"
@@ -1369,7 +1567,7 @@ class TestAOTAutogradLayouts(TestCase):
                 bw_m0,
                 f_rand0,
                 b_rand0,
-                torch.device("cuda", 0),
+                torch.device("cpu", 0),
                 rng_count=0,
                 last_fwd_input=last_fw_in,
                 last_bwd_input=b_tan,
@@ -1379,7 +1577,7 @@ class TestAOTAutogradLayouts(TestCase):
                 bw_m0,
                 f_rand1,
                 b_rand1,
-                torch.device("cuda", 0),
+                torch.device("cpu", 0),
                 rng_count=1,
                 last_fwd_input=last_fw_in,
                 last_bwd_input=last_bw_in,
@@ -1484,13 +1682,15 @@ class TestAOTAutogradLayouts(TestCase):
         # Plain (non-subclass) layout uses outer_meta.input_info directly
         plain_in = compiled_fw_in_layout(outer_meta, None, include_graphsafe_rng=True)
         self.assertIsInstance(plain_in, ForwardInputLayout)
-        self.assertEqual(plain_in.fw_tokens(), SegmentSlice((FwIn.FW_TOKENS,), 0, 1))
-        self.assertEqual(plain_in.primals(), SegmentSlice((FwIn.PRIMALS,), 1, 3))
         self.assertEqual(
-            plain_in.graphsafe_rng(), SegmentSlice((FwIn.GRAPHSAFE_RNG,), 3, 6)
+            plain_in[FwIn.FW_TOKENS], SegmentSlice((FwIn.FW_TOKENS,), 0, 1)
+        )
+        self.assertEqual(plain_in[FwIn.PRIMALS], SegmentSlice((FwIn.PRIMALS,), 1, 3))
+        self.assertEqual(
+            plain_in[FwIn.GRAPHSAFE_RNG], SegmentSlice((FwIn.GRAPHSAFE_RNG,), 3, 6)
         )
         self.assertEqual(
-            plain_in.rng_seed_offset(), SegmentSlice((FwIn.RNG_SEED_OFFSET,), 6, 8)
+            plain_in[FwIn.RNG_SEED_OFFSET], SegmentSlice((FwIn.RNG_SEED_OFFSET,), 6, 8)
         )
         self.assertEqual(plain_in.total, 8)
 
@@ -1499,12 +1699,12 @@ class TestAOTAutogradLayouts(TestCase):
         sub_meta = SubclassMeta()
         sub_meta.fw_metadata = inner_meta
         tr_in = compiled_fw_in_layout(outer_meta, sub_meta, include_graphsafe_rng=True)
-        self.assertEqual(tr_in.primals(), SegmentSlice((FwIn.PRIMALS,), 1, 6))
+        self.assertEqual(tr_in[FwIn.PRIMALS], SegmentSlice((FwIn.PRIMALS,), 1, 6))
         self.assertEqual(
-            tr_in.graphsafe_rng(), SegmentSlice((FwIn.GRAPHSAFE_RNG,), 6, 9)
+            tr_in[FwIn.GRAPHSAFE_RNG], SegmentSlice((FwIn.GRAPHSAFE_RNG,), 6, 9)
         )
         self.assertEqual(
-            tr_in.rng_seed_offset(), SegmentSlice((FwIn.RNG_SEED_OFFSET,), 9, 11)
+            tr_in[FwIn.RNG_SEED_OFFSET], SegmentSlice((FwIn.RNG_SEED_OFFSET,), 9, 11)
         )
         self.assertEqual(tr_in.total, 11)
 
@@ -1513,16 +1713,18 @@ class TestAOTAutogradLayouts(TestCase):
             outer_meta, sub_meta, include_graphsafe_rng=False
         )
         self.assertNotIn(FwIn.GRAPHSAFE_RNG, inf_in)
-        with self.assertRaisesRegex(SegmentNotInLayoutError, "graphsafe_rng"):
-            inf_in.graphsafe_rng()
+        with self.assertRaisesRegex(KeyError, "graphsafe_rng"):
+            _ = inf_in[FwIn.GRAPHSAFE_RNG]
         self.assertEqual(
-            inf_in.rng_seed_offset(), SegmentSlice((FwIn.RNG_SEED_OFFSET,), 6, 8)
+            inf_in[FwIn.RNG_SEED_OFFSET], SegmentSlice((FwIn.RNG_SEED_OFFSET,), 6, 8)
         )
         self.assertEqual(inf_in.total, 8)
 
         # Debug validator passes on canonical order and reports labeled errors
+        from torch._functorch._aot_autograd.descriptors import DummyAOTInput
+
         meta = _make_meta(
-            num_inputs=1,
+            num_inputs=2,
             num_tokens=1,
             is_rng_op_functionalized=True,
             num_graphsafe_rng_states=1,
@@ -1531,30 +1733,55 @@ class TestAOTAutogradLayouts(TestCase):
         def build_fw_in_gm(specs):
             g = fx.Graph()
             phs = []
-            for name, desc in specs:
+            for name, desc, val in specs:
                 p = g.placeholder(name)
                 if desc is not None:
                     p.meta["desc"] = desc
+                if val is not None:
+                    p.meta["val"] = val
                 phs.append(p)
             g.output((phs[0],))
             return fx.GraphModule({}, g)
 
+        t_a = torch.empty(2, 3, dtype=torch.float32)
+        t_b = torch.empty(4, 5, dtype=torch.float64)
+        # Use distinct tensor instances in placeholder meta["val"] vs valid_args
+        # so the accept path exercises the dtype/ndim/shape comparison rather
+        # than short-circuiting on `p_val is arg`.
         valid_specs = [
-            ("token0", ForwardTokenAOTInput(0)),
-            ("primals_1", None),
-            ("fwd_rng_state_0", None),
-            ("fwd_seed", PhiloxForwardSeedAOTInput()),
-            ("fwd_base_offset", PhiloxForwardBaseOffsetAOTInput()),
+            ("token0", ForwardTokenAOTInput(0), None),
+            ("primals_1", None, torch.empty_like(t_a)),
+            ("primals_2", None, torch.empty_like(t_b)),
+            ("fwd_rng_state_0", None, None),
+            ("fwd_seed", PhiloxForwardSeedAOTInput(), None),
+            ("fwd_base_offset", PhiloxForwardBaseOffsetAOTInput(), None),
         ]
+        valid_args = [None, t_a, t_b, None, None, None]
         gm = build_fw_in_gm(valid_specs)
-        _debug_validate_fw_input_layout(gm, [None] * 5, meta, None, is_inference=False)
+        _debug_validate_fw_input_layout(gm, valid_args, meta, None, is_inference=False)
+
+        # Inference layout (no GRAPHSAFE_RNG) and DummyAOTInput pass cleanly
+        inf_specs = [
+            ("token0", DummyAOTInput(0), None),
+            ("primals_1", None, torch.empty_like(t_a)),
+            ("primals_2", None, torch.empty_like(t_b)),
+            ("arg3_1", DummyAOTInput(1), None),
+            ("arg4_1", DummyAOTInput(2), None),
+        ]
+        _debug_validate_fw_input_layout(
+            build_fw_in_gm(inf_specs),
+            [None, t_a, t_b, None, None],
+            meta,
+            None,
+            is_inference=True,
+        )
 
         with self.subTest("args_count_mismatch"):
             with self.assertRaisesRegex(
                 AssertionError, r"forward adjusted_flat_args length.*ForwardInputLayout"
             ):
                 _debug_validate_fw_input_layout(
-                    gm, [None] * 4, meta, None, is_inference=False
+                    gm, valid_args[:-1], meta, None, is_inference=False
                 )
 
         with self.subTest("placeholder_count_mismatch"):
@@ -1563,99 +1790,106 @@ class TestAOTAutogradLayouts(TestCase):
             ):
                 _debug_validate_fw_input_layout(
                     build_fw_in_gm(valid_specs[:-1]),
-                    [None] * 5,
+                    valid_args,
                     meta,
                     None,
                     is_inference=False,
                 )
 
-        with self.subTest("bad_token_desc"):
-            bad_tok = [("token0", PhiloxForwardSeedAOTInput()), *valid_specs[1:]]
-            with self.assertRaisesRegex(AssertionError, r"FwIn\.FW_TOKENS"):
+        with self.subTest("swapped_primal_args_shape_dtype"):
+            with self.assertRaisesRegex(AssertionError, r"primal slot 0 mismatch"):
                 _debug_validate_fw_input_layout(
-                    build_fw_in_gm(bad_tok), [None] * 5, meta, None, is_inference=False
-                )
-
-        with self.subTest("non_primal_desc_in_primals"):
-            bad_p_desc = [
-                valid_specs[0],
-                ("primals_1", ForwardTokenAOTInput(1)),
-                *valid_specs[2:],
-            ]
-            with self.assertRaisesRegex(AssertionError, r"FwIn\.PRIMALS"):
-                _debug_validate_fw_input_layout(
-                    build_fw_in_gm(bad_p_desc),
-                    [None] * 5,
+                    gm,
+                    [None, t_b, t_a, None, None, None],
                     meta,
                     None,
                     is_inference=False,
                 )
 
-        with self.subTest("rng_state_name_in_primals"):
-            bad_p_rng = [
-                valid_specs[0],
-                ("fwd_rng_state_bad", None),
-                *valid_specs[2:],
-            ]
-            with self.assertRaisesRegex(AssertionError, r"FwIn\.PRIMALS"):
-                _debug_validate_fw_input_layout(
-                    build_fw_in_gm(bad_p_rng),
-                    [None] * 5,
-                    meta,
-                    None,
-                    is_inference=False,
-                )
-
-        with self.subTest("graphsafe_rng_after_seed_offset"):
-            swapped_gs = [
-                valid_specs[0],
-                valid_specs[1],
-                valid_specs[3],
-                valid_specs[4],
-                valid_specs[2],
-            ]
-            with self.assertRaisesRegex(AssertionError, r"FwIn\.GRAPHSAFE_RNG"):
-                _debug_validate_fw_input_layout(
-                    build_fw_in_gm(swapped_gs),
-                    [None] * 5,
-                    meta,
-                    None,
-                    is_inference=False,
-                )
-
-        with self.subTest("swapped_offset_seed_desc"):
-            swapped_so = [
-                *valid_specs[:3],
-                valid_specs[4],
-                valid_specs[3],
-            ]
+        with self.subTest("swapped_primal_args_same_dtype_diff_shape"):
+            t_a_diff = torch.empty(3, 2, dtype=torch.float32)
             with self.assertRaisesRegex(
-                AssertionError, r"RNG_SEED_OFFSET\[0\].*PhiloxForwardSeedAOTInput"
+                AssertionError, r"primal slot 0 mismatch.*\(2, 3\).*\(3, 2\)"
             ):
                 _debug_validate_fw_input_layout(
-                    build_fw_in_gm(swapped_so),
-                    [None] * 5,
+                    gm,
+                    [None, t_a_diff, t_b, None, None, None],
                     meta,
                     None,
                     is_inference=False,
                 )
 
-        with self.subTest("swapped_offset_seed_no_desc_name_check"):
-            no_desc_swapped = [
-                *valid_specs[:3],
-                ("fwd_base_offset", None),
-                ("fwd_seed", None),
-            ]
-            with self.assertRaisesRegex(
-                AssertionError, r"RNG_SEED_OFFSET\[0\].*fwd_seed"
-            ):
-                _debug_validate_fw_input_layout(
-                    build_fw_in_gm(no_desc_swapped),
-                    [None] * 5,
-                    meta,
-                    None,
-                    is_inference=False,
-                )
+        bad_cases = [
+            (
+                "bad_token_desc",
+                [("token0", PhiloxForwardSeedAOTInput(), None), *valid_specs[1:]],
+                r"FwIn\.FW_TOKENS",
+            ),
+            (
+                "non_primal_desc_in_primals",
+                [
+                    valid_specs[0],
+                    ("primals_1", ForwardTokenAOTInput(1), t_a),
+                    *valid_specs[2:],
+                ],
+                r"FwIn\.PRIMALS",
+            ),
+            (
+                "rng_state_name_in_primals",
+                [
+                    valid_specs[0],
+                    ("fwd_rng_state_bad", None, t_a),
+                    *valid_specs[2:],
+                ],
+                r"FwIn\.PRIMALS",
+            ),
+            (
+                "graphsafe_rng_after_seed_offset",
+                [
+                    *valid_specs[:3],
+                    valid_specs[4],
+                    valid_specs[5],
+                    valid_specs[3],
+                ],
+                r"FwIn\.GRAPHSAFE_RNG",
+            ),
+            (
+                "swapped_offset_seed_desc",
+                [*valid_specs[:4], valid_specs[5], valid_specs[4]],
+                r"RNG_SEED_OFFSET\[0\].*PhiloxForwardSeedAOTInput",
+            ),
+            (
+                "swapped_offset_seed_no_desc_name_check",
+                [
+                    *valid_specs[:4],
+                    ("fwd_base_offset", None, None),
+                    ("fwd_seed", None, None),
+                ],
+                r"RNG_SEED_OFFSET\[0\].*fwd_seed",
+            ),
+            (
+                "fwd_seed_in_primals_no_desc",
+                [
+                    valid_specs[0],
+                    ("fwd_seed", None, None),
+                    valid_specs[2],
+                    valid_specs[3],
+                    valid_specs[1],
+                    valid_specs[5],
+                ],
+                r"FwIn\.PRIMALS.*non-primal segment",
+            ),
+        ]
+        for name, specs, regex in bad_cases:
+            with self.subTest(name):
+                with self.assertRaisesRegex(AssertionError, regex):
+                    _debug_validate_fw_input_layout(
+                        build_fw_in_gm(specs),
+                        valid_args,
+                        meta,
+                        None,
+                        is_inference=False,
+                    )
 
 
 def _make_arity_spy_compiler():
