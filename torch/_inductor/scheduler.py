@@ -9344,11 +9344,13 @@ class Scheduler:
                     # Non AsyncCompile path, perform fusion
                     if self._is_stale_pending_fusion(pending_fusion):
                         continue
-                    if self._fusion_memory_state is not None:
-                        node1 = self.get_fused_node(node1)
-                        node2 = self.get_fused_node(node2)
+                    # As on the async path below, either node may have fused
+                    # with another node since the pair went pending.
                     if self.fuse_if_speedup(
-                        node1, node2, pending_fusion.callable_fn, fused_nodes
+                        self.get_fused_node(node1),
+                        self.get_fused_node(node2),
+                        pending_fusion.callable_fn,
+                        fused_nodes,
                     ):
                         fusions_to_remove.add(candidate)
 
