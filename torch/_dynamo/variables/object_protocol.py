@@ -132,6 +132,7 @@ def vt_identity_compare(
         _WrappedSkipFunctionMethodDescriptorCommonVariable,
         UserMethodVariable,
     )
+    from .iter import ProductVariable
     from .lists import ListVariable
     from .sets import (
         DictKeySetVariable,
@@ -152,6 +153,7 @@ def vt_identity_compare(
     trace_created_types = (
         ConstDictVariable,
         ListVariable,
+        ProductVariable,
         SetVariable,
         FrozensetVariable,
         DictKeySetVariable,
