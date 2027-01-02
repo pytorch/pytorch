@@ -1619,17 +1619,21 @@ class TestTorchDeviceType(MemoryFormatTestHelpers, TestCase):
         for size, padding in test_cases:
             input = torch.randn(*size, device=device, requires_grad=True)
             grad = None
+            grad_out = None
             with DeterministicGuard(True):
-                res = torch.nn.functional.pad(
-                    input,
-                    padding,
-                    mode='replicate')
-                res.backward(torch.ones_like(res))
-                if grad is None:
-                    grad = input.grad
-                else:
-                    self.assertEqual(grad, input.grad, atol=0, rtol=0)
-                input.grad = None
+                for _ in range(5):
+                    res = torch.nn.functional.pad(
+                        input,
+                        padding,
+                        mode='replicate')
+                    if grad_out is None:
+                        grad_out = torch.randn_like(res)
+                    res.backward(grad_out)
+                    if grad is None:
+                        grad = input.grad
+                    else:
+                        self.assertEqual(grad, input.grad, atol=0, rtol=0)
+                    input.grad = None
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_interpolate_bicubic(self, device):
