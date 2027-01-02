@@ -7,7 +7,7 @@ node {
       list {
         shape {
           dim {
-            size: 2
+            size: 1
           }
           dim {
             size: 3
@@ -26,14 +26,14 @@ node {
 node {
   name: "output/output.1"
   op: "IO Node"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/98"
+  input: "OuterNNSquential/42"
   attr {
     key: "_output_shapes"
     value {
       list {
         shape {
           dim {
-            size: 2
+            size: 1
           }
           dim {
             size: 3
@@ -50,9 +50,9 @@ node {
   }
 }
 node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/bias/bias.1"
+  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/bias/bias"
   op: "prim::GetAttr"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/weight/_0.1"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/bias/_1"
   attr {
     key: "attr"
     value {
@@ -61,9 +61,9 @@ node {
   }
 }
 node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/weight/weight.1"
+  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/weight/weight"
   op: "prim::GetAttr"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/weight/_0.1"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/weight/_1.11"
   attr {
     key: "attr"
     value {
@@ -72,37 +72,31 @@ node {
   }
 }
 node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/input.1"
-  op: "aten::linear"
-  input: "input/x"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/weight/weight.1"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/bias/bias.1"
-  attr {
-    key: "_output_shapes"
-    value {
-      list {
-        shape {
-          dim {
-            size: 2
-          }
-          dim {
-            size: 4
-          }
-        }
-      }
-    }
-  }
+  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/bias/bias.5"
+  op: "prim::GetAttr"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/bias/_0"
   attr {
     key: "attr"
     value {
-      s: "{}"
+      s: "{ name :  bias }"
+    }
+  }
+}
+node {
+  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/weight/weight.5"
+  op: "prim::GetAttr"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/weight/_0.13"
+  attr {
+    key: "attr"
+    value {
+      s: "{ name :  weight }"
     }
   }
 }
 node {
   name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[1]/bias/bias.3"
   op: "prim::GetAttr"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[1]/weight/_1.1"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[1]/bias/_1.3"
   attr {
     key: "attr"
     value {
@@ -122,37 +116,9 @@ node {
   }
 }
 node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[1]/input.3"
-  op: "aten::linear"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/input.1"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[1]/weight/weight.3"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[1]/bias/bias.3"
-  attr {
-    key: "_output_shapes"
-    value {
-      list {
-        shape {
-          dim {
-            size: 2
-          }
-          dim {
-            size: 3
-          }
-        }
-      }
-    }
-  }
-  attr {
-    key: "attr"
-    value {
-      s: "{}"
-    }
-  }
-}
-node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/bias/bias.5"
+  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/bias/bias.1"
   op: "prim::GetAttr"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/weight/_0"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/bias/_0.7"
   attr {
     key: "attr"
     value {
@@ -161,9 +127,9 @@ node {
   }
 }
 node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/weight/weight.5"
+  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/weight/weight.1"
   op: "prim::GetAttr"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/weight/_0"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/weight/_0.3"
   attr {
     key: "attr"
     value {
@@ -172,18 +138,18 @@ node {
   }
 }
 node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/input"
+  name: "OuterNNSquential/input.1"
   op: "aten::linear"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[1]/input.3"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/weight/weight.5"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/bias/bias.5"
+  input: "input/x"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/weight/weight.1"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[0]/bias/bias.1"
   attr {
     key: "_output_shapes"
     value {
       list {
         shape {
           dim {
-            size: 2
+            size: 1
           }
           dim {
             size: 4
@@ -200,31 +166,65 @@ node {
   }
 }
 node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/bias/bias"
-  op: "prim::GetAttr"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/weight/_1.3"
-  attr {
-    key: "attr"
-    value {
-      s: "{ name :  bias }"
-    }
-  }
-}
-node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/weight/weight"
-  op: "prim::GetAttr"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/weight/_1.3"
-  attr {
-    key: "attr"
-    value {
-      s: "{ name :  weight }"
-    }
-  }
-}
-node {
-  name: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/98"
+  name: "OuterNNSquential/input.3"
   op: "aten::linear"
-  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/input"
+  input: "OuterNNSquential/input.1"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[1]/weight/weight.3"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[0]/Sequential[inner_nn_squential]/Linear[1]/bias/bias.3"
+  attr {
+    key: "_output_shapes"
+    value {
+      list {
+        shape {
+          dim {
+            size: 1
+          }
+          dim {
+            size: 3
+          }
+        }
+      }
+    }
+  }
+  attr {
+    key: "attr"
+    value {
+      s: "{}"
+    }
+  }
+}
+node {
+  name: "OuterNNSquential/input"
+  op: "aten::linear"
+  input: "OuterNNSquential/input.3"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/weight/weight.5"
+  input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[0]/bias/bias.5"
+  attr {
+    key: "_output_shapes"
+    value {
+      list {
+        shape {
+          dim {
+            size: 1
+          }
+          dim {
+            size: 4
+          }
+        }
+      }
+    }
+  }
+  attr {
+    key: "attr"
+    value {
+      s: "{}"
+    }
+  }
+}
+node {
+  name: "OuterNNSquential/42"
+  op: "aten::linear"
+  input: "OuterNNSquential/input"
   input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/weight/weight"
   input: "OuterNNSquential/Sequential[outer_nn_squential]/InnerNNSquential[1]/Sequential[inner_nn_squential]/Linear[1]/bias/bias"
   attr {
@@ -233,7 +233,7 @@ node {
       list {
         shape {
           dim {
-            size: 2
+            size: 1
           }
           dim {
             size: 3
