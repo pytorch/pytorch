@@ -2439,6 +2439,41 @@ class TestGroupBatchFusion(TestCase):
         pre_grad_fusion_options={},
         post_grad_fusion_options={"batch_linear_post_grad": {}},
     )
+    def test_batch_linear_post_grad_outputs_do_not_alias(self):
+        # Returned bias-free members must not become views of the one bmm output:
+        # eager returns separate tensors, so writing one leaves the others alone.
+        counters.clear()
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.ls = torch.nn.ModuleList(
+                    torch.nn.Linear(8, 4, bias=False) for _ in range(5)
+                )
+
+            def forward(self, xs):
+                outs = [lin(x) for lin, x in zip(self.ls, xs)]
+                return outs[0], outs[1].view(-1), outs[2], outs[3], outs[4].relu()
+
+        module = M().to(GPU_TYPE)
+        xs = [torch.randn(3, 8, device=GPU_TYPE) for _ in range(5)]
+        with torch.no_grad():
+            ref = module(xs)
+            res = torch.compile(module)(xs)
+        self.assertEqual(counters["inductor"]["batch_linear_post_grad"], 1)
+        self.assertEqual(ref, res)
+        storages = {o.untyped_storage().data_ptr() for o in res}
+        self.assertEqual(len(storages), len(res))
+        self.assertEqual([o.stride() for o in res], [o.stride() for o in ref])
+        res[0].add_(1)
+        self.assertEqual(res[1:], ref[1:])
+        counters.clear()
+
+    @requires_gpu()
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={},
+        post_grad_fusion_options={"batch_linear_post_grad": {}},
+    )
     def test_batch_linear_post_grad_skips_mm_out_dtype(self):
         # aten.mm.dtype carries a third operand, out_dtype; the pass fuses only
         # aten.mm.default and must leave these GEMMs alone.
