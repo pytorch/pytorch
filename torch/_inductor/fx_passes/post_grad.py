@@ -3592,58 +3592,67 @@ class ConstructorMoverPass:
         target_device = next(iter(target_devices))
         movable_cpu_placeholders = movable_constructors & cpu_placeholders
         if movable_cpu_placeholders:
-            node = next(iter(reversed(movable_cpu_placeholders)))
-            last_node = node
-            unsqueezed_nodes = []
+            # Emit a separate transfer batch per dtype to avoid type promotion in aten.cat.
+            placeholders_by_dtype: dict[torch.dtype, list[fx.Node]] = defaultdict(list)
             for elem in movable_cpu_placeholders:
-                with graph.inserting_after(last_node):
-                    unsqueezed_nodes.append(
-                        graph.call_function(torch.ops.aten.unsqueeze.default, (elem, 0))
-                    )
-                    last_node = unsqueezed_nodes[-1]
-            with graph.inserting_after(last_node):
-                cpu_concat = graph.call_function(
-                    torch.ops.aten.cat.default, (unsqueezed_nodes,)
-                )
-                last_node = cpu_concat
-            with graph.inserting_after(last_node):
-                gpu_concat = graph.call_function(
-                    torch.ops.prims.device_put.default,
-                    (cpu_concat, target_device, True),
-                )
-                last_node = gpu_concat
-            with graph.inserting_after(last_node):
-                gpu_split = graph.call_function(
-                    torch.ops.aten.unbind.int, (gpu_concat,)
-                )
-                last_node = gpu_split
-            for idx, node in enumerate(movable_cpu_placeholders):
-                with graph.inserting_after(last_node):
-                    gpu_node = graph.call_function(operator.getitem, (gpu_split, idx))
-                    node.replace_all_uses_with(
-                        gpu_node,
-                        lambda x: (
-                            x
-                            not in [cpu_concat, gpu_concat, gpu_split, gpu_node]
-                            + unsqueezed_nodes
-                            and x.target != torch.ops.aten.copy_.default
-                            and x.target != "output"
-                        ),
-                    )
-                    last_node = gpu_node
+                placeholders_by_dtype[elem.meta["val"].dtype].append(elem)
 
-                # noop elimination if there are other device_put for gpu_node to
-                # target device. Alternatively, we could just move the other device_put
-                # earlier in the graph, but that is not supported in fx graph yet.
-                noop_device_puts = [
-                    user
-                    for user in gpu_node.users
-                    if user.target is torch.ops.prims.device_put.default
-                    and user.args[1] == target_device
-                ]
-                for noop in noop_device_puts:
-                    noop.replace_all_uses_with(gpu_node)
-                    graph.erase_node(noop)
+            last_node = next(iter(reversed(movable_cpu_placeholders)))
+            for dtype_placeholders in placeholders_by_dtype.values():
+                unsqueezed_nodes = []
+                for elem in dtype_placeholders:
+                    with graph.inserting_after(last_node):
+                        unsqueezed_nodes.append(
+                            graph.call_function(
+                                torch.ops.aten.unsqueeze.default, (elem, 0)
+                            )
+                        )
+                        last_node = unsqueezed_nodes[-1]
+                with graph.inserting_after(last_node):
+                    cpu_concat = graph.call_function(
+                        torch.ops.aten.cat.default, (unsqueezed_nodes,)
+                    )
+                    last_node = cpu_concat
+                with graph.inserting_after(last_node):
+                    gpu_concat = graph.call_function(
+                        torch.ops.prims.device_put.default,
+                        (cpu_concat, target_device, True),
+                    )
+                    last_node = gpu_concat
+                with graph.inserting_after(last_node):
+                    gpu_split = graph.call_function(
+                        torch.ops.aten.unbind.int, (gpu_concat,)
+                    )
+                    last_node = gpu_split
+                for idx, node in enumerate(dtype_placeholders):
+                    with graph.inserting_after(last_node):
+                        gpu_node = graph.call_function(
+                            operator.getitem, (gpu_split, idx)
+                        )
+                        node.replace_all_uses_with(
+                            gpu_node,
+                            lambda x: (
+                                x
+                                not in [cpu_concat, gpu_concat, gpu_split, gpu_node]
+                                + unsqueezed_nodes
+                                and x.target != torch.ops.aten.copy_.default
+                                and x.target != "output"
+                            ),
+                        )
+                        last_node = gpu_node
+
+                    # noop elimination if there are other device_put for gpu_node to
+                    # target device. Alternatively, we could just move the other device_put
+                    # earlier in the graph, but that is not supported in fx graph yet.
+                    noop_device_puts = [
+                        user
+                        for user in gpu_node.users
+                        if user.target is torch.ops.prims.device_put.default
+                        and user.args[1] == target_device
+                    ]
+                    for noop in noop_device_puts:
+                        noop.replace_all_uses_with(gpu_node)
+                        graph.erase_node(noop)
 
         movable_constructors -= movable_cpu_placeholders
         for node in movable_constructors:

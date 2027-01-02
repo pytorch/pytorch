@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import operator
 import unittest
 
 import torch
@@ -94,6 +95,29 @@ class TestMoveConstructorsToGpu(TestCase):
         self.assertEqual(out, index_with_arange(inp))
         # the arange reaches no output, so it must still move to the device
         FileCheck().check_not("cpp_fused").run(code[0])
+
+    @torch._inductor.config.patch({"triton.cudagraphs": True, "graph_partition": True})
+    def test_mixed_dtype_cpu_scalars_cudagraphs(self, device):
+        # Float32 must be present alongside int64/bool so aten.cat would
+        # otherwise promote int64 (losing precision) and bool to float32.
+        def mixed_dtype_cpu_scalars(xf, xi, xb, sf, si, sb):
+            a = xf + sf
+            b = xi + si
+            c = xb & sb
+            return torch.where(sb, a, xf), b, c
+
+        xf = torch.zeros(4, device=device, dtype=torch.float32)
+        xi = torch.zeros(4, device=device, dtype=torch.int64)
+        xb = torch.ones(4, device=device, dtype=torch.bool)
+        sf = torch.tensor(1.5, device="cpu", dtype=torch.float32)
+        si = torch.tensor((1 << 50) + 1, device="cpu", dtype=torch.int64)
+        sb = torch.tensor(True, device="cpu", dtype=torch.bool)
+
+        torch._dynamo.reset()
+        expected = mixed_dtype_cpu_scalars(xf, xi, xb, sf, si, sb)
+        actual = torch.compile(mixed_dtype_cpu_scalars)(xf, xi, xb, sf, si, sb)
+        for e, a in zip(expected, actual):
+            self.assertEqual(e, a, exact_device=True, exact_dtype=True)
 
     def test_non_convertable_op_failure(self, device):
         def foo(x):
@@ -218,6 +242,139 @@ class TestMoveConstructorsGeneric(TestCase):
                 expected,
                 msg=str(dtype),
             )
+
+    def test_cpu_scalar_placeholders_grouped_by_dtype(self):
+        # Mixed-dtype 0-D CPU scalar placeholders must not be concatenated
+        # together before device_put, or aten.cat type-promotes them (e.g.
+        # corrupting int64 precision or turning bool predicates into float/int).
+        from torch._inductor.fx_passes.post_grad import ConstructorMoverPass
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        graph = torch.fx.Graph()
+        x_f32 = graph.placeholder("x_f32")
+        x_i64 = graph.placeholder("x_i64")
+        x_bool = graph.placeholder("x_bool")
+        s_f32_a = graph.placeholder("s_f32_a")
+        s_i64 = graph.placeholder("s_i64")
+        s_f32_b = graph.placeholder("s_f32_b")
+        s_bool = graph.placeholder("s_bool")
+        s_cpu_out = graph.placeholder("s_cpu_out")
+
+        cuda = torch.device("cuda:0")
+        with FakeTensorMode():
+            meta_map = {
+                x_f32: torch.zeros(4, device=cuda, dtype=torch.float32),
+                x_i64: torch.zeros(4, device=cuda, dtype=torch.int64),
+                x_bool: torch.zeros(4, device=cuda, dtype=torch.bool),
+                s_f32_a: torch.tensor(1.5, device="cpu", dtype=torch.float32),
+                s_i64: torch.tensor((1 << 50) + 1, device="cpu", dtype=torch.int64),
+                s_f32_b: torch.tensor(2.5, device="cpu", dtype=torch.float32),
+                s_bool: torch.tensor(True, device="cpu", dtype=torch.bool),
+                s_cpu_out: torch.tensor(3.5, device="cpu", dtype=torch.float32),
+            }
+            for node, tensor in meta_map.items():
+                node.meta["val"] = tensor
+
+            add_f32_a = graph.call_function(aten.add.Tensor, (x_f32, s_f32_a))
+            add_f32_a.meta["val"] = torch.zeros(4, device=cuda, dtype=torch.float32)
+
+            dup_put = graph.call_function(
+                torch.ops.prims.device_put.default, (s_i64, cuda, True)
+            )
+            dup_put.meta["val"] = torch.tensor(0, device=cuda, dtype=torch.int64)
+            add_i64 = graph.call_function(aten.add.Tensor, (x_i64, dup_put))
+            add_i64.meta["val"] = torch.zeros(4, device=cuda, dtype=torch.int64)
+
+            add_f32_b = graph.call_function(aten.add.Tensor, (x_f32, s_f32_b))
+            add_f32_b.meta["val"] = torch.zeros(4, device=cuda, dtype=torch.float32)
+
+            where_bool = graph.call_function(
+                aten.where.self, (s_bool, add_f32_a, add_f32_b)
+            )
+            where_bool.meta["val"] = torch.zeros(4, device=cuda, dtype=torch.float32)
+
+            and_bool = graph.call_function(aten.logical_and.default, (x_bool, s_bool))
+            and_bool.meta["val"] = torch.zeros(4, device=cuda, dtype=torch.bool)
+
+        # Keep s_cpu_out returned directly to ensure output-only CPU placeholders stay on CPU.
+        graph.output((where_bool, add_i64, and_bool, s_cpu_out))
+
+        ConstructorMoverPass("cuda", allow_inputs=True, allow_outputs=True)(graph)
+        graph.lint()
+
+        cat_nodes = [n for n in graph.nodes if n.target is aten.cat.default]
+        self.assertEqual(len(cat_nodes), 3)
+
+        # Each cat batch must contain only unsqueeze nodes of a single dtype.
+        cat_dtypes = {}
+        for cat_node in cat_nodes:
+            unsqueeze_inputs = cat_node.args[0]
+            input_nodes = [u.args[0] for u in unsqueeze_inputs]
+            dtypes = {n.meta["val"].dtype for n in input_nodes}
+            self.assertEqual(len(dtypes), 1, msg=f"Mixed dtypes in cat: {dtypes}")
+            dtype = next(iter(dtypes))
+            cat_dtypes[dtype] = input_nodes
+
+        # With allow_outputs=True (matching production), s_cpu_out joins the
+        # float32 batch while its direct output use stays on the CPU placeholder.
+        self.assertEqual(cat_dtypes[torch.float32], [s_f32_a, s_f32_b, s_cpu_out])
+        self.assertEqual(cat_dtypes[torch.int64], [s_i64])
+        self.assertEqual(cat_dtypes[torch.bool], [s_bool])
+
+        # Verify each consumer reads from the exact source placeholder via getitem.
+        def source_placeholder_of(scalar_node):
+            self.assertIs(scalar_node.target, operator.getitem)
+            unbind_node = scalar_node.args[0]
+            self.assertIs(unbind_node.target, aten.unbind.int)
+            device_put_node = unbind_node.args[0]
+            self.assertIs(device_put_node.target, torch.ops.prims.device_put.default)
+            cat_node = device_put_node.args[0]
+            self.assertIs(cat_node.target, aten.cat.default)
+            idx = scalar_node.args[1]
+            return cat_node.args[0][idx].args[0]
+
+        self.assertIs(source_placeholder_of(add_f32_a.args[1]), s_f32_a)
+        self.assertIs(source_placeholder_of(add_f32_b.args[1]), s_f32_b)
+        self.assertIs(source_placeholder_of(add_i64.args[1]), s_i64)
+        self.assertIs(source_placeholder_of(where_bool.args[0]), s_bool)
+        self.assertIs(source_placeholder_of(and_bool.args[1]), s_bool)
+
+        # The redundant device_put for s_i64 must still be eliminated.
+        remaining_puts = [
+            n for n in graph.nodes if n.target is torch.ops.prims.device_put.default
+        ]
+        self.assertEqual(len(remaining_puts), 3)
+
+        # The returned CPU placeholder must remain directly referenced by output.
+        output_node = next(n for n in graph.nodes if n.op == "output")
+        self.assertIs(output_node.args[0][3], s_cpu_out)
+
+    def test_cpu_scalar_placeholders_single_dtype_single_batch(self):
+        from torch._inductor.fx_passes.post_grad import ConstructorMoverPass
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        graph = torch.fx.Graph()
+        x_f32 = graph.placeholder("x_f32")
+        s_a = graph.placeholder("s_a")
+        s_b = graph.placeholder("s_b")
+
+        cuda = torch.device("cuda:0")
+        with FakeTensorMode():
+            x_f32.meta["val"] = torch.zeros(4, device=cuda, dtype=torch.float32)
+            s_a.meta["val"] = torch.tensor(1.0, device="cpu", dtype=torch.float32)
+            s_b.meta["val"] = torch.tensor(2.0, device="cpu", dtype=torch.float32)
+            out1 = graph.call_function(aten.add.Tensor, (x_f32, s_a))
+            out1.meta["val"] = torch.zeros(4, device=cuda, dtype=torch.float32)
+            out2 = graph.call_function(aten.add.Tensor, (out1, s_b))
+            out2.meta["val"] = torch.zeros(4, device=cuda, dtype=torch.float32)
+        graph.output(out2)
+
+        ConstructorMoverPass("cuda", allow_inputs=True)(graph)
+        graph.lint()
+
+        cat_nodes = [n for n in graph.nodes if n.target is aten.cat.default]
+        self.assertEqual(len(cat_nodes), 1)
+        self.assertEqual([u.args[0] for u in cat_nodes[0].args[0]], [s_a, s_b])
 
 
 instantiate_device_type_tests(
