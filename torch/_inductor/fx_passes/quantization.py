@@ -7,6 +7,7 @@ import operator
 
 import torch
 from torch._dynamo.utils import counters
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import map_arg
 
 from .. import config
@@ -1183,16 +1184,69 @@ def _is_valid_woq_optimization_pattern():
         x = match.kwargs["x"].meta["val"]
         weight = match.kwargs["weight"].meta["val"]
         scales = match.kwargs["scales"].meta["val"]
-        return (
+        if (
             # For now, we only support woq mm kernels
             # with x.type=bfloat16 and w.type=int8
-            x.dtype == torch.bfloat16
-            and weight.dtype == torch.int8
-            and scales.dtype == torch.bfloat16
-            and x.device.type in ("cpu", "cuda", "xpu")
-            and x.device == weight.device
-            and x.device == scales.device
+            x.dtype != torch.bfloat16
+            or weight.dtype != torch.int8
+            or scales.dtype != torch.bfloat16
+            or x.device.type not in ("cpu", "cuda", "xpu")
+            or x.device != weight.device
+            or x.device != scales.device
+        ):
+            return False
+        # The shared lowering reshapes x to (-1, x.shape[-1]) and reshapes
+        # the result to (*x.shape[:-1], weight.shape[0]), so skip matches
+        # where expand, reshape, or broadcasting changes that shape.
+        output_node = match.output_node()
+        if (
+            len(output_node.args) < 2
+            or not hasattr(output_node, "meta")
+            or "val" not in output_node.meta
+        ):
+            return False
+        lhs_node = (
+            output_node.args[1]
+            if output_node.args[0] is match.kwargs["scales"]
+            else output_node.args[0]
         )
+        if not isinstance(lhs_node, torch.fx.Node) or not hasattr(lhs_node, "meta"):
+            return False
+        if "val" not in lhs_node.meta:
+            return False
+        lhs = lhs_node.meta["val"]
+        output = output_node.meta["val"]
+        if (
+            x.ndim < 1
+            or weight.ndim != 2
+            or lhs.ndim != x.ndim
+            or output.ndim != x.ndim
+        ):
+            return False
+        expected_shape = (*x.size()[:-1], weight.size()[0])
+        if not all(
+            statically_known_true(a == b) for a, b in zip(lhs.size(), expected_shape)
+        ):
+            return False
+        if not all(
+            statically_known_true(a == b) for a, b in zip(output.size(), expected_shape)
+        ):
+            return False
+        if lhs_node.target is aten.reshape.default:
+            mm_node = lhs_node.args[0] if lhs_node.args else None
+            if (
+                not isinstance(mm_node, torch.fx.Node)
+                or not mm_node.args
+                or not isinstance(mm_node.args[0], torch.fx.Node)
+                or not hasattr(mm_node.args[0], "meta")
+                or "val" not in mm_node.args[0].meta
+                or mm_node.args[0].meta["val"].ndim < 1
+                or not statically_known_true(
+                    mm_node.args[0].meta["val"].size()[-1] == x.size()[-1]
+                )
+            ):
+                return False
+        return True
 
     return fn
 
