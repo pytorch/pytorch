@@ -205,9 +205,12 @@ C10_XPU_API std::ostream& operator<<(std::ostream& stream, const XPUStream& s);
 
 /**
  * Block all created SYCL queues in the stream pools on the device, and wait
- * for their synchronizations.
+ * for their synchronizations. If `trace` is false, the GPU trace hook is not
+ * invoked; see Note [Synchronize Streams on Device].
  */
-C10_XPU_API void syncStreamsOnDevice(DeviceIndex device = -1);
+C10_XPU_API void syncStreamsOnDevice(
+    DeviceIndex device = -1,
+    bool trace = true);
 
 } // namespace c10::xpu
 
