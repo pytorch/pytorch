@@ -1861,19 +1861,6 @@ class VariableBuilder:
                 ],
             )
 
-        if (
-            isinstance(value, (torch.nn.RNN, torch.nn.GRU, torch.nn.LSTM))
-            and not config.allow_rnn
-        ):
-            return DelayGraphBreakVariable(
-                source=self.source,
-                msg=(
-                    "Dynamo does not support RNN, GRU, or LSTM. "
-                    "Set torch._dynamo.config.allow_rnn=True to enable "
-                    "experimental support for RNN, GRU, and LSTM in Dynamo"
-                ),
-            )
-
         if inspect.getattr_static(value, "_is_fsdp_managed_module", False):
             return self._wrap_fsdp_managed_module(value)
         elif mutation_guard.is_dynamic_nn_module(value, self.tx.export):
