@@ -2221,6 +2221,30 @@ class _EmptyCond(torch.nn.Module):
 class TestSaveLoad(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @unittest.skipIf(IS_WINDOWS, "aoti_compile_and_package not supported on Windows")
+    def test_save_load_keeps_input_storage_offset(self):
+        # The input is exported at storage offset 7, and the graph keeps the offset
+        # the model computed from it: as_strided(x, ..., 7 + 3).
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return torch.as_strided(x, (2, 3), (3, 1), x.storage_offset() + 3) * 2
+
+        x = torch.arange(32.0)[7:27]
+        ep = torch.export.export(M(), (x,))
+        buffer = io.BytesIO()
+        save(ep, buffer)
+        buffer.seek(0)
+        loaded_ep = load(buffer)
+        (placeholder,) = loaded_ep.graph.find_nodes(op="placeholder")
+        self.assertEqual(placeholder.meta["val"].storage_offset(), 7)
+        # AOTInductor makes the graph's offset relative to the input's example offset.
+        with tempfile.TemporaryDirectory() as tmp:
+            package = torch._inductor.aoti_compile_and_package(
+                loaded_ep, package_path=f"{tmp}/model.pt2"
+            )
+            compiled = torch._inductor.aoti_load_package(package)
+            self.assertEqual(compiled(x), M()(x))
+
     def test_save_buffer(self):
         inp = (torch.tensor([0.1, 0.1]),)
 
