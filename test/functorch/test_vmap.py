@@ -4601,6 +4601,8 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
         # No batching rule, and the fallback does not support Tensor[] returns.
         xfail("nn.functional.quantize_tensor", "cutedsl", device_type="cuda"),
         xfail("nn.functional.quantize_tensor_dual", "cutedsl", device_type="cuda"),
+        xfail("nn.functional.quantize_tensor", "triton_xpu", device_type="xpu"),
+        xfail("nn.functional.quantize_tensor_dual", "triton_xpu", device_type="xpu"),
     }
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
