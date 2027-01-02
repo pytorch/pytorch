@@ -11,6 +11,7 @@ import operator
 import textwrap
 import threading
 import traceback
+import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from enum import Enum
@@ -1607,6 +1608,72 @@ def grid_split_chunk(extent: _IntLike, split: _IntLike) -> Expr:
     return FloorDiv(extent - 1, split) + 1
 
 
+def _strict_reduction_plan(
+    reduction_numel: Expr, num_outputs: Expr, dtype: torch.dtype
+) -> tuple[int, bool, int] | None:
+    """Plan eager's INNER_TREE order for a reduction of ``reduction_numel``
+    elements: (split, multirow, R0_BLOCK), or None to use the default order.
+
+    The plan depends on the size. JIT compiles for the size and guards on it,
+    recompiling when the guard fails. AOT code checks no guards, so there a
+    symbolic size keeps its symbol, and the plan is used only if it is the same
+    at every size the symbol can take.
+    """
+    sizevars = V.graph.sizevars
+    vector_size = inner_tree_plan.vec_size(dtype.itemsize)
+
+    def plan(n: int) -> tuple[int, bool, int]:
+        if n <= vector_size * inner_tree_plan._K_MULTIROW_MAX_LOADS:
+            num_loads = 1 << (ceildiv(n, vector_size) - 1).bit_length()
+            return 1, True, num_loads * vector_size
+        params = inner_tree_plan.compute_inner_tree_params(n, 1, vector_size)
+        split = 1
+        if (
+            params.num_batches > inner_tree_plan._K_TWO_KERNEL_THRESHOLD
+            and n % params.batch_total_elements == 0
+        ):
+            split = params.num_batches
+        return split, False, params.batch_total_elements
+
+    if V.graph.aot_mode and not _is_static(reduction_numel):
+        bounds = sizevars.shape_env.bound_sympy(reduction_numel)
+        if not (bounds.lower.is_integer and bounds.upper.is_integer) or (
+            bounds.upper - bounds.lower > 2**16
+        ):
+            _warn_strict_reduction_dynamic_size()
+            return None
+        low, high = int(bounds.lower), int(bounds.upper)
+        result = plan(low)
+        if any(plan(n) != result for n in range(low + 1, high + 1)):
+            _warn_strict_reduction_dynamic_size()
+            return None
+        safe = sizevars.statically_known_true
+    else:
+        high = sizevars.guard_int(reduction_numel)
+        result = plan(high)
+        safe = functools.partial(sizevars.evaluate_expr, fallback_value=False)
+
+    int32_max = 2**31 - 1
+    num_batches_ub = ceildiv(high, 32 * vector_size)
+    indexing_safe = high <= int32_max and safe(
+        sympy.And(
+            sympy.Gt(num_outputs, 0),
+            sympy.Le(num_outputs, int32_max),
+            sympy.Le(num_outputs * num_batches_ub, int32_max),
+        )
+    )
+    return result if indexing_safe else None
+
+
+@functools.cache
+def _warn_strict_reduction_dynamic_size() -> None:
+    warnings.warn(
+        'numerics="strict" keeps eager\'s reduction order only for a reduction '
+        "size whose order is the same at every size it can take; an AOT "
+        "compile with a dynamic reduction size uses the default order instead."
+    )
+
+
 @ir_dataclass
 class Reduction(Loops):
     r"""IR node representing a reduction over one or more iteration dimensions."""
@@ -2052,44 +2119,10 @@ class Reduction(Loops):
             num_outputs = sympy_product(ranges)
             if V.graph.sizevars.all_unbacked_explicitly_hinted(
                 [reduction_numel, num_outputs]
+            ) and (
+                plan := _strict_reduction_plan(reduction_numel, num_outputs, src_dtype)
             ):
-                guarded_reduction_numel = V.graph.sizevars.guard_int(reduction_numel)
-                vector_size = inner_tree_plan.vec_size(src_dtype.itemsize)
-                num_batches_ub = ceildiv(guarded_reduction_numel, 32 * vector_size)
-                int32_max = 2**31 - 1
-                indexing_safe = (
-                    guarded_reduction_numel <= int32_max
-                    and V.graph.sizevars.evaluate_expr(
-                        sympy.And(
-                            sympy.Gt(num_outputs, 0),
-                            sympy.Le(num_outputs, int32_max),
-                            sympy.Le(num_outputs * num_batches_ub, int32_max),
-                        ),
-                        fallback_value=False,
-                    )
-                )
-                if indexing_safe:
-                    strict_split = 1
-                    strict_reduction_multirow = (
-                        guarded_reduction_numel
-                        <= vector_size * inner_tree_plan._K_MULTIROW_MAX_LOADS
-                    )
-                    if strict_reduction_multirow:
-                        num_loads = ceildiv(guarded_reduction_numel, vector_size)
-                        num_loads = 1 << (num_loads - 1).bit_length()
-                        strict_reduction_rblock = num_loads * vector_size
-                    else:
-                        params = inner_tree_plan.compute_inner_tree_params(
-                            guarded_reduction_numel,
-                            1,
-                            vector_size,
-                        )
-                        strict_reduction_rblock = params.batch_total_elements
-                        if (
-                            params.num_batches > inner_tree_plan._K_TWO_KERNEL_THRESHOLD
-                            and guarded_reduction_numel % strict_reduction_rblock == 0
-                        ):
-                            strict_split = params.num_batches
+                strict_split, strict_reduction_multirow, strict_reduction_rblock = plan
         strict_reduction = strict_split is not None
 
         if strict_reduction_multirow:
