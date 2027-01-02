@@ -1614,6 +1614,21 @@ class TritonOverrides(OpOverrides):
         )
 
     @staticmethod
+    def _int_constant_dtype(*args: Any) -> torch.dtype:
+        # Integer constants default to int32, but a tl.int32 tensor constant
+        # promotes narrower integer operands (e.g. uint8, int8, int16) to
+        # int32, changing the result dtype and losing wraparound. Match the
+        # operands' dtype when it is a known integer dtype.
+        dtypes = [
+            arg.dtype
+            for arg in args
+            if isinstance(arg, CSEVariable) and arg.dtype is not None
+        ]
+        if dtypes and all(is_integer_dtype(dtype) for dtype in dtypes):
+            return functools.reduce(torch.promote_types, dtypes)
+        return torch.int32
+
+    @staticmethod
     @override
     def to_dtype(
         x,
@@ -1912,11 +1927,11 @@ class TritonOverrides(OpOverrides):
         elif bug == "accuracy":
             return f"{x} + 1"
         elif bug is None:
+            zero = ops.constant(0, TritonOverrides._int_constant_dtype(x))
             if TritonOverrides._strict_cuda_pointwise():
                 # Eager preserves the input's negative zero and NaN payload.
-                zero = ops.constant(0, torch.int32)
                 return ops.where(ops.lt(x, zero), zero, x)
-            return ops.maximum(ops.constant(0, torch.int32), x)
+            return ops.maximum(zero, x)
         else:
             raise AssertionError(
                 f"unrecognized config triton.inject_relu_bug_TESTING_ONLY = {bug!r}"
@@ -2715,8 +2730,9 @@ class TritonOverrides(OpOverrides):
         # use bitwise complement (~) to make the dividend non-negative:
         #   floor_div(a, b) = ~(~a // b) when a < 0, a // b when a >= 0
         # For negative b we negate both operands first.
-        zero = ops.constant(0, torch.int32)
-        one = ops.constant(1, torch.int32)
+        dtype = TritonOverrides._int_constant_dtype(a, b)
+        zero = ops.constant(0, dtype)
+        one = ops.constant(1, dtype)
         # Guard against integer division by zero before the division to
         # avoid undefined behavior (LLVM may optimize away a post-division
         # check assuming UB doesn't happen). Replace b with 1 when b is 0
