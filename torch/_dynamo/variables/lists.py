@@ -2295,9 +2295,9 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
 
 
 class BaseListIteratorVariable(IteratorVariable):
-    # In CPython list_iterator, tuple_iterator, _deque_iterator, and
-    # _deque_reverse_iterator are siblings, not subclasses of one another, so
-    # the concrete VTs share this base rather than each other.
+    # In CPython list_iterator and tuple_iterator are siblings, not subclasses
+    # of one another, so they inherit from this shared base rather than each
+    # other.
 
     _nonvar_fields = {
         "index",

@@ -529,12 +529,9 @@ def construct_deque_iterator(
         index = index.as_python_constant()
     if self.value is deque_rev_iterator:
         cls = variables.deques.DequeReverseIteratorVariable
-        snapshot = list(reversed(deque_arg.items))
     else:
         cls = variables.deques.DequeIteratorVariable
-        snapshot = list(deque_arg.items)
     return cls(
-        snapshot,
         deque_arg,
         deque_arg.state,
         index=index,

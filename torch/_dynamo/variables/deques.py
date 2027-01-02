@@ -4,6 +4,8 @@ in Dynamo.
 """
 
 import collections
+import functools
+import itertools
 import operator
 import sys
 from typing import Any, TYPE_CHECKING
@@ -11,13 +13,22 @@ from typing import Any, TYPE_CHECKING
 from torch._guards import ReconstructionStatus
 
 from ..bytecode_transformation import (
+    create_call_function,
     create_call_method,
     create_dup_top,
     create_instruction,
 )
-from ..exc import raise_observed_exception, raise_type_error
+from ..exc import (
+    handle_observed_exception,
+    ObservedUserStopIteration,
+    raise_observed_exception,
+    raise_type_error,
+)
+from ..guards import GuardBuilder, install_guard
 from ..utils import (
     check_positional,
+    deque_iterator,
+    deque_rev_iterator,
     iter_contains,
     no_keywords,
     raise_args_mismatch,
@@ -27,7 +38,8 @@ from ..utils import (
 )
 from .base import GetSet, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
-from .lists import _seq_index_or_raise, _seq_richcompare, BaseListIteratorVariable
+from .iter import IteratorVariable
+from .lists import _seq_index_or_raise, _seq_richcompare
 from .object_protocol import (
     _pynumber_index,
     pylong_as_ssize_t,
@@ -59,8 +71,10 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     _nonvar_fields = {
         "state",
         "_checking_python_constant",
+        "_reconstructing",
         *VariableTracker._nonvar_fields,
     }
+    _reconstructing: bool = False
 
     def _rotate(
         self,
@@ -266,14 +280,16 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     def _repeat_items(
         self,
         tx: "InstructionTranslatorBase",
-        count: VariableTracker,
+        n: int,
     ) -> list[VariableTracker]:
         # deque_repeat: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L777
         # Items of `self * n`, already clamped to maxlen. A bounded deque keeps
         # only the last maxlen items, so repeat just enough copies to fill them
         # instead of materializing the full product -- CPython stays bounded, so
         # deque([1], maxlen=3) * 10**18 must return [1, 1, 1] rather than raise.
-        n = count.as_python_constant()
+        size = len(self.items)
+        if size > 1 and n > sys.maxsize // size:
+            raise_observed_exception(MemoryError, tx)
         maxlen = self.maxlen.as_python_constant()
         if maxlen is None:
             try:
@@ -282,7 +298,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
                 raise_observed_exception(type(e), tx, args=list(e.args))
         if maxlen == 0 or n <= 0 or not self.items:
             return []
-        reps = min(n, -(-maxlen // len(self.items)))
+        reps = min(n, -(-maxlen // size))
         return (self.items * reps)[-maxlen:]
 
     def sq_repeat_impl(
@@ -292,7 +308,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         # deque_repeat: https://github.com/python/cpython/blob/v3.13.0/Modules/_collectionsmodule.c#L777
         return DequeVariable(
-            self._repeat_items(tx, count),
+            self._repeat_items(tx, count.as_python_constant()),
             maxlen=self.maxlen,
             mutation_type=ValueMutationNew(),
         )
@@ -308,9 +324,16 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
                 f"sq_inplace_repeat_impl reached an immutable {type(self).__name__}; "
                 "every construction site should set mutation_type."
             )
-        new_items = self._repeat_items(tx, count)
+        n = count.as_python_constant()
+        if not self.items or n == 1:
+            return self
+        new_items = self._repeat_items(tx, n)
+        # The multi-element repeat skips all appends if the deque is full.
+        if n > 1 and len(self.items) > 1 and len(new_items) == len(self.items):
+            return self
         tx.output.side_effects.mutation(self)
         self.items[:] = new_items
+        self.state += 1
         return self
 
     def debug_repr(self) -> str:
@@ -373,7 +396,11 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         codegen.append_output(create_dup_top())
         codegen.load_method("extend")
 
-        codegen.foreach(self.items)
+        self._reconstructing = True
+        try:
+            codegen.foreach(self.items)
+        finally:
+            self._reconstructing = False
         codegen.extend_output(
             [
                 create_instruction("BUILD_LIST", arg=len(self.items)),
@@ -430,6 +457,11 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         # https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L472-L514
         if not self.is_mutable():
             return None
+        if self.maxlen.as_python_constant() == 0:
+            unpack_and_apply_fn(tx, args[0], lambda _: None)
+            return ConstantVariable.create(None)
+        if self._extend_from_own_iterator(tx, args[0], left=False):
+            return ConstantVariable.create(None)
         unpack_and_apply_fn(
             tx, args[0], lambda item: DequeVariable.append(self, tx, [item], {})
         )
@@ -457,14 +489,46 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not (self.is_mutable() and len(args) > 0):
             return None
-        # NOTE this is inefficient, but the alternative is to represent
-        # self.items as a deque, which is a more intrusive change.
-        # Use the native appendleft, bypassing a subclass's overridden appendleft.
-        unpack_and_apply_fn(
-            tx, args[0], lambda item: DequeVariable.appendleft(self, tx, [item], {})
-        )
-        self._clamp_maxlen("left")
+        if self.maxlen.as_python_constant() == 0:
+            unpack_and_apply_fn(tx, args[0], lambda _: None)
+        elif not self._extend_from_own_iterator(tx, args[0], left=True):
+            unpack_and_apply_fn(
+                tx, args[0], lambda item: DequeVariable.appendleft(self, tx, [item], {})
+            )
         return ConstantVariable.create(None)
+
+    def _extend_from_own_iterator(
+        self,
+        tx: "InstructionTranslatorBase",
+        iterable: VariableTracker,
+        *,
+        left: bool,
+    ) -> bool:
+        iterable = iterable.realize()
+        if not isinstance(iterable, BaseDequeIteratorVariable):
+            return False
+        source_deque = iterable.source_deque
+        if source_deque is not self:
+            if self.source is not None and source_deque.source is not None:
+                # Guard non-aliasing without pinning concrete deque identities.
+                install_guard(
+                    self.source.make_guard(
+                        functools.partial(
+                            GuardBuilder.NOT_DUPLICATE_INPUT,
+                            source_b=source_deque.source,
+                        )
+                    )
+                )
+            return False
+        # Each append can invalidate this iterator before the next item is read.
+        append = DequeVariable.appendleft if left else DequeVariable.append
+        while True:
+            try:
+                item = iterable.tp_iternext_impl(tx)
+            except ObservedUserStopIteration:
+                handle_observed_exception(tx)
+                return True
+            append(self, tx, [item], {})
 
     def popleft(
         self,
@@ -539,6 +603,8 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
+        if not self.items:
+            return ConstantVariable.create(None)
         tx.output.side_effects.mutation(self)
         self.items.clear()
         self.state += 1
@@ -598,10 +664,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # deque.__reversed__ returns a _deque_reverse_iterator that snapshots
-        # the current state and detects mutation during iteration.
         return DequeReverseIteratorVariable(  # noqa: RVT001
-            list(reversed(self.items)),
             self,
             self.state,
             mutation_type=ValueMutationNew(),
@@ -628,9 +691,10 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
             raise_args_mismatch(tx, "__init__")
         new_maxlen = self.validate_maxlen(tx, new_maxlen)
         tx.output.side_effects.mutation(self)
-        self.state += 1
         self.maxlen = new_maxlen
-        self.items.clear()
+        if self.items:
+            self.state += 1
+            self.items.clear()
         if iterable is not None:
             # deque_init extends via the native path, bypassing a subclass's
             # overridden extend.
@@ -640,7 +704,6 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L1886-L1904
         return DequeIteratorVariable(  # noqa: RVT001
-            list(self.items),
             self,
             self.state,
             mutation_type=ValueMutationNew(),
@@ -669,79 +732,169 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     }
 
 
-class DequeIteratorVariable(BaseListIteratorVariable):
-    _cpython_type = type(iter(collections.deque()))
+def _rebuild_invalidated_deque_iterator(reverse: bool, remaining: int) -> Any:
+    # Recreate the saved counter before invalidating the iterator.
+    items = collections.deque(itertools.repeat(None, remaining))
+    iterator = reversed(items) if reverse else iter(items)
+    if remaining:
+        items.clear()
+    else:
+        items.append(None)
+    return iterator
+
+
+class BaseDequeIteratorVariable(IteratorVariable):
+    _reverse = False
 
     _nonvar_fields = {
         "saved_state",
-        *BaseListIteratorVariable._nonvar_fields,
+        "size",
+        "remaining",
+        *IteratorVariable._nonvar_fields,
     }
 
     def __init__(
         self,
-        items: list[VariableTracker],
-        source_deque: "DequeVariable",
+        source_deque: DequeVariable,
         saved_state: int,
         index: int = 0,
         **kwargs: Any,
     ) -> None:
-        super().__init__(items, index=index, **kwargs)
+        super().__init__(**kwargs)
+        # Read through the deque so item replacements and reverse() stay visible.
         self.source_deque = source_deque
         self.saved_state = saved_state
+        self.size = len(source_deque.items)
+        self.remaining = max(self.size - max(index, 0), 0)
 
     def _check_mutation(self, tx: "InstructionTranslatorBase") -> None:
+        # dequeiter_next checks state before counter; dequereviter_next checks
+        # counter before state. Both zero the counter before raising, so
+        # __length_hint__ reports 0 afterwards.
+        # ref: https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L1936-L1941
+        # ref: https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L2085-L2090
+        if self._reverse and not self.remaining:
+            return
         if self.source_deque.state != self.saved_state:
-            # dequeiter_next zeroes the counter before raising, so
-            # __length_hint__ reports 0 afterwards.
-            # ref: https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L1936-L1941
-            self.is_exhausted = True
+            tx.output.side_effects.mutation(self)
+            self.remaining = 0
             raise_observed_exception(
                 RuntimeError, tx, args=["deque mutated during iteration"]
             )
 
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         self._check_mutation(tx)
-        return super().tp_iternext_impl(tx)
+        if not self.remaining:
+            raise_observed_exception(StopIteration, tx)
+        tx.output.side_effects.mutation(self)
+        index = self.remaining - 1 if self._reverse else self.size - self.remaining
+        self.remaining -= 1
+        return self.source_deque.items[index]
 
-    def python_type(self) -> type:
-        return type(iter(collections.deque()))
-
-
-class DequeReverseIteratorVariable(BaseListIteratorVariable):
-    # Sibling of DequeIteratorVariable. Mutation snapshot is copied, not
-    # inherited, so isinstance(..., DequeIteratorVariable) stays false.
-    _cpython_type = type(reversed(collections.deque()))
-
-    _nonvar_fields = {
-        "saved_state",
-        *BaseListIteratorVariable._nonvar_fields,
-    }
-
-    def __init__(
-        self,
-        items: list[VariableTracker],
-        source_deque: "DequeVariable",
-        saved_state: int,
-        index: int = 0,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(items, index=index, **kwargs)
-        self.source_deque = source_deque
-        self.saved_state = saved_state
-
-    def _check_mutation(self, tx: "InstructionTranslatorBase") -> None:
-        if self.source_deque.state != self.saved_state:
-            # dequereviter_next zeroes the counter before raising, so
-            # __length_hint__ reports 0 afterwards.
-            # ref: https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L2085-L2090
-            self.is_exhausted = True
-            raise_observed_exception(
-                RuntimeError, tx, args=["deque mutated during iteration"]
-            )
-
-    def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+    def unpack_var_sequence(
+        self, tx: "InstructionTranslatorBase"
+    ) -> list[VariableTracker]:
         self._check_mutation(tx)
-        return super().tp_iternext_impl(tx)
+        if not self.remaining:
+            return []
+        tx.output.side_effects.mutation(self)
+        items = self.source_deque.items
+        start = self.size - self.remaining
+        if self._reverse:
+            remaining_items = items[self.remaining - 1 :: -1]
+        else:
+            remaining_items = items[start : self.size]
+        self.remaining = 0
+        return remaining_items
+
+    def length_hint(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return ConstantVariable.create(self.remaining)
+
+    tp_methods = {"__length_hint__": Method(length_hint)}
 
     def python_type(self) -> type:
-        return type(reversed(collections.deque()))
+        return deque_rev_iterator if self._reverse else deque_iterator
+
+    def _reconstruct_snapshot(self, codegen: "PyCodegen") -> None:
+        items = self.source_deque.items
+        if not self.remaining:
+            remaining_items: list[VariableTracker] = []
+        elif self._reverse:
+            remaining_items = items[: self.remaining]
+        else:
+            start = self.size - self.remaining
+            remaining_items = items[start : self.size]
+
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(
+                "torch._dynamo.utils",
+                "deque_rev_iterator" if self._reverse else "deque_iterator",
+            )
+        )
+        codegen.add_push_null(lambda: codegen.load_import_from("collections", "deque"))
+        codegen.foreach(remaining_items)
+        codegen.append_output(
+            create_instruction("BUILD_LIST", arg=len(remaining_items))
+        )
+        codegen.extend_output(create_call_function(1, False))
+        codegen.append_output(codegen.create_load_const(0))
+        codegen.extend_output(create_call_function(2, False))
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        deque = self.source_deque
+        if self._reverse and not self.remaining:
+            codegen.add_push_null(
+                lambda: codegen.load_import_from(
+                    "torch._dynamo.utils", "deque_rev_iterator"
+                )
+            )
+            codegen.add_push_null(
+                lambda: codegen.load_import_from("collections", "deque")
+            )
+            codegen.extend_output(create_call_function(0, False))
+            codegen.append_output(codegen.create_load_const(0))
+            codegen.extend_output(create_call_function(2, False))
+        elif deque.state != self.saved_state:
+            codegen.add_push_null(
+                lambda: codegen.load_import_from(
+                    __name__, "_rebuild_invalidated_deque_iterator"
+                )
+            )
+            codegen.append_output(codegen.create_load_const(self._reverse))
+            codegen.append_output(codegen.create_load_const(self.remaining))
+            codegen.extend_output(create_call_function(2, False))
+        elif (
+            deque.source is not None
+            and codegen.tx.output.side_effects.is_modified(deque)
+        ) or deque._reconstructing:
+            # Dynamo replays sourced deque mutations after stack reconstruction
+            # (which would invalidate a live iterator bound to `deque`), and a
+            # deque mid-reconstruct is still an empty placeholder. Fall back to
+            # a real deque iterator over the remaining items snapshot.
+            self._reconstruct_snapshot(codegen)
+        else:
+            codegen.add_push_null(
+                lambda: codegen.load_import_from(
+                    "torch._dynamo.utils",
+                    "deque_rev_iterator" if self._reverse else "deque_iterator",
+                )
+            )
+            codegen(deque)
+            codegen.append_output(
+                codegen.create_load_const(len(deque.items) - self.remaining)
+            )
+            codegen.extend_output(create_call_function(2, False))
+
+
+class DequeIteratorVariable(BaseDequeIteratorVariable):
+    _cpython_type = deque_iterator
+
+
+class DequeReverseIteratorVariable(BaseDequeIteratorVariable):
+    _cpython_type = deque_rev_iterator
+    _reverse = True
