@@ -197,16 +197,24 @@ inline ::c10::metal::pair<T, ushort> simd_argmax(T val) {
   return {rc, static_cast<ushort>(::metal::ctz(static_cast<ulong>(vote)))};
 }
 
+// A lane can scan multiple elements, so the first winning lane need not
+// hold the first winning index. Both min and max propagate NaNs.
+template <typename T, typename I>
+inline I simd_first_index(T val, T winner, I idx) {
+  const bool hit = val == winner || val != val;
+  return simd_min(hit ? idx : ::metal::numeric_limits<I>::max());
+}
+
 template <typename ARG_T, typename IDX_T>
 inline c10::metal::pair<ARG_T, IDX_T> simd_argmin(ARG_T val, IDX_T idx_val) {
-  auto rc = simd_argmin(val);
-  return {rc.first, simd_broadcast(idx_val, rc.second)};
+  const auto winner = simd_min(val);
+  return {winner, simd_first_index(val, winner, idx_val)};
 }
 
 template <typename ARG_T, typename IDX_T>
 inline c10::metal::pair<ARG_T, IDX_T> simd_argmax(ARG_T val, IDX_T idx_val) {
-  auto rc = simd_argmax(val);
-  return {rc.first, simd_broadcast(idx_val, rc.second)};
+  const auto winner = simd_max(val);
+  return {winner, simd_first_index(val, winner, idx_val)};
 }
 
 // Below algorithms are  written with hardcoded assumption that simdgroup is 32
@@ -495,6 +503,19 @@ struct MinOp {
     return c10::metal::threadgroup_min(shared, val, tid, tptg);
   }
 };
+
+// Neither value strictly wins on a tie, including two NaNs.
+template <template <typename> class OpFn, typename T, typename I>
+inline bool arg_replace(T cand, I cand_idx, T cur, I cur_idx) {
+  using Op = OpFn<T>;
+  if (Op::replace(cand, cur)) {
+    return true;
+  }
+  if (Op::replace(cur, cand)) {
+    return false;
+  }
+  return cand_idx < cur_idx;
+}
 
 // Per-thread part of a flat reduction of n elements by tptg threads. Each step
 // consumes 4 adjacent elements and NCHAINS independent accumulators hide the
