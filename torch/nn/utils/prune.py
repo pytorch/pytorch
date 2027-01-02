@@ -642,12 +642,12 @@ class RandomStructured(BasePruningMethod):
             return mask
 
         if nparams_toprune == 0:  # k=0 not supported by torch.kthvalue
-            mask = default_mask
+            mask = torch.ones_like(t)
         else:
-            # apply the new structured mask on top of prior (potentially
-            # unstructured) mask
             mask = make_mask(t, self.dim, tensor_size, nparams_toprune)
-            mask *= default_mask.to(dtype=mask.dtype)
+        # apply the new structured mask on top of prior (potentially
+        # unstructured) mask
+        mask *= default_mask.to(dtype=mask.dtype)
         return mask
 
     @classmethod
@@ -759,10 +759,10 @@ class LnStructured(BasePruningMethod):
             return mask
 
         if nparams_toprune == 0:  # k=0 not supported by torch.kthvalue
-            mask = default_mask
+            mask = torch.ones_like(t)
         else:
             mask = make_mask(t, self.dim, topk.indices)
-            mask *= default_mask.to(dtype=mask.dtype)
+        mask *= default_mask.to(dtype=mask.dtype)
 
         return mask
 
