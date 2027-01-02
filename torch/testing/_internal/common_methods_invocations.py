@@ -11857,14 +11857,13 @@ foreach_binary_op_db: list[OpInfo] = [
             ),
         ),
     ),
-    # note(crcrpar): forward ad not implemented.
     ForeachFuncInfo(
         "minimum",
         sample_inputs_func=foreach_inputs_sample_func(2, True, True),
         dtypesIfHpu=custom_types(torch.float32, torch.bfloat16, torch.int32),
         supports_autograd=True,
         supports_inplace_autograd=False,
-        supports_forward_ad=False,
+        supports_forward_ad=True,
         decorators=(
             DecorateInfo(
                 unittest.expectedFailure,
@@ -11881,13 +11880,12 @@ foreach_binary_op_db: list[OpInfo] = [
             ),
         ),
     ),
-    # note(crcrpar): forward ad not implemented.
     ForeachFuncInfo(
         "maximum",
         sample_inputs_func=foreach_inputs_sample_func(2, True, True),
         dtypesIfHpu=custom_types(torch.float32, torch.bfloat16, torch.int32),
         supports_autograd=True,
-        supports_forward_ad=False,
+        supports_forward_ad=True,
         supports_inplace_autograd=False,
         decorators=(
             DecorateInfo(

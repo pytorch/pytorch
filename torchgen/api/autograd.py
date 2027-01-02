@@ -687,7 +687,18 @@ def match_differentiability_info(
                                     f"in-place function is not supported: {f.func}"
                                 )
 
-        if not info_dict:
+        fw_info_dict = info_dict
+        if (
+            not info_dict
+            and f.func.kind() == SchemaKind.inplace
+            and f.func.name.name.base in ("_foreach_minimum", "_foreach_maximum")
+        ):
+            # No minimum/maximum(Tensor, Scalar) reference exists for the
+            # per-tensor backward nodes. The foreach JVP is already per element.
+            fw_info_dict = functional_info_by_signature.get(
+                f.func.signature(strip_default=True)
+            )
+        if not fw_info_dict:
             result.append(
                 NativeFunctionWithDifferentiabilityInfo(
                     func=f, info=None, fw_derivatives=None
@@ -696,7 +707,7 @@ def match_differentiability_info(
             continue
 
         fw_derivative_dict: dict[str, Sequence[ForwardDerivative]] = {}
-        for key, info in info_dict.items():
+        for key, info in fw_info_dict.items():
             if not info.forward_derivatives:
                 fw_derivative_dict[key] = []
                 continue
