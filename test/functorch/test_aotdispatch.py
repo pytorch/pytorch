@@ -14013,6 +14013,135 @@ metadata incorrectly.
             self.assertEqual(ref_out1.requires_grad, out1.requires_grad)
             self.assertEqual(ref_out2.requires_grad, out2.requires_grad)
 
+    def test_unwrap_subclass_outputs_uses_symints_from_meta(self):
+        from torch._functorch._aot_autograd.descriptors import (
+            PlainAOTOutput,
+            SubclassGetAttrAOTOutput,
+            SubclassSizeAOTOutput,
+            SubclassStrideAOTOutput,
+        )
+        from torch._functorch._aot_autograd.subclass_utils import (
+            create_subclass_meta,
+            unwrap_tensor_subclasses,
+        )
+
+        a = torch.randn(4, 6)
+        b = torch.randn(4, 6)
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        with fake_mode:
+            fake_two = TwoTensor(
+                fake_mode.from_tensor(a),
+                fake_mode.from_tensor(b),
+            )
+            subclass_metas = create_subclass_meta([fake_two])
+
+        def unwrap(x, metas):
+            return unwrap_tensor_subclasses(
+                [x], [PlainAOTOutput(0)], append_symints=True, subclass_metas=metas
+            )
+
+        two = TwoTensor(a, b)
+        out, descs = unwrap(two, subclass_metas)
+        self.assertEqual(len(out), subclass_metas[0].arg_count)
+        self.assertEqual(out, [a, 4, 6, 6, b, 4, 6, 6, 4, 6, 6])
+        self.assertIsInstance(descs[0], SubclassGetAttrAOTOutput)
+        self.assertIsInstance(descs[1], SubclassSizeAOTOutput)
+        self.assertIsInstance(descs[3], SubclassStrideAOTOutput)
+        self.assertIsInstance(descs[8], SubclassSizeAOTOutput)
+        self.assertIsInstance(descs[10], SubclassStrideAOTOutput)
+
+        with self.assertRaisesRegex(AssertionError, "subclass_metas length"):
+            unwrap(two, [])
+
+        with self.assertRaisesRegex(
+            AssertionError, "expected traceable wrapper subclass"
+        ):
+            unwrap(a, subclass_metas)
+
+    def test_aot_dispatch_subclass_with_functionalized_rng_offset(self):
+        from torch._functorch._aot_autograd.collect_metadata_analysis import (
+            run_functionalized_fw_and_collect_metadata,
+        )
+        from torch._functorch._aot_autograd.descriptors import (
+            GradAOTOutput,
+            PhiloxUpdatedBackwardOffsetAOTOutput,
+            PhiloxUpdatedForwardOffsetAOTOutput,
+            PlainAOTInput,
+            PlainAOTOutput,
+            TangentAOTInput,
+        )
+        from torch._functorch._aot_autograd.graph_capture_wrappers import (
+            aot_dispatch_subclass,
+        )
+
+        a = torch.randn(4, 6, requires_grad=True)
+        b = torch.randn(4, 6, requires_grad=True)
+        rng_offset = torch.tensor(0, dtype=torch.int64)
+
+        def fw_only(x):
+            return (x + 1,), (PlainAOTOutput(0),)
+
+        def fw_with_rng_offset(x):
+            outs, descs = fw_only(x)
+            return (*outs, rng_offset), (
+                *descs,
+                PhiloxUpdatedForwardOffsetAOTOutput(),
+            )
+
+        def joint_with_rng_offset(primals, tangents):
+            outs, descs = fw_with_rng_offset(primals[0])
+            return (
+                (outs, (tangents[0], rng_offset)),
+                (
+                    descs,
+                    (
+                        GradAOTOutput(PlainAOTInput(0)),
+                        PhiloxUpdatedBackwardOffsetAOTOutput(),
+                    ),
+                ),
+            )
+
+        with torch._functorch.config.patch(functionalize_rng_ops=True):
+            fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+            with fake_mode:
+                fake_inp = TwoTensor(fake_mode.from_tensor(a), fake_mode.from_tensor(b))
+                meta = run_functionalized_fw_and_collect_metadata(
+                    lambda x: fw_only(x)[0],
+                    flat_args_descs=[PlainAOTInput(0)],
+                    static_input_indices=[],
+                    keep_input_mutations=False,
+                )(fake_inp)
+                self.assertEqual(meta.num_outputs_rng_offset, 1)
+                expected_fw_arity = meta.subclass_fw_graph_out_meta[0].arg_count + 1
+
+                def check_trace(fn, args, descs, *, joint):
+                    info = aot_dispatch_subclass(
+                        fn,
+                        args,
+                        descs,
+                        is_joint_structure=joint,
+                        meta=meta,
+                        fw_only=fw_only,
+                    )
+                    outs, out_descs = info.plain_tensor_trace_fn(*info.plain_tensor_args)
+                    if joint:
+                        (outs, _), (out_descs, _) = outs, out_descs
+                    self.assertEqual(len(outs), expected_fw_arity)
+                    self.assertEqual(len(out_descs), expected_fw_arity)
+                    self.assertIsInstance(
+                        out_descs[-1], PhiloxUpdatedForwardOffsetAOTOutput
+                    )
+
+                check_trace(
+                    fw_with_rng_offset, [fake_inp], [PlainAOTInput(0)], joint=False
+                )
+                check_trace(
+                    joint_with_rng_offset,
+                    ([fake_inp], [fake_inp]),
+                    ([PlainAOTInput(0)], [TangentAOTInput(PlainAOTOutput(0))]),
+                    joint=True,
+                )
+
 
 class GradsNoForceContiguousContextManager(ContextDecorator):
     def __enter__(self):
