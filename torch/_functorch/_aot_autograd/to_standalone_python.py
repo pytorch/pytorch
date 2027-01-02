@@ -379,6 +379,109 @@ def _check_orchestration_signature(orch: GeneratedSource) -> None:
         )
 
 
+# A chain wrapper references the inner it wraps via one of these globals
+# (subclass/dedup use ``compiled_fn``; the functionalized-RNG wrapper uses
+# ``_compiled_fn_``). The orchestration takes its inner as a call-time arg, not a
+# global, so it is never a chain wrapper. MAINTAINERS: if AOTAutograd adds a
+# forward chain wrapper that names its inner via a new global, add that name here,
+# otherwise inner-call/chain-head detection silently bypasses it.
+_INNER_NAMES = ("compiled_fn", "_compiled_fn_")
+
+
+def _inner_ref(g: GeneratedSource) -> Any:
+    for nm in _INNER_NAMES:
+        if nm in g.globals_dict:
+            return g.globals_dict[nm]
+    return None
+
+
+def _orchestration_closure_id(
+    non_orch: list[GeneratedSource], inner_call_id: int, fn_id_to_name: dict[int, str]
+) -> int | None:
+    # The orchestration's outer closure is the object outer wrappers wrap. The composer
+    # never captures it directly (the captured orchestration ``fn`` is the inner
+    # ``_codegen_runtime_wrapper``), so recognize it structurally: an inner-ref that is
+    # neither the inner call nor any captured wrapper's fn can only be that closure.
+    orch_closure_ids = {
+        id(_inner_ref(g))
+        for g in non_orch
+        if _inner_ref(g) is not None
+        and id(_inner_ref(g)) != inner_call_id
+        and id(_inner_ref(g)) not in fn_id_to_name
+    }
+    if len(orch_closure_ids) > 1:
+        raise NotImplementedError(
+            "aot_autograd.compile_to_python: captured multiple wrappers whose inner "
+            "reference is neither the inner call nor a captured wrapper; cannot tell "
+            "which wraps the orchestration."
+        )
+    return next(iter(orch_closure_ids), None)
+
+
+def _split_outer_wrappers(
+    non_orch: list[GeneratedSource], orch_closure_id: int | None
+) -> tuple[list[GeneratedSource], list[GeneratedSource]]:
+    # Walk the OUTER chain outward from the orchestration closure: the innermost outer
+    # wrapper wraps the closure, the next wraps that wrapper's fn, and so on. Everything
+    # else is inner-side -- the subclass / RNG chain wrappers plus the alias / mutation
+    # epilogue helpers the orchestration closes over (which reference no inner at all).
+    outer_wrappers: list[GeneratedSource] = []
+    if orch_closure_id is not None:
+        target_id: int | None = orch_closure_id
+        while target_id is not None:
+            nxt = next(
+                (
+                    g
+                    for g in non_orch
+                    if g not in outer_wrappers
+                    and _inner_ref(g) is not None
+                    and id(_inner_ref(g)) == target_id
+                ),
+                None,
+            )
+            if nxt is None:
+                break
+            outer_wrappers.append(nxt)
+            target_id = id(nxt.fn)
+    outer_ids = {id(g) for g in outer_wrappers}
+    inner_side = [g for g in non_orch if id(g) not in outer_ids]
+    return inner_side, outer_wrappers
+
+
+def _chain_head(
+    inner_side: list[GeneratedSource], fn_id_to_name: dict[int, str]
+) -> str:
+    # Chain head passed to the orchestration: the outermost INNER InductorWrapper (last
+    # inner-side wrapper that wraps via an inner reference), else the inner call. Computed
+    # up front (a pure capture-order check) so the order-inversion guard below fires
+    # before the later name-uniqueness guard -- a mis-ordered chain is the more specific
+    # diagnosis.
+    chain_head = "_inner_call"
+    chain_head_g: GeneratedSource | None = None
+    for g in inner_side:
+        if _inner_ref(g) is not None:
+            chain_head = fn_id_to_name[id(g.fn)]
+            chain_head_g = g
+
+    # "Last with an inner-ref == outermost" holds only when INNER capture order is
+    # innermost-to-outermost (it is today: subclass before functionalized-RNG). Back that
+    # assumption with a guard: the true outermost inner wrapper is the one NO other inner
+    # wrapper wraps, i.e. whose fn is not referenced as another inner wrapper's inner. If
+    # the chosen head is itself wrapped, capture order inverted and the chain would be
+    # mis-ordered -- reject rather than silently emit a wrong chain (the composer's wiring
+    # guard would not catch this, since every wrapper is still referenced somewhere).
+    referenced_inner_ids = {
+        id(_inner_ref(g)) for g in inner_side if _inner_ref(g) is not None
+    }
+    if chain_head_g is not None and id(chain_head_g.fn) in referenced_inner_ids:
+        raise NotImplementedError(
+            "aot_autograd.compile_to_python: the selected chain head is itself wrapped "
+            "by another captured wrapper, so capture order is not innermost-to-outermost "
+            "as assumed; refusing to emit a mis-ordered runtime-wrapper chain."
+        )
+    return chain_head
+
+
 def _compose_standalone_module(
     inner_python: str, captured: list[GeneratedSource], inner_call_obj: Any
 ) -> str:
@@ -416,20 +519,6 @@ def _compose_standalone_module(
     # multiple same-named wrappers in private exec namespaces; inlining deliberately cannot).
     fn_id_to_name = {id(g.fn): g.fn_name for g in non_orch}
 
-    # A chain wrapper references the inner it wraps via one of these globals
-    # (subclass/dedup use ``compiled_fn``; the functionalized-RNG wrapper uses
-    # ``_compiled_fn_``). The orchestration takes its inner as a call-time arg, not a
-    # global, so it is never a chain wrapper. MAINTAINERS: if AOTAutograd adds a
-    # forward chain wrapper that names its inner via a new global, add that name here,
-    # otherwise inner-call/chain-head detection silently bypasses it.
-    _INNER_NAMES = ("compiled_fn", "_compiled_fn_")
-
-    def _inner_ref(g: GeneratedSource) -> Any:
-        for nm in _INNER_NAMES:
-            if nm in g.globals_dict:
-                return g.globals_dict[nm]
-        return None
-
     # The inner Inductor call is AUTHORITATIVE: it is the placeholder object the capture
     # pass returned (threaded in as ``inner_call_obj``), NOT inferred from capture order.
     # This is what lets the composer tell the inner call apart from the orchestration's
@@ -444,78 +533,9 @@ def _compose_standalone_module(
     # wrapper closes over the orchestration's outer closure and is wired to this name.
     _ORCH_ENTRY = "_orchestration_entry"
 
-    # The orchestration's outer closure is the object outer wrappers wrap. The composer
-    # never captures it directly (the captured orchestration ``fn`` is the inner
-    # ``_codegen_runtime_wrapper``), so recognize it structurally: an inner-ref that is
-    # neither the inner call nor any captured wrapper's fn can only be that closure.
-    orch_closure_ids = {
-        id(_inner_ref(g))
-        for g in non_orch
-        if _inner_ref(g) is not None
-        and id(_inner_ref(g)) != inner_call_id
-        and id(_inner_ref(g)) not in fn_id_to_name
-    }
-    if len(orch_closure_ids) > 1:
-        raise NotImplementedError(
-            "aot_autograd.compile_to_python: captured multiple wrappers whose inner "
-            "reference is neither the inner call nor a captured wrapper; cannot tell "
-            "which wraps the orchestration."
-        )
-    orch_closure_id: int | None = next(iter(orch_closure_ids), None)
-
-    # Walk the OUTER chain outward from the orchestration closure: the innermost outer
-    # wrapper wraps the closure, the next wraps that wrapper's fn, and so on. Everything
-    # else is inner-side -- the subclass / RNG chain wrappers plus the alias / mutation
-    # epilogue helpers the orchestration closes over (which reference no inner at all).
-    outer_wrappers: list[GeneratedSource] = []
-    if orch_closure_id is not None:
-        target_id: int | None = orch_closure_id
-        while target_id is not None:
-            nxt = next(
-                (
-                    g
-                    for g in non_orch
-                    if g not in outer_wrappers
-                    and _inner_ref(g) is not None
-                    and id(_inner_ref(g)) == target_id
-                ),
-                None,
-            )
-            if nxt is None:
-                break
-            outer_wrappers.append(nxt)
-            target_id = id(nxt.fn)
-    outer_ids = {id(g) for g in outer_wrappers}
-    inner_side = [g for g in non_orch if id(g) not in outer_ids]
-
-    # Chain head passed to the orchestration: the outermost INNER InductorWrapper (last
-    # inner-side wrapper that wraps via an inner reference), else the inner call. Computed
-    # up front (a pure capture-order check) so the order-inversion guard below fires
-    # before the later name-uniqueness guard -- a mis-ordered chain is the more specific
-    # diagnosis.
-    chain_head = "_inner_call"
-    chain_head_g: GeneratedSource | None = None
-    for g in inner_side:
-        if _inner_ref(g) is not None:
-            chain_head = fn_id_to_name[id(g.fn)]
-            chain_head_g = g
-
-    # "Last with an inner-ref == outermost" holds only when INNER capture order is
-    # innermost-to-outermost (it is today: subclass before functionalized-RNG). Back that
-    # assumption with a guard: the true outermost inner wrapper is the one NO other inner
-    # wrapper wraps, i.e. whose fn is not referenced as another inner wrapper's inner. If
-    # the chosen head is itself wrapped, capture order inverted and the chain would be
-    # mis-ordered -- reject rather than silently emit a wrong chain (the wiring guard
-    # below would not catch this, since every wrapper is still referenced somewhere).
-    referenced_inner_ids = {
-        id(_inner_ref(g)) for g in inner_side if _inner_ref(g) is not None
-    }
-    if chain_head_g is not None and id(chain_head_g.fn) in referenced_inner_ids:
-        raise NotImplementedError(
-            "aot_autograd.compile_to_python: the selected chain head is itself wrapped "
-            "by another captured wrapper, so capture order is not innermost-to-outermost "
-            "as assumed; refusing to emit a mis-ordered runtime-wrapper chain."
-        )
+    orch_closure_id = _orchestration_closure_id(non_orch, inner_call_id, fn_id_to_name)
+    inner_side, outer_wrappers = _split_outer_wrappers(non_orch, orch_closure_id)
+    chain_head = _chain_head(inner_side, fn_id_to_name)
 
     imports: set[str] = set()
 
