@@ -243,7 +243,7 @@ class Table:
         return rows_tuple, columns_tuple
 
     def render(self) -> str:
-        string_rows = [[""] + self.column_keys]
+        string_rows = [[""] + [key or "" for key in self.column_keys]]
         string_rows.extend(r.as_column_strings() for r in self.rows)
         num_cols = max(len(i) for i in string_rows)
         for sr in string_rows:

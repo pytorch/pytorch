@@ -848,6 +848,24 @@ class TestBenchmarkUtils(TestCase):
             Total: 236089""",
         )
 
+    def test_measurement_env(self):
+        default = benchmark_utils.Timer("pass").timeit(1)
+        named = benchmark_utils.Timer("pass", env="reference").timeit(1)
+        self.assertEqual(default.env, "Unspecified env")
+        self.assertEqual(named.env, "reference")
+
+    def test_compare_mixed_envs(self):
+        default = benchmark_utils.Timer(
+            "pass", label="test", description="timing"
+        ).timeit(1)
+        named = benchmark_utils.Timer(
+            "pass", label="test", description="timing", env="reference"
+        ).timeit(1)
+        for results in ([default, named], [named, default]):
+            table = str(benchmark_utils.Compare(results))
+            self.assertIn("(Unspecified env)", table)
+            self.assertIn("(reference)", table)
+
     def test_compare(self):
         # Simulate several approaches.
         costs = (
@@ -1006,6 +1024,23 @@ class TestBenchmarkUtils(TestCase):
 
         self.assertEqual(columnwise_colored_actual, columnwise_colored_expected)
         self.assertEqual(rowwise_colored_actual, rowwise_colored_expected)
+
+    def test_compare_without_description(self):
+        result = benchmark_utils.Timer("pass", label="test", env="cpu").timeit(1)
+        table = str(benchmark_utils.Compare([result]))
+        header = [cell.strip() for cell in table.splitlines()[1].split("|")]
+        self.assertEqual(header, ["", ""])
+
+    def test_compare_mixed_descriptions(self):
+        results = [
+            benchmark_utils.Timer(
+                "pass", label="test", env="cpu", description=description
+            ).timeit(1)
+            for description in (None, "", "timing")
+        ]
+        table = str(benchmark_utils.Compare(results))
+        header = [cell.strip() for cell in table.splitlines()[1].split("|")]
+        self.assertEqual(header, ["", "", "", "timing"])
 
     @unittest.skipIf(
         IS_WINDOWS and os.getenv("VC_YEAR") == "2019", "Random seed only accepts int32"
