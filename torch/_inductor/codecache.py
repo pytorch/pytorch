@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copyreg
 import dataclasses
 import enum
@@ -680,6 +681,28 @@ def write_atomic(
         shutil.copy2(src=tmp_path, dst=path)
         # 2. Delete tmp_file.
         os.remove(tmp_path)
+
+
+@contextlib.contextmanager
+def publish_atomically(path: str) -> Generator[str, None, None]:
+    """
+    Yields a temporary path beside ``path`` to write the file to, then moves it to
+    ``path`` with ``os.replace``, so a concurrent reader of ``path`` finds the old
+    file or the complete new one, never a partial one. The temporary name keeps
+    ``path``'s extension.
+    """
+    base = os.path.basename(path)
+    tmp = os.path.join(
+        os.path.dirname(path),
+        f".{base}.{os.getpid()}.{threading.get_ident()}{os.path.splitext(base)[1]}",
+    )
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+        raise
 
 
 @dataclasses.dataclass
@@ -4037,7 +4060,8 @@ end
             )
             link_cmd = so_builder.get_command_line()
             output_so = so_builder.get_target_file_path()
-            output_sos = [output_so]
+            # Each library to link: its path, objects and build options.
+            so_links = [(output_so, obj_srcs, so_build_options)]
 
             abicompat_obj_srcs: list[str] = []
             abicompat_so_builder = None
@@ -4064,7 +4088,13 @@ end
                     BuildOption=abicompat_so_build_options,
                 )
                 abicompat_link_cmd = abicompat_so_builder.get_command_line()
-                output_sos.append(abicompat_so_builder.get_target_file_path())
+                so_links.append(
+                    (
+                        abicompat_so_builder.get_target_file_path(),
+                        abicompat_obj_srcs,
+                        abicompat_so_build_options,
+                    )
+                )
 
             log.debug("aot linkage command: %s", link_cmd)
 
@@ -4138,15 +4168,7 @@ end
 
                 so_builder.save_link_cmd_to_cmake(cmake_path)
             else:
-                so_builder.build()
-                if abicompat_so_builder is not None:
-                    abicompat_so_builder.build()
-                for o_file in dict.fromkeys([*obj_srcs, *abicompat_obj_srcs]):
-                    if o_file in gpu_kernels_o:
-                        continue
-                    # Remove these as they are not needed anymore
-                    os.remove(o_file)
-
+                page_size = 0
                 if use_mmap_weights:
                     if config.aot_inductor.cross_target_platform == "windows":
                         raise RuntimeError(
@@ -4192,16 +4214,33 @@ end
                     page_size_ = get_page_size()
                     page_size = max(16384, page_size_)
 
-                    for generated_so in output_sos:
-                        with open(generated_so, "a+b") as f_so:
-                            so_size = f_so.tell()
-                            # Page align the weights
-                            f_so.write(b" " * (page_size - so_size % page_size))
-                            f_so.write(serialized_weights)
-                            f_so.write(struct.pack("q", magic_number))
+                # Concurrent compiles of this model write the same library path,
+                # and its readers (packaging, loading) don't take the lock: link
+                # under a temporary name and append the weights before the rename.
+                for so_path, so_srcs, so_options in so_links:
+                    with publish_atomically(so_path) as tmp_so:
+                        CppBuilder(
+                            name=Path(tmp_so).stem,
+                            sources=so_srcs,
+                            output_dir=output_dir,
+                            BuildOption=so_options,
+                        ).build()
+                        if use_mmap_weights:
+                            with open(tmp_so, "a+b") as f_so:
+                                so_size = f_so.tell()
+                                # Page align the weights
+                                f_so.write(b" " * (page_size - so_size % page_size))
+                                f_so.write(serialized_weights)
+                                f_so.write(struct.pack("q", magic_number))
+
+                for o_file in dict.fromkeys([*obj_srcs, *abicompat_obj_srcs]):
+                    if o_file in gpu_kernels_o:
+                        continue
+                    # Remove these as they are not needed anymore
+                    os.remove(o_file)
 
                 if config.aot_inductor.package:
-                    generated_files.extend(output_sos)
+                    generated_files.extend(so_path for so_path, _, _ in so_links)
 
         if config.effective_provenance_tracking_level() != 0:
             kernel_info = torch._inductor.debug.create_kernel_information_json()
