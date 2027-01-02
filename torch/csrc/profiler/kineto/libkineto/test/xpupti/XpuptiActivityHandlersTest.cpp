@@ -694,6 +694,62 @@ TEST_F(XpuptiActivityHandlersTest, PeerToPeerMemcpyIsGpuMemcpy) {
       activity.getMetadataValue(XpuMetadataFields::kToDevice).has_value());
 }
 
+// Buffers are walked in address order, so a kernel can be read before the
+// correlation records that were written ahead of it.
+TEST_F(XpuptiActivityHandlersTest, KernelReadBeforeCorrelationIsLinked) {
+  constexpr uint32_t kCorrelationId = 61;
+  constexpr int64_t kOpId = 7001;
+  constexpr int64_t kAnnotationId = 7002;
+
+  KN::pti_view_record_kernel_t kernel_record{};
+  kernel_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_KERNEL;
+  kernel_record._name = "gemm_kernel";
+  kernel_record._start_timestamp = 200;
+  kernel_record._end_timestamp = 260;
+  kernel_record._correlation_id = kCorrelationId;
+  kernel_record._sycl_queue_id = 3;
+
+  pti_view_record_external_correlation op_correlation{};
+  op_correlation._view_kind._view_kind = PTI_VIEW_EXTERNAL_CORRELATION;
+  op_correlation._external_kind = PTI_VIEW_EXTERNAL_KIND_CUSTOM_0;
+  op_correlation._external_id = kOpId;
+  op_correlation._correlation_id = kCorrelationId;
+
+  pti_view_record_external_correlation annotation_correlation = op_correlation;
+  annotation_correlation._external_kind = PTI_VIEW_EXTERNAL_KIND_CUSTOM_1;
+  annotation_correlation._external_id = kAnnotationId;
+
+  mockApi_.records.push_back(&kernel_record._view_kind);
+  mockApi_.records.push_back(&op_correlation._view_kind);
+  mockApi_.records.push_back(&annotation_correlation._view_kind);
+
+  TraceSpan span(0, 1000, "test", "");
+  GenericTraceActivity op(span, ActivityType::CPU_OP, "aten::bmm");
+  GenericTraceActivity annotation(
+      span, ActivityType::USER_ANNOTATION, "my_region");
+  activityTypes_.insert(ActivityType::GPU_USER_ANNOTATION);
+
+  KN::XpuptiActivityProfilerSession session(
+      mockApi_, "__test_profiler__", config_, activityTypes_);
+  session.processTrace(
+      logger_,
+      [&](int64_t id) -> const ITraceActivity* {
+        if (id == kOpId) {
+          return &op;
+        }
+        return id == kAnnotationId ? &annotation : nullptr;
+      },
+      0,
+      1000);
+  auto traceBuffer = session.getTraceBuffer();
+
+  ASSERT_EQ(traceBuffer->activities.size(), 2);
+  EXPECT_EQ(traceBuffer->activities[0]->linkedActivity(), &op);
+  EXPECT_EQ(
+      traceBuffer->activities[1]->type(), ActivityType::GPU_USER_ANNOTATION);
+  EXPECT_EQ(traceBuffer->activities[1]->name(), "my_region");
+}
+
 // --- Overhead Activity Tests ---
 
 TEST_F(XpuptiActivityHandlersTest, OverheadActivityReportsApiId) {
