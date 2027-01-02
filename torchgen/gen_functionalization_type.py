@@ -565,6 +565,62 @@ def wrap_propagate_mutations_and_return(
     f: NativeFunction, functional_op: NativeFunction, inner_return_var: str
 ) -> str:
     mutable_arg_names = f.func.arguments.mutable_arg_names()
+    # Note [out= variants whose canonical op also mutates inputs]
+    #
+    # The functional variant's returns follow FunctionSchema.signature(): the
+    # canonical op's original returns, followed by the updates for mutable
+    # inputs that were not already returned, in self_arg, out,
+    # post_self_positional order. In the generated wrapper, the leading returns
+    # (the original returns) correspond to the mutable arguments aliased by
+    # those returns (the out buffers, or self for inplace ops), in return
+    # order; the trailing returns are the "<arg>_out" updates for the remaining
+    # mutable inputs. When the canonical op also mutates non-out inputs (e.g.
+    # _fused_moving_avg_obs_fq_helper.out, whose canonical op mutates
+    # running_min/running_max/scale/zero_point), pairing the mutable arguments
+    # in plain schema order with the trailing functional returns pairs the out
+    # buffers with the wrong values (out0 would receive scale_out instead of
+    # output, out1 zero_point_out instead of mask). Pair the arguments aliased
+    # by the returns first (in return order), then the remaining mutable
+    # inputs in signature() order.
+    out_arg_names = [a.name for a in f.func.arguments.out]
+    aliased_return_arg_names = [
+        name for name in f.func.aliased_return_names() if name is not None
+    ]
+    mutable_arg_candidates = []
+    if f.func.arguments.self_arg is not None:
+        mutable_arg_candidates.append(f.func.arguments.self_arg.argument)
+    mutable_arg_candidates.extend(f.func.arguments.out)
+    mutable_arg_candidates.extend(f.func.arguments.post_self_positional)
+    signature_ordered_mutable_arg_names = [
+        a.name for a in mutable_arg_candidates if a.is_write
+    ]
+    ordered_mutable_arg_names = aliased_return_arg_names + [
+        name
+        for name in signature_ordered_mutable_arg_names
+        if name not in aliased_return_arg_names
+    ]
+    if sorted(ordered_mutable_arg_names) != sorted(mutable_arg_names):
+        raise AssertionError(
+            f"{f.func.name}: expected signature() mutable arguments "
+            f"{ordered_mutable_arg_names} to match flat_all mutable arguments "
+            f"{mutable_arg_names}"
+        )
+    non_out_mutable_arg_names = [
+        name for name in ordered_mutable_arg_names if name not in out_arg_names
+    ]
+    # The trailing functional returns for the non-aliased mutable arguments are
+    # named "<arg>_out" when return names are available; verify the ordering
+    # matches the functional variant's schema before emitting the pairings.
+    if non_out_mutable_arg_names:
+        trailing_returns = functional_op.func.returns[-len(non_out_mutable_arg_names) :]
+        if all(r.name is not None for r in trailing_returns):
+            expected_trailing = [f"{name}_out" for name in non_out_mutable_arg_names]
+            actual_trailing = [r.name for r in trailing_returns]
+            if actual_trailing != expected_trailing:
+                raise AssertionError(
+                    f"{f.func.name}: expected trailing functional returns "
+                    f"{expected_trailing}, got {actual_trailing}"
+                )
     (
         aliased_outer_rets,
         non_aliased_outer_rets,
@@ -595,9 +651,11 @@ def wrap_propagate_mutations_and_return(
         non_aliased_wrapped_ret_names.append(ret_name)
 
     # Next, take all of the mutated outputs from the inner call corresponding to mutated inputs,
-    # and propagate the mutations
+    # and propagate the mutations. The arguments aliased by the outer returns come first
+    # (see Note [out= variants whose canonical op also mutates inputs]).
     for outer_arg, inner_ret in zip(
-        mutable_arg_names, non_aliased_inner_rets[len(non_aliased_outer_rets) :]
+        ordered_mutable_arg_names,
+        non_aliased_inner_rets[len(non_aliased_outer_rets) :],
     ):
         updates.append(
             f"""\
