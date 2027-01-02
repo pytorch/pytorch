@@ -250,9 +250,17 @@ def do_mma(a, b, accumulator):
             # Move across tiles
             while tidx >= iterated_tiles and tidx < iterated_tiles + num_tiles:
                 gidx = tidx - iterated_tiles
+{%- if GROUP_M | default(1) > 1 %}
+                width = GROUP_M * num_n_tiles
+                band_id = gidx // width
+                band_m = tl.minimum(num_m_tiles - band_id * GROUP_M, GROUP_M)
+                tile_m_idx = band_id * GROUP_M + (gidx % band_m)
+                tile_n_idx = (gidx % width) // band_m
+{%- else %}
                 # Split M first and N second.
                 tile_m_idx = gidx % num_m_tiles
                 tile_n_idx = gidx // num_m_tiles
+{%- endif %}
 
                 accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
@@ -374,6 +382,12 @@ def do_mma(a, b, accumulator):
                 {{store_output(("idx_m", "idx_n"), "c", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
 {%- else %}
                 {{store_output(("g", "idx_m", "idx_n"), "c", "mask", indent_width=16, val_shape=("BLOCK_M", "BLOCK_N"))}}
+{%- endif %}
+{%- if TILE_BARRIER | default(False) %}
+                # Without SLM staging nothing else keeps a work-group's warps on the same
+                # tile; unlike single-matrix mm/bmm, unbarred warps here run ahead into the
+                # next group g+1 and evict the active group's tiles from L1 even at short K.
+                tl.debug_barrier()
 {%- endif %}
                 tidx += NUM_SMS
 
