@@ -13377,14 +13377,18 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         # On a GPU tensors this small come out right even when one kernel reads
         # and writes x, so count the kernels too: one computes the value, one
-        # writes it.
+        # writes it. Halide needs one more for the values of the first index_put_,
+        # and can't compile an index_put_ at descending arange indices.
+        halide = is_halide_backend(self.device)
         for fn, kernels in (
             (add, 2),
             (foreach_add, 2),
             (copy_flipped, 2),
             (index_put, 2),
-            (copy_after_index_put, 3),
+            (copy_after_index_put, 4 if halide else 3),
         ):
+            if halide and fn is index_put:
+                continue
             with self.subTest(fn=fn.__name__):
                 self.common(fn, (torch.randn(8, 4, 16),), check_lowp=False)
                 assertGeneratedKernelCountEqual(self, kernels)
