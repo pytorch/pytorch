@@ -2042,7 +2042,9 @@ def _var_mean_helper(g: jit_utils.GraphContext, input, dim, correction, keepdim)
             )
             one = g.op("Constant", value_t=torch.tensor(correction, dtype=torch.float))
             mul = g.op("Mul", var, num_elements)
-            var = g.op("Div", mul, g.op("Sub", num_elements, one))
+            zero = g.op("Constant", value_t=torch.tensor(0, dtype=torch.float))
+            divisor = g.op("Max", g.op("Sub", num_elements, one), zero)
+            var = g.op("Div", mul, divisor)
         return var, mean
     else:
         axes = None
@@ -2079,7 +2081,9 @@ def _var_mean_helper(g: jit_utils.GraphContext, input, dim, correction, keepdim)
             )
             one = g.op("Constant", value_t=torch.tensor(correction, dtype=torch.float))
             mul = g.op("Mul", var, num_elements)
-            var = g.op("Div", mul, g.op("Sub", num_elements, one))
+            zero = g.op("Constant", value_t=torch.tensor(0, dtype=torch.float))
+            divisor = g.op("Max", g.op("Sub", num_elements, one), zero)
+            var = g.op("Div", mul, divisor)
         return var, mean
 
 

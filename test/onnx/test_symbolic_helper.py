@@ -1,6 +1,10 @@
 # Owner(s): ["module: onnx"]
 """Unit tests on `torch.onnx.symbolic_helper`."""
 
+import io
+
+import onnxruntime
+
 import torch
 from torch.onnx import symbolic_helper
 from torch.onnx._internal.torchscript_exporter._globals import GLOBALS
@@ -17,6 +21,28 @@ class TestHelperFunctions(common_utils.TestCase):
 
     def tearDown(self):
         GLOBALS.training_mode = self._initial_training_mode
+
+    @common_utils.parametrize("opset", [17, 18])
+    def test_var_std_correction_exceeds_reduction_size(self, opset):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return (
+                    torch.var(x, dim=1, correction=5),
+                    torch.std(x, dim=1, correction=5),
+                )
+
+        model = Model()
+        x = torch.tensor([[1.0, 2.0, 4.0, 5.0], [1.0, 1.0, 1.0, 1.0]])
+        output = io.BytesIO()
+        torch.onnx.export(
+            model, (x,), output, opset_version=opset, dynamo=False, input_names=["x"]
+        )
+        session = onnxruntime.InferenceSession(
+            output.getvalue(), providers=["CPUExecutionProvider"]
+        )
+        actual = session.run(None, {"x": x.numpy()})
+        for result, expected in zip(actual, model(x), strict=True):
+            self.assertEqual(torch.from_numpy(result), expected)
 
     @common_utils.parametrize(
         "op_train_mode,export_mode",
