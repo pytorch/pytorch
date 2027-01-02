@@ -20,6 +20,7 @@ struct PySavedVariableHooks : public SavedVariableHooks {
   PySavedVariableHooks(py::function&& pack_hook, py::function&& unpack_hook);
   void call_pack_hook(const at::Tensor& tensor) override;
   at::Tensor call_unpack_hook() override;
+  bool recomputes_forward_grad() const override;
   ~PySavedVariableHooks() override {
     // Batch the three SafePyObject decrefs under one GIL acquisition.
     py::gil_scoped_acquire gil;

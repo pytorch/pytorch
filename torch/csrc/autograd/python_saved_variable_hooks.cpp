@@ -50,6 +50,18 @@ at::Tensor PySavedVariableHooks::call_unpack_hook() {
   // res is decrefed on exit
 }
 
+bool PySavedVariableHooks::recomputes_forward_grad() const {
+  py::gil_scoped_acquire acquire;
+  auto* pack = pack_hook_->ptr(getPyInterpreter());
+  // Only checkpoint's forward pack function sets this private marker.
+  if (!PyFunction_Check(pack)) {
+    return false;
+  }
+  return py::getattr(
+             py::handle(pack), "_checkpoint_recomputes_forward_grad", py::none())
+      .is(py::bool_(true));
+}
+
 std::optional<std::pair<c10::SafePyObject, c10::SafePyObject>>
 PySavedVariableHooks::retrieve_unpack_hook_data() const {
   return std::make_pair(*unpack_hook_, data());

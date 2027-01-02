@@ -1286,6 +1286,11 @@ class _checkpoint_internal_hook(torch.autograd.graph.saved_tensors_hooks):
         return super().__exit__(*args)
 
 
+_sac_internal_forward_ad: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_sac_internal_forward_ad", default=False
+)
+
+
 class _recomputation_hook(_checkpoint_internal_hook):
     def __init__(self, target_frame_ref: ReferenceType, gid: GraphExecGroup | int) -> None:
         # Dynamo guards on WeakKeyDictionary internals are unstable here
@@ -1293,7 +1298,19 @@ class _recomputation_hook(_checkpoint_internal_hook):
         # with `.compile()` so we disable
         @torch._dynamo.disable
         def pack_hook(x):
-            x = x.detach() if x.requires_grad else x
+            if x.requires_grad:
+                # Drop the recomputed backward history without dropping the
+                # tangent that the original saved tensor needs on unpack.
+                # Forward AD bookkeeping can dispatch ops that the original
+                # forward did not put in the selective cache.
+                token = _sac_internal_forward_ad.set(True)
+                try:
+                    _, tangent = torch.autograd.forward_ad.unpack_dual(x)
+                    x = x.detach()
+                    if tangent is not None:
+                        x = torch.autograd.forward_ad.make_dual(x, tangent)
+                finally:
+                    _sac_internal_forward_ad.reset(token)
             target_frame = target_frame_ref()
             if target_frame is None:
                 raise AssertionError("Internal error: target_frame reference is None")
@@ -1409,6 +1426,7 @@ class _checkpoint_hook(_checkpoint_internal_hook):
             return ret
 
         pack_hook._checkpoint_internal = True  # type: ignore[attr-defined]
+        pack_hook._checkpoint_recomputes_forward_grad = True  # type: ignore[attr-defined]
         if frame.unpack_error_cb is not None:
             def unpack_hook_with_error_cb(holder):
                 try:
@@ -1630,7 +1648,7 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
             fx_traceback.current_meta["ac_graph_id"] = self.ac_graph_id
             fx_traceback.current_meta["recompute"] = CheckpointPolicy.PREFER_RECOMPUTE
 
-        if func in SAC_IGNORED_OPS:
+        if func in SAC_IGNORED_OPS or _sac_internal_forward_ad.get():
             return func(*args, **kwargs)
 
         proxy_mode = None
@@ -1741,7 +1759,7 @@ class _CachedTorchDispatchMode(TorchDispatchMode):
         return super().__enter__()
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if func in SAC_IGNORED_OPS:
+        if func in SAC_IGNORED_OPS or _sac_internal_forward_ad.get():
             return func(*args, **kwargs)
 
         key = _sac_storage_key(func, args)
