@@ -341,6 +341,9 @@ _SENTENCE_END = re.compile(r"[.!?](?=\s+[A-Z]|\s*$)")
 # removed: `@**x**` passes `neutralize`, and stripping `**` would make it live.
 _MD_ESCAPE = re.compile(r"\\([\[\]#])")
 _CODE_SPAN = re.compile(r"`([^`\n]+)`")
+# A bold opening, as the model writes a headline. Not one holding `@` or `#`:
+# `neutralize` defuses mentions and references with bold (`@**name**`).
+_BOLD_OPENING = re.compile(r"^\*\*(?=\S)([^*@#\n]+?)(?<=\S)\*\*")
 # The message already carries the label, at its start or as "(non-blocking)",
 # "non-blocking:". A sentence about a non-blocking copy does not.
 _LABELLED = re.compile(r"^\W*non-blocking\b|non-blocking\s*[:)\]]", re.IGNORECASE)
@@ -353,7 +356,11 @@ def split_headline(message: str) -> tuple[str, str]:
     first, _, after = message.strip().partition("\n")
     end = _SENTENCE_END.search(first)
     head, rest = (first[: end.end()], first[end.end() :]) if end else (first, "")
-    return head, "\n".join(part for part in (rest.strip(), after.strip()) if part)
+    rest_clean, after_clean = rest.strip(), after.strip()
+    if rest_clean and after_clean:
+        sep = "\n\n" if after.lstrip(" \t").startswith("\n") else "\n"
+        return head, f"{rest_clean}{sep}{after_clean}"
+    return head, rest_clean or after_clean
 
 
 def summary_line(head: str) -> tuple[str, bool]:
@@ -385,10 +392,12 @@ def comment_body(finding: dict, report: str = "", blocking: bool = True) -> str:
         # to save the link from a rare unclosed one, where it just shows as text.
         lines = marked(BLOCKING_MARK, finding["message"].split("\n"))
     else:
-        head, rest = split_headline(finding["message"])
+        # The first sentence becomes the HTML summary, where bold shows as typed.
+        message = _BOLD_OPENING.sub(r"\1", finding["message"].lstrip())
+        head, rest = split_headline(message)
         summary, cut = summary_line(head)
         if cut:
-            rest = finding["message"].strip()
+            rest = message.strip()
         if rest:
             # Contained: an unclosed fence would swallow the closing tag.
             lines = [
