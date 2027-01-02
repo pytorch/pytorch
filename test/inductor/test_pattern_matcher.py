@@ -938,6 +938,29 @@ class TestPatternMatcher(TestCase):
     # called in test_gpu_cpp_wrapper
     test_cat_slice_cat_xpu = test_cat_slice_cat_cuda
 
+    def test_cat_slice_cat_dynamic_symbolic_end(self):
+        def fn(x, y):
+            joined = torch.cat((x, y), dim=1)
+            end = 2 * (joined.size(1) // 2 - 1)
+            return torch.cat((joined, joined[:, :end]), dim=1)
+
+        pairs = (
+            (torch.arange(8, dtype=torch.float32).reshape(2, 4), torch.ones(2, 5)),
+            (torch.arange(4, dtype=torch.float32).reshape(2, 2), torch.ones(2, 3)),
+            (torch.arange(10, dtype=torch.float32).reshape(2, 5), torch.ones(2, 7)),
+        )
+        compiled = torch.compile(fn, dynamic=True, fullgraph=True)
+        for x, y in pairs:
+            self.assertEqual(compiled(x, y), fn(x, y))
+
+        # Negative slice end must still compile (the fold is skipped).
+        def fn_neg(x, y):
+            joined = torch.cat((x, y), dim=1)
+            return torch.cat((joined, joined[:, :-1]), dim=1)
+
+        x, y = pairs[0]
+        self.assertEqual(torch.compile(fn_neg, fullgraph=True)(x, y), fn_neg(x, y))
+
     def test_pointless_view_pair(self):
         def f(x):
             x = aten.view.default(x, [3, 5, 7])
