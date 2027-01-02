@@ -1,6 +1,8 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/CPUGeneratorImpl.h>
+#include <ATen/Config.h>
 #include <ATen/Dispatch.h>
+#include <ATen/Dispatch_v2.h>
 #include <ATen/Generator.h>
 #include <ATen/core/DistributionsHelper.h>
 #include <ATen/native/Distributions.h>
@@ -18,10 +20,9 @@
 #include <limits>
 #include <type_traits>
 
-// Disable MKL rng until https://github.com/pytorch/pytorch/issues/132395 is addressed
-#if AT_MKL_ENABLED() && defined(FBCODE_CAFFE2)
-#include <mkl.h>
-#include <cpuinfo.h>
+#if AT_MKL_ENABLED()
+#include <ATen/mkl/BoundedChunks.h>
+#include <ATen/mkl/VSLStream.h>
 #endif
 
 namespace at::native {
@@ -37,8 +38,7 @@ void bernoulli_tensor_kernel(const TensorBase &self, const TensorBase &p_, std::
   templates::cpu::bernoulli_kernel(self, p_, generator);
 }
 
-// Disable MKL rng until https://github.com/pytorch/pytorch/issues/132395 is addressed
-#if !AT_MKL_ENABLED() || (AT_MKL_ENABLED() && !defined(FBCODE_CAFFE2))
+#if !AT_MKL_ENABLED()
 void bernoulli_scalar_kernel_default(const TensorBase &self, double p, std::optional<Generator> gen) {
   CPUGeneratorImpl* generator = get_generator_or_default<CPUGeneratorImpl>(gen, detail::getDefaultCPUGenerator());
   templates::cpu::bernoulli_kernel(self, p, generator);
@@ -49,13 +49,7 @@ void bernoulli_scalar_kernel(const TensorBase &self, double p, std::optional<Gen
 }
 #else
 void bernoulli_scalar_kernel(const TensorBase &self, double p, std::optional<Generator> gen) {
-  CPUGeneratorImpl* generator = get_generator_or_default<CPUGeneratorImpl>(gen, detail::getDefaultCPUGenerator());
-  int64_t seed;
-  {
-    // See Note [Acquire lock when using random generators]
-    std::lock_guard<std::mutex> lock(generator->mutex_);
-    seed = generator->random();
-  }
+  auto* generator = get_generator_or_default<CPUGeneratorImpl>(gen, detail::getDefaultCPUGenerator());
   int64_t n = self.numel();
   bool contig = self.is_contiguous();
 
@@ -71,24 +65,22 @@ void bernoulli_scalar_kernel(const TensorBase &self, double p, std::optional<Gen
     scalar_t *self_ptr = self.data_ptr<scalar_t>();
     int *sample_int_ptr = tmp_int_tensor.data_ptr<int>();
 
+    const auto position = generator->reserve_mkl_stream(n);
+
     auto sample = [&](int64_t begin, int64_t end) {
-      int64_t len = end - begin;
-      if (len > 0) {
-        VSLStreamStatePtr stream;
-        vslNewStream(&stream, VSL_BRNG_MCG31, seed);
-        vslSkipAheadStream(stream, begin);
-        viRngBernoulli(VSL_RNG_METHOD_BERNOULLI_ICDF, stream, len,
-          sample_int_ptr + begin, p);
-        vslDeleteStream(&stream);
+      auto stream = at::mkl::make_stream(position.seed, position.offset + begin);
+      at::mkl::for_each_vsl_chunk<MKL_INT>(begin, end, [&](int64_t index, MKL_INT len) {
+        at::mkl::check_vsl(viRngBernoulli(VSL_RNG_METHOD_BERNOULLI_ICDF, stream.get(), len,
+          sample_int_ptr + index, p), "viRngBernoulli");
 
         // vectorized copy if using buffer and contiguous, i.e., being non-int
         // type and contiguous
         if (!std::is_same_v<scalar_t, int> && contig) {
-          scalar_t *self_seg = self_ptr + begin;
-          int* tmp_seg = sample_int_ptr + begin;
+          scalar_t *self_seg = self_ptr + index;
+          int* tmp_seg = sample_int_ptr + index;
           at::vec::convert<int, scalar_t>(tmp_seg, self_seg, len);
         }
-      }
+      });
     };
 
     parallel_for(0, n, /* grain_size= */ 800, sample);
@@ -106,82 +98,59 @@ void exponential_kernel_default(TensorIteratorBase& iter, double lambda, std::op
   templates::cpu::exponential_kernel(iter, lambda, generator);
 }
 
-// Disable MKL rng until https://github.com/pytorch/pytorch/issues/132395 is addressed
-#if (!AT_MKL_ENABLED() || defined(FBCODE_CAFFE2) || 1)
+#if !AT_MKL_ENABLED()
 void exponential_kernel(TensorIteratorBase& iter, double lambda, std::optional<Generator> gen) {
   exponential_kernel_default(iter, lambda, gen);
 }
 #else
 void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<Generator> gen) {
+  // VSL Philox uses a 32-bit uniform source even for double outputs. Preserve
+  // the ordinary CPU implementation's 53-bit source for float64 sampling.
+  if (iter.dtype() == at::kDouble) {
+    return exponential_kernel_default(iter, lambda, gen);
+  }
+  auto* generator = get_generator_or_default<CPUGeneratorImpl>(gen, detail::getDefaultCPUGenerator());
   TORCH_CHECK(isFloatingType(iter.dtype()), "Exponential distribution is a continuous probability distribution. dtype must be a floating point but you specified ", iter.dtype());
-
   Tensor self = iter.tensor(0);
   if (lambda > 0 && !std::isinf(lambda) && !std::isnan(lambda)) {
-    CPUGeneratorImpl* generator = get_generator_or_default<CPUGeneratorImpl>(gen, detail::getDefaultCPUGenerator());
-    int64_t seed;
-    {
-      // See Note [Acquire lock when using random generators]
-      std::lock_guard<std::mutex> lock(generator->mutex_);
-      if (self.scalar_type() == at::kDouble)
-        seed = generator->random64();
-      else
-        seed = generator->random();
-    }
+    const double scale = 1.0 / lambda;
     int64_t n = self.numel();
     bool contig = self.is_contiguous();
 
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, self.scalar_type(), "exponential_cpu", [&] {
+    AT_DISPATCH_V2(self.scalar_type(), "exponential_cpu", AT_WRAP([&] {
+      // MKL can return zero, so use a positive displacement only when it is
+      // negligible relative to the mean (scale).
+      constexpr float eps = std::numeric_limits<float>::min();
+      if (scale < eps / std::numeric_limits<float>::epsilon() || scale > std::numeric_limits<float>::max()) {
+        return exponential_kernel_default(iter, lambda, gen);
+      }
       at::Tensor tmp_tensor;
-      constexpr bool is_df = std::is_same_v<scalar_t, float> || std::is_same_v<scalar_t, double>;
-      if (is_df && contig) {
+      constexpr bool is_float = std::is_same_v<scalar_t, float>;
+      if (is_float && contig) {
         tmp_tensor = self;
-      } else if (std::is_same_v<scalar_t, double>) {
-        tmp_tensor = at::empty(self.sizes(), self.options().dtype(at::kDouble));
       } else {
         tmp_tensor = at::empty(self.sizes(), self.options().dtype(at::kFloat));
       }
 
       scalar_t *self_ptr = self.data_ptr<scalar_t>();
-      using tmp_scalar_t = typename std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
-      tmp_scalar_t *sample_ptr = tmp_tensor.data_ptr<tmp_scalar_t>();
+      float *sample_ptr = tmp_tensor.data_ptr<float>();
 
-      // Intel MKL vRngExponential variate originally does not exclude 0.
-      // However, to align with pytorch exponential variate definition which excludes 0,
-      // we shift the MKL vRngExponential distribution location by adding a very small constant, eps.
-      // If X ~ Exp(lambda), then E(X) = 1/lambda, and V(X) = 1/lambda**2.
-      // If Y = X + eps, where eps ~= 0, then E(Y) = (1/lambda) + eps, and V(Y) = 1/lambda**2.
-      // If eps is very small, the two distributions are indistinguishable, and are almost identical.
-      // The detail of location-shifted MKL vRngExponential is as follows.
-      // PDF:         f(x) = lambda * exp( -lambda * (x - eps) )
-      // CDF:         F(x) = 1 - exp( -lambda * (x - eps) )
-      // Mean:        E[X+eps] = (1/lambda) + eps
-      // Variance:    V[X+eps] = 1/lambda**2
-      auto eps = std::numeric_limits<tmp_scalar_t>::min();
+      const auto position = generator->reserve_mkl_stream(n);
 
       auto sample = [&](int64_t begin, int64_t end) {
-        int64_t len = end - begin;
-        if (len > 0) {
-          VSLStreamStatePtr stream;
-          if constexpr (std::is_same_v<scalar_t, double>) {
-            vslNewStream(&stream, VSL_BRNG_MCG31, seed);
-            vslSkipAheadStream(stream, begin);
-            vdRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, stream, len,
-              (double *)(sample_ptr + begin), eps, 1./lambda);
-            vslDeleteStream(&stream);
-          } else {
-            vslNewStream(&stream, VSL_BRNG_MCG31, seed);
-            vslSkipAheadStream(stream, begin);
-            vsRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, stream, len,
-              (float *) (sample_ptr + begin), eps, 1./lambda);
-            vslDeleteStream(&stream);
-          }
+        auto stream = at::mkl::make_stream(position.seed, position.offset + begin);
+        at::mkl::for_each_vsl_chunk<MKL_INT>(begin, end, [&](int64_t index, MKL_INT len) {
+
+          at::mkl::check_vsl(vsRngExponential(VSL_RNG_METHOD_EXPONENTIAL_ICDF, stream.get(), len,
+            sample_ptr + index, eps, scale), "vsRngExponential");
+
           // vectorized copy if using buffer and contiguous
-          if (!is_df && contig) {
-            scalar_t *self_seg = self_ptr + begin;
-            tmp_scalar_t *tmp_seg = sample_ptr + begin;
-            at::vec::convert<tmp_scalar_t, scalar_t>(tmp_seg, self_seg, len);
+          if (!is_float && contig) {
+            scalar_t *self_seg = self_ptr + index;
+            float *tmp_seg = sample_ptr + index;
+            at::vec::convert<float, scalar_t>(tmp_seg, self_seg, len);
           }
-        }
+        });
       };
 
       parallel_for(0, n, /* grain_size= */ 800, sample);
@@ -190,7 +159,7 @@ void exponential_kernel(TensorIteratorBase &iter, double lambda, std::optional<G
       if (!contig) {
         self.copy_(tmp_tensor);
       }
-    });
+    }), at::kFloat, at::kHalf, at::kBFloat16);
   } else {
     // The situation of inf and nan, move to using the default version
     exponential_kernel_default(iter, lambda, gen);

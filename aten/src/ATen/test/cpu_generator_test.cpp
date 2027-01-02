@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <ATen/ATen.h>
+#include <ATen/Config.h>
 #include <ATen/Utils.h>
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/core/PhiloxRNGEngine.h>
@@ -9,7 +10,41 @@
 #include <limits>
 #include <random>
 
+#if AT_MKL_ENABLED()
+#include <ATen/mkl/BoundedChunks.h>
+#endif
+
 using namespace at;
+
+#if AT_MKL_ENABLED()
+TEST(CPUGeneratorImpl, LargeVSLRanges) {
+  constexpr int64_t limit = std::numeric_limits<int32_t>::max();
+  for (const int64_t count : {int64_t{0}, limit - 1, limit, limit + 1, 2 * limit + 7}) {
+    int64_t next = 11;
+    int chunks = 0;
+    at::mkl::for_each_vsl_chunk<int32_t>(next, next + count, [&](int64_t index, int32_t length) {
+      EXPECT_EQ(next, index);
+      EXPECT_GT(length, 0);
+      next += length;
+      ++chunks;
+    });
+    EXPECT_EQ(next, 11 + count);
+    EXPECT_EQ(chunks, (count + limit - 1) / limit);
+  }
+}
+#endif
+
+TEST(CPUGeneratorImpl, MKLReservationOverflow) {
+  CPUGeneratorImpl generator(123);
+  const auto first = generator.reserve_mkl_stream(std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(first.offset, 0);
+  EXPECT_THROW(generator.reserve_mkl_stream(1), c10::Error);
+  EXPECT_EQ(generator.reserve_mkl_stream(0).offset, std::numeric_limits<int64_t>::max());
+  auto clone = generator.clone();
+  EXPECT_EQ(clone->reserve_mkl_stream(0).offset, std::numeric_limits<int64_t>::max());
+  generator.set_current_seed(456);
+  EXPECT_EQ(generator.reserve_mkl_stream(1).seed, 456);
+}
 
 TEST(CPUGeneratorImpl, TestGeneratorDynamicCast) {
   // Test Description: Check dynamic cast for CPU
