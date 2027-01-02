@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <utility>
 
@@ -99,20 +101,25 @@ CUDAErrorLogCapture::CUDAErrorLogCapture() noexcept {
 #endif
 }
 
-std::string CUDAErrorLogCapture::get_error_log_suffix() noexcept {
+std::string CUDAErrorLogCapture::get_error_log_suffix() noexcept try {
 #if !defined(USE_ROCM) && defined(PYTORCH_C10_DRIVER_API_SUPPORTED) && \
     defined(CUDA_VERSION) && (CUDA_VERSION >= 12090)
   auto& buffer = cuda_error_log_buffer;
   if (buffer.length == 0) {
     return {};
   }
+  // Keep the read bounded independently of the callback's length check.
+  const size_t safe_length = std::min(buffer.length, buffer.data.size());
   std::string error_log{
       "\nThe CUDA driver logged these messages, which may provide useful details:\n"};
-  error_log.append(buffer.data.data(), buffer.length);
+  error_log.append(buffer.data.data(), safe_length);
   return error_log;
 #else
   return {};
 #endif
+} catch (const std::exception&) {
+  // Driver logs are optional; preserve the original CUDA failure.
+  return {};
 }
 
 void c10_cuda_check_implementation(
@@ -140,18 +147,48 @@ void c10_cuda_check_implementation(
 
   std::string check_message;
 #ifndef STRIP_ERROR_MESSAGES
-  check_message.append("CUDA error: ");
-  const char* error_string = cudaGetErrorString(cuda_error);
-  check_message.append(error_string);
-  check_message.append(c10::cuda::get_cuda_error_help(cuda_error));
-  check_message.append(c10::cuda::get_cuda_async_error_suffix(cuda_error));
-  check_message.append(error_log_suffix);
-  check_message.push_back('\n');
-  if (include_device_assertions) {
-    check_message.append(c10_retrieve_device_side_assertion_info());
-  } else {
-    check_message.append(
-        "Device-side assertions were explicitly omitted for this error check; the error probably arose while initializing the DSA handlers.");
+  try {
+    check_message.append("CUDA error: ");
+    if (cuda_error == cudaSuccess) {
+      check_message.append("device-side assertion");
+    } else {
+      // Guard defensively against a null description.
+      if (const char* error_string = cudaGetErrorString(cuda_error)) {
+        check_message.append(error_string);
+      } else {
+        check_message.append("unknown error (status ");
+        check_message.append(std::to_string(err));
+        check_message.push_back(')');
+      }
+      check_message.append(c10::cuda::get_cuda_error_help(cuda_error));
+      check_message.append(c10::cuda::get_cuda_async_error_suffix(cuda_error));
+    }
+    check_message.append(error_log_suffix);
+    check_message.push_back('\n');
+    if (include_device_assertions) {
+      check_message.append(c10_retrieve_device_side_assertion_info());
+    } else {
+      check_message.append(
+          "Device-side assertions were explicitly omitted for this error check; the error probably arose while initializing the DSA handlers.");
+    }
+  } catch (const std::exception& error) {
+    const char* failure =
+        cuda_error == cudaSuccess ? "device-side assertion" : "runtime failure";
+    std::fprintf(
+        stderr,
+        "CUDA error: %s at %s:%u in %s (CUDA status %d); "
+        "message formatting failed: %s\n",
+        failure,
+        filename ? filename : "<unknown file>",
+        line_number,
+        function_name ? function_name : "<unknown function>",
+        err,
+        error.what());
+    // Preserve details already collected. The diagnostic above is available
+    // even if allocating the exception or its message fails.
+    check_message.append("\nCUDA error: ");
+    check_message.append(failure);
+    check_message.append(" (error message formatting failed)");
   }
 #endif
   throw c10::AcceleratorError(
