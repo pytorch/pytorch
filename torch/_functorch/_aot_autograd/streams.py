@@ -1,3 +1,4 @@
+import functools
 import operator
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -435,6 +436,100 @@ def _expand_multi_output_deps(
     return expanded
 
 
+def _user_rewrite_pred(
+    dep: Node,
+    visited: set[Node],
+    partition_scoped_deps: set[Node],
+    sync_is_bwd: bool,
+) -> Callable[[Node], bool]:
+    """Return whether a user of dep is rewired to dep's passthrough at the sync.
+
+    ``visited`` holds the nodes at or before the sync in graph order.
+    """
+    if dep in partition_scoped_deps:
+
+        def pred(user: Node) -> bool:
+            if user in visited:
+                return False
+            if user.op == "output":
+                return sync_is_bwd
+            return is_bwd_node(user) == sync_is_bwd
+
+        return pred
+
+    dep_is_bwd = is_bwd_node(dep)
+
+    def pred(user: Node) -> bool:
+        return user not in visited and (user.op != "output" or dep_is_bwd)
+
+    return pred
+
+
+def _insert_passthrough_getitems(
+    graph: torch.fx.Graph,
+    control_deps_node: Node,
+    deps: list[Node],
+    visited: set[Node],
+) -> dict[Node, Node]:
+    """Insert a getitem of control_deps_node for each dep it passes through.
+
+    Returns the map from each dep to its getitem.
+    """
+    replacements: dict[Node, Node] = {}
+    with graph.inserting_after(control_deps_node):
+        for i, dep in enumerate(deps):
+            getitem_node = graph.call_function(
+                operator.getitem,
+                args=(control_deps_node, i + 1),  # +1 because index 0 is sync result
+            )
+            getitem_node.meta.update(dep.meta)
+            # The getitem is a passthrough projection of an existing value, not
+            # a node that *produces* an unbacked symbol - the original ``dep``
+            # (still inside the subgraph) is the binding site. Leaving the
+            # binding on the getitem trips Inductor's run_node assertion that
+            # ``new_unbacked_defs >= renamed_unbacked_bindings``.
+            getitem_node.meta.pop("unbacked_bindings", None)
+            replacements[dep] = getitem_node
+            visited.add(getitem_node)
+    return replacements
+
+
+def _rewire_users_after_sync(
+    replacements: dict[Node, Node],
+    control_deps_node: Node,
+    user_rewrite_pred: Callable[[Node], Callable[[Node], bool]],
+    partition_scoped_deps: set[Node],
+) -> None:
+    """Point the users of each dep that run after the sync at its passthrough."""
+    # Replace uses of dependencies that come after sync_node.
+    # Use map_arg to handle nested structures (e.g. output node's list args).
+    for dep, getitem_node in replacements.items():
+        pred = user_rewrite_pred(dep)
+        for user in list(dep.users.keys()):
+            if user is control_deps_node:
+                continue
+            if not pred(user):
+                continue
+
+            def _replace(n: Node) -> Node:
+                return getitem_node if n is dep else n
+
+            if (
+                user.op == "call_function"
+                and user.target is torch.ops.aten.copy_.default
+                and user.args[0] is dep
+                and dep.op == "placeholder"
+                and dep in partition_scoped_deps
+            ):
+                # AOT functionalization leaves keep_input_mutations epilogue
+                # copy_ as the only writer of a partition-scoped placeholder.
+                # Preserve the destination identity used by mutation bookkeeping.
+                user.args = (dep, *map_arg(user.args[1:], _replace))
+            else:
+                user.args = map_arg(user.args, _replace)
+            user.kwargs = map_arg(user.kwargs, _replace)
+
+
 def _wrap_sync_node(
     gm: torch.fx.GraphModule,
     sync_node: Node,
@@ -460,37 +555,23 @@ def _wrap_sync_node(
     if partition_scoped_deps is None:
         partition_scoped_deps = set()
 
-    sync_is_bwd = is_bwd_node(sync_node)
-
-    def _user_rewrite_pred(dep: Node) -> Callable[[Node], bool]:
-        if dep in partition_scoped_deps:
-
-            def pred(user: Node) -> bool:
-                if user in visited:
-                    return False
-                if user.op == "output":
-                    return sync_is_bwd
-                return is_bwd_node(user) == sync_is_bwd
-
-            return pred
-
-        dep_is_bwd = is_bwd_node(dep)
-
-        def pred(user: Node) -> bool:
-            return user not in visited and (user.op != "output" or dep_is_bwd)
-
-        return pred
+    user_rewrite_pred = functools.partial(
+        _user_rewrite_pred,
+        visited=visited,
+        partition_scoped_deps=partition_scoped_deps,
+        sync_is_bwd=is_bwd_node(sync_node),
+    )
 
     # Use dep.users to find deps with uses after the sync — avoids a forward walk.
     deps_with_uses_after_sync = []
     for dep in deps_before_sync:
-        pred = _user_rewrite_pred(dep)
+        pred = user_rewrite_pred(dep)
         if any(pred(user) for user in dep.users):
             deps_with_uses_after_sync.append(dep)
 
     # Pass the getitems of multi-output nodes through instead of their containers.
     deps_with_uses_after_sync = _expand_multi_output_deps(
-        deps_with_uses_after_sync, visited, sync_node, _user_rewrite_pred
+        deps_with_uses_after_sync, visited, sync_node, user_rewrite_pred
     )
 
     # Create subgraph that executes sync and passes through only used dependencies
@@ -533,50 +614,12 @@ def _wrap_sync_node(
     control_deps_node.meta["val"] = sg_val if isinstance(sg_val, tuple) else (sg_val,)
 
     # Create getitem nodes only for dependencies that have uses after sync
-    replacements: dict[Node, Node] = {}
-    with graph.inserting_after(control_deps_node):
-        for i, dep in enumerate(deps_with_uses_after_sync):
-            getitem_node = graph.call_function(
-                operator.getitem,
-                args=(control_deps_node, i + 1),  # +1 because index 0 is sync result
-            )
-            getitem_node.meta.update(dep.meta)
-            # The getitem is a passthrough projection of an existing value, not
-            # a node that *produces* an unbacked symbol - the original ``dep``
-            # (still inside the subgraph) is the binding site. Leaving the
-            # binding on the getitem trips Inductor's run_node assertion that
-            # ``new_unbacked_defs >= renamed_unbacked_bindings``.
-            getitem_node.meta.pop("unbacked_bindings", None)
-            replacements[dep] = getitem_node
-            visited.add(getitem_node)
-
-    # Replace uses of dependencies that come after sync_node.
-    # Use map_arg to handle nested structures (e.g. output node's list args).
-    for dep, getitem_node in replacements.items():
-        pred = _user_rewrite_pred(dep)
-        for user in list(dep.users.keys()):
-            if user is control_deps_node:
-                continue
-            if not pred(user):
-                continue
-
-            def _replace(n: Node) -> Node:
-                return getitem_node if n is dep else n
-
-            if (
-                user.op == "call_function"
-                and user.target is torch.ops.aten.copy_.default
-                and user.args[0] is dep
-                and dep.op == "placeholder"
-                and dep in partition_scoped_deps
-            ):
-                # AOT functionalization leaves keep_input_mutations epilogue
-                # copy_ as the only writer of a partition-scoped placeholder.
-                # Preserve the destination identity used by mutation bookkeeping.
-                user.args = (dep, *map_arg(user.args[1:], _replace))
-            else:
-                user.args = map_arg(user.args, _replace)
-            user.kwargs = map_arg(user.kwargs, _replace)
+    replacements = _insert_passthrough_getitems(
+        graph, control_deps_node, deps_with_uses_after_sync, visited
+    )
+    _rewire_users_after_sync(
+        replacements, control_deps_node, user_rewrite_pred, partition_scoped_deps
+    )
 
     # Remove original sync node
     sync_node.replace_all_uses_with(control_deps_node)
