@@ -292,23 +292,12 @@ def _module_level_names(tree: ast.Module) -> set[str]:
     return names
 
 
-def _compose_standalone_module(
-    inner_python: str, captured: list[GeneratedSource], inner_call_obj: Any
-) -> str:
-    """Compose the inner Inductor ``call`` with AOTAutograd's captured runtime
-    wrappers into one standalone module exposing ``call(flat_inputs) -> outputs``.
-
-    Every wrapper (chain wrappers and the orchestration) is spliced as a real top-level
-    ``def`` with its closed-over globals hoisted to module-scope assignments (resolved
-    here). They are chained by name in the SAME nesting the runtime builds: the
-    orchestration is invoked with the INNER InductorWrapper chain head (subclass / RNG)
-    as its inner, and any OUTER ``CompilerWrapper`` (dedup / synthetic base, applied
-    AROUND the orchestration in ``graph_compile._aot_stage2c_make_inference_function``)
-    wraps a single-arg adapter over the orchestration.
-
-    ``inner_call_obj`` is the placeholder the capture pass returned for the inner call;
-    its identity is authoritative (see the note at the inner-call site below).
-    """
+def _select_forward_wrappers(
+    captured: list[GeneratedSource],
+) -> tuple[GeneratedSource, list[GeneratedSource]]:
+    """Return the target graph's forward orchestration wrapper and its other captured
+    wrappers, rejecting backward wrappers and any capture without exactly one
+    orchestration."""
     # The capture sink is duration-scoped over the inner inductor compile, with no
     # originating-graph id at install time, so a re-entrant on-thread AOTAutograd /
     # inductor lowering during that window that codegen's wrappers into THIS sink would
@@ -318,19 +307,19 @@ def _compose_standalone_module(
     # identity (origin_id), which separates such a foreign lowering when it ran under a
     # DISTINCT TracingContext. A same-context re-entrant lowering reuses the ambient
     # TracingContext via try_get() and so shares this origin_id; that case is instead
-    # caught by the orchestration count/wiring guards below (a second orchestration trips
-    # the len() != 1 check). Filter to the target graph's origin before composing. The
-    # target is the origin of the LAST captured orchestration wrapper: a foreign lowering
-    # appends its orchestration before the outer one finishes, so the final orchestration
-    # is always the outer/target one.
+    # caught by the orchestration count guard below or the composer's wiring guard (a
+    # second orchestration trips the len() != 1 check). Filter to the target graph's
+    # origin before composing. The target is the origin of the LAST captured
+    # orchestration wrapper: a foreign lowering appends its orchestration before the
+    # outer one finishes, so the final orchestration is always the outer/target one.
     orchestrations = [
         g for g in captured if g.artifact_name == "runtime_wrapper_orchestration"
     ]
     if orchestrations:
         # target_origin is None only without an ambient TracingContext, which the real
         # precompile path never hits (capture always runs under one); in that defensive
-        # case the filter keeps every None-origin wrapper and the count/wiring guards
-        # below remain the backstop.
+        # case the filter keeps every None-origin wrapper and the count guard below and
+        # the composer's wiring guard remain the backstop.
         target_origin = orchestrations[-1].origin_id
         captured = [g for g in captured if g.origin_id == target_origin]
 
@@ -355,14 +344,10 @@ def _compose_standalone_module(
             f"orchestration wrapper, captured {len(orchestration)}."
         )
     orch = orchestration[0]
-    non_orch = [g for g in captured if g is not orch]
+    return orch, [g for g in captured if g is not orch]
 
-    # The generated ``call`` invokes the orchestration POSITIONALLY by its own name (see
-    # the bottom of this function): _runtime_wrapper(chain_head, contextlib.nullcontext,
-    # lambda: None, flat_inputs). That mapping is hardcoded to the codegen'd signature in
-    # runtime_wrappers.py (``def _runtime_wrapper(_compiled_fn_, _first_ctx_,
-    # _on_before_call_, args)``). Verify the captured signature still matches so a future
-    # rename/reorder fails loudly here instead of silently passing wrong arguments.
+
+def _check_orchestration_signature(orch: GeneratedSource) -> None:
     expected_orch_params = ["_compiled_fn_", "_first_ctx_", "_on_before_call_", "args"]
     orch_def = next(
         (
@@ -392,6 +377,34 @@ def _compose_standalone_module(
             f"changed (expected {expected_orch_params}, got {orch_params}); the "
             "standalone module invokes it positionally and must be updated to match."
         )
+
+
+def _compose_standalone_module(
+    inner_python: str, captured: list[GeneratedSource], inner_call_obj: Any
+) -> str:
+    """Compose the inner Inductor ``call`` with AOTAutograd's captured runtime
+    wrappers into one standalone module exposing ``call(flat_inputs) -> outputs``.
+
+    Every wrapper (chain wrappers and the orchestration) is spliced as a real top-level
+    ``def`` with its closed-over globals hoisted to module-scope assignments (resolved
+    here). They are chained by name in the SAME nesting the runtime builds: the
+    orchestration is invoked with the INNER InductorWrapper chain head (subclass / RNG)
+    as its inner, and any OUTER ``CompilerWrapper`` (dedup / synthetic base, applied
+    AROUND the orchestration in ``graph_compile._aot_stage2c_make_inference_function``)
+    wraps a single-arg adapter over the orchestration.
+
+    ``inner_call_obj`` is the placeholder the capture pass returned for the inner call;
+    its identity is authoritative (see the note at the inner-call site below).
+    """
+    orch, non_orch = _select_forward_wrappers(captured)
+
+    # The generated ``call`` invokes the orchestration POSITIONALLY by its own name (see
+    # the bottom of this function): _runtime_wrapper(chain_head, contextlib.nullcontext,
+    # lambda: None, flat_inputs). That mapping is hardcoded to the codegen'd signature in
+    # runtime_wrappers.py (``def _runtime_wrapper(_compiled_fn_, _first_ctx_,
+    # _on_before_call_, args)``). Verify the captured signature still matches so a future
+    # rename/reorder fails loudly here instead of silently passing wrong arguments.
+    _check_orchestration_signature(orch)
 
     helper_table = _known_helper_table()
     # Every wrapper is inlined (below) as a real def at module scope under its OWN codegen'd
