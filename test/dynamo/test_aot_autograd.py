@@ -2365,6 +2365,173 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             self.assertEqual(b2_after_hit, b2_after_hit_ref)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
 
+    def test_synthetic_base_metadata_guard(self):
+        def f(a, b):
+            a.add_(1)
+            return a[-1], b * 2
+
+        for backend in ("aot_eager", "inductor"):
+            with self.subTest(backend=backend):
+                torch._dynamo.reset()
+                cnt = CompileCounterWithBackend(backend)
+                opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+
+                x = torch.arange(4.0)
+                x_ref = x.clone()
+                self.assertEqual(opt_f(x, x[1:]), f(x_ref, x_ref[1:]))
+                self.assertEqual(x, x_ref)
+                self.assertEqual(cnt.frame_count, 1)
+
+                # Same input metadata, but the shared base is larger.
+                buf = torch.arange(8.0)
+                buf_ref = buf.clone()
+                self.assertEqual(
+                    opt_f(buf[:4], buf[1:4]), f(buf_ref[:4], buf_ref[1:4])
+                )
+                self.assertEqual(buf, buf_ref)
+                self.assertEqual(cnt.frame_count, 2)
+
+    def test_synthetic_base_metadata_guard_requires_grad(self):
+        def f(a, b):
+            a.add_(1)
+            return a[-1], b * 2
+
+        for backend in ("aot_eager", "inductor"):
+            with self.subTest(backend=backend):
+                torch._dynamo.reset()
+                cnt = CompileCounterWithBackend(backend)
+                opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+
+                x1 = torch.arange(4.0, requires_grad=True)
+                base1 = x1 * 1.0
+                out1 = opt_f(base1, base1[1:])
+                (out1[0] + out1[1].sum()).backward()
+
+                x1_ref = torch.arange(4.0, requires_grad=True)
+                base1_ref = x1_ref * 1.0
+                ref1 = f(base1_ref, base1_ref[1:])
+                (ref1[0] + ref1[1].sum()).backward()
+                self.assertEqual(out1, ref1)
+                self.assertEqual(x1.grad, x1_ref.grad)
+                self.assertEqual(cnt.frame_count, 1)
+
+                x2 = torch.arange(8.0, requires_grad=True)
+                base2 = x2 * 1.0
+                out2 = opt_f(base2[:4], base2[1:4])
+                (out2[0] + out2[1].sum()).backward()
+
+                x2_ref = torch.arange(8.0, requires_grad=True)
+                base2_ref = x2_ref * 1.0
+                ref2 = f(base2_ref[:4], base2_ref[1:4])
+                (ref2[0] + ref2[1].sum()).backward()
+                self.assertEqual(out2, ref2)
+                self.assertEqual(x2.grad, x2_ref.grad)
+                self.assertEqual(cnt.frame_count, 2)
+
+    def test_synthetic_base_storage_size_guard(self):
+        def f(a, b):
+            a.add_(1)
+            return a[-1], b * 2
+
+        def make_inputs(storage_size):
+            buf = torch.arange(float(storage_size))
+            storage = buf.untyped_storage()
+            a = torch.empty(0, dtype=torch.float32).set_(storage, 0, (4,), (1,))
+            b = torch.empty(0, dtype=torch.float32).set_(storage, 0, (4,), (1,))
+            return buf, a, b
+
+        for backend in ("aot_eager", "inductor"):
+            with self.subTest(backend=backend):
+                torch._dynamo.reset()
+                cnt = CompileCounterWithBackend(backend)
+                opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+
+                # Inputs share storage but have no ._base, so the synthetic base
+                # is built from the storage and its size is the storage size.
+                buf, a, b = make_inputs(4)
+                buf_ref, a_ref, b_ref = make_inputs(4)
+                self.assertEqual(opt_f(a, b), f(a_ref, b_ref))
+                self.assertEqual(buf, buf_ref)
+                self.assertEqual(cnt.frame_count, 1)
+
+                # Same input metadata, but the shared storage is larger.
+                buf8, a8, b8 = make_inputs(8)
+                buf8_ref, a8_ref, b8_ref = make_inputs(8)
+                self.assertEqual(opt_f(a8, b8), f(a8_ref, b8_ref))
+                self.assertEqual(buf8, buf8_ref)
+                self.assertEqual(cnt.frame_count, 2)
+
+    def test_synthetic_base_metadata_guard_cache(self):
+        from torch._dynamo.utils import counters
+        from torch._inductor import config as inductor_config
+        from torch._inductor.utils import fresh_cache
+
+        def f(a, b):
+            a.add_(1)
+            return a[-1], b * 2
+
+        with (
+            fresh_cache(),
+            inductor_config.patch("fx_graph_cache", True),
+            torch._functorch.config.patch(
+                enable_autograd_cache=True, strict_autograd_cache=True
+            ),
+        ):
+            counters.clear()
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend="inductor", fullgraph=True)
+
+            x = torch.arange(4.0)
+            x_ref = x.clone()
+            self.assertEqual(opt_f(x, x[1:]), f(x_ref, x_ref[1:]))
+            self.assertEqual(x, x_ref)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+            # Reset Dynamo so the next call loads from AOTAutogradCache.
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend="inductor", fullgraph=True)
+            x_hit = torch.arange(4.0)
+            x_hit_ref = x_hit.clone()
+            self.assertEqual(opt_f(x_hit, x_hit[1:]), f(x_hit_ref, x_hit_ref[1:]))
+            self.assertEqual(x_hit, x_hit_ref)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+            # A larger base must not reuse the cached entry.
+            buf = torch.arange(8.0)
+            buf_ref = buf.clone()
+            self.assertEqual(opt_f(buf[:4], buf[1:4]), f(buf_ref[:4], buf_ref[1:4]))
+            self.assertEqual(buf, buf_ref)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+            def make_inputs(storage_size):
+                buf = torch.arange(float(storage_size))
+                storage = buf.untyped_storage()
+                a = torch.empty(0, dtype=torch.float32).set_(storage, 0, (4,), (1,))
+                b = torch.empty(0, dtype=torch.float32).set_(storage, 0, (4,), (1,))
+                return buf, a, b
+
+            # Inputs without ._base build the synthetic base from the storage,
+            # so a different storage size must produce a different cache key.
+            buf, a, b = make_inputs(4)
+            buf_ref, a_ref, b_ref = make_inputs(4)
+            self.assertEqual(opt_f(a, b), f(a_ref, b_ref))
+            self.assertEqual(buf, buf_ref)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+            torch._dynamo.reset()
+            opt_f = torch.compile(f, backend="inductor", fullgraph=True)
+            buf_hit, a_hit, b_hit = make_inputs(4)
+            buf_hit_ref, a_hit_ref, b_hit_ref = make_inputs(4)
+            self.assertEqual(opt_f(a_hit, b_hit), f(a_hit_ref, b_hit_ref))
+            self.assertEqual(buf_hit, buf_hit_ref)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+
+            buf8, a8, b8 = make_inputs(8)
+            buf8_ref, a8_ref, b8_ref = make_inputs(8)
+            self.assertEqual(opt_f(a8, b8), f(a8_ref, b8_ref))
+            self.assertEqual(buf8, buf8_ref)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+
     def test_inputs_overlapping_with_mutation_stress(self):
         # Stress test for the StorageOverlapPartition guard.
         #

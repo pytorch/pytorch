@@ -608,6 +608,48 @@ def _collect_aliased_input_storage_offsets(
     return tuple(aliased_offsets)
 
 
+def _collect_aliased_input_base_metadata(
+    example_inputs: Sequence[Any],
+) -> tuple[tuple[int, tuple[Any, ...]], ...]:
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+    storage_ref_to_idx: dict[StorageWeakRef, list[int]] = collections.defaultdict(list)
+    for i, inp in enumerate(example_inputs):
+        if (
+            not isinstance(inp, torch.Tensor)
+            or is_traceable_wrapper_subclass(inp)
+            or not torch._C._has_storage(inp)
+        ):
+            continue
+        storage_ref_to_idx[StorageWeakRef(inp.untyped_storage())].append(i)
+
+    base_metadata: list[tuple[int, tuple[Any, ...]]] = []
+    for indices in storage_ref_to_idx.values():
+        if len(indices) <= 1:
+            continue
+        for i in indices:
+            inp = example_inputs[i]
+            base = inp._base
+            if base is None:
+                # merge_view_inputs builds the synthetic base from the shared
+                # storage, so its size depends on the storage size.
+                base_metadata.append((i, ("storage", inp.untyped_storage().size())))
+            else:
+                base_metadata.append(
+                    (
+                        i,
+                        (
+                            "base",
+                            tuple(base.size()),
+                            tuple(base.stride()),
+                            base.storage_offset(),
+                        ),
+                    )
+                )
+    return tuple(base_metadata)
+
+
 class AOTAutogradCacheDetails(FxGraphHashDetails):
     """
     Object to capture all the details for a dynamo graph module relevant to computing
@@ -705,6 +747,11 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         # safe for non-aliased inputs, but AOTSyntheticBaseWrapper bakes concrete
         # storage offsets into synthetic-base views when inputs share storage.
         self.aliased_input_storage_offsets = _collect_aliased_input_storage_offsets(
+            example_inputs
+        )
+        # The synthetic base is a graph input, and its metadata (or absence) is
+        # not captured by the aliased inputs' own metadata.
+        self.aliased_input_base_metadata = _collect_aliased_input_base_metadata(
             example_inputs
         )
         # Input aliasing decides whether AOTAutograd builds synthetic bases, so

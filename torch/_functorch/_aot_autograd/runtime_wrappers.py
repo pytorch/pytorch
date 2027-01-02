@@ -1833,6 +1833,102 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     # Reused in post_compile so both cache misses and AOTAutogradCache hits
     # install Dynamo STORAGE_OFFSET guards.
     concrete_storage_offset_source_indices: list[int] = field(default_factory=list)
+    # Per aliased input, the source index and either None when the input had no
+    # ._base or (ndim, concrete_sizes, concrete_strides, concrete_offset) for
+    # its ._base. The synthetic base is a graph input whose metadata is not
+    # covered by the inputs' own guards, so guard it explicitly in post_compile.
+    # Inputs with no ._base also guard their storage size, which determines the
+    # size of the synthetic base built from that storage.
+    base_metadata_guard_specs: list[
+        tuple[
+            int,
+            tuple[int, tuple[bool, ...], tuple[bool, ...], bool] | None,
+        ]
+    ] = field(default_factory=list)
+
+    def _install_synthetic_base_metadata_guards(
+        self,
+        aot_config: AOTConfig,
+    ) -> None:
+        # The synthetic base is traced with the metadata of the aliased inputs'
+        # ._base (or a freshly made placeholder when none of them has one).
+        # Guard both whether a ._base exists and its concrete metadata, since
+        # neither the inputs' TENSOR_MATCH guards nor the overlap guards cover it.
+        sources = aot_config.aot_autograd_arg_pos_to_source
+        if (
+            not self.base_metadata_guard_specs
+            or TracingContext.try_get() is None
+            or not sources
+        ):
+            return
+
+        from torch._dynamo.guards import GuardBuilder, install_guard
+        from torch._dynamo.source import (
+            AttrSource,
+            CallFunctionNoArgsSource,
+            is_constant_source,
+            TensorProperty,
+            TensorPropertySource,
+        )
+
+        for source_idx, base_spec in self.base_metadata_guard_specs:
+            if source_idx >= len(sources):
+                continue
+            source = sources[source_idx]
+            if (
+                source is None
+                or not source.subguards_allowed()
+                or is_constant_source(source)
+            ):
+                continue
+            base_source = AttrSource(source, "_base")
+            if base_spec is None:
+                install_guard(
+                    base_source.make_guard(GuardBuilder.NONE_MATCH),
+                    recompile_hint="aliased input gained a ._base tensor",
+                )
+                # With no ._base, merge_view_inputs builds the synthetic base
+                # from the shared storage, so its size is the storage size.
+                storage_size_source = CallFunctionNoArgsSource(
+                    AttrSource(
+                        CallFunctionNoArgsSource(AttrSource(source, "untyped_storage")),
+                        "size",
+                    )
+                )
+                install_guard(
+                    storage_size_source.make_guard(GuardBuilder.EQUALS_MATCH),
+                    recompile_hint=(
+                        "storage size changed for aliased input with no ._base"
+                    ),
+                )
+                continue
+            ndim, concrete_sizes, concrete_strides, concrete_offset = base_spec
+            install_guard(
+                AttrSource(base_source, "ndim").make_guard(GuardBuilder.EQUALS_MATCH),
+                recompile_hint="ndim changed for aliased input's ._base",
+            )
+            for dim in range(ndim):
+                if concrete_sizes[dim]:
+                    install_guard(
+                        TensorPropertySource(
+                            base_source, TensorProperty.SIZE, dim
+                        ).make_guard(GuardBuilder.EQUALS_MATCH),
+                        recompile_hint="size changed for aliased input's ._base",
+                    )
+                if concrete_strides[dim]:
+                    install_guard(
+                        TensorPropertySource(
+                            base_source, TensorProperty.STRIDE, dim
+                        ).make_guard(GuardBuilder.EQUALS_MATCH),
+                        recompile_hint="stride changed for aliased input's ._base",
+                    )
+            if concrete_offset:
+                install_guard(
+                    TensorPropertySource(
+                        base_source, TensorProperty.STORAGE_OFFSET
+                    ).make_guard(GuardBuilder.EQUALS_MATCH),
+                    recompile_hint="storage_offset changed for aliased input's ._base",
+                )
 
     def _install_synthetic_base_storage_offset_guards(
         self,
@@ -1976,6 +2072,32 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 )
                 self.concrete_storage_offset_source_indices.append(source_idx)
 
+        self.base_metadata_guard_specs = []
+        for group in self.base_groups.values():
+            for orig_idx in group:
+                view_tensor = flat_args[orig_idx]
+                if not isinstance(view_tensor, Tensor):
+                    continue
+                desc = flat_args_descs[orig_idx]
+                source_idx = (
+                    desc.idx + aot_config.num_params_buffers
+                    if isinstance(desc, PlainAOTInput)
+                    else orig_idx
+                )
+                base = view_tensor._base
+                if base is None:
+                    self.base_metadata_guard_specs.append((source_idx, None))
+                    continue
+                concrete_sizes = tuple(isinstance(s, int) for s in base.size())
+                concrete_strides = tuple(isinstance(s, int) for s in base.stride())
+                concrete_offset = isinstance(base.storage_offset(), int)
+                self.base_metadata_guard_specs.append(
+                    (
+                        source_idx,
+                        (base.ndim, concrete_sizes, concrete_strides, concrete_offset),
+                    )
+                )
+
         self.aliased_arg_idx_with_metadata_mutations = (
             aliased_arg_idx_with_metadata_mutations
         )
@@ -2067,6 +2189,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             return compiled_fn
 
         self._install_synthetic_base_storage_offset_guards(aot_config)
+        self._install_synthetic_base_metadata_guards(aot_config)
 
         from .codegen import PySourceBuilder
 
