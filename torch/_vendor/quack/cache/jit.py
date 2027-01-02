@@ -44,12 +44,24 @@ LOCK_TIMEOUT = 60
 CacheInfo = namedtuple("CacheInfo", ["hits", "misses", "maxsize", "currsize"])
 
 
+def _cache_user() -> str:
+    """Username for the default cache path, or a uid fallback if unavailable."""
+    try:
+        return getuser()
+    except (KeyError, OSError):
+        # No passwd entry and no LOGNAME/USER/LNAME/USERNAME (e.g. docker --user <uid>).
+        getuid = getattr(os, "getuid", None)
+        return f"uid_{getuid()}" if callable(getuid) else "unknown_user"
+
+
 def get_cache_path() -> Path:
     cache_root = _state.get_cache_dir()
     if cache_root is not None:
         cache_dir = Path(cache_root)
     else:
-        cache_dir = Path(tempfile.gettempdir()) / getuser() / "torch_vendor_quack_cache"
+        cache_dir = (
+            Path(tempfile.gettempdir()) / _cache_user() / "torch_vendor_quack_cache"
+        )
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir
 
