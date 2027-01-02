@@ -13344,6 +13344,67 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 check_randperm_write(self, write, [base], view=view)
                 assertGeneratedKernelCountEqual(self, kernels)
 
+    def test_inplace_write_reads_target_through_dtype_view(self):
+        # x.view(torch.int16) is a fallback kernel, whose output is the memory
+        # of x under another name. A write to x whose value reads that name at
+        # another position needs the value in a buffer of its own first.
+        def halves(x):
+            return x.view(torch.int16)[..., ::2].to(torch.float32) + 1.0
+
+        def add(x):
+            x.add_(halves(x).transpose(0, 1).reshape(x.shape))
+            return x
+
+        def foreach_add(x):
+            torch._foreach_add_([x], [halves(x).transpose(0, 1).reshape(x.shape)])
+            return x
+
+        def copy_flipped(x):
+            x.copy_(halves(x).flip(0))
+            return x
+
+        def index_put(x):
+            idx = torch.arange(x.size(0) - 1, -1, -1, device=x.device)
+            x.index_put_((idx,), halves(x))
+            return x
+
+        def copy_after_index_put(x):
+            # The view is taken after a first mutation has renamed x. The factor
+            # changes the low halves too, which times 2.0 would leave alone.
+            x.index_put_((torch.arange(x.size(0), device=x.device),), x * 3.0)
+            x.copy_(halves(x).flip(0))
+            return x
+
+        # On a GPU tensors this small come out right even when one kernel reads
+        # and writes x, so count the kernels too: one computes the value, one
+        # writes it. Halide needs one more for the values of the first index_put_,
+        # and can't compile an index_put_ at descending arange indices.
+        halide = is_halide_backend(self.device)
+        for fn, kernels in (
+            (add, 2),
+            (foreach_add, 2),
+            (copy_flipped, 2),
+            (index_put, 2),
+            (copy_after_index_put, 4 if halide else 3),
+        ):
+            if halide and fn is index_put:
+                continue
+            with self.subTest(fn=fn.__name__):
+                self.common(fn, (torch.randn(8, 4, 16),), check_lowp=False)
+                assertGeneratedKernelCountEqual(self, kernels)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_dtype_view(self):
+        # https://github.com/pytorch/pytorch/issues/210648
+        # The view is the memory of x under another name.
+        def write(x, idx, idx2):
+            halves = x.view(torch.int16)[1:, : x.shape[1]]
+            x.index_put_((idx,), halves.to(torch.float32))
+
+        check_randperm_write(self, write, [torch.randn(16, 8, device=self.device)])
+        assertGeneratedKernelCountEqual(self, 2)
+
     @skipCPUIf(True, "requires Triton atomic_or on tl.int1")
     @skip_if_pallas
     def test_index_put_bool_accumulate(self):

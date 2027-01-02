@@ -5493,7 +5493,9 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
                 )
             return False
 
-        if ir.try_get_name(self) in values.get_read_names():
+        name = ir.try_get_name(self)
+        sharing = V.graph.buffers_sharing_memory(name) if name is not None else ()
+        if any(read in sharing for read in values.get_read_names()):
             # Fix issue: https://github.com/pytorch/pytorch/issues/138908
             # When self and values have memory overlapping, indices may
             # contain duplicate values, potentially causing incorrect results since

@@ -6101,10 +6101,15 @@ def reads_only_where_it_writes(
     with allow_accessing_flexible_strides():
         read_writes = extract_read_writes(body, ranges)
     (write,) = read_writes.writes
+    # The output of a fallback view op (aten.view.dtype, say) is the memory of
+    # dst under another name, and its index may count other elements.
+    sharing = V.graph.buffers_sharing_memory(name)
     return all(
-        isinstance(read, dependencies.MemoryDep) and read.index == write.index
+        read.name == name
+        and isinstance(read, dependencies.MemoryDep)
+        and read.index == write.index
         for read in read_writes.reads
-        if read.name == name
+        if read.name in sharing
     )
 
 
