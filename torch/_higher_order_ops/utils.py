@@ -49,11 +49,11 @@ class UnsupportedAliasMutationException(RuntimeError):
     reason: str
 
 
-def _ignore_fresh_unbacked_symbols(
+def _maybe_ignore_fresh_unbacked_symbols(
     mode: FakeTensorMode | CppFakeTensorMode,
 ) -> AbstractContextManager[None]:
-    # Only suppress symbols local to the subgraph. Symbols created for the
-    # higher-order op's outputs must remain visible to the enclosing graph.
+    # Reusing a traced subgraph should not register its local symbols again.
+    # Callers that create new output symbols must do so outside this scope.
     if mode.shape_env is None:
         return nullcontext()
     return mode.shape_env.ignore_fresh_unbacked_symbols()
@@ -1413,7 +1413,7 @@ def register_fake(hop, fn=None, *, skip_cache=False):
                 args_spec,
             )
             args, kwargs = pytree.tree_unflatten(flat_args, args_spec)
-            with mode, _ignore_fresh_unbacked_symbols(mode):
+            with mode, _maybe_ignore_fresh_unbacked_symbols(mode):
                 return func(*args, **kwargs)
 
         registered_hop_fake_fns[hop] = func

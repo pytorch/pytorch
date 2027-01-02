@@ -18,7 +18,7 @@ from torch._C._functorch import (
 from torch._functorch.utils import exposed_in
 from torch._higher_order_ops.utils import (
     _fake_mode_handler,
-    _ignore_fresh_unbacked_symbols,
+    _maybe_ignore_fresh_unbacked_symbols,
     _maybe_run_with_interpreter,
     check_input_alias_and_mutation_return_outputs,
     create_bw_fn,
@@ -392,7 +392,7 @@ def inner(mode, pred, true_fn, false_fn, operands):
 
 @cond_op.py_impl(FakeTensorMode)
 def cond_fake_tensor_mode(mode, pred, true_fn, false_fn, operands):
-    with mode, _ignore_fresh_unbacked_symbols(mode):
+    with mode, _maybe_ignore_fresh_unbacked_symbols(mode):
         flat_true_outs, true_out_spec = pytree.tree_flatten(true_fn(*operands))
         flat_false_outs, false_out_spec = pytree.tree_flatten(false_fn(*operands))
         if true_out_spec != false_out_spec:
