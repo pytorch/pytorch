@@ -15,7 +15,7 @@ import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C._dynamo.guards import compute_overlapping_tensors
 from torch._dynamo.exc import Unsupported
-from torch._dynamo.source import ConstantSource
+from torch._dynamo.source import ConstantSource, LocalSource
 from torch._dynamo.testing import (
     CompileCounter,
     CompileCounterWithBackend,
@@ -2600,6 +2600,39 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
                 for name in lowering.graph_input_names
             ],
             [s0, s0, s0 + 1],
+        )
+
+    def test_partitioner_saves_replaced_symbols_of_saved_sym_nodes_binding(self):
+        # Regression test for #208307: when a directly saved SymInt placeholder
+        # has its raw symbol replaced by a compound expression (s1 -> s0 + 1),
+        # `_extract_fwd_bwd_modules` must also save the binding for the base
+        # symbol `s0`.
+        shape_env = ShapeEnv(should_record_events=False)
+        s0 = shape_env.create_symbol(17, source=LocalSource("depth_len"))
+        s0_sym = shape_env.create_symintnode(s0, hint=17)
+
+        s1 = shape_env.create_symbol(18, source=LocalSource("n_plus_1"))
+        s1_sym = shape_env.create_symintnode(s1, hint=18)
+        shape_env._set_replacement(s1, s0 + 1, "test")
+
+        graph = torch.fx.Graph()
+        s0_node = graph.placeholder("primals_1")
+        s0_node.meta["val"] = s0_sym
+        s1_node = graph.placeholder("primals_2")
+        s1_node.meta["val"] = s1_sym
+        output = graph.output((s0_node, s1_node))
+        output.meta["desc"] = [None, None]
+        joint = torch.fx.GraphModule({}, graph)
+
+        _, bw_graph = _extract_fwd_bwd_modules(joint, [], [s1_node], num_fwd_outputs=1)
+        bw_placeholders = list(bw_graph.graph.find_nodes(op="placeholder"))
+        self.assertEqual(
+            [node.meta["val"].node._expr for node in bw_placeholders],
+            [s1, s0],
+        )
+        self.assertEqual(
+            [node.meta["val"].node.expr for node in bw_placeholders],
+            [s0 + 1, s0],
         )
 
     def test_batched_matmul_inference_mode(self):
