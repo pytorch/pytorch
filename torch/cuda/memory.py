@@ -991,10 +991,23 @@ def _record_memory_history_legacy(
         record_pinned_host_memory,
         record_cuda,
     )
+    if not enabled:
+        _stop_driver_history()
+    elif clear_history and _driver_history is not None:
+        _driver_history.configure(None, True)
+
+
+# CUPTI is loaded only when driver history is requested. This lock serializes
+# reconfiguration; driver callbacks never acquire it.
+if TYPE_CHECKING:
+    from torch.profiler._cuspy.allocation_history import AllocationHistory
+
+_driver_history: "AllocationHistory | None" = None
+_history_lock = threading.RLock()
 
 
 def _record_memory_history(
-    enabled: Literal["state", "all"] | None = "all", *args, **kwargs
+    enabled: Literal["state", "all"] | bool | None = "all", *args, **kwargs
 ) -> None:
     """Enable recording of stack traces associated with memory
     allocations, so you can tell what allocated any piece of memory in
@@ -1059,9 +1072,9 @@ def _record_memory_history(
             `"python"`, include Python, TorchScript, and inductor frames in tracebacks
             `"all"`, additionally include C++ frames
             Defaults to "all".
-        max_entries (int, optional): Keep a maximum of `max_entries`
-            alloc/free events in the recorded history recorded.
-        clear_history (bool, optional): Clear history when enabling, defaults to False.
+        max_entries (int, optional): Maximum number of allocator trace entries.
+        clear_history (bool, optional): Clear allocator traces and any active driver
+            event history when enabling. Defaults to False.
         skip_actions (list[str], optional): List of action types to skip when recording
             memory history. This can be used to reduce memory overhead by excluding
             certain types of events from being recorded. Valid action types are:
@@ -1086,12 +1099,83 @@ def _record_memory_history(
             CUDA device allocator. Set to False (together with
             ``record_pinned_host_memory=True``) to record only host pinned memory.
             Defaults to True.
+        record_cuda_driver (str, optional): Record CUDA driver memory calls and their results from all threads in this process, including requests from libraries
+            such as NCCL. Use ``"bytes"`` or ``"native_stacks"`` with ``enabled="all"``.
+            This takes a Cuspy CUPTI subscription. Concurrent Kineto CUDA profiling
+            can lose GPU activity. Use a separate process for Kineto CUDA traces.
+            With ``record_cuda=False`` only the driver source records CUDA events.
+            The allocator backend must support memory snapshots.
+            ``_snapshot()["cuda_driver_history"]`` retains all captured calls since
+            recording started or history was cleared. Host memory grows with the number
+            of requests, especially when recording native stacks.
+            The source stays enabled across allocator reconfiguration until
+            ``_record_memory_history(None)``. See :ref:`non_pytorch_alloc`.
 
     """
     if isinstance(enabled, bool):
-        return _record_memory_history_legacy(enabled, *args, **kwargs)
+        with _history_lock:
+            return _record_memory_history_legacy(enabled, *args, **kwargs)
     else:
-        return _record_memory_history_impl(enabled, *args, **kwargs)
+        return _record_memory_history_with_driver(enabled, *args, **kwargs)
+
+
+def _record_memory_history_with_driver(
+    enabled: str | None = "all",
+    context: str | None = "all",
+    stacks: str = "all",
+    max_entries: int = sys.maxsize,
+    device: "Device" = None,
+    clear_history: bool = False,
+    compile_context: bool = False,
+    global_record_annotations: bool = False,
+    skip_actions: list[str] | None = None,
+    record_pinned_host_memory: bool = False,
+    record_cuda: bool = True,
+    record_cuda_driver: Literal["bytes", "native_stacks"] | None = None,
+):
+    global _driver_history
+    if record_cuda_driver is not None:
+        if record_cuda_driver not in ("bytes", "native_stacks") or enabled != "all":
+            raise ValueError(
+                'record_cuda_driver requires "bytes" or "native_stacks" and enabled="all"'
+            )
+    with _history_lock:
+        history = _driver_history
+        if history is None and record_cuda_driver is not None:
+            try:
+                from torch.profiler._cuspy.allocation_history import AllocationHistory
+            except (ImportError, OSError) as e:
+                raise RuntimeError(
+                    "CUDA driver memory history requires Linux, CUDA and libcupti >= 13.5, "
+                    "and the NVIDIA cupti-python package"
+                ) from e
+            history = AllocationHistory(record_cuda_driver)
+        try:
+            if history is not None and enabled is not None:
+                history.arm()
+            _record_memory_history_impl(
+                enabled,
+                context,
+                stacks,
+                max_entries,
+                device,
+                clear_history,
+                compile_context,
+                global_record_annotations,
+                skip_actions,
+                record_pinned_host_memory,
+                record_cuda,
+            )
+        except BaseException:
+            if history is not None and history is not _driver_history:
+                _driver_history = history
+                _stop_driver_history()
+            raise
+        if enabled is None:
+            _stop_driver_history()
+        elif history is not None:
+            history.configure(record_cuda_driver, clear_history)
+            _driver_history = history
 
 
 def _record_memory_history_impl(
@@ -1122,7 +1206,14 @@ def _record_memory_history_impl(
     )
 
 
-_record_memory_history.__signature__ = signature(_record_memory_history_impl)  # type: ignore[attr-defined]
+def _stop_driver_history():
+    global _driver_history
+    if _driver_history is not None:
+        _driver_history.close()
+        _driver_history = None
+
+
+_record_memory_history.__signature__ = signature(_record_memory_history_with_driver)  # type: ignore[attr-defined]
 
 
 def _allocation_traceback(data_ptr: int) -> list[dict[str, Any]] | None:
@@ -1150,6 +1241,32 @@ def _snapshot(device: "Device" = None, augment_with_fx_traces=False):
         class Snapshot(TypedDict):
             segments: List[Segment]
             device_traces: List[List[TraceEntry]]
+            cuda_driver_history: NotRequired[DriverHistory]
+
+
+        class DriverHistory(TypedDict):
+            version: int
+            events: List[DriverEvent]
+            errors: int
+
+
+        class DriverEvent(TypedDict):
+            api: str
+            action: str
+            sequence: int
+            time_us: int
+            thread: int
+            result: int
+            context_id: int
+            correlation_id: int
+            duration_ns: NotRequired[int]
+            context_device: NotRequired[int]
+            size: NotRequired[int]
+            addr: NotRequired[int]
+            handle: NotRequired[int]
+            device: NotRequired[int]
+            frames: NotRequired[List[Frame]]
+            # Additional scalar fields depend on the API. See Non-PyTorch allocations.
 
 
         class Segment(TypedDict):
@@ -1245,7 +1362,13 @@ def _snapshot(device: "Device" = None, augment_with_fx_traces=False):
     Returns:
         The Snapshot dictionary object
     """
-    s = _C._cuda_memorySnapshot(None)
+    with _history_lock:
+        s = _C._cuda_memorySnapshot(None)
+        driver_snapshot = (
+            _driver_history.freeze() if _driver_history is not None else None
+        )
+    if driver_snapshot is not None:
+        s["cuda_driver_history"] = driver_snapshot.as_dict()
     if augment_with_fx_traces:
         s = _augment_memory_snapshot_stack_traces(s)  # type: ignore[assignment, arg-type]
     return s

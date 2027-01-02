@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 from __future__ import annotations
 
+import atexit
 import ctypes
 import json
 import logging
@@ -38,6 +39,8 @@ _cuspy_native = _PY_PROFILER._cuspy
 
 if TYPE_CHECKING:
     from typing import Self
+
+    from ._driver_history import DriverCallbacks
 
 logger = logging.getLogger(__name__)
 
@@ -363,8 +366,10 @@ class Cuspy:
         # Per-(domain, cbid) arm refcount, so consumers wanting the same callback over
         # different windows don't disable each other. Enabled on 0->1, disabled on 1->0.
         self._callback_armed: dict[_CallbackKey, int] = {}
+        self._native_armed: set[_CallbackKey] = set()
         self._callback_lock = threading.RLock()
         # Our single CUpti_CallbackFunc trampoline; must outlive the subscription.
+        self._driver_dispatch: DriverCallbacks | None = None
         self._callback_trampoline: Any = None
         self._drain_stop = threading.Event()
         self._drain_and_dispatch_thread: threading.Thread | None = None
@@ -455,7 +460,26 @@ class Cuspy:
         # switchboard and fan out from there. Passing it explicitly -- rather than letting
         # subscribe() fall back to the module-level no-op -- keeps a consumer that swaps that
         # global from clobbering our dispatch.
-        self._callback_trampoline = cupti_python._CB_FUNC(self._dispatch_callback)
+        # Unsubscribe stops future delivery, but callbacks on other threads can
+        # still be returning. Keep their userdata and ctypes fallback alive on
+        # the process-wide singleton across subscription windows.
+        if self._callback_trampoline is None:
+            self._callback_trampoline = cupti_python._CB_FUNC(self._dispatch_callback)
+        callback = self._callback_trampoline
+        kwargs = {}
+        try:
+            from . import _driver_history
+        except ImportError:
+            pass  # Ordinary Cuspy still works on builds without native allocation callbacks.
+        else:
+            if self._driver_dispatch is None:
+                self._driver_dispatch = _driver_history.DriverCallbacks(
+                    cast(int, ctypes.cast(callback, ctypes.c_void_p).value),
+                    self._cupti.get_device_id_fn_address(),
+                )
+                atexit.register(self._retire_driver_dispatch)
+            callback = cupti_python._CB_FUNC(_driver_history.callback_address)
+            kwargs["userdata"] = self._driver_dispatch.userdata
         # (A prior consumer that left CUPTI attached -- e.g. Kineto -- can make
         # cuptiSubscribe_v2 fail with CUPTI_ERROR_MULTIPLE_SUBSCRIBERS; run such consumers
         # with TEARDOWN_CUPTI=1 so they release CUPTI on teardown rather than us finalizing
@@ -465,10 +489,10 @@ class Cuspy:
         try:
             self._subscriber = self._cupti.subscribe(
                 allow_multiple=not self._timestamp_callback_enabled,
-                callback=self._callback_trampoline,
+                callback=callback,
+                **kwargs,
             )
         except cupti_python.CuptiError as e:
-            self._callback_trampoline = None
             if self._timestamp_callback_enabled:
                 # We requested sole-subscriber mode only because the approx-clock timestamp
                 # callback needs it; another CUPTI consumer is likely attached. Point the user
@@ -485,6 +509,11 @@ class Cuspy:
             self._subscriber
         )
         return self._subscriber
+
+    def _retire_driver_dispatch(self) -> None:
+        # Retain the ctypes trampoline until concurrent native callbacks return.
+        if self._driver_dispatch is not None:
+            self._driver_dispatch.retire()
 
     def register_callbacks(self) -> None:
         with type(self)._instance_lock, self._callback_lock:
@@ -550,60 +579,97 @@ class Cuspy:
         non-blocking; ``cbdata`` is the raw ``CUpti_CallbackData`` pointer as an int.
         Exceptions are logged and swallowed.
         """
+        if not callable(fn):
+            raise TypeError("CUPTI callback handler must be callable")
         handler = _CallbackHandler(domain, cbid, fn)
         with self._callback_lock:
             self._ensure_subscribed()
             key = (domain, cbid)
             self._callback_handlers[key] = self._callback_handlers.get(key, ()) + (fn,)
+            self._update_python_forwarding(key)
         return handler
 
     def unregister_callback_handler(self, handler: _CallbackHandler) -> None:
         """Remove a handler from :meth:`register_callback_handler`. Idempotent.
 
-        When the last handler for a ``(domain, cbid)`` goes away the callback is disabled
-        outright, whatever its arm refcount was -- delivering to nobody would cost the
-        application thread for nothing. Releases the shared subscription once no handlers and
-        no activity observers remain.
+        Removing the last Python handler drops all Python arms for that key. A
+        native memory recorder can still hold its own arm. Release the subscriber
+        once all callback and activity consumers have finished.
         """
         key = (handler.domain, handler.cbid)
         with self._callback_lock:
-            remaining = tuple(
-                f for f in self._callback_handlers.get(key, ()) if f is not handler.fn
-            )
-            if remaining:
-                self._callback_handlers[key] = remaining
-            elif self._callback_handlers.pop(key, None) is not None:
-                self._callback_armed.pop(key, None)
-                if self._subscriber is not None:
-                    self._cupti.enable_callback(self._subscriber, *key, False)
+            current = self._callback_handlers.get(key, ())
+            remaining = tuple(f for f in current if f is not handler.fn)
+            if len(remaining) != len(current):
+                if remaining:
+                    self._callback_handlers[key] = remaining
+                else:
+                    self._set_callback_arms(key, 0, key in self._native_armed)
+                    del self._callback_handlers[key]
+                self._update_python_forwarding(key)
         self._release_subscriber_if_idle()
 
+    def _update_python_forwarding(self, key: _CallbackKey) -> None:
+        if self._driver_dispatch is not None:
+            self._driver_dispatch.set_forward(
+                *key, key in self._callback_armed and key in self._callback_handlers
+            )
+
+    def _set_callback_arms(
+        self, key: _CallbackKey, python_refs: int, native: bool
+    ) -> None:
+        # Python scopes share an arm count. The memory recorder holds one independent
+        # native arm, so it cannot wake a registered but disarmed Python consumer.
+        was_enabled = key in self._callback_armed or key in self._native_armed
+        enabled = python_refs > 0 or native
+        if was_enabled != enabled and self._subscriber is not None:
+            self._cupti.enable_callback(self._subscriber, *key, enabled)
+        if python_refs:
+            self._callback_armed[key] = python_refs
+        else:
+            self._callback_armed.pop(key, None)
+        if native:
+            self._native_armed.add(key)
+        else:
+            self._native_armed.discard(key)
+
     def arm_callback(self, domain: int, cbid: int) -> None:
-        """Enable one ``(domain, cbid)`` callback, refcounted: CUPTI is told to enable on the
-        first arm and to disable on the last :meth:`disarm_callback`, so consumers scoping the
-        same callback to different windows don't disable each other."""
+        """Enable a Python callback on the first arm. Count overlapping arms."""
+        key = (domain, cbid)
         with self._callback_lock:
-            subscriber = self._ensure_subscribed()
-            key = (domain, cbid)
-            count = self._callback_armed.get(key, 0)
-            self._callback_armed[key] = count + 1
-            if count == 0:
-                self._cupti.enable_callback(subscriber, domain, cbid, True)
+            self._ensure_subscribed()
+            self._set_callback_arms(
+                key, self._callback_armed.get(key, 0) + 1, key in self._native_armed
+            )
+            self._update_python_forwarding(key)
 
     def disarm_callback(self, domain: int, cbid: int) -> None:
-        """Drop one arm refcount for ``(domain, cbid)``, disabling the callback at zero.
-        No-op when it is not armed."""
+        """Drop one Python arm. Disable CUPTI on the last arm of either kind.
+        No-op when the Python callback is not armed."""
+        key = (domain, cbid)
         with self._callback_lock:
-            key = (domain, cbid)
-            count = self._callback_armed.get(key, 0)
-            if count == 0:
-                return
-            if count > 1:
-                self._callback_armed[key] = count - 1
-                return
-            del self._callback_armed[key]
-            if self._subscriber is not None:
-                self._cupti.enable_callback(self._subscriber, domain, cbid, False)
+            self._set_callback_arms(
+                key,
+                max(0, self._callback_armed.get(key, 0) - 1),
+                key in self._native_armed,
+            )
+            self._update_python_forwarding(key)
+
+    def _arm_native_callback(self, domain: int, cbid: int) -> None:
+        key = (domain, cbid)
+        with self._callback_lock:
+            self._ensure_subscribed()
+            try:
+                self._set_callback_arms(key, self._callback_armed.get(key, 0), True)
+            except BaseException:
+                self._release_subscriber_if_idle()
+                raise
+
+    def _disarm_native_callback(self, domain: int, cbid: int) -> None:
+        key = (domain, cbid)
+        with self._callback_lock:
+            self._set_callback_arms(key, self._callback_armed.get(key, 0), False)
+            self._release_subscriber_if_idle()
 
     def _release_subscriber_if_idle(self, *, release_hes: bool = False) -> None:
         """Release an idle subscription unless early HES must keep it alive.
@@ -616,7 +682,7 @@ class Cuspy:
             if self._hes_enabled and not release_hes:
                 return
             subscriber = self._subscriber
-            if self._callback_handlers or subscriber is None:
+            if self._callback_handlers or self._native_armed or subscriber is None:
                 return
             for key in self._callback_armed:
                 self._cupti.enable_callback(subscriber, *key, False)
@@ -629,7 +695,6 @@ class Cuspy:
             self._subscriber = None
             self._hes_enabled = False
             self._subscriber_allows_multiple = None
-            self._callback_trampoline = None
             self._latency_enabled = False
 
     def start(self) -> None:
@@ -701,7 +766,9 @@ class Cuspy:
                 self._cupti.disarm_user_defined_records(self._subscriber)
                 self._callbacks_registered = False
             self._release_subscriber_if_idle(
-                release_hes=not self._observers and not self._callback_handlers
+                release_hes=not (
+                    self._observers or self._callback_handlers or self._native_armed
+                )
             )
 
     def _stop_collection(self) -> None:
@@ -1556,6 +1623,10 @@ def release_hes() -> None:
     with Cuspy._instance_lock, instance._lock, instance._callback_lock:
         if not instance._hes_enabled:
             return
+        if instance._native_armed:
+            raise RuntimeError(
+                "Call torch.cuda.memory._record_memory_history(None) before release_hes()"
+            )
         if instance._started or instance._observers or instance._callback_handlers:
             raise RuntimeError(
                 "release_hes() requires closing all Cuspy activity observers and "
