@@ -5382,11 +5382,12 @@ def interpolate(  # noqa: F811
             )
         # Two levels are necessary to prevent TorchScript from touching
         # are_deterministic_algorithms_enabled.
-        # Use the native path on CUDA and ROCm; preserve fallbacks elsewhere.
+        # Use the native path on CUDA, ROCm, and MPS; preserve fallbacks elsewhere.
         if not torch.jit.is_scripting():
             if (
                 not input.is_cpu
                 and not input.is_cuda
+                and not input.is_mps
                 and torch.are_deterministic_algorithms_enabled()
             ):
                 # Use slow decomp whose backward will be in terms of index_put
