@@ -608,6 +608,46 @@ def _collect_aliased_input_storage_offsets(
     return tuple(aliased_offsets)
 
 
+def _collect_aliased_input_base_states(
+    example_inputs: Sequence[Any],
+) -> tuple[tuple[tuple[int, bool, bool], ...], ...]:
+    # AOTSyntheticBaseWrapper.rebuild_check_groups depends on which aliased
+    # inputs have an autograd ._base and whether a ._base=None input is itself
+    # the ._base of a sibling. TensorMetadata does not capture this, so mixed-
+    # state / storage-only / base-plus-view graphs must not share cache entries.
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+    storage_ref_to_idx: dict[StorageWeakRef, list[int]] = collections.defaultdict(list)
+    for i, inp in enumerate(example_inputs):
+        if (
+            not isinstance(inp, torch.Tensor)
+            or is_traceable_wrapper_subclass(inp)
+            or not torch._C._has_storage(inp)
+        ):
+            continue
+        storage_ref_to_idx[StorageWeakRef(inp.untyped_storage())].append(i)
+
+    aliased_base_states: list[tuple[tuple[int, bool, bool], ...]] = []
+    for indices in storage_ref_to_idx.values():
+        if len(indices) <= 1:
+            continue
+        # Read ._base once per input; sibling-base membership is then O(K)
+        # via id lookup instead of a quadratic any(... is ...) scan.
+        bases = [example_inputs[idx]._base for idx in indices]
+        sibling_base_ids = {id(base) for base in bases if base is not None}
+        group_states = tuple(
+            (
+                idx,
+                base is not None,
+                id(example_inputs[idx]) in sibling_base_ids,
+            )
+            for idx, base in zip(indices, bases)
+        )
+        aliased_base_states.append(group_states)
+    return tuple(aliased_base_states)
+
+
 class AOTAutogradCacheDetails(FxGraphHashDetails):
     """
     Object to capture all the details for a dynamo graph module relevant to computing
@@ -705,6 +745,11 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         # safe for non-aliased inputs, but AOTSyntheticBaseWrapper bakes concrete
         # storage offsets into synthetic-base views when inputs share storage.
         self.aliased_input_storage_offsets = _collect_aliased_input_storage_offsets(
+            example_inputs
+        )
+        # rebuild_check_groups is keyed off which aliased inputs have ._base and
+        # whether a ._base=None input is itself a sibling's ._base (#205159).
+        self.aliased_input_base_states = _collect_aliased_input_base_states(
             example_inputs
         )
         # Input aliasing decides whether AOTAutograd builds synthetic bases, so

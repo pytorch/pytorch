@@ -1833,6 +1833,11 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
     # Reused in post_compile so both cache misses and AOTAutogradCache hits
     # install Dynamo STORAGE_OFFSET guards.
     concrete_storage_offset_source_indices: list[int] = field(default_factory=list)
+    # base_idx -> (orig_idx, traced_storage_offset, input_desc) for ._base=None
+    # aliases accepted on the mixed-state rebuild-from-base path only.
+    rebuild_check_groups: dict[int, list[tuple[int, int | None, str]]] = field(
+        default_factory=dict
+    )
 
     def _install_synthetic_base_storage_offset_guards(
         self,
@@ -1888,6 +1893,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
             flat_args_with_synthetic_bases,
             flat_args_descs_with_synthetic_bases,
             synthetic_base_info,
+            rebuild_check_groups,
         ) = merge_view_inputs(
             aot_config,
             flat_args,
@@ -1959,6 +1965,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 self.base_groups[base_idx].append(orig_idx)
         other_arg_entries.sort()
         self.other_arg_indices = [orig_idx for _, orig_idx in other_arg_entries]
+        self.rebuild_check_groups = rebuild_check_groups
 
         self.concrete_storage_offset_source_indices = []
         for group in self.base_groups.values():
@@ -2071,6 +2078,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
         from .codegen import PySourceBuilder
 
         base_groups = self.base_groups
+        rebuild_check_groups = self.rebuild_check_groups
         other_indices = self.other_arg_indices
 
         num_bases = len(base_groups)
@@ -2108,6 +2116,82 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                     )
                     buf.writeline(f"_b.set_(args[{first_orig}].untyped_storage())")
                     buf.writeline(f"_bases[{base_idx}] = _b")
+                # Mixed-state rebuild path only. Re-check base geometry / conj /
+                # extent (._base is not Dynamo-guarded). Input storage_offset is
+                # guarded under torch.compile (#206608); under direct
+                # aot_function those guards are absent, so also re-check
+                # rebuilt-alias offsets.
+                rebuild_aliases = rebuild_check_groups.get(base_idx, [])
+                if rebuild_aliases:
+                    buf.writeline(f"_sb = _bases[{base_idx}]")
+                    buf.writeline(
+                        "if _sb.storage_offset() != 0 or not _sb.is_contiguous():"
+                    )
+                    with buf.indent():
+                        msg = buf.bind_value(
+                            "_sb_geom_err",
+                            "aot_autograd() input mutation on aliased views requires a "
+                            "contiguous base at storage offset 0 (got a different base "
+                            "geometry than at compile time). Clone the inputs or keep "
+                            "the base geometry stable across calls.",
+                        )
+                        buf.writeline(
+                            f"raise RuntimeError({msg} + f' base storage_offset={{_sb.storage_offset()}}, "
+                            f"is_contiguous={{_sb.is_contiguous()}}')"
+                        )
+                    for alias_i, traced_off, desc in rebuild_aliases:
+                        buf.writeline(f"_alias = args[{alias_i}]")
+                        buf.writeline("if _sb.requires_grad or _alias.requires_grad:")
+                        with buf.indent():
+                            msg = buf.bind_value(
+                                f"_rg_err_{alias_i}",
+                                f"aot_autograd() {desc} or its shared base requires "
+                                "grad; mixed ._base rebuild is inference-only. "
+                                "Clone the input or keep requires_grad=False.",
+                            )
+                            buf.writeline(f"raise RuntimeError({msg})")
+                        buf.writeline(
+                            "if _alias.is_conj() != _sb.is_conj() or "
+                            "_alias.is_neg() != _sb.is_neg():"
+                        )
+                        with buf.indent():
+                            msg = buf.bind_value(
+                                f"_conj_err_{alias_i}",
+                                f"aot_autograd() {desc} has conj/neg bits that differ "
+                                "from its shared base (as_strided rebuild would drop "
+                                "them). Clone the input or keep conj/neg stable.",
+                            )
+                            buf.writeline(f"raise RuntimeError({msg})")
+                        if traced_off is not None:
+                            buf.writeline(
+                                f"if _alias.storage_offset() != {traced_off}:"
+                            )
+                            with buf.indent():
+                                msg = buf.bind_value(
+                                    f"_off_err_{alias_i}",
+                                    f"aot_autograd() {desc} storage_offset changed from "
+                                    f"{traced_off} since compile time; the rebuilt view "
+                                    "would read the wrong slice. Clone the input or "
+                                    "keep the offset stable.",
+                                )
+                                buf.writeline(
+                                    f"raise RuntimeError({msg} + f' got {{_alias.storage_offset()}}')"
+                                )
+                        # Inline extent check with plain ints so standalone
+                        # artifacts do not import torch._prims_common.
+                        buf.writeline(
+                            "if _alias.numel() > 0 and 1 + _alias.storage_offset() + "
+                            "sum((_s - 1) * _st for _s, _st in "
+                            "zip(_alias.size(), _alias.stride())) > _sb.numel():"
+                        )
+                        with buf.indent():
+                            msg = buf.bind_value(
+                                f"_ext_err_{alias_i}",
+                                f"aot_autograd() {desc} extends beyond its shared base; "
+                                "mutations outside the base would be lost. Clone the "
+                                "input or keep it within the base.",
+                            )
+                            buf.writeline(f"raise RuntimeError({msg})")
 
             other_items = ", ".join(f"args[{orig}]" for orig in other_indices)
             buf.writeline(f"_new_args = _bases + [{other_items}]")
