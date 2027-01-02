@@ -42,7 +42,7 @@ inline uint4 multiple_rounds(uint4 ctr, uint2 key, uint rounds) {
     ctr = single_round(ctr, key);
     key += kPhilox10;
   }
-  return ctr;
+  return single_round(ctr, key);
 }
 
 inline uint4 rand(long seed, long index) {
