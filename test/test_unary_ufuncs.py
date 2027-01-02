@@ -2,7 +2,10 @@
 
 import math
 import random
+import subprocess
+import sys
 import unittest
+from collections.abc import Callable
 from fractions import Fraction
 from numbers import Number
 
@@ -13,6 +16,7 @@ from torch import inf, nan
 
 from torch.testing import make_tensor
 from torch.testing._internal.common_device_type import (
+    deviceCountAtLeast,
     dtypes,
     dtypesIfCPU,
     dtypesIfCUDA,
@@ -45,6 +49,9 @@ from torch.testing._internal.common_methods_invocations import (
 )
 from torch.testing._internal.common_mps import mps_ops_modifier
 from torch.testing._internal.common_utils import (
+    _assert_inner_vectorized,
+    _get_result_and_inner_vector_bytes,
+    _skipUnlessInnerVectorizedElementwiseKernel,
     decorateIf,
     gradcheck,
     HardwareClassification,
@@ -55,6 +62,7 @@ from torch.testing._internal.common_utils import (
     skipIfNoSciPy,
     skipIfTorchDynamo,
     slowTest,
+    subtest,
     suppress_warnings,
     TEST_SCIPY,
     TestCase,
@@ -2064,6 +2072,81 @@ class TestUnaryUfuncsCpuOnly(TestCase):
         self.assertEqual(got, ref)
 
 
+_INNER_DIM_SINGLE_INPUT_CASES = (
+    subtest((16, (1031, 128), lambda x: torch.sigmoid(x[:, 64:])), name="sigmoid"),
+    subtest((16, (1031, 128), lambda x: torch.nn.functional.silu(x[:, 64:])), name="silu"),
+    subtest((16, (1031, 128), lambda x: x[:, 64:].contiguous()), name="copy"),
+    subtest((16, (1031, 128), lambda x: x[:, 64:] * 3.0), name="mul_python_scalar"),
+    subtest((16, (1031, 128), lambda x: x[:, 64:] + 3.0), name="add_python_scalar"),
+    subtest((16, (1031, 128), lambda x: x[:, 64:] / 3.0), name="div_python_scalar"),
+    subtest((0, (1032, 64), lambda x: x[:, :60].neg_()), name="neg_in_place_width_not_multiple_of_16_bytes"),
+    subtest((0,
+        (2062, 128),
+        lambda x: torch.neg(x[:1031, 64:], out=x[1031:, 4:68])), name="neg_into_misaligned_other_rows"),
+    subtest((0,
+        (1031, 64),
+        lambda x: torch.neg(
+            torch.ones_like(x[:64]), out=x.as_strided((64, 64), (8, 1))
+        )), name="neg_of_ones_into_overlapping_rows"),
+    subtest((0, (1031, 128), lambda x: x[:, 64:].bfloat16()), name="copy_to_other_dtype"),
+    subtest((0,
+        (1031, 64),
+        lambda x: x.sub_(torch.from_dlpack(x[:, :1].fill_(0)))), name="sub_own_first_column_through_dlpack"),
+)
+
+
+class TestUnaryUfuncsCudaOnly(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @parametrize("vector_bytes,shape,op", _INNER_DIM_SINGLE_INPUT_CASES)
+    @_skipUnlessInnerVectorizedElementwiseKernel
+    def test_contiguous_inner_dim_single_input_cases(
+        self,
+        device: str,
+        vector_bytes: int,
+        shape: tuple[int, ...],
+        op: Callable[..., torch.Tensor],
+    ) -> None:
+        x = make_tensor(shape, dtype=torch.half, device=device)
+        _assert_inner_vectorized(self, op, x, vector_bytes=vector_bytes)
+
+    @_skipUnlessInnerVectorizedElementwiseKernel
+    def test_contiguous_inner_dim_neg_of_expanded_column(self, device: str) -> None:
+        column = make_tensor((1031, 1), dtype=torch.half, device=device)
+        _assert_inner_vectorized(
+            self, torch.neg, column.expand(-1, 64), vector_bytes=16
+        )
+
+    @_skipUnlessInnerVectorizedElementwiseKernel
+    def test_contiguous_inner_dim_first_call_in_cuda_graph(self, device: str) -> None:
+        script = f"""
+import torch
+from torch.testing._internal.common_utils import _inner_strided_copy
+
+x = torch.randn((2**15 + 7, 128), dtype=torch.half, device="{device}")[:, 64:]
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph):
+    negated = torch.neg(x)
+graph.replay()
+assert torch.equal(negated, torch.neg(_inner_strided_copy(x)))
+"""
+        process = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
+        )
+        self.assertEqual(process.returncode, 0, process.stderr)
+
+    @deviceCountAtLeast(2)
+    @_skipUnlessInnerVectorizedElementwiseKernel
+    def test_contiguous_inner_dim_copy_between_devices(self, devices: list[str]) -> None:
+        x = make_tensor((1031, 128), dtype=torch.half, device=devices[1])[:, 64:]
+        copied, vector_bytes = _get_result_and_inner_vector_bytes(
+            torch.empty(x.shape, dtype=torch.half, device=devices[0]).copy_, x
+        )
+        self.assertEqual(copied, x)
+        if torch.cuda.can_device_access_peer(devices[0], devices[1]):
+            self.assertEqual(vector_bytes, 0)
+
+
 class TestUnaryUfuncsDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -2124,6 +2207,7 @@ class TestUnaryUfuncsDeviceType(TestCase):
 
 instantiate_device_type_tests(TestUnaryUfuncs, globals(), allow_mps=True, allow_xpu=True)
 instantiate_device_type_tests(TestUnaryUfuncsCpuOnly , globals(), only_for="cpu")
+instantiate_device_type_tests(TestUnaryUfuncsCudaOnly, globals(), only_for="cuda")
 instantiate_device_type_tests(TestUnaryUfuncsDeviceType, globals(), except_for=("cpu",), allow_xpu=True)
 
 if __name__ == "__main__":

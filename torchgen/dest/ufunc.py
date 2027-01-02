@@ -276,7 +276,7 @@ def compute_ufunc_cuda_dtype_body(
 else if (iter.is_cpu_scalar({scalar_idx})) {{
   {ufunctor_sig.name}<scalar_t> ufunctor({ufunctor_ctor_exprs_str});
   iter.remove_operand({scalar_idx});
-  gpu_kernel(iter, ufunctor);
+  gpu_kernel(iter, vectorize_inner_dim(ufunctor));
 }}"""
 
     ufunctor_sig = inner_loops[UfuncKey.CUDAFunctor]
@@ -285,7 +285,7 @@ else if (iter.is_cpu_scalar({scalar_idx})) {{
     )
     body += f"""
 else {{
-  gpu_kernel(iter, {ufunctor_sig.name}<scalar_t>({ufunctor_ctor_exprs_str}));
+  gpu_kernel(iter, vectorize_inner_dim({ufunctor_sig.name}<scalar_t>({ufunctor_ctor_exprs_str})));
 }}
     """
     return body

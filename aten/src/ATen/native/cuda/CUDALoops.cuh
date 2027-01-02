@@ -28,8 +28,11 @@
 // See BinaryOpsKernel.cu for the complete implementation
 //
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <optional>
 #include <tuple>
 #include <type_traits>
 
@@ -1298,6 +1301,433 @@ static bool try_launch_inner_contiguous_kernel(
 }
 #endif
 
+namespace detail {
+
+template <
+    typename func_t,
+    typename indices_t =
+        std::make_index_sequence<function_traits<func_t>::arity>>
+struct InnerDimVectorizingFunctor;
+
+template <typename func_t, size_t... I>
+struct InnerDimVectorizingFunctor<func_t, std::index_sequence<I...>> {
+  using traits = function_traits<func_t>;
+  __device__ typename traits::result_type operator()(
+      typename traits::template arg<I>::type... args) const {
+    return f(args...);
+  }
+  func_t f;
+};
+
+template <typename scalar_t>
+struct WhereFunctor {
+  C10_HOST_DEVICE scalar_t
+  operator()(bool condition, scalar_t self, scalar_t other) const {
+    return condition ? self : other;
+  }
+};
+
+template <typename func_t>
+struct is_inner_dim_vectorizing_where : std::false_type {};
+
+template <typename scalar_t, typename indices_t>
+struct is_inner_dim_vectorizing_where<
+    InnerDimVectorizingFunctor<WhereFunctor<scalar_t>, indices_t>>
+    : std::true_type {};
+
+} // namespace detail
+
+template <typename func_t>
+struct is_inner_dim_vectorizing : std::false_type {};
+
+template <typename func_t, typename indices_t>
+struct is_inner_dim_vectorizing<
+    detail::InnerDimVectorizingFunctor<func_t, indices_t>>
+    : std::true_type {};
+
+#ifdef USE_ROCM
+template <typename func_t>
+func_t vectorize_inner_dim(const func_t& f) {
+  return f;
+}
+#else
+namespace detail {
+
+template <typename func_t, size_t... I>
+constexpr bool are_all_args_of_result_type(std::index_sequence<I...>) {
+  using traits = function_traits<func_t>;
+  using scalar_t = typename traits::result_type;
+  return (
+      std::is_same_v<
+          std::decay_t<typename traits::template arg<I>::type>,
+          scalar_t> &&
+      ...);
+}
+
+template <typename func_t>
+constexpr bool can_vectorize_inner_dim() {
+  using traits = function_traits<func_t>;
+  using scalar_t = typename traits::result_type;
+  if constexpr (is_inner_dim_vectorizing_where<func_t>::value) {
+    // NVCC before CUDA 12.8 miscompiles 8-element vectors of 1-byte types, so
+    // the condition gets at most 4 elements per vector there.
+#if !defined(CUDA_VERSION) || CUDA_VERSION < 12080
+    return sizeof(scalar_t) >= 4 && sizeof(scalar_t) <= 8;
+#else
+    return sizeof(scalar_t) <= 8;
+#endif
+  } else if constexpr (
+      is_inner_dim_vectorizing<func_t>::value &&
+      (std::is_same_v<scalar_t, float> || std::is_same_v<scalar_t, at::Half> ||
+       std::is_same_v<scalar_t, at::BFloat16>) &&
+      (traits::arity == 1 || traits::arity == 2)) {
+    return are_all_args_of_result_type<func_t>(
+        std::make_index_sequence<traits::arity>{});
+  }
+  return false;
+}
+
+} // namespace detail
+
+template <typename func_t>
+auto vectorize_inner_dim(const func_t& f) {
+  using vectorizing_func_t = detail::InnerDimVectorizingFunctor<func_t>;
+  if constexpr (detail::can_vectorize_inner_dim<vectorizing_func_t>()) {
+    return vectorizing_func_t{f};
+  } else {
+    return f;
+  }
+}
+
+namespace detail {
+
+template <int vec_size, typename scalar_t, bool is_inner_broadcast>
+__device__ memory::aligned_vector<scalar_t, vec_size> load_inner_vector(
+    const char* ptr) {
+  if constexpr (is_inner_broadcast) {
+    memory::aligned_vector<scalar_t, vec_size> vector;
+    scalar_t value = c10::load<scalar_t>(ptr);
+#pragma unroll
+    for (int i = 0; i < vec_size; i++) {
+      vector.val[i] = value;
+    }
+    return vector;
+  } else {
+    return memory::load_vector<vec_size>(
+        reinterpret_cast<const scalar_t*>(ptr), 0);
+  }
+}
+
+template <
+    int vec_size,
+    bool... is_inner_broadcast,
+    typename func_t,
+    typename array_t,
+    typename offsets_t,
+    size_t... I>
+__device__ void apply_to_inner_vector(
+    const func_t& f,
+    const array_t& data,
+    const offsets_t& offsets,
+    std::index_sequence<I...>) {
+  using traits = function_traits<func_t>;
+  using scalar_t = typename traits::result_type;
+  const std::tuple<memory::aligned_vector<
+      std::decay_t<typename traits::template arg<I>::type>,
+      vec_size>...>
+      inputs{load_inner_vector<
+          vec_size,
+          std::decay_t<typename traits::template arg<I>::type>,
+          is_inner_broadcast>(data[I + 1] + offsets[I + 1])...};
+  memory::aligned_vector<scalar_t, vec_size> results;
+#pragma unroll
+  for (int i = 0; i < vec_size; i++) {
+    results.val[i] = f(std::get<I>(inputs).val[i]...);
+  }
+  *reinterpret_cast<memory::aligned_vector<scalar_t, vec_size>*>(
+      data[0] + offsets[0]) = results;
+}
+
+template <
+    int vec_size,
+    bool is_self_broadcast,
+    bool is_other_broadcast,
+    typename scalar_t,
+    typename array_t,
+    typename offsets_t>
+__device__ void where_inner_vector(
+    const array_t& data,
+    const offsets_t& offsets) {
+  using vector_t = memory::aligned_vector<scalar_t, vec_size>;
+  alignas(vector_t) static const char never_written_zeros[sizeof(vector_t)] = {};
+  const auto condition =
+      load_inner_vector<vec_size, bool, false>(data[1] + offsets[1]);
+  bool is_self_selected = false;
+  bool is_other_selected = false;
+#pragma unroll
+  for (int i = 0; i < vec_size; i++) {
+    is_self_selected |= condition.val[i];
+    is_other_selected |= !condition.val[i];
+  }
+  const auto self = load_inner_vector<vec_size, scalar_t, is_self_broadcast>(
+      is_self_selected ? data[2] + offsets[2] : never_written_zeros);
+  const auto other = load_inner_vector<vec_size, scalar_t, is_other_broadcast>(
+      is_other_selected ? data[3] + offsets[3] : never_written_zeros);
+  vector_t results;
+#pragma unroll
+  for (int i = 0; i < vec_size; i++) {
+    results.val[i] = condition.val[i] ? self.val[i] : other.val[i];
+  }
+  *reinterpret_cast<vector_t*>(data[0] + offsets[0]) = results;
+}
+
+template <int vec_size, typename func_t, typename array_t, typename offsets_t>
+__device__ void apply_where_to_inner_vector(
+    const func_t& f,
+    const array_t& data,
+    const offsets_t& offsets,
+    const std::array<bool, 3>& is_inner_broadcast) {
+  using scalar_t = typename function_traits<func_t>::result_type;
+  if (is_inner_broadcast[0]) {
+    const bool condition = c10::load<bool>(data[1] + offsets[1]);
+    const char* selected =
+        condition ? data[2] + offsets[2] : data[3] + offsets[3];
+    auto* results = reinterpret_cast<memory::aligned_vector<scalar_t, vec_size>*>(
+        data[0] + offsets[0]);
+    if (condition ? is_inner_broadcast[1] : is_inner_broadcast[2]) {
+      *results = load_inner_vector<vec_size, scalar_t, true>(selected);
+    } else {
+      *results = load_inner_vector<vec_size, scalar_t, false>(selected);
+    }
+  } else if (is_inner_broadcast[1] && is_inner_broadcast[2]) {
+    apply_to_inner_vector<vec_size, false, true, true>(
+        f, data, offsets, std::make_index_sequence<3>{});
+  } else if (is_inner_broadcast[1]) {
+    where_inner_vector<vec_size, true, false, scalar_t>(data, offsets);
+  } else if (is_inner_broadcast[2]) {
+    where_inner_vector<vec_size, false, true, scalar_t>(data, offsets);
+  } else {
+    where_inner_vector<vec_size, false, false, scalar_t>(data, offsets);
+  }
+}
+
+template <typename func_t>
+constexpr bool is_4_byte_binary_op() {
+  using traits = function_traits<func_t>;
+  return sizeof(typename traits::result_type) == 4 && traits::arity == 2;
+}
+
+// 4-byte binary ops run slower with vectors than without on sm_80. 32-byte
+// vectors run faster than 16-byte ones on sm_100 and sm_103; later architectures
+// get them too, but have not been measured.
+template <typename func_t>
+constexpr bool should_vectorize_inner_dim_on_arch(
+    int cuda_arch,
+    int vector_bytes) {
+  if (vector_bytes == 32) {
+    return cuda_arch >= 1000;
+  }
+  return cuda_arch != 800 || !is_4_byte_binary_op<func_t>();
+}
+
+template <typename func_t>
+constexpr bool should_vectorize_inner_dim_on_every_arch(int vector_bytes) {
+  return vector_bytes == 16 && !is_4_byte_binary_op<func_t>();
+}
+
+} // namespace detail
+
+template <
+    int vec_size,
+    typename func_t,
+    typename array_t,
+    typename offset_calc_t,
+    typename broadcasts_t>
+C10_LAUNCH_BOUNDS_1(num_threads())
+__global__ void inner_vectorized_elementwise_kernel(
+    int num_vectors,
+    func_t f,
+    array_t data,
+    offset_calc_t offset_calc,
+    broadcasts_t is_inner_broadcast) {
+#ifdef __CUDA_ARCH__
+  constexpr int vector_bytes =
+      vec_size * sizeof(typename function_traits<func_t>::result_type);
+  if constexpr (detail::should_vectorize_inner_dim_on_arch<func_t>(
+                    __CUDA_ARCH__, vector_bytes)) {
+    int vector_index = blockIdx.x * num_threads() + threadIdx.x;
+    if (vector_index >= num_vectors) {
+      return;
+    }
+    const auto offsets = offset_calc.get(vector_index * vec_size);
+    constexpr int arity = function_traits<func_t>::arity;
+    constexpr auto inputs = std::make_index_sequence<arity>{};
+    if constexpr (detail::is_inner_dim_vectorizing_where<func_t>::value) {
+      detail::apply_where_to_inner_vector<vec_size>(
+          f, data, offsets, is_inner_broadcast);
+    } else if constexpr (arity == 1) {
+      if (is_inner_broadcast[0]) {
+        detail::apply_to_inner_vector<vec_size, true>(f, data, offsets, inputs);
+      } else {
+        detail::apply_to_inner_vector<vec_size, false>(f, data, offsets, inputs);
+      }
+    } else if (is_inner_broadcast[0] && is_inner_broadcast[1]) {
+      detail::apply_to_inner_vector<vec_size, true, true>(f, data, offsets, inputs);
+    } else if (is_inner_broadcast[0]) {
+      detail::apply_to_inner_vector<vec_size, true, false>(f, data, offsets, inputs);
+    } else if (is_inner_broadcast[1]) {
+      detail::apply_to_inner_vector<vec_size, false, true>(f, data, offsets, inputs);
+    } else {
+      detail::apply_to_inner_vector<vec_size, false, false>(f, data, offsets, inputs);
+    }
+  } else {
+    CUDA_KERNEL_ASSERT(
+        false &&
+        "Fatal! inner_vectorized_elementwise_kernel supports neither 32-byte "
+        "vectors before sm_100 nor 4-byte binary ops on sm_80. Please report "
+        "an issue on GitHub.");
+  }
+#endif
+}
+
+namespace detail {
+
+template <auto kernel>
+int get_compiled_cuda_arch() {
+  static std::array<std::atomic<int>, C10_COMPILE_TIME_MAX_GPUS>
+      device_to_cuda_arch{};
+  const c10::DeviceIndex device = c10::cuda::current_device();
+  TORCH_INTERNAL_ASSERT(device >= 0 && device < C10_COMPILE_TIME_MAX_GPUS);
+  std::atomic<int>& cuda_arch = device_to_cuda_arch[device];
+  if (cuda_arch.load(std::memory_order_relaxed) == 0) {
+    cudaFuncAttributes attributes;
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attributes, kernel));
+    cuda_arch.store(attributes.ptxVersion * 10, std::memory_order_relaxed);
+  }
+  return cuda_arch.load(std::memory_order_relaxed);
+}
+
+inline std::pair<uintptr_t, uintptr_t> get_byte_range(
+    const TensorIteratorBase& iter,
+    int arg) {
+  const auto begin = reinterpret_cast<uintptr_t>(iter.data_ptr(arg));
+  auto end = begin + iter.element_size(arg);
+  for (int dim = 0; dim < iter.ndim(); dim++) {
+    end += (iter.shape()[dim] - 1) * iter.strides(arg)[dim];
+  }
+  return {begin, end};
+}
+
+inline bool do_byte_ranges_intersect(
+    std::pair<uintptr_t, uintptr_t> a,
+    std::pair<uintptr_t, uintptr_t> b) {
+  return a.first < b.second && b.first < a.second;
+}
+
+inline bool is_same_view_as_output(const TensorIteratorBase& iter, int arg) {
+  return iter.data_ptr(arg) == iter.data_ptr(0) &&
+      iter.strides(arg).equals(iter.strides(0));
+}
+
+inline bool is_output_free_of_internal_overlap(const TensorIteratorBase& iter) {
+  int64_t extent_bytes = iter.element_size(0);
+  for (int dim = 0; dim < iter.ndim(); dim++) {
+    if (iter.strides(0)[dim] < extent_bytes) {
+      return false;
+    }
+    extent_bytes += (iter.shape()[dim] - 1) * iter.strides(0)[dim];
+  }
+  return true;
+}
+
+inline std::optional<std::array<bool, 3>> get_inner_broadcasts_if_vectorizable(
+    const TensorIteratorBase& iter,
+    int vec_size) {
+  std::array<bool, 3> is_inner_broadcast{};
+  for (int arg = 0; arg < iter.ntensors(); arg++) {
+    const int64_t element_size_bytes = iter.element_size(arg);
+    const int64_t vector_bytes = vec_size * element_size_bytes;
+    auto strides = iter.strides(arg);
+    if (arg > 0 && strides[0] == 0) {
+      is_inner_broadcast[arg - 1] = true;
+      continue;
+    }
+    if (strides[0] != element_size_bytes ||
+        reinterpret_cast<uintptr_t>(iter.data_ptr(arg)) % vector_bytes != 0) {
+      return std::nullopt;
+    }
+    for (int dim = 1; dim < iter.ndim(); dim++) {
+      if (strides[dim] % vector_bytes != 0) {
+        return std::nullopt;
+      }
+    }
+  }
+  if (!is_output_free_of_internal_overlap(iter)) {
+    return std::nullopt;
+  }
+  const auto output_byte_range = get_byte_range(iter, 0);
+  for (int arg = 1; arg < iter.ntensors(); arg++) {
+    if (iter.device(arg) != iter.device(0)) {
+      return std::nullopt;
+    }
+    if (!is_same_view_as_output(iter, arg) &&
+        do_byte_ranges_intersect(get_byte_range(iter, arg), output_byte_range)) {
+      return std::nullopt;
+    }
+  }
+  return is_inner_broadcast;
+}
+
+} // namespace detail
+
+template <
+    int vector_bytes,
+    typename func_t,
+    typename array_t,
+    typename offset_calc_t>
+bool maybe_launch_inner_vectorized_kernel(
+    TensorIteratorBase& iter,
+    const func_t& f,
+    const array_t& data,
+    const offset_calc_t& offset_calc) {
+  using traits = function_traits<func_t>;
+  using scalar_t = typename traits::result_type;
+  constexpr int vec_size = vector_bytes / sizeof(scalar_t);
+  using broadcasts_t = std::array<bool, traits::arity>;
+  constexpr auto kernel = inner_vectorized_elementwise_kernel<
+      vec_size, func_t, array_t, offset_calc_t, broadcasts_t>;
+  // Smaller calls have too few vectors to keep the GPU busy and can run slower
+  // than without vectors, or with 32-byte vectors slower than with 16-byte ones.
+  constexpr int64_t min_elements_for_16_byte_vectors = 512;
+  constexpr int64_t min_bytes_for_32_byte_vectors = 4 * 1024 * 1024;
+  constexpr int64_t min_elements = vector_bytes == 32
+      ? min_bytes_for_32_byte_vectors / sizeof(scalar_t)
+      : min_elements_for_16_byte_vectors;
+  if (iter.numel() < min_elements || iter.shape()[0] % vec_size != 0) {
+    return false;
+  }
+  const auto inner_broadcasts =
+      detail::get_inner_broadcasts_if_vectorizable(iter, vec_size);
+  if (!inner_broadcasts) {
+    return false;
+  }
+  if constexpr (!detail::should_vectorize_inner_dim_on_every_arch<func_t>(vector_bytes)) {
+    if (!detail::should_vectorize_inner_dim_on_arch<func_t>(
+            detail::get_compiled_cuda_arch<kernel>(), vector_bytes)) {
+      return false;
+    }
+  }
+  broadcasts_t is_inner_broadcast{};
+  std::copy_n(inner_broadcasts->begin(), traits::arity, is_inner_broadcast.begin());
+  int num_vectors = iter.numel() / vec_size;
+  int64_t grid = (num_vectors + num_threads() - 1) / num_threads();
+  kernel<<<grid, num_threads(), 0, at::cuda::getCurrentCUDAStream()>>>(
+      num_vectors, f, data, offset_calc, is_inner_broadcast);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
+}
+#endif
+
 template <typename func_t>
 void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
   using traits = function_traits<func_t>;
@@ -1350,6 +1780,12 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
 #endif
   auto offset_calc = ::make_offset_calculator<traits::arity + 1>(iter);
 #ifndef USE_ROCM
+  if constexpr (detail::can_vectorize_inner_dim<func_t>()) {
+    if (maybe_launch_inner_vectorized_kernel<32>(iter, f, data, offset_calc) ||
+        maybe_launch_inner_vectorized_kernel<16>(iter, f, data, offset_calc)) {
+      return;
+    }
+  }
   constexpr int unroll_factor = sizeof(arg0_t) >= 4 ? 2 : 4;
   launch_legacy_kernel<128, unroll_factor>(numel, [=] GPU_LAMBDA(int idx) {
     auto offsets = offset_calc.get(idx);

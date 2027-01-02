@@ -38,7 +38,7 @@ void mul_kernel_cuda(TensorIteratorBase& iter) {
         kHalf, kBFloat16, kBool, iter.common_dtype(), "mul_cuda", [&]() {
           using opmath_t = at::opmath_type<scalar_t>;
           opmath_symmetric_gpu_kernel_with_scalars<scalar_t>(
-              iter, binary_internal::MulFunctor<opmath_t>());
+              iter, vectorize_inner_dim(binary_internal::MulFunctor<opmath_t>()));
         });
   }
 }
