@@ -489,7 +489,7 @@ class DDPOptimizer:
         return hasattr(parameter, "_ddp_ignored") and parameter._ddp_ignored
 
     def add_param(self, bucket: Bucket, param: torch.nn.Parameter, name: str) -> None:
-        bucket.size += param.untyped_storage().nbytes()
+        bucket.size += param.numel() * param.element_size()
         bucket.params.append(name)
         bucket.param_ids.append(id(param))
 
@@ -593,10 +593,10 @@ class DDPOptimizer:
             buckets[0].nodes.append(node)
 
         if len(buckets) > 1 and buckets[0].size == 0:
-            # we collected a small preamble graph with ops that don't include parameters, fuse it back
+            # Fuse the zero-byte preamble, including any zero-element parameters.
             buckets[1].nodes.extend(buckets[0].nodes)
-            if len(buckets[0].params) != 0:
-                raise AssertionError("Params should be empty if size is 0")
+            buckets[1].params.extend(buckets[0].params)
+            buckets[1].param_ids.extend(buckets[0].param_ids)
             del buckets[0]
 
         # stash buckets for testing/debugging purposes
