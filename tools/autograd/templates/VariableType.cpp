@@ -41,12 +41,6 @@ namespace torch::autograd {
 
 namespace VariableType {
 namespace{
-[[maybe_unused]] void reset_grad_accumulator(Variable& self) {
-  AutogradMeta* meta = torch::autograd::impl::get_autograd_meta(self);
-  if (meta != nullptr) {
-    meta->grad_accumulator_.reset();
-  }
-}
 [[maybe_unused]] size_t expected_fresh_use_count(const Variable& self) {
   if (!self.defined()) {
     // An UndefinedTensorImpl always has a use count of 0

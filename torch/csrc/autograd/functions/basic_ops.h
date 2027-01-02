@@ -113,6 +113,13 @@ struct TORCH_API GraphRoot : public Node {
 
 struct TORCH_API Identity : public Node {
   variable_list apply(variable_list&& inputs) override;
+
+  void compiled_args(CompiledNodeArgs& args) const override {}
+  variable_list apply_with_saved(
+      const variable_list& inputs,
+      SwapSavedVariables& /*saved*/) override {
+    return inputs;
+  }
 };
 
 } // namespace torch::autograd
