@@ -43,6 +43,7 @@ try:
         test_misc_copy,
         test_misc_descriptors,
         test_misc_dynamic_sources,
+        test_misc_getattr,
         test_misc_global_state,
         test_misc_grad,
         test_misc_isinstance,
@@ -102,6 +103,7 @@ except ImportError:
     import test_misc_copy
     import test_misc_descriptors
     import test_misc_dynamic_sources
+    import test_misc_getattr
     import test_misc_global_state
     import test_misc_grad
     import test_misc_isinstance
@@ -200,6 +202,7 @@ tests = [
     test_misc_sizes.SizeTests,
     test_misc_iterators.IteratorTests,
     test_misc_user_classes.UserClassTests,
+    test_misc_getattr.GetattrTests,
     test_namedtuples.NamedTupleTests,
     test_numpy.NumpyTests,
     test_repros.ReproTests,
