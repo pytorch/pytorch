@@ -1153,6 +1153,7 @@ def aot_compile_fullgraph(
         dynamic_ctx = set_enable_dynamic(dynamic)
 
     with (
+        torch.compiler._compile_session_context(),
         get_metrics_context(),
         dynamo_timed("fullgraph_capture"),
         torch._functorch.config.patch(strict_autograd_cache=True),
@@ -1205,6 +1206,7 @@ def aot_compile_fullgraph(
         tracing_context = TracingContext(backend_input.fake_mode)
         tracing_context.tensor_to_context = backend_input.tensor_to_context
         with (
+            torch.compiler._compile_session_context(),
             torch._guards.tracing(tracing_context),
             torch._functorch.config.patch(
                 {
