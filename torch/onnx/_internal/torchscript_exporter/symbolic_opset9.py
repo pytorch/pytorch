@@ -5012,7 +5012,7 @@ def _any(g: jit_utils.GraphContext, *args):
 
 @_onnx_symbolic("aten::all")
 def _all(g: jit_utils.GraphContext, *args):
-    input = g.op("Not", args[0])
+    input = g.op("Not", g.op("Cast", args[0], to_i=_C_onnx.TensorProtoDataType.BOOL))
     # aten::all(Tensor self)
     if len(args) == 1:
         return g.op("Not", _any(g, input))
