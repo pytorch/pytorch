@@ -30,10 +30,11 @@ from torch.testing import make_tensor
 from torch.testing._internal.common_utils import (
     IS_CI, IS_FBCODE, IS_JETSON, IS_MACOS, IS_SANDCASTLE, IS_WINDOWS, TestCase, run_tests, slowTest,
     parametrize, reparametrize, subtest, instantiate_parametrized_tests, dtype_name,
-    TEST_CUDA, TEST_WITH_CROSSREF, TEST_WITH_PERIODIC, TEST_WITH_ROCM, decorateIf, periodic, skipIfTorchDynamo, skipIfXpu,
+    TEST_CUDA, TEST_WITH_CROSSREF, TEST_WITH_PERIODIC, TEST_WITH_ROCM, decorateIf, periodic, skipIfTorchDynamo,
     getRocmVersion, TemporaryFileName, sanitize_pytest_xml, set_cwd, add_skip_condition, check_if_enable, lazy_skip_if, skip_reason_at_collection,
-    HardwareClassification,
+    HardwareClassification, skipIfRocm, skipIfRocmArch, skipIfRocmVersionAtLeast, skipIfRocmVersionInRange, skipIfXpu,
 )
+from torch.testing._internal.rerun_code_skip import mark_rerun_code_skip, rerun_code_skip_reason
 from torch.testing._internal.common_cuda import (
     SM100OrLater,
     SM120OrLater,
@@ -51,7 +52,8 @@ from torch.testing._internal.common_device_type import \
     (PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY, PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY, dtypes,
      get_device_type_test_bases, instantiate_device_type_tests, onlyCPU, onlyCUDA, onlyNativeDeviceTypes,
      deviceCountAtLeast, ops, expectedFailureMeta, OpDTypes, skipCPUIf, skipCUDAIf, skipCUDAIfNoMagma, skipIf,
-     DeviceTypeTestBase, PrivateUse1TestBase, preserves_device_selection, MPSTestBase, CPUTestBase, onlyAccelerator)
+     DeviceTypeTestBase, PrivateUse1TestBase, preserves_device_selection, MPSTestBase, CPUTestBase, onlyAccelerator,
+     skipCUDAIfRocm)
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal import common_cuda, opinfo
 from torch.testing._internal.common_dtype import all_types_and_complex_and, floating_types
@@ -892,6 +894,182 @@ class TestJunitXml(TestCase):
         self._assert_matches_golden("pytest_sanitized", normalized)
 
 
+@contextlib.contextmanager
+def _rerun_code_skips_on_rocm(enabled):
+    with contextlib.ExitStack() as stack:
+        # Each helper module binds RUN_CODE_SKIPS at import, so patch every reader
+        # this test decorates. common_device_type is skipCUDAIfRocm.
+        for module in ("common_utils", "common_device_type"):
+            stack.enter_context(unittest.mock.patch(
+                f"torch.testing._internal.{module}.RUN_CODE_SKIPS", enabled
+            ))
+            stack.enter_context(unittest.mock.patch(
+                f"torch.testing._internal.{module}.TEST_WITH_ROCM", True
+            ))
+        yield
+
+
+def _returns_ran(self):
+    return "ran"
+
+
+class TestRerunCodeSkip(TestCase):
+    def test_reason_survives_outer_wrappers(self):
+        marked = mark_rerun_code_skip(_returns_ran, "known failure", lambda: True)
+
+        @functools.wraps(marked)
+        def outer(self):
+            return marked(self)
+
+        self.assertEqual(rerun_code_skip_reason(outer, None), "known failure")
+        self.assertEqual(outer(None), "ran")
+
+    def test_condition_is_checked_when_read(self):
+        failing = False
+        marked = mark_rerun_code_skip(_returns_ran, "known failure", lambda: failing)
+        self.assertIsNone(rerun_code_skip_reason(marked, None))
+        failing = True
+        self.assertEqual(rerun_code_skip_reason(marked, None), "known failure")
+
+    def test_stacked_marks(self):
+        inner = mark_rerun_code_skip(_returns_ran, "inner failure", lambda: True)
+        outer = mark_rerun_code_skip(inner, "outer failure", lambda: False)
+        self.assertEqual(rerun_code_skip_reason(outer, None), "inner failure")
+
+    def test_class_reason(self):
+        class TestFoo(TestCase):
+            def test_a(self):
+                pass
+
+        self.assertIs(mark_rerun_code_skip(TestFoo, "known failure", lambda: True), TestFoo)
+        self.assertEqual(rerun_code_skip_reason(TestFoo.test_a, TestFoo), "known failure")
+
+    @parametrize("rerun", [False, True])
+    def test_rerun_when_disabled_default_is_off(self, rerun):
+        with _rerun_code_skips_on_rocm(rerun):
+            decorated = lazy_skip_if(lambda: True, "known failure")(_returns_ran)
+            with self.assertRaisesRegex(unittest.SkipTest, "^known failure$"):
+                decorated(None)
+            opted = lazy_skip_if(lambda: True, "known failure", rerun_when_disabled=True)(_returns_ran)
+            if rerun:
+                self.assertEqual(opted(None), "ran")
+            else:
+                with self.assertRaisesRegex(unittest.SkipTest, "^known failure$"):
+                    opted(None)
+        self.assertIsNone(rerun_code_skip_reason(decorated, None))
+        self.assertEqual(rerun_code_skip_reason(opted, None), "known failure" if rerun else None)
+
+    def test_rocm_known_failures_are_marked_and_capability_gates_are_not(self):
+        with _rerun_code_skips_on_rocm(True), unittest.mock.patch(
+            "torch.testing._internal.common_utils.getRocmVersion", return_value=(7, 0)
+        ), unittest.mock.patch(
+            "torch.testing._internal.common_device_type._device_type_at_collection",
+            return_value="cuda",
+        ):
+            marked = [
+                skipIfRocm(_returns_ran),
+                skipCUDAIfRocm(_returns_ran),
+                skipIfRocmVersionAtLeast([7, 0])(_returns_ran),
+                skipIfRocmVersionInRange([7, 0], [7, 1], "regression")(_returns_ran),
+            ]
+            for fn in marked:
+                self.assertEqual(fn(None), "ran")
+                self.assertIsNotNone(rerun_code_skip_reason(fn, type("Cuda", (), {})))
+            self.assertEqual(
+                rerun_code_skip_reason(skipIfRocm(_returns_ran), None),
+                "skipIfRocm: test doesn't currently work on the ROCm stack",
+            )
+            not_marked = [
+                skipIfRocmArch(("gfx942",))(_returns_ran),
+                skipIfXpu(_returns_ran),
+                skipIf(True, "plain skip")(_returns_ran),
+            ]
+        for fn in not_marked:
+            self.assertIsNone(rerun_code_skip_reason(fn, None))
+
+
+def _junit_outcome(case: ET.Element) -> tuple[str, str | None]:
+    if case.find("failure") is not None:
+        outcome = "failed"
+    elif case.find("skipped") is not None:
+        outcome = "skipped"
+    else:
+        outcome = "passed"
+    code_skip = case.find("properties/property[@name='code_skip']")
+    return outcome, None if code_skip is None else code_skip.get("value")
+
+
+# Collection doesn't depend on the test config or device; run it once, as TestJunitXml does.
+@unittest.skipIf(IS_WINDOWS, "Skipping because doesn't work for windows")
+@unittest.skipIf(IS_SANDCASTLE, "Skipping because doesn't work on sandcastle")
+@skipIfTorchDynamo("subprocess test does not need Dynamo coverage")
+@unittest.skipIf(TEST_WITH_CROSSREF, "subprocess test does not need crossref coverage")
+@unittest.skipIf(TEST_CUDA or TEST_WITH_ROCM, "code skip collection doesn't depend on the device")
+class TestRerunCodeSkipCollection(TestCase):
+    def _run_suite(self, rerun: bool, extra_args: tuple[str, ...] = ()) -> dict[str, list[tuple[str, str | None]]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            xml_path = Path(tmp) / "report.xml"
+            # Run the file directly, as run_test.py does, so its decorators apply before pytest loads conftest.
+            args = [
+                sys.executable, "junit_xml_testdata/rerun_code_skip_suite.py", "--use-pytest",
+                f"--junit-xml-reruns={xml_path}", "-p", "no:cacheprovider",
+                # The report has to include skips. Collection pruning would drop a
+                # static unittest.skip and a class-level skip before they are recorded.
+                "-p", "no:prune_skips_plugin", *extra_args,
+            ]
+            env = dict(_FIXTURE_CHILD_ENV)
+            if rerun:
+                issue = "https://github.com/pytorch/pytorch/issues/1"
+                disabled = Path(tmp) / "disabled.json"
+                disabled.write_text(json.dumps({
+                    "test_listed (__main__.TestCodeSkipSuite)": [issue, []],
+                    "test_code_skip_also_listed (__main__.TestCodeSkipSuite)": [issue, []],
+                    "test_code_skip_disabled_elsewhere (__main__.TestCodeSkipSuite)": [issue, ["win"]],
+                }))
+                args += ["--rerun-disabled-tests", f"--import-disabled-tests={disabled}", "--flake-finder", "--flake-runs=2"]
+                env["PYTORCH_TEST_RERUN_DISABLED_TESTS"] = "1"
+            proc = subprocess.run(
+                args, cwd=_JUNIT_TESTDATA.parent, env=env, capture_output=True, text=True, timeout=300
+            )
+            self.assertTrue(xml_path.exists(), f"stdout:\n{proc.stdout[-3000:]}\nstderr:\n{proc.stderr[-3000:]}")
+            root = ET.parse(xml_path)
+        outcomes = collections.defaultdict(list)
+        for case in root.iter("testcase"):
+            outcomes[case.get("name")].append(_junit_outcome(case))
+        return dict(outcomes)
+
+    def test_rerun_mode_runs_known_failures(self):
+        self.assertEqual(self._run_suite(rerun=True), {
+            "test_code_skip_passes": [("passed", "known failure")] * 2,
+            "test_code_skip_fails": [("failed", "known failure")] * 2,
+            "test_code_skip_capability_skip": [("skipped", "known failure")] * 2,
+            "test_code_skip_disabled_elsewhere": [("skipped", "known failure")] * 2,
+            "test_code_skip_also_listed": [("passed", "known failure")] * 2,
+            "test_listed": [("passed", None)] * 2,
+            "test_in_known_failure_class": [("passed", "class known failure")] * 2,
+        })
+
+    def test_exitfirst_drops_known_failures(self):
+        self.assertEqual(self._run_suite(rerun=True, extra_args=("-x",)), {
+            "test_code_skip_disabled_elsewhere": [("skipped", "known failure")] * 2,
+            "test_code_skip_also_listed": [("passed", "known failure")] * 2,
+            "test_listed": [("passed", None)] * 2,
+        })
+
+    def test_normal_mode_skips_known_failures(self):
+        self.assertEqual(self._run_suite(rerun=False), {
+            "test_code_skip_passes": [("skipped", None)],
+            "test_code_skip_fails": [("skipped", None)],
+            "test_code_skip_capability_skip": [("skipped", None)],
+            "test_code_skip_disabled_elsewhere": [("skipped", None)],
+            "test_code_skip_also_listed": [("skipped", None)],
+            "test_known_failure_elsewhere": [("passed", None)],
+            "test_listed": [("passed", None)],
+            "test_not_listed": [("passed", None)],
+            "test_in_known_failure_class": [("skipped", None)],
+        })
+
+
 class TestPeriodicDecorator(TestCase):
     @parametrize("in_ci", [False, True])
     @parametrize("periodic_enabled", [False, True])
@@ -1109,6 +1287,7 @@ if __name__ == "__main__":
         self.assertTrue(TEST_WITH_PERIODIC or not (IS_CI or IS_SANDCASTLE))
 
 
+instantiate_parametrized_tests(TestRerunCodeSkip)
 instantiate_parametrized_tests(TestPeriodicDecorator)
 
 
