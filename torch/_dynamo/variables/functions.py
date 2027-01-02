@@ -953,111 +953,17 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     ) -> VariableTracker:
         # Handle patch_dynamo_config call
         if self.fn is torch._dynamo.patch_dynamo_config:
-            try:
-                args_const = [arg.as_python_constant() for arg in args]
-                kwargs_const = {
-                    key: val.as_python_constant() for key, val in kwargs.items()
-                }
-                changes = torch._dynamo.patch_dynamo_config(
-                    *args_const, **kwargs_const
-                ).changes
-                return variables.DynamoConfigPatchVariable(changes)  # noqa: RVT001
-            except AsPythonConstantNotImplementedError as e:
-                raise RuntimeError(
-                    "Cannot convert patch_dynamo_config args/kwargs to constants. "
-                    "Please fix your call to patch_dynamo_config by using simpler inputs. "
-                    f"args: {args}, kwargs: {kwargs}"
-                ) from e
+            return self._call_patch_dynamo_config(args, kwargs)
         elif self.fn is torch._dynamo.error_on_graph_break:
-            try:
-                bound = inspect.signature(self.fn).bind(*args, **kwargs)
-                error_on_graph_break = bound.arguments[
-                    "error_on_graph_break"
-                ].as_python_constant()
-                if not isinstance(error_on_graph_break, bool):
-                    raise AssertionError(
-                        f"error_on_graph_break must be a bool, got {type(error_on_graph_break)}"
-                    )
-                # noqa: RVT001
-                return variables.ErrorOnGraphBreakVariable(error_on_graph_break)
-            except Exception as e:
-                raise RuntimeError(
-                    "Improper error_on_graph_break() call. Please fix your call to error_on_graph_break(). "
-                    f"args: {args}, kwargs: {kwargs}"
-                ) from e
+            return self._call_error_on_graph_break(args, kwargs)
         elif self.fn is torch._dynamo.override_cudagraphs:
-            try:
-                bound = inspect.signature(self.fn).bind(*args, **kwargs)
-                bound.apply_defaults()
-                fwd = bound.arguments["fwd"]
-                bwd = bound.arguments["bwd"]
-                if isinstance(fwd, VariableTracker):
-                    fwd = fwd.as_python_constant()
-                if isinstance(bwd, VariableTracker):
-                    bwd = bwd.as_python_constant()
-                return variables.CudagraphOverrideVariable(fwd, bwd)  # noqa: RVT001
-            except Exception as e:
-                raise RuntimeError(
-                    "Improper override_cudagraphs() call. Please fix your call to override_cudagraphs(). "
-                    f"args: {args}, kwargs: {kwargs}"
-                ) from e
+            return self._call_override_cudagraphs(args, kwargs)
         elif self.fn is torch._dynamo.bytecode_debugger.breakpoint:
             tx.output._emit_debugger_breakpoint = True
             return variables.ConstantVariable.create(None)
         # Handle a `nonstrict_trace(fn)` call
         elif self.fn is torch._dynamo.nonstrict_trace:
-            from .builder import SourcelessBuilder
-
-            bound = inspect.signature(self.fn).bind(*args, **kwargs)
-            fn_var = bound.args[0]
-            if not isinstance(fn_var, BaseUserFunctionVariable):
-                typ = fn_var.python_type()
-                msg = f"`nonstrict_trace` expects a callable, but got value of type <{typ.__name__}>"
-                unimplemented(
-                    gb_type="TypeError from user code",
-                    context=f"call_function({self.value}, {args}, {kwargs})",  # type: ignore[attr-defined]
-                    explanation=msg,
-                    hints=[
-                        *graph_break_hints.USER_ERROR,
-                    ],
-                )
-
-            if isinstance(fn_var, UserMethodVariable):
-                # Trace the *bound* method, so the receiver is captured rather
-                # than passed as an argument. That matches what decorating a
-                # bound method outside the region already does: the wrapper
-                # closes over `self` and nonstrict_trace only ever sees the
-                # explicit arguments, which is what its input-type restriction
-                # expects.
-                #
-                # Two consequences of capturing rather than passing: the
-                # receiver never reaches nonstrict_trace's graphable-input
-                # check, which the decorated path applies to everything it is
-                # handed, and nothing guards type(obj).m, so rebinding the
-                # method on the class is not detected. guard_as_python_constant
-                # does install ID_MATCH on the receiver itself.
-                return SourcelessBuilder.create_internal_torch_function(
-                    fn_var.guard_as_python_constant(),
-                    kind=variables.torch.AllowInGraphKind.NONSTRICT_TRACE,
-                )
-
-            if not isinstance(fn_var, UserFunctionVariable):
-                fn_name = fn_var.get_name()
-                msg = f"Applying `nonstrict_trace` to function <{fn_name}>; however, `nonstrict_trace` currently requires the function to be defined outside `torch.compile` region."
-                unimplemented(
-                    gb_type="Limitation of `nonstrict_trace",
-                    context=f"{self}",
-                    explanation=msg,
-                    hints=[
-                        f"make sure definition of {fn_name} is outside ",
-                        "`torch.compile` region",
-                    ],
-                )
-
-            fn = fn_var.fn
-            return SourcelessBuilder.create_internal_torch_function(
-                fn, kind=variables.torch.AllowInGraphKind.NONSTRICT_TRACE
-            )
+            return self._call_nonstrict_trace(args, kwargs)
 
         if self.is_constant:
             return invoke_and_store_as_constant(
@@ -1102,6 +1008,128 @@ class UserFunctionVariable(BaseUserFunctionVariable):
             return tree_map_result
 
         return super().call_function(tx, args, kwargs)
+
+    def _call_patch_dynamo_config(
+        self,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        try:
+            args_const = [arg.as_python_constant() for arg in args]
+            kwargs_const = {
+                key: val.as_python_constant() for key, val in kwargs.items()
+            }
+            changes = torch._dynamo.patch_dynamo_config(
+                *args_const, **kwargs_const
+            ).changes
+            return variables.DynamoConfigPatchVariable(changes)  # noqa: RVT001
+        except AsPythonConstantNotImplementedError as e:
+            raise RuntimeError(
+                "Cannot convert patch_dynamo_config args/kwargs to constants. "
+                "Please fix your call to patch_dynamo_config by using simpler inputs. "
+                f"args: {args}, kwargs: {kwargs}"
+            ) from e
+
+    def _call_error_on_graph_break(
+        self,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        try:
+            bound = inspect.signature(self.fn).bind(*args, **kwargs)
+            error_on_graph_break = bound.arguments[
+                "error_on_graph_break"
+            ].as_python_constant()
+            if not isinstance(error_on_graph_break, bool):
+                raise AssertionError(
+                    f"error_on_graph_break must be a bool, got {type(error_on_graph_break)}"
+                )
+            # noqa: RVT001
+            return variables.ErrorOnGraphBreakVariable(error_on_graph_break)
+        except Exception as e:
+            raise RuntimeError(
+                "Improper error_on_graph_break() call. Please fix your call to error_on_graph_break(). "
+                f"args: {args}, kwargs: {kwargs}"
+            ) from e
+
+    def _call_override_cudagraphs(
+        self,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        try:
+            bound = inspect.signature(self.fn).bind(*args, **kwargs)
+            bound.apply_defaults()
+            fwd = bound.arguments["fwd"]
+            bwd = bound.arguments["bwd"]
+            if isinstance(fwd, VariableTracker):
+                fwd = fwd.as_python_constant()
+            if isinstance(bwd, VariableTracker):
+                bwd = bwd.as_python_constant()
+            return variables.CudagraphOverrideVariable(fwd, bwd)  # noqa: RVT001
+        except Exception as e:
+            raise RuntimeError(
+                "Improper override_cudagraphs() call. Please fix your call to override_cudagraphs(). "
+                f"args: {args}, kwargs: {kwargs}"
+            ) from e
+
+    def _call_nonstrict_trace(
+        self,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        from .builder import SourcelessBuilder
+
+        bound = inspect.signature(self.fn).bind(*args, **kwargs)
+        fn_var = bound.args[0]
+        if not isinstance(fn_var, BaseUserFunctionVariable):
+            typ = fn_var.python_type()
+            msg = f"`nonstrict_trace` expects a callable, but got value of type <{typ.__name__}>"
+            unimplemented(
+                gb_type="TypeError from user code",
+                context=f"call_function({self.value}, {args}, {kwargs})",  # type: ignore[attr-defined]
+                explanation=msg,
+                hints=[
+                    *graph_break_hints.USER_ERROR,
+                ],
+            )
+
+        if isinstance(fn_var, UserMethodVariable):
+            # Trace the *bound* method, so the receiver is captured rather
+            # than passed as an argument. That matches what decorating a
+            # bound method outside the region already does: the wrapper
+            # closes over `self` and nonstrict_trace only ever sees the
+            # explicit arguments, which is what its input-type restriction
+            # expects.
+            #
+            # Two consequences of capturing rather than passing: the
+            # receiver never reaches nonstrict_trace's graphable-input
+            # check, which the decorated path applies to everything it is
+            # handed, and nothing guards type(obj).m, so rebinding the
+            # method on the class is not detected. guard_as_python_constant
+            # does install ID_MATCH on the receiver itself.
+            return SourcelessBuilder.create_internal_torch_function(
+                fn_var.guard_as_python_constant(),
+                kind=variables.torch.AllowInGraphKind.NONSTRICT_TRACE,
+            )
+
+        if not isinstance(fn_var, UserFunctionVariable):
+            fn_name = fn_var.get_name()
+            msg = f"Applying `nonstrict_trace` to function <{fn_name}>; however, `nonstrict_trace` currently requires the function to be defined outside `torch.compile` region."
+            unimplemented(
+                gb_type="Limitation of `nonstrict_trace",
+                context=f"{self}",
+                explanation=msg,
+                hints=[
+                    f"make sure definition of {fn_name} is outside ",
+                    "`torch.compile` region",
+                ],
+            )
+
+        fn = fn_var.fn
+        return SourcelessBuilder.create_internal_torch_function(
+            fn, kind=variables.torch.AllowInGraphKind.NONSTRICT_TRACE
+        )
 
     def _maybe_call_tree_map_fastpath(
         self,
