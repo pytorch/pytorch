@@ -3361,7 +3361,16 @@ class CppWrapperCpu(PythonWrapperCodegen):
         body_outer_inputs = list(cond_outer_inputs)
         body_outer_outputs = body_outer_inputs[: len(outer_carried_inputs)]
 
+        # A carry the body does not mutate is a fresh output, so the planner may
+        # reuse its initial value's buffer after the loop. As in the Python
+        # wrapper, a loop that runs no iteration returns copies instead.
+        fresh_outputs = OrderedSet(out.get_name() for out in while_loop.outputs)
+        zero_trip_copies = [n for n in carried_output_names if n in fresh_outputs]
+        iterated = f"{name}_iterated"
+
         def codegen_original_while_loop() -> None:
+            if zero_trip_copies:
+                self.writeline(f"bool {iterated} = false;")
             self.writeline("while (1) {")
             with self._preserve_device_guard_state():
                 self.writeline(EnterSubgraphLine(self, while_loop.cond_subgraph.graph))
@@ -3374,7 +3383,20 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 else:
                     cond_result = f"{cond_result_name}_scalar"
                     self.codegen_tensor_item(torch.bool, cond_result_name, cond_result)
+                if zero_trip_copies:
+                    self.writeline(f"if (!{cond_result} && !{iterated}) {{")
+                    for out_name in zero_trip_copies:
+                        self.writeline(f"AtenTensorHandle {out_name}_copy;")
+                        self.writeline(
+                            f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_clone_preserve_strides({out_name}, &{out_name}_copy));"
+                        )
+                        self.writeline(
+                            f"{out_name} = RAIIAtenTensorHandle({out_name}_copy);"
+                        )
+                    self.writeline("}")
                 self.writeline(f"if (!{cond_result}) break;")
+                if zero_trip_copies:
+                    self.writeline(f"{iterated} = true;")
 
                 self.writeline(ExitSubgraphLine(self))
                 self.writeline(EnterSubgraphLine(self, while_loop.body_subgraph.graph))
