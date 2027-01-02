@@ -242,15 +242,37 @@ def is_available() -> bool:
 
 
 def is_bf16_supported(including_emulation: bool = True):
-    r"""Return a bool indicating if the current CUDA/ROCm device supports dtype bfloat16."""
-    # Check for ROCm, if true return true, no ROCM_VERSION check required,
-    # since it is supported on AMD GPU archs.
-    if torch.version.hip:
-        return True
+    r"""Return whether the current CUDA/ROCm device supports dtype bfloat16.
 
-    # If CUDA is not available, then it does not support bf16 either
+    On ROCm, ``including_emulation=False`` assumes native BF16 matrix
+    support unless the architecture is known to lack it.
+    """
     if not is_available():
         return False
+
+    if torch.version.hip:
+        if including_emulation:
+            return True
+
+        # gcnArchName may include target features, e.g. "gfx90a:sramecc+:xnack-".
+        arch = torch.cuda.get_device_properties().gcnArchName.partition(":")[0]
+
+        # AMD's BF16 matrix instruction support and architecture mappings:
+        # https://rocm.docs.amd.com/projects/rocWMMA/en/docs-10.2.0/api-reference/data-type-support.html
+        # https://github.com/ROCm/amd_matrix_instruction_calculator#readme
+        # GFX6-8 and RDNA 1/2 predate BF16 matrix instructions. GFX9 is
+        # mixed: exclude the Vega targets, but not CDNA (e.g. gfx908).
+        if arch.startswith(("gfx6", "gfx7", "gfx8", "gfx10")):
+            return False
+        return arch not in {
+            "gfx900",
+            "gfx902",
+            "gfx904",
+            "gfx906",
+            "gfx909",
+            "gfx90c",
+            "gfx9-generic",
+        }
 
     device = torch.cuda.current_device()
 
@@ -260,7 +282,6 @@ def is_bf16_supported(including_emulation: bool = True):
     if not including_emulation:
         return False
 
-    # Finally try to create a bfloat16 device.
     return _check_bf16_tensor_supported(device)
 
 
