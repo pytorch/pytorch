@@ -1545,6 +1545,9 @@ print(json.dumps([before, loaded, sorted(os.listdir(root))]))
             compiled = load_package(path)
             with torch.no_grad():
                 self.assertEqual(compiled(x), model(x))
+        # The archive is named after the package's own file name.
+        with zipfile.ZipFile(path) as z:
+            self.assertEqual({n.split("/")[0] for n in z.namelist()}, {Path(path).stem})
 
     @skipif(lambda device, package_cpp_only: package_cpp_only, "does not load")
     def test_concurrent_compile_keeps_published_metadata(self):
