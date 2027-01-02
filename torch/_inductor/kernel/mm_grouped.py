@@ -1,16 +1,18 @@
 # mypy: allow-untyped-defs
 import logging
 from dataclasses import asdict
-from typing import Any, cast
+from typing import Any, cast, TYPE_CHECKING
 
 import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
 from torch._inductor.codegen.flydsl.flydsl_template import FlyDSLTemplate
+from torch._inductor.codegen.gluon.gluon_template import GluonTemplate
 from torch._inductor.virtualized import V
 from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
 
+from .. import config as inductor_config
 from ..codegen.wrapper import PythonWrapperCodegen
 from ..ir import ChoiceCaller, FlexibleLayout, is_unaligned, Layout, TensorBox
 from ..kernel_inputs import GroupedMMKernelInputs
@@ -22,6 +24,7 @@ from ..select_algorithm import (
     TritonTemplate,
 )
 from ..utils import (
+    _descriptor_shapes_fit_in_int32,
     flydsl_device_properties,
     flydsl_xcc_count,
     GPU_ALIGN_BYTES,
@@ -37,24 +40,39 @@ from .mm_common import (
     _is_static_problem,
     check_supported_striding,
     load_kernel_template,
+    persistent_gluon_grouped_mm_grid,
     persistent_grouped_mm_grid,
 )
+
+
+if TYPE_CHECKING:
+    from ..codegen.common import KernelTemplate
 
 
 log = logging.getLogger(__name__)
 aten = torch.ops.aten
 
 
+gluon_grouped_mm_template = GluonTemplate(
+    name="gluon_grouped_mm",
+    grid=persistent_gluon_grouped_mm_grid,
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("gluon_mm_grouped"),
+)
+
+
 triton_grouped_mm_template = TritonTemplate(
     name="grouped_mm",
     grid=persistent_grouped_mm_grid,
-    source=load_kernel_template("triton_mm_grouped"),
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("triton_mm_grouped"),
 )
 
 triton_scaled_grouped_mm_template = TritonTemplate(
     name="scaled_grouped_mm",
     grid=persistent_grouped_mm_grid,
-    source=load_kernel_template("triton_mm_grouped"),
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("triton_mm_grouped"),
 )
 
 cutedsl_grouped_mm_template = CuteDSLTemplate(
@@ -190,29 +208,29 @@ def get_flydsl_grouped_mm_template_kwargs(
     ]
 
 
-def has_grouped_mm_triton_support() -> bool:
+def has_grouped_mm_triton_support(device: torch.device | None = None) -> bool:
     if not torch.cuda.is_available():
+        return False
+    if device is not None and device.type != "cuda":
         return False
     if torch.version.hip:
         # The grouped GEMM Triton template is supported on ROCm too. ATen
         # remains a separate autotune choice when fallback kernels are enabled.
         return True
-    return torch.cuda.get_device_capability() >= (9, 0)
+    return torch.cuda.get_device_capability(device) >= (9, 0)
 
 
-def _rocm_gcn_arch() -> str:
-    return torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).gcnArchName.split(":", 1)[0]
+def _rocm_gcn_arch(device: torch.device | None) -> str:
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
 
 
-def has_rocm_fp8_hardware_support() -> bool:
+def has_rocm_fp8_hardware_support(device: torch.device | None) -> bool:
     if not torch.version.hip:
         return False
 
     # Keep this in sync with torch.testing._internal.common_cuda.PLATFORM_SUPPORTS_FP8;
     # this is the production-side equivalent used to gate Triton FP8 lowering.
-    arch = _rocm_gcn_arch()
+    arch = _rocm_gcn_arch(device)
     rocm_version_str = getattr(torch.version, "rocm", None) or torch.version.hip
     rocm_version = tuple(int(v) for v in rocm_version_str.split(".")[:2])
     if arch.startswith("gfx94"):
@@ -227,10 +245,11 @@ def has_rocm_fp8_hardware_support() -> bool:
 def has_scaled_grouped_mm_triton_support(mat_a: TensorBox, mat_b: TensorBox) -> bool:
     if not torch.version.hip:
         return True
-    if not has_rocm_fp8_hardware_support():
+    device = mat_a.get_device()
+    if not has_rocm_fp8_hardware_support(device):
         return False
 
-    arch = _rocm_gcn_arch()
+    arch = _rocm_gcn_arch(device)
     # Match ATen's ROCm rowwise scaled grouped GEMM contract: gfx94 uses the
     # FNUZ FP8 encoding, while newer FP8-capable arches use OCP FP8.
     expected_dtype = (
@@ -330,7 +349,7 @@ def can_use_triton_kernel(
     bias: TensorBox | None,
     scale_result: TensorBox | None,
 ) -> bool:
-    if not has_grouped_mm_triton_support():
+    if not has_grouped_mm_triton_support(mat_a.get_device()):
         return False
     if not has_triton():
         return False
@@ -346,6 +365,70 @@ def can_use_triton_kernel(
         return offs is not None
     else:
         return offs is None
+
+
+def can_use_gluon_kernel(
+    mat_a: TensorBox,
+    mat_b: TensorBox,
+    offs: TensorBox | None,
+    bias: TensorBox | None,
+    scale_result: TensorBox | None,
+) -> bool:
+    if bias is not None or scale_result is not None:
+        return False
+
+    if not torch.cuda.is_available() or torch.version.hip:
+        return False
+
+    device = mat_a.get_device()
+    if device is None or device.type != "cuda":
+        return False
+
+    # Check for Blackwell GPU (SM 10.0 or 10.3)
+    major, minor = torch.cuda.get_device_capability(device)
+    if not (major == 10 and minor in [0, 3]):
+        return False
+
+    if not has_triton():
+        return False
+
+    try:
+        from triton.experimental import gluon  # noqa: F401
+    except ImportError:
+        return False
+
+    # FIXME: Reconsider rejecting dynamic shapes here, as CuTeDSL does.
+    # We accept them to match Triton, but they cost performance: with
+    # symbolic shapes autotuning cannot compare shape-dependent
+    # configs, so it settles on a more conservative one.
+
+    if len(mat_a.get_size()) == 2 or len(mat_b.get_size()) == 2:
+        if offs is None:
+            return False
+    elif offs is not None:
+        return False
+
+    # tcgen05 computes fp32 as tf32, and reads such operands from shared memory
+    # only K-major.
+    a_is_k_major = mat_a.get_stride()[-1] == 1
+    b_is_k_major = mat_b.get_stride()[-2] == 1
+    allow_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
+    if mat_a.get_dtype() == torch.float32 and not (
+        allow_tf32 and a_is_k_major and b_is_k_major
+    ):
+        return False
+
+    # Gluon descriptor shapes are int32, and it has no pointer-load fallback.
+    a_size, b_size = mat_a.get_size(), mat_b.get_size()
+    shapes = [a_size, b_size]
+    # Ragged descriptors address at most 2**30 rows (triton/tools/ragged_tma.py),
+    # i.e. 2 * rows - 1 has to fit in int32 too.
+    if len(a_size) == 2 and len(b_size) == 3:
+        shapes.append([2 * a_size[0] - 1])
+    elif len(a_size) == 2 and not a_is_k_major and not b_is_k_major:
+        shapes.append([2 * a_size[1] - 1])
+    # AOTI does not check Inductor's guards at runtime.
+    return _descriptor_shapes_fit_in_int32(shapes, add_guards=not V.graph.aot_mode)
 
 
 def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
@@ -366,6 +449,7 @@ def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
         end_hint / noffs_hint
     )
     offs[:-1] = (offs[:-1] / alignment).round() * alignment
+    offs = offs.clamp(max=end_hint)  # Ensure non-decreasing up to end_hint
     offs[-1] = end_hint
     return offs.to(dtype=offs_box.get_dtype(), device=offs_box.get_device())
 
@@ -485,19 +569,32 @@ def _tuned_grouped_mm_common(
 
     scaled = scale_a is not None
 
+    gluon_mode = inductor_config.triton.gluon_mode
+    use_gluon = (
+        is_nonzero
+        and gluon_mode is not None
+        and not scaled
+        and use_triton_template(layout)
+        and can_use_gluon_kernel(mat_a, mat_b, offs, bias, scale_result)
+    )
+
+    templates: list[KernelTemplate | ExternKernelChoice] = []
     if (
         is_nonzero
         and use_triton_template(layout)
+        and not (use_gluon and gluon_mode == "force")
         and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
         and (not scaled or has_scaled_grouped_mm_triton_support(mat_a, mat_b))
     ):
+        templates.append(kernel_template)
+    if use_gluon:
+        templates.append(gluon_grouped_mm_template)
+    if templates:
         kernel_inputs = GroupedMMKernelInputs(
             input_nodes, layout, g, scalars=dict(use_fast_accum=use_fast_accum)
         )
         choices.extend(
-            V.choices.get_template_configs(
-                kernel_inputs, [kernel_template], algorithm_name
-            )
+            V.choices.get_template_configs(kernel_inputs, templates, algorithm_name)
         )
 
     if use_blackwell_cutedsl_grouped_mm(

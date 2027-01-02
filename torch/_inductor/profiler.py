@@ -127,7 +127,7 @@ class _InductorTraceProcessor:
         return src2dst, dst2src
 
     def _maybe_triton_call(self, kernel_name):
-        return kernel_name.startswith("triton_")
+        return kernel_name.startswith(("triton_", "gluon_"))
 
     def _has_kernel_info(self, compile_info, graph_key, kernel_name):
         graph_info = compile_info.get(graph_key, {})
