@@ -29,6 +29,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
+    onlyCPU,
     skipCUDAIfRocm,
     skipMPS,
     TEST_WITH_ROCM,
@@ -957,6 +958,44 @@ class TestOptimRenewed(TestCase):
     )
     def test_foreach_matches_forloop(self, device, dtype, optim_info):
         self._test_derived_optimizers(device, dtype, optim_info, "foreach")
+
+    @onlyCPU
+    @dtypes(torch.float16)
+    def test_radam_foreach_unrectified_zero_grad(self, device, dtype):
+        def run(foreach, mixed_steps):
+            params = [
+                torch.tensor(
+                    [0.5, 0.5], device=device, dtype=dtype, requires_grad=True
+                ),
+                torch.tensor(
+                    [0.5, 0.5], device=device, dtype=dtype, requires_grad=True
+                ),
+            ]
+            optimizer = torch.optim.RAdam(params, lr=0.05, foreach=foreach)
+            if mixed_steps:
+                for _ in range(6):
+                    params[0].grad = torch.tensor(
+                        [0.05, 0.05], device=device, dtype=dtype
+                    )
+                    params[1].grad = None
+                    optimizer.step()
+                params[0].grad = torch.tensor(
+                    [0.05, 0.05], device=device, dtype=dtype
+                )
+            else:
+                params[0].grad = torch.tensor(
+                    [0.0, 1e-4], device=device, dtype=dtype
+                )
+            params[1].grad = torch.tensor([0.0, 0.0], device=device, dtype=dtype)
+            optimizer.step()
+            return params
+
+        for mixed_steps in (False, True):
+            forloop = run(False, mixed_steps)
+            foreach = run(True, mixed_steps)
+            for expected, actual in zip(forloop, foreach, strict=True):
+                self.assertTrue(torch.isfinite(actual).all())
+                self.assertEqual(actual, expected)
 
     @parametrize(
         "shape",
