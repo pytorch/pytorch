@@ -3459,29 +3459,24 @@ class TestPreBucketingCleanup(TestCase):
         all_gather_nodes = find_nodes(all_gather)
         self.assertEqual(len(all_gather_nodes), 2)
         wait_nodes = find_nodes(wait_tensor)
-        self.assertEqual(len(wait_nodes), 3)
-        duplicate_all_gather = next(
-            node for node in all_gather_nodes if len(node.users) == 2
-        )
-        duplicate_waits = [
-            wait for wait in wait_nodes if wait.args[0] is duplicate_all_gather
-        ]
-        duplicate_users = list(duplicate_waits[1].users)
-        with traced.graph.inserting_after(duplicate_waits[1]):
-            chained_wait = traced.graph.call_function(
-                wait_tensor, (duplicate_waits[1],)
-            )
-        for user in duplicate_users:
-            user.replace_input_with(duplicate_waits[1], chained_wait)
-        duplicate_waits[0].prepend(duplicate_waits[1])
+        self.assertEqual(len(wait_nodes), 2)
+
+        # CSE now merges the bias waits too. Recreate a duplicate and a chain
+        # for Inductor, keeping graph order different from creation order.
+        original_wait = wait_nodes[0]
+        with traced.graph.inserting_before(original_wait):
+            duplicate_wait = traced.graph.node_copy(original_wait)
+        with traced.graph.inserting_after(original_wait):
+            chained_wait = traced.graph.call_function(wait_tensor, (duplicate_wait,))
+        original_wait.replace_all_uses_with(chained_wait)
 
         deduplicate_wait_tensors(traced.graph)
 
         traced.graph.lint()
         remaining_waits = find_nodes(wait_tensor)
         self.assertEqual(len(remaining_waits), 2)
-        self.assertIn(duplicate_waits[0], remaining_waits)
-        self.assertNotIn(duplicate_waits[1], remaining_waits)
+        self.assertIn(original_wait, remaining_waits)
+        self.assertNotIn(duplicate_wait, remaining_waits)
         self.assertNotIn(chained_wait, remaining_waits)
 
         pre_bucket_fsdp_collectives(traced, bucket_cap_mb=2000.0)

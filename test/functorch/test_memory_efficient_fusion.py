@@ -2,6 +2,7 @@
 
 import inspect
 import random
+import unittest
 from collections.abc import Callable
 
 import torch
@@ -17,6 +18,8 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TestCase,
 )
@@ -351,8 +354,40 @@ class NoChangeTestCase(TestCase):
         check(f, t, 0)
 
 
+@instantiate_parametrized_tests
 class ReduceTestCase(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @unittest.skipUnless(torch.distributed.is_available(), "requires distributed")
+    @parametrize("batched", [False, True])
+    def test_cse_collective_waits(self, batched):
+        # Importing functional collectives marks waits as side-effectful for DCE.
+        import torch.distributed._functional_collectives
+
+        ops = torch.ops._c10d_functional
+        gather = ops.all_gather_into_tensor.default
+        wait = ops.wait_tensors.default if batched else ops.wait_tensor.default
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+
+        def gather_and_wait():
+            gathered = graph.call_function(gather, (x, 2, "0"))
+            return graph.call_function(wait, ([gathered] if batched else gathered,))
+
+        # Checkpointing can produce the same gather in forward and backward.
+        first = gather_and_wait()
+        second = gather_and_wait()
+        graph.output((first, second))
+
+        reduced = fx_graph_cse(graph)
+        waits = reduced.find_nodes(op="call_function", target=wait)
+        self.assertEqual(len(waits), 1)
+        self.assertTrue(waits[0].is_impure())
+
+        # A wait on another stream must still synchronize that stream.
+        second.meta["custom"] = {"stream": 1}
+        separate = fx_graph_cse(graph)
+        self.assertEqual(len(separate.find_nodes(op="call_function", target=wait)), 2)
 
     def test_immutable_list_type(self):
         def f(x):

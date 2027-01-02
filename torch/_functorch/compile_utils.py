@@ -18,7 +18,7 @@ from torch.utils._pytree import tree_flatten
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
 
-    from torch._ops import OpOverloadPacket
+    from torch._ops import OpOverload, OpOverloadPacket
     from torch.utils._pytree import TreeSpec
 
 aten = torch.ops.aten
@@ -35,6 +35,15 @@ def _normalize_cse_arg(val: Any) -> Any:
     # id-based) while -0.0 == 0.0 and hashes equal. Key by bit pattern instead.
     bits = constant_bits(val)
     return _ScalarKey(type(val).__name__, bits) if bits is not None else val
+
+
+def _get_collective_wait_ops() -> tuple[OpOverload, ...]:
+    if not torch.distributed.is_available():
+        return ()
+    return (
+        torch.ops._c10d_functional.wait_tensor.default,
+        torch.ops._c10d_functional.wait_tensors.default,
+    )
 
 
 def get_aten_target(node: fx.Node) -> OpOverloadPacket | Callable[..., Any] | str:
@@ -162,6 +171,11 @@ def fx_graph_cse(
             for name in n.kwargs.get("tensors_to_clone", ()):
                 _add_base(inner_kwargs.get(name), nodes_used_as_mutation_base)
 
+    # DCE must keep collective waits, but CSE can reuse an identical wait on
+    # the same stream. Otherwise, after merging two all-gathers, the extra
+    # wait can force the partitioner to save the gathered buffer (gh-209712).
+    wait_ops = _get_collective_wait_ops()
+
     for n in fx_g.nodes:
         # The placeholder, output, and get_attr nodes are copied to the new graph without change
         # do not CSE away random operations
@@ -169,7 +183,7 @@ def fx_graph_cse(
             n.op == "placeholder"
             or n.op == "output"
             or n.op == "get_attr"
-            or n.is_impure()
+            or (n.is_impure() and n.target not in wait_ops)
             or get_aten_target(n) in rand_ops
             # aten.empty is non-deterministic, so don't CSE it.
             # Also, aten.empty is almost always fusible into its consumer,
