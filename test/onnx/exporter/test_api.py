@@ -463,6 +463,19 @@ class TestExportAPIDynamo(common_utils.TestCase):
         )
         onnx_testing.assert_onnx_program(onnx_program)
 
+    def test_batch_size_one_example_keeps_dynamic_batch(self):
+        layer = torch.nn.TransformerEncoderLayer(8, 2, 16, batch_first=True)
+        model = torch.nn.TransformerEncoder(layer, 1).eval()
+        onnx_program = self.assert_export(
+            model,
+            (torch.randn(1, 3, 8),),
+            dynamic_shapes=({0: "batch"},),
+        )
+        output_shape = onnx_program.model.graph.outputs[0].shape
+        self.assertEqual(str(output_shape[0]), "batch")
+        x = torch.randn(4, 3, 8)
+        self.assertEqual(onnx_program(x)[0], model(x))
+
 
 class TestCustomTranslationTable(common_utils.TestCase):
     hw_classification = HardwareClassification.GENERIC
