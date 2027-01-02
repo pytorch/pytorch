@@ -62,7 +62,7 @@ def _localize_dtensor(
             continue
         t, sharding_info = _flatten_tensor(param)
         if sharding_info is not None:
-            t = nn.Parameter(t)
+            t = nn.Parameter(t, requires_grad=param.requires_grad)
             t._st_info = sharding_info  # type: ignore[attr-defined]
             param_list.append((*_get_submodule_n_params(module, name), t))
     _update_module_param(param_list)  # type: ignore[arg-type]
