@@ -1057,6 +1057,8 @@ def _prepare_exported_program_for_export(
             exported_program, registry
         )
 
+        _fx_passes.fold_constant_dtype_views(exported_program, registry)
+
         graph_module = exported_program.graph_module
         # Include explicit type promotion nodes
         _fx_passes.insert_type_promotion_nodes(graph_module)
