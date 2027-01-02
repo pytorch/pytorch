@@ -4888,10 +4888,30 @@ def is_rocm() -> bool:
 
 @functools.lru_cache(None)
 def _triton_supported_fp8_dtypes(
-    backend_name: str, arch: int | str, warp_size: int
+    backend_name: str,
+    device_index: int | None,
+    warp_size: int | None,
+    triton_arch: int | str | None = None,
 ) -> tuple[str, ...] | None:
     if not has_triton_package():
         return None
+
+    arch: int | str | dict[str, Any]
+    if triton_arch is not None:
+        arch = triton_arch
+    elif backend_name == "xpu":
+        # Intel's Triton takes the device capability dict as the target arch.
+        arch = torch.xpu.get_device_capability(device_index)
+    else:
+        properties = torch.cuda.get_device_properties(device_index)
+        if backend_name == "hip":
+            arch = properties.gcnArchName.split(":")[0]
+        else:
+            arch = properties.major * 10 + properties.minor
+        warp_size = getattr(properties, "warp_size", None)
+
+    if warp_size is None:
+        warp_size = 64 if backend_name == "hip" else 32
 
     try:
         from triton.backends.compiler import GPUTarget
@@ -4922,34 +4942,28 @@ def is_triton_fp8_dtype_supported(
 
     triton_dtype = _type_of(dtype).removeprefix("*")
 
+    device_index = None
     if triton_backend is None:
         if device is None:
             return True
         device = torch.device(device)
-        if device.type != "cuda":
+        if device.type not in ("cuda", "xpu"):
             return True
-        if not torch.cuda.is_available():
+        device_module = torch.get_device_module(device)
+        if not device_module.is_available():
             return True
 
         device_index = device.index
         if device_index is None:
-            device_index = torch.cuda.current_device()
-        properties = torch.cuda.get_device_properties(device_index)
-        if is_rocm():
-            triton_backend = "hip"
-            triton_arch = properties.gcnArchName.split(":")[0]
-        else:
-            triton_backend = "cuda"
-            triton_arch = properties.major * 10 + properties.minor
-        warp_size = getattr(properties, "warp_size", None)
-
-    if triton_arch is None:
+            device_index = device_module.current_device()
+        triton_backend = "hip" if device.type == "cuda" and is_rocm() else device.type
+        # The device determines the arch.
+        triton_arch = None
+    elif triton_arch is None:
         raise ValueError("triton_arch must be provided with triton_backend")
-    if warp_size is None:
-        warp_size = 64 if triton_backend == "hip" else 32
 
     supported_fp8_dtypes = _triton_supported_fp8_dtypes(
-        triton_backend, triton_arch, warp_size
+        triton_backend, device_index, warp_size, triton_arch
     )
     if supported_fp8_dtypes is None:
         return True

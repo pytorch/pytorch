@@ -30,7 +30,6 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.testing._internal.inductor_utils import (
-    GPU_TYPE,
     platform_supports_tensor_descriptor,
     requires_block_ptr,
 )
@@ -75,7 +74,7 @@ class TestLaneSplitValidation(TestCase):
 
 
 class TestRecursiveLaneSplit(TestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @parametrize("persistent", [False, True])
     @parametrize("rank", [2, 3])
@@ -227,7 +226,7 @@ class NestedLaneTestCase(TestCase):
 
 
 class TestPitchedLaneSources(TestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @parametrize(
         "mode", ["escape", "dynamic", "misaligned", "cross_row", "input_mutation"]
@@ -470,7 +469,7 @@ class TestNestedAsmLaneInputs(NestedLaneTestCase):
 
 
 class TestNestedLaneForwarding(NestedLaneTestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @parametrize("persistent", [False, True])
     @unittest.skipUnless(
@@ -602,7 +601,7 @@ class TestNestedLaneForwarding(NestedLaneTestCase):
 
 
 class TestNestedLaneSplits(NestedLaneTestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @parametrize("persistent", [False, True])
     @parametrize("lanes", [(1,), (0, 1, 2, 3)])
@@ -630,12 +629,20 @@ class TestNestedLaneSplits(NestedLaneTestCase):
 
 
 # The inline asm strings are PTX or AMDGCN.
-instantiate_device_type_tests(TestRecursiveLaneSplit, globals(), only_for="cuda")
 instantiate_device_type_tests(TestNestedAsmLaneInputs, globals(), only_for="cuda")
 
-instantiate_device_type_tests(TestPitchedLaneSources, globals(), only_for=GPU_TYPE)
-instantiate_device_type_tests(TestNestedLaneForwarding, globals(), only_for=GPU_TYPE)
-instantiate_device_type_tests(TestNestedLaneSplits, globals(), only_for=GPU_TYPE)
+instantiate_device_type_tests(
+    TestRecursiveLaneSplit, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestPitchedLaneSources, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestNestedLaneForwarding, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestNestedLaneSplits, globals(), except_for="cpu", allow_xpu=True
+)
 
 
 if __name__ == "__main__":
