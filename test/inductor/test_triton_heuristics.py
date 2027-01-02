@@ -5641,13 +5641,16 @@ class TestTritonCompileResultPickle(TestCase):
         from torch._inductor.runtime.triton_compat import CompiledKernel
         from torch._inductor.runtime.triton_heuristics import TritonCompileResult
 
+        def orig_run():
+            pass
+
         kernel = CompiledKernel.__new__(CompiledKernel)
         kernel.metadata = {"name": "dummy"}
         kernel.packed_metadata = None
         kernel.module = None
         kernel._module_pid = None
         kernel.function = None
-        kernel._run = None
+        kernel._run = orig_run
         orig_lock = threading.RLock()
         orig_launcher = object()
         kernel._init_lock = orig_lock
@@ -5656,12 +5659,15 @@ class TestTritonCompileResultPickle(TestCase):
         result = TritonCompileResult(kernel, triton.Config({}), {}, {})
         restored = pickle.loads(pickle.dumps(result))
 
+        self.assertIs(kernel._run, orig_run)
         self.assertIs(kernel._init_lock, orig_lock)
         self.assertIs(kernel._launcher, orig_launcher)
+        self.assertIsNone(restored.kernel._run)
         self.assertIsNone(restored.kernel._launcher)
         self.assertIsNotNone(restored.kernel._init_lock)
         self.assertIsNot(restored.kernel._init_lock, orig_lock)
-        with restored.kernel._init_lock:
+        self.assertEqual(restored.kernel.metadata.name, "dummy")
+        with restored.kernel._init_lock, restored.kernel._init_lock:
             pass
 
     def test_pickle_roundtrip_without_init_lock(self):
@@ -5674,11 +5680,12 @@ class TestTritonCompileResultPickle(TestCase):
         kernel.module = None
         kernel._module_pid = None
         kernel.function = None
-        kernel._run = None
 
         result = TritonCompileResult(kernel, triton.Config({}), {}, {})
         restored = pickle.loads(pickle.dumps(result))
 
+        self.assertEqual(restored.kernel.metadata.name, "dummy")
+        self.assertNotIn("_run", restored.kernel.__dict__)
         self.assertNotIn("_init_lock", restored.kernel.__dict__)
         self.assertNotIn("_launcher", restored.kernel.__dict__)
 
