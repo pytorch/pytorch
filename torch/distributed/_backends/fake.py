@@ -692,9 +692,13 @@ def _create_fake_pg(common_opts, backend_opts):
 
 
 def _register_fake_backend() -> None:
+    devices = ["cpu", "cuda", "hpu", "xpu"]
+    privateuse1_backend = torch._C._get_privateuse1_backend_name()
+    if privateuse1_backend != "privateuseone":
+        devices.append(privateuse1_backend)
     dist.Backend.register_backend(
         dist.Backend.FAKE,
         _create_fake_pg,
         extended_api=True,
-        devices=["cpu", "cuda", "hpu", "xpu"],
+        devices=devices,
     )
