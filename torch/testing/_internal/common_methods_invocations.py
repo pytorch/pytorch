@@ -11085,6 +11085,15 @@ class foreach_inputs_sample_func:
                         ref_args = args[:-1] + [[args[-1] for _ in range(num_tensors)]]
                     sample = ForeachSampleInput(input, *args, ref_args=ref_args, **kwargs)
                     yield sample
+                    if (
+                        opinfo.supports_scalarlist_alpha
+                        and rightmost_arg_type == ForeachRightmostArgType.TensorList
+                        and "alpha" in kwargs
+                    ):
+                        list_kwargs = dict(kwargs)
+                        list_kwargs["alpha"] = [kwargs["alpha"] * (i + 1) for i in range(num_tensors)]
+                        list_kwargs["disable_fastpath"] = True
+                        yield ForeachSampleInput(input, *args, ref_args=ref_args, **list_kwargs)
                     args.pop()
             else:
                 yield ForeachSampleInput(
@@ -11768,6 +11777,7 @@ foreach_binary_op_db: list[OpInfo] = [
         sample_inputs_func=foreach_inputs_sample_func(2, True, True, True),
         dtypesIfHpu=custom_types(torch.float32, torch.bfloat16, torch.float16, torch.int32),
         supports_alpha_param=True,
+        supports_scalarlist_alpha=True,
         supports_autograd=True,
         supports_inplace_autograd=True,
         supports_forward_ad=True,

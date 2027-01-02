@@ -66,6 +66,13 @@ class RegularFuncWrapper:
         self.func = func
 
     def __call__(self, inputs, value=None, **kwargs):
+        alpha = kwargs.get("alpha")
+        if isinstance(alpha, (list, tuple)):
+            kwargs = {k: v for k, v in kwargs.items() if k != "alpha"}
+            return [
+                self.func(*i, alpha=alpha[idx], **kwargs)
+                for idx, i in enumerate(zip(*inputs))
+            ]
         has_per_input_values = isinstance(value, (list, tuple)) or (
             torch.is_tensor(value) and value.ndim > 0
         )
