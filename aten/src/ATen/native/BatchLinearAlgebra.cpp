@@ -13,6 +13,7 @@
 #include <c10/util/accumulate.h>
 #include <c10/util/irange.h>
 
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -853,6 +854,35 @@ TORCH_META_FUNC(_linalg_eigh)(const Tensor& A,
                               bool compute_v) {
   at::native::squareCheckInputs(A, "linalg.eigh");
   at::native::checkUplo(uplo);
+
+  // On CPU we call LAPACK ?syevd/?heevd through a 32-bit integer interface.
+  // For large matrices the minimum workspace these routines need (~2n^2 elements
+  // when computing eigenvectors) does not fit in an int, and LAPACK then fails with
+  // an obscure error. Check upfront, before allocating anything, using the minimum
+  // workspace sizes from the LAPACK documentation.
+  // See https://github.com/pytorch/pytorch/issues/92141
+  if (A.device().type() == at::kCPU) {
+    const int64_t n = A.size(-1);
+    int64_t min_work = 0;
+    if (A.is_complex()) {
+      // max(lwork, lrwork) for ?heevd
+      min_work = compute_v ? std::max(2 * n + n * n, 1 + 5 * n + 2 * n * n)
+                           : n + 1;
+    } else {
+      // lwork for ?syevd (liwork is always smaller)
+      min_work = compute_v ? 1 + 6 * n + 2 * n * n : 2 * n + 1;
+    }
+    TORCH_CHECK(
+        min_work <= std::numeric_limits<int>::max(),
+        "linalg.eigh: the input matrix of size ", n, "x", n,
+        " is too large for the CPU LAPACK backend. It requires a workspace of ",
+        min_work, " elements, but LAPACK is called through a 32-bit integer ",
+        "interface that supports at most ", std::numeric_limits<int>::max(),
+        " elements.",
+        compute_v ? " If you only need the eigenvalues, torch.linalg.eigvalsh "
+                    "requires a much smaller workspace."
+                  : "");
+  }
 
   auto shape = A.sizes().vec();
   if (compute_v) {
