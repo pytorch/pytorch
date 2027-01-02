@@ -584,9 +584,7 @@ class TestProfilerTree(_TestProfilerTreeBase):
                       ...
                     torch/utils/_pytree.py(...): tree_map
                       ...
-                    torch/_ops.py(...): __call__
-                      <built-in method  of PyCapsule object at 0xXXXXXXXXXXXX>
-                        aten::add
+                    aten::add
                     torch/utils/_pytree.py(...): tree_map
                       ...
               torch/profiler/profiler.py(...): __exit__

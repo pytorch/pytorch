@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import importlib
 import inspect
+import operator
 import sys
 import types
 import weakref
@@ -906,6 +907,29 @@ class _PyObjectDispatcher(Generic[_P, _T]):
     redispatch_below_autograd: Callable[Concatenate[DispatchKeySet, _P], _T]
 
 
+class _OpOverloadCall(property):
+    def __init__(self, fget=None, fset=None, fdel=None, doc=None):
+        super().__init__(fget, fset, fdel, doc)
+        # Python 3.11 drops an explicit doc on a property subclass instance.
+        if doc is not None:
+            self.__doc__ = doc
+
+    # Preserve unbound calls like OpOverload.__call__(op, self=x).
+    def __call__(self, op, /, *args, **kwargs):
+        return op._op(*args, **kwargs)
+
+
+_OP_OVERLOAD_SIGNATURE = inspect.Signature(
+    [
+        inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL, annotation=_P.args),
+        inspect.Parameter(
+            "kwargs", inspect.Parameter.VAR_KEYWORD, annotation=_P.kwargs
+        ),
+    ],
+    return_annotation=_T,
+)
+
+
 # Each OpOverload object contains pointer to a specific operator overload, a pointer to the parent `OpOverloadPacket` object.
 # You can obtain an OpOverload object through attribute query on OpOverloadPacket.
 class OpOverload(OperatorBase, Generic[_P, _T]):
@@ -954,6 +978,9 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
         op.__module__ = overloadpacket.__module__
         self.__qualname__ = self._name
         self.__annotations__ = {}
+        # The native target may not have a signature. Keep the instance signature
+        # separate from the constructor signature on the class.
+        self.__signature__ = _OP_OVERLOAD_SIGNATURE
 
         # If the OpOverload was constructed from a Library.def in Python.
         self._defined_in_python = self.__qualname__ in torch.library._defs
@@ -998,9 +1025,16 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
 
     # Use positional-only argument to avoid naming collision with aten ops arguments
     # that are named "self". This way, all the aten ops can be called by kwargs.
-    def __call__(self, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
-        # CustomOpDef.__call__ calls _op directly, so this must stay just this.
-        return self._op(*args, **kwargs)
+    if TYPE_CHECKING:
+
+        def __call__(self, /, *args: _P.args, **kwargs: _P.kwargs) -> _T: ...
+    else:
+        # Resolve the current dispatch target without a Python forwarding frame.
+        # CustomOpDef.__call__ calls _op directly, so this must stay just _op.
+        __call__ = _OpOverloadCall(
+            operator.attrgetter("_op"),
+            doc="Call the operator through its current dispatch target.",
+        )
 
     # Use positional-only argument to avoid naming collision with aten ops arguments
     # that are named "self". This way, all the aten ops can be called by kwargs.
