@@ -3077,6 +3077,26 @@ class TestReductionsDevice(TestCase):
             self.assertEqual(var1, var2)
             self.assertEqual(mean1, mean2)
 
+    # numel=100_000 is large enough for the CPU reduction to be split across threads, exercising combine
+    @dtypes(torch.float, torch.double, torch.bfloat16)
+    @parametrize("special", [(inf,), (-inf,), (inf, inf), (inf, -inf), (nan, inf)])
+    @parametrize("numel", [8, 100_000])
+    def test_var_mean_std_mean_nonfinite(self, device, dtype, special, numel):
+        x = torch.arange(numel, device=device, dtype=dtype)
+        x[:len(special)] = torch.tensor(special, dtype=dtype)
+        for t in (x.view(2, -1), x.flip(0).view(2, -1)):
+            ref = t.cpu().double().numpy()
+            for dim in (None, 1):
+                with np.errstate(invalid="ignore"):
+                    expected_mean = np.mean(ref, axis=dim)
+                    expected_var = np.var(ref, axis=dim, ddof=1)
+                var, mean = torch.var_mean(t, dim=dim)
+                std, std_mean = torch.std_mean(t, dim=dim)
+                self.assertEqual(mean, expected_mean, exact_dtype=False)
+                self.assertEqual(std_mean, expected_mean, exact_dtype=False)
+                self.assertEqual(var, expected_var, exact_dtype=False)
+                self.assertEqual(std, np.sqrt(expected_var), exact_dtype=False)
+
     def test_std_mean_some_dims(self, device):
         sizes = (4, 6, 7, 5, 3)
         dims = len(sizes)

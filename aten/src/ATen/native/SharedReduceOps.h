@@ -94,7 +94,10 @@ struct WelfordOps {
     index_t new_n = acc.n + 1;
     acc_scalar_t new_nf = static_cast<acc_scalar_t>(new_n);
     acc_scalar_t delta = data - acc.mean;
-    acc_scalar_t new_mean = acc.mean + delta / new_nf;
+    // An infinite mean would become NaN via inf + (-inf) / n; add directly to
+    // keep sum semantics (inf + finite = inf, inf + -inf = NaN). m2 is
+    // already NaN once an inf has been seen.
+    acc_scalar_t new_mean = at::_isinf(acc.mean) ? acc.mean + data : acc.mean + delta / new_nf;
     acc_scalar_t new_delta = data - new_mean;
     return {
       new_mean,
@@ -113,8 +116,9 @@ struct WelfordOps {
     acc_scalar_t delta = b.mean - a.mean;
     acc_scalar_t new_count = a.nf + b.nf;
     acc_scalar_t nb_over_n = b.nf / new_count;
+    acc_scalar_t new_mean = at::_isinf(a.mean) || at::_isinf(b.mean) ? a.mean + b.mean : a.mean + delta * nb_over_n;
     return {
-      a.mean + delta * nb_over_n,
+      new_mean,
       a.m2 + b.m2 + delta * delta * a.nf * nb_over_n,
       // setting acc.n as -1 since acc.n might not be able to represent the count
       // correctly within its range, setting it to -1 to avoid confusion
