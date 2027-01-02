@@ -15,7 +15,12 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import call, patch
 
-from torch._native import common_utils as native_common_utils, triton_utils
+import torch
+from torch._native import (
+    common_utils as native_common_utils,
+    cutedsl_utils,
+    triton_utils,
+)
 from torch._vendor.packaging.version import Version
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -1084,9 +1089,119 @@ class TestTritonVersionGate(TestCase):
             self.assertFalse(triton_utils._version_is_sufficient())
 
 
+class TestCuteDSLVersionGate(TestCase):
+    """The known-good-set gate: cutedsl_utils._version_is_ok()."""
+
+    _TEST_REQUIRED_VERSIONS = {Version("1.2.0"), Version("1.3.0")}
+
+    def setUp(self):
+        super().setUp()
+        for verdict in (
+            cutedsl_utils._check_runtime_available,
+            cutedsl_utils._version_is_ok,
+            native_common_utils.check_native_version_skip,
+        ):
+            verdict.cache_clear()
+            self.addCleanup(verdict.cache_clear)
+        required_patcher = patch.object(
+            cutedsl_utils, "_CUTEDSL_REQUIRED_VERSIONS", self._TEST_REQUIRED_VERSIONS
+        )
+        required_patcher.start()
+        self.addCleanup(required_patcher.stop)
+
+    @contextlib.contextmanager
+    def _installed_cutedsl(self, version, *, unavailable_reason=None):
+        """Run the gate against a CuTeDSL install at `version`; None means
+        the dist-info metadata is missing or unparsable, and a non-None
+        `unavailable_reason` simulates a missing distribution."""
+        with (
+            patch.object(cutedsl_utils._cuda, "is_built", return_value=True),
+            patch.object(
+                cutedsl_utils, "_unavailable_reason", return_value=unavailable_reason
+            ),
+            patch.object(cutedsl_utils, "_available_version", return_value=version),
+            patch.object(
+                cutedsl_utils, "check_native_version_skip", return_value=False
+            ),
+            patch.object(torch.version, "hip", None),
+        ):
+            yield
+
+    @parametrize(
+        "version, supported",
+        [
+            ("1.1.9", False),
+            ("1.2.0rc1", False),
+            ("1.2.0", True),
+            ("1.2.1", False),
+            ("1.3.0", True),
+            ("1.3.1", False),
+            ("1.4.0", False),
+        ],
+    )
+    def test_known_good_versions_pass_the_gate(self, version, supported):
+        with self._installed_cutedsl(Version(version)):
+            self.assertEqual(cutedsl_utils._version_is_ok(), supported)
+
+    def test_cached_verdict_is_not_rederived(self):
+        # _version_is_ok is functools.cache'd over _check_runtime_available:
+        # re-patching availability does not move the verdict until
+        # _version_is_ok.cache_clear().
+        with patch.object(
+            cutedsl_utils, "check_native_version_skip", return_value=False
+        ):
+            with patch.object(
+                cutedsl_utils,
+                "_check_runtime_available",
+                return_value=(True, Version("1.1.9")),
+            ):
+                self.assertFalse(cutedsl_utils._version_is_ok())
+            with patch.object(
+                cutedsl_utils,
+                "_check_runtime_available",
+                return_value=(True, Version("1.3.0")),
+            ):
+                self.assertFalse(cutedsl_utils._version_is_ok())
+                cutedsl_utils._version_is_ok.cache_clear()
+                self.assertTrue(cutedsl_utils._version_is_ok())
+
+    def test_install_after_import_torch_is_not_seen(self):
+        # Both _check_runtime_available and _version_is_ok are cached at
+        # first use, so an install made after import torch stays invisible
+        # until both caches are cleared.
+        with self._installed_cutedsl(
+            None, unavailable_reason="missing nvidia_cutlass_dsl"
+        ):
+            self.assertFalse(cutedsl_utils._version_is_ok())
+        with self._installed_cutedsl(Version("1.3.0")):
+            self.assertFalse(cutedsl_utils._version_is_ok())
+            cutedsl_utils._check_runtime_available.cache_clear()
+            cutedsl_utils._version_is_ok.cache_clear()
+            self.assertTrue(cutedsl_utils._version_is_ok())
+
+    def test_unreadable_version_fails_the_gate(self):
+        # A version-less install fails closed when metadata cannot be read.
+        with self._installed_cutedsl(None):
+            self.assertFalse(cutedsl_utils._version_is_ok())
+
+    def test_version_skip_opens_the_known_good_set(self):
+        # TORCH_NATIVE_SKIP_VERSION_CHECK opens the known-good set: a
+        # non-member version passes only with the env var set.
+        with (
+            patch.dict(os.environ, {"TORCH_NATIVE_SKIP_VERSION_CHECK": "1"}),
+            patch.object(
+                cutedsl_utils,
+                "_check_runtime_available",
+                return_value=(True, Version("1.1.9")),
+            ),
+        ):
+            self.assertTrue(cutedsl_utils._version_is_ok())
+
+
 instantiate_parametrized_tests(TestNativeDSLOps)
 instantiate_parametrized_tests(TestTritonDistributionDiscovery)
 instantiate_parametrized_tests(TestTritonVersionGate)
+instantiate_parametrized_tests(TestCuteDSLVersionGate)
 
 
 if __name__ == "__main__":

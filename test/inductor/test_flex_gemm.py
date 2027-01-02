@@ -33,7 +33,7 @@ from torch._inductor.heuristics.template.flex_gemm import (
 )
 from torch._inductor.kernel.flex_gemm import lowering
 from torch._inductor.ops_handler import ReductionType
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import ensure_quack_cutedsl_available, run_and_get_code
 from torch._subclasses.fake_tensor import is_fake, maybe_get_fake_mode
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
@@ -43,6 +43,7 @@ from torch.testing._internal.common_cuda import (
     RDNA3OrLater,
     SM100OrLater,
     SM120OrLater,
+    SM90OrLater,
     TEST_CUDA,
     xfailIfSM120OrLater,
 )
@@ -165,18 +166,32 @@ class TestFlexGemmRuntimeImport(TestCase):
         self.assertNotIn("torch._vendor.quack", sys.modules)
 
     def test_quack_support_probe_requires_cutlass(self):
-        with mock.patch.object(lowering.importlib.util, "find_spec", return_value=None):
-            self.assertFalse(lowering.has_flex_gemm_quack())
-        with mock.patch.object(
-            lowering.importlib.util,
-            "find_spec",
-            side_effect=lambda name: SimpleNamespace() if name == "cutlass" else None,
-        ):
-            self.assertFalse(lowering.has_flex_gemm_quack())
-        with mock.patch.object(
-            lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
-        ):
-            self.assertTrue(lowering.has_flex_gemm_quack())
+        self.addCleanup(ensure_quack_cutedsl_available.cache_clear)
+
+        def _probe(find_spec):
+            ensure_quack_cutedsl_available.cache_clear()
+            with mock.patch.object(importlib.util, "find_spec", side_effect=find_spec):
+                return lowering.has_flex_gemm_quack()
+
+        self.assertFalse(_probe(lambda _name: None))
+        self.assertFalse(
+            _probe(lambda name: SimpleNamespace() if name == "cutlass" else None)
+        )
+        self.assertFalse(
+            _probe(
+                lambda name: (
+                    SimpleNamespace() if name in ("cutlass", "tvm_ffi") else None
+                )
+            )
+        )
+
+        def _experimental_import_error(name):
+            if name == "cutlass.experimental":
+                raise ImportError("broken cutlass")
+            return SimpleNamespace()
+
+        self.assertFalse(_probe(_experimental_import_error))
+        self.assertTrue(_probe(lambda _name: SimpleNamespace()))
 
 
 @instantiate_parametrized_tests
@@ -276,11 +291,13 @@ class TestFlexGemmOutputLayout(TestCase):
 
 
 def _skip_unless_quack_deps(test, block_copy=False):
-    # The vendored QuACK imports tvm_ffi, and its copy utils import
-    # cutlass.utils.block_copy, which older nvidia-cutlass-dsl releases (e.g.
-    # fbcode's default) do not provide.
-    if importlib.util.find_spec("tvm_ffi") is None:
-        test.skipTest("vendored QuACK needs tvm_ffi")
+    # Skip on the production probe itself so a test runs exactly where the
+    # QUACK backend runs. Copy utils additionally need cutlass.utils.block_copy,
+    # which older releases (e.g. fbcode's default) do not provide.
+    if not lowering.has_flex_gemm_quack():
+        test.skipTest(
+            "vendored QuACK needs tvm_ffi and nvidia-cutlass-dsl providing cutlass.experimental"
+        )
     if block_copy:
         if not hasattr(importlib.import_module("cutlass.utils"), "block_copy"):
             test.skipTest("vendored QuACK needs a newer nvidia-cutlass-dsl")
@@ -377,6 +394,7 @@ class TestFlexGemmRuntimeHelpers(TestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     def test_epimod_cache_identity_and_capture_load_selection(self):
+        _skip_unless_quack_deps(self)
         from torch._inductor.kernel.flex_gemm import runtime
         from torch._inductor.kernel.flex_gemm.quack_ops.col_load import ScalarColVecLoad
         from torch._vendor.quack.epilogue.ops import ColVecLoad, RowVecLoad
@@ -12915,6 +12933,43 @@ class TestFlexGemmPublicAPIDevice(TestCase):
                         backend="inductor",
                         fullgraph=True,
                     )(a.float(), b.float())
+
+    @unittest.skipIf(
+        lowering.is_windows(), "FlexGEMM QUACK backend is not supported on Windows"
+    )
+    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
+    @unittest.skipIf(not SM90OrLater, "PDL requires SM90+")
+    @inductor_config.patch({"triton.enable_pdl": True})
+    def test_flex_mm_quack_waits_for_pdl_producer(self, device):
+        _skip_unless_quack_deps(self)
+        # https://github.com/pytorch/pytorch/issues/203269: the producer's
+        # Triton kernel launches its dependents before its stores, so a QuACK
+        # GEMM that skips griddepcontrol.wait reads stale A. Only the SM120
+        # kernel lacked the wait: SM90 and SM100 already had one, and CI runs
+        # this test on B200 and GB300, so it passes there with or without the
+        # fix. On SM120 the loop below catches the bug only when the race
+        # shows; the deterministic check is griddepcontrol.wait in the SM120
+        # GEMM's PTX, 0 on v0.6.4 and 1 on v0.6.5.
+        w = torch.randn(2048, 2048, device=device, dtype=torch.bfloat16)
+
+        def fn(x, w):
+            for _ in range(64):
+                x = torch.sin(x) * 1.5 + 0.25
+            a = x.to(torch.bfloat16)
+            out = F.flex_mm(
+                a, w, epilogue_fn=lambda acc: acc, kernel_options={"backend": "QUACK"}
+            )
+            return a, out
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        _, (code,) = run_and_get_code(
+            compiled, torch.randn(2048, 2048, device=device), w
+        )
+        self.assertIn("gdc_launch_dependents", code)
+        self.assertIn("flex_gemm_epilogue(", code)
+        for _ in range(10):
+            a, actual = compiled(torch.randn(2048, 2048, device=device), w)
+            self.assertEqual(actual.float(), a.float() @ w.float(), atol=1.0, rtol=1e-2)
 
 
 instantiate_device_type_tests(TestFlexGemmPublicAPIDevice, globals(), only_for="cuda")

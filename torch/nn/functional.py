@@ -7393,7 +7393,12 @@ def quantize_tensor(
     their own derivative.
 
     This implementation currently requires an NVIDIA SM100 or newer GPU and the optional
-    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The hardware support may
+    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The CuTeDSL implementation
+    registers only on a supported ``nvidia-cutlass-dsl`` version (see
+    ``torch._native.cutedsl_utils._CUTEDSL_REQUIRED_VERSIONS``); when the
+    installed version is outside that set, setting ``TORCH_NATIVE_SKIP_VERSION_CHECK=1``
+    before importing torch disables all native DSL version checks and registers
+    it anyway. The hardware support may
     expand in the future.
 
     Args:
@@ -7538,7 +7543,12 @@ def quantize_tensor_dual(
     their own derivative.
 
     This implementation currently requires an NVIDIA SM100 or newer GPU and the optional
-    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The hardware support may
+    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The CuTeDSL implementation
+    registers only on a supported ``nvidia-cutlass-dsl`` version (see
+    ``torch._native.cutedsl_utils._CUTEDSL_REQUIRED_VERSIONS``); when the
+    installed version is outside that set, setting ``TORCH_NATIVE_SKIP_VERSION_CHECK=1``
+    before importing torch disables all native DSL version checks and registers
+    it anyway. The hardware support may
     expand in the future.
 
     Args:
@@ -8001,8 +8011,9 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     :func:`flex_scaled_mm`.
 
     If ``"QUACK"`` is selected (by default or explicitly) and CuTeDSL
-    (``nvidia-cutlass-dsl`` and ``apache-tvm-ffi``) is not installed,
-    :func:`torch.compile` fails with an Inductor error wrapping
+    (``nvidia-cutlass-dsl`` providing ``cutlass.experimental``, and
+    ``apache-tvm-ffi``) is unavailable, :func:`torch.compile` fails with an
+    Inductor error wrapping
     :class:`NotImplementedError` advising to install CuTeDSL (or, for
     :func:`flex_mm`, :func:`flex_bmm`, and :func:`flex_grouped_mm`, to pass
     ``kernel_options={"backend": "TRITON"}``). ``"QUACK"`` is not supported
