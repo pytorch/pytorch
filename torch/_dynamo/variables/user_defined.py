@@ -1508,7 +1508,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        from .builder import SourcelessBuilder, VariableBuilder
+        from .builder import SourcelessBuilder
 
         if (
             name == "__subclasses__"
@@ -1529,30 +1529,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             and self.lookup_cls_mro_attr("mro") is NO_SUCH_SUBOBJ
             and type.mro(self.value) == list(self.value.__mro__)
         ):
-            # type.mro() returns a new list. While the metaclass does not
-            # override mro, CPython recomputes __mro__ with the same C3 whenever
-            # a base changes. __mro__ is stale only if a metaclass mro override
-            # was removed after it ran; the __mro__ guards catch that later.
-            # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L2935-L2945
-            # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L3001-L3014
-            if self.source is not None:
-                # cls.mro is type.mro while no class in the MRO defines mro.
-                guard_mro_absent(
-                    tx, self.value, self.source, "mro", len(self.value.__mro__)
-                )
-                metaclass = type(self.value)
-                if metaclass is not type:
-                    guard_mro_absent(
-                        tx,
-                        metaclass,
-                        TypeSource(self.source),
-                        "mro",
-                        metaclass.__mro__.index(type),
-                    )
-            mro_source = self.source and TypeMROSource(self.source)
-            mro = VariableTracker.build(tx, self.value.__mro__, mro_source)
-            items = mro.unpack_var_sequence(tx)
-            return variables.ListVariable(items, mutation_type=ValueMutationNew())
+            return self.call_type_mro(tx)
         elif name == "fromkeys" and issubclass(self.value, dict):
             if not issubclass(self.value, collections.OrderedDict):
                 no_keywords(tx, f"{self.value.__name__}.fromkeys", kwargs)
@@ -1618,6 +1595,55 @@ class UserDefinedClassVariable(UserDefinedVariable):
         ):
             return args[0].enter(tx)
 
+        if name == "__length_hint__" and args:
+            result = self.call_length_hint_on_instance(tx, name, args, kwargs)
+            if result is not None:
+                return result
+
+        # Dispatch dunder methods defined on the metaclass (e.g., EnumType.__contains__).
+        # In Python, `x in Color` calls `type(Color).__contains__(Color, x)`.
+        metaclass = type(self.value)
+        if metaclass is not type:
+            result = self.call_metaclass_function(tx, metaclass, name, args, kwargs)
+            if result is not None:
+                return result
+
+        return super().call_method(tx, name, args, kwargs)
+
+    def call_type_mro(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        """cls.mro() while it is type.mro."""
+        # type.mro() returns a new list. While the metaclass does not
+        # override mro, CPython recomputes __mro__ with the same C3 whenever
+        # a base changes. __mro__ is stale only if a metaclass mro override
+        # was removed after it ran; the __mro__ guards catch that later.
+        # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L2935-L2945
+        # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L3001-L3014
+        if self.source is not None:
+            # cls.mro is type.mro while no class in the MRO defines mro.
+            guard_mro_absent(
+                tx, self.value, self.source, "mro", len(self.value.__mro__)
+            )
+            metaclass = type(self.value)
+            if metaclass is not type:
+                guard_mro_absent(
+                    tx,
+                    metaclass,
+                    TypeSource(self.source),
+                    "mro",
+                    metaclass.__mro__.index(type),
+                )
+        mro_source = self.source and TypeMROSource(self.source)
+        mro = VariableTracker.build(tx, self.value.__mro__, mro_source)
+        items = mro.unpack_var_sequence(tx)
+        return variables.ListVariable(items, mutation_type=ValueMutationNew())
+
+    def call_length_hint_on_instance(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
         # Unbound C method call on a builtin iterator type: the pure-Python
         # Lib/operator.py::length_hint resolves `type(obj).__length_hint__` and
         # calls it with the instance.  The class VT has no per-type method table,
@@ -1626,48 +1652,54 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # `Base.method(instance)` runs Base's C slot, so only an instance whose
         # type is exactly that class may reach here: obj.call_method resolves
         # from type(obj) and would run a subclass override instead.
-        if name == "__length_hint__" and args:
-            descriptor = inspect.getattr_static(self.value, name, None)
-            if (
-                isinstance(descriptor, types.MethodDescriptorType)
-                and descriptor.__objclass__ is self.value
-            ):
-                try:
-                    obj_type = args[0].python_type()
-                except NotImplementedError:
-                    obj_type = None
-                if obj_type is self.value:
-                    return args[0].call_method(tx, name, args[1:], kwargs)
+        descriptor = inspect.getattr_static(self.value, name, None)
+        if (
+            isinstance(descriptor, types.MethodDescriptorType)
+            and descriptor.__objclass__ is self.value
+        ):
+            try:
+                obj_type = args[0].python_type()
+            except NotImplementedError:
+                obj_type = None
+            if obj_type is self.value:
+                return args[0].call_method(tx, name, args[1:], kwargs)
+        return None
 
-        # Dispatch dunder methods defined on the metaclass (e.g., EnumType.__contains__).
-        # In Python, `x in Color` calls `type(Color).__contains__(Color, x)`.
-        metaclass = type(self.value)
-        if metaclass is not type:
-            # Look up the method on the metaclass MRO, not the class MRO
-            for klass in metaclass.__mro__:
-                if name in klass.__dict__:
-                    method = klass.__dict__[name]
-                    if isinstance(method, types.FunctionType):
-                        # `method` comes from the metaclass MRO, so
-                        # type(cls).name denotes it exactly. cls.name does not:
-                        # it resolves through cls.__mro__ first and can land on
-                        # a different object (object.__repr__ rather than the
-                        # metaclass __repr__). There is no expression for the
-                        # bound method itself, and tp_hash_impl and
-                        # reconstruct_pycode both read the method VT's source,
-                        # so leave it unset rather than give them cls.name.
-                        fn_source = self.source and AttrSource(
-                            TypeSource(self.source), name
-                        )
-                        return variables.UserMethodVariable(
-                            VariableBuilder.create_internal_user_function(
-                                method, source=fn_source
-                            ),
-                            self,
-                        ).call_function(tx, args, kwargs)
-                    break
+    def call_metaclass_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        metaclass: type,
+        name: str,
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        """Call `name` bound to cls if the metaclass MRO resolves it to a function."""
+        from .builder import VariableBuilder
 
-        return super().call_method(tx, name, args, kwargs)
+        # Look up the method on the metaclass MRO, not the class MRO
+        for klass in metaclass.__mro__:
+            if name in klass.__dict__:
+                method = klass.__dict__[name]
+                if isinstance(method, types.FunctionType):
+                    # `method` comes from the metaclass MRO, so
+                    # type(cls).name denotes it exactly. cls.name does not:
+                    # it resolves through cls.__mro__ first and can land on
+                    # a different object (object.__repr__ rather than the
+                    # metaclass __repr__). There is no expression for the
+                    # bound method itself, and tp_hash_impl and
+                    # reconstruct_pycode both read the method VT's source,
+                    # so leave it unset rather than give them cls.name.
+                    fn_source = self.source and AttrSource(
+                        TypeSource(self.source), name
+                    )
+                    return variables.UserMethodVariable(
+                        VariableBuilder.create_internal_user_function(
+                            method, source=fn_source
+                        ),
+                        self,
+                    ).call_function(tx, args, kwargs)
+                break
+        return None
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
