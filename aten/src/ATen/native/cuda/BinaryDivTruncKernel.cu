@@ -10,6 +10,7 @@
 #include <ATen/native/cuda/JitLoops.cuh>
 #include <ATen/native/cuda/Loops.cuh>
 
+#include <limits>
 #include <type_traits>
 
 namespace at::native {
@@ -20,8 +21,14 @@ void div_trunc_kernel_cuda(TensorIteratorBase& iter) {
   if (isIntegralType(dtype, /*includeBool*/ false)) {
     AT_DISPATCH_INTEGRAL_TYPES(dtype, "div_trunc_cuda", [&]() {
       gpu_kernel_with_scalars(
-          iter,
-          [] GPU_LAMBDA(scalar_t a, scalar_t b) -> scalar_t { return a / b; });
+          iter, [] GPU_LAMBDA(scalar_t a, scalar_t b) -> scalar_t {
+            if (std::is_signed_v<scalar_t> &&
+                a == std::numeric_limits<scalar_t>::min() &&
+                b == scalar_t(-1)) {
+              return a;
+            }
+            return a / b;
+          });
     });
   } else if (iter.is_cpu_scalar(2)) {
     // optimization for floating-point types: if the second operand is a CPU
