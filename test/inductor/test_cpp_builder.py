@@ -437,6 +437,58 @@ class TestCppBuilder(TestCase):
         self.assertIsInstance(env, dict)
         self.assertEqual(env["PATH"], "/mock/bin")
 
+    @unittest.skipUnless(IS_LINUX, "relative-path (remote) builds are Linux only")
+    def test_build_fbcode_re_replaces_output_atomically(self) -> None:
+        # Concurrent compiles of the same code share the cached output path, so a
+        # reader must find the previous output or the new one, never no file.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "kernel.cpp")
+            with open(src, "w") as f:
+                f.write("int answer() { return 42; }\n")
+            options = cpp_builder.CppOptions(compile_only=True, use_relative_path=True)
+            builder = cpp_builder.CppBuilder("kernel", src, options, output_dir=tmp)
+            output = builder.get_target_file_path()
+            with open(output, "wb") as f:
+                f.write(b"previous build")
+
+            def remote_build(command, cwd, output_name, exception_class):
+                subprocess.check_output(command, cwd=cwd)
+                return os.path.join(cwd, output_name)
+
+            seen = []
+            copy = shutil.copy
+
+            def copy_and_read_output(src, dst):
+                # What a concurrent reader of the output sees while files are copied.
+                if os.path.exists(output):
+                    with open(output, "rb") as f:
+                        seen.append(f.read())
+                else:
+                    seen.append(None)
+                return copy(src, dst)
+
+            # The build copies torch's headers, which this source doesn't need and
+            # an editable install keeps elsewhere.
+            fake_torch = os.path.join(tmp, "torch")
+            os.makedirs(os.path.join(fake_torch, "include"))
+            with (
+                mock.patch.object(
+                    cpp_builder, "_run_build_command", remote_build, create=True
+                ),
+                mock.patch.object(cpp_builder, "_TORCH_PATH", fake_torch),
+                mock.patch.object(cpp_builder.shutil, "copy", copy_and_read_output),
+            ):
+                builder.build()
+
+            self.assertTrue(seen)
+            self.assertEqual(seen, [b"previous build"] * len(seen))
+            with open(output, "rb") as f:
+                self.assertTrue(f.read().startswith(b"\x7fELF"))
+            self.assertEqual(oct(os.stat(output).st_mode & 0o777), oct(0o644))
+            self.assertEqual(
+                sorted(os.listdir(tmp)), ["kernel.cpp", "kernel.o", "torch"]
+            )
+
     def test_extra_cflags_and_ldflags(self) -> None:
         def command(compile_only: bool) -> str:
             options = cpp_builder.CppOptions(compile_only=compile_only)

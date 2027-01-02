@@ -241,7 +241,7 @@ class PostGradBatchLinearFusion(BatchFusion):
     def match(
         self, node: torch.fx.Node
     ) -> tuple[str, int, int, int, bool, str, str] | None:
-        if CallFunctionVarArgs(aten.mm).match(node):
+        if CallFunctionVarArgs(aten.mm.default).match(node):
             input_m, weight_m = node.args
             bias_m = None
 

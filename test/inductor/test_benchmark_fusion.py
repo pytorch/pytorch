@@ -603,6 +603,59 @@ if HAS_GPU_AND_TRITON:
                 self.assertIn("triton_tem_", code)
                 self.assertNotIn("triton_poi_", code)
 
+        @fresh_cache()
+        @config.patch({"max_autotune": True, "max_autotune_gemm_backends": "TRITON"})
+        def test_in_place_epilogue_within_timing_noise_fuses(self):
+            # The standalone relu writes the GEMM output in place, so it is timed
+            # with a clone of that buffer, minus a separate timing of the clone.
+            # When noise makes the two timings equal (or the clone slower), the
+            # pair must still go to the fused benchmark, not be refused at once.
+            class EqualTimings:
+                def benchmark(self, fn, *args, **kwargs):
+                    fn()
+                    return 0.01
+
+            def f(a, b):
+                return torch.relu(a @ b)
+
+            a = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.float16)
+            b = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.float16)
+            with unittest.mock.patch(
+                "torch._inductor.codegen.triton.benchmarker", EqualTimings()
+            ):
+                out, code = run_and_get_code(torch.compile(f), a, b)
+            self.assertEqual(out, f(a, b), atol=1e-1, rtol=1e-2)
+            FileCheck().check("triton_tem_fused_mm_relu").check_count(
+                "@triton.jit", 1, exactly=True
+            ).run(code[0])
+
+        @fresh_cache()
+        @config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+                "epilogue_fusion_first": True,
+                "triton.template_reduction_epilogue": False,
+                "compile_threads": 1,
+            }
+        )
+        def test_pending_template_fusion_after_epilogue_fused_reduction(self):
+            # epilogue_fusion_first benchmarks (template, relu) first, and the relu
+            # fuses with the sum in the same round. Without a process pool the
+            # pending pair is evaluated synchronously and must see the relu's
+            # fused node, which cannot join the template.
+            def f(x, w):
+                y = torch.relu(x @ w)
+                return y, y.sum(dim=1)
+
+            x = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.float16)
+            w = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.float16)
+            out, code = run_and_get_code(torch.compile(f), x, w)
+            self.assertEqual(out, f(x, w), atol=1e-1, rtol=1e-2)
+            FileCheck().check("triton_tem_").check_count(
+                "@triton.jit", 2, exactly=True
+            ).run(code[0])
+
     class MultiTemplateFusionDecisionGpuTest(InductorTestCase):
         """V.choices.multi_template_fusion_decision in real compilations: the
         hook alone decides whether a MultiTemplateBuffer fuses and the
