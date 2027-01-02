@@ -22,7 +22,8 @@ from torch.types import py_sym_types
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from .descriptors import SavedForBackwardsAOTOutput, SavedForBackwardsNoVcCheckAOTOutput
-from .schemas import AOTConfig, ViewAndMutationMeta
+from .layouts import compiled_bw_in_layout
+from .schemas import AOTConfig, SubclassMeta, ViewAndMutationMeta
 from .streams import _SYNC_OPS, get_stream
 from .utils import simple_wraps, strict_zip
 
@@ -237,8 +238,10 @@ def _hook_filters(
     fw_module: torch.fx.GraphModule,
     bw_module: torch.fx.GraphModule,
     fw_outs_saved_for_bw: Sequence[Any],
-    inner_meta: ViewAndMutationMeta,
+    fw_metadata: ViewAndMutationMeta,
     static_input_indices: list[int],
+    *,
+    maybe_subclass_meta: SubclassMeta | None,
 ) -> tuple[set[str] | None, set[str] | None]:
     """
     The names of the saved tensors that may get hooks (None: all of them) and
@@ -259,29 +262,26 @@ def _hook_filters(
     exclude_set = None
 
     if mode == "donated":
-        from .graph_compile import collect_bw_donated_buffer_idxs
+        from .graph_compile import (
+            _scan_saved_for_bw_counts,
+            collect_bw_donated_buffer_idxs,
+        )
 
-        # collect_bw_donated_buffer_idxs requires inner_meta to have num_symints_saved_for_bw
-        inner_meta.num_symints_saved_for_bw = len(
-            [n for n in fw_outs_saved_for_bw if is_sym_node(n)]
-        )
-        # Count tensors with no version counter check (used in tensors_saved_for_backwards_slice)
-        inner_meta.num_tensors_saved_with_no_vc_check = len(
-            [
-                n
-                for n in fw_outs_saved_for_bw
-                if isinstance(n, torch.fx.Node)
-                and n.meta.get("saved_tensor_with_no_vc_check", False)
-            ]
-        )
+        saved_counts = _scan_saved_for_bw_counts(fw_outs_saved_for_bw)
         bw_donated_idxs = collect_bw_donated_buffer_idxs(
             fw_module,
             bw_module,
-            inner_meta,
+            fw_metadata,
+            maybe_subclass_meta=maybe_subclass_meta,
+            saved_counts=saved_counts,
         )
-        fw_donated_idxs = [
-            i - inner_meta.num_symints_saved_for_bw for i in bw_donated_idxs
-        ]
+        bw_layout = compiled_bw_in_layout(
+            fw_metadata,
+            maybe_subclass_meta,
+            saved_counts=saved_counts,
+        )
+        bw_saved_start = bw_layout.saved_tensors().start
+        fw_donated_idxs = [i - bw_saved_start for i in bw_donated_idxs]
         allow_set = {fw_outs_saved_for_bw[i].name for i in fw_donated_idxs}
     elif mode == "no_static":
         fw_g_inputs = fw_module.graph.find_nodes(op="placeholder")
@@ -674,9 +674,11 @@ def maybe_inline_graph_saved_tensors_hooks(
     fw_module: torch.fx.GraphModule,
     bw_module: torch.fx.GraphModule,
     num_inner_fwd_outputs: int,
-    inner_meta: ViewAndMutationMeta,
+    fw_metadata: ViewAndMutationMeta,
     aot_config: AOTConfig,
     static_input_indices: list[int],
+    *,
+    maybe_subclass_meta: SubclassMeta | None,
 ) -> None:
     if torch._dynamo.compiled_autograd.in_compiled_autograd_region:
         return
@@ -718,8 +720,9 @@ def maybe_inline_graph_saved_tensors_hooks(
         fw_module,
         bw_module,
         fw_outs_saved_for_bw,
-        inner_meta,
+        fw_metadata,
         static_input_indices,
+        maybe_subclass_meta=maybe_subclass_meta,
     )
 
     if (allow_set is not None) and (not allow_set):

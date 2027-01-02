@@ -68,6 +68,12 @@ from .descriptors import AOTInput, AOTOutput, MetadataMutationAOTOutput, PlainAO
 from .functional_utils import gen_alias_from_base
 from .graph_capture_wrappers import aot_dispatch_subclass
 from .input_output_analysis import create_synthetic_base_metadata, remove_dupe_metadata
+from .layouts import (
+    ForwardOutputLayout,
+    FwOut,
+    raw_returns_layout,
+    runtime_fw_out_layout,
+)
 from .logging_utils import (
     describe_input,
     format_guard_bug_msg,
@@ -653,26 +659,24 @@ class _RuntimeForwardEpilogue:
             torch._C._set_grad_enabled(self.runtime_metadata.grad_enabled_mutation)
         return ret_outs
 
+    @functools.cached_property
+    def _returns_layout(self) -> ForwardOutputLayout:
+        return raw_returns_layout(self.runtime_metadata)
+
     def _validate_compiled_output_arity(self, all_outs: list[Any]) -> None:
-        expected_outs = (
-            self.runtime_metadata.num_mutated_inp_runtime_indices
-            + self.runtime_metadata.num_outputs
-            + self.runtime_metadata.num_intermediate_bases
-        )
-        if len(all_outs) != expected_outs:
-            raise AssertionError(
-                f"expected {expected_outs} outputs, got {len(all_outs)}"
-            )
+        # Reference path checks via SegmentLayout.check_len; _codegen_epilogue
+        # emits an inline len() check against returns_layout.total.
+        self._returns_layout.check_len(all_outs)
 
     def _split_mutated_inputs(
         self, all_outs: list[Any]
     ) -> tuple[list[Any] | None, list[Any]]:
-        num_mutated_runtime_inps = self.runtime_metadata.num_mutated_inp_runtime_indices
-        if num_mutated_runtime_inps == 0:
+        mutated = self._returns_layout.mutated_inputs()
+        if not mutated:
             return None, all_outs
         return (
-            all_outs[:num_mutated_runtime_inps],
-            all_outs[num_mutated_runtime_inps:],
+            all_outs[: mutated.stop],
+            all_outs[mutated.stop :],
         )
 
     def _apply_input_mutations(
@@ -1102,12 +1106,9 @@ def _create_runtime_wrapper(
     from .codegen import PySourceBuilder
 
     epilogue_args_idx = runtime_epilogue.epilogue_args_idx
-    num_mutated_runtime_inps = runtime_metadata.num_mutated_inp_runtime_indices
-    expected_outs = (
-        num_mutated_runtime_inps
-        + runtime_metadata.num_outputs
-        + runtime_metadata.num_intermediate_bases
-    )
+    returns_layout = raw_returns_layout(runtime_metadata)
+    num_mutated_runtime_inps = returns_layout.mutated_inputs().stop
+    expected_outs = returns_layout.total
 
     buf = PySourceBuilder(
         "_runtime_wrapper",
@@ -1184,12 +1185,12 @@ def _create_runtime_wrapper(
 @dataclass
 class FunctionalizedRngRuntimeWrapper(InductorWrapper):
     # TODO: I would love to get rid of this argument, but it's
-    # Wrapped pretty tightly around our aot_dispatch_autograd logic.
-    # Specifically, tensors_saved_for_backwards_slice's value is both used for calculating indices
-    # for setting placeholder strides(which is done before runtime, before this wrapper runs)
-    # and for saving tensors for backward (which is done during runtime, after this wrapper runs)
-    # So in aot_dispatch_autograd, this wrapper can't edit the set of outs without making one
-    # of those two indices incorrect.
+    # wrapped pretty tightly around our aot_dispatch_autograd logic.
+    # Specifically, the RNG_OFFSET segment in compiled_fw_out_layout /
+    # runtime_fw_out_layout stays in place for training graphs so placeholder
+    # stride setup (before runtime) and saving tensors for backward (at runtime)
+    # agree on saved-tensor positions; in aot_dispatch_autograd this wrapper
+    # cannot drop the RNG offset output without shifting those indices.
     return_new_outs: bool = True
 
     def pre_compile(
@@ -1230,7 +1231,9 @@ class FunctionalizedRngRuntimeWrapper(InductorWrapper):
 
         from .codegen import PySourceBuilder
 
-        offset_index = runtime_metadata.num_forward_returns
+        offset_index = runtime_fw_out_layout(runtime_metadata, include_saved=False)[
+            FwOut.RNG_OFFSET
+        ].start
         buf = PySourceBuilder(
             "_functionalized_rng_wrapper",
             args="runtime_args",
@@ -2279,15 +2282,19 @@ class AOTDispatchAutogradCompileSpec:
 class _AutogradSavedState:
     metadata: ViewAndMutationMeta
 
+    @functools.cached_property
+    def _fw_layout(self) -> ForwardOutputLayout:
+        return runtime_fw_out_layout(self.metadata, include_saved=True)
+
     # Readable reference for _codegen_save_from_forward, which replaces it on the
-    # hot path. Keep the two in sync.
+    # hot path. Keep the two in sync (codegen gates the fw_outs length check on
+    # config.debug_assert while extract() always checks it here).
     def save_from_forward(self, ctx: Any, fw_outs: Sequence[Any]) -> None:
-        tensors_saved_with_vc_check = fw_outs[
-            self.metadata.tensors_saved_for_backwards_with_vc_check_slice
-        ]
-        tensors_saved_no_vc_check = fw_outs[
-            self.metadata.tensors_saved_for_backwards_no_vc_check_slice
-        ]
+        fw_layout = self._fw_layout
+        tensors_saved_with_vc_check = fw_layout.extract(FwOut.SAVED_TENSORS_VC, fw_outs)
+        tensors_saved_no_vc_check = fw_layout.extract(
+            FwOut.SAVED_TENSORS_NO_VC, fw_outs
+        )
         if not all(isinstance(x, torch.Tensor) for x in tensors_saved_with_vc_check):
             raise AssertionError(
                 "expected all tensors_saved_with_vc_check to be Tensors, "
@@ -2324,7 +2331,7 @@ class _AutogradSavedState:
         ctx.save_for_backward(*tensors_to_save)
         ctx._tensors_no_vc_check = tensors_no_vc_check
 
-        symint_outs = fw_outs[self.metadata.symints_saved_for_backwards_slice]
+        symint_outs = fw_layout.extract(FwOut.SAVED_SYMINTS, fw_outs)
         if not all(
             isinstance(x, (int, float, torch.SymInt, torch.SymFloat))
             for x in symint_outs
@@ -2335,9 +2342,7 @@ class _AutogradSavedState:
             )
         ctx.symints = symint_outs
 
-        opaque_object_outs = fw_outs[
-            self.metadata.opaque_objects_saved_for_backwards_slice
-        ]
+        opaque_object_outs = fw_layout.extract(FwOut.SAVED_OPAQUE, fw_outs)
         if not all(
             is_custom_class(type(obj)) or isinstance(obj, CustomClassBase)
             for obj in opaque_object_outs
