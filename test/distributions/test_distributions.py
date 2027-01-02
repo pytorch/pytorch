@@ -2872,6 +2872,56 @@ class TestDistributionsDevice(DistributionsTestCase):
             Normal(loc={loc}, scale={scale}))""",
         )
 
+    @parametrize(
+        "mix_batch_shape,comp_batch_shape,event_shape",
+        [
+            ((3, 4), (2, 3, 4), ()),
+            ((3, 3), (3, 3, 3), ()),
+            ((1, 3), (2, 1, 3), ()),
+            ((4,), (2, 3, 4), ()),
+            ((3, 4), (2, 3, 4), (7,)),
+            ((4,), (2, 3, 4), (2, 3)),
+        ],
+    )
+    def test_mixture_same_family_broadcast_mean_variance(
+        self, device, mix_batch_shape, comp_batch_shape, event_shape
+    ):
+        num_components = 5
+        probs_shape = mix_batch_shape + (num_components,)
+        comp_shape = comp_batch_shape + (num_components,) + event_shape
+        probs = torch.randn(probs_shape, device=device).softmax(dim=-1)
+        loc = torch.randn(comp_shape, device=device)
+        scale = torch.rand(comp_shape, device=device) + 0.5
+        comp = Normal(loc, scale)
+        if event_shape:
+            comp = Independent(comp, len(event_shape))
+        mix = Categorical(probs=probs)
+        gmm = MixtureSameFamily(mix, comp)
+
+        expected_shape = comp_batch_shape + event_shape
+        self.assertEqual(gmm.mean.shape, expected_shape)
+        self.assertEqual(gmm.variance.shape, expected_shape)
+
+        expected_pad_shape = (
+            (1,) * (len(comp_batch_shape) - len(mix_batch_shape))
+            + mix_batch_shape
+            + (num_components,)
+            + (1,) * len(event_shape)
+        )
+        self.assertEqual(
+            gmm._pad_mixture_dimensions(mix.probs).shape, expected_pad_shape
+        )
+
+        ref_probs = probs.expand(comp_batch_shape + (num_components,)).reshape(
+            comp_batch_shape + (num_components,) + (1,) * len(event_shape)
+        )
+        comp_dim = len(comp_batch_shape)
+        expected_mean = (ref_probs * loc).sum(dim=comp_dim)
+        var_term = scale.pow(2) + (loc - expected_mean.unsqueeze(comp_dim)).pow(2)
+        expected_var = (ref_probs * var_term).sum(dim=comp_dim)
+        self.assertEqual(gmm.mean, expected_mean)
+        self.assertEqual(gmm.variance, expected_var)
+
     @expectedFailureMPS
     @set_default_dtype_if_supported(torch.double)
     def test_normal(self):
