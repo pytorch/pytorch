@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import collections
 import contextlib
 import functools
 import unittest
@@ -1240,6 +1241,252 @@ def forward(self, L_x_ : torch.Tensor):
         x = torch.randn(4, requires_grad=True)
         with self.assertRaises(torch._dynamo.exc.Unsupported):
             torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+
+    def test_forward_pre_hook_unused_dict_entry_not_realized(self):
+        def pick(module, args):
+            return (args[0]["input"],)
+
+        layer = torch.nn.Sigmoid()
+        layer.register_forward_pre_hook(pick)
+
+        def model(model_inputs):
+            return layer(model_inputs)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        fn = torch.compile(model, backend=cnts, fullgraph=True, dynamic=True)
+
+        x1 = torch.arange(13.0)
+        res1 = fn({"unused": torch.arange(11.0), "input": x1})
+        self.assertEqual(res1, torch.sigmoid(x1))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Reordering an unused entry must not trigger a recompile.
+        x2 = torch.arange(15.0)
+        res2 = fn({"input": x2, "unused": torch.arange(7.0)})
+        self.assertEqual(res2, torch.sigmoid(x2))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Dropping the unused key and adding a different unused key (or changing
+        # its value/type) must not recompile, proving neither DICT_KEYS_MATCH
+        # nor a tensor guard on "unused" was installed.
+        x3 = torch.arange(17.0)
+        res3 = fn({"input": x3, "extra": torch.arange(5.0)})
+        self.assertEqual(res3, torch.sigmoid(x3))
+        self.assertEqual(cnts.frame_count, 1)
+
+        x4 = torch.arange(19.0)
+        res4 = fn({"input": x4, "unused": 42})
+        self.assertEqual(res4, torch.sigmoid(x4))
+        self.assertEqual(cnts.frame_count, 1)
+
+    def test_forward_pre_hook_disabled_still_breaks(self):
+        @torch._dynamo.disable
+        def disabled_pick(module, args):
+            return (args[0]["input"] + 1,)
+
+        layer = torch.nn.Sigmoid()
+        layer.register_forward_pre_hook(disabled_pick)
+
+        def model(model_inputs):
+            return layer(model_inputs)
+
+        x = torch.arange(5.0)
+        d = {"unused": torch.arange(3.0), "input": x}
+
+        with self.assertRaises(torch._dynamo.exc.Unsupported):
+            torch.compile(model, backend="eager", fullgraph=True)(d)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        res = torch.compile(model, backend=cnts, fullgraph=False)(d)
+        self.assertEqual(res, torch.sigmoid(x + 1))
+        self.assertEqual(cnts.frame_count, 1)
+
+    def test_chainmap_unused_dict_entry_not_realized(self):
+        def model(model_inputs):
+            cm = collections.ChainMap(model_inputs)
+            return torch.sigmoid(cm["input"])
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        fn = torch.compile(model, backend=cnts, fullgraph=True, dynamic=True)
+
+        x1 = torch.arange(13.0)
+        self.assertEqual(
+            fn({"unused": torch.arange(11.0), "input": x1}), torch.sigmoid(x1)
+        )
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Reordering, changing the unused entry's type, or omitting it must not
+        # recompile because ChainMap.__init__'s `list(maps) or [{}]` does not
+        # inspect dict entries.
+        x2 = torch.arange(15.0)
+        self.assertEqual(
+            fn({"input": x2, "unused": torch.arange(7.0)}), torch.sigmoid(x2)
+        )
+        self.assertEqual(cnts.frame_count, 1)
+
+        x3 = torch.arange(17.0)
+        self.assertEqual(fn({"input": x3, "unused": 42}), torch.sigmoid(x3))
+        self.assertEqual(cnts.frame_count, 1)
+
+        x4 = torch.arange(19.0)
+        self.assertEqual(fn({"input": x4}), torch.sigmoid(x4))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Truthiness of ChainMap/dict (`if cm:` -> `any(self.maps)`) must not
+        # realize unused values, while still guarding emptiness soundly.
+        def model_bool(model_inputs):
+            cm = collections.ChainMap(model_inputs)
+            if cm:
+                return torch.sigmoid(cm["input"])
+            return torch.zeros(1)
+
+        cnts_bool = torch._dynamo.testing.CompileCounter()
+        fn_bool = torch.compile(
+            model_bool, backend=cnts_bool, fullgraph=True, dynamic=True
+        )
+        self.assertEqual(
+            fn_bool({"unused": torch.arange(11.0), "input": x1}), torch.sigmoid(x1)
+        )
+        self.assertEqual(cnts_bool.frame_count, 1)
+
+        self.assertEqual(fn_bool({"input": x2, "unused": 42}), torch.sigmoid(x2))
+        self.assertEqual(cnts_bool.frame_count, 1)
+
+        # Passing an empty dict must recompile and take the False branch.
+        self.assertEqual(fn_bool({}), torch.zeros(1))
+        self.assertEqual(cnts_bool.frame_count, 2)
+
+    def test_const_dict_as_python_constant_failure_no_keys_guard_leak(self):
+        from torch._dynamo.comptime import comptime
+        from torch._dynamo.variables.base import AsPythonConstantNotImplementedError
+
+        def probe_fail(ctx) -> None:
+            tx = ctx._i_will_not_complain_if_bc_breaks_InstructionTranslator()
+            d_vt = tx.symbolic_locals["d"].realize()
+            with self.assertRaises(AsPythonConstantNotImplementedError):
+                d_vt.as_python_constant()
+
+        def fn(d):
+            comptime(probe_fail)
+            return d["input"] + 1
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=cnts, fullgraph=True, dynamic=True)
+
+        x1 = torch.arange(13.0)
+        self.assertEqual(compiled({"input": x1}), x1 + 1)
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Adding an extra key must not recompile: the failed as_python_constant
+        # probe must not have leaked DICT_KEYS_MATCH.
+        x2 = torch.arange(15.0)
+        self.assertEqual(compiled({"input": x2, "extra": torch.arange(5.0)}), x2 + 1)
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Conversely, a successful as_python_constant on an empty dict must
+        # still install DICT_KEYS_MATCH so adding a key triggers recompilation.
+        observed: list[dict[str, object]] = []
+
+        def probe_const(ctx) -> None:
+            tx = ctx._i_will_not_complain_if_bc_breaks_InstructionTranslator()
+            d_vt = tx.symbolic_locals["d"].realize()
+            observed.append(d_vt.as_python_constant())
+
+        def fn_empty(d, x):
+            comptime(probe_const)
+            if d is None:
+                return x
+            return x + 1
+
+        cnts_empty = torch._dynamo.testing.CompileCounter()
+        compiled_empty = torch.compile(
+            fn_empty, backend=cnts_empty, fullgraph=True, dynamic=True
+        )
+        self.assertEqual(compiled_empty({}, x1), x1 + 1)
+        self.assertEqual(cnts_empty.frame_count, 1)
+        self.assertEqual(observed, [{}])
+
+        self.assertEqual(compiled_empty({"extra": "a"}, x2), x2 + 1)
+        self.assertEqual(cnts_empty.frame_count, 2)
+        self.assertEqual(observed, [{}, {"extra": "a"}])
+
+    def test_builtins_all_dicts_unused_entry_not_realized(self):
+        def fn(d1, d2):
+            if all([d1, d2]):
+                return d1["input"] + d2["input"]
+            return torch.zeros(1)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=cnts, fullgraph=True, dynamic=True)
+
+        x1, y1 = torch.arange(13.0), torch.arange(13.0)
+        d1 = {"unused": torch.arange(11.0), "input": x1}
+        d2 = {"unused": torch.arange(7.0), "input": y1}
+        self.assertEqual(compiled(d1, d2), fn(d1, d2))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Reordering and changing unused entry types/shapes must not recompile.
+        x2, y2 = torch.arange(15.0), torch.arange(15.0)
+        d1_b = {"input": x2, "unused": 42}
+        d2_b = {"input": y2, "unused": "tag"}
+        self.assertEqual(compiled(d1_b, d2_b), fn(d1_b, d2_b))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Making one dict empty must recompile and take the False branch.
+        self.assertEqual(compiled(d1_b, {}), fn(d1_b, {}))
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_set_truthiness_fullgraph(self):
+        def fn(s, x):
+            if s and bool(s):
+                return x + 1
+            return x - 1
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=cnts, fullgraph=True, dynamic=True)
+
+        x1 = torch.arange(5.0)
+        s1 = {"a", "b"}
+        self.assertEqual(compiled(s1, x1), fn(s1, x1))
+        self.assertEqual(cnts.frame_count, 1)
+
+        x2 = torch.arange(7.0)
+        self.assertEqual(compiled({"a", "b"}, x2), fn({"a", "b"}, x2))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Empty set must recompile and take the False branch.
+        self.assertEqual(compiled(set(), x2), fn(set(), x2))
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_tuple_truthiness_unused_tensor_not_realized(self):
+        def fn(t):
+            if t:
+                return t[1] + 1
+            return torch.zeros(1)
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=cnts, fullgraph=True, dynamic=True)
+
+        x1 = torch.arange(13.0)
+        t1 = (torch.arange(11.0), x1)
+        self.assertEqual(compiled(t1), fn(t1))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Changing the unused tuple element's shape or type must not recompile
+        # because tuple truthiness checks length without realizing elements.
+        x2 = torch.arange(15.0)
+        t2 = (torch.arange(7.0), x2)
+        self.assertEqual(compiled(t2), fn(t2))
+        self.assertEqual(cnts.frame_count, 1)
+
+        x3 = torch.arange(17.0)
+        t3 = (42, x3)
+        self.assertEqual(compiled(t3), fn(t3))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Empty tuple must recompile and take the False branch.
+        self.assertEqual(compiled(()), fn(()))
+        self.assertEqual(cnts.frame_count, 2)
 
 
 class HooksTestsDevice(torch._dynamo.test_case.TestCase):

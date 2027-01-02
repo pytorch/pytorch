@@ -219,6 +219,7 @@ from .variables.misc import CellVariable, NullVariable, UnknownVariable
 from .variables.nn_module import NNModuleVariable, UnspecializedNNModuleVariable
 from .variables.object_protocol import (
     _is_skipped_constant_property,
+    _skip_constant_truthiness,
     generic_delitem,
     generic_getattr,
     generic_getitem,
@@ -786,9 +787,14 @@ def generic_jump(
             return
 
         # Each branch finds the Python value whose truth decides the jump, or graph breaks.
+        # Builtin container truthiness depends only on length/nb_bool (and
+        # user subclasses still dispatch to custom __bool__ via generic_is_true),
+        # so skip is_python_constant() to avoid realizing lazy elements in
+        # insertion order (e.g. `list(maps) or [{}]` in ChainMap).
         cond: object
-        if value.is_python_constant():
-            cond = value.as_python_constant()
+        realized = value.realize()
+        if not _skip_constant_truthiness(realized) and realized.is_python_constant():
+            cond = realized.as_python_constant()
         elif value.is_tensor() and self.should_compile_partial_graph():
             jump_graph_break(self, inst, value)
             return
